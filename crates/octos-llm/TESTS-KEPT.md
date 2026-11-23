@@ -6,6 +6,12 @@ Categories: **1** cross-system user-visible chain; **2** cross-feature interacti
 
 Concrete `EmbedQueueFull` shedding/backfill tests live in `octos-embed-llama` and `octos-agent` (T-0317), not in this crate; the llm-side bounded scheduling/queue interactions that do exist are listed below.
 
+## Agent progress and media boundaries
+
+| Scenario group | Retained Rust tests |
+|---|---|
+| User input and a completed assistant turn close the previous tool-image batch. `src/tool_media.rs` | `current_batch_only_does_not_resend_images_after_a_user_resume`<br>`completed_assistant_closes_current_batch_but_system_note_does_not` |
+
 ## Provider request/response and streaming protocols
 
 | Test (exact `cargo test --list` name) | Category | Property guarded |
@@ -148,9 +154,3 @@ Concrete `EmbedQueueFull` shedding/backfill tests live in `octos-embed-llama` an
 |---|---:|---|
 | `openai::tests::should_say_whether_the_model_takes_images_through_any_wrapper` | 2 | Whether the model takes image input is answered through the provider wrappers, so a declared image is reported unsupported instead of attached and then stripped. |
 | `openai::tests::should_fail_instead_of_resending_without_an_image_the_task_requires` | 5 | A request that carries a required task-input image the endpoint refuses is not sent again text-only, on `chat` or `chat_stream`, with or without an optional one beside it; it fails with the reason leading the error. A request with only an optional one goes again without it, and that is recorded once for its task's report. A later request, whose required image the model has already answered, falls back and says in that message's text that the image is not in it. |
-
-## Agent progress and media boundaries
-
-| Scenario group | Retained Rust tests |
-|---|---|
-| User input and a completed assistant turn close the previous tool-image batch. `src/tool_media.rs` | `current_batch_only_does_not_resend_images_after_a_user_resume`<br>`completed_assistant_closes_current_batch_but_system_note_does_not` |
