@@ -238,3 +238,12 @@
 | `agent::loop_runner::tests::should_extend_real_mutations_only_to_absolute_cap_then_synthesize` | 1 | 连续真实写入可延长软 cap，但绝对 iteration cap 后第四个模型请求必须 tools-disabled 并产出最终 synthesis |
 | `agent::progress_budget::tests::should_extend_only_new_mutations_and_stop_at_absolute_budgets` | 5 | read/no-op/失败 mutation 不续期，重复与回滚指纹不重复计进展，fresh mutation 最多两次续期，absolute iteration/wall 不可延长 |
 | `agent::progress_budget::tests::should_grant_absolute_final_synthesis_once_without_tool_history` | 4 | 无工具历史时 absolute token/wall/iteration 仍仅获得一次最终 synthesis，shutdown/普通 activity timeout 不混入该通道 |
+
+## Receipt-driven peer dispatch
+
+| Scenario group | Retained Rust tests |
+|---|---|
+| Registered plugin results retain their handoff and admission checks. `src/plugins/tool_tests.rs` | `structured_plugin_result_is_delivered_only_in_the_bound_context` |
+| A result published between gather and wait remains visible. `src/tools/peer_gather.rs` | `result_published_between_gather_and_wait_is_delivered_immediately` |
+| Publication uses the assigned bounded handoff. `src/tools/peer_publish.rs` | `peer_publish_handoff_is_explicit_bounded_and_has_no_recipient_argument` |
+| Peer addressing remains unambiguous across name and slug. `src/tools/peer_send_input.rs` | `peer_name_and_slug_reach_the_same_target_and_conflicting_keys_are_rejected` |
