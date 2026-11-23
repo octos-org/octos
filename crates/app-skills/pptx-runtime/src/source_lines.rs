@@ -329,6 +329,10 @@ pub(crate) fn coverage(required: &[Value], review: &Value, independent: bool) ->
             match status {
                 "native" => {
                     ensure!(linked, "source line {key:?} has no linked editable text");
+                    ensure!(
+                        line["missing_objects"].as_array().is_none_or(Vec::is_empty),
+                        "source line {key:?} is missing native fragments"
+                    );
                     if !independent {
                         unresolved.push(key);
                     }

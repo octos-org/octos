@@ -43,7 +43,9 @@ fn per_page_plan(request: &Value) -> Result<Value> {
         request.get("reviewer_agent").is_none(),
         "assign a separate reviewer_session to each plan page"
     );
-    Ok(json!({"mode":"per_page","repair_gate":crate::repair_gate::VERSION,"fidelity_contract":crate::fidelity::CONTRACT}))
+    Ok(
+        json!({"mode":"per_page","repair_gate":crate::repair_gate::VERSION,"fidelity_contract":crate::fidelity::CONTRACT}),
+    )
 }
 
 pub fn plan(request: &Value, owner: &str) -> Result<Value> {
