@@ -230,3 +230,11 @@
 | `agent::loop_runner::tests::should_extend_real_mutations_only_to_absolute_cap_then_synthesize` | 1 | 连续真实写入可延长软 cap，但绝对 iteration cap 后第四个模型请求必须 tools-disabled 并产出最终 synthesis |
 | `agent::progress_budget::tests::should_extend_only_new_mutations_and_stop_at_absolute_budgets` | 5 | read/no-op/失败 mutation 不续期，重复与回滚指纹不重复计进展，fresh mutation 最多两次续期，absolute iteration/wall 不可延长 |
 | `agent::progress_budget::tests::should_grant_absolute_final_synthesis_once_without_tool_history` | 4 | 无工具历史时 absolute token/wall/iteration 仍仅获得一次最终 synthesis，shutdown/普通 activity timeout 不混入该通道 |
+
+## Agent progress and media boundaries
+
+| Scenario group | Retained Rust tests |
+|---|---|
+| Empty streaming chunks do not count as model progress. `src/agent/activity.rs` | `should_ignore_empty_chunks_for_stream_activity` |
+| Durable evidence distinguishes terminal handoff, stalled work and a genuine resumed repair. `src/agent/iteration_evidence_tests.rs` | `verified_blocker_ends_the_attempt_with_undelivered_outputs`<br>`a_blocked_attempt_cannot_replace_the_final_pass_or_omit_a_required_check`<br>`unchanged_completion_claims_reach_a_durable_handoff_without_counting_polls`<br>`durable_handoff_still_allows_deliberately_resumed_repair_tools`<br>`large_dependency_inventories_are_checked_on_restart_without_satisfying_delivery_paths` |
+| Timeout and budget exits retain real progress and distinguish empty heartbeats from tool output. `src/agent/loop_runner_tests.rs` | `should_preserve_failed_progress_when_conversation_activity_times_out`<br>`should_not_classify_model_text_as_a_runtime_timeout`<br>`should_keep_artifacts_usage_and_tool_rows_when_idle_budget_stops`<br>`should_record_only_nonempty_tool_bytes_as_stream_activity`<br>`should_timeout_empty_stream_heartbeats_without_losing_a_real_stall_guard`<br>`should_keep_a_slow_stream_of_real_tool_arguments_alive` |
