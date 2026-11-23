@@ -471,7 +471,9 @@ fn load_with_asset_scope(
         ensure!(spec.pages.len() == 1, "unknown page {id}");
     }
     for page in &mut spec.pages {
-        if asset_page.is_none_or(|id|id==page.id) {crate::source_lines::link(ctx,page)?;}
+        if asset_page.is_none_or(|id| id == page.id) {
+            crate::source_lines::link(ctx, page)?;
+        }
     }
     for binding in &sources {
         ctx.verify(binding)?;
