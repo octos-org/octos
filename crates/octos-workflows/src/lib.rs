@@ -8,5 +8,6 @@
 //! project_templates, …) resolves unchanged.
 
 pub mod plan_admission;
+pub mod activity;
 pub mod workflow_runtime;
 pub mod workflows;
