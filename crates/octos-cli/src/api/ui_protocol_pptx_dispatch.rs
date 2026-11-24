@@ -510,9 +510,7 @@ impl PublicationRouter {
     fn check_caller(&self) -> Result<()> {
         let workspace = &self.stage.workspace;
         ensure!(
-            super::session_workspace_root_for_profile(Some(&self.profile), &self.stage.master)
-                .as_ref()
-                == Some(workspace),
+            self.stage.master_has_staged_workspace(&self.profile),
             "supervisor workspace changed"
         );
         let current_stage =

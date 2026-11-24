@@ -20088,6 +20088,13 @@ impl PeerCheckpointHandoff {
             .then_some(binding)
     }
 
+    fn master_has_staged_workspace(&self, profile: &str) -> bool {
+        // session/open can retain the Windows verbatim prefix while peer/prepare
+        // records the DOS spelling. Both paths already passed admission checks.
+        session_workspace_root_for_profile(Some(profile), &self.master)
+            .is_some_and(|active| dunce::simplified(&active) == dunce::simplified(&self.workspace))
+    }
+
     fn publish(
         &self,
         orchestrator: &InProcessAgentOrchestrator,
@@ -20130,9 +20137,7 @@ impl PeerCheckpointHandoff {
             return Err("Publishing turn no longer owns the supervised peer".into());
         }
         let target = orchestrator.scoped_goal_key(&self.master);
-        if session_workspace_root_for_profile(Some(profile), &self.master).as_ref()
-            != Some(&self.workspace)
-        {
+        if !self.master_has_staged_workspace(profile) {
             return Err("Supervisor must open the staged workspace to receive this handoff".into());
         }
         let checkpoint = json!({"version":1, "session":session, "turn_id":turn, "message":message,

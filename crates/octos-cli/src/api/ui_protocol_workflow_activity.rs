@@ -150,9 +150,7 @@ impl PeerActivity {
         let workspace = &self.worker.workspace;
         if PeerCheckpointHandoff::capture(&root, profile, &peer, workspace).as_ref()
             != Some(&self.worker)
-            || super::session_workspace_root_for_profile(Some(profile), &self.worker.master)
-                .as_ref()
-                != Some(workspace)
+            || !self.worker.master_has_staged_workspace(profile)
             || peer_send_input_authorized(&root, &self.worker.slug, &self.worker.master.0).is_err()
         {
             return Ok(Observation::Superseded);

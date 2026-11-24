@@ -102,11 +102,13 @@ pub type PeerSendInputAnswerCallback = Arc<
     dyn Fn(PeerSendInputRequest) -> BoxFuture<'static, Option<PeerSendInputRefusal>> + Send + Sync,
 >;
 
+type PageBatchCallback = Arc<dyn Fn(&str) -> Result<Value, String> + Send + Sync>;
+
 /// `peer_send_input` tool. See the module docs for the cross-session channel.
 pub struct PeerSendInputTool {
     send_input: PeerSendInputCallback,
     assignment: bool,
-    page_batch: Option<Arc<dyn Fn(&str) -> Result<Value, String> + Send + Sync>>,
+    page_batch: Option<PageBatchCallback>,
     await_answer: Option<PeerSendInputAnswerCallback>,
 }
 

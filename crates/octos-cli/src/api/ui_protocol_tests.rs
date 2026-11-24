@@ -2520,6 +2520,7 @@ fn peer_checkpoint_handoff_rejects_stale_wire_owner_lifetime_workspace_and_app_p
     let root = tmp.path().join("peers");
     let workspace = tmp.path().join("work");
     std::fs::create_dir_all(&workspace).unwrap();
+    let workspace = dunce::canonicalize(workspace).unwrap();
     let owner = SessionKey::with_profile(profile, "local", "master");
     let peer = stage_peer_with_budget(
         &root,
@@ -2569,7 +2570,13 @@ fn peer_checkpoint_handoff_rejects_stale_wire_owner_lifetime_workspace_and_app_p
     }
     session_workspaces().set_resolved(profile, owner.clone(), tmp.path().join("other"), None);
     assert!(fire(&caller).is_err());
-    session_workspaces().set_resolved(profile, owner.clone(), workspace.clone(), None);
+    session_workspaces().set_resolved(
+        profile,
+        owner.clone(),
+        workspace.canonicalize().unwrap(),
+        None,
+    );
+    assert!(binding.master_has_staged_workspace(profile));
     std::fs::remove_file(dir.join("checkpoint-stage-id")).unwrap();
     assert_ne!(capture().unwrap().stage_id, binding.stage_id);
     assert!(fire(&caller).is_err());
