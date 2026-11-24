@@ -412,6 +412,20 @@ pub fn inspect(ctx: &Context, r: &Value) -> Result<Value> {
                 .clamp(top + 1., canvas[1]);
             rows.push(json!({"page":i+1,"page_id":p.map(|p|&p.id),"object_id":id,"shape_id":sh.id.0,"text":body.text(),"box":bounds,"rotation":xf.rot,"baseline":baseline_measurement,"region":t.and_then(|t|t.region.as_ref()),"context_viewport":[left/canvas[0],top/canvas[1],right/canvas[0],bottom/canvas[1]],"layout":{"content_width_pt":layout.content_width,"content_height_pt":layout.content_height,"lines":layout.lines.len(),"overflow":layout.overflow},"ink":ink,"findings":findings}));
             let row = rows.last_mut().expect("object was just pushed");
+            if t.is_some_and(|text| text.bullet.is_some())
+                || body.paragraphs.iter().any(|p| {
+                    matches!(
+                        p.props.bullet,
+                        Some(deckcraft_engine::model::text::Bullet::Char { .. })
+                    )
+                })
+            {
+                row["wrapped_lines"] = json!(layout.lines.iter().map(|line| {
+                    let text: String = body.paragraphs[line.para].text().chars()
+                        .skip(line.start).take(line.end - line.start).collect();
+                    json!({"text":text,"body_x_pt":line.caret_x.first(),"baseline_pt":line.baseline})
+                }).collect::<Vec<_>>());
+            }
             row["font_runs"] = json!(font_runs);
             row["declared_style"] = json!(declared_style);
             row["rendered_font_sizes_pt"] =

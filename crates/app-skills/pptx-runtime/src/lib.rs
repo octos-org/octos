@@ -3,6 +3,7 @@ use anyhow::Context as _;
 pub mod artwork_contact;
 mod assembly_evidence;
 pub mod authoring;
+mod bullet_list;
 pub mod check_feedback;
 pub mod comparison_review;
 pub mod composite_ink;

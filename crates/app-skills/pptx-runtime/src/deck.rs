@@ -74,7 +74,28 @@ pub fn text_shape(doc: &mut Presentation, spec: &Spec, t: &Text) -> Result<Shape
             "justify" => Align::Justify,
             _ => Align::Left,
         });
-        p.props.bullet = Some(Bullet::None);
+        p.props.bullet = Some(if let Some(bullet) = &t.bullet {
+            let indent = bullet.hanging_px * scale;
+            p.props.margin_left = Some(indent);
+            match bullet.marker_owner {
+                crate::bullet_list::MarkerOwner::Artwork => {
+                    p.props.indent = Some(0.);
+                    Bullet::None
+                }
+                crate::bullet_list::MarkerOwner::Paragraph => {
+                    // A full-em marker wider than its gutter pushes only the first line.
+                    if indent < s.size_pt {
+                        p.props.bullet_size = Some(indent / s.size_pt);
+                    }
+                    p.props.indent = Some(-indent);
+                    Bullet::Char {
+                        char: bullet.marker.to_string(),
+                    }
+                }
+            }
+        } else {
+            Bullet::None
+        });
         p.props.line_spacing = Some(Spacing::Pct(s.line_spacing));
         p.props.space_before = Some(Spacing::Pts(s.space_before_pt));
         p.props.space_after = Some(Spacing::Pts(s.space_after_pt));
@@ -308,6 +329,10 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     }
     if !ocr_placement.is_empty() {
         result["ocr_placement"] = json!(ocr_placement);
+    }
+    let bullets = crate::bullet_list::verify_export(&spec, &full_doc)?;
+    if !bullets.is_empty() {
+        result["native_bullets"] = json!(bullets);
     }
     if let Some(width) = render_width {
         result["renders"] = json!({"editable":render_to(ctx,&full_doc,&full,&out.join("rendered"),width)?,"blank":render_to(ctx,&blank_doc,&blank,&out.join("blank-rendered"),width)?});

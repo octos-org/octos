@@ -259,3 +259,157 @@ fn page_reference_inherits_missing_artwork_with_editable_text_excluded() {
     assert!(ctx.execute(req("bad")).is_err());
     assert!(!tmp.path().join("bad/editable.pptx").exists());
 }
+
+fn bullet_fixture(ctx: &Context) -> Value {
+    let mut spec = ctx.json("source.json").unwrap();
+    spec["styles"]["body"]["align"] = json!("left");
+    spec["pages"][0] = json!({
+        "id":"cards", "background":"art.png",
+        "copy":{"west-1":"Visible changes remain editable","west-3":"Next point","east-1":"另一栏继续"},
+        "texts":[],
+        "bullet_lists":[
+            {"style":"body", "right_px":335, "marker_owner":"paragraph", "bottom_px":210, "hanging_px":16, "rows":[
+                {"id":"west-2","text":"remain editable","box":[66,138,120,24]},
+                {"id":"west-1","text":"• Visible changes","box":[50,110,180,24]},
+                {"id":"west-3","marker":"▪","text":"Next point","box":[50,167,100,24]}
+            ]},
+            {"style":"body", "right_px":670, "bottom_px":180, "hanging_px":16, "rows":[
+                {"id":"east-1","text":"○ 另一栏","box":[360,110,80,24]},
+                {"id":"east-2","text":"继续","box":[376,138,50,24]}
+            ]}
+        ]
+    });
+    spec
+}
+
+#[test]
+fn wrapped_bullets_keep_all_occurrences_in_one_native_paragraph_per_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = fixture(temp.path());
+    ctx.write_json("bullets.json", &bullet_fixture(&ctx))
+        .unwrap();
+    ctx.execute(json!({"action":"build","spec":"bullets.json","output":"built"}))
+        .unwrap();
+    let check = ctx.json("built/cycle.json").unwrap();
+    assert_eq!(
+        check["native_bullets"],
+        json!([
+            {"page":"cards","marker_owner":"paragraph","id":"west-1","source_line_ids":["west-1","west-2"]},
+            {"page":"cards","marker_owner":"paragraph","id":"west-3","source_line_ids":["west-3"]},
+            {"page":"cards","marker_owner":"artwork","id":"east-1","source_line_ids":["east-1","east-2"]}
+        ])
+    );
+    let file = ctx.path("built/editable.pptx").unwrap();
+    let reopened = octos_pptx::deck::open(&ctx, &file).unwrap();
+    let items: Vec<_> = reopened.slides[0]
+        .shapes
+        .iter()
+        .filter_map(|s| s.text.as_ref())
+        .collect();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].paragraphs.len(), 1);
+    assert_eq!(items[0].text(), "Visible changes remain editable");
+    assert_eq!(items[2].text(), "另一栏继续");
+    assert!(matches!(
+        items[2].paragraphs[0].props.bullet,
+        Some(deckcraft_engine::model::text::Bullet::None)
+    ));
+    assert!(matches!(
+        items[0].paragraphs[0].props.bullet,
+        Some(deckcraft_engine::model::text::Bullet::Char { .. })
+    ));
+    // Repair operates on the resolved native item, retaining its source-row proof.
+    ctx.execute(
+        json!({"action":"patch","spec":"built/resolved-spec.json","output":"changed.json",
+        "edits":[{"page":"cards","id":"west-1","set":{"box":[50,110,180,54]}}]}),
+    )
+    .unwrap();
+    ctx.execute(json!({"action":"build","spec":"changed.json","output":"narrow"}))
+        .unwrap();
+    assert_eq!(
+        ctx.json("narrow/cycle.json").unwrap()["native_bullets"],
+        check["native_bullets"]
+    );
+    let read_lines = |version: &str| {
+        let report = format!("{version}/inspect.json");
+        ctx.execute(
+            json!({"action":"inspect","input":format!("{version}/editable.pptx"),"output":report}),
+        )
+        .unwrap();
+        let inspection = ctx.json(&report).unwrap();
+        inspection["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["object_id"] == "west-1")
+            .unwrap()["wrapped_lines"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let original = read_lines("built");
+    let narrower = read_lines("narrow");
+    assert_ne!(original[0]["text"], narrower[0]["text"]);
+    for lines in [&original, &narrower] {
+        let first_x = lines[0]["body_x_pt"].as_f64().unwrap();
+        for line in lines {
+            assert!((line["body_x_pt"].as_f64().unwrap() - first_x).abs() < 0.02);
+        }
+    }
+
+    let spec = bullet_fixture(&ctx);
+    let rows: Vec<_> = spec["pages"][0]["bullet_lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|list| list["rows"].as_array().unwrap())
+        .collect();
+    ctx.write_json(
+        "rows.json",
+        &json!({"source_sha256":ctx.binding("art.png").unwrap()["sha256"],
+        "canvas":[spec["canvas"]["width_px"],spec["canvas"]["height_px"]],"lines":rows}),
+    )
+    .unwrap();
+    ctx.execute(
+        json!({"action":"source_lines","page":"cards","design":"art.png","ocr":"rows.json"}),
+    )
+    .unwrap();
+    ctx.execute(json!({"action":"build","spec":"built/resolved-spec.json","output":"registered"}))
+        .unwrap();
+    let registered = ctx.json("registered/cycle.json").unwrap();
+    let receipts = registered["source_lines"].as_array().unwrap();
+    assert_eq!(receipts.len(), rows.len());
+    assert!(
+        receipts
+            .iter()
+            .all(|row| row["objects"].as_array().unwrap().len() == 1)
+    );
+    assert_eq!(registered["native_bullets"], check["native_bullets"]);
+}
+
+#[test]
+fn wrapped_bullets_refuse_ambiguous_geometry_changed_copy_and_reused_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = fixture(temp.path());
+    for (name, expected) in [
+        ("gap", "ambiguous continuation"),
+        ("column", "ambiguous continuation"),
+        ("copy", "disagrees with copy"),
+        ("duplicate", "repeated source line"),
+        ("marker", "starts without a bullet"),
+    ] {
+        let mut spec = bullet_fixture(&ctx);
+        let list = &mut spec["pages"][0]["bullet_lists"][0]["rows"];
+        match name {
+            "gap" => list[0]["box"][1] = json!(300),
+            "column" => list[0]["box"][0] = json!(220),
+            "copy" => list[0]["text"] = json!("other occurrence"),
+            "duplicate" => list[0]["id"] = json!("east-2"),
+            "marker" => list[1]["text"] = json!("Visible changes"),
+            _ => unreachable!(),
+        }
+        let path = ctx.write_json(format!("{name}.json"), &spec).unwrap();
+        let err = octos_pptx::spec::load(&ctx, &path, None).unwrap_err();
+        assert!(format!("{err:#}").contains(expected), "{name}: {err:#}");
+    }
+}

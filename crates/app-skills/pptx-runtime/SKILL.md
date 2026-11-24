@@ -30,6 +30,13 @@ source immutable. Reviewers submit their own judgment and actual evidence with
 [page verdict](references/page-verdict.md). The host uses its existing
 peer queue to route the fresh candidate to its independent reviewer.
 
+Use page `bullet_lists` for OCR-backed lists. One marker starts one native
+paragraph; its unmarked continuation rows share that paragraph and wrap at the
+list's right edge. For reconstruction the artwork owns each visible marker by default.
+The text box carries editable body copy. Check the blank and full renders
+for exactly one marker at each reference position. The build receipt binds every contributing source row to the
+reopened item. See the production skill's `references/native-builder.md`.
+
 Choose local text targets and same-role sizes from the artwork before fitting.
 `patch` merges partial `set.format` values by default and reports effective
 before/after formatting; use explicit `format_mode:"replace"` to reset overrides.
