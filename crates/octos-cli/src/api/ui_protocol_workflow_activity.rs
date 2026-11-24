@@ -66,20 +66,29 @@ pub(super) struct PeerActivity {
     heads: BTreeMap<PathBuf, Option<String>>,
 }
 
+pub(super) struct ExpectedReceipt<'a> {
+    pub phase: &'a str,
+    pub kind: &'a str,
+    pub admission: Admission,
+}
+
 impl PeerActivity {
     pub(super) fn bind(
         data_dir: &Path,
         worker: &PeerCheckpointHandoff,
         run: ActivityAttempt,
         stream: PathBuf,
-        phase: &str,
-        kind: &str,
-        admission: Admission,
+        receipt: ExpectedReceipt<'_>,
         plan: BTreeMap<PathBuf, Option<String>>,
         heads: BTreeMap<PathBuf, Option<String>>,
     ) -> Result<Self> {
-        let cursor = ReceiptCursor::at(&journal(data_dir, &stream)?, phase, kind, admission)
-            .ok_or_else(|| eyre!("workflow no longer awaits {phase}"))?;
+        let cursor = ReceiptCursor::at(
+            &journal(data_dir, &stream)?,
+            receipt.phase,
+            receipt.kind,
+            receipt.admission,
+        )
+        .ok_or_else(|| eyre!("workflow no longer awaits {}", receipt.phase))?;
         Ok(Self {
             worker: worker.clone(),
             label: run.operation.clone(),

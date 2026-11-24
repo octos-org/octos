@@ -4413,7 +4413,7 @@ fn run_pptx_table_dispatch(test_worker_exit: bool) {
     // Start a fresh supervisor ledger with an existing deck and only a repair assignment.
     let adopted = InProcessAgentOrchestrator::default();
     adopted
-        .configure_supervisor_store(&tmp.path().join("adopted"))
+        .configure_supervisor_store(tmp.path().join("adopted"))
         .unwrap();
     assert!(router.observe(&adopted, &maker, &publish, &mut again));
     assert_eq!(again["review_dispatch"]["status"], "coordinator_required");
@@ -4698,7 +4698,7 @@ fn workflow_activity_import_shards_recover_independently_across_restart() {
     session_workspaces().set_resolved(profile, owner.clone(), workspace.clone(), None);
     let open = || {
         let host = InProcessAgentOrchestrator::default();
-        host.configure_supervisor_store(&root.join("supervisor"))
+        host.configure_supervisor_store(root.join("supervisor"))
             .unwrap();
         host
     };
@@ -4742,20 +4742,24 @@ fn workflow_activity_import_shards_recover_independently_across_restart() {
                 max_resumes: 1,
             },
             stream,
-            "import",
-            "committed",
-            octos_workflows::activity::Admission::Awaited,
+            workflow_activity::ExpectedReceipt {
+                phase: "import",
+                kind: "committed",
+                admission: octos_workflows::activity::Admission::Awaited,
+            },
             Default::default(),
             Default::default(),
         )
         .unwrap();
         host.enqueue_peer_assignment(
-            "dataset-import",
-            &peer,
-            profile,
-            &stage.slug,
-            &operation,
-            "Import your assigned shard",
+            crate::autonomy::agent_orchestrator::PeerAssignment {
+                group: "dataset-import",
+                target: &peer,
+                profile,
+                slug: &stage.slug,
+                occurrence: &operation,
+                message: "Import your assigned shard",
+            },
             [],
             Some(serde_json::to_string(&contract).unwrap()),
             || Ok(()),
@@ -4889,12 +4893,14 @@ fn workflow_activity_ready_events_target_all_twenty_concurrent_sessions() {
                 start.wait();
                 for _ in 0..2 {
                     host.enqueue_peer_assignment(
-                        "index-partitions",
-                        peer,
-                        profile,
-                        "fixture",
-                        "reindex",
-                        "Index the assigned partition",
+                        crate::autonomy::agent_orchestrator::PeerAssignment {
+                            group: "index-partitions",
+                            target: peer,
+                            profile,
+                            slug: "fixture",
+                            occurrence: "reindex",
+                            message: "Index the assigned partition",
+                        },
                         [],
                         None,
                         || Ok(()),

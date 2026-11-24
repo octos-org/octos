@@ -374,6 +374,16 @@ pub(crate) enum PeerSendInputEnqueueOutcome {
     PersistFailed,
 }
 
+/// Identity and instruction admitted together for a native workflow peer.
+pub(crate) struct PeerAssignment<'a> {
+    pub group: &'a str,
+    pub target: &'a SessionKey,
+    pub profile: &'a str,
+    pub slug: &'a str,
+    pub occurrence: &'a str,
+    pub message: &'a str,
+}
+
 impl PeerSendInputEnqueueOutcome {
     /// The tool callback maps a real delivery status to its `Result`: a
     /// persist failure is an ERROR (do not ack success); a genuine retry of

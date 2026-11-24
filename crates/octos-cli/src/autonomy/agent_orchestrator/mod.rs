@@ -4838,27 +4838,28 @@ impl InProcessAgentOrchestrator {
     /// Native workflow adapters admit a scoped assignment once per stage and revision.
     pub(crate) fn enqueue_peer_assignment(
         &self,
-        group: &str,
-        target: &SessionKey,
-        profile: &str,
-        slug: &str,
-        occurrence: &str,
-        message: &str,
+        assignment: PeerAssignment<'_>,
         admission_metadata: impl IntoIterator<Item = (&'static str, String)>,
         activity: Option<String>,
         before_queue: impl FnOnce() -> std::io::Result<()>,
     ) -> PeerSendInputEnqueueOutcome {
         let mut request = MasterContinuationRequest::new(
-            group,
-            target.to_string(),
-            profile.to_owned(),
+            assignment.group,
+            assignment.target.to_string(),
+            assignment.profile.to_owned(),
             MasterContinuationReason::External(PEER_SEND_INPUT_EXTERNAL_KIND.to_owned()),
             SystemTime::now(),
         )
-        .with_metadata(PEER_SEND_INPUT_META_MESSAGE, message.to_owned())
-        .with_metadata(PEER_SEND_INPUT_META_SLUG, slug.to_owned())
-        .with_metadata(PEER_SEND_INPUT_META_OCCURRENCE, occurrence.to_owned())
-        .with_dedupe_key(peer_send_input_dedupe_key(target, occurrence));
+        .with_metadata(PEER_SEND_INPUT_META_MESSAGE, assignment.message.to_owned())
+        .with_metadata(PEER_SEND_INPUT_META_SLUG, assignment.slug.to_owned())
+        .with_metadata(
+            PEER_SEND_INPUT_META_OCCURRENCE,
+            assignment.occurrence.to_owned(),
+        )
+        .with_dedupe_key(peer_send_input_dedupe_key(
+            assignment.target,
+            assignment.occurrence,
+        ));
         for (key, value) in admission_metadata {
             request = request.with_metadata(key, value);
         }

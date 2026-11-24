@@ -335,7 +335,17 @@ impl AssignmentQueue<'_> {
         };
         serde_json::to_string(
             &PeerActivity::bind(
-                data_dir, stage, run, stream, &job.phase, kind, admission, plan, heads,
+                data_dir,
+                stage,
+                run,
+                stream,
+                super::workflow_activity::ExpectedReceipt {
+                    phase: &job.phase,
+                    kind,
+                    admission,
+                },
+                plan,
+                heads,
             )?
             .with_label(format!("page {} ({})", job.page, job.phase)),
         )
@@ -469,12 +479,14 @@ impl AssignmentQueue<'_> {
                 );
             }
             Ok(scheduler.enqueue_peer_assignment(
-                crate::autonomy::agent_orchestrator::PPTX_ASSIGNMENT_GROUP,
-                &peer,
-                profile,
-                &stage.slug,
-                &id,
-                &job.message,
+                crate::autonomy::agent_orchestrator::PeerAssignment {
+                    group: crate::autonomy::agent_orchestrator::PPTX_ASSIGNMENT_GROUP,
+                    target: &peer,
+                    profile,
+                    slug: &stage.slug,
+                    occurrence: &id,
+                    message: &job.message,
+                },
                 grants.iter().flat_map(|(pair, confirmation)| {
                     std::iter::once(("pptx_review_route", pair.clone())).chain(
                         confirmation

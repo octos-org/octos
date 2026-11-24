@@ -330,9 +330,11 @@ async fn exercise_handoff(activity_only: bool) {
                 max_resumes: 1,
             },
             stream,
-            "import",
-            "committed",
-            Admission::Awaited,
+            workflow_activity::ExpectedReceipt {
+                phase: "import",
+                kind: "committed",
+                admission: Admission::Awaited,
+            },
             Default::default(),
             Default::default(),
         )
@@ -340,12 +342,14 @@ async fn exercise_handoff(activity_only: bool) {
         let start = std::time::Instant::now();
         scheduler
             .enqueue_peer_assignment(
-                "import-e2e",
-                &maker,
-                MAIN_PROFILE_ID,
-                &worker.slug,
-                id,
-                "IMPORT_WORKER_RETURNS_WITHOUT_RECEIPT",
+                crate::autonomy::agent_orchestrator::PeerAssignment {
+                    group: "import-e2e",
+                    target: &maker,
+                    profile: MAIN_PROFILE_ID,
+                    slug: &worker.slug,
+                    occurrence: id,
+                    message: "IMPORT_WORKER_RETURNS_WITHOUT_RECEIPT",
+                },
                 [],
                 Some(serde_json::to_string(&contract).unwrap()),
                 || Ok(()),
