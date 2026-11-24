@@ -18,7 +18,7 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<String>) {
             assert!(
                 matches!(
                     path.extension().and_then(|s| s.to_str()),
-                    Some("md" | "py" | "txt" | "yaml")
+                    Some("md" | "py" | "txt" | "yaml" | "octoscript")
                 ),
                 "unexpected resource: {}",
                 path.display()

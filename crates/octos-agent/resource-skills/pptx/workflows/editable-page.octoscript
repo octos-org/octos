@@ -1,0 +1,22 @@
+use mod.tool
+use mod.std.assert
+let pass = "1"
+loop {
+    assert(tool.start("page.collect", pass).await() == "planned")
+    let execution = tool.start("page.execute", pass).await()
+    if execution == "ready" {
+        let verdict = tool.start("page.review", pass).await()
+        if verdict == "accepted" {
+            assert(tool.start("page.deliver", pass).await() == "delivered")
+            break
+        }
+        assert(verdict == "repair")
+    } else {
+        if execution == "runtime_error" {
+            tool.start("page.runtime_error", pass).await()
+            break
+        }
+        assert(execution == "repair")
+    }
+    pass = tool.start("page.dispatch_repair", pass).await()
+}

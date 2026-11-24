@@ -592,6 +592,7 @@ const APPUI_FEATURE_PROFILE_LOCAL_CREATE_REQUESTED_ID_V1: &str =
 /// with no sticky profile). Advertised alongside `profile.local_create.v1`;
 /// purely additive. Gates the onboarding "Make this your default brain?" prompt.
 const APPUI_FEATURE_PROFILE_LOCAL_CREATE_DEFAULT_V1: &str = "profile.local_create.default.v1";
+const APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1: &str = "peer.workflow_dispatch.v1";
 const APPUI_FEATURE_PERMISSION_PROFILE_V1: &str = "permission.profile.v1";
 const APPUI_FEATURE_RUNTIME_POLICY_STAMP_V1: &str = "runtime.policy_stamp.v1";
 const APPUI_FEATURE_CONTEXT_LIFECYCLE_V1: &str = "context.lifecycle.v1";
@@ -2789,6 +2790,16 @@ impl ConnectionUiFeatures {
             &mut capabilities.supported_features,
             APPUI_FEATURE_PERMISSION_PROFILE_V1,
         );
+        if capabilities
+            .supported_methods
+            .iter()
+            .any(|method| method == APPUI_METHOD_PEER_PREPARE)
+        {
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1,
+            );
+        }
         if self.voice_asr_admission_v1 {
             push_capability_feature(
                 &mut capabilities.supported_features,
@@ -16337,6 +16348,9 @@ async fn raw_snapshot_restore(
 
 #[derive(Debug, Deserialize)]
 struct RawPeerPrepareParams {
+    /// Host workflow that consumes the peer's completion receipts.
+    #[serde(default)]
+    workflow_run: Option<String>,
     #[serde(default)]
     inputs: Option<Value>,
     /// The durable task contract for the peer session.
@@ -16590,6 +16604,16 @@ async fn raw_peer_prepare(
             "declared inputs require an ordinary staged peer",
         ));
     }
+    if let Some(run) = params.workflow_run.as_deref() {
+        if run.is_empty()
+            || run.len() > 128
+            || !run
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(RpcError::invalid_params("invalid workflow_run identifier"));
+        }
+    }
     let brief = params.brief.trim();
     if brief.is_empty() {
         return Err(RpcError::invalid_params("brief is required"));
@@ -16691,29 +16715,41 @@ async fn raw_peer_prepare(
         }
     };
 
-    let input_scope =
-        if inputs.is_empty() {
-            None
-        } else {
-            let owner = params.session_id.as_ref().ok_or_else(|| {
-                RpcError::invalid_params("declared inputs require an open owning session")
-            })?;
-            let owner_root = session_workspace_root_for_state(state, owner).ok_or_else(|| {
-                RpcError::invalid_params("open the owning session before staging inputs")
-            })?;
-            let owner_root = dunce::canonicalize(owner_root)
-                .map_err(|_| RpcError::invalid_params("owning workspace is unavailable"))?;
-            if dunce::canonicalize(&workspace_root).ok().as_ref() != Some(&owner_root) {
-                return Err(RpcError::invalid_params(
-                    "stage inputs in the owning session's workspace",
-                ));
-            }
-            let runtime =
-                session_runtime_with_effective_permissions(state, owner, Some(&profile_id)).await?;
-            Some(runtime.agent.session_scope().cloned().ok_or_else(|| {
-                RpcError::invalid_params("owning session has no active input scope")
-            })?)
-        };
+    // Declared inputs and workflow result routing both act for an open owner,
+    // in that owner's own workspace.
+    let input_scope = if inputs.is_empty() && params.workflow_run.is_none() {
+        None
+    } else {
+        if params.memory_namespace.is_some() || params.resume {
+            return Err(RpcError::invalid_params(
+                "workflow_run requires an ordinary staged peer",
+            ));
+        }
+        let owner = params.session_id.as_ref().ok_or_else(|| {
+            RpcError::invalid_params(
+                "declared inputs and workflow_run require an open owning session",
+            )
+        })?;
+        let owner_root = session_workspace_root_for_state(state, owner).ok_or_else(|| {
+            RpcError::invalid_params("open the owning session before staging inputs or a workflow")
+        })?;
+        let owner_root = dunce::canonicalize(owner_root)
+            .map_err(|_| RpcError::invalid_params("owning workspace is unavailable"))?;
+        if dunce::canonicalize(&workspace_root).ok().as_ref() != Some(&owner_root) {
+            return Err(RpcError::invalid_params(
+                "stage inputs and workflow peers in the owning session's workspace",
+            ));
+        }
+        let runtime =
+            session_runtime_with_effective_permissions(state, owner, Some(&profile_id)).await?;
+        let scope = runtime.agent.session_scope().cloned();
+        if !inputs.is_empty() && scope.is_none() {
+            return Err(RpcError::invalid_params(
+                "owning session has no active input scope",
+            ));
+        }
+        scope
+    };
     let seed = params
         .title
         .as_deref()
@@ -16872,6 +16908,7 @@ async fn raw_peer_prepare(
         let member_host_binding = host_binding.clone();
         let member_inputs = inputs.clone();
         let member_scope = input_scope.clone();
+        let workflow_run = params.workflow_run.clone();
         let member = tokio::task::spawn_blocking(move || {
             crate::peers::stage_peer_with_inputs(
                 &member_peers_root,
@@ -16891,6 +16928,7 @@ async fn raw_peer_prepare(
                 member_host_binding.as_ref(),
                 &member_inputs,
                 member_scope,
+                workflow_run.as_deref(),
             )
         })
         .await
@@ -16926,7 +16964,7 @@ async fn raw_peer_prepare(
             &model_lane_keys,
         );
         let lane = read_peer_model_lane(&peers_root, &member.slug);
-        entries.push(json!({
+        let mut entry = json!({
             "slug": member.slug,
             "topic": member.topic,
             "brief_path": member.brief_path.to_string_lossy(),
@@ -16945,7 +16983,11 @@ async fn raw_peer_prepare(
             // Returned ONCE, at creation: the credential for every later
             // control call on this host-owned app peer.
             "host_token": minted_token.as_ref().map(|(token, _)| token.clone()),
-        }));
+        });
+        if let Some(run) = &params.workflow_run {
+            entry["workflow_run"] = json!(run);
+        }
+        entries.push(entry);
     }
 
     // Scalar fields mirror the FIRST peer (the n=1 shape older clients read);
@@ -20380,6 +20422,9 @@ fn peer_results_ready_note(peers_root: &Path, session_id: &SessionKey) -> Option
         let Some(dir) = staged_peer_dir(peers_root, &slug) else {
             continue;
         };
+        if peer_io::peer_regular_file_exists(&dir, "workflow-run") {
+            continue;
+        }
         // Stat-first (anchored mtime): no result file means nothing to
         // announce, skip before touching any other file.
         let Some(result_mtime) = peer_io::peer_file_mtime(&dir, "result.md")
@@ -20435,7 +20480,7 @@ fn peer_results_ready_note(peers_root: &Path, session_id: &SessionKey) -> Option
 }
 
 /// One peer of a master's fleet, as read off the blackboard by
-/// [`collect_owned_peer_results`]. A named struct rather than a tuple so the
+/// [`collect_synthesis_peer_results`]. A named struct rather than a tuple so the
 /// compiler enumerates every call site when a field is added.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct OwnedPeer {
@@ -20743,7 +20788,7 @@ fn reset_peer_fleet_synthesis_if_cleared(peers_root: &Path, master: &str) {
     }
     // Only a genuinely-read EMPTY owned set resets. `None` (scan error) or any
     // remaining owned peer leaves the marker in place.
-    if collect_owned_peer_results(peers_root, master).is_none_or(|owned| !owned.is_empty()) {
+    if collect_synthesis_peer_results(peers_root, master).is_none_or(|owned| !owned.is_empty()) {
         return;
     }
     remove_peer_fleet_synthesized_stamp(peers_root, master);
@@ -20903,7 +20948,7 @@ fn absorb_person_round_into_fleet_marks(peers_root: &Path, peer_dir: &Path, slug
     }
 }
 
-/// Enumerate every peer OWNED by `master` under `peers_root`, each paired with
+/// Enumerate every conversational peer owned by `master` under `peers_root`, each paired with
 /// whether it has a `result.md`. "Owned" = a REAL staged peer (non-symlink dir
 /// carrying `brief.md`, via [`staged_peer_dir`]) whose `originator` file equals
 /// `master`. CLOSED peers (retired via `peer_close`) are EXCLUDED — a retired
@@ -20915,7 +20960,7 @@ fn absorb_person_round_into_fleet_marks(peers_root: &Path, peer_dir: &Path, slug
 /// The caller MUST treat `None` as "can't determine this pass" and fail closed
 /// (never reset the marker, never fire), so a transient scan error is never
 /// mistaken for a cleared fleet.
-fn collect_owned_peer_results(peers_root: &Path, master: &str) -> Option<Vec<OwnedPeer>> {
+fn collect_synthesis_peer_results(peers_root: &Path, master: &str) -> Option<Vec<OwnedPeer>> {
     let read_dir = std::fs::read_dir(peers_root).ok()?;
     let mut owned = Vec::new();
     for entry in read_dir.flatten() {
@@ -20936,7 +20981,7 @@ fn collect_owned_peer_results(peers_root: &Path, master: &str) -> Option<Vec<Own
 /// `None` when it is not a live owned peer.
 ///
 /// Single definition of "owned", shared by the per-master scan
-/// ([`collect_owned_peer_results`]) and the boot-time all-fleets scan
+/// ([`collect_synthesis_peer_results`]) and the boot-time all-fleets scan
 /// ([`collect_peer_fleets_by_master`]) so the two can never disagree about
 /// which peers a fleet has — a divergence would let the boot sweep judge a
 /// fleet against a different membership than the turn-terminal edges do.
@@ -20945,7 +20990,9 @@ fn read_owned_peer_entry(peers_root: &Path, slug: String) -> Option<(String, Own
     // followed, and the `.synthesized-*` stamp files (not dirs) are skipped.
     let dir = staged_peer_dir(peers_root, &slug)?;
     // Retired peer: neither blocks nor keeps the fleet alive.
-    if peer_io::peer_regular_file_exists(&dir, "closed") {
+    if peer_io::peer_regular_file_exists(&dir, "closed")
+        || peer_io::peer_regular_file_exists(&dir, "workflow-run")
+    {
         return None;
     }
     // After the atomic owner-before-brief write in `stage_peer`, a visible
@@ -20977,7 +21024,7 @@ fn read_owned_peer_entry(peers_root: &Path, slug: String) -> Option<(String, Own
 
 /// Every live peer under `peers_root`, grouped by the master that staged it.
 ///
-/// The inverse of [`collect_owned_peer_results`], which needs the master up
+/// The inverse of [`collect_synthesis_peer_results`], which needs the master up
 /// front. The boot sweep (#2033) has no master to start from — nothing is
 /// terminating, there is no session in hand — so it discovers the fleets from
 /// the directory itself, in ONE scan rather than one scan per candidate master.
@@ -21147,7 +21194,7 @@ async fn evaluate_and_enqueue_fleet_synthesis(
     // this pass (no fire, no reset) rather than mistake an unreadable dir for a
     // cleared fleet.
     let orchestrator = default_agent_orchestrator();
-    let Some(owned) = collect_owned_peer_results(peers_root, master) else {
+    let Some(owned) = collect_synthesis_peer_results(peers_root, master) else {
         return;
     };
     // #2024: what this master has already written up, per peer. Read ONCE for
@@ -23009,18 +23056,20 @@ fn filter_capabilities_for_session_ingress(capabilities: &mut UiProtocolCapabili
     capabilities
         .supported_methods
         .retain(|method| session_ingress_callable_method(method));
-    filter_peer_prepare_inputs_capability(capabilities);
+    filter_peer_prepare_features(capabilities);
 }
 
-fn filter_peer_prepare_inputs_capability(capabilities: &mut UiProtocolCapabilities) {
+/// Features that qualify `peer/prepare` (declared inputs, workflow result
+/// routing) are advertised only where the connection can call it.
+fn filter_peer_prepare_features(capabilities: &mut UiProtocolCapabilities) {
     if !capabilities
         .supported_methods
         .iter()
         .any(|m| m == APPUI_METHOD_PEER_PREPARE)
     {
-        capabilities
-            .supported_features
-            .retain(|f| f != APPUI_FEATURE_PEER_PREPARE_INPUTS);
+        capabilities.supported_features.retain(|f| {
+            f != APPUI_FEATURE_PEER_PREPARE_INPUTS && f != APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1
+        });
     }
 }
 
@@ -23030,7 +23079,7 @@ fn filter_capabilities_for_host_managed_external(capabilities: &mut UiProtocolCa
     capabilities.supported_methods.retain(|method| {
         crate::api::host_managed::EXTERNAL_ALLOWED_METHODS.contains(&method.as_str())
     });
-    filter_peer_prepare_inputs_capability(capabilities);
+    filter_peer_prepare_features(capabilities);
     if !capabilities.supported_methods.iter().any(|method| {
         matches!(
             method.as_str(),
@@ -28191,7 +28240,7 @@ async fn peer_synthesis_was_consumed(
     {
         return false;
     }
-    let Some(owned) = collect_owned_peer_results(&root, &master.0) else {
+    let Some(owned) = collect_synthesis_peer_results(&root, &master.0) else {
         return false;
     };
     // Do not retire a wake if the fleet has expanded with unseen work. The

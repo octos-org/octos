@@ -3732,3 +3732,52 @@ async fn approval_scopes_revoke_removes_exactly_one_entry() {
         assert_eq!(bad["error"]["data"]["kind"], "invalid_params", "{pair:?}");
     }
 }
+
+#[test]
+fn workflow_peer_results_belong_only_to_the_workflow_across_live_and_boot_scans() {
+    let root = tempfile::tempdir().unwrap();
+    let peers = root.path();
+    let owner = SessionKey::new("local", "example");
+    let stage = |name: &str, workflow| {
+        crate::peers::stage_peer_with_inputs(
+            peers,
+            peers,
+            name,
+            Some(name),
+            Some(&owner.0),
+            "A task",
+            false,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+            workflow,
+        )
+        .unwrap();
+        std::fs::write(peers.join(name).join("result.md"), "finished").unwrap();
+    };
+    stage("page", Some("run-2"));
+    assert!(
+        collect_synthesis_peer_results(peers, &owner.0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(collect_peer_fleets_by_master(peers).unwrap().is_empty());
+    assert!(peer_results_ready_note(peers, &owner).is_none());
+
+    stage("chat", None);
+    let live = collect_synthesis_peer_results(peers, &owner.0).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].slug, "chat");
+    assert_eq!(
+        collect_peer_fleets_by_master(peers).unwrap()[&owner.0],
+        live
+    );
+    let note = peer_results_ready_note(peers, &owner).unwrap();
+    assert!(note.contains("chat"));
+    assert!(!note.contains("page"));
+    assert!(!peers.join("page/.notified").exists());
+    assert!(peers.join("page/result.md").is_file());
+}
