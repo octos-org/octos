@@ -1,6 +1,6 @@
 use mod.tool
 use mod.std.assert
-let pass = "1"
+let pass = tool.start("page.resume", "0").await()
 loop {
     assert(tool.start("page.collect", pass).await() == "planned")
     let execution = tool.start("page.execute", pass).await()

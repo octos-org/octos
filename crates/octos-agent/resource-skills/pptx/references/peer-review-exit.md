@@ -15,7 +15,7 @@ reviewer 首轮先看原始证据，再读制作者的解释，避免被“有�
 - **协调主会话**：保持简洁的目标、缺陷和验收上下文，只写协调记录，仲裁具体冲突与退出；不代改页稿、坐标或生图 prompt。
 - **独立评审 peer**：只读稿件，直接看原图、底图和当前实际渲染；只写评审产物，按稳定缺陷 ID 复核，不直接改制作源稿。
 - **制作 peer**：独占源稿及交付物写入，复用已安装的 skill、builder、字体和 renderer，决定具体修法并自查。模型沿用用户选择。旧 writer 实际停止后才交接；已有有效内容、底图和检查不重做。
-- **工作流派工**：检查宿主能力 `peer.workflow_dispatch.v1`。一次保存页清单、评审标准、返修和退出条件。可复用[单页 OctoScript 模板](../workflows/editable-page.octoscript)，为每个页面绑定 collect、execute、review、dispatch_repair、runtime_error 和 deliver 活动。各页按同一计划独立推进；活动携带稳定的运行 ID、阶段和输入摘要，用 `peer/prepare` 声明材料，按返回值打开 peer 并启动该轮。消费该轮真实结果，只把视觉退回交给该页的制作 peer。构建或渲染出错时保留候选和错误，由工作流处理。重连时读取已保存的计划、回执及文件摘要。模型请求计数应区分主会话与逐页制作和评审。
+- **工作流派工**：检查宿主能力 `peer.workflow_dispatch.v1`。一次保存页清单、评审标准、返修和退出条件。可复用[单页 OctoScript 模板](../workflows/editable-page.octoscript)，为每个页面绑定 resume、collect、execute、review、dispatch_repair、runtime_error 和 deliver 活动。resume 从已提交的返修派工回执恢复最近一次获准的版本；首次制作返回 1。各页按同一计划独立推进；活动携带稳定的运行 ID、阶段和输入摘要，用 `peer/prepare` 声明材料，按返回值打开 peer 并启动该轮。消费该轮真实结果，只把视觉退回交给该页的制作 peer。构建或渲染出错时保留候选和错误，由工作流处理。重连时读取已保存的计划、回执及文件摘要。模型请求计数应区分主会话与逐页制作和评审。
 - **交互派工**：Octos 用 `peer_handoff`，按部署版本的 schema 调用 `peer_list` / `peer_gather` / `peer_send_input`；保存真实 peer 和会话标识。其他宿主使用有独立上下文和持续生命周期的等价会话能力；能力缺失时说明缺口，不悄悄降级为自己制作自己验收。
 - **看图能力**：制作与评审会话都必须收到实际图片内容；协调者裁决视觉争议时也必须看对应原始证据。路径、OCR、制作方的文字结论不能替代直接看图。一次验证已知 PNG 传入即可，不每轮重做环境测试。
 - **退出能力**：Octos 按 [证据接入](continuation-evidence.md) 绑定整稿制作 peer 的真实 session，记录 policy 检查结果；首个完整检查周期后核验 runtime 已消费该证据。缺少接线不允许被描述成“有阈值保护”。若宿主不支持内核观察器，明确只有协调者执行退出约定，没有硬性内核保障。
