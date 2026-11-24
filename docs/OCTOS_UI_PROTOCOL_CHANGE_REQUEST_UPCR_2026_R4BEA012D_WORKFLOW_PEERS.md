@@ -16,3 +16,11 @@ fleet retain their own notification and synthesis behavior.
 The workflow client persists its plan and dispatch intent, verifies the
 returned run identifier, opens each staged session and starts the turn.
 It correlates results to page, stage and candidate before advancing.
+
+Rust workflow hosts can use
+[`PlanAdmission`](../crates/octos-workflows/src/plan_admission.rs) in a private
+directory per run. Acquire it before the first planner request, persist the
+occurrence, validate the returned plan and publish it while holding the guard.
+Release it before dispatching workers. On restart, reuse the admitted plan. A
+pending intent requires checking the original turn at the server before issuing
+a request with its stable turn ID.

@@ -11,6 +11,8 @@ octos-core = { workspace = true }
 octos-agent = { workspace = true }
 chrono = { workspace = true }
 eyre = { workspace = true }
+fs2 = { workspace = true }
+tempfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

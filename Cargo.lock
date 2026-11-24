@@ -6678,10 +6678,12 @@ version = "2.1.0"
 dependencies = [
  "chrono",
  "eyre",
+ "fs2",
  "octos-agent",
  "octos-core",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
