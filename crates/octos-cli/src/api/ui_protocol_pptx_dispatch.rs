@@ -1,6 +1,9 @@
 //! Deliver native page batches to already attached, shared-workspace peers.
 use super::{PeerCheckpointHandoff, peer_send_input_authorized, staged_peer_dir};
-use crate::{autonomy::agent_orchestrator::InProcessAgentOrchestrator, peers};
+use crate::autonomy::agent_orchestrator::{
+    InProcessAgentOrchestrator, PeerSendInputEnqueueOutcome,
+};
+use crate::peers;
 use eyre::{Result, ensure, eyre};
 use octos_core::SessionKey;
 use serde::Deserialize;
@@ -483,15 +486,16 @@ impl AssignmentQueue<'_> {
                 advance,
             ))
         })?;
-        match outcome
-            .into_callback_result(&stage.slug)
-            .map_err(|e| eyre!("{e}"))?
-        {
-            octos_agent::PeerSendInputDelivery::Queued => {
+        match outcome {
+            PeerSendInputEnqueueOutcome::Queued => {
                 peers::record_peer_brief(&stage_dir, &job.message);
                 Ok("queued")
             }
-            octos_agent::PeerSendInputDelivery::AlreadyQueued => Ok("already_dispatched"),
+            PeerSendInputEnqueueOutcome::Duplicate => Ok("already_dispatched"),
+            PeerSendInputEnqueueOutcome::PersistFailed => Err(eyre!(
+                "could not durably queue page assignment for peer '{}'",
+                stage.slug
+            )),
         }
     }
 }
