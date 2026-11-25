@@ -349,3 +349,6 @@ async fn exercise(phase: &str) {
     }
     server.abort();
 }
+
+#[path = "ui_protocol_skill_entry_tests.rs"]
+mod skill_entry;

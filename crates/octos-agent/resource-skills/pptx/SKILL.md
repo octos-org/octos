@@ -21,7 +21,7 @@ description: "制作或修改可编辑 PPTX，尤其适用于沿用既有插画�
 
 独立技术报告一经发布，交回原 reviewer 在原裁定上绑定。报告字段或路径写错只修登记；正在测量的同一问题只等现有 peer 回报。所有剩余页面均已登记受阻时，协调者写明未交付页和原因，关闭本任务已消费的监视器，并将已有目标置为 blocked。相同证据不再触发制作、仲裁或全稿复审。
 
-制作、重做或修复 PPTX 成品时，采用“协调主会话＋制作 peer＋独立评审 peer”，Rust 提供 QC 测量与证据校验；用户明确指定其他模式时以用户要求为准。启动前读 [peer 评审与退出](references/peer-review-exit.md)。支持 `peer.workflow_dispatch.v1` 的宿主先让主模型一次确认全稿的页面与验收计划，持久化后由工作流通过 `peer/prepare` 派工。每页有自己的制作与独立评审会话，及时消费回执并处理返修。交互路径使用 `peer_handoff`。两条路径都保存真实会话回执，并核对所需图像的送达；不能以同一模型自评、普通后台脚本或仅写了分工说明冒充 peer。既有两会话运行保留其真实记录，不为改变角色名称中途重启。
+制作、重做或修复 PPTX 成品时，采用“协调主会话＋制作 peer＋独立评审 peer”，Rust 提供 QC 测量与证据校验；用户明确指定其他模式时以用户要求为准。启动前读 [peer 评审与退出](references/peer-review-exit.md)。已有参考图转可编辑 PPTX 时，如果本轮 `pptx_tool` 的 schema 含 `workflow_start`，一次提交页面和目标文件，例如 `{"action":"workflow_start","workflow":{"pages":[{"id":"P3","reference":"P3.jpg","background":"P3-blank.png"}],"deliverable":"editable.pptx"}}`。文件名按用户工作区填写。宿主登记并打开每页的制作和独审 peer，投递首批工作，后续消费发布回执。返回 `status: admitted` 只表示已派工。只读解释或看已有页时不启动制作。缺少该能力的交互宿主沿用已有 peer 交接。两条路径都保存真实会话回执，并核对所需图像的送达；不能以同一模型自评、普通后台脚本或仅写了分工说明冒充 peer。既有两会话运行保留其真实记录，不为改变角色名称中途重启。
 
 整稿多页制作或重建，默认在共享设计约定冻结后采用**一页一个制作 peer**，同页返修继续交给原 owner，独立 reviewer 不制作页面。先列出全部页面、真实 session ID、独占路径和依赖；共享母版/样式只设一个 writer。名额有限时保留每页独立 owner、按宿主能力分批运行，不静默退回一个 peer 包多页；用户明确选择其他分工时从其要求。实际并发用运行区间证明，不能用分工表冒充。局部修改复用未改页的有效验收，不为此重开整稿。具体做法见 [independent pages](references/independent-pages.md)。
 

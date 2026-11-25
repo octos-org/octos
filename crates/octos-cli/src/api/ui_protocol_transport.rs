@@ -26,6 +26,8 @@ mod memory_requests;
 mod pptx_dispatch;
 #[path = "ui_protocol_session_turn_service.rs"]
 mod session_turn_service;
+#[path = "ui_protocol_skill_workflow.rs"]
+mod skill_workflow;
 #[path = "ui_protocol_turn_connection.rs"]
 mod turn_connection;
 #[path = "ui_protocol_persistence.rs"]
@@ -42049,6 +42051,68 @@ async fn run_standalone_turn(
     if session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id) {
         chat_workspace::confine_chat_tools(&mut tool_registry);
     }
+    let mut skill_entry_hint = None;
+    if !ws.is_external()
+        && session_runtime
+            .profile
+            .human_approval_rules
+            .as_ref()
+            .is_none_or(|rules| {
+                ["peer_handoff", "peer_send_input", "run_tool"]
+                    .iter()
+                    .all(|name| {
+                        rules.matching_rule(name).is_none_or(|rule| {
+                            rule.action == octos_agent::approval::ApprovalRuleAction::DefaultAllow
+                        })
+                    })
+            })
+        && [
+            "peer_handoff",
+            "peer_send_input",
+            "pptx_tool",
+            "run_tool",
+            "discover_tools",
+        ]
+        .iter()
+        .all(|name| {
+            tool_registry.is_tool_model_reachable(name)
+                && session_runtime.agent.profile().is_none_or(|p| {
+                    octos_agent::tools::ToolPermissions::from_profile(&p).is_tool_allowed(name)
+                })
+        })
+        && let Some(original) = tool_registry.get("pptx_tool").cloned()
+        && let Some(plugin) = original
+            .as_any()
+            .downcast_ref::<octos_agent::plugins::PluginTool>()
+        && plugin.plugin_name() == "pptx-runtime"
+        && session_id.profile_id() == Some(session_runtime.profile.profile_id.as_str())
+    {
+        let host = skill_workflow::Host {
+            state: state.clone(),
+            ledger: ledger.clone(),
+            contracts: contracts.clone(),
+            connection: ws.connection_id(),
+            features,
+            master: session_id.clone(),
+            profile: session_runtime.profile.profile_id.clone(),
+            data_dir: session_runtime.profile.data_dir.clone(),
+            workspace: session_runtime.workspace_root.clone(),
+        };
+        let native = original.clone();
+        let hint = "For a request to reconstruct existing slide images as an editable PowerPoint, the installed pptx skill has a host-managed entry. Call pptx_tool directly once with action=workflow_start and the complete ordered page list and output filename. Use the supplied workspace-relative filenames directly. The host checks that each input exists and is readable, so named files do not need a preliminary shell listing. The workflow creates makers and independent reviewers. Explanations and inspections use the ordinary read-only route.";
+        skill_entry_hint = Some(hint);
+        let hooked =
+            plugin.with_workflow_entry(hint, skill_workflow::schema(), move |args, ctx| {
+                let host = host.clone();
+                let native = native.clone();
+                async move { host.start(args, ctx, native).await }
+            });
+        let origin = tool_registry
+            .origin("pptx_tool")
+            .expect("registered plugin origin");
+        tool_registry.grant_direct_surface("pptx_tool");
+        tool_registry.register_with_origin(hooked, origin);
+    }
     let tool_registry = Arc::new(tool_registry);
 
     // C1 fix: `progress_tx` / `progress_dropped` are now created earlier
@@ -42124,6 +42188,10 @@ async fn run_standalone_turn(
     );
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
+    if let Some(hint) = skill_entry_hint {
+        stable_system_prompt.push_str("\n\n");
+        stable_system_prompt.push_str(hint);
+    }
 
     // Only the dedicated steer continuation consumes its sidecar receipt.
     // Keep this bookkeeping out of the stable system prompt/cache prefix.

@@ -2338,6 +2338,7 @@ impl Agent {
                             let mut iter_pending_approval: Option<
                                 crate::approval::PendingApprovalDraft,
                             > = None;
+                            let metadata_start = tool_structured_metadata.len();
                             let sanitized_response = match self
                                 .handle_tool_use(
                                     &response,
@@ -2430,6 +2431,26 @@ impl Agent {
                                     tool_results: tool_structured_metadata.clone(),
                                     synthesized_from_spawn_only: false,
                                     pending_approval: Some(draft),
+                                });
+                            }
+
+                            // A validated admission transfers the work to its runtime. End
+                            // only the planning turn; page QA and delivery stay pending.
+                            if let [call] = sanitized_response.tool_calls.as_slice()
+                                && iter_tool_success.iter().any(|(id,ok)| id == &call.id && *ok)
+                                && let Some((_, metadata)) = tool_structured_metadata[metadata_start..].iter().find(|(id,_)| id == &call.id)
+                                && let effective = self.effective_tool_call(call)
+                                && let Some(ack) = self.tools.get(&effective.name).and_then(|tool| tool.workflow_acknowledgement(&effective.arguments, metadata))
+                            {
+                                self.emit_cost_update(&turn, &response, attributed_cost);
+                                return Ok(ConversationResponse {
+                                    content: ack, reasoning_content: None,
+                                    provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
+                                    token_usage: turn.total_usage().clone(), estimated_spend_usd: turn.priced_spend(),
+                                    files_modified, files_to_send, streamed: false,
+                                    assistant_segments: turn_output_log.provenance.clone(),
+                                    messages: turn_output_log.messages.clone(), tool_results: tool_structured_metadata,
+                                    synthesized_from_spawn_only: false, pending_approval: None,
                                 });
                             }
 

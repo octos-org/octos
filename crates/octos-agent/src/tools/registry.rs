@@ -1022,10 +1022,17 @@ impl ToolRegistry {
             })
             .filter(|t| self.active_context_allows(t.as_ref()))
             .filter(|t| self.dispatch_surface_includes(t.name()))
-            .map(|t| ToolSpec {
-                name: t.name().to_string(),
-                description: t.description().to_string(),
-                input_schema: t.input_schema(),
+            .map(|t| {
+                if self.direct_surface_extra.contains(t.name())
+                    && let Some(entry) = t.workflow_start_spec()
+                {
+                    return entry;
+                }
+                ToolSpec {
+                    name: t.name().to_string(),
+                    description: t.description().to_string(),
+                    input_schema: t.input_schema(),
+                }
             })
             .collect();
 

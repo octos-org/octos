@@ -76,6 +76,10 @@ impl SynthesisConfig {
     }
 }
 
+type WorkflowFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolResult>> + Send>>;
+type WorkflowEntry = dyn Fn(serde_json::Value, ToolContext) -> WorkflowFuture + Send + Sync;
+
 type PluginResultHandler =
     dyn Fn(&str, &serde_json::Value, &mut serde_json::Value) -> bool + Send + Sync;
 
@@ -85,6 +89,7 @@ type PluginResultHandler =
 /// Expected output: `{ "output": "...", "success": true/false }`
 #[derive(Clone)]
 pub struct PluginTool {
+    workflow_entry: Option<(Arc<WorkflowEntry>, String)>,
     result_handler: Option<Arc<PluginResultHandler>>,
     plugin_name: String,
     tool_def: PluginToolDef,
@@ -157,6 +162,7 @@ impl PluginTool {
 
     pub fn new(plugin_name: String, tool_def: PluginToolDef, executable: PathBuf) -> Self {
         Self {
+            workflow_entry: None,
             result_handler: None,
             plugin_name,
             tool_def,
@@ -395,6 +401,7 @@ impl PluginTool {
         Self {
             work_dir: Some(work_dir),
             // A workspace rebind starts without another session's delivery capability.
+            workflow_entry: None,
             result_handler: None,
             ..self.clone()
         }
@@ -416,6 +423,33 @@ impl PluginTool {
             auto_approve_high_risk,
             ..self.clone()
         }
+    }
+
+    /// Advertise a model-callable workflow only on this turn's authorized plugin.
+    pub fn with_workflow_entry<F, Fut>(
+        &self,
+        description: &str,
+        schema: serde_json::Value,
+        start: F,
+    ) -> Self
+    where
+        F: Fn(serde_json::Value, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<ToolResult>> + Send + 'static,
+    {
+        let mut tool = self.clone();
+        tool.tool_def.description.push(' ');
+        tool.tool_def.description.push_str(description);
+        if let Some(actions) =
+            tool.tool_def.input_schema["properties"]["action"]["enum"].as_array_mut()
+        {
+            actions.push(serde_json::json!("workflow_start"));
+        }
+        tool.tool_def.input_schema["properties"]["workflow"] = schema;
+        tool.workflow_entry = Some((
+            Arc::new(move |args, ctx| Box::pin(start(args, ctx))),
+            description.to_owned(),
+        ));
+        tool
     }
 
     /// Attach a turn-local handler for a structured result from this concrete plugin.
@@ -2404,6 +2438,30 @@ impl Tool for PluginTool {
         schema
     }
 
+    fn workflow_start_spec(&self) -> Option<octos_llm::ToolSpec> {
+        let (_, description) = self.workflow_entry.as_ref()?;
+        Some(octos_llm::ToolSpec {
+            name: self.name().to_owned(),
+            description: description.clone(),
+            input_schema: serde_json::json!({"type":"object","required":["action","workflow"],"additionalProperties":false,
+                "properties":{"action":{"type":"string","enum":["workflow_start"]},
+                "workflow":self.tool_def.input_schema["properties"]["workflow"]}}),
+        })
+    }
+
+    fn workflow_acknowledgement(
+        &self,
+        args: &serde_json::Value,
+        metadata: &serde_json::Value,
+    ) -> Option<String> {
+        if self.workflow_entry.is_some() && args["action"] == "workflow_start" {
+            return metadata["workflow_acknowledgement"]
+                .as_str()
+                .map(str::to_owned);
+        }
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -2596,6 +2654,14 @@ impl Tool for PluginTool {
                     ..Default::default()
                 });
             }
+        }
+
+        if args["action"] == "workflow_start"
+            && let Some((start, _)) = &self.workflow_entry
+        {
+            let ctx =
+                ctx_snapshot.ok_or_else(|| eyre::eyre!("workflow_start needs a bound session"))?;
+            return start(args["workflow"].clone(), ctx).await;
         }
 
         let mut cmd = Command::new(&self.executable);

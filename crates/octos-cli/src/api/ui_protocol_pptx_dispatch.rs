@@ -523,6 +523,88 @@ pub(super) struct PublicationRouter {
 }
 
 impl PublicationRouter {
+    fn skill_run(&self) -> Result<Option<std::path::PathBuf>> {
+        let dir = staged_peer_dir(&self.root, &self.stage.slug)
+            .ok_or_else(|| eyre!("missing peer stage"))?;
+        let Some(run) = peers::peer_io::read_peer_control_file(&dir, "workflow-run", 128)? else {
+            return Ok(None);
+        };
+        let expected = super::skill_workflow::run_id(&self.stage.master, &self.stage.workspace)?;
+        if run.trim() != expected {
+            return Ok(None);
+        }
+        let host = self
+            .root
+            .parent()
+            .ok_or_else(|| eyre!("missing profile data"))?
+            .join("skill-workflows")
+            .join(expected);
+        Ok(host.join("intent.json").try_exists()?.then_some(host))
+    }
+
+    /// Bind the only assembly wake to the current signed page heads. Simultaneous
+    /// final verdicts and retries use the same persisted peer and occurrence.
+    fn ready_for_assembly(&self, host: &Path, queue: &AssignmentQueue<'_>) -> Result<Value> {
+        let mut heads = Vec::new();
+        for row in queue.plan["pages"]
+            .as_array()
+            .ok_or_else(|| eyre!("missing pages"))?
+        {
+            let (pair, _) = queue
+                .grants(row)
+                .ok_or_else(|| eyre!("missing page stages"))?;
+            let journal = required(
+                &self
+                    .root
+                    .parent()
+                    .ok_or_else(|| eyre!("missing profile data"))?
+                    .join("pptx-cover-workflow"),
+                &format!("{pair}.json"),
+            )?;
+            let journal: Value = serde_json::from_str(&journal)?;
+            let event = journal["events"].as_array().and_then(|e| e.last());
+            let signed = event.filter(|e| e["kind"] == "verdict" && e["outcome"] == "approved");
+            let Some(signed) = signed.filter(|_| journal["next"] == "complete") else {
+                return Ok(
+                    json!({"status":"complete","workflow_observed":true,"assembly_ready":false,"supervisor_notified":false}),
+                );
+            };
+            let bytes = head_bytes(queue.workspace, &row["review"])?
+                .ok_or_else(|| eyre!("missing verdict"))?;
+            let verdict: Value = serde_json::from_slice(&bytes)?;
+            let candidate = current_head(queue.workspace, &row["candidate"])?
+                .ok_or_else(|| eyre!("missing candidate"))?;
+            ensure!(
+                signed["id"] == revision_id("verdict", &digest(&bytes))
+                    && verdict["candidate_sha256"] == candidate,
+                "accepted page evidence was superseded"
+            );
+            heads.push(json!([row["id"], candidate, signed["id"]]));
+        }
+        let frozen = json!([queue.binding, heads]);
+        let key = digest(&serde_json::to_vec(&frozen)?);
+        let mut wake = octos_workflows::plan_admission::PlanAdmission::open(
+            &host.join("assembly").join(&key),
+            &key,
+            &frozen,
+        )?;
+        if wake.plan().is_none() {
+            wake.publish_plan(&json!({"stage":self.stage,"caller":self.caller,"turn":self.turn}))?;
+        }
+        let source = wake.plan().ok_or_else(|| eyre!("missing assembly wake"))?;
+        let stage: PeerCheckpointHandoff = serde_json::from_value(source["stage"].clone())?;
+        let caller: SessionKey = serde_json::from_value(source["caller"].clone())?;
+        let turn = source["turn"]
+            .as_str()
+            .ok_or_else(|| eyre!("missing publishing turn"))?;
+        let id = revision_id("assembly", &key);
+        stage.publish(queue.scheduler,&self.root,&caller,turn,
+            "All page workflows independently accepted their current candidates. Assemble and verify the requested PowerPoint with the frozen page plan.",&id).map_err(|e|eyre!(e))?;
+        Ok(
+            json!({"status":"complete","workflow_observed":true,"assembly_ready":true,"supervisor_notified":true}),
+        )
+    }
+
     fn check_caller(&self) -> Result<()> {
         let workspace = &self.stage.workspace;
         ensure!(
@@ -658,6 +740,11 @@ impl PublicationRouter {
             route: &route,
         };
         let status = queue.deliver_job(row, &job, Some(&stage))?;
+        if self.skill_run()?.is_some() {
+            return Ok(
+                json!({"status":status,"peer":reviewer_name,"workflow_observed":true,"supervisor_notified":false}),
+            );
+        }
         let notice =
             format!("Page {page} candidate {id} is queued for its assigned independent reviewer.");
         let supervisor =
@@ -895,6 +982,11 @@ impl PublicationRouter {
             ),
         };
         let status = queue.deliver_job(row, &job, Some(target))?;
+        if self.skill_run()?.is_some() {
+            return Ok(
+                json!({"status":status,"phase":phase,"peer":name,"workflow_observed":true,"supervisor_notified":false}),
+            );
+        }
         let notice = format!("Page {page}, verdict {id}: {phase} assignment recorded for {name}.");
         let notified = self
             .stage
@@ -990,6 +1082,9 @@ impl PublicationRouter {
             Some((&cid, None)),
         )?;
         ensure!(next == "complete", "workflow expected {next}");
+        if let Some(host) = self.skill_run()? {
+            return self.ready_for_assembly(&host, &queue);
+        }
         let note = format!(
             "OctoScript page workflow complete for {page}; independent native verdict {id}. Assemble and verify the requested delivery."
         );
@@ -1070,7 +1165,9 @@ impl PublicationRouter {
             result["next"] = json!(match receipt["status"].as_str() {
                 Some("superseded") =>
                     "A newer publication is current. Finish this obsolete assignment.",
-                Some("queued" | "already_dispatched") if receipt["supervisor_notified"] == true =>
+                Some("queued" | "already_dispatched")
+                    if receipt["workflow_observed"] == true
+                        || receipt["supervisor_notified"] == true =>
                     "Delivery recorded. Finish this assignment.",
                 _ =>
                     "Relay the verdict_id and receipt to the coordinator with peer_publish. It can reconcile the native page batch.",
@@ -1100,7 +1197,7 @@ impl PublicationRouter {
             "A newer candidate is current. Finish this obsolete assignment without relaying it."
         } else if receipt["status"] == "coordinator_required" {
             "Relay the bound candidate_id with peer_publish so the supervisor can reconcile this page."
-        } else if receipt["supervisor_notified"] == false {
+        } else if receipt["workflow_observed"] != true && receipt["supervisor_notified"] == false {
             "Reviewer delivery is recorded. Relay only the supervisor checkpoint with peer_publish(handoff_id=candidate_id), then finish."
         } else {
             "The host handled this revision. Finish this maker assignment."

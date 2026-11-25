@@ -127,6 +127,7 @@ impl Context {
             "page_progress" => page_assembly::progress::reconcile(self, &request),
             "page_assemble" => page_assembly::assemble(self, &request),
             "source_copy_review" => source_copy_review::review(self, &request),
+            "page_workflow_prepare" => page_assignments::start(self, &request),
             "page_assignments" => page_assignments::prepare(self, &request),
             "page_dispatch" => page_dispatch::check(self, &request),
             "page_publish" if request["refresh_render_only"] == true => page_render_refresh::refresh(self, &request),

@@ -448,3 +448,33 @@ fn two_slide_slices_keep_selected_text_pictures_and_chart_data_after_reuse() {
         }
     }
 }
+
+#[test]
+fn starting_a_skill_workflow_reuses_the_same_roster_and_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ctx = fixture(temp.path());
+    ctx.continuation_owner = Some("session:master".into());
+    let rows: Vec<_> = ["P3", "P17"].iter().map(|id| json!({
+        "id":id, "maker_session":format!("maker-{id}"), "reviewer_session":format!("reviewer-{id}"),
+        "candidate":format!("pages/{id}/candidate.json"), "review":format!("pages/{id}/review.json")
+    })).collect();
+    let mut input = json!({"action":"page_workflow_prepare","task_id":"test-deck",
+        "deliverables":["editable.pptx"],"stagnant_attempts":2,
+        "page_plan":{"schema_version":2,"coordinator_session":"session:master","rubric":{"fidelity":100},"pages":rows}});
+    let first = ctx.execute(input.clone()).unwrap();
+    let again = ctx.execute(input.clone()).unwrap();
+    assert_eq!(first["peer_send_input"], again["peer_send_input"]);
+    assert_eq!(first["assignments"], 2);
+    // Simulate a stop between publishing the pending snapshot and arming the observer.
+    let control = temp.path().join(".octos");
+    std::fs::remove_file(control.join("continuation.json")).unwrap();
+    std::fs::remove_file(control.join("pptx-verification-plan.json")).unwrap();
+    let resumed = ctx.execute(input.clone()).unwrap();
+    assert_eq!(resumed["peer_send_input"], first["peer_send_input"]);
+    // A divergent snapshot cannot be adopted as part of the same start.
+    std::fs::remove_file(control.join("continuation.json")).unwrap();
+    std::fs::write(control.join("iteration-evidence.json"), b"{}").unwrap();
+    assert!(ctx.execute(input.clone()).is_err());
+    input["page_plan"]["pages"][0]["maker_session"] = json!("someone-else");
+    assert!(ctx.execute(input).is_err());
+}
