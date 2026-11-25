@@ -491,10 +491,14 @@ pub fn render(ctx: &Context, r: &Value) -> Result<Value> {
     let input = json!({"path":src.strip_prefix(&ctx.root)?.to_string_lossy(),"sha256":crate::fs::digest(&bytes)});
     let doc = open_bytes(&src, &bytes)?;
     drop(bytes);
-    ensure!(
-        doc.slides.len() <= 1 || !crate::review_routes::per_page(ctx)?,
-        "per_page renders the individual candidate before compilation"
-    );
+    if doc.slides.len() > 1 && crate::review_routes::per_page(ctx)? {
+        let name = r["assembly"].as_str().context("per_page renders individual candidates before compilation; for an optional final deck render supply its native assembly receipt in assembly")?;
+        let receipt = crate::page_assembly::verified_receipt(ctx, &ctx.binding(name)?)?;
+        ensure!(
+            receipt["output"] == input,
+            "final render input differs from approved assembly output"
+        );
+    }
     let receipt = ctx.path(out.join("render.json"))?;
     if !receipt.exists() {
         return render_bound(ctx, &doc, input, &out, w);

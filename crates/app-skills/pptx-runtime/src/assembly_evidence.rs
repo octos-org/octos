@@ -46,10 +46,19 @@ pub(crate) fn independent(ctx: &Context, policy: &Value, reviewer: &str) -> Resu
     );
     page_gate::independent(&plan, &Value::Null, reviewer)?;
     let route = review_routes::load_plan(ctx)?;
-    ensure!(
-        route["mode"] != "per_page",
-        "per_page final review belongs to the independent page reviewers before compilation"
-    );
+    if route["mode"] == "per_page" {
+        ensure!(
+            plan["pages"]
+                .as_array()
+                .context("missing planned pages")?
+                .iter()
+                .any(
+                    |page| page["reviewer_session"].as_str().map(page_gate::identity)
+                        == Some(page_gate::identity(reviewer))
+                ),
+            "choose an independent reviewer from the frozen page roster for optional final inspection"
+        );
+    }
     if route["mode"] == "independent_visual" {
         ensure!(
             page_gate::identity(string(&route, "reviewer_agent")?) == page_gate::identity(reviewer),
@@ -541,7 +550,13 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
         page_gate::identity(owner) == page_gate::identity(string(&policy, "owner_agent")?),
         "only the continuation coordinator may record assembly evidence"
     );
-    let review = if review_routes::per_page(ctx)? {
+    let review = if review_routes::per_page(ctx)? && r.get("review").is_none() {
+        let key =
+            json!({"task_id":policy["task_id"],"assembly":ctx.binding(string(r,"assembly")?)?});
+        ensure!(
+            !review_head_path(ctx, &key)?.exists(),
+            "an independent whole-deck verdict exists; supply its current review binding"
+        );
         page_reviews(ctx, r)?
     } else {
         deck_review(ctx, &policy, r)?

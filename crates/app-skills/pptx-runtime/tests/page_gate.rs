@@ -1808,11 +1808,58 @@ fn run_twenty_pages(per_page: bool) {
             .is_err()
         );
         assert!(!root.join("renders/render.json").exists());
+        let mut render_request = json!({"action":"render","input":"complete.pptx","width":96,
+            "output":"renders","assembly":result["receipt"]["path"]});
+        std::fs::copy(root.join("complete.pptx"), root.join("other.pptx")).unwrap();
+        render_request["input"] = json!("other.pptx");
+        assert!(ctx.execute(render_request.clone()).is_err());
+        render_request["input"] = json!("complete.pptx");
+        let rendered = ctx.execute(render_request).unwrap();
+        for i in 0..20 {
+            assert_eq!(
+                rendered["pages"][i]["sha256"],
+                result["pages"][i]["render"]["sha256"]
+            );
+        }
+        let template = json!({"action":"assembly_review_submit","assembly":result["receipt"]["path"],
+            "render_receipt":"renders/render.json","template_output":"final-notes.json"});
+        let mut reviewer = Context::new(root).unwrap();
+        for unauthorized in ["outer", "maker-2", "unassigned"] {
+            reviewer.continuation_owner = Some(unauthorized.into());
+            assert!(reviewer.execute(template.clone()).is_err());
+        }
+        reviewer.continuation_owner = Some("reviewer-4".into());
+        reviewer.execute(template).unwrap();
+        let mut notes = ctx.json("final-notes.json").unwrap();
+        for page in notes["pages"].as_object_mut().unwrap().values_mut() {
+            for domain in page.as_object_mut().unwrap().values_mut() {
+                *domain = json!({"status":"pass","basis":"Compared the fixture's final and signed render and native slide."});
+            }
+        }
+        ctx.replace_json("final-notes.json", &notes).unwrap();
+        ctx.write_new(
+            "final-report.md",
+            b"All twenty native fixtures and rendered pages compared.",
+        )
+        .unwrap();
+        let signed = reviewer.execute(json!({"action":"assembly_review_submit",
+            "assembly":result["receipt"]["path"],"render_receipt":"renders/render.json",
+            "observations":"final-notes.json","report":"final-report.md","output":"whole-verdict.json"})).unwrap();
+        let summary = ctx.execute(json!({"action":"evidence_assembled","review":signed["review"]["path"],"qa":"qa.json"})).unwrap();
+        assert_eq!(summary["all_checks_pass"], true);
+        assert!(
+            ctx.execute(collect.clone()).is_err(),
+            "a final verdict cannot be omitted"
+        );
         let changed = ctx.path("slide-3-verdict.json").unwrap();
         std::fs::write(changed, b"{}").unwrap();
         assert!(
             ctx.execute(collect).is_err(),
             "delivery cannot reuse a stale page verdict"
+        );
+        assert!(
+            ctx.execute(json!({"action":"evidence_assembled","review":signed["review"]["path"],"qa":"qa.json"})).is_err(),
+            "a signed final review also requires current independently accepted page inputs"
         );
         return;
     }
