@@ -4453,6 +4453,12 @@ fn run_pptx_table_dispatch(test_worker_exit: bool) {
 
 #[test]
 fn pptx_repair_events_route_signed_findings_without_a_coordinator_turn() {
+    for worker_return_recorded in [false, true] {
+        exercise_pptx_repair_events(worker_return_recorded);
+    }
+}
+
+fn exercise_pptx_repair_events(worker_return_recorded: bool) {
     use sha2::{Digest, Sha256};
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("deck");
@@ -4603,7 +4609,95 @@ fn pptx_repair_events_route_signed_findings_without_a_coordinator_turn() {
     assert_eq!(first["peer"], maker.caller.0);
     assert_eq!(first["supervisor_notified"], true);
     assert_eq!(drain(&scheduler, &maker.caller), 1);
+
+    // P10: the review worker deposits a validated rejection and exits without
+    // sending a message or invoking the router. Restore the host at that cut.
+    let run = skill_workflow::run_id(&owner, &workspace).unwrap();
+    let admission = temp.path().join("skill-workflows").join(&run);
+    std::fs::create_dir_all(&admission).unwrap();
+    std::fs::write(admission.join("intent.json"), "{}").unwrap();
+    std::fs::write(peers.join(&reviewer.stage.slug).join("workflow-run"), run).unwrap();
+    drain(&scheduler, &owner);
+    let review_job = batch("review", &reviewer.caller, &candidate, &native["review"]);
+    assert_eq!(
+        pptx_dispatch::deliver(&scheduler, &workspace, &peers, profile, &owner, &review_job)
+            .unwrap()["failed"],
+        0
+    );
+    let [work]: [_; 1] = scheduler
+        .drain_ready_continuations_for_session(
+            &reviewer.caller,
+            profile,
+            MasterContinuationRuntimeState::idle().with_workflow_activities(),
+            1,
+        )
+        .try_into()
+        .unwrap();
+    let activity = workflow_activity::PeerActivity::from_item(&work)
+        .unwrap()
+        .unwrap();
     let manual = reject("visible", "clipped");
+    assert_eq!(drain(&scheduler, &arbiter.caller), 0);
+    let leaf = format!(
+        "page_review_submit-{}.json",
+        manual["review"]["sha256"].as_str().unwrap()
+    );
+    let private = reviewer.receipts_dir();
+    std::fs::create_dir_all(&private).unwrap();
+    let attestation = json!({"action":"page_review_submit","owner":reviewer.caller,"plan":plan,
+        "route":{"path":".octos/pptx-verification-plan.json","sha256":hash(&std::fs::read(controls.join("pptx-verification-plan.json")).unwrap())},
+        "result":{"accepted":false,"review":manual["review"],"repair_event":manual}});
+    // An identical envelope supplied only in the workspace is not authority.
+    put(&leaf, &attestation);
+    reviewer
+        .replay_output(
+            &scheduler,
+            "page_review_submit",
+            manual["review"]["sha256"].as_str().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(drain(&scheduler, &arbiter.caller), 0);
+    std::fs::write(
+        private.join(leaf),
+        serde_json::to_vec(&attestation).unwrap(),
+    )
+    .unwrap();
+    if worker_return_recorded {
+        activity
+            .record_exit(
+                &work,
+                &scheduler,
+                &workflow_activity::WorkerReturn {
+                    exit: octos_workflows::activity::WorkerExit::Returned,
+                    turn_id: "returned-review".into(),
+                },
+            )
+            .unwrap();
+        scheduler.mark_continuation_completed(&work, None);
+    }
+    drop(scheduler);
+    let scheduler = InProcessAgentOrchestrator::default();
+    scheduler.configure_supervisor_store(&store).unwrap();
+    let [returned]: [_; 1] = scheduler
+        .drain_ready_continuations_for_session(
+            &reviewer.caller,
+            profile,
+            MasterContinuationRuntimeState::idle().with_workflow_activities(),
+            1,
+        )
+        .try_into()
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            activity
+                .preflight(temp.path(), &returned, &scheduler)
+                .unwrap(),
+            Some("workflow_receipt_accepted")
+        );
+    }
+    scheduler.mark_continuation_completed(&returned, None);
+    assert_eq!(drain(&scheduler, &arbiter.caller), 1);
+    assert_eq!(drain(&scheduler, &owner), 0);
     let mut premature = manual.clone();
     premature["phase"] = json!("repair");
     assert_eq!(
@@ -4616,6 +4710,7 @@ fn pptx_repair_events_route_signed_findings_without_a_coordinator_turn() {
     );
     assert_eq!(drain(&scheduler, &maker.caller), 0);
     let first = observe(&scheduler, &reviewer, review_action, &manual);
+    assert_eq!(first["status"], "already_dispatched");
     assert_eq!(first["peer"], arbiter.caller.0, "{first}");
     let id = batch("arbitrate", &arbiter.caller, &candidate, &manual["review"]);
     assert_eq!(
@@ -4623,7 +4718,7 @@ fn pptx_repair_events_route_signed_findings_without_a_coordinator_turn() {
             [0]["status"],
         "already_dispatched"
     );
-    assert_eq!(drain(&scheduler, &arbiter.caller), 1);
+    assert_eq!(drain(&scheduler, &arbiter.caller), 0);
     let confirmed = confirm(&manual, "confirm");
     assert_eq!(
         observe(&scheduler, &reviewer, decision_action, &confirmed)["status"],

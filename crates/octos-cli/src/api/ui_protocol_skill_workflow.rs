@@ -37,6 +37,59 @@ pub(super) fn schema() -> Value {
     }})
 }
 
+pub(super) fn confine_page_tools(registry: &mut octos_agent::ToolRegistry) {
+    let has_pptx = registry.is_tool_model_reachable("pptx_tool")
+        && registry
+            .get("pptx_tool")
+            .and_then(|t| {
+                t.as_any()
+                    .downcast_ref::<octos_agent::plugins::PluginTool>()
+            })
+            .is_some_and(|t| t.plugin_name() == "pptx-runtime");
+    let allowed: Vec<_> = [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "glob",
+        "grep",
+    ]
+    .into_iter()
+    .filter(|name| registry.is_builtin_name(name) && registry.is_tool_model_reachable(name))
+    .collect();
+    registry.retain(|name| (name == "pptx_tool" && has_pptx) || allowed.contains(&name));
+    if has_pptx {
+        registry.grant_direct_surface("pptx_tool");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn page_peer_can_submit_directly_but_cannot_launch_processes() {
+    use octos_agent::{ToolRegistry, plugins::PluginTool, tools::ToolOrigin};
+    let temp = tempfile::tempdir().unwrap();
+    let mut tools = ToolRegistry::with_builtins(temp.path());
+    let def = serde_json::from_value(json!({"name":"pptx_tool","description":"PPTX operations"}))
+        .unwrap();
+    let plugin = PluginTool::new("pptx-runtime".into(), def, temp.path().join("pptx-runtime"));
+    tools.register_with_origin(plugin, ToolOrigin::Plugin);
+    assert!(tools.get("exec_command").is_some());
+    confine_page_tools(&mut tools);
+    assert!(tools.is_tool_visible("pptx_tool"));
+    assert!(tools.is_tool_visible("read_file"));
+    for name in [
+        "exec_command",
+        "shell",
+        "bash",
+        "run_tool",
+        "spawn",
+        "peer_send_input",
+        "peer_publish",
+    ] {
+        assert!(tools.get(name).is_none(), "{name}");
+    }
+}
+
 fn relative(s: &str) -> bool {
     !s.is_empty()
         && !s.contains(['\\', ':'])

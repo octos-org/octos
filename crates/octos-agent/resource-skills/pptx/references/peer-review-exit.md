@@ -61,7 +61,7 @@ reviewer。有效验收页不为填满并发而重开。`page_dispatch` 只检�
 
 ## 每轮修复与复核
 
-首次可读整稿/选定范围的 `cycle` 就交回 `peer_review_handoff`，包括确切源稿、实际渲染和当前未知项；不要先自修到“满意”才首次交回。首发前 Maker 只核对构建/文件/页数；完整逐对象 review_pack/验收模板由 Reviewer 独占。Maker 修复时看所需局部，修后复查改动与邻居，不与 Reviewer 重复完整逐对象审查。`notification_sent:false` 表示构建工具未通知；Octos 制作者用 `peer_publish` 发布确切产物路径，协调者 `peer_gather` 读取后用 `peer_send_input` 派发。制作/评审 peer 没有主会话专用的 `peer_send_input`，不要用 subagent 的 `send_input` 代替。评审主会话可直接查看共享工作区的首稿，不必等待最终交付。后续按原因批量修复，不要求每个候选都另起一个 peer。此约定不是内核强制的首轮通知。
+首次可读整稿/选定范围的 `cycle` 就交回 `peer_review_handoff`，包括确切源稿、实际渲染和当前未知项；不要先自修到“满意”才首次交回。首发前 Maker 只核对构建/文件/页数；完整逐对象 review_pack/验收模板由 Reviewer 独占。Maker 修复时看所需局部，修后复查改动与邻居，不与 Reviewer 重复完整逐对象审查。宿主以 `workflow_start` 派工时，制作员、审阅员和仲裁员通过原生 `pptx_tool` 提交本轮产物或裁决后即可结束。Rust 宿主根据回执派下一位，`notification_sent:false` 不能单独作为重新派工的依据。手工协调模式下，制作者用 `peer_publish` 发布确切产物路径，协调者 `peer_gather` 读取后用 `peer_send_input` 派发。制作/评审 peer 没有主会话专用的 `peer_send_input`，不要用 subagent 的 `send_input` 代替。评审主会话可直接查看共享工作区的首稿，不必等待最终交付。后续按原因批量修复，不要求每个候选都另起一个 peer。此约定不是内核强制的首轮通知。
 
 1. 制作者批量处理一组同原因缺陷，复用公共工具；不要每挪一个字就重跑整稿。每个已完成的“改稿—渲染—检查”周期都记录证据，不能只把最后交回评审者的次数当作总修复次数。相同输入的轮询或重复记录不计新周期。
 2. 交回确切 PPTX、对应实际渲染、改动范围和未解决项。评审者先看全页，再看有上下文的局部图；复用未改页面的有效证据，最终整稿再扫一遍。

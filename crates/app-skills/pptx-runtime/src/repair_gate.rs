@@ -265,12 +265,22 @@ pub(crate) fn followup(
     if stage == "review" && decision.is_none() {
         return Ok(None);
     }
-    Ok(Some(
+    Ok(Some(transition(row, review, binding, stage, decision)?))
+}
+
+fn transition(
+    row: &Value,
+    review: &Value,
+    binding: &Value,
+    stage: &str,
+    decision: Option<Value>,
+) -> Result<Value> {
+    Ok(
         json!({"kind":"page_repair_transition","page":row["id"],"phase":stage,
         "candidate":review["candidate"],"review":binding,
         "candidate_id":page_verdict::token("candidate",&review["candidate"])?,
         "verdict_id":page_verdict::token("verdict",binding)?, "decision":decision}),
-    ))
+    )
 }
 
 /// A revised score or a new optimistic-concurrency token is not new evidence.
@@ -335,12 +345,38 @@ pub(crate) fn decide(ctx: &Context, request: &Value) -> Result<Value> {
         &decision,
     )?;
     let path = receipt_path(&binding)?;
-    if ctx.path(&path)?.try_exists()? {
+    let exists = ctx.path(&path)?.try_exists()?;
+    if exists {
         ensure!(
             ctx.json(&path)? == decision,
             "decision already recorded; refer the current verdict back to its reviewer"
         );
-    } else {
+    }
+    if ctx.workflow_receipts_dir.is_some() {
+        let digest = if exists {
+            crate::fs::sha_file(&ctx.path(&path)?)?
+        } else {
+            crate::fs::digest(&serde_json::to_vec_pretty(&decision)?)
+        };
+        let stage = if decision["decision"] == "confirm" {
+            "repair"
+        } else {
+            "review"
+        };
+        let event = transition(
+            row,
+            &review,
+            &binding,
+            stage,
+            Some(json!({"path":path,"sha256":digest})),
+        )?;
+        ctx.prepare_workflow_receipt(
+            "page_repair_decide",
+            &digest,
+            &json!({"repair_event":event}),
+        )?;
+    }
+    if !exists {
         ctx.write_json(&path, &decision)?;
     }
     let event = followup(ctx, &plan, row, &review, &binding)?

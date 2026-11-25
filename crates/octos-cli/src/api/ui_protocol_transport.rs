@@ -40257,6 +40257,7 @@ async fn run_standalone_turn(
         .media
         .iter()
         .any(|file_ref| octos_bus::media::is_audio(&file_ref.path));
+    let mut managed_pptx_peer = false;
     let mut tool_registry = session_runtime.tools.snapshot_excluding(&[]);
     tool_registry.set_active_context(normalize_tool_context(params.tool_context.as_deref()));
     // Stamp the per-turn snapshot with this session's key so
@@ -41601,6 +41602,20 @@ async fn run_standalone_turn(
                 )
             }));
             if let Some(binding) = handoff {
+                let router = pptx_dispatch::PublicationRouter {
+                    root: root.clone(),
+                    profile: profile.clone(),
+                    caller: caller.clone(),
+                    stage: binding.clone(),
+                    turn: turn.clone(),
+                };
+                managed_pptx_peer = match router.skill_run() {
+                    Ok(run) => run.is_some(),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read peer workflow ownership");
+                        true // Keep process-launching tools closed on a control-store error.
+                    }
+                };
                 if let Some(plugin) = tool_registry
                     .get("pptx_tool")
                     .and_then(|t| {
@@ -41609,16 +41624,13 @@ async fn run_standalone_turn(
                     })
                     .filter(|t| t.plugin_name() == "pptx-runtime")
                 {
-                    let router = pptx_dispatch::PublicationRouter {
-                        root: root.clone(),
-                        profile: profile.clone(),
-                        caller: caller.clone(),
-                        stage: binding.clone(),
-                        turn: turn.clone(),
-                    };
-                    let hooked = plugin.with_result_handler(move |owner, args, result| {
+                    let receipts = router.receipts_dir();
+                    let mut hooked = plugin.with_result_handler(move |owner, args, result| {
                         router.observe(default_agent_orchestrator(), owner, args, result)
                     });
+                    if managed_pptx_peer {
+                        hooked = hooked.with_workflow_receipts_dir(receipts);
+                    }
                     let origin = tool_registry
                         .origin("pptx_tool")
                         .expect("registered plugin origin");
@@ -42039,7 +42051,14 @@ async fn run_standalone_turn(
         chat_workspace::confine_chat_tools(&mut tool_registry);
     }
     let mut skill_entry_hint = None;
-    if !ws.is_external()
+    if managed_pptx_peer {
+        skill_workflow::confine_page_tools(&mut tool_registry);
+        skill_entry_hint = Some(
+            "Submit your page work with the native pptx_tool. The host receives the result and runs the next workflow step.",
+        );
+    }
+    if !managed_pptx_peer
+        && !ws.is_external()
         && session_runtime
             .profile
             .human_approval_rules

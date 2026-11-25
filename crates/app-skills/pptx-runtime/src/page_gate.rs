@@ -494,6 +494,17 @@ pub fn publish(ctx: &Context, request: &Value) -> Result<Value> {
     if !destination.exists() {
         crate::editable_copy::remember_publication(ctx, row, page)?;
     }
+    if ctx.workflow_receipts_dir.is_some() {
+        let sha = if unchanged {
+            crate::fs::sha_file(&destination)?
+        } else {
+            crate::fs::digest(&serde_json::to_vec_pretty(&candidate)?)
+        };
+        let bound = json!({"path":row["candidate"],"sha256":sha});
+        let cid = crate::page_verdict::token("candidate", &bound)?;
+        ctx.prepare_workflow_receipt("page_publish", &sha, &json!({"candidate":bound,
+            "candidate_id":cid,"handoff":{"page_id":id,"maker_session":maker,"candidate_id":cid,"candidate":bound}}))?;
+    }
     if !unchanged {
         ctx.replace_json(&destination, &candidate)?;
     }

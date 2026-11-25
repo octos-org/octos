@@ -91,6 +91,7 @@ type PluginResultHandler =
 pub struct PluginTool {
     workflow_entry: Option<(Arc<WorkflowEntry>, String)>,
     result_handler: Option<Arc<PluginResultHandler>>,
+    workflow_receipts_dir: Option<PathBuf>,
     plugin_name: String,
     tool_def: PluginToolDef,
     executable: PathBuf,
@@ -164,6 +165,7 @@ impl PluginTool {
         Self {
             workflow_entry: None,
             result_handler: None,
+            workflow_receipts_dir: None,
             plugin_name,
             tool_def,
             executable,
@@ -403,6 +405,7 @@ impl PluginTool {
             // A workspace rebind starts without another session's delivery capability.
             workflow_entry: None,
             result_handler: None,
+            workflow_receipts_dir: None,
             ..self.clone()
         }
     }
@@ -450,6 +453,12 @@ impl PluginTool {
             description.to_owned(),
         ));
         tool
+    }
+
+    /// Bind a trusted native plugin's write-ahead receipts to this peer lifetime.
+    pub fn with_workflow_receipts_dir(mut self, directory: PathBuf) -> Self {
+        self.workflow_receipts_dir = Some(directory);
+        self
     }
 
     /// Attach a turn-local handler for a structured result from this concrete plugin.
@@ -2614,6 +2623,11 @@ impl Tool for PluginTool {
         // Evidence ownership belongs to this execution loop. A profile/plugin
         // environment cannot impersonate another conversation or native worker.
         cmd.env_remove("OCTOS_CONTINUATION_OWNER");
+        // Only a host-bound workflow plugin gets a private receipt destination.
+        cmd.env_remove("OCTOS_WORKFLOW_RECEIPTS_DIR");
+        if let Some(directory) = &self.workflow_receipts_dir {
+            cmd.env("OCTOS_WORKFLOW_RECEIPTS_DIR", directory);
+        }
         if self
             .tool_def
             .env

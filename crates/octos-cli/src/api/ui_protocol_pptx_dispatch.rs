@@ -347,7 +347,34 @@ impl AssignmentQueue<'_> {
                 plan,
                 heads,
             )?
-            .with_label(format!("page {} ({})", job.page, job.phase)),
+            .with_label(format!("page {} ({})", job.page, job.phase))
+            .with_page_output(match job.phase.as_str() {
+                "make" | "repair" => (
+                    "page_publish",
+                    row["candidate"]
+                        .as_str()
+                        .ok_or_else(|| eyre!("missing candidate path"))?
+                        .into(),
+                ),
+                "review" => (
+                    "page_review_submit",
+                    row["review"]
+                        .as_str()
+                        .ok_or_else(|| eyre!("missing verdict path"))?
+                        .into(),
+                ),
+                "arbitrate" => (
+                    "page_repair_decide",
+                    format!(
+                        ".octos/page-repair-decisions/{}.json",
+                        job.review_sha256
+                            .as_ref()
+                            .ok_or_else(|| eyre!("missing verdict digest"))?
+                    )
+                    .into(),
+                ),
+                _ => unreachable!(),
+            }),
         )
         .map_err(Into::into)
     }
@@ -523,7 +550,71 @@ pub(super) struct PublicationRouter {
 }
 
 impl PublicationRouter {
-    fn skill_run(&self) -> Result<Option<std::path::PathBuf>> {
+    pub(super) fn receipts_dir(&self) -> std::path::PathBuf {
+        self.root
+            .join(&self.stage.slug)
+            .join(self.stage.stage_id.to_string())
+            .join("workflow-receipts")
+    }
+
+    /// Replay only an attestation written by this bound native plugin before its
+    /// output became current. Peer prose and workspace files cannot issue work.
+    pub(super) fn replay_output(
+        &self,
+        scheduler: &InProcessAgentOrchestrator,
+        action: &str,
+        hash: &str,
+    ) -> Result<()> {
+        let leaf = format!("{action}-{hash}.json");
+        let Some(raw) = head_bytes(&self.receipts_dir(), &json!(leaf))? else {
+            return Ok(());
+        };
+        let envelope: Value = serde_json::from_slice(&raw)?;
+        ensure!(
+            envelope["action"] == action
+                && envelope["owner"].as_str().map(identity) == Some(&self.caller.0),
+            "invalid workflow submission owner"
+        );
+        for (key, path) in [
+            ("plan", ".octos/pptx-page-plan.json"),
+            ("route", ".octos/pptx-verification-plan.json"),
+        ] {
+            if envelope[key]["path"] != path
+                || current_head(&self.stage.workspace, &json!(path))?.as_deref()
+                    != envelope[key]["sha256"].as_str()
+            {
+                return Ok(());
+            }
+        }
+        let result = &envelope["result"];
+        let recorded_hash = match action {
+            "page_publish" => &result["candidate"]["sha256"],
+            "page_review_submit" => &result["review"]["sha256"],
+            "page_repair_decide" => &result["repair_event"]["decision"]["sha256"],
+            _ => return Err(eyre!("unknown workflow publication")),
+        };
+        ensure!(
+            recorded_hash.as_str() == Some(hash),
+            "workflow receipt differs from committed output"
+        );
+        match action {
+            "page_publish" => {
+                self.enqueue(scheduler, result)?;
+            }
+            "page_review_submit" if result["accepted"] == true => {
+                self.accept_cover(scheduler, result)?;
+            }
+            "page_review_submit" | "page_repair_decide"
+                if result["repair_event"]["kind"] == "page_repair_transition" =>
+            {
+                self.dispatch_repair_event(scheduler, action, &result["repair_event"])?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn skill_run(&self) -> Result<Option<std::path::PathBuf>> {
         let dir = staged_peer_dir(&self.root, &self.stage.slug)
             .ok_or_else(|| eyre!("missing peer stage"))?;
         let Some(run) = peers::peer_io::read_peer_control_file(&dir, "workflow-run", 128)? else {
@@ -1169,6 +1260,8 @@ impl PublicationRouter {
                     if receipt["workflow_observed"] == true
                         || receipt["supervisor_notified"] == true =>
                     "Delivery recorded. Finish this assignment.",
+                _ if self.skill_run().is_ok_and(|run| run.is_some()) =>
+                    "Finish this assignment. The host will reconcile the submitted receipt.",
                 _ =>
                     "Relay the verdict_id and receipt to the coordinator with peer_publish. It can reconcile the native page batch.",
             });
@@ -1195,6 +1288,10 @@ impl PublicationRouter {
         );
         let next = if receipt["status"] == "superseded" {
             "A newer candidate is current. Finish this obsolete assignment without relaying it."
+        } else if receipt["status"] == "coordinator_required"
+            && self.skill_run().is_ok_and(|run| run.is_some())
+        {
+            "Finish this assignment. The host will reconcile the submitted receipt."
         } else if receipt["status"] == "coordinator_required" {
             "Relay the bound candidate_id with peer_publish so the supervisor can reconcile this page."
         } else if receipt["workflow_observed"] != true && receipt["supervisor_notified"] == false {

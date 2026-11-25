@@ -62,6 +62,7 @@ pub const ENGINE_REV: &str = "a812160f5bb3575d6a9db4ce7db5264b080f5ce9";
 pub struct Context {
     pub root: PathBuf,
     pub continuation_owner: Option<String>,
+    pub workflow_receipts_dir: Option<PathBuf>,
 }
 impl Context {
     pub fn new(root: &Path) -> Result<Self> {
@@ -70,6 +71,7 @@ impl Context {
         Ok(Self {
             root,
             continuation_owner: None,
+            workflow_receipts_dir: None,
         })
     }
     pub fn execute(&self, request: Value) -> Result<Value> {

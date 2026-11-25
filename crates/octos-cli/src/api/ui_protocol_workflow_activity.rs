@@ -64,6 +64,8 @@ pub(super) struct PeerActivity {
     cursor: ReceiptCursor,
     plan: BTreeMap<PathBuf, Option<String>>,
     heads: BTreeMap<PathBuf, Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page_output: Option<(String, PathBuf)>,
 }
 
 pub(super) struct ExpectedReceipt<'a> {
@@ -97,12 +99,55 @@ impl PeerActivity {
             cursor,
             plan,
             heads,
+            page_output: None,
         })
     }
 
     pub(super) fn with_label(mut self, label: String) -> Self {
         self.label = label;
         self
+    }
+
+    pub(super) fn with_page_output(mut self, (action, path): (&str, PathBuf)) -> Self {
+        self.page_output = Some((action.to_owned(), path));
+        self
+    }
+
+    fn observe_output(
+        &self,
+        data_dir: &Path,
+        item: &QueuedMasterContinuation,
+        scheduler: &InProcessAgentOrchestrator,
+        turn: &str,
+    ) -> Result<Observation> {
+        let observed = self.observe(data_dir, item)?;
+        let Some((action, path)) = &self.page_output else {
+            return Ok(observed);
+        };
+        if observed == Observation::Superseded {
+            return Ok(observed);
+        }
+        let workspace = &self.worker.workspace;
+        let Some(output) = hash(workspace, path)? else {
+            return Ok(observed);
+        };
+        if self.heads.get(path).and_then(Option::as_ref) == Some(&output) {
+            return Ok(observed);
+        }
+        for (other, expected) in &self.heads {
+            if other != path && &hash(workspace, other)? != expected {
+                return Ok(observed);
+            }
+        }
+        let router = super::pptx_dispatch::PublicationRouter {
+            root: data_dir.join("peers"),
+            profile: item.profile_id.as_str().into(),
+            caller: SessionKey(item.session_id.as_str().into()),
+            stage: self.worker.clone(),
+            turn: turn.into(),
+        };
+        router.replay_output(scheduler, action, &output)?;
+        self.observe(data_dir, item)
     }
 
     pub(super) fn from_item(item: &QueuedMasterContinuation) -> Result<Option<Self>> {
@@ -210,7 +255,7 @@ impl PeerActivity {
         ) {
             return Ok(Some("workflow_worker_exit_durable"));
         }
-        let observed = self.observe(data_dir, item)?;
+        let observed = self.observe_output(data_dir, item, scheduler, &self.run.operation)?;
         if observed == Observation::Pending {
             return Ok(None);
         }
@@ -236,7 +281,7 @@ impl PeerActivity {
             data_dir,
             item,
             scheduler,
-            self.observe(data_dir, item)?,
+            self.observe_output(data_dir, item, scheduler, &returned.turn_id)?,
             returned.exit,
             Some(&returned.turn_id),
         )

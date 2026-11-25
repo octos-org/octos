@@ -1917,6 +1917,8 @@ fn regional_measurements_use_one_pair_of_originals_without_creating_probe_images
 fn verified_repair_requires_a_reproduced_failure_of_the_published_page() {
     let tmp = tempfile::tempdir().unwrap();
     let mut ctx = Context::new(tmp.path()).unwrap();
+    let mailbox = tempfile::tempdir().unwrap();
+    ctx.workflow_receipts_dir = Some(mailbox.path().to_owned());
     image::RgbImage::from_pixel(640, 360, image::Rgb([255, 255, 255]))
         .save(tmp.path().join("paper.png"))
         .unwrap();
@@ -1969,6 +1971,22 @@ fn verified_repair_requires_a_reproduced_failure_of_the_published_page() {
     assert!(!tmp.path().join("review.json").exists());
     rejected["verdict"]["open_required_findings"] = json!([{"id":"both-years","kind":"requirement","rule":"years","impact":"Second year extends beyond the edge"}]);
     let referred = ctx.execute(rejected.clone()).unwrap();
+    let digest = referred["review"]["sha256"].as_str().unwrap();
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(
+            mailbox
+                .path()
+                .join(format!("page_review_submit-{digest}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded["owner"], "reviewer");
+    assert_eq!(recorded["result"]["repair_event"], referred["repair_event"]);
+    assert_eq!(
+        recorded["result"]["review"],
+        ctx.binding("review.json").unwrap()
+    );
     assert_eq!(gate(&ctx)["pages"][0]["confirmation_peer"], "other");
     rejected["replaces_verdict_id"] = referred["verdict_id"].clone();
     rejected["verdict"]["open_required_findings"] =
