@@ -249,11 +249,15 @@ pub(crate) fn followup(
     review: &Value,
     binding: &Value,
 ) -> Result<Option<Value>> {
-    if review["repair_gate"] != VERSION
-        || review["accepted"] != false
-        || page_verdict::disposition(review).is_some()
-    {
+    if review["repair_gate"] != VERSION || review["accepted"] != false {
         return Ok(None);
+    }
+    if page_verdict::disposition(review).is_some() {
+        return if reviewer_followup(review) {
+            Ok(Some(transition(row, review, binding, "review", None)?))
+        } else {
+            Ok(None)
+        };
     }
     let stage = phase(ctx, plan, row, review, binding)?;
     let path = receipt_path(binding)?;
@@ -266,6 +270,12 @@ pub(crate) fn followup(
         return Ok(None);
     }
     Ok(Some(transition(row, review, binding, stage, decision)?))
+}
+
+fn reviewer_followup(review: &Value) -> bool {
+    page_verdict::disposition(review)
+        .is_some_and(|d| d["owner"] == "reviewer" && d.get("blocked_report").is_none())
+        && findings(review).next().is_none()
 }
 
 fn transition(
@@ -290,6 +300,16 @@ pub(crate) fn validate_revision(
     prior: &Value,
     revised: &Value,
 ) -> Result<()> {
+    if prior["repair_gate"] == VERSION
+        && revised["repair_gate"] == VERSION
+        && prior["candidate"] == revised["candidate"]
+        && reviewer_followup(prior)
+        && reviewer_followup(revised)
+    {
+        bail!(
+            "whole-page review is already assigned for this candidate; submit its independent verdict or document a specific blocker"
+        );
+    }
     if prior["repair_gate"] == VERSION
         && revised["repair_gate"] == VERSION
         && page_verdict::disposition(revised).is_none()

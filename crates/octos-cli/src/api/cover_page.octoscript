@@ -8,6 +8,9 @@ loop {
     if verdict == "approved" {
         break
     }
+    if verdict == "review_requested" {
+        continue
+    }
     if verdict == "manual" {
         let decision = tool.start("page.arbitrate", "current_verdict").await()
         if decision == "dispute" {

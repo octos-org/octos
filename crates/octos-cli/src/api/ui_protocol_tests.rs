@@ -4757,6 +4757,45 @@ fn exercise_pptx_repair_events(worker_return_recorded: bool) {
     );
     assert_eq!(drain(&restored, &maker.caller), 0);
     assert_eq!(drain(&restored, &reviewer.caller), 1);
+    // An assigned reviewer finished the local repair check with no open findings.
+    // The current receipt must wake that same reviewer exactly once for signoff.
+    let pending = json!({"kind":"page-review-v1","page_id":"p1","accepted":false,
+        "repair_gate":"verified-findings-v1","reviewer_session":reviewer.caller.0,
+        "candidate":candidate,"candidate_sha256":candidate["sha256"],
+        "critical_defects":[],"open_required_findings":[],
+        "disposition":{"owner":"reviewer","reason":"Last finding verified","resume_when":"Compare the full page"}});
+    let review = put("verdict.json", &pending);
+    put(
+        &format!(
+            ".octos/page-verdicts/{}.json",
+            review["sha256"].as_str().unwrap()
+        ),
+        &pending,
+    );
+    let referral = json!({"kind":"page_repair_transition","page":"p1","phase":"review",
+        "candidate":candidate,"candidate_id":token("candidate",&candidate),"review":review,
+        "verdict_id":token("verdict",&review),"decision":null});
+    assert_eq!(
+        observe(&restored, &maker, review_action, &referral)["status"],
+        "coordinator_required"
+    );
+    let mut wrong_phase = referral.clone();
+    wrong_phase["phase"] = json!("repair");
+    assert_eq!(
+        observe(&restored, &reviewer, review_action, &wrong_phase)["status"],
+        "coordinator_required"
+    );
+    assert_eq!(
+        observe(&restored, &reviewer, review_action, &referral)["status"],
+        "queued"
+    );
+    assert_eq!(
+        observe(&restored, &reviewer, review_action, &referral)["status"],
+        "already_dispatched"
+    );
+    assert_eq!(drain(&restored, &reviewer.caller), 1);
+    assert_eq!(drain(&restored, &maker.caller), 0);
+    assert_eq!(drain(&restored, &arbiter.caller), 0);
     let replacement = stage_peer("replacement");
     route["arbiter_agent"] = json!(replacement.caller.0);
     put(".octos/pptx-verification-plan.json", &route);

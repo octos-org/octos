@@ -941,6 +941,12 @@ impl PublicationRouter {
         }
         let verdict: Value = serde_json::from_slice(&bytes)?;
         let id = revision_id("verdict", &review);
+        let reviewer_followup = action == "page_review_submit"
+            && verdict["disposition"]["owner"] == "reviewer"
+            && verdict["disposition"].get("blocked_report").is_none()
+            && ["critical_defects", "open_required_findings"]
+                .iter()
+                .all(|key| verdict[*key].as_array().is_some_and(Vec::is_empty));
         ensure!(
             event["candidate_id"] == revision_id("candidate", &candidate)
                 && event["verdict_id"] == id
@@ -948,7 +954,7 @@ impl PublicationRouter {
                 && verdict["page_id"] == page
                 && verdict["repair_gate"] == route["repair_gate"]
                 && verdict["accepted"] == false
-                && verdict["disposition"].is_null()
+                && (verdict["disposition"].is_null() || reviewer_followup)
                 && verdict["candidate"] == event["candidate"]
                 && verdict["reviewer_session"].as_str().map(identity)
                     == Some(identity(reviewer_name))
@@ -991,7 +997,7 @@ impl PublicationRouter {
             .flatten()
             .peekable();
         ensure!(
-            findings.peek().is_some(),
+            reviewer_followup || findings.peek().is_some(),
             "rejection has no required findings"
         );
         let manual = findings.any(|finding| finding["kind"] != "native_qa");
@@ -1007,11 +1013,18 @@ impl PublicationRouter {
         } else {
             (
                 "verdict",
-                if manual { "manual" } else { "native" },
+                if reviewer_followup {
+                    "review_requested"
+                } else if manual {
+                    "manual"
+                } else {
+                    "native"
+                },
                 id.as_str(),
             )
         };
         let required_phase = match (manual, decision) {
+            (false, None) if reviewer_followup => "review",
             (false, None) | (true, Some("confirm")) => "repair",
             (true, None) => "arbitrate",
             (true, Some("dispute")) => "review",
@@ -1037,6 +1050,11 @@ impl PublicationRouter {
         );
         let phase = intent.as_str();
         let (name, target, instruction) = match (phase, manual, decision) {
+            ("review", false, None) if reviewer_followup => (
+                reviewer_name,
+                &reviewer,
+                "Complete the independent whole-page review on the same candidate. Compare the bound original and current render. Submit the review template with this verdict_id as replaces_verdict_id. A correction to the report uses the same PPTX.",
+            ),
             ("repair", false, None) | ("repair", true, Some("confirm")) => (
                 maker_name,
                 &maker,

@@ -96,6 +96,49 @@ fn an_italic_run_and_its_rotated_baseline_are_checked_independently() {
 }
 
 #[test]
+fn reviewer_finishes_a_partial_review_on_the_same_candidate() {
+    let (_dir, mut ctx) = setup();
+    let mut signoff = page(&mut ctx, "same-page", 20., true);
+    let mut partial = signoff.clone();
+    let report = &mut partial["verdict"];
+    report["accepted"] = json!(false);
+    report["disposition"] = json!({"owner":"reviewer","reason":"Last finding verified","resume_when":"Compare the full page"});
+    report["source_detail_review"]["scope"] =
+        json!("Whole page: full original and current render compared.");
+    assert!(
+        ctx.execute(partial.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("invalid source_detail_review.scope")
+    );
+    assert!(!ctx.path("review.json").unwrap().exists());
+    partial["verdict"]["source_detail_review"]["scope"] = json!("local");
+    let published = ctx.execute(partial.clone()).unwrap();
+    assert_eq!(published["accepted"], false);
+    assert_eq!(published["repair_event"]["phase"], "review");
+    assert_eq!(
+        published["repair_event"]["verdict_id"],
+        published["verdict_id"]
+    );
+    assert_eq!(
+        ctx.execute(partial.clone()).unwrap()["verdict_id"],
+        published["verdict_id"]
+    );
+    partial["replaces_verdict_id"] = published["verdict_id"].clone();
+    partial["verdict"]["disposition"]["reason"] = json!("Still waiting to sign.");
+    assert!(
+        ctx.execute(partial)
+            .unwrap_err()
+            .to_string()
+            .contains("already assigned")
+    );
+    signoff["replaces_verdict_id"] = published["verdict_id"].clone();
+    let accepted = ctx.execute(signoff).unwrap();
+    assert_eq!(accepted["accepted"], true);
+    assert_eq!(accepted["candidate_id"], published["candidate_id"]);
+}
+
+#[test]
 fn whole_page_approval_retains_known_source_details_and_requires_current_evidence() {
     let (_dir, mut ctx) = setup();
     let correct = page(&mut ctx, "correct", 20., true);
