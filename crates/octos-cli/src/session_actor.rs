@@ -1767,46 +1767,6 @@ async fn persist_child_session_lifecycle(
     }
 }
 
-fn resolve_builtin_slides_styles_dir(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let current_profile_id = data_dir
-        .parent()
-        .and_then(|parent| parent.file_name())
-        .and_then(|name| name.to_str())
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
-
-    let family_root_profile = current_profile_id
-        .as_deref()
-        .and_then(|value| value.split("--").next())
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
-
-    let octos_home = data_dir
-        .ancestors()
-        .nth(3)
-        .map(std::path::Path::to_path_buf);
-
-    let mut candidates = Vec::new();
-    candidates.push(data_dir.join("skills").join("mofa-slides").join("styles"));
-
-    if let Some(ref home) = octos_home {
-        candidates.push(home.join("skills").join("mofa-slides").join("styles"));
-
-        if let Some(ref root_profile) = family_root_profile {
-            candidates.push(
-                home.join("profiles")
-                    .join(root_profile)
-                    .join("data")
-                    .join("skills")
-                    .join("mofa-slides")
-                    .join("styles"),
-            );
-        }
-    }
-
-    candidates.into_iter().find(|candidate| candidate.is_dir())
-}
-
 pub(crate) use crate::pending_messages::{PendingBufferResult, PendingMessages};
 
 /// Shared lookup table for session-scoped background task supervisors.
@@ -4675,26 +4635,17 @@ impl ActorFactory {
 
         // For slides sessions use the primary model (bypasses adaptive
         // router which may pick a weak model).
-        let is_slides = session_key.topic().is_some_and(|t| t.starts_with("slides"));
+        let is_slides = session_key
+            .topic()
+            .is_some_and(|t| t == "slides" || t.starts_with("slides "));
         let is_site = session_key
             .topic()
             .is_some_and(|t| t == "site" || t.starts_with("site "));
         if is_slides {
-            // Structural guardrail (fix/slides-session-tool-allowlist):
-            // hide every `mofa_*` plugin tool except `mofa_slides` so a
-            // weaker fallback model (e.g. kimi-k2.6 on mini1 dspfac,
-            // 2026-05-24) cannot misroute the slides workflow to
-            // `mofa_site` / `mofa_youtube` / etc. when the
-            // "ALWAYS use mofa_slides" rule buried in
-            // `prompts/slides_default.txt` is not strong enough on its
-            // own. The non-`mofa_*` tool surface (web_search, file
-            // tools, shell, send_file, contract / task checks)
-            // is unaffected — see
-            // `tools::policy::keep_tool_in_slides_session`.
             tools.retain(octos_agent::keep_tool_in_slides_session);
 
             // Scaffold slides project INTO the workspace so file tools
-            // (read_file, write_file, mofa_slides) all resolve the same paths.
+            // (read_file, write_file, pptx_tool) all resolve the same paths.
             // The earlier scaffold in gateway_dispatcher writes to data_dir
             // which is unreachable from the sandboxed workspace.
             let topic = session_key.topic().unwrap_or("slides");
@@ -4710,39 +4661,8 @@ impl ActorFactory {
             )) {
                 warn!(session = %session_key, "slides scaffold failed in workspace: {error}");
             }
-
-            // Copy built-in style templates into workspace/styles/ so the
-            // agent's glob("styles/*.toml") can discover them.
-            let builtin_styles = resolve_builtin_slides_styles_dir(&self.data_dir);
-            let ws_styles = user_workspace.join("styles");
-            if let Some(builtin_styles) = builtin_styles {
-                fenced!(std::fs::create_dir_all(&ws_styles)).ok();
-                if let Ok(entries) = std::fs::read_dir(&builtin_styles) {
-                    for entry in entries.flatten() {
-                        let src = entry.path();
-                        if src.extension().is_some_and(|e| e == "toml") {
-                            let dst = ws_styles.join(entry.file_name());
-                            // Don't overwrite custom styles the user created
-                            if !dst.exists() {
-                                fenced!(std::fs::copy(&src, &dst)).ok();
-                            }
-                        }
-                    }
-                }
-                let cyberpunk_alias = ws_styles.join("cyberpunk-neon.toml");
-                let blade_runner = ws_styles.join("nb-br.toml");
-                if !cyberpunk_alias.exists() && blade_runner.is_file() {
-                    fenced!(std::fs::copy(&blade_runner, &cyberpunk_alias)).ok();
-                }
-            } else {
-                warn!(
-                    session = %session_key,
-                    data_dir = %self.data_dir.display(),
-                    "builtin mofa-slides styles directory not found"
-                );
-            }
         }
-        let slides_generation_available = !is_slides || tools.get("mofa_slides").is_some();
+        let slides_generation_available = !is_slides || tools.is_tool_model_reachable("pptx_tool");
 
         if is_site {
             let topic = session_key.topic().unwrap_or("site");
@@ -4796,7 +4716,7 @@ impl ActorFactory {
         if is_slides && !slides_generation_available {
             post_memory_tail.push_str(
                 "\n\n## Slides Generation Availability\n\n\
-                 `mofa_slides` is not available on this host. You may still design and edit slide projects, \
+                 The installed `pptx-runtime` tool is unavailable in this session. You may still design and edit slide projects, \
                  but you must tell the user that PPTX/image generation is unavailable here. \
                  Do NOT retry generation via shell, run_pipeline, or alternative binaries.",
             );

@@ -272,7 +272,6 @@ pub const TOOL_GROUPS: &[ToolGroupInfo] = &[
             "mofa_make",
             "mofa_describe_content_type",
             "mofa_comic",
-            "mofa_slides",
             "mofa_infographic",
             "mofa_cards",
             "fm_tts",
@@ -344,30 +343,8 @@ fn expand_group(name: &str) -> Option<&'static [&'static str]> {
     tool_group_info(name).map(|g| g.tools)
 }
 
-/// Predicate that hides every `mofa_*` skill except `mofa_slides` for a
-/// slides session. Designed to be passed to [`crate::ToolRegistry::retain`]
-/// in `session_actor.rs` after `tools.activate("group:media")` so that:
-///
-/// 1. The slides system prompt's "ALWAYS use mofa_slides" rule is enforced
-///    structurally — weaker LLMs (kimi-k2.6 fallback on mini1's dspfac
-///    profile, 2026-05-24) cannot misroute the slides workflow to
-///    `mofa_site` / `mofa_youtube` even when the prompt rule is buried
-///    mid-text.
-/// 2. Non-mofa skills (fm_tts, plugin tools that don't share the prefix)
-///    pass through untouched.
-/// 3. `mofa_slides` itself is preserved.
-///
-/// Returns `true` if the tool should be kept, `false` if it should be
-/// evicted from the registry.
+/// Keep ordinary tools and the dispatcher for installed media assets in slides projects.
 pub fn keep_tool_in_slides_session(tool_name: &str) -> bool {
-    // RFC-1 fixup (codex P1 round 2): retain the dispatcher pair too.
-    // After the RFC-1 switch from `defer` → `mark_internal_hidden`,
-    // `mofa_slides` is registered but invisible to `specs()` — the
-    // LLM only sees `mofa_make` + `mofa_describe_content_type`. If
-    // `retain` evicts those (they share the `mofa_` prefix), slides
-    // sessions end up with NO visible slides-generation tool.
-    matches!(
-        tool_name,
-        "mofa_slides" | "mofa_make" | "mofa_describe_content_type"
-    ) || !tool_name.starts_with("mofa_")
+    !tool_name.starts_with("mofa_")
+        || matches!(tool_name, "mofa_make" | "mofa_describe_content_type")
 }

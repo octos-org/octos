@@ -556,6 +556,13 @@ impl PluginLoader {
         extra_env: &[(String, String)],
         options: PluginLoadOptions<'_>,
     ) -> Result<(Vec<LoadedPluginTool>, SkillExtras, Vec<LoadedSkillAction>)> {
+        if plugin_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(octos_plugin::is_retired_slides_skill)
+        {
+            eyre::bail!("The legacy slides package was retired; install pptx-runtime");
+        }
         let work_dir = options.work_dir;
         let synthesis_config = options.synthesis_config;
         let require_signed = options.require_signed;
@@ -583,6 +590,9 @@ impl PluginLoader {
         let manifest_load_hash = format!("{:x}", Sha256::digest(content.as_bytes()));
         let manifest: PluginManifest = serde_json::from_str(&content)
             .map_err(|e| eyre::eyre!("invalid manifest.json: {e}"))?;
+        if octos_plugin::is_retired_slides_skill(&manifest.name) {
+            eyre::bail!("{} was retired; install pptx-runtime", manifest.name);
+        }
         validate_manifest_tool_schemas(&manifest)?;
 
         // Section B (codex review P1.2 + follow-up): under strict signing,
@@ -1147,9 +1157,7 @@ fn validate_manifest_tool_schemas_with(
 
 fn apply_builtin_env_allowlist(plugin_name: &str, mut def: PluginToolDef) -> PluginToolDef {
     let envs = match (plugin_name, def.name.as_str()) {
-        ("mofa-slides", "mofa_slides") | ("mofa-infographic", "mofa_infographic") => {
-            GENERATIVE_SKILL_ENV_ALLOWLIST
-        }
+        ("mofa-infographic", "mofa_infographic") => GENERATIVE_SKILL_ENV_ALLOWLIST,
         _ => return def,
     };
 
@@ -1179,7 +1187,7 @@ fn ensure_plugin_executable_for_manifest(
     plugin_dir: &Path,
     manifest: &PluginManifest,
 ) -> Result<bool> {
-    if manifest.tools.is_empty() {
+    if manifest.tools.is_empty() || octos_plugin::is_retired_slides_skill(&manifest.name) {
         return Ok(false);
     }
     let main_path = plugin_dir.join("main");

@@ -1,6 +1,6 @@
 //! Opt-in OUP integration using the actual separately packaged PPTX executable.
 use super::*;
-use octos_agent::plugins::{PluginManifest, PluginTool};
+use octos_agent::plugins::PluginLoader;
 
 const MAKE: &str = "把 P3.png、P17.png 做成可编辑 PPTX，交付 editable.pptx";
 const EXPLAIN: &str = "图片转成可编辑 PPTX 时，“可编辑”是什么意思？只解释这个概念。";
@@ -143,7 +143,7 @@ impl octos_llm::LlmProvider for EntryModel {
 }
 
 #[test]
-#[ignore = "set OCTOS_TEST_PPTX_EXECUTABLE to the built octos-pptx and run this test alone"]
+#[ignore = "set OCTOS_TEST_PPTX_EXECUTABLE to the release octos-pptx and run this test alone"]
 fn editable_workflow_from_ordinary_turn() {
     let data = tempfile::tempdir().unwrap();
     let exe = std::env::var_os("OCTOS_TEST_PPTX_EXECUTABLE").expect("PPTX executable");
@@ -223,18 +223,67 @@ async fn exercise_entry(path: std::path::PathBuf) {
             .unwrap(),
     )
     .unwrap();
-    let manifest: PluginManifest = serde_json::from_str(include_str!(
-        "../../../app-skills/pptx-runtime/manifest.json"
-    ))
+    let skills = data.join("skills");
+    let instructions = skills.join("pptx");
+    let plugin = skills.join("pptx-runtime");
+    let retired = skills.join("mofa-slides");
+    for dir in [&instructions, &plugin, &retired] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    // Install the package using the same directory layout as an external skill.
+    let skill_body = include_str!("../../../octos-agent/resource-skills/pptx/SKILL.md");
+    std::fs::write(
+        instructions.join("SKILL.md"),
+        format!("{skill_body}\nExternal installation marker."),
+    )
     .unwrap();
-    Arc::get_mut(&mut runtime.tool_specs)
-        .unwrap()
-        .register(PluginTool::new(
-            manifest.name,
-            manifest.tools.into_iter().next().unwrap(),
-            path,
-        ));
-    runtime.plugin_tool_names.push("pptx_tool".into());
+    let manifest = include_str!("../../../app-skills/pptx-runtime/manifest.json");
+    std::fs::write(plugin.join("manifest.json"), manifest).unwrap();
+    std::fs::copy(&path, plugin.join("main")).unwrap();
+    std::fs::write(
+        retired.join("manifest.json"),
+        manifest
+            .replace("pptx-runtime", "mofa-slides")
+            .replace("pptx_tool", "mofa_slides"),
+    )
+    .unwrap();
+    std::fs::write(
+        retired.join("SKILL.md"),
+        "---\nname: mofa-slides\ndescription: Retired slides\n---\nLegacy",
+    )
+    .unwrap();
+    let catalog = octos_agent::SkillsLoader::new(&data);
+    assert!(
+        catalog
+            .load_skill("pptx")
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("External installation marker.")
+    );
+    assert!(catalog.load_skill("mofa-slides").await.unwrap().is_none());
+    assert!(
+        !catalog
+            .list_skills()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.name == "mofa-slides")
+    );
+    let loaded = PluginLoader::load_into(
+        Arc::get_mut(&mut runtime.tool_specs).unwrap(),
+        &[skills],
+        &[],
+    )
+    .unwrap();
+    assert!(
+        loaded.plugin_errors.is_empty(),
+        "{:?}",
+        loaded.plugin_errors
+    );
+    assert_eq!(loaded.tool_names, ["pptx_tool"]);
+    runtime.plugin_tool_names.extend(loaded.tool_names);
+
     default_agent_orchestrator()
         .configure_supervisor_store(&data.join("supervisor"))
         .unwrap();
