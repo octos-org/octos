@@ -10,6 +10,18 @@ use std::collections::BTreeMap;
 
 const FIELD: &str = "source_detail_review";
 
+fn known_glyph(value: &Value) -> bool {
+    matches!(value.as_str(), Some("upright" | "italic" | "indistinct"))
+}
+
+// Older rejections admitted prose in source_glyph. Keep the original verdict in
+// its archive, but only carry schema-valid observations into the next review.
+fn prior_source_field<'a>(region: &'a Value, key: &str) -> Option<&'a Value> {
+    region
+        .get(key)
+        .filter(|v| !v.is_null() && (key != "source_glyph" || known_glyph(v)))
+}
+
 fn bound_bytes(ctx: &Context, file: &Value) -> Result<Vec<u8>> {
     let bytes = ctx.read(string(file, "path")?)?;
     ensure!(
@@ -153,9 +165,10 @@ pub(crate) fn template(
     let mut regions = contract["regions"].clone();
     if let Some(old) = previous.and_then(|v| v[FIELD]["regions"].as_object()) {
         for (id, entry) in old {
-            let mut item = json!({"box":entry["box"]});
+            let mut item = regions.get(id).cloned().unwrap_or_else(|| json!({}));
+            item["box"] = entry["box"].clone();
             for key in ["source_angle_deg", "source_glyph", "native_required"] {
-                if let Some(v) = entry.get(key) {
+                if let Some(v) = prior_source_field(entry, key) {
                     item[key] = v.clone();
                 }
             }
@@ -348,10 +361,7 @@ pub(crate) fn validate(
                 );
             }
             for key in ["box", "source_angle_deg", "source_glyph", "native_required"] {
-                if let Some(value) = item
-                    .get(key)
-                    .filter(|v| !v.is_null() && **v != "indistinct")
-                {
+                if let Some(value) = prior_source_field(item, key).filter(|v| **v != "indistinct") {
                     ensure!(
                         now.get(key) == Some(value),
                         "do not drop source evidence {key} for {id}"
@@ -377,11 +387,19 @@ pub(crate) fn validate(
     let mut original = None;
     let mut objects = None;
     let mut remaining = 64 * 1024 * 1024u64;
+    let replays_rejection = !pass && old == Some(data);
     for (id, item) in entries {
         ensure!(!id.trim().is_empty(), "empty source detail ID");
         let rect = geometry::rect(&item["box"])?;
         let canvas = [f64::from(size.0), f64::from(size.1)];
         source_artwork::pixels(rect, canvas, size)?;
+        if let Some(glyph) = item.get("source_glyph").filter(|g| !g.is_null()) {
+            // A retry or blocker attachment may replay historical observations.
+            ensure!(
+                known_glyph(glyph) || replays_rejection,
+                "invalid source_glyph for {id}: use upright, italic or indistinct; put descriptive text in basis"
+            );
+        }
         if !pass {
             continue;
         }
@@ -408,10 +426,6 @@ pub(crate) fn validate(
             "source mark {id} requires editable text"
         );
         let glyph = string(item, "source_glyph")?;
-        ensure!(
-            matches!(glyph, "italic" | "upright" | "indistinct"),
-            "inspect glyph inclination separately at {id}"
-        );
         if glyph == "italic" || item.get("source_angle_deg").is_some() {
             ensure!(
                 item["rendered_glyph"] == glyph
@@ -543,4 +557,80 @@ pub(crate) fn validate(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod legacy_glyph_tests {
+    use super::*;
+
+    #[test]
+    fn a_legacy_rejection_can_be_corrected_only_with_a_new_valid_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::new(tmp.path()).unwrap();
+        let image = image::RgbImage::from_fn(32, 32, |x, y| {
+            image::Rgb([if (x + y) % 2 == 0 { 0 } else { 255 }; 3])
+        });
+        image.save(tmp.path().join("original.png")).unwrap();
+        image.save(tmp.path().join("render.png")).unwrap();
+        let original = ctx.binding("original.png").unwrap();
+        let candidate = json!({"render":ctx.binding("render.png").unwrap()});
+        let row = json!({"id":"diagram"});
+        ctx.write_json(
+            crate::review_routes::PLAN_PATH,
+            &json!({
+                "source_detail_review":{"diagram":{"original":original,"size":[32,32],"regions":{}}}
+            }),
+        )
+        .unwrap();
+        let legacy = json!({"accepted":false, "source_detail_review":{"scope":"whole_page",
+            "regions":{"label":{"box":[2,2,24,24],"representation":"artwork","source_glyph":"untyped historical note"}}}});
+        ctx.write_json("older-verdict.json", &legacy).unwrap();
+        let archived = ctx.binding("older-verdict.json").unwrap();
+        assert!(
+            validate(&ctx, &row, &candidate, None, &legacy)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid source_glyph")
+        );
+        validate(&ctx, &row, &candidate, Some(&legacy), &legacy).unwrap();
+        let mut revised = json!({"accepted":true});
+        template(&ctx, &row, &candidate, Some(&legacy), &mut revised).unwrap();
+        assert!(
+            revised[FIELD]["regions"]["label"]
+                .get("source_glyph")
+                .is_none()
+        );
+        revised[FIELD]["scope"] = json!("whole_page");
+        let region = &mut revised[FIELD]["regions"]["label"];
+        region["representation"] = json!("artwork");
+        region["source_glyph"] = json!("upright");
+        region["basis"] = json!("Compared this region on the bound original and rendered page.");
+        validate(&ctx, &row, &candidate, Some(&legacy), &revised).unwrap();
+        assert_eq!(archived, ctx.binding("older-verdict.json").unwrap());
+
+        let mut changed = revised.clone();
+        changed[FIELD]["regions"]["label"]["source_glyph"] = json!("indistinct");
+        assert!(
+            validate(&ctx, &row, &candidate, Some(&revised), &changed)
+                .unwrap_err()
+                .to_string()
+                .contains("do not drop source evidence source_glyph")
+        );
+        changed = revised.clone();
+        changed[FIELD]["regions"]["label"]["box"] = json!([0, 0, 10, 10]);
+        assert!(
+            validate(&ctx, &row, &candidate, Some(&legacy), &changed)
+                .unwrap_err()
+                .to_string()
+                .contains("do not drop source evidence box")
+        );
+        changed = revised;
+        changed["evidence"] = json!([]);
+        assert!(
+            validate(&ctx, &row, &candidate, Some(&legacy), &changed)
+                .unwrap_err()
+                .to_string()
+                .contains("bound original and current render")
+        );
+    }
 }
