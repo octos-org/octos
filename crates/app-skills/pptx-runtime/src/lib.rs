@@ -39,6 +39,7 @@ pub mod region_layout;
 pub mod relations;
 mod renderer_probe;
 mod repair_commands;
+mod repair_export;
 mod repair_gate;
 mod repair_text;
 pub mod review;

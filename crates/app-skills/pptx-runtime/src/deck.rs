@@ -296,6 +296,9 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     let full = out.join("editable.pptx");
     let full_bytes = file::save_bytes(&doc, "pptx")?;
     let full_doc = open_bytes(&full, &full_bytes)?;
+    if let Some(intent) = r.get("repair_intent") {
+        crate::repair_export::check(ctx, &full_doc, intent)?;
+    }
     let missing = crate::editable_copy::draft(ctx, &spec.pages, &full_doc)?;
     if r["publish_candidate"] == true {
         crate::editable_copy::require_complete(&spec.pages[0].id, &missing)?;
@@ -327,6 +330,9 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     );
     let mut result = json!({"schema_version":1,"engine_revision":crate::ENGINE_REV,"runtime":"rust","spec":ctx.binding(resolved)?,"editable":ctx.binding(&full)?,"blank":ctx.binding(&blank)?,"pages":spec.pages.iter().map(|p|&p.id).collect::<Vec<_>>(),"quality_approved":false});
     result["sources"] = json!(sources);
+    if let Some(intent) = r.get("repair_intent") {
+        result["repair_intent"] = intent.clone();
+    }
     if !missing.is_empty() {
         result["missing_editable_copy"] = json!(missing);
     }
@@ -498,6 +504,9 @@ pub fn render(ctx: &Context, r: &Value) -> Result<Value> {
     let input = json!({"path":src.strip_prefix(&ctx.root)?.to_string_lossy(),"sha256":crate::fs::digest(&bytes)});
     let doc = open_bytes(&src, &bytes)?;
     drop(bytes);
+    if let Some(intent) = r.get("repair_intent") {
+        crate::repair_export::check(ctx, &doc, intent)?;
+    }
     if doc.slides.len() > 1 && crate::review_routes::per_page(ctx)? {
         let name = r["assembly"].as_str().context(
             "rendering a compiled per_page deck requires its native assembly receipt in assembly",

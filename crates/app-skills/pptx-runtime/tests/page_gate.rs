@@ -1718,6 +1718,11 @@ fn run_twenty_pages(per_page: bool) {
                         assert_eq!(repair_job["peer"], "maker-3");
                         assert!(repair_job["message"].as_str().unwrap().contains(first["verdict_id"].as_str().unwrap()));
                         let spec_path = format!("{id}.json");
+                        let duplicate = maker.execute(json!({"action":"page_publish","page":id,"cycle":cycle_receipt})).unwrap();
+                        assert_eq!(duplicate["reason"], "unchanged_rejected_visual");
+                        assert_eq!(duplicate["ready_for_independent_review"], false);
+                        assert!(duplicate["handoff"].is_null());
+                        assert_eq!(assignment()["phase"], "repair");
                         let mut repaired = maker.json(&spec_path).unwrap();
                         repaired["pages"][0]["copy"]["title"] = json!("Repaired title");
                         repaired["pages"][0]["texts"][0]["text"] = json!("Repaired title");

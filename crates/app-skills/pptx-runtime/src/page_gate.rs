@@ -426,6 +426,14 @@ pub fn publish(ctx: &Context, request: &Value) -> Result<Value> {
         Some(path) => ctx.binding(path)?,
         None => build["editable"].clone(),
     };
+    if let Some(intent) = build.get("repair_intent") {
+        ctx.verify(intent)?;
+        if artifact["sha256"] != build["editable"]["sha256"] {
+            let doc = crate::deck::open(ctx, &ctx.verify(&artifact)?)?;
+            crate::repair_export::check(ctx, &doc, intent)?;
+        }
+        dependencies.push(intent.clone());
+    }
     let candidate = json!({"page_id":id,"maker_session":maker,
         "source":source.context("native receipt does not bind a page source JSON")?,
         "build_receipt":ctx.binding(&cycle_path)?,"artifact":artifact,
@@ -449,6 +457,30 @@ pub fn publish(ctx: &Context, request: &Value) -> Result<Value> {
         let review_path = ctx.path(nonempty(row, "review")?)?;
         if review_path.exists() {
             let review = ctx.json(review_path)?;
+            if review["accepted"] == false
+                && review["candidate_sha256"] == previous["sha256"]
+                && review["repair_gate"] == crate::repair_gate::VERSION
+                && crate::repair_gate::findings(&review).any(|f| f["kind"] == "visible")
+            {
+                let original = ctx.json(&destination)?;
+                if original["render"]["sha256"] == candidate["render"]["sha256"]
+                    && original["artifact"]["sha256"] == candidate["artifact"]["sha256"]
+                    && original["source"]["sha256"] == candidate["source"]["sha256"]
+                    && original["dependencies"] == candidate["dependencies"]
+                {
+                    let (signed, _) = read_review_head(ctx, &p, row)?;
+                    let stage = page_state(ctx, &p, row)["work_stage"].clone();
+                    ensure!(
+                        signed["candidate_sha256"] == previous["sha256"],
+                        "visual rejection no longer names this candidate"
+                    );
+                    return Ok(json!({"page":id,"candidate_id":null,"handoff":null,
+                        "ready_for_independent_review":false,"notification_sent":false,
+                        "work_stage":stage,"quality_approved":false,
+                        "reason":"unchanged_rejected_visual",
+                        "next":"The PPTX, render and source are the same as the visually rejected candidate. Keep the current verdict. Submit a changed repair, or report the execution conflict."}));
+                }
+            }
             if review["repair_gate"] == crate::repair_gate::VERSION
                 && review["candidate_sha256"] == previous["sha256"]
                 && review.get("native_text_baseline").is_some()
