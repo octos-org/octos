@@ -17,7 +17,7 @@ reviewer 首轮先看原始证据，再读制作者的解释，避免被“有�
 - **协调主会话**：保持简洁的目标、缺陷和验收上下文，只写协调记录，仲裁具体冲突与退出；不代改页稿、坐标或生图 prompt。
 - **独立评审 peer**：只读稿件，直接看原图、底图和当前实际渲染；只写评审产物，按稳定缺陷 ID 复核，不直接改制作源稿。
 - **制作 peer**：独占源稿及交付物写入，复用已安装的 skill、builder、字体和 renderer，决定具体修法并自查。模型沿用用户选择。旧 writer 实际停止后才交接；已有有效内容、底图和检查不重做。
-- **工作流派工**：检查宿主能力 `peer.workflow_dispatch.v1`。一次保存页清单、评审标准、返修和退出条件。可复用[单页 OctoScript 模板](../workflows/editable-page.octoscript)，为每个页面绑定 resume、collect、execute、review、dispatch_repair、runtime_error 和 deliver 活动。resume 从已提交的返修派工回执恢复最近一次获准的版本；首次制作返回 1。各页按同一计划独立推进；活动携带稳定的运行 ID、阶段和输入摘要，用 `peer/prepare` 声明材料，按返回值打开 peer 并启动该轮。消费该轮真实结果，只把视觉退回交给该页的制作 peer。构建或渲染出错时保留候选和错误，由工作流处理。重连时读取已保存的计划、回执及文件摘要。模型请求计数应区分主会话与逐页制作和评审。
+- **工作流派工**：检查宿主能力 `peer.workflow_dispatch.v1`。一次保存页清单、评审标准、返修和退出条件。宿主执行[单页 OctoScript](../workflows/editable-page.octoscript)。`page.make` 发布候选，`page.review` 独审；视觉缺陷进入 `page.arbitrate`，确认后进入 `page.repair`，有争议则回到原审阅员。重启时根据已核实的回执恢复到对应阶段。各页按同一计划独立推进；活动携带稳定的运行 ID、阶段和输入摘要，用 `peer/prepare` 声明材料，按返回值打开 peer 并启动该轮。消费该轮真实结果，只把视觉退回交给该页的制作 peer。构建或渲染出错时保留候选和错误，由工作流处理。重连时读取已保存的计划、回执及文件摘要。模型请求计数应区分主会话与逐页制作和评审。
 - **交互派工**：Octos 用 `peer_handoff`，按部署版本的 schema 调用 `peer_list` / `peer_gather` / `peer_send_input`；保存真实 peer 和会话标识。其他宿主使用有独立上下文和持续生命周期的等价会话能力；能力缺失时说明缺口，不悄悄降级为自己制作自己验收。
 - **逐页终审**：每页的独立 reviewer 在合并前验收本页的最终预览和可编辑候选，直接向该页 maker 反馈全部必修项。
 - **另行要求整稿流式终审时**：先检查已经导出的整稿页面。追上渲染进度时，提交包含已检查页和所等文件的 checkpoint，结束本轮。协调者在下一批就绪时唤回同一 reviewer。serve 的 `peer_send_input` 可能只回报已排入下一轮；收到 checkpoint 或实质回复，才算对方已执行变更。长时间在 shell 内等待会延迟方法纠正和下一轮派工。

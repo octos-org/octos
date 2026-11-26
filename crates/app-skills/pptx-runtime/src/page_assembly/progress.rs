@@ -7,11 +7,27 @@ use serde_json::{Value, json};
 pub(crate) const OUTPUT: &str = ".octos/pptx-progress/ready.pptx";
 const STATE: &str = ".octos/pptx-progress/publication.json";
 const LOCK: &str = ".octos/pptx-progress/publish.lock";
+const QUEUE: &str = ".octos/pptx-progress/queue.lock";
+const GENERATION: &str = ".octos/pptx-progress/pending-generation.json";
 
 pub(crate) fn after_publication(ctx: &Context, plan: &Value, receipt: &mut Value) {
     let mut update = || -> Result<()> {
         if review_routes::per_page(ctx)? {
-            refresh(ctx, plan)?;
+            // Record the wake before checking for an active writer. Only that writer
+            // scans and assembles; other independent verdicts can return immediately.
+            let writer = {
+                let _queue = ctx.wait_for_lock(QUEUE)?;
+                let generation = pending(ctx)?
+                    .checked_add(1)
+                    .context("progress generation overflow")?;
+                ctx.replace_json(GENERATION, &json!(generation))?;
+                ctx.try_lock_file(LOCK)?
+            };
+            if let Some(writer) = writer {
+                drain(ctx, plan, writer)?;
+            }
+            // The stable receipt names the working copy, including while its
+            // writer is catching up. page_progress returns a verified snapshot.
             receipt["progress_path"] = json!(OUTPUT);
         }
         Ok(())
@@ -37,7 +53,35 @@ pub(crate) fn reconcile(ctx: &Context, request: &Value) -> Result<Value> {
             == Some(page_gate::identity(string(&plan, "coordinator_session")?)),
         "only the declared coordinator can request a progress refresh"
     );
-    refresh(ctx, &plan)
+    drain(ctx, &plan, ctx.wait_for_lock(LOCK)?)
+}
+
+fn pending(ctx: &Context) -> Result<u64> {
+    if ctx.path(GENERATION)?.try_exists()? {
+        ctx.json(GENERATION)?
+            .as_u64()
+            .context("invalid progress generation")
+    } else {
+        Ok(0)
+    }
+}
+
+fn drain(ctx: &Context, plan: &Value, writer: fs::WorkspaceLock) -> Result<Value> {
+    loop {
+        let generation = pending(ctx)?;
+        let result = refresh(ctx, plan)?;
+        let _queue = ctx.wait_for_lock(QUEUE)?;
+        if pending(ctx)? == generation {
+            if generation != 0 {
+                std::fs::remove_file(ctx.path(GENERATION)?)?;
+            }
+            // Release under the queue lock: a later publisher either woke this
+            // writer, or will acquire the writer lock itself. A crash leaves the
+            // pending generation and all signed heads available for reconciliation.
+            drop(writer);
+            return Ok(result);
+        }
+    }
 }
 
 fn approved_slides(ctx: &Context, plan: &Value) -> Result<Vec<Value>> {
@@ -67,9 +111,7 @@ fn approved_slides(ctx: &Context, plan: &Value) -> Result<Vec<Value>> {
 }
 
 fn refresh(ctx: &Context, plan: &Value) -> Result<Value> {
-    // No page lock is held here. Concurrent reviewers can publish their decisions;
-    // queued writers rescan the latest heads and coalesce identical slide sets.
-    let _guard = ctx.wait_for_lock(LOCK)?;
+    // Caller owns the progress writer lock. Page verdict publication stays independent.
     let output = ctx.path(OUTPUT)?;
     ensure!(
         output == ctx.root.join(OUTPUT) && ctx.path(STATE)? == ctx.root.join(STATE),

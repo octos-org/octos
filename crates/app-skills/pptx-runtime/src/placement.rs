@@ -439,7 +439,7 @@ pub fn search(ctx: &Context, r: &Value) -> Result<Value> {
         json!({"page":page,"id":id,"area":area,"forbidden":forbidden,
             "clearance_px":r.get("clearance_px").cloned().unwrap_or(json!(3.)),
             "avoid_artwork":r.get("avoid_artwork").cloned().unwrap_or(json!(true)),
-            "background":spec.pages[pi].background,"canvas":spec.canvas,"copy":t.text,"style":style,
+            "background":ctx.binding(ctx.verify(&spec.pages[pi].background)?)?,"canvas":spec.canvas,"copy":t.text,"style":style,
             "registered":false})
     };
     for field in ["area", "forbidden", "clearance_px", "avoid_artwork"] {
@@ -453,7 +453,8 @@ pub fn search(ctx: &Context, r: &Value) -> Result<Value> {
         }
     }
     ensure!(
-        c["background"] == spec.pages[pi].background && c["canvas"] == json!(spec.canvas),
+        ctx.same_binding(&c["background"], &spec.pages[pi].background)
+            && c["canvas"] == json!(spec.canvas),
         "registered reference changed"
     );
     ensure!(
@@ -614,7 +615,9 @@ pub fn assess(ctx: &Context, spec: &Spec, inspection: &Value) -> Result<Vec<Valu
                 .iter()
                 .find(|t| t.id == id)
                 .ok_or_else(|| anyhow::anyhow!("missing object"))?;
-            if c["background"] != spec.pages[pi].background || c["canvas"] != json!(spec.canvas) {
+            if !ctx.same_binding(&c["background"], &spec.pages[pi].background)
+                || c["canvas"] != json!(spec.canvas)
+            {
                 reasons.push(json!("reference_changed"));
             }
             if c["style"] != json!(spec.style(t)?)

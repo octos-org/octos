@@ -97,9 +97,11 @@ fn receipt_path(ctx: &Context, output: &Path) -> Result<PathBuf> {
     ))
 }
 
-fn receipt_body(output: &Value, inputs: &Value, per_page: bool) -> Value {
-    json!({"kind":"page-assembly-v1","output":output,"plan":inputs["plan"],"pages":inputs["pages"],
-        "engine_revision":crate::ENGINE_REV,"requires_final_review":!per_page,"quality_approved":false})
+fn receipt_body(ctx: &Context, output: &Value, inputs: &Value) -> Result<Value> {
+    Ok(
+        json!({"kind":"page-assembly-v1","output":output,"plan":inputs["plan"],"pages":inputs["pages"],
+        "engine_revision":crate::ENGINE_REV,"requires_final_review":crate::review_routes::requires_final_review(ctx)?,"quality_approved":false}),
+    )
 }
 
 pub(crate) fn delivered_receipt(ctx: &Context, binding: &Value) -> Result<Value> {
@@ -112,12 +114,7 @@ pub(crate) fn delivered_receipt(ctx: &Context, binding: &Value) -> Result<Value>
     );
     ensure!(
         receipt["plan"] == ctx.binding(page_gate::PLAN)?
-            && receipt
-                == receipt_body(
-                    &ctx.binding(&output)?,
-                    &receipt,
-                    crate::review_routes::per_page(ctx)?
-                ),
+            && receipt == receipt_body(ctx, &ctx.binding(&output)?, &receipt)?,
         "delivered assembly differs from the active plan or engine"
     );
     let plan = page_gate::plan(ctx)?;
@@ -158,11 +155,7 @@ pub(crate) fn verify_delivered_bytes(ctx: &Context, receipt: &Value) -> Result<(
 
 pub(crate) fn verified_receipt(ctx: &Context, binding: &Value) -> Result<Value> {
     let receipt = delivered_receipt(ctx, binding)?;
-    let current = receipt_body(
-        &receipt["output"],
-        &approved_inputs(ctx)?,
-        crate::review_routes::per_page(ctx)?,
-    );
+    let current = receipt_body(ctx, &receipt["output"], &approved_inputs(ctx)?)?;
     ensure!(
         receipt == current,
         "assembly receipt no longer matches current approved pages and reviews"
@@ -249,7 +242,7 @@ pub fn assemble(ctx: &Context, request: &Value) -> Result<Value> {
         .unwrap_or(false);
     if let Some(review) = request.get("repair_review") {
         ensure!(
-            !crate::review_routes::per_page(ctx)?,
+            crate::review_routes::requires_final_review(ctx)?,
             "per_page repairs must close on individual pages before compilation"
         );
         return repair::promote(ctx, review, &output, &path, stage);
@@ -289,11 +282,7 @@ pub fn assemble(ctx: &Context, request: &Value) -> Result<Value> {
         }
         None => ctx.binding(&output)?,
     };
-    let mut result = receipt_body(
-        &output_binding,
-        &inputs,
-        crate::review_routes::per_page(ctx)?,
-    );
+    let mut result = receipt_body(ctx, &output_binding, &inputs)?;
     if let Some(prior) = prior {
         verify_refresh(&prior, &result)?;
         if prior != result {

@@ -122,11 +122,15 @@ pub(crate) fn prepare(ctx: &Context, request: &Value) -> Result<Value> {
             "complete" => &[],
             _ => {
                 let mut referral = json!({"page":id,"stage":stage});
-                if let Some(peer) = state.get("confirmation_peer") {
-                    referral["peer"] = peer.clone();
+                if let Some(peer) = state["confirmation_peer"].as_str() {
+                    referral["peer"] = json!(peer);
                     referral["request"] = json!({"action":"page_repair_decide","page":id,"candidate_id":state["candidate_id"],"verdict_id":state["verdict_id"]});
                     referral["review_path"] = row["review"].clone();
                     referral["required"] = json!(["decision", "finding_observations"]);
+                }
+                if stage == "arbitrate" && state["confirmation_peer"].is_null() {
+                    referral["blocked_reason"] =
+                        json!("no independent confirmation peer was frozen for this page");
                 }
                 specialist.push(referral);
                 continue;

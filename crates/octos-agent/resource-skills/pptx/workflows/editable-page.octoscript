@@ -1,22 +1,25 @@
 use mod.tool
 use mod.std.assert
-let pass = tool.start("page.resume", "0").await()
+
+let opened = tool.start("page.make", "assigned").await()
+assert(opened == "published")
 loop {
-    assert(tool.start("page.collect", pass).await() == "planned")
-    let execution = tool.start("page.execute", pass).await()
-    if execution == "ready" {
-        let verdict = tool.start("page.review", pass).await()
-        if verdict == "accepted" {
-            assert(tool.start("page.deliver", pass).await() == "delivered")
-            break
-        }
-        assert(verdict == "repair")
-    } else {
-        if execution == "runtime_error" {
-            tool.start("page.runtime_error", pass).await()
-            break
-        }
-        assert(execution == "repair")
+    let verdict = tool.start("page.review", "current_candidate").await()
+    if verdict == "approved" {
+        break
     }
-    pass = tool.start("page.dispatch_repair", pass).await()
+    if verdict == "review_requested" {
+        continue
+    }
+    if verdict == "manual" {
+        let decision = tool.start("page.arbitrate", "current_verdict").await()
+        if decision == "dispute" {
+            continue
+        }
+        assert(decision == "confirm")
+    } else {
+        assert(verdict == "native")
+    }
+    let revised = tool.start("page.repair", "current_verdict").await()
+    assert(revised == "published")
 }

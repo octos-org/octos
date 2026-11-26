@@ -115,6 +115,10 @@ pub(crate) fn plan(ctx: &Context) -> Result<Value> {
 }
 pub(crate) fn validate_per_page_plan(p: &Value, owner: &str) -> Result<()> {
     ensure!(
+        p.get("require_final_review").is_none_or(Value::is_boolean),
+        "require_final_review must be a boolean"
+    );
+    ensure!(
         p["schema_version"] == 2
             && identity(nonempty(p, "coordinator_session")?) == identity(owner),
         "per_page delivery requires the coordinator's version 2 page plan"
@@ -177,18 +181,6 @@ fn slide_count(ctx: &Context, path: &Path) -> Result<usize> {
     );
     Ok(count)
 }
-fn source_matches(ctx: &Context, actual: &Value, expected: &Value) -> bool {
-    actual["sha256"] == expected["sha256"]
-        && actual["path"]
-            .as_str()
-            .zip(expected["path"].as_str())
-            .is_some_and(|(a, b)| {
-                ctx.path(a)
-                    .ok()
-                    .zip(ctx.path(b).ok())
-                    .is_some_and(|(a, b)| a == b)
-            })
-}
 fn resolved_build(ctx: &Context, candidate: &Value, id: &str) -> Result<(Value, bool)> {
     let build = ctx
         .json(ctx.verify(&candidate["build_receipt"])?)
@@ -200,10 +192,10 @@ fn resolved_build(ctx: &Context, candidate: &Value, id: &str) -> Result<(Value, 
     ensure!(
         array(&build, "sources")?
             .iter()
-            .any(|s| source_matches(ctx, s, &candidate["source"])),
+            .any(|s| ctx.same_binding(s, &candidate["source"])),
         "candidate source is not bound by its build receipt"
     );
-    let resolved = ctx
+    let mut resolved = ctx
         .json(ctx.verify(&build["spec"])?)
         .context("native resolved spec is stale")?;
     ensure!(
@@ -212,16 +204,10 @@ fn resolved_build(ctx: &Context, candidate: &Value, id: &str) -> Result<(Value, 
     );
     // Derive artwork from the actual native build instead of trusting a manually
     // complete dependencies list. Other pages in an old root spec are irrelevant.
-    let page = &resolved["pages"][0];
-    ctx.verify(&page["background"])?;
-    if !page["design"].is_null() {
-        ctx.verify(&page["design"])?;
-    }
-    if let Some(layers) = page["artwork_layers"].as_array() {
-        for layer in layers {
-            ctx.verify(&layer["image"])?;
-        }
-    }
+    let dependencies = array(candidate, "dependencies")?
+        .iter()
+        .chain(array(&build, "sources")?);
+    crate::page_snapshot::verify_archived_page(ctx, &mut resolved["pages"][0], dependencies)?;
     let mut current = build["editable"].clone();
     let mut has_postbuild_edits = false;
     ctx.verify(&current)?;
@@ -284,7 +270,7 @@ pub(crate) fn validate_reviewed_package(
     );
     ensure!(
         array(&render_receipt, "pages")?.len() == 1
-            && source_matches(ctx, &render_receipt["pages"][0], &candidate["render"]),
+            && ctx.same_binding(&render_receipt["pages"][0], &candidate["render"]),
         "candidate preview differs from its actual native render receipt"
     );
     Ok(())
@@ -400,8 +386,7 @@ pub fn publish(ctx: &Context, request: &Value) -> Result<Value> {
             dependencies.push(layer["image"].clone());
         }
     }
-    // Resolved assets contain absolute paths; publish canonical workspace-relative
-    // bindings so event consumers need no host-path access or path exceptions.
+    // Canonicalize dependencies from both current and older build receipts.
     for binding in &mut dependencies {
         *binding = ctx.binding(ctx.verify(binding)?)?;
     }
@@ -952,8 +937,10 @@ pub fn require_ready(
                 "page-first assembly shared canvas/styles differ from accepted page {}",
                 page["id"]
             );
+            let mut expected_page = serde_json::to_value(&spec.pages[index])?;
+            crate::page_snapshot::portable_page(ctx, &mut expected_page, Path::new(""))?;
             ensure!(
-                serde_json::to_value(&spec.pages[index])? == resolved["pages"][0],
+                expected_page == resolved["pages"][0],
                 "page-first assembly resolved page differs from accepted page {}",
                 page["id"]
             );

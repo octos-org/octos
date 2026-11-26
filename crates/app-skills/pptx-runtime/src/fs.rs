@@ -82,6 +82,17 @@ impl Context {
         Ok(WorkspaceLock(file))
     }
 
+    pub(crate) fn try_lock_file(&self, name: &str) -> Result<Option<WorkspaceLock>> {
+        let file = self.open_lock(name)?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(WorkspaceLock(file))),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(crate) fn lock_file(&self, name: &str) -> Result<WorkspaceLock> {
         let file = self.open_lock(name)?;
         fs2::FileExt::try_lock_exclusive(&file)
@@ -176,6 +187,18 @@ impl Context {
         Ok(
             serde_json::json!({"path":p.strip_prefix(&self.root)?.to_string_lossy(),"sha256":sha_file(&p)?}),
         )
+    }
+    pub(crate) fn same_binding(&self, actual: &Value, expected: &Value) -> bool {
+        actual["sha256"] == expected["sha256"]
+            && actual["path"]
+                .as_str()
+                .zip(expected["path"].as_str())
+                .is_some_and(|(a, b)| {
+                    self.path(a)
+                        .ok()
+                        .zip(self.path(b).ok())
+                        .is_some_and(|(a, b)| a == b)
+                })
     }
     pub fn verify(&self, b: &Value) -> Result<PathBuf> {
         let p = self.path(crate::string(b, "path")?)?;

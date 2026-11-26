@@ -3,12 +3,14 @@ use super::*;
 use octos_agent::plugins::PluginLoader;
 
 const MAKE: &str = "把 P3.png、P17.png 做成可编辑 PPTX，交付 editable.pptx";
+const SINGLE: &str = "只把第 17 页做成 editable.pptx，合稿后独立复审。";
 const EXPLAIN: &str = "图片转成可编辑 PPTX 时，“可编辑”是什么意思？只解释这个概念。";
 
 #[derive(Default)]
 struct EntryModel {
     requested: AtomicUsize,
     live: Option<Arc<dyn octos_llm::LlmProvider>>,
+    single_reference: String,
 }
 /// Permit routine existence checks against the synthetic fixtures in the live
 /// smoke. All other shell operations are outside the route-selection test.
@@ -113,12 +115,16 @@ impl octos_llm::LlmProvider for EntryModel {
             }
             return Ok(response);
         }
-        if prompt.contains(MAKE) {
+        if prompt.contains(MAKE) || prompt.contains(SINGLE) {
+            let workflow = if prompt.contains(SINGLE) {
+                json!({"pages":[{"id":"P17","reference":self.single_reference}],"deliverable":"editable.pptx","require_final_review":true})
+            } else {
+                json!({"pages":[{"id":"P3","reference":"P3.png"},{"id":"P17","reference":"P17.png"}],"deliverable":"editable.pptx"})
+            };
             self.requested.fetch_add(1, Ordering::SeqCst);
             calls.push(octos_core::ToolCall {
                 id:uuid::Uuid::new_v4().to_string(),name:"run_tool".into(),
-                arguments:json!({"name":"pptx_tool","arguments":{"action":"workflow_start","workflow":{"pages":[
-                    {"id":"P3","reference":"P3.png"},{"id":"P17","reference":"P17.png"}],"deliverable":"editable.pptx"}}}),metadata:None,
+                arguments:json!({"name":"pptx_tool","arguments":{"action":"workflow_start","workflow":workflow}}),metadata:None,
             });
         }
         Ok(ChatResponse {
@@ -145,27 +151,33 @@ impl octos_llm::LlmProvider for EntryModel {
 #[test]
 #[ignore = "set OCTOS_TEST_PPTX_EXECUTABLE to the release octos-pptx and run this test alone"]
 fn editable_workflow_from_ordinary_turn() {
-    let data = tempfile::tempdir().unwrap();
     let exe = std::env::var_os("OCTOS_TEST_PPTX_EXECUTABLE").expect("PPTX executable");
     let path = std::path::PathBuf::from(exe).canonicalize().unwrap();
     if std::env::var_os("OCTOS_WORKFLOW_TEST_CHILD").is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "editable_workflow_from_ordinary_turn",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("OCTOS_DATA_DIR", data.path())
-            .env("OCTOS_WORKFLOW_TEST_CHILD", "1")
-            .env("OCTOS_TEST_PPTX_EXECUTABLE", path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for variant in if std::env::var_os("OCTOS_TEST_WORKFLOW_LIVE_PROFILE").is_some() {
+            &["multi"][..]
+        } else {
+            &["multi", "single"][..]
+        } {
+            let data = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "editable_workflow_from_ordinary_turn",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("OCTOS_DATA_DIR", data.path())
+                .env("OCTOS_WORKFLOW_TEST_CHILD", variant)
+                .env("OCTOS_TEST_PPTX_EXECUTABLE", &path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         return;
     }
     tokio::runtime::Builder::new_multi_thread()
@@ -207,8 +219,15 @@ async fn exercise_entry(path: std::path::PathBuf) {
                 .expect("official DeepSeek profile")
                 .0
         });
+    let single_reference = if let Some(jpeg) = std::env::var_os("OCTOS_TEST_PPTX_SINGLE_JPEG") {
+        std::fs::copy(jpeg, work.join("P17.jpg")).unwrap();
+        "P17.jpg"
+    } else {
+        "P17.png"
+    };
     let real = live.is_some();
     let model = Arc::new(EntryModel {
+        single_reference: single_reference.into(),
         live,
         ..Default::default()
     });
@@ -313,7 +332,10 @@ async fn exercise_entry(path: std::path::PathBuf) {
         .join("profiles")
         .join(MAIN_PROFILE_ID)
         .join("data/peers");
-    let prompts: &[&str] = if real {
+    let single = std::env::var("OCTOS_WORKFLOW_TEST_CHILD").is_ok_and(|v| v == "single");
+    let prompts: &[&str] = if single {
+        &[EXPLAIN, SINGLE, SINGLE]
+    } else if real {
         &[EXPLAIN, MAKE]
     } else {
         &[EXPLAIN, MAKE, MAKE]
@@ -356,14 +378,32 @@ async fn exercise_entry(path: std::path::PathBuf) {
             .as_array()
             .unwrap()
             .len(),
-        2
+        if single { 1 } else { 2 }
     );
     let peers = std::fs::read_dir(&staged)
         .unwrap()
         .flatten()
         .filter(|e| e.path().join("workflow-run").is_file())
         .count();
-    assert_eq!(peers, 4);
+    assert_eq!(peers, if single { 3 } else { 4 });
+    if single {
+        let read = |name| {
+            serde_json::from_slice::<Value>(&std::fs::read(work.join(".octos").join(name)).unwrap())
+                .unwrap()
+        };
+        let plan = read("pptx-page-plan.json");
+        let route = read("pptx-verification-plan.json");
+        assert_eq!(plan["require_final_review"], true);
+        let digest = pptx_dispatch::digest(&std::fs::read(work.join(single_reference)).unwrap());
+        assert_eq!(plan["pages"][0]["reference"]["sha256"], digest);
+        eprintln!(
+            "single-page admission: bound source {digest}, standalone arbiter and required final review"
+        );
+        let arbiter = SessionKey(route["arbiter_agent"].as_str().unwrap().into());
+        assert!(
+            PeerCheckpointHandoff::capture(&staged, MAIN_PROFILE_ID, &arbiter, &work).is_some()
+        );
+    }
     eprintln!(
         "route test: live={real}, requests={}, peers={peers}, maker jobs={}",
         model.requested.load(Ordering::SeqCst),
@@ -469,10 +509,13 @@ fn check_page_handoffs(work: &Path, peers: &Path) {
         ));
         assert_eq!(
             result["cover_workflow"]["assembly_ready"],
-            n == 1,
+            n + 1 == plan["pages"].as_array().unwrap().len(),
             "{result}"
         );
-        assert_eq!(count_parent(), n);
+        assert_eq!(
+            count_parent(),
+            usize::from(result["cover_workflow"]["assembly_ready"] == true)
+        );
         replay.push((reviewer, result));
     }
     for (reviewer, mut result) in replay {

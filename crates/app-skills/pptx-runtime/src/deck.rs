@@ -309,10 +309,17 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
         out.join("blank.pptx"),
         &file::save_bytes(&blank(&doc), "pptx")?,
     )?;
-    let resolved = ctx.write_json(
-        out.join("resolved-spec.json"),
-        &serde_json::to_value(&spec)?,
-    )?;
+    let mut resolved = serde_json::to_value(&spec)?;
+    for page in resolved["pages"]
+        .as_array_mut()
+        .context("missing resolved pages")?
+    {
+        crate::page_snapshot::portable_page(ctx, page, Path::new(""))?;
+    }
+    for source in &mut sources {
+        *source = ctx.binding(ctx.verify(source)?)?;
+    }
+    let resolved = ctx.write_json(out.join("resolved-spec.json"), &resolved)?;
     let blank_doc = open(ctx, &blank)?;
     ensure!(
         full_doc.slides.len() == spec.pages.len() && blank_doc.slides.len() == spec.pages.len(),
@@ -492,7 +499,9 @@ pub fn render(ctx: &Context, r: &Value) -> Result<Value> {
     let doc = open_bytes(&src, &bytes)?;
     drop(bytes);
     if doc.slides.len() > 1 && crate::review_routes::per_page(ctx)? {
-        let name = r["assembly"].as_str().context("per_page renders individual candidates before compilation; for an optional final deck render supply its native assembly receipt in assembly")?;
+        let name = r["assembly"].as_str().context(
+            "rendering a compiled per_page deck requires its native assembly receipt in assembly",
+        )?;
         let receipt = crate::page_assembly::verified_receipt(ctx, &ctx.binding(name)?)?;
         ensure!(
             receipt["output"] == input,

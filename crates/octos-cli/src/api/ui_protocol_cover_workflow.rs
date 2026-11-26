@@ -10,7 +10,8 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-const SCRIPT: &str = include_str!("cover_page.octoscript");
+const SCRIPT: &str =
+    include_str!("../../../octos-agent/resource-skills/pptx/workflows/editable-page.octoscript");
 // The old script accepts exactly the same historical outcomes. The new branch
 // adds a reviewer self-referral without changing their replay or pending phase.
 const PRE_REVIEW_REFERRAL_SCRIPT: &str =
@@ -106,6 +107,12 @@ pub(super) fn advance(
 ) -> Result<String> {
     advance_bound(root, pair, page, kind, id, outcome, None)
 }
+pub(super) struct ReceiptExpectation<'a> {
+    pub phase: &'a str,
+    pub candidate: &'a str,
+    pub review: Option<&'a str>,
+}
+
 pub(super) fn advance_bound(
     root: &Path,
     pair: &str,
@@ -113,8 +120,9 @@ pub(super) fn advance_bound(
     kind: &str,
     id: &str,
     outcome: &str,
-    predecessor: Option<(&str, Option<&str>)>,
+    expected: Option<ReceiptExpectation<'_>>,
 ) -> Result<String> {
+    let expected_phase = expected.as_ref().map(|e| e.phase);
     let parent = root
         .parent()
         .ok_or_else(|| eyre!("missing supervisor directory"))?;
@@ -125,7 +133,7 @@ pub(super) fn advance_bound(
         "invalid page pair"
     );
     let leaf = format!("{pair}.json");
-    let lock = peer_io::mutation_lock(&dir);
+    let lock = peer_io::mutation_lock(&dir.join(&leaf));
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let fingerprint = digest(SCRIPT.as_bytes());
     let mut journal: Value = match peer_io::read_peer_control_file(&dir, &leaf, 2 * 1024 * 1024)? {
@@ -147,6 +155,10 @@ pub(super) fn advance_bound(
     if kind != "start" {
         if let Some(old) = events.iter().find(|v| v["kind"] == kind && v["id"] == id) {
             ensure!(old["outcome"] == outcome, "conflicting receipt");
+            ensure!(
+                expected_phase.is_none_or(|p| old["next"] == p),
+                "receipt replay conflicts with workflow phase"
+            );
             return old["next"]
                 .as_str()
                 .map(str::to_owned)
@@ -160,8 +172,10 @@ pub(super) fn advance_bound(
         if !consumes {
             let mut prior = Vec::new();
             if kind != "candidate" {
-                let (candidate, review) =
-                    predecessor.ok_or_else(|| eyre!("missing verified evidence for recovery"))?;
+                let evidence = expected
+                    .as_ref()
+                    .ok_or_else(|| eyre!("missing verified evidence for recovery"))?;
+                let (candidate, review) = (evidence.candidate, evidence.review);
                 prior.push(json!({"kind":"candidate","id":candidate,"outcome":"published"}));
                 if kind == "decision" {
                     prior.push(json!({"kind":"verdict","id":review.ok_or_else(||eyre!("missing verified rejection"))?,"outcome":"manual"}));
@@ -173,6 +187,10 @@ pub(super) fn advance_bound(
         events.push(incoming);
     }
     let next = follow(&projection(events))?;
+    ensure!(
+        expected_phase.is_none_or(|p| p == next),
+        "native disposition differs from workflow phase {next}"
+    );
     if kind != "start" {
         events.last_mut().unwrap()["next"] = json!(next);
     }
@@ -219,6 +237,80 @@ mod tests {
         let resumed: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(resumed["events"][0], prior);
         assert_eq!(resumed["workflow_sha256"], digest(SCRIPT.as_bytes()));
+    }
+
+    #[test]
+    fn independent_page_journals_commit_concurrent_receipts() {
+        use std::{sync::Barrier, thread, time::Instant};
+        for count in [1, 20] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("peers");
+            let barrier = Barrier::new(count);
+            let mut times = thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for i in 0..count {
+                    let (barrier, root) = (&barrier, &root);
+                    workers.push(scope.spawn(move || {
+                        let id = i.to_string();
+                        let pair = digest(id.as_bytes());
+                        barrier.wait();
+                        let start = Instant::now();
+                        assert_eq!(
+                            advance(root, &pair, &id, "candidate", "c", "published").unwrap(),
+                            "review"
+                        );
+                        start.elapsed().as_micros()
+                    }));
+                }
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            times.sort();
+            eprintln!(
+                "page journal candidate-to-review, pages={count}, p95_us={}",
+                times[(95 * count).div_ceil(100) - 1]
+            );
+            assert_eq!(
+                std::fs::read_dir(temp.path().join("pptx-cover-workflow"))
+                    .unwrap()
+                    .count(),
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn a_conflicting_phase_cannot_commit_or_replay_an_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("peers");
+        let pair = digest(b"page");
+        let event = |expected| {
+            advance_bound(
+                &root,
+                &pair,
+                "p",
+                "candidate",
+                "c",
+                "published",
+                Some(ReceiptExpectation {
+                    phase: expected,
+                    candidate: "c",
+                    review: None,
+                }),
+            )
+        };
+        assert!(event("arbitrate").is_err());
+        let journal = tmp
+            .path()
+            .join("pptx-cover-workflow")
+            .join(format!("{pair}.json"));
+        assert!(!journal.exists());
+        assert_eq!(event("review").unwrap(), "review");
+        let before = std::fs::read(&journal).unwrap();
+        assert!(event("repair").is_err());
+        assert_eq!(std::fs::read(journal).unwrap(), before);
     }
 
     #[test]

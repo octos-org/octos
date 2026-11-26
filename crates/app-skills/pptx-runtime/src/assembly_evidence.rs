@@ -56,7 +56,7 @@ pub(crate) fn independent(ctx: &Context, policy: &Value, reviewer: &str) -> Resu
                     |page| page["reviewer_session"].as_str().map(page_gate::identity)
                         == Some(page_gate::identity(reviewer))
                 ),
-            "choose an independent reviewer from the frozen page roster for optional final inspection"
+            "choose an independent reviewer from the frozen page roster for final inspection"
         );
     }
     if route["mode"] == "independent_visual" {
@@ -551,6 +551,10 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
         "only the continuation coordinator may record assembly evidence"
     );
     let review = if review_routes::per_page(ctx)? && r.get("review").is_none() {
+        ensure!(
+            !review_routes::requires_final_review(ctx)?,
+            "the frozen page plan requires an independent review of the assembled deck; supply its current review binding"
+        );
         let key =
             json!({"task_id":policy["task_id"],"assembly":ctx.binding(string(r,"assembly")?)?});
         ensure!(

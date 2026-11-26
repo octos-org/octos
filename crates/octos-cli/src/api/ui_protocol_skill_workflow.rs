@@ -24,6 +24,8 @@ struct Request {
     #[serde(default)]
     instructions: String,
     min_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_final_review: bool,
 }
 
 pub(super) fn schema() -> Value {
@@ -33,6 +35,7 @@ pub(super) fn schema() -> Value {
             "background":{"type":"string","description":"Existing text-free plate, workspace-relative."},
             "inputs":{"type":"array","items":{"type":"string"}}}}},
         "deliverable":{"type":"string","description":"Workspace-relative output PPTX path."},
+        "require_final_review":{"type":"boolean","description":"Require independent review of the assembled deck and its renders in addition to page signoff."},
         "instructions":{"type":"string"},"min_score":{"type":"integer","minimum":0,"maximum":100}
     }})
 }
@@ -346,9 +349,18 @@ impl Host {
             }
             rows.push(row);
         }
-        let plan = json!({"schema_version":2,"coordinator_session":owner,"pages":rows,"shared_brief":request.instructions,
+        let mut plan = json!({"schema_version":2,"coordinator_session":owner,"pages":rows,"shared_brief":request.instructions,
             "min_score":request.min_score.unwrap_or(95),"rubric":{"content":20,"editability":20,"typography":20,"readability":15,"fidelity":15,"sources":10}});
-        let prepare = json!({"action":"page_workflow_prepare","task_id":run,"stagnant_attempts":2,"deliverables":[request.deliverable],"page_plan":plan});
+        if request.require_final_review {
+            plan["require_final_review"] = json!(true);
+        }
+        let mut prepare = json!({"action":"page_workflow_prepare","task_id":run,"stagnant_attempts":2,"deliverables":[request.deliverable],"page_plan":plan});
+        if let [page] = request.pages.as_slice() {
+            prepare["arbiter_agent"] = json!(
+                self.prepare_peer(&run, page, "arbiter", &bindings[0])
+                    .await?
+            );
+        }
         let prepared = plugin.execute(&prepare).await?;
         ensure!(prepared.success, "PPTX workflow setup: {}", prepared.output);
         let result: Value =

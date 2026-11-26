@@ -173,7 +173,7 @@ never assigns a score. `ready_for_assembly:true` is admission evidence;
 
 For a reconstruction, bind the labeled reference image and any original text measurements to the page. Freeze explicit user requirements for lettering in the page row's `source_typography` map. For example, `{"side-label":{"box":[100,210,70,28],"source_glyph":"italic","source_angle_deg":20}}` requires a native italic label with that baseline. The box uses original-image pixels and can be omitted for an ID in the measurements. Either style field can be supplied independently. The review template includes measured source regions and angled baselines. The independent reviewer records additional visible marks, including those missed by OCR.
 
-For per_page delivery, freeze one independent reviewer per page, submit delivery_checks on each candidate and finish with the assembly receipt as described in [assembled delivery](assembled-delivery.md). For a separately requested whole-deck review, the independent reviewer checks the actual final PPTX, native
+For per_page delivery, freeze one independent reviewer per page, submit delivery_checks on each candidate and finish with the assembly receipt as described in [assembled delivery](assembled-delivery.md). For a separately requested whole-deck review, set `require_final_review: true` at admission. The independent reviewer checks the actual final PPTX, native
 editability, page order/continuity and its renders against the accepted pages.
 Changed pages return to their existing makers and get fresh acceptance before
 another assembly. Preserve valid evidence for unchanged pages.

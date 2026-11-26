@@ -391,6 +391,11 @@ pub(crate) fn asset(ctx: &Context, v: &mut Value, base: &Path) -> Result<()> {
         .as_str()
         .or_else(|| v.get("path").and_then(Value::as_str))
         .ok_or_else(|| anyhow::anyhow!("asset needs a path"))?;
+    let base = match v.get("path_base") {
+        None => base,
+        Some(scope) if scope == "workspace" => ctx.root.as_path(),
+        _ => anyhow::bail!("unknown asset path_base"),
+    };
     let path = ctx.path(base.join(p))?;
     let b = ctx.binding(&path).with_context(|| format!(
         "asset reference {p:?}, resolved from {}; relative asset paths use the containing spec/page directory, not the workspace root", base.display()))?;

@@ -38,6 +38,16 @@ pub(crate) fn workspace_plan(ctx: &Context, request: &Value, owner: &str) -> Res
     plan(request, owner)
 }
 
+/// Older page plans used independent page signoff as their delivery gate.
+pub(crate) fn requires_final_review(ctx: &Context) -> Result<bool> {
+    let route = load_plan(ctx)?;
+    if route["mode"] != "per_page" {
+        return Ok(true);
+    }
+    let roster = ctx.json(ctx.verify(&route["page_plan"])?)?;
+    Ok(roster["require_final_review"] == true)
+}
+
 fn per_page_plan(request: &Value) -> Result<Value> {
     ensure!(
         request.get("reviewer_agent").is_none(),

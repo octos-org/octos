@@ -689,8 +689,14 @@ impl PublicationRouter {
             .as_str()
             .ok_or_else(|| eyre!("missing publishing turn"))?;
         let id = revision_id("assembly", &key);
-        stage.publish(queue.scheduler,&self.root,&caller,turn,
-            "All page workflows independently accepted their current candidates. Assemble and verify the requested PowerPoint with the frozen page plan.",&id).map_err(|e|eyre!(e))?;
+        let instruction = if queue.plan["require_final_review"] == true {
+            "Assemble and render the frozen pages. Obtain assembly_review_submit from an independent roster reviewer for this assembly and render receipt, then supply that verdict to evidence_assembled."
+        } else {
+            "All page workflows independently accepted their current candidates. Assemble and verify the requested PowerPoint with the frozen page plan."
+        };
+        stage
+            .publish(queue.scheduler, &self.root, &caller, turn, instruction, &id)
+            .map_err(|e| eyre!(e))?;
         Ok(
             json!({"status":"complete","workflow_observed":true,"assembly_ready":true,"supervisor_notified":true}),
         )
@@ -1023,16 +1029,9 @@ impl PublicationRouter {
                 id.as_str(),
             )
         };
-        let required_phase = match (manual, decision) {
-            (false, None) if reviewer_followup => "review",
-            (false, None) | (true, Some("confirm")) => "repair",
-            (true, None) => "arbitrate",
-            (true, Some("dispute")) => "review",
-            _ => eyre::bail!("invalid verified decision"),
-        };
         ensure!(
-            phase == required_phase,
-            "native disposition differs from signed evidence"
+            decision.is_none() || (manual && matches!(decision, Some("confirm" | "dispute"))),
+            "invalid verified decision"
         );
         let cid = revision_id("candidate", &candidate);
         let intent = super::cover_workflow::advance_bound(
@@ -1042,25 +1041,25 @@ impl PublicationRouter {
             kind,
             receipt_id,
             outcome,
-            Some((&cid, Some(&id))),
+            Some(super::cover_workflow::ReceiptExpectation {
+                phase,
+                candidate: &cid,
+                review: Some(&id),
+            }),
         )?;
-        ensure!(
-            intent == phase,
-            "native gate and cover workflow disagree: {phase} vs {intent}"
-        );
         let phase = intent.as_str();
-        let (name, target, instruction) = match (phase, manual, decision) {
-            ("review", false, None) if reviewer_followup => (
+        let (name, target, instruction) = match phase {
+            "review" if reviewer_followup => (
                 reviewer_name,
                 &reviewer,
                 "Complete the independent whole-page review on the same candidate. Compare the bound original and current render. Submit the review template with this verdict_id as replaces_verdict_id. A correction to the report uses the same PPTX.",
             ),
-            ("repair", false, None) | ("repair", true, Some("confirm")) => (
+            "repair" => (
                 maker_name,
                 &maker,
                 "Repair all authorized findings for this page together, then publish the new candidate.",
             ),
-            ("arbitrate", true, None) => {
+            "arbitrate" => {
                 let (name, stage) = arbiter
                     .as_ref()
                     .ok_or_else(|| eyre!("missing confirmation peer"))?;
@@ -1070,7 +1069,7 @@ impl PublicationRouter {
                     "Independently inspect the current candidate and every manual finding. Submit page_repair_decide with both revision IDs and observations for every manual finding.",
                 )
             }
-            ("review", true, Some("dispute")) => (
+            "review" => (
                 reviewer_name,
                 &reviewer,
                 "Read the independent decision and revise the signed review on the evidence.",
@@ -1188,7 +1187,11 @@ impl PublicationRouter {
             "verdict",
             &id,
             "approved",
-            Some((&cid, None)),
+            Some(super::cover_workflow::ReceiptExpectation {
+                phase: "complete",
+                candidate: &cid,
+                review: None,
+            }),
         )?;
         ensure!(next == "complete", "workflow expected {next}");
         if let Some(host) = self.skill_run()? {

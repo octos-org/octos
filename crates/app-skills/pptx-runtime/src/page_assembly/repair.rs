@@ -114,10 +114,10 @@ fn prepare(
     }
     drop(bytes);
     let next = receipt_body(
+        ctx,
         &json!({"path":relative(ctx,output)?,"sha256":hash}),
         inputs,
-        false,
-    );
+    )?;
     let width = old_renders["requested_width"]
         .as_u64()
         .or_else(|| images[0]["width"].as_u64())
@@ -301,7 +301,7 @@ pub(super) fn promote(
         );
     }
     ensure!(
-        *new == receipt_body(&new["output"], &inputs, false)
+        *new == receipt_body(ctx, &new["output"], &inputs)?
             && new_render["input"] == new["output"]
             && new_render["engine_revision"] == new["engine_revision"],
         "staged repair is for different approved inputs"
