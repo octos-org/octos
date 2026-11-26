@@ -14,6 +14,7 @@ use octos_bus::telegram_api::Update;
 use super::super::external_turns::tests::{Fixture, restart, scripted, serve, unique};
 use super::super::im_bridge::tests::ME;
 use super::super::im_config::{ServeIm, start, tests::config};
+use super::super::tests::test_support::until;
 use super::*;
 
 const TOKEN: &str = "900:fake-secret";
@@ -195,16 +196,6 @@ async fn start_telegram(
     )
     .await
     .unwrap()
-}
-
-async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-    for _ in 0..1000 {
-        if let Some(done) = ready() {
-            return done;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("{what} did not happen");
 }
 
 #[test]
@@ -429,7 +420,7 @@ async fn neither_an_unreadable_update_nor_a_panic_holds_up_the_bot_and_it_is_pol
                 assert_ne!(message.text, "panic", "a bug that panics on one message");
             }
         };
-        poll_with(&bot, handle).await
+        poll_with(&bot, handle, |_| async {}).await
     });
     until("asking from 64", || fake.asked_from(64).then_some(())).await;
     assert_eq!(*seen.lock().unwrap(), ["one", "panic", "two"]);
@@ -444,4 +435,46 @@ async fn neither_an_unreadable_update_nor_a_panic_holds_up_the_bot_and_it_is_pol
     );
     assert_eq!(fake.most_polling.load(Ordering::SeqCst), 1);
     poller.abort();
+}
+
+/// T-0690: a button press, the keyboard, the ACK and the invalidating edit.
+#[tokio::test]
+async fn approval_buttons_press_and_edit_through_the_bot_api() {
+    let press = json!({ "update_id": 9, "callback_query": { "id": "cb-9", "from": { "id": ME, "is_bot": false }, "data": "imp:0123456789abcdef:a", "message": { "message_id": 42, "date": 1, "chat": { "id": ME, "type": "private" } } } });
+    let update: Update = serde_json::from_value(press).unwrap();
+    let callback = im_callback(update.callback_query.as_ref().unwrap()).unwrap();
+    let got = (
+        callback.chat,
+        callback.callback_id.as_str(),
+        callback.data.as_str(),
+    );
+    assert_eq!(got, (ME, "cb-9", "imp:0123456789abcdef:a"));
+
+    let (fake, url) = FakeTelegram::start().await;
+    let bot = TelegramBotApi::new(&url, TOKEN);
+    let keyboard = [vec![("Approve".to_owned(), "imp:x:a".to_owned())]];
+    let id = bot
+        .send_message_keyboard(ME, "Approval", false, None, &keyboard)
+        .await
+        .unwrap();
+    bot.answer_callback_query("cb-9", Some("Approved."), false)
+        .await
+        .unwrap();
+    bot.edit_message_text(ME, id, "Approved.", false)
+        .await
+        .unwrap();
+    let calls = fake.calls.lock().unwrap();
+    let called = |method: &str| &calls.iter().find(|(m, ..)| m == method).unwrap().1;
+    assert_eq!(
+        called("sendMessage")["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+        json!("imp:x:a")
+    );
+    assert_eq!(
+        called("answerCallbackQuery")["callback_query_id"],
+        json!("cb-9")
+    );
+    assert_eq!(
+        called("editMessageText")["reply_markup"]["inline_keyboard"],
+        json!([])
+    );
 }

@@ -1334,6 +1334,16 @@ pub(crate) async fn g1_raise_approval(
     panic!("the approval never became pending");
 }
 
+pub(crate) async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..1000 {
+        if let Some(done) = ready() {
+            return done;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what} did not happen");
+}
+
 /// The approval ids `session/open` lists as pending for `connection`.
 pub(crate) async fn g1_opened_pending(
     state: &Arc<AppState>,
