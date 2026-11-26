@@ -291,11 +291,18 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
         }
         sources = crate::page_snapshot::freeze(ctx, &spec)?;
     }
+    let authored_rotations = crate::repair_export::authored_rotations(&spec);
     let ocr_placement = crate::ocr_placement::apply(ctx, &mut spec)?;
     let doc = from_spec(ctx, &spec)?;
     let full = out.join("editable.pptx");
     let full_bytes = file::save_bytes(&doc, "pptx")?;
     let full_doc = open_bytes(&full, &full_bytes)?;
+    let checked_rotations = crate::repair_export::verify_rotations(
+        authored_rotations,
+        &spec,
+        &full_doc,
+        &ocr_placement,
+    )?;
     if let Some(intent) = r.get("repair_intent") {
         crate::repair_export::check(ctx, &full_doc, intent)?;
     }
@@ -330,6 +337,7 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     );
     let mut result = json!({"schema_version":1,"engine_revision":crate::ENGINE_REV,"runtime":"rust","spec":ctx.binding(resolved)?,"editable":ctx.binding(&full)?,"blank":ctx.binding(&blank)?,"pages":spec.pages.iter().map(|p|&p.id).collect::<Vec<_>>(),"quality_approved":false});
     result["sources"] = json!(sources);
+    result["verified_text_rotations"] = json!(checked_rotations);
     if let Some(intent) = r.get("repair_intent") {
         result["repair_intent"] = intent.clone();
     }

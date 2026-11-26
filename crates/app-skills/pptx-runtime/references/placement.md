@@ -12,7 +12,11 @@ as a width/height pair and `lines` with `id`, `text`, `box` and an optional
 `polygon`. The runtime measures native glyphs, uses the polygon baseline when available,
 and translates misplaced single-line text to its source anchor. It keeps the authored
 wording, font size and frame dimensions. The build receipt records each correction in
-`ocr_placement`. Check the rendered result for weight, fitting and perspective.
+`ocr_placement`. The polygon supplies an undirected axis. The runtime chooses
+the tilt nearest the authored reading direction and keeps the authored rotation
+at a perpendicular tie. Native export reopens the PPTX and checks every authored
+text rotation before rendering. The receipt records the count in
+`verified_text_rotations`. Check the rendered result for weight, fitting and perspective.
 
 When an OCR reading is wrong, retain the verified wording. For a geometrically bad
 detection, mark that line `geometry_status: "rejected"` in a source-reviewed

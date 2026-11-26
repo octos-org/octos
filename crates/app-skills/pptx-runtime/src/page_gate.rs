@@ -426,6 +426,7 @@ pub fn publish(ctx: &Context, request: &Value) -> Result<Value> {
         Some(path) => ctx.binding(path)?,
         None => build["editable"].clone(),
     };
+    crate::repair_export::check_prior_cycle(ctx, &build, &artifact)?;
     if let Some(intent) = build.get("repair_intent") {
         ctx.verify(intent)?;
         if artifact["sha256"] != build["editable"]["sha256"] {

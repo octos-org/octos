@@ -99,6 +99,10 @@ enum Change {
         id: String,
         reason: String,
     },
+    KeepInArtwork {
+        id: String,
+        reason: String,
+    },
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,7 +137,9 @@ fn reconcile(report: &Report, copy: &mut editable_copy::Copy) -> Result<Reconcil
         let (id, reason, text, must_exist) = match change {
             Change::Add { id, text, reason } => (id, reason, Some(text), false),
             Change::Replace { id, text, reason } => (id, reason, Some(text), true),
-            Change::Exclude { id, reason } => (id, reason, None, true),
+            Change::Exclude { id, reason } | Change::KeepInArtwork { id, reason } => {
+                (id, reason, None, true)
+            }
         };
         ensure!(
             !id.trim().is_empty() && !reason.trim().is_empty() && accounted.insert(id),
@@ -229,6 +235,10 @@ pub(crate) fn check_before_freeze(ctx: &Context, plan: &Value) -> Result<()> {
             let reference = reference(row)?.context("recorded source review has no original")?;
             let source = source_binding(ctx, reference)?;
             let saved = receipt(ctx, binding)?;
+            if let Some(plate) = saved.get("plate") {
+                ctx.verify(plate)
+                    .context("reviewed background plate changed")?;
+            }
             ensure!(
                 saved["reviewer"] == page_gate::identity(string(row, "reviewer_session")?)
                     && saved["current_revision"] == revision(plan, row, &source)?,
@@ -259,8 +269,22 @@ pub(crate) fn check_candidate_source(ctx: &Context, row: &Value) -> Result<()> {
         let saved = receipt(ctx, binding)?;
         ctx.verify(&saved["source"])
             .context("independently reviewed source changed")?;
+        if let Some(plate) = saved.get("plate") {
+            ctx.verify(plate)
+                .context("reviewed background plate changed")?;
+        }
     }
     Ok(())
+}
+
+pub(crate) fn artwork_owned(ctx: &Context, row: &Value) -> Result<BTreeSet<String>> {
+    let Some(binding) = row.get(FIELD) else {
+        return Ok(BTreeSet::new());
+    };
+    let saved = receipt(ctx, binding)?;
+    Ok(serde_json::from_value(
+        saved.get("artwork_owned_ids").cloned().unwrap_or(json!([])),
+    )?)
 }
 
 pub(crate) fn require_init(ctx: &Context, plan: &Value, row: &Value) -> Result<()> {
@@ -311,20 +335,32 @@ pub fn review(ctx: &Context, request: &Value) -> Result<Value> {
         "prepare editable_copy on the draft page first; use an empty map for a text-free source",
     )?;
     let before = revision(&plan, row, &source)?;
-    let token = fs::digest(&serde_json::to_vec(&(&before, row.get(FIELD)))?);
+    let plate = row
+        .get("approved_background")
+        .map(|b| source_binding(ctx, b))
+        .transpose()?;
+    let token = if let Some(plate) = &plate {
+        fs::digest(&serde_json::to_vec(&(&before, row.get(FIELD), plate))?)
+    } else {
+        fs::digest(&serde_json::to_vec(&(&before, row.get(FIELD)))?)
+    };
     let Some(value) = report else {
         return Ok(
-            json!({"page":id,"source":source,"expected_sha256":token,"next":"Inspect the original by region, then reconcile the draft editable_copy and submit a report. Read help topic source_copy_review for the schema."}),
+            json!({"page":id,"source":source,"plate":plate,"expected_sha256":token,"next":"Inspect the original by region. Where source wording or ownership is disputed, compare the same region of the supplied plate before reconciling editable_copy. Read help topic source_copy_review for the schema."}),
         );
     };
     let expected = string(request, "expected_sha256")?;
-    if let Some(binding) = row.get(FIELD) {
-        let saved = receipt(ctx, binding)?;
+    let previous = row
+        .get(FIELD)
+        .map(|binding| receipt(ctx, binding))
+        .transpose()?;
+    if let (Some(binding), Some(saved)) = (row.get(FIELD), &previous) {
         if saved["current_revision"] == before
             && saved["input_revision"] == expected
             && saved["report"] == value
+            && saved.get("plate") == plate.as_ref()
         {
-            return Ok(response(binding, &saved));
+            return Ok(response(binding, saved));
         }
     }
     ensure!(
@@ -339,12 +375,43 @@ pub fn review(ctx: &Context, request: &Value) -> Result<Value> {
         serde_json::from_value(value.clone()).context("invalid source-copy review report")?;
     let reconciliation = reconcile(&report, &mut copy)?;
     let ready = reconciliation.unconfirmed.is_empty() && report.unresolved.is_empty();
+    let mut owned: BTreeSet<String> = previous
+        .as_ref()
+        .filter(|r| r["source"] == source && r.get("plate") == plate.as_ref())
+        .and_then(|r| r.get("artwork_owned_ids"))
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    for change in &report.changes {
+        match change {
+            Change::KeepInArtwork { id, .. } => {
+                ensure!(
+                    plate.is_some(),
+                    "keep_in_artwork requires a bound background plate"
+                );
+                if ready {
+                    owned.insert(id.clone());
+                }
+            }
+            Change::Add { id, .. } if ready => {
+                owned.remove(id);
+            }
+            _ => {}
+        }
+    }
     if ready {
         plan["pages"][idx]["editable_copy"] = json!(copy);
     }
-    let saved = json!({"kind":"source-copy-review-v1","page":id,"source":source,"reviewer":reviewer,
+    let mut saved = json!({"kind":"source-copy-review-v1","page":id,"source":source,"reviewer":reviewer,
         "input_revision":token,"current_revision":revision(&plan,&plan["pages"][idx],&source)?,
         "report":value,"automatic_additions":reconciliation.additions,"unconfirmed_ids":reconciliation.unconfirmed,"ready_to_freeze":ready});
+    if let Some(plate) = plate {
+        saved["plate"] = plate;
+    }
+    if !owned.is_empty() {
+        saved["artwork_owned_ids"] = json!(owned);
+    }
     let bytes = serde_json::to_vec_pretty(&saved)?;
     let path = ctx.path(format!("{ARCHIVE}/{}.json", fs::digest(&bytes)))?;
     if !path.exists() {

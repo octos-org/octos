@@ -75,6 +75,38 @@ struct Anchor {
     lift: f64,
 }
 
+// A detector's baseline is an axis: swapping its endpoints leaves the ink
+// unchanged. Choose the direction closest to the maker's reading direction.
+// At a perpendicular tie the polygon cannot choose either direction.
+fn aligned_rotation(axis: f64, authored: f64) -> Option<f64> {
+    let delta = (axis - authored + 90.).rem_euclid(180.) - 90.;
+    (delta.abs() > 3. && 90. - delta.abs() > 1. / 60_000.)
+        .then(|| geometry::angle(authored + delta, 0.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_tilt_is_invariant_to_reversing_the_detector_edge() {
+        for (axis, authored, expected) in [
+            (-32., 0., Some(-32.)),
+            (-32., 170., Some(148.)),
+            (90., 84., Some(90.)),
+            (90., -84., Some(-90.)),
+            (12., 350., Some(12.)),
+            (0., 179., None),
+            (90., 0., None),
+            (-0.0523, -0.0523, None),
+        ] {
+            for reading in [axis, axis + 180., axis - 180.] {
+                assert_eq!(aligned_rotation(reading, authored), expected);
+            }
+        }
+    }
+}
+
 fn anchor(line: &Value, canvas: [f64; 2]) -> Option<Anchor> {
     let rect = geometry::rect(&line["box"]).ok()?;
     let [x, y, w, h] = rect;
@@ -158,9 +190,7 @@ pub(crate) fn apply(ctx: &Context, spec: &mut Spec) -> Result<Vec<Value>> {
             a.center = a.center.map(|coordinate| coordinate * scale);
             a.lift *= scale;
             let mut trial = t.clone();
-            if let Some(angle) = a.angle
-                && geometry::angle(angle, trial.rotation).abs() > 3.
-            {
+            if let Some(angle) = a.angle.and_then(|axis| aligned_rotation(axis, t.rotation)) {
                 trial.rotation = angle;
             }
             let (_, _, measured) = placement::measure(spec, &trial)?;
