@@ -345,11 +345,18 @@ pub(crate) fn validate(
     let pass = verdict["accepted"] == true;
     let data = &verdict[FIELD];
     let old = prior.map(|v| &v[FIELD]);
+    let replays_rejection = !pass && old == Some(data);
+    if !data["scope"].is_null() && !replays_rejection {
+        ensure!(
+            matches!(data["scope"].as_str(), Some("whole_page" | "local")),
+            "invalid source_detail_review.scope: use the exact value whole_page after comparing the entire original and current render, or local for a partial review; put observations in the region basis"
+        );
+    }
     // A rejection can be submitted early; previously recorded source facts still travel with it.
     if pass {
         ensure!(
             data["scope"] == "whole_page",
-            "a local repair review cannot approve a page; inspect the whole original and final render"
+            "whole-page approval requires source_detail_review.scope = whole_page after comparing the entire original and current render; a local repair review remains unsigned"
         );
         for file in [&contract["original"], &candidate["render"]] {
             ensure!(
@@ -459,7 +466,6 @@ pub(crate) fn validate(
     let mut original = None;
     let mut objects = None;
     let mut remaining = 64 * 1024 * 1024u64;
-    let replays_rejection = !pass && old == Some(data);
     for (id, item) in entries {
         ensure!(!id.trim().is_empty(), "empty source detail ID");
         if !item["box_correction"].is_null() {
