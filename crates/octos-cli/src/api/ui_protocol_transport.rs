@@ -31562,6 +31562,75 @@ async fn handle_session_fork(
         }
     }
 
+    // T-0751 (P1, N13/T-0746): the child must inherit the parent's EXPLICIT
+    // permission selection. Without a record the child's fresh key falls
+    // through to the Code defaults (workspace_write/allow) — silently
+    // widening a parent the user set to read_only/deny. Persist the parent's
+    // selection to the child BEFORE reporting success; a failed inherit
+    // removes the child copy and fails the fork rather than shipping a
+    // widened session. A poisoned (corrupt/unreadable) parent record
+    // poisons the child too — the failure state must not be widened either.
+    let fork_profile = new_key
+        .profile_id()
+        .map(ToOwned::to_owned)
+        .or_else(|| resolved_profile_id.clone());
+    if let Some(parent_state) = session_permission_profiles()
+        .get_state_explicit(&params.session_id, fork_profile.as_deref())
+    {
+        let inherit = async {
+            let stored = parent_state?;
+            let data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+                .map(|runtime| runtime.data_dir.clone())
+                .unwrap_or_else(|| {
+                    sessions
+                        .try_lock()
+                        .map(|guard| guard.data_dir())
+                        .unwrap_or_default()
+                });
+            let key = new_key.clone();
+            let profile = fork_profile.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::runtime::session_permissions::persist_session_permission(
+                    &data_dir,
+                    profile.as_deref(),
+                    &key,
+                    stored,
+                )
+            })
+            .await
+            .map_err(|_| SessionPermissionError {
+                kind: "session_permission_io",
+                detail: "fork permission inherit task failed".into(),
+            })
+            .and_then(|result| result)?;
+            session_permission_profiles().set(
+                new_key.clone(),
+                fork_profile.as_deref(),
+                stored.selection,
+                stored.approval_policy,
+            );
+            Ok::<(), SessionPermissionError>(())
+        }
+        .await;
+        if let Err(error) = inherit {
+            // Fail closed: drop the child copy and refuse the fork.
+            let mut sessions_guard = sessions.lock().await;
+            let _ = sessions_guard.delete(&new_key).await;
+            drop(sessions_guard);
+            session_permission_profiles().remove(&new_key, fork_profile.as_deref());
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::internal_error(format!(
+                    "{method}: failed to inherit the parent's permission profile: {}",
+                    error.detail
+                ))
+                .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+            );
+            return;
+        }
+    }
+
     let result = octos_core::ui_protocol::SessionForkResult {
         new_session_id: new_key,
         parent_session_id: params.session_id,

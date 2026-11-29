@@ -1137,6 +1137,114 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
 
+// T-0751 (N13 P1): a fork of a session with an explicit permission
+// selection inherits it — the child must not silently widen a
+// read_only/deny parent into the workspace_write/allow defaults.
+#[tokio::test]
+async fn fork_inherits_the_parents_explicit_permission_profile() {
+    use octos_core::ui_protocol::{
+        PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileSelection,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = state_with_sessions(temp.path());
+    let sessions = state.sessions.as_ref().unwrap().clone();
+    let data_dir = temp.path().to_path_buf();
+    let run_fork =
+        |base: &str, stored: Option<(PermissionProfileMode, PermissionNetworkPolicy)>| {
+            let sessions = sessions.clone();
+            let state = Arc::clone(&state);
+            let data_dir = data_dir.clone();
+            let base = base.to_owned();
+            async move {
+                let parent = SessionKey(format!("local:{base}"));
+                sessions
+                    .lock()
+                    .await
+                    .add_message(&parent, octos_core::Message::user("root"))
+                    .await
+                    .unwrap();
+                if let Some((mode, network)) = stored {
+                    let stored = StoredSessionPermissionProfile {
+                        selection: PermissionProfileSelection { mode, network },
+                        approval_policy: None,
+                    };
+                    crate::runtime::session_permissions::persist_session_permission(
+                        &data_dir, None, &parent, stored,
+                    )
+                    .unwrap();
+                    session_permission_profiles().set(parent.clone(), None, stored.selection, None);
+                }
+                let (ws, _rx) = ws_connection_for_test(8);
+                handle_session_fork(
+                    &ws,
+                    &state,
+                    None,
+                    None,
+                    "f".into(),
+                    octos_core::ui_protocol::SessionForkParams {
+                        session_id: parent.clone(),
+                        new_chat_id: format!("{base}-child"),
+                        copy_messages: None,
+                    },
+                )
+                .await;
+                parent.fork_child(&format!("{base}-child"))
+            }
+        };
+    let stored = |state: &Arc<AppState>, child: &SessionKey| {
+        effective_session_permission_state(state, child, None)
+            .unwrap()
+            .selection
+    };
+
+    // read_only/deny inherits (the P1 leak shape).
+    let child = run_fork(
+        "ro",
+        Some((
+            PermissionProfileMode::ReadOnly,
+            PermissionNetworkPolicy::Deny,
+        )),
+    )
+    .await;
+    let selection = stored(&state, &child);
+    assert_eq!(selection.mode, PermissionProfileMode::ReadOnly);
+    assert_eq!(selection.network, PermissionNetworkPolicy::Deny);
+
+    // workspace_write/deny inherits (write ok, network denied).
+    let child = run_fork(
+        "ww",
+        Some((
+            PermissionProfileMode::WorkspaceWrite,
+            PermissionNetworkPolicy::Deny,
+        )),
+    )
+    .await;
+    let selection = stored(&state, &child);
+    assert_eq!(selection.mode, PermissionProfileMode::WorkspaceWrite);
+    assert_eq!(selection.network, PermissionNetworkPolicy::Deny);
+
+    // DangerFullAccess/allow inherits (full parent).
+    let child = run_fork(
+        "full",
+        Some((
+            PermissionProfileMode::DangerFullAccess,
+            PermissionNetworkPolicy::Allow,
+        )),
+    )
+    .await;
+    let selection = stored(&state, &child);
+    assert_eq!(selection.mode, PermissionProfileMode::DangerFullAccess);
+    assert_eq!(selection.network, PermissionNetworkPolicy::Allow);
+
+    // No explicit record: the child keeps the fresh-session default
+    // (workspace_write/allow on a local code session), unchanged by the fix.
+    let child = run_fork("plain", None).await;
+    let selection = stored(&state, &child);
+    assert_eq!(selection.mode, PermissionProfileMode::WorkspaceWrite);
+    assert_eq!(selection.network, PermissionNetworkPolicy::Allow);
+}
+
 // ---- UPCR-2026-023 pending-question reconnect + capability gating ----
 
 // ----- UPCR-2026-007: capability advertisement on `SessionOpened` -----
