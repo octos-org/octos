@@ -15,10 +15,11 @@
 #     range. Editing the spec doc alone does NOT satisfy this because the
 #     spec edit may be unrelated (typo fix, broken link, etc.).
 #   * Pure test files are NOT protocol-visible (T-0766): the explicit
-#     filename patterns `ui_protocol_tests.rs`, `ui_protocol_*_tests.rs`
-#     and `ui_protocol_*_test_support.rs` under crates/octos-cli/src/api
-#     are excluded from the code-level trigger. The exclusion is only
-#     these names — it never skips the directory or other protocol code.
+#     filename patterns `ui_protocol_tests.rs`, `ui_protocol_*_tests.rs`,
+#     `ui_protocol_test_support.rs` and `ui_protocol_*_test_support.rs`
+#     under crates/octos-cli/src/api are excluded from the code-level
+#     trigger. The exclusion is only these names — it never skips the
+#     directory or other protocol code.
 #   * Both record shapes satisfy the gate: legacy `..._UPCR_YYYY_NNN_SLUG.md`
 #     and decentralized `..._UPCR_YYYY_RXXXXXXXX_SLUG.md` (T-0328; mint new
 #     ids with scripts/new-upcr.py, never from a shared "next free number").
@@ -368,6 +369,7 @@ spec_changes="$(collect_names "$range" trigger "$SPEC_GLOB")"
 is_protocol_test_file() {
   case "$1" in
     crates/octos-cli/src/api/ui_protocol_tests.rs) return 0 ;;
+    crates/octos-cli/src/api/ui_protocol_test_support.rs) return 0 ;;
     crates/octos-cli/src/api/ui_protocol_*_tests.rs) return 0 ;;
     crates/octos-cli/src/api/ui_protocol_*_test_support.rs) return 0 ;;
     *) return 1 ;;

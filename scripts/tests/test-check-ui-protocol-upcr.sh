@@ -651,6 +651,7 @@ scenario_test_files_only_no_gate() {
     cd "$dir"
     printf '// test edits only\n' > crates/octos-cli/src/api/ui_protocol_alpha_tests.rs
     printf '// test support edits\n' > crates/octos-cli/src/api/ui_protocol_beta_test_support.rs
+    printf '// shared helper edits\n' > crates/octos-cli/src/api/ui_protocol_test_support.rs
     printf '// aggregate test edits\n' > crates/octos-cli/src/api/ui_protocol_tests.rs
     git add -A
     git commit --quiet -m "test: adjust protocol tests only"
