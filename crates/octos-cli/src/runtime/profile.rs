@@ -898,15 +898,20 @@ impl ProfileRuntime {
                 self.profile_id
             )
         })?;
-        let rebuilt = self.rebuild_plugin_layer_using(reload).await?;
-        if rebuilt.fingerprint_moved {
-            // An external install/remove landed mid-build; the first result
-            // pairs stale inputs with a fresh fingerprint. Rebuild once from
-            // the settled inputs — a second move is left for the next lazy
-            // freshness check rather than looping forever.
-            return self.rebuild_plugin_layer_using(reload).await;
+        let mut attempts = 0;
+        loop {
+            let rebuilt = self.rebuild_plugin_layer_using(reload).await?;
+            attempts += 1;
+            if !rebuilt.fingerprint_moved {
+                return Ok(rebuilt);
+            }
+            if rebuild_move_budget_exhausted(attempts) {
+                return Err(eyre::eyre!(
+                    "profile '{}' plugin inputs kept moving through {attempts} attempts; refusing to cache a stale rebuild",
+                    self.profile_id
+                ));
+            }
         }
-        Ok(rebuilt)
     }
 
     async fn rebuild_plugin_layer_using(
@@ -2646,5 +2651,24 @@ mod tests {
         std::fs::remove_dir_all(&bundled).unwrap();
         let (grants, strict) = derive_sandbox_read_grants(home.path());
         assert!(!strict && grants == [platform.to_string_lossy().into_owned()]);
+    }
+}
+
+/// alan0x r3: the mid-build-move retry budget — after this many moved
+/// attempts a rebuild is refused instead of cached (its after-scan
+/// fingerprint matches the settled disk, so caching would serve the stale
+/// prompt indefinitely).
+fn rebuild_move_budget_exhausted(attempts: usize) -> bool {
+    attempts >= 3
+}
+
+#[cfg(test)]
+mod rebuild_settle_tests {
+    // Movement retries while the budget lasts, then refuses.
+    #[test]
+    fn should_refuse_only_after_the_move_budget() {
+        assert!(!super::rebuild_move_budget_exhausted(1));
+        assert!(!super::rebuild_move_budget_exhausted(2));
+        assert!(super::rebuild_move_budget_exhausted(3));
     }
 }
