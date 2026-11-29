@@ -3,7 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    # DEMO ONLY (T-0808): lets PRs stacked on this branch run CI. Never merge.
+    branches: [main, test/0808-demo-base]
     types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
   workflow_dispatch:
