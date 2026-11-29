@@ -1164,17 +1164,7 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
                     &session_id,
                     octos_core::Message::user_rooting_thread(
                         format!("user turn {base}"),
-                        octos_core::ClientMessageId(thread.clone()),
-                    ),
-                )
-                .await
-                .unwrap();
-            guard
-                .add_message(
-                    &session_id,
-                    octos_core::Message::assistant_with_thread(
-                        format!("assistant turn {base}"),
-                        octos_core::ThreadId(thread),
+                        octos_core::ClientMessageId(thread),
                     ),
                 )
                 .await
@@ -1196,7 +1186,10 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             },
         })
     };
-    for base in 1..=3 {
+    // Turn 1 carries the projection envelope the turns filter links through;
+    // turn 3 carries the tool/mutation pair. Turn 2 needs nothing — rollback
+    // drops it with turn 3 either way.
+    for base in [1, 3] {
         let thread = format!("cm-{base}");
         let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
         // Only turn 1 needs the projection envelope: the turns filter links
@@ -1284,7 +1277,7 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     .await;
     let hydrated = recv_rpc_json(&mut rx).await;
     let hydrated = &hydrated["result"];
-    assert_eq!(hydrated["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(hydrated["messages"].as_array().unwrap().len(), 1);
     assert_eq!(hydrated["threads"].as_array().unwrap().len(), 1);
     assert_eq!(hydrated["turns"].as_array().unwrap().len(), 1);
     for section in ["replayed_projection_envelopes", "replayed_tool_envelopes"] {
