@@ -1339,8 +1339,7 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         ("call-1", "exec", Some(false)),
         ("call-2", "exec", Some(true)),
         ("call-3", "edit_file", Some(false)),
-        // call-4 (read_file) has no retained completion: outcome unknown.
-        // call-5 is reused across turns with opposite outcomes: ambiguous.
+        // call-4: no retained completion. call-5: ambiguous. call-6: boundary.
         ("call-5", "exec", Some(false)),
         ("call-5", "exec", Some(true)),
         ("call-6", "exec", Some(true)),
@@ -1389,7 +1388,6 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
     assert_eq!(row("call-1")["is_error"], true);
     assert_eq!(row("call-2")["is_error"], false);
     assert_eq!(row("call-3")["is_error"], true);
-    // No retained completion: the field is absent ("unknown"), never guessed.
     assert!(row("call-4").get("is_error").is_none());
     // Reused id with opposite outcomes: both rows omit is_error.
     let call5: Vec<_> = messages
@@ -1400,7 +1398,6 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
     for row in call5 {
         assert!(row.get("is_error").is_none(), "{row}");
     }
-    // Only the later success was retained: the older failed row must not
     // inherit it — both rows omit is_error.
     let call6: Vec<_> = messages
         .iter()
