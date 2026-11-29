@@ -20,13 +20,11 @@ on:
 # Release artifacts are built by release.yml, not this workflow.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  # PR updates cancel superseded runs. Main pushes and manual dispatches
-  # preserve the running workflow, but retain the default single pending
-  # slot: a third arrival can still replace the pending second run.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-  # Multi-pending main runs remain a follow-up. A static queue:max would
-  # conflict with PR cancellation; the earlier queue:1 expression was also
-  # invalid (the accepted values are single and max).
+  # Every run contains every commit of the run it replaces, so a newer run on
+  # the same ref always supersedes an older one — on main as on a PR. Main
+  # CI takes hours and main sees several merges an hour: keeping superseded
+  # runs queued made the head's own CI land long after the merge it checks.
+  cancel-in-progress: true
 
 permissions:
   actions: read
