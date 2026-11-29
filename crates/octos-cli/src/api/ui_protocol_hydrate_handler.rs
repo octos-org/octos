@@ -198,7 +198,7 @@ async fn handle_session_hydrate(
     // completions for one id disagree, the outcome is ambiguous and the row
     // omits is_error ("unknown") instead of showing one occurrence's result
     // for both.
-    let tool_outcomes: std::collections::HashMap<String, bool> = {
+    let completions_by_id: std::collections::HashMap<String, Vec<bool>> = {
         let mut by_id: std::collections::HashMap<String, Vec<bool>> =
             std::collections::HashMap::new();
         for event in &retained {
@@ -209,12 +209,6 @@ async fn handle_session_hydrate(
             }
         }
         by_id
-            .into_iter()
-            .filter_map(|(id, outcomes)| {
-                let first = outcomes[0];
-                outcomes.iter().all(|&o| o == first).then_some((id, first))
-            })
-            .collect()
     };
     let canonical_envelopes = if expose_message_id {
         retained
@@ -280,6 +274,29 @@ async fn handle_session_hydrate(
             &session.messages,
             &canonical_envelopes,
         );
+        // UPCR-2026-086 (alan0x r2): an id's outcome is shown only when every
+        // durable tool row with it can be matched — the row count must equal
+        // the retained completions and they must agree. A completion that
+        // fell out of retention must not lend its outcome to an older row.
+        let tool_outcomes: std::collections::HashMap<String, bool> = {
+            let mut rows_by_id: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for msg in &session.messages {
+                if msg.role.as_str() == "tool"
+                    && let Some(id) = msg.tool_call_id.as_deref()
+                {
+                    *rows_by_id.entry(id).or_default() += 1;
+                }
+            }
+            completions_by_id
+                .iter()
+                .filter_map(|(id, outcomes)| {
+                    (rows_by_id.get(id.as_str()).copied().unwrap_or(0) == outcomes.len()
+                        && outcomes.iter().all(|&o| o == outcomes[0]))
+                    .then_some((id.clone(), outcomes[0]))
+                })
+                .collect()
+        };
         let messages = if include_set.messages {
             Some(
                 session

@@ -1320,6 +1320,10 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
             ("call-4", "file body"),
             ("call-5", "first try failed"),
             ("call-5", "retry succeeded"),
+            // alan0x r2: two rows, but the failed completion fell out of
+            // retention — only the later success remains. Ambiguous too.
+            ("call-6", "first try failed"),
+            ("call-6", "retry succeeded"),
         ] {
             sessions
                 .add_message(
@@ -1339,6 +1343,7 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         // call-5 is reused across turns with opposite outcomes: ambiguous.
         ("call-5", "exec", Some(false)),
         ("call-5", "exec", Some(true)),
+        ("call-6", "exec", Some(true)),
     ] {
         ledger.append_notification(UiNotification::ToolCompleted(ToolCompletedEvent {
             session_id: session_id.clone(),
@@ -1398,6 +1403,16 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         .collect();
     assert_eq!(call5.len(), 2);
     for row in call5 {
+        assert!(row.get("is_error").is_none(), "{row}");
+    }
+    // Only the later success was retained: the older failed row must not
+    // inherit it — both rows omit is_error.
+    let call6: Vec<_> = messages
+        .iter()
+        .filter(|row| row["tool_call_id"] == "call-6")
+        .collect();
+    assert_eq!(call6.len(), 2);
+    for row in call6 {
         assert!(row.get("is_error").is_none(), "{row}");
     }
 }
