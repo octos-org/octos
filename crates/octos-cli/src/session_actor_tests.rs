@@ -1589,12 +1589,12 @@ impl Drop for ActiveFactory {
 
 impl ActorSpawnFactory for FakeFactory {
     fn spawn(&self, params: SpawnParams<'_>) -> ActorParts {
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(active, Ordering::SeqCst);
         self.entered
             .lock()
             .unwrap()
             .push(params.session_key.0.clone());
-        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_active.fetch_max(active, Ordering::SeqCst);
         let _active = ActiveFactory(self.active.clone());
         let behavior = self
             .behaviors
