@@ -690,20 +690,31 @@ async fn native_worker_inherits_bound_permissions() {
         temp.path().into(),
         tx,
     )
-    .with_sandbox(sandbox)
+    .with_sandbox(SandboxConfig {
+        workspace_write: true,
+        ..sandbox
+    })
     .with_child_tool_factory({
         let observer = observer.clone();
         Arc::new(move || observer.clone())
     });
     let args = json!({"task":"Inspect the effective grant.","mode":"sync","allowed_tools":["inspect_grant"]});
-    let missing = spawn
+    let spawn = Arc::new(spawn);
+    let alias = crate::tools::SpawnAgentTool::with_delegate(spawn.clone());
+    let direct = alias.execute(&args).await.unwrap();
+    assert!(direct.success, "{}", direct.output);
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        Some(EffectivePermissions::workspace_write())
+    );
+    let missing = alias
         .execute_with_context(&ToolContext::zero(), &args)
         .await
         .err()
         .expect("a native worker needs its parent binding");
     assert!(missing.to_string().contains("parent permission binding"));
-    parent.register(spawn);
-    let result = parent.execute("spawn", &args).await.unwrap();
+    parent.register_arc(spawn);
+    let result = parent.execute("spawn_agent", &args).await.unwrap();
     assert!(result.success, "{}", result.output);
     assert_eq!(*observer.0.lock().unwrap(), Some(permissions));
 }

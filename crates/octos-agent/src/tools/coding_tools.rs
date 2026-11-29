@@ -1250,12 +1250,15 @@ fn spawned_task_id(result: &ToolResult) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-async fn spawn_agent_without_delegate(args: &Value, ctx: &ToolContext) -> Result<ToolResult> {
-    if let Some(supervisor) = ctx.task_supervisor.as_ref() {
+async fn spawn_agent_without_delegate(
+    args: &Value,
+    ctx: Option<&ToolContext>,
+) -> Result<ToolResult> {
+    if let Some(supervisor) = ctx.and_then(|c| c.task_supervisor.as_ref()) {
         let task_id = supervisor.register_with_input(
             "spawn_agent",
             &format!("codex-spawn-{}", next_exec_session_id()),
-            ctx.parent_session_key.as_deref(),
+            ctx.and_then(|c| c.parent_session_key.as_deref()),
             Some(args.clone()),
         );
         supervisor.mark_failed(
@@ -1355,10 +1358,17 @@ impl Tool for SpawnAgentTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        self.execute_with_context(&ToolContext::zero(), args).await
+        let ambient = TOOL_CTX.try_with(Clone::clone).ok();
+        self.spawn(ambient.as_ref(), args).await
     }
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
+        self.spawn(Some(ctx), args).await
+    }
+}
+
+impl SpawnAgentTool {
+    async fn spawn(&self, ctx: Option<&ToolContext>, args: &Value) -> Result<ToolResult> {
         // Issue #971 (M14-C): resolve the optional `role` argument
         // against the typed `RoleTemplate` registry BEFORE we forward to
         // the native spawn delegate. Unknown values fail at the boundary
@@ -1436,17 +1446,17 @@ impl Tool for SpawnAgentTool {
             return spawn_agent_without_delegate(args, ctx).await;
         };
         let spawn_args = normalize_spawn_agent_args_with_role(args, role_template);
-        let result = delegate.execute_with_context(ctx, &spawn_args).await?;
+        let result = match ctx {
+            Some(ctx) => delegate.execute_with_context(ctx, &spawn_args).await?,
+            None => delegate.execute(&spawn_args).await?,
+        };
         if !result.success {
             return Ok(result);
         }
         // Correlate this invocation by its returned native handle. Snapshot
         // differences/newest-task heuristics can select a concurrent sibling.
-        let task = spawned_task_id(&result).and_then(|id| {
-            ctx.task_supervisor
-                .as_ref()
-                .and_then(|supervisor| supervisor.get_task(id))
-        });
+        let supervisor = ctx.and_then(|c| c.task_supervisor.as_ref());
+        let task = spawned_task_id(&result).and_then(|id| supervisor?.get_task(id));
         // The external agent_mcp backend completes its dispatch inline even
         // when the caller omitted mode; it has no native supervised handle.
         let completes_inline = spawn_args.get("mode").and_then(Value::as_str) == Some("sync")
@@ -1495,11 +1505,9 @@ impl Tool for SpawnAgentTool {
         // registry to learn the effective policy — defeating the
         // M14-C acceptance "role/tool/sandbox/model policy resolved
         // by the server runtime".
-        if let (Some(template), Some(task_id), Some(supervisor)) = (
-            role_template,
-            resolved_task_id.as_deref(),
-            ctx.task_supervisor.as_ref(),
-        ) {
+        if let (Some(template), Some(task_id), Some(supervisor)) =
+            (role_template, resolved_task_id.as_deref(), supervisor)
+        {
             // Issue #971 codex iter-4 P2 + iter-5 P2: the
             // `allowed_tools` field IS effective when no manifest is
             // referenced (the spawn tool's child registry runs under
