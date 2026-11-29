@@ -333,7 +333,7 @@ pub struct AppState {
     /// surfaces. Chat traffic uses `/api/ui-protocol/ws` exclusively as
     /// of M9-α-5/α-6.
     pub broadcaster: Arc<EventBroadcaster>,
-    /// UPCR-2026-R18IMST: the in-memory IM status registry `start_serve_im`
+    /// UPCR-2026-R0181A057: the in-memory IM status registry `start_serve_im`
     /// feeds and `im/status/get` reads.
     pub im_status: ui_protocol_transport::im_status::ImStatusRegistry,
     /// Server start time.

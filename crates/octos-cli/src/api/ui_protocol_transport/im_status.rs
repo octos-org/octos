@@ -1,4 +1,4 @@
-//! UPCR-2026-R18IMST (`im/status/get`): the in-memory, redacted IM status
+//! UPCR-2026-R0181A057 (`im/status/get`): the in-memory, redacted IM status
 //! registry `start_serve_im` feeds and the handler reads. Recording is
 //! append-only observation; the query NEVER triggers a poll, probe send,
 //! redelivery, config reload or write.
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 /// One poll cycle: the long-poll wait plus a beat. Unreachable = no
-/// successful poll for three cycles (UPCR-2026-R18IMST).
+/// successful poll for three cycles (UPCR-2026-R0181A057).
 pub(crate) const REACHABILITY_WINDOW: Duration = Duration::from_secs(3 * (30 + 2));
 
 #[derive(Clone)]
@@ -117,7 +117,7 @@ impl ImStatusRegistry {
                         target_label: label.clone(),
                     })
                     .collect::<Vec<_>>();
-                // Reachability from observed times only (UPCR-2026-R18IMST):
+                // Reachability from observed times only (UPCR-2026-R0181A057):
                 // no poll succeeds for three cycles and the bot is lost.
                 let window = chrono::Duration::from_std(REACHABILITY_WINDOW)
                     .unwrap_or_else(|_| chrono::Duration::seconds(96));
@@ -180,7 +180,7 @@ pub(crate) fn masked_label<I: std::fmt::Display>(id: &ImChannelId<I>) -> String 
     format!("{}…{tail}", id.platform)
 }
 
-/// `im/status/get` (UPCR-2026-R18IMST): the redacted snapshot the caller is
+/// `im/status/get` (UPCR-2026-R0181A057): the redacted snapshot the caller is
 /// authorized to see. Global needs admin authority (no profile-scoped
 /// connection); a profile connection sees only its own bindings.
 pub(crate) async fn handle_im_status_get(

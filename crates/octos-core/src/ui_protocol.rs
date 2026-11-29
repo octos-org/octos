@@ -1444,7 +1444,7 @@ pub mod methods {
     /// Replaces `GET /api/status` — agent/server status (distinct from
     /// `/api/auth/status` which stays REST).
     pub const SYSTEM_STATUS_GET: &str = "system/status.get";
-    /// UPCR-2026-R18IMST: authenticated, redacted, read-only IM status.
+    /// UPCR-2026-R0181A057: authenticated, redacted, read-only IM status.
     pub const IM_STATUS_GET: &str = "im/status/get";
     /// Replaces `GET /api/my/content` — content gallery listing.
     pub const CONTENT_LIST: &str = "content/list";
@@ -4304,7 +4304,7 @@ pub struct SystemStatusGetResult {
     pub status: Value,
 }
 
-/// Params for `im/status/get` (UPCR-2026-R18IMST). Empty: the caller's own
+/// Params for `im/status/get` (UPCR-2026-R0181A057). Empty: the caller's own
 /// scope. `scope: "global"` asks for the whole serve and requires admin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImStatusGetParams {
@@ -4336,7 +4336,7 @@ pub struct ImBotStatus {
     pub last_error: Option<ImStatusError>,
 }
 
-/// `im/status/get` reachability states (UPCR-2026-R18IMST).
+/// `im/status/get` reachability states (UPCR-2026-R0181A057).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImBotState {

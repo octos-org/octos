@@ -618,7 +618,7 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
 - `catalog/bootstrap` (gate `catalog.bootstrap.v1`, UPCR-2026-R9631FCFB)
 - `session/chat/create` (gate `session.chat_workspace.v1`, UPCR-2026-R1EFC56A3)
 - `system/status.get`
-- `im/status/get` (UPCR-2026-R18IMST)
+- `im/status/get` (UPCR-2026-R0181A057)
 - `content/list`, `content/delete`, `content/bulk_delete`
 - `memory/overview`, `memory/entity`, `cron/create`, `cron/delete`, `cron/list`, `cron/toggle`
 - `memory/search`, `memory/load`, `memory/ingest`, `memory/request`,
@@ -2652,7 +2652,7 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
 #### `im/status/get`
 
 - Gate: none (WS-native; advertised through `supported_methods` so an older
-  server simply lacks it — UPCR-2026-R18IMST).
+  server simply lacks it — UPCR-2026-R0181A057).
 - Params type: `ImStatusGetParams` — `{ scope?: "global" }`; empty means the
   caller's own scope.
 - Result type: `ImStatusGetResult` — `{ observed_at, config_display_path,

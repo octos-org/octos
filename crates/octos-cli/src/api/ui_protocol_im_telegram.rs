@@ -214,7 +214,7 @@ pub(crate) fn im_callback(query: &CallbackQuery) -> Option<ImCallback> {
     })
 }
 
-/// The stable `im/status/get` code for a poll failure (UPCR-2026-R18IMST):
+/// The stable `im/status/get` code for a poll failure (UPCR-2026-R0181A057):
 /// never the raw API text.
 fn im_poll_error_code(error: &ApiError) -> &'static str {
     match error {

@@ -1137,6 +1137,73 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
 
+// UPCR-2026-R0181A057: im/status/get — capability, empty config, scoping and
+// the forbidden global scope from a profile connection.
+#[tokio::test]
+async fn im_status_get_scopes_the_redacted_snapshot() {
+    use octos_core::ui_protocol::ImStatusGetParams;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = state_with_sessions(temp.path());
+    let id = super::im_bridge::ImChannelId {
+        platform: "telegram".into(),
+        bot: 12344821,
+    };
+    state.im_status.register(
+        &id,
+        "telegram…4821".into(),
+        vec![
+            ("coding".into(), "chat-a".into()),
+            ("other".into(), "chat-b".into()),
+        ],
+    );
+    state.im_status.received(&id);
+    async fn ask(
+        state: Arc<AppState>,
+        profile: Option<&'static str>,
+        scope: Option<&'static str>,
+    ) -> Value {
+        let (ws, mut rx) = ws_connection_for_test(8);
+        let params = ImStatusGetParams {
+            scope: scope.map(str::to_owned),
+        };
+        super::im_status::handle_im_status_get(&ws, &state, profile, "h".into(), params).await;
+        recv_rpc_json(&mut rx).await
+    }
+    // Global (admin) view: the bot with both bindings.
+    let global = ask(state.clone(), None, None).await;
+    let global_bots = &global["result"]["bots"];
+    assert_eq!(global_bots.as_array().unwrap().len(), 1);
+    assert_eq!(global_bots[0]["bindings"].as_array().unwrap().len(), 2);
+    // Profile view: server-side filtered to that profile's binding.
+    let scoped = ask(state.clone(), Some("coding"), None).await;
+    let bots = scoped["result"]["bots"].as_array().unwrap();
+    assert_eq!(bots.len(), 1);
+    assert_eq!(bots[0]["bindings"].as_array().unwrap().len(), 1);
+    // BH3GEI r2: bot-wide activity stays out of the scoped view.
+    assert!(bots[0]["last_received_at"].is_null() && bots[0]["last_error"].is_null());
+    assert_eq!(bots[0]["unconfirmed_outbound_count"], 0);
+    assert!(!global["result"]["bots"][0]["last_received_at"].is_null());
+    // BH3GEI r2: binding targets are masked at registration.
+    let label = super::im_status::masked_target_label("coding:telegram:chat-alpha");
+    assert_eq!(label, "…lpha");
+    // The redaction never carries token/env/sender fields.
+    let text = serde_json::to_string(&scoped["result"]).unwrap();
+    for secret in ["token", "token_env", "allowed_senders", "12344821"] {
+        assert!(!text.contains(secret), "{secret} leaked");
+    }
+    // A profile connection asking for the global scope is refused, not
+    // disguised as empty.
+    let refused = ask(state.clone(), Some("coding"), Some("global")).await;
+    assert_eq!(
+        refused["error"]["data"]["kind"],
+        "im_status_scope_forbidden"
+    );
+    // BH3GEI r2: unknown scopes are invalid params, not silent own-scope.
+    let bad = ask(state, Some("coding"), Some("group")).await;
+    assert_eq!(bad["error"]["data"]["kind"], "invalid_params");
+}
+
 // UPCR-2026-086: hydrate tool rows carry the ledger's recorded outcome, so
 // a reloaded client no longer guesses success/failure from the output text —
 // two identical "Error:" bodies from different calls keep their own outcome.
@@ -1409,71 +1476,6 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             .ends_with("first-turn-output.txt")
     );
     assert!(mutated.exists(), "the file survives the rollback");
-// UPCR-2026-R18IMST: im/status/get — capability, empty config, scoping and
-// the forbidden global scope from a profile connection.
-#[tokio::test]
-async fn im_status_get_scopes_the_redacted_snapshot() {
-    use octos_core::ui_protocol::ImStatusGetParams;
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = state_with_sessions(temp.path());
-    let id = super::im_bridge::ImChannelId {
-        platform: "telegram".into(),
-        bot: 12344821,
-    };
-    state.im_status.register(
-        &id,
-        "telegram…4821".into(),
-        vec![
-            ("coding".into(), "chat-a".into()),
-            ("other".into(), "chat-b".into()),
-        ],
-    );
-    state.im_status.received(&id);
-    async fn ask(
-        state: Arc<AppState>,
-        profile: Option<&'static str>,
-        scope: Option<&'static str>,
-    ) -> Value {
-        let (ws, mut rx) = ws_connection_for_test(8);
-        let params = ImStatusGetParams {
-            scope: scope.map(str::to_owned),
-        };
-        super::im_status::handle_im_status_get(&ws, &state, profile, "h".into(), params).await;
-        recv_rpc_json(&mut rx).await
-    }
-    // Global (admin) view: the bot with both bindings.
-    let global = ask(state.clone(), None, None).await;
-    let global_bots = &global["result"]["bots"];
-    assert_eq!(global_bots.as_array().unwrap().len(), 1);
-    assert_eq!(global_bots[0]["bindings"].as_array().unwrap().len(), 2);
-    // Profile view: server-side filtered to that profile's binding.
-    let scoped = ask(state.clone(), Some("coding"), None).await;
-    let bots = scoped["result"]["bots"].as_array().unwrap();
-    assert_eq!(bots.len(), 1);
-    assert_eq!(bots[0]["bindings"].as_array().unwrap().len(), 1);
-    // BH3GEI r2: bot-wide activity stays out of the scoped view.
-    assert!(bots[0]["last_received_at"].is_null() && bots[0]["last_error"].is_null());
-    assert_eq!(bots[0]["unconfirmed_outbound_count"], 0);
-    assert!(!global["result"]["bots"][0]["last_received_at"].is_null());
-    // BH3GEI r2: binding targets are masked at registration.
-    let label = super::im_status::masked_target_label("coding:telegram:chat-alpha");
-    assert_eq!(label, "…lpha");
-    // The redaction never carries token/env/sender fields.
-    let text = serde_json::to_string(&scoped["result"]).unwrap();
-    for secret in ["token", "token_env", "allowed_senders", "12344821"] {
-        assert!(!text.contains(secret), "{secret} leaked");
-    }
-    // A profile connection asking for the global scope is refused, not
-    // disguised as empty.
-    let refused = ask(state.clone(), Some("coding"), Some("global")).await;
-    assert_eq!(
-        refused["error"]["data"]["kind"],
-        "im_status_scope_forbidden"
-    );
-    // BH3GEI r2: unknown scopes are invalid params, not silent own-scope.
-    let bad = ask(state, Some("coding"), Some("group")).await;
-    assert_eq!(bad["error"]["data"]["kind"], "invalid_params");
 }
 
 #[test]

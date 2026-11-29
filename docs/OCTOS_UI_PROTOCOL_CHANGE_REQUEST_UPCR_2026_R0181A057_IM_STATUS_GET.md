@@ -1,4 +1,4 @@
-# UPCR-2026-R18IMST — `im/status/get`: an authenticated, redacted, read-only IM status snapshot
+# UPCR-2026-R0181A057 — `im/status/get`: an authenticated, redacted, read-only IM status snapshot
 
 Status: proposed
 PR: T-0782 (N18)
@@ -72,4 +72,4 @@ simply lacks it: a client then shows "this server version cannot report IM
 status" — never "not configured". When serve is down no query is possible;
 a startup error lives only in the operator terminal and service logs.
 
-Cite this record elsewhere as `UPCR-2026-R18IMST`.
+Cite this record elsewhere as `UPCR-2026-R0181A057`.
