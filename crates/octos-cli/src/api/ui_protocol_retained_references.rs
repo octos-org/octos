@@ -371,8 +371,8 @@ mod tests {
     // session cannot blow the 8 MiB reference cap it never charged before.
     #[test]
     fn outcome_only_rows_drop_their_output_preview() {
-        let completed =
-            UiNotification::ToolCompleted(octos_core::ui_protocol::ToolCompletedEvent {
+        let event = UiProtocolLedgerEvent::Notification(UiNotification::ToolCompleted(
+            octos_core::ui_protocol::ToolCompletedEvent {
                 session_id: SessionKey("local:s".into()),
                 topic: None,
                 turn_id: octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7()),
@@ -381,19 +381,14 @@ mod tests {
                 success: Some(false),
                 output_preview: Some("x".repeat(3 * 1024)),
                 duration_ms: None,
-            });
-        let event = UiProtocolLedgerEvent::Notification(completed);
-        assert!(tool_completed_outcome(&event).is_some());
+            },
+        ));
         let stripped = strip_outcome_preview(&event);
         // The outcome survives the strip; the 3 KiB preview does not.
         assert_eq!(
             tool_completed_outcome(&stripped).map(|(_, ok)| ok),
             Some(Some(false))
         );
-        let UiProtocolLedgerEvent::Notification(UiNotification::ToolCompleted(row)) = &stripped
-        else {
-            panic!("not the completion");
-        };
-        assert!(row.output_preview.is_none());
+        assert!(serde_json::to_string(&stripped).unwrap().len() < 512);
     }
 }

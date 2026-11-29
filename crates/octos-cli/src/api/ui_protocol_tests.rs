@@ -1412,9 +1412,7 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         .filter(|row| row["tool_call_id"] == "call-6")
         .collect();
     assert_eq!(call6.len(), 2);
-    for row in call6 {
-        assert!(row.get("is_error").is_none(), "{row}");
-    }
+    assert!(call6.iter().all(|row| row.get("is_error").is_none()));
 }
 
 // ---- UPCR-2026-023 pending-question reconnect + capability gating ----
