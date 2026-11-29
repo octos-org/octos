@@ -502,6 +502,9 @@ jobs:
       - name: Windows shard structure self-test
         run: python3 scripts/tests/test-ci-windows-shards.py
 
+      - name: Nightly Windows ARM64 clang-cl structure self-test
+        run: python3 scripts/tests/test-nightly-windows-arm.py
+
       - name: E2E build-profile pairing self-test
         run: python3 scripts/tests/test-ci-e2e-build-profile.py --self-test
         # The live check runs against the real ci.yml on every full-ci leg;
