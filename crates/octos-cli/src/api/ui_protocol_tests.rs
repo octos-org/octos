@@ -1282,10 +1282,7 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         );
     }
     assert!(hydrated["file_mutations"].as_array().unwrap().is_empty());
-    assert!(
-        mutated.exists(),
-        "the workspace file must survive the rollback"
-    );
+    assert!(mutated.exists(), "the workspace file must survive the rollback");
 }
 
 // ---- UPCR-2026-023 pending-question reconnect + capability gating ----
