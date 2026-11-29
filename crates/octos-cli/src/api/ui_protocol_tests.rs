@@ -1145,8 +1145,7 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
 #[tokio::test]
 async fn fork_inherits_the_parents_explicit_permission_profile() {
     use octos_core::ui_protocol::{
-        PermissionNetworkPolicy as Net, PermissionProfileMode as Mode,
-        PermissionProfileSelection,
+        PermissionNetworkPolicy as Net, PermissionProfileMode as Mode, PermissionProfileSelection,
     };
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1155,10 +1154,34 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
     let data_dir = temp.path().to_path_buf();
     // (name, parent selection, expected mode, expected file_access, network allowed)
     let cases = [
-        ("ro", Some((Mode::ReadOnly, Net::Deny)), Mode::ReadOnly, octos_agent::FileAccessMode::ReadOnly, false),
-        ("ww", Some((Mode::WorkspaceWrite, Net::Deny)), Mode::WorkspaceWrite, octos_agent::FileAccessMode::ReadWrite, false),
-        ("full", Some((Mode::DangerFullAccess, Net::Allow)), Mode::DangerFullAccess, octos_agent::FileAccessMode::ReadWrite, true),
-        ("plain", None, Mode::WorkspaceWrite, octos_agent::FileAccessMode::ReadWrite, true),
+        (
+            "ro",
+            Some((Mode::ReadOnly, Net::Deny)),
+            Mode::ReadOnly,
+            octos_agent::FileAccessMode::ReadOnly,
+            false,
+        ),
+        (
+            "ww",
+            Some((Mode::WorkspaceWrite, Net::Deny)),
+            Mode::WorkspaceWrite,
+            octos_agent::FileAccessMode::ReadWrite,
+            false,
+        ),
+        (
+            "full",
+            Some((Mode::DangerFullAccess, Net::Allow)),
+            Mode::DangerFullAccess,
+            octos_agent::FileAccessMode::ReadWrite,
+            true,
+        ),
+        (
+            "plain",
+            None,
+            Mode::WorkspaceWrite,
+            octos_agent::FileAccessMode::ReadWrite,
+            true,
+        ),
     ];
     for (name, selection, expect_mode, expect_access, expect_net) in cases {
         let parent = SessionKey(format!("local:{name}"));
@@ -1227,7 +1250,11 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
     )
     .await
     .unwrap();
-    assert!(!result.success, "a read_only fork child must not write: {}", result.output);
+    assert!(
+        !result.success,
+        "a read_only fork child must not write: {}",
+        result.output
+    );
     assert!(!target.exists(), "the refused write must leave no file");
 }
 
