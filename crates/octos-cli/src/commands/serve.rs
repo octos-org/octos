@@ -1,4 +1,6 @@
 //! Serve command: start the REST API server.
+// T-0765 evidence-only: comment change to force full-ci on the
+// draft PR so Clippy/doc tests/QoS also run before the ratchet.
 
 #[path = "shared_instance.rs"]
 mod shared_instance;
