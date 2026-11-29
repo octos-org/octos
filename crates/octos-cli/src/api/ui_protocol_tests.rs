@@ -1279,7 +1279,7 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         let envelopes = hydrated[section].as_array().unwrap();
         assert!(
             envelopes.iter().all(|e| e["thread_id"] == "cm-1"),
-            "{section} leaks a trimmed turn: {envelopes:?}"
+            "{section} leaks a trimmed turn"
         );
     }
     assert!(hydrated["file_mutations"].as_array().unwrap().is_empty());
