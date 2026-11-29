@@ -560,10 +560,19 @@ async fn a_queued_turn_after_interrupt_gets_history_plus_its_own_text() {
         .filter(|(role, _)| role == "user")
         .map(|(_, text)| text)
         .collect();
-    // The queued text is the final user message.
-    assert!(
-        users.last().unwrap().contains("KEY749_QUEUED_DONE"),
+    // Exactly one user row carries the queued text, and it is the final
+    // user row — a duplicated queue delivery must fail this (alan0x r3).
+    assert_eq!(
+        users
+            .iter()
+            .filter(|text| text.contains("KEY749_QUEUED_DONE"))
+            .count(),
+        1,
         "{users:?}"
+    );
+    assert_eq!(
+        users.last().unwrap().as_str(),
+        "KEY749-QUEUE：只回复 KEY749_QUEUED_DONE，不用工具。"
     );
     // The interrupted turn's prompt survives as history, exactly once.
     assert_eq!(
