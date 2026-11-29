@@ -193,6 +193,10 @@ pub(crate) struct TranscriptItem {
 pub(crate) struct SemanticBlockId(String);
 
 impl SemanticBlockId {
+    fn for_first_item(item: &TranscriptItem) -> Self {
+        Self(format!("semblk_{}", item.id.as_str()))
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -2018,7 +2022,10 @@ impl ContextManager {
     }
 
     pub(crate) fn state(&self) -> ContextState {
-        let semantic_head = self.semantic_blocks().into_iter().last();
+        let mut semantic_head = None;
+        visit_semantic_blocks(&self.items, |kind, _, _, members| {
+            semantic_head = Some((members[0], kind));
+        });
         ContextState {
             session_id: self.session_id.clone(),
             thread_id: self.thread_id.clone(),
@@ -2039,10 +2046,10 @@ impl ContextManager {
                 .map(|epoch| epoch.last_invalidation_reason.clone()),
             semantic_head_id: semantic_head
                 .as_ref()
-                .map(|block| block.id.as_str().to_owned()),
+                .map(|(first, _)| SemanticBlockId::for_first_item(first).0),
             semantic_head_kind: semantic_head
                 .as_ref()
-                .map(|block| semantic_block_kind_name(&block.kind).to_owned()),
+                .map(|(_, kind)| semantic_block_kind_name(kind).to_owned()),
         }
     }
 
@@ -4942,6 +4949,53 @@ fn rebuild_semantic_tool_groups(items: &mut [TranscriptItem]) {
 
 fn semantic_blocks_for_items(items: &[TranscriptItem]) -> Vec<SemanticBlock> {
     let mut blocks = Vec::new();
+    let mut parent_id: Option<SemanticBlockId> = None;
+    let mut prefix_hash = hash_json(&json!({
+        "schema": CONTEXT_MANAGER_SCHEMA,
+        "semantic_root": true,
+    }));
+
+    visit_semantic_blocks(items, |kind, closed, group_id, block_items| {
+        let id = SemanticBlockId::for_first_item(block_items[0]);
+        let item_ids = block_items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        let content_hash = hash_json(&json!({
+            "kind": &kind,
+            "items": block_items
+                .iter()
+                .map(|item| StableTranscriptHashItem::from(*item))
+                .collect::<Vec<_>>(),
+        }));
+        let prefix_hash_after = hash_json(&json!({
+            "parent_prefix_hash": prefix_hash,
+            "content_hash": content_hash,
+            "closed": closed,
+        }));
+        blocks.push(SemanticBlock {
+            id: id.clone(),
+            parent_id: parent_id.clone(),
+            kind,
+            group_id,
+            item_ids,
+            content_hash,
+            prefix_hash_after: prefix_hash_after.clone(),
+            estimated_tokens: estimate_semantic_block_tokens(&block_items),
+            closed,
+        });
+        parent_id = Some(id);
+        prefix_hash = prefix_hash_after;
+    });
+    blocks
+}
+
+/// Visit the same ordered, nonempty groups for states and full checkpoints.
+/// A status read only needs the last group's identity and kind.
+fn visit_semantic_blocks<'a>(
+    items: &'a [TranscriptItem],
+    mut visit: impl FnMut(SemanticBlockKind, bool, Option<String>, Vec<&'a TranscriptItem>),
+) {
     let mut index = 0usize;
     let mut consumed_group_items = HashSet::<TranscriptItemId>::new();
     let mut tool_group_members = HashMap::<String, Vec<&TranscriptItem>>::new();
@@ -4964,12 +5018,6 @@ fn semantic_blocks_for_items(items: &[TranscriptItem]) -> Vec<SemanticBlock> {
                     .iter()
                     .any(|item| matches!(item.kind, TranscriptItemKind::AssistantFinal { .. })))
     });
-    let mut parent_id: Option<SemanticBlockId> = None;
-    let mut prefix_hash = hash_json(&json!({
-        "schema": CONTEXT_MANAGER_SCHEMA,
-        "semantic_root": true,
-    }));
-
     while index < items.len() {
         if consumed_group_items.contains(&items[index].id) {
             index += 1;
@@ -5129,42 +5177,8 @@ fn semantic_blocks_for_items(items: &[TranscriptItem]) -> Vec<SemanticBlock> {
             )
         };
 
-        let item_ids = block_items
-            .iter()
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
-        let content_hash = hash_json(&json!({
-            "kind": &kind,
-            "items": block_items
-                .iter()
-                .map(|item| StableTranscriptHashItem::from(*item))
-                .collect::<Vec<_>>(),
-        }));
-        let prefix_hash_after = hash_json(&json!({
-            "parent_prefix_hash": prefix_hash,
-            "content_hash": content_hash,
-            "closed": closed,
-        }));
-        let first_item_id = item_ids
-            .first()
-            .expect("semantic block is built from at least one item");
-        let id = SemanticBlockId(format!("semblk_{}", first_item_id.as_str()));
-        blocks.push(SemanticBlock {
-            id: id.clone(),
-            parent_id: parent_id.clone(),
-            kind,
-            group_id,
-            item_ids,
-            content_hash,
-            prefix_hash_after: prefix_hash_after.clone(),
-            estimated_tokens: estimate_semantic_block_tokens(&block_items),
-            closed,
-        });
-        parent_id = Some(id);
-        prefix_hash = prefix_hash_after;
+        visit(kind, closed, group_id, block_items);
     }
-
-    blocks
 }
 
 fn estimate_semantic_block_tokens(items: &[&TranscriptItem]) -> usize {

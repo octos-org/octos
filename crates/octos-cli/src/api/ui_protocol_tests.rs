@@ -1429,6 +1429,13 @@ fn context_inspection_reuses_an_unchanged_checkpoint_and_persists_edits() {
     assert_eq!(std::fs::read(&path).unwrap(), checkpoint);
     // A valid canonical ledger with a broken active projection is repairable.
     let mut broken: Value = serde_json::from_slice(&checkpoint).unwrap();
+    let head = broken["semantic_blocks"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(broken["state"]["semantic_head_id"], head["id"]);
+    assert_eq!(broken["state"]["semantic_head_kind"], head["kind"]);
     broken["active_item_ids"] = json!([]);
     std::fs::write(&path, serde_json::to_vec(&broken).unwrap()).unwrap();
     assert_eq!(inspect(&history), first);
