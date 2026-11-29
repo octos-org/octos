@@ -1335,3 +1335,51 @@ async fn continuation_tool_identity_matches_conversation_and_native_observers() 
         );
     }
 }
+
+#[tokio::test]
+async fn should_extend_real_mutations_only_to_absolute_cap_then_synthesize() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("progress.txt");
+    std::fs::write(&path, "seed").unwrap();
+    let requests = RecordedRequests::default();
+    let responses = (0..3)
+        .map(|revision| {
+            tool_use(
+                vec![tool_call(
+                    &format!("edit-{revision}"),
+                    "write_file",
+                    serde_json::json!({"path": path, "content": format!("revision {revision}")}),
+                )],
+                0,
+                0,
+            )
+        })
+        .chain(std::iter::once(end_turn("final synthesis", 0, 0)))
+        .collect();
+    let provider = Arc::new(RequestRecordingProvider::new(responses, requests.clone()));
+    let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
+    let agent = Agent::new(
+        AgentId::new("progress-budget"),
+        provider,
+        ToolRegistry::with_builtins(dir.path()),
+        memory,
+    )
+    .with_config(AgentConfig {
+        max_iterations: 1,
+        save_episodes: false,
+        ..Default::default()
+    });
+    let result = agent
+        .process_message("make progress", &[], vec![])
+        .await
+        .unwrap();
+    assert_eq!(result.content, "final synthesis");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "revision 2");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[..3].iter().all(|(_, tools)| !tools.is_empty()));
+    assert!(
+        requests[3].1.is_empty(),
+        "absolute cap must synthesize tools-disabled"
+    );
+}
