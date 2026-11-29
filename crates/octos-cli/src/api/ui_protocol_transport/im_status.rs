@@ -298,14 +298,6 @@ mod tests {
         assert_eq!(registry.snapshot(None)[0].state, ImBotState::Unreachable);
     }
 
-    // BH3GEI r2: binding targets are masked — the raw session id never leaves.
-    #[test]
-    fn binding_labels_are_masked() {
-        let label = masked_target_label("coding:telegram:chat-alpha");
-        assert_eq!(label, "…lpha");
-        assert!(!label.contains("chat-alpha"));
-    }
-
     #[test]
     fn a_scoped_snapshot_keeps_only_the_callers_bindings() {
         let registry = ImStatusRegistry::default();

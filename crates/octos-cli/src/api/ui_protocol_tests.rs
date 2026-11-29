@@ -1429,7 +1429,6 @@ async fn im_status_get_scopes_the_redacted_snapshot() {
             ("other".into(), "chat-b".into()),
         ],
     );
-    state.im_status.poll_ok(&id);
     state.im_status.received(&id);
     async fn ask(
         state: Arc<AppState>,
@@ -1445,24 +1444,21 @@ async fn im_status_get_scopes_the_redacted_snapshot() {
     }
     // Global (admin) view: the bot with both bindings.
     let global = ask(state.clone(), None, None).await;
-    assert_eq!(global["result"]["bots"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        global["result"]["bots"][0]["bindings"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let global_bots = &global["result"]["bots"];
+    assert_eq!(global_bots.as_array().unwrap().len(), 1);
+    assert_eq!(global_bots[0]["bindings"].as_array().unwrap().len(), 2);
     // Profile view: server-side filtered to that profile's binding.
     let scoped = ask(state.clone(), Some("coding"), None).await;
     let bots = scoped["result"]["bots"].as_array().unwrap();
     assert_eq!(bots.len(), 1);
     assert_eq!(bots[0]["bindings"].as_array().unwrap().len(), 1);
     // BH3GEI r2: bot-wide activity stays out of the scoped view.
-    assert!(bots[0]["last_received_at"].is_null());
-    assert!(bots[0]["last_error"].is_null());
+    assert!(bots[0]["last_received_at"].is_null() && bots[0]["last_error"].is_null());
     assert_eq!(bots[0]["unconfirmed_outbound_count"], 0);
     assert!(!global["result"]["bots"][0]["last_received_at"].is_null());
+    // BH3GEI r2: binding targets are masked at registration.
+    let label = super::im_status::masked_target_label("coding:telegram:chat-alpha");
+    assert_eq!(label, "…lpha");
     // The redaction never carries token/env/sender fields.
     let text = serde_json::to_string(&scoped["result"]).unwrap();
     for secret in ["token", "token_env", "allowed_senders", "12344821"] {
