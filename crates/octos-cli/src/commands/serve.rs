@@ -1,4 +1,5 @@
 //! Serve command: start the REST API server.
+// T-0808 demo: platform-neutral comment change — PR must skip macOS jobs.
 
 #[path = "shared_instance.rs"]
 mod shared_instance;
