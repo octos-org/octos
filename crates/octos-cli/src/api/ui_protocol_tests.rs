@@ -1273,16 +1273,16 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     assert_eq!(hydrated["messages"].as_array().unwrap().len(), 1);
     let turns_json = hydrated["turns"].as_array().unwrap();
     assert_eq!(turns_json.len(), 1);
-    assert_eq!(turns_json[0]["thread_id"], "cm-1");
+    assert_eq!(turns_json[0]["thread_id"], "cm-1", "the survivor is turn 1");
     for section in ["replayed_projection_envelopes", "replayed_tool_envelopes"] {
         let envelopes = hydrated[section].as_array().unwrap();
         assert!(
             envelopes.iter().all(|e| e["thread_id"] == "cm-1"),
-            "{section} leaks a trimmed turn"
+            "{section} leaks"
         );
     }
     assert!(hydrated["file_mutations"].as_array().unwrap().is_empty());
-    assert!(mutated.exists(), "the workspace file must survive the rollback");
+    assert!(mutated.exists(), "the file survives the rollback");
 }
 
 // ---- UPCR-2026-023 pending-question reconnect + capability gating ----
