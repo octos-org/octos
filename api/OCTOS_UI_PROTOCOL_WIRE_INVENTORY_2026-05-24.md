@@ -52,7 +52,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/title.set` | shipped REST-to-WS method |
 | `session/delete` | shipped REST-to-WS method |
 | `session/status/read` | shipped AppUI extra, UPCR-2026-017; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
-| `session/hydrate` | shipped, UPCR-2026-009 |
+| `session/hydrate` | shipped, UPCR-2026-009; explicit full-history export selection UPCR-2026-R2B71E5ED |
 | `thread/graph/get` | shipped, UPCR-2026-010 |
 | `turn/state/get` | shipped, UPCR-2026-011; `running` field UPCR-2026-031 |
 | `turn/start` | shipped base method; optional `origin` on a host-owned app peer's session or sharing request context (UPCR-2026-034, shared peer conversation; parallel person context) |

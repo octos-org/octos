@@ -419,6 +419,31 @@ class RuntimeContract(unittest.TestCase):
                                and frame["params"]["payload"]["type"] == "turn_terminal")
         return terminal["params"]
 
+    def test_complete_hydrate_reads_sealed_messages(self):
+        with self.fixture("complete-history", [reply(FINAL)]) as (directory, provider, env, args):
+            env.update(OCTOS_SESSION_SEGMENT_BYTES="65536", OCTOS_SESSION_LOAD_BUDGET_BYTES="8192")
+            session = "oup-ci:local:archive"
+            prompt = ("Meeting notes. " * 5000).rstrip()
+            writer = self.oup_connect(directory, env, args, "writer")
+            try:
+                self.oup_profile(writer, provider)
+                self.oup_open(writer, directory, session)
+                self.oup_turn(writer, session, prompt)
+            finally:
+                writer.close()
+            reader = self.oup_connect(directory, env, args, "reader")
+            try:
+                self.oup_open(reader, directory, session)
+                for section in ("messages", "complete_messages", "messages"):
+                    history = reader.rpc("session/hydrate", {
+                        "session_id": session, "include": [section],
+                    })
+                    bodies = [row["content"] for row in history["result"]["messages"]]
+                    self.assertIn(FINAL, bodies)
+                    self.assertEqual(prompt in bodies, section == "complete_messages")
+            finally:
+                reader.close()
+
     def test_oup_partial_identity_usage_and_cold_replay(self):
         with self.fixture("oup-replay", [reply(FINAL), reply(PREAMBLE, "tool_calls", True),
                                          reply(PARTIAL, "length")]) as (directory, provider, env, args):
