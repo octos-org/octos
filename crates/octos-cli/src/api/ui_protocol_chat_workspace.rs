@@ -39,8 +39,9 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          quoting counts, groups or totals, or use a reproducible calculation on the exact records \
          delivered. If verification is unavailable, refer to the file and omit unverified numbers. \
          Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
-         In both the file and your reply, attribute facts to their sources. Label inferred causes, \
-         scope or ownership as hypotheses, and say when the material leaves them unknown.\n\n\
+         In both the file and your reply, attribute facts to their sources. A publisher or title \
+         does not establish coverage. State what was actually counted. If the denominator, overlap, \
+         cause or ownership is unspecified, leave it unknown or explicitly label a hypothesis.\n\n\
          For a file the user wants to forward or share, honor any specified format. ",
     );
     prompt.push_str(if can_deliver_docx {
