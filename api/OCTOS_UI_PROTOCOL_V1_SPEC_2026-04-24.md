@@ -3362,6 +3362,8 @@ Marks the abnormal terminal event for a turn.
 Required fields are `session_id`, `turn_id`, `code`, and `message`; `topic` is
 optional. Provider output-limit termination uses `code: "output_truncated"`
 and remains a failure even when a real answer fragment was persisted.
+A text turn whose provider exhausted its rate-limit retry budget uses the
+`rate_limited` error code (UPCR-2026-RC31B5B37).
 
 The additive optional fields from
 [UPCR-2026-030](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_030_INCOMPLETE_TURN_RESULTS.md)

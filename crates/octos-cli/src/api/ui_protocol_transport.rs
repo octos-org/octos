@@ -42501,9 +42501,15 @@ async fn run_standalone_turn(
 
         // Reuse the canonical persistence path for actual truncated output,
         // without turning an incomplete model response into a successful turn.
+        let rate_limit_exhausted = result
+            .as_ref()
+            .err()
+            .is_some_and(octos_llm::LlmError::rate_limit_retries_exhausted);
         let terminal_error_code = if result.as_ref().err().is_some_and(|error|
             error.downcast_ref::<octos_agent::IncompleteResponseError>().is_some()) {
             "output_truncated"
+        } else if rate_limit_exhausted {
+            "rate_limited"
         } else {
             "turn_failed"
         };
@@ -43268,6 +43274,7 @@ async fn run_standalone_turn(
                     });
                 let error = json!({
                     "type": "error",
+                    "code": if rate_limit_exhausted { terminal_error_code } else { "runtime_error" },
                     "message": wire_message,
                     "tokens_in": err_tokens_in,
                     "tokens_out": err_tokens_out,
