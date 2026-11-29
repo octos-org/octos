@@ -101,80 +101,56 @@ async fn test_background_spawn_refused_at_fanout_cap_does_not_spawn() {
     );
 }
 
-// Minimal mock provider for testing
-struct MockProvider;
+/// Complete a turn, optionally requesting one tool call first.
+struct MockProvider {
+    first_tool: Option<(&'static str, serde_json::Value)>,
+    answer: &'static str,
+}
+
+impl MockProvider {
+    const DONE: Self = Self {
+        first_tool: None,
+        answer: "done",
+    };
+}
 
 #[async_trait]
 impl LlmProvider for MockProvider {
     async fn chat(
         &self,
-        _messages: &[octos_core::Message],
+        messages: &[octos_core::Message],
         _tools: &[octos_llm::ToolSpec],
         _config: &octos_llm::ChatConfig,
     ) -> Result<octos_llm::ChatResponse> {
-        Ok(octos_llm::ChatResponse {
-            content: Some("done".into()),
+        let mut response = octos_llm::ChatResponse {
+            content: Some(self.answer.into()),
             reasoning_content: None,
             tool_calls: vec![],
             stop_reason: octos_llm::StopReason::EndTurn,
-            usage: octos_llm::TokenUsage {
-                input_tokens: 0,
-                output_tokens: 0,
-                ..Default::default()
-            },
-            provider_index: None,
-        })
-    }
-
-    fn model_id(&self) -> &str {
-        "mock"
-    }
-
-    fn provider_name(&self) -> &str {
-        "mock"
-    }
-}
-
-struct DeliverableShellProvider {
-    command: String,
-    called: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait]
-impl LlmProvider for DeliverableShellProvider {
-    async fn chat(
-        &self,
-        _messages: &[octos_core::Message],
-        _tools: &[octos_llm::ToolSpec],
-        _config: &octos_llm::ChatConfig,
-    ) -> Result<octos_llm::ChatResponse> {
-        let first = !self.called.swap(true, Ordering::SeqCst);
-        let tool_calls = if first {
-            vec![octos_core::ToolCall {
-                id: "deliverable-shell".into(),
-                name: "shell".into(),
-                arguments: serde_json::json!({"command": self.command}),
-                metadata: None,
-            }]
-        } else {
-            vec![]
-        };
-        Ok(octos_llm::ChatResponse {
-            content: (!first).then(|| "deliverable written".into()),
-            reasoning_content: None,
-            tool_calls,
-            stop_reason: if first {
-                octos_llm::StopReason::ToolUse
-            } else {
-                octos_llm::StopReason::EndTurn
-            },
             usage: Default::default(),
             provider_index: None,
-        })
+        };
+        if let Some((name, arguments)) = &self.first_tool
+            && !messages
+                .iter()
+                .any(|m| m.role == octos_core::MessageRole::Tool)
+        {
+            response.content = None;
+            response.stop_reason = octos_llm::StopReason::ToolUse;
+            response.tool_calls.push(octos_core::ToolCall {
+                id: (*name).into(),
+                name: (*name).into(),
+                arguments: arguments.clone(),
+                metadata: None,
+            });
+        }
+        Ok(response)
     }
+
     fn model_id(&self) -> &str {
-        "deliverable-shell"
+        "mock"
     }
+
     fn provider_name(&self) -> &str {
         "mock"
     }
@@ -195,7 +171,7 @@ async fn background_spawn_fixture() -> (
     let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
     let supervisor = Arc::new(TaskSupervisor::new());
     let tool = SpawnTool::new(
-        Arc::new(MockProvider),
+        Arc::new(MockProvider::DONE),
         Arc::new(create_test_store().await),
         PathBuf::from("/tmp"),
         in_tx,
@@ -250,7 +226,7 @@ impl LlmProvider for NativeFeedbackProvider {
         };
         self.entered.notify_one();
         self.release.acquire().await.unwrap().forget();
-        let mut response = MockProvider.chat(messages, tools, config).await?;
+        let mut response = MockProvider::DONE.chat(messages, tools, config).await?;
         response.content = Some(format!("child answer {call}"));
         Ok(response)
     }
@@ -364,6 +340,20 @@ async fn should_deliver_native_feedback_to_running_child_prompt() {
 #[tokio::test]
 async fn should_reject_cross_session_and_cancelled_native_feedback() {
     let (_temp, provider, registry, ctx, id) = native_feedback_fixture().await;
+    let rebound = registry.rebind_cwd_with_permissions(
+        _temp.path(),
+        create_sandbox(&SandboxConfig::default()),
+        crate::EffectivePermissions::read_only(),
+    );
+    let changed = rebound
+        .execute_with_context(&ctx, "resume_agent", &serde_json::json!({"agent_id": id}))
+        .await
+        .unwrap();
+    assert!(
+        !changed.success && changed.output.contains("permission binding"),
+        "{}",
+        changed.output
+    );
     let foreign = super::super::ToolContext {
         parent_session_key: Some("api:foreign".into()),
         ..ctx.clone()
@@ -505,7 +495,7 @@ impl LlmProvider for NestedNativeFeedbackProvider {
         if messages.iter().any(|m| {
             m.role == octos_core::MessageRole::User && m.content.contains("grandchild assignment")
         }) {
-            return MockProvider.chat(messages, tools, config).await;
+            return MockProvider::DONE.chat(messages, tools, config).await;
         }
         let results: Vec<_> = messages
             .iter()
@@ -517,7 +507,7 @@ impl LlmProvider for NestedNativeFeedbackProvider {
                 "nested feedback failed: {}",
                 results.last().unwrap().content
             );
-            return MockProvider.chat(messages, tools, config).await;
+            return MockProvider::DONE.chat(messages, tools, config).await;
         }
         let (name, arguments) = if let Some(result) = results.first() {
             let pattern =
@@ -593,6 +583,89 @@ async fn should_allow_nested_native_worker_to_send_feedback_to_its_child() {
     );
 }
 
+/// The worker calls only an in-memory observer. This exercises model dispatch
+/// and the actual child registry without relying on OS sandbox availability.
+#[tokio::test]
+async fn native_worker_inherits_bound_permissions() {
+    use crate::tools::ToolContext;
+    use crate::{ApprovalPolicy, EffectivePermissions};
+    use serde_json::{Value, json};
+
+    struct InspectGrant(std::sync::Mutex<Option<EffectivePermissions>>);
+    #[async_trait]
+    impl Tool for InspectGrant {
+        fn name(&self) -> &str {
+            "inspect_grant"
+        }
+        fn description(&self) -> &str {
+            "Record the calling registry's permissions"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type":"object","properties":{}})
+        }
+        async fn execute(&self, _: &Value) -> Result<ToolResult> {
+            eyre::bail!("grant observer requires tool context")
+        }
+        async fn execute_with_context(&self, ctx: &ToolContext, _: &Value) -> Result<ToolResult> {
+            *self.0.lock().unwrap() = ctx.effective_permissions.as_deref().copied();
+            Ok(ToolResult {
+                success: true,
+                ..Default::default()
+            })
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let permissions = EffectivePermissions::read_only().with_approval_policy(ApprovalPolicy::Never);
+    let sandbox = permissions.apply_to_sandbox(&SandboxConfig::default());
+    let mut parent = ToolRegistry::with_builtins_and_permissions(
+        temp.path(),
+        create_sandbox(&sandbox),
+        permissions,
+    );
+    let observer = Arc::new(InspectGrant(Default::default()));
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let spawn = SpawnTool::new(
+        Arc::new(MockProvider {
+            first_tool: Some(("inspect_grant", json!({}))),
+            ..MockProvider::DONE
+        }),
+        Arc::new(create_test_store().await),
+        temp.path().into(),
+        tx,
+    )
+    .with_sandbox(SandboxConfig {
+        workspace_write: true,
+        ..sandbox
+    })
+    .with_child_tool_factory({
+        let observer = observer.clone();
+        Arc::new(move || observer.clone())
+    });
+    let args = json!({
+        "task": "Inspect the effective grant.",
+        "mode": "sync",
+        "allowed_tools": ["inspect_grant"]
+    });
+    let spawn = Arc::new(spawn);
+    let alias = crate::tools::SpawnAgentTool::with_delegate(spawn.clone());
+    let direct = alias.execute(&args).await.unwrap();
+    assert!(direct.success, "{}", direct.output);
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        Some(EffectivePermissions::workspace_write())
+    );
+    let missing = alias
+        .execute_with_context(&ToolContext::zero(), &args)
+        .await
+        .err()
+        .expect("a native worker needs its parent binding");
+    assert!(missing.to_string().contains("parent permission binding"));
+    parent.register_arc(spawn);
+    let result = parent.execute("spawn_agent", &args).await.unwrap();
+    assert!(result.success, "{}", result.output);
+    assert_eq!(*observer.0.lock().unwrap(), Some(permissions));
+}
+
 /// A nested deliverable root must not be inside the already-writable child
 /// directory: a planted `children` symlink must not capture host clean/seed.
 #[cfg(unix)]
@@ -608,7 +681,7 @@ async fn nested_deliverable_root_cannot_be_redirected_by_child_symlink() {
     std::os::unix::fs::symlink(&reviewed_repo, child_dir.join("children")).unwrap();
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     let parent = SpawnTool::new(
-        Arc::new(MockProvider),
+        Arc::new(MockProvider::DONE),
         Arc::new(create_test_store().await),
         temp.path().into(),
         tx,
@@ -620,7 +693,7 @@ async fn nested_deliverable_root_cannot_be_redirected_by_child_symlink() {
     assert!(nested_root.starts_with(&root) && !nested_root.starts_with(&child_dir));
 
     let out = nested
-        .deliverable_output_dir(&AgentId::new("subagent-0"))
+        .deliverable_output_dir(&AgentId::new("subagent-0"), true)
         .unwrap();
     let _ = std::fs::remove_dir_all(&out);
     seed_deliverable_contract(&out, "*.md").unwrap();
@@ -680,9 +753,9 @@ async fn background_deliverable_uses_configured_root_under_real_sandbox() {
     let supervisor = Arc::new(TaskSupervisor::new());
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     let tool = SpawnTool::new(
-        Arc::new(DeliverableShellProvider {
-            command,
-            called: std::sync::atomic::AtomicBool::new(false),
+        Arc::new(MockProvider {
+            first_tool: Some(("shell", serde_json::json!({ "command": command }))),
+            answer: "deliverable written",
         }),
         Arc::new(create_test_store().await),
         workspace.clone(),
