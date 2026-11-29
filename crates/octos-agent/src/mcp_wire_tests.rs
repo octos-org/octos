@@ -347,7 +347,6 @@ async fn stdio_server_oversized_frame_fails_the_connection() {
     assert!(cap_filled.exists(), "the child must fill the cap first");
     let detail = format!("{error:?}");
     assert!(detail.contains("initialize"), "got: {detail}");
-    eprintln!("T-0565: cap write -> initialize connection error: {detail}");
     let pid = std::fs::read_to_string(pid_file).unwrap();
     let exited = tokio::process::Command::new("/bin/sh")
         .args([
@@ -363,7 +362,6 @@ async fn stdio_server_oversized_frame_fails_the_connection() {
         .unwrap();
     assert!(status.success(), "child did not exit: {status}");
     assert!(!stdin_eof.exists(), "child exited before connection error");
-    eprintln!("T-0565: connection closed -> child exit; no stdin-EOF exit");
 }
 
 /// R-12: the frame cap fires at the read boundary itself — bytes past the
