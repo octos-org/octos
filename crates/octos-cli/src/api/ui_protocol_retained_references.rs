@@ -383,10 +383,8 @@ mod tests {
             },
         ));
         let stripped = strip_outcome_preview(&event);
-        assert_eq!(
-            tool_completed_outcome(&stripped).map(|(_, ok)| ok),
-            Some(Some(false))
-        );
+        let outcome = tool_completed_outcome(&stripped).map(|(_, ok)| ok);
+        assert_eq!(outcome, Some(Some(false)));
         assert!(serde_json::to_string(&stripped).unwrap().len() < 512);
     }
 }
