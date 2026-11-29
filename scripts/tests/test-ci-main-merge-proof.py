@@ -204,8 +204,17 @@ class MainMergeProofTests(unittest.TestCase):
                 self.assertLess(section.index("uses: Swatinem/rust-cache@"), section.index("(dedup main)"))
                 light_prefix = section.split("      - uses: dtolnay/rust-toolchain@", 1)[0] if name == "check" else ""
                 if name == "check":
-                    for required_light in ("Tool description exclusivity lint", "UPCR filename registry lint", "Test-line ratchet", "Main merge-proof and dedup structure self-test"):
+                    for required_light in ("Tool description exclusivity lint", "UPCR filename registry lint", "Main merge-proof and dedup structure self-test"):
                         self.assertIn(required_light, light_prefix)
+                    # T-0765: the ratchet waits on maintainer approval, so it
+                    # must run LAST — one CI attempt reports every gate
+                    # instead of hiding UPCR/fmt/Clippy/doc-test results
+                    # behind an early ratchet red.
+                    self.assertIn("Test-line ratchet", section)
+                    self.assertLess(
+                        section.index("QoS adaptive/runtime catalog regressions (octos-llm)"),
+                        section.index("Test-line ratchet"),
+                    )
                 for step in re.split(r"(?=      - )", section):
                     if "uses: Swatinem/rust-cache@" in step:
                         self.assertNotIn("main_dedup", step)
@@ -241,6 +250,14 @@ class MainMergeProofTests(unittest.TestCase):
                             # no dedup condition, so a skipped reuse step would
                             # still pay the per-job download after a same-SHA
                             # merge proof.
+                            self.assertNotIn("main_dedup", step)
+                        elif step_name == "- name: Test-line ratchet":
+                            # T-0765: a pure-Python lint, not a compile/test
+                            # step, now deliberately last in `check`. No dedup
+                            # guard: push to main only reports the numbers, and
+                            # on merge_group a same-SHA merge proof already
+                            # evaluated the identical refs, so skipping would
+                            # only hide a conclusion the proof already paid for.
                             self.assertNotIn("main_dedup", step)
                         elif name == "check" and step in light_prefix:
                             self.assertNotIn("main_dedup", step)
