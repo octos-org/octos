@@ -1275,7 +1275,9 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     let hydrated = &hydrated["result"];
     assert_eq!(hydrated["messages"].as_array().unwrap().len(), 1);
     assert_eq!(hydrated["threads"].as_array().unwrap().len(), 1);
-    assert_eq!(hydrated["turns"].as_array().unwrap().len(), 1);
+    let turns_json = hydrated["turns"].as_array().unwrap();
+    assert_eq!(turns_json.len(), 1);
+    assert_eq!(turns_json[0]["thread_id"], "cm-1");
     for section in ["replayed_projection_envelopes", "replayed_tool_envelopes"] {
         let envelopes = hydrated[section].as_array().unwrap();
         assert!(
