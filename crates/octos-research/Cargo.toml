@@ -43,6 +43,8 @@ chromiumoxide = { workspace = true, optional = true }
 # aarch64-pc-windows-msvc does not have (E0570). There `metasearch` keeps
 # its whole API, but `metasearch::enabled()` is false and the sandbox
 # refuses to run scripts (see `metasearch::sandbox::SCRIPTS_SUPPORTED`).
+# Temporary: drop this table split and the `aarch64` cfgs in
+# `metasearch/sandbox.rs` once a pinned makepad revision builds there.
 [target.'cfg(not(all(windows, target_arch = "aarch64")))'.dependencies]
 octoscript-core = { git = "https://github.com/OctoSense-org/Octoscript.git", rev = "e152f8bc1fd7dae1ce51993cab1c5fcb0fdc8b23", optional = true }
 makepad-script = { git = "https://github.com/OctoSense-org/makepad.git", rev = "6e5898fecbe5931c16fb7b1e54357104dd54e825", optional = true }
