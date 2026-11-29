@@ -24,6 +24,7 @@ pub mod prompt_segments;
 pub mod realtime;
 pub mod rich_output;
 mod streaming;
+mod tool_failures;
 pub mod turn_failure;
 mod turn_state;
 pub mod verifier;

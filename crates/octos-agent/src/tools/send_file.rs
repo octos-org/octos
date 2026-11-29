@@ -212,7 +212,9 @@ impl Tool for SendFileTool {
     fn description(&self) -> &str {
         "Send a file to the user as a document attachment. Use this to deliver files \
          (reports, code, data, etc.) directly to the chat. The file is sent as-is, \
-         not rendered as text."
+         not rendered as text. Create the requested file inside the current workspace and use its \
+         workspace-relative path. If generation or delivery fails, explain the error and ask before \
+         substituting another format. A script or base64 text is not the requested attachment."
     }
 
     fn tags(&self) -> &[&str] {
@@ -225,7 +227,7 @@ impl Tool for SendFileTool {
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "Absolute path to the file to send"
+                    "description": "Path to the existing attachment, preferably relative to the current workspace"
                 },
                 "caption": {
                     "type": "string",
@@ -343,10 +345,18 @@ impl Tool for SendFileTool {
                             "Error: File path is outside the allowed directory: {}",
                             input.file_path
                         );
-                        if canonical_path.starts_with("/tmp") {
+                        if self.base_dir_only.is_some() {
+                            output.push_str(
+                                " (only files inside this chat workspace can be delivered)",
+                            );
+                        } else if canonical_path.starts_with("/tmp") {
                             output.push_str(
                                 " (plain /tmp is not deliverable — write outputs to the \
                                  workspace or the managed uploads directory)",
+                            );
+                        } else {
+                            output.push_str(
+                                " (deliver the requested file from the current workspace)",
                             );
                         }
                         return Ok(ToolResult {
@@ -360,7 +370,10 @@ impl Tool for SendFileTool {
                     // Path can't be canonicalized (broken symlink, non-existent, etc.).
                     // Reject rather than silently skip the check — prevents TOCTOU bypass.
                     return Ok(ToolResult {
-                        output: format!("Error: Cannot resolve file path: {}", input.file_path),
+                        output: format!(
+                            "Error: Cannot resolve file path: {}. Use the existing file in the current workspace",
+                            input.file_path
+                        ),
                         success: false,
                         ..Default::default()
                     });

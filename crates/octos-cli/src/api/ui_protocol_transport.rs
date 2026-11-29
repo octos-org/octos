@@ -26562,12 +26562,7 @@ pub(crate) fn session_workspace_root_for_state(
 
 /// Append the per-session workspace-root hint to the system prompt.
 ///
-/// M11-F: the base prompt comes from the SessionRuntime's agent only
-/// (legacy `state.agent` was deleted), so this helper takes the
-/// resolved `String` rather than an `Agent` reference. The text
-/// appended is identical to the pre-M11-E `session_system_prompt`
-/// wording — the SPA's reducer matches on it heuristically and must
-/// not change.
+/// Preserve the workspace marker and path wording that the SPA recognizes.
 fn append_workspace_root_hint(mut prompt: String, workspace_root: Option<&Path>) -> String {
     // Prompt-cache stability opt-out: the per-session workspace path embeds
     // the session id, so this hint is the ONLY volatile byte in an otherwise
@@ -26584,7 +26579,9 @@ fn append_workspace_root_hint(mut prompt: String, workspace_root: Option<&Path>)
         prompt.push_str("\n\nAppUi session workspace root: ");
         prompt.push_str(&workspace_root.to_string_lossy());
         prompt.push_str(
-            "\nThe server approved this cwd for the current session. Resolve relative shell and file-tool paths against this workspace.",
+            "\nThe server approved this cwd for the current session. Resolve relative shell and file-tool paths against this workspace. \
+             Create requested attachments here in the requested format. If a dependency, download, or delivery fails, \
+             explain what failed and ask before substituting another format, a script, or base64 text.",
         );
     }
     prompt

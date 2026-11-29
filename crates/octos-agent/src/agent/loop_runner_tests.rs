@@ -1149,6 +1149,71 @@ async fn fixed_dispatcher_keeps_terminal_native_failure_across_entry_points() {
     );
 }
 
+#[tokio::test]
+async fn repeated_failed_deliveries_keep_progress_and_leave_the_next_turn_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = ToolRegistry::with_builtins(dir.path());
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    tools.register(crate::tools::SendFileTool::new(tx).with_base_dir(dir.path()));
+    let mut script = Vec::new();
+    for (name, args) in [
+        (
+            "write_file",
+            serde_json::json!({"path":"notes.txt","content":"partial work"}),
+        ),
+        ("send_file", serde_json::json!({"file_path":"first.xlsx"})),
+        ("read_file", serde_json::json!({"path":"notes.txt"})),
+        ("send_file", serde_json::json!({"file_path":"next.xlsx"})),
+        ("read_file", serde_json::json!({"path":"notes.txt"})),
+        ("send_file", serde_json::json!({"file_path":"last.xlsx"})),
+    ] {
+        let call = ToolCall {
+            id: format!("call-{}", script.len()),
+            name: name.into(),
+            arguments: args,
+            metadata: None,
+        };
+        script.push(tool_use(vec![call], 1, 1));
+    }
+    script.push(end_turn("Can continue", 1, 1));
+    let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
+    let agent = Agent::new(
+        AgentId::new("delivery"),
+        Arc::new(ScriptedProvider::new(script)),
+        tools,
+        memory,
+    );
+    let error = agent
+        .process_message("deliver the workbook", &[], vec![])
+        .await
+        .unwrap_err();
+    let progress = error
+        .downcast_ref::<super::super::FailedConversationProgress>()
+        .unwrap();
+    assert!(error.to_string().contains("last.xlsx"));
+    assert_eq!(
+        progress
+            .partial
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Tool)
+            .count(),
+        6
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+        "partial work"
+    );
+    assert_eq!(
+        agent
+            .process_message("continue", &[], vec![])
+            .await
+            .unwrap()
+            .content,
+        "Can continue"
+    );
+}
+
 fn continuation_fixture(root: &std::path::Path, owner: &str) {
     std::fs::create_dir_all(root.join(".octos")).unwrap();
     std::fs::write(
