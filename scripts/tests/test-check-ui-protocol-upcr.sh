@@ -15,6 +15,9 @@
 #   7. Spec-only edit (no Rust protocol diff) -> exit 0 (self-coverage).
 #   8. UPCR_ALLOW_NO_DOC=1 override -> exit 0 even without a UPCR doc.
 #   9. Renamed protocol file with edits -> still gated (codex #2).
+#  15. Test-only edits (ui_protocol_tests.rs / *_tests.rs /
+#      *_test_support.rs) -> no protocol-visible edits (T-0766).
+#  16. Non-test protocol file + test file, no UPCR -> still gated.
 #  10. Rust protocol change + unrelated spec edit + no UPCR -> exit non-zero
 #      (codex #3 — spec-as-coverage bypass closed for code-level changes).
 #  11. No base ref resolvable -> exit non-zero (codex #1 — closes CI bypass).
@@ -638,6 +641,56 @@ scenario_empty_merge_base_fails() {
 }
 
 scenario_empty_merge_base_fails
+
+# Scenario 15 (T-0766): edits only in the explicit test-file patterns are
+# NOT protocol-visible — the gate must report no edits, not demand a UPCR.
+scenario_test_files_only_no_gate() {
+  local dir
+  dir="$(make_repo)"
+  (
+    cd "$dir"
+    printf '// test edits only\n' > crates/octos-cli/src/api/ui_protocol_alpha_tests.rs
+    printf '// test support edits\n' > crates/octos-cli/src/api/ui_protocol_beta_test_support.rs
+    printf '// aggregate test edits\n' > crates/octos-cli/src/api/ui_protocol_tests.rs
+    git add -A
+    git commit --quiet -m "test: adjust protocol tests only"
+  )
+  local out status=0
+  out="$(run_gate "$dir" 2>&1)" || status=$?
+  if [ "$status" -eq 0 ] && grep -q "no protocol-visible edits detected" <<<"$out"; then
+    pass "test-only edits (tests.rs/_tests.rs/_test_support.rs) not gated"
+  else
+    fail "test-only edits: status=$status output=$out"
+  fi
+  rm -rf "$dir"
+}
+
+scenario_test_files_only_no_gate
+
+# Scenario 16 (T-0766): a non-test protocol file next to test-file edits
+# still requires a UPCR — the exclusion never widens past the test names.
+scenario_test_files_do_not_mask_protocol_code() {
+  local dir
+  dir="$(make_repo)"
+  (
+    cd "$dir"
+    printf '// real protocol change\n' > crates/octos-cli/src/api/ui_protocol_alpha.rs
+    printf '// test edits too\n' > crates/octos-cli/src/api/ui_protocol_alpha_tests.rs
+    git add -A
+    git commit --quiet -m "feat: protocol change plus tests, no upcr"
+  )
+  local out status=0
+  out="$(run_gate "$dir" 2>&1)" || status=$?
+  if [ "$status" -ne 0 ] && grep -q "require a UPCR document" <<<"$out" \
+      && grep -q "crates/octos-cli/src/api/ui_protocol_alpha.rs" <<<"$out"; then
+    pass "non-test protocol file next to test edits is still gated"
+  else
+    fail "test files mask protocol code: status=$status output=$out"
+  fi
+  rm -rf "$dir"
+}
+
+scenario_test_files_do_not_mask_protocol_code
 
 echo
 echo "==> Summary: $PASS passed, $FAIL failed"
