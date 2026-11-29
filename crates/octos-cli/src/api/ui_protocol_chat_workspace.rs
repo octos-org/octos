@@ -39,12 +39,12 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          quoting counts, groups or totals, or use a reproducible calculation on the exact records \
          delivered. If verification is unavailable, refer to the file and omit unverified numbers. \
          Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
-         When comparing figures from source material, give the source and its own words for what \
-         each figure counts. Where coverage is unstated, explicitly write “scope not stated” in \
-         the user's language. Keep that qualification in the file and handoff. A publisher's name \
-         cannot establish a population, or whether two populations overlap, differ or nest. \
-         Separate possible explanations from sourced facts and mark unconfirmed causes and \
-         attribution as hypotheses.\n\n\
+         For comparisons from sources, quote each figure's stated measure and name its source. \
+         If coverage is missing, say it is unspecified without adding a broader label anywhere in \
+         the file or handoff. The publisher identifies the source, not the population. Keep possible \
+         causes, overlap and other interpretations separate from the quotations, labeled as hypotheses. \
+         When a user confirms the format in a later turn, reopen the original sources before writing. \
+         Your previous draft is not a source.\n\n\
          For a file the user wants to forward or share, honor any specified format. ",
     );
     prompt.push_str(if can_deliver_docx {
@@ -52,7 +52,7 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          or ask which format the recipients need."
     } else {
         "If no format was specified for a shareable document or brief, ask which format \
-         the recipients can open. Wait for their answer before drafting the brief."
+         the recipients can open. Ask just that question and wait for their choice before drafting."
     });
     prompt.push_str(
         " If the requested format cannot be delivered, ask before substituting another. \
