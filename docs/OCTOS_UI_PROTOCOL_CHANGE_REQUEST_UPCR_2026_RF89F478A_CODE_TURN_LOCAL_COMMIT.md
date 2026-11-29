@@ -15,6 +15,8 @@ A connection requests `session.turn_commit.v1`. A supporting Core advertises the
 | `session/turn_commit/prepare` | `{session_id, turn_id}` | `{session_id, turn_id, review_id, branch, head, files:[{path, patch}], suggested_message}` |
 | `session/turn_commit/apply` | `{session_id, turn_id, review_id, message, new_branch}` | `{session_id, turn_id, review_id, branch, commit}` |
 
+If this turn has already published a commit, prepare returns its apply receipt instead of another review. Recover any pending publication intent before deciding which result to return, including after restart. A receipt contains no files; a review contains no commit.
+
 IDs are opaque. HEAD and commit are full Git object IDs. Paths are exact repository-relative names. Each patch is the complete change that entering the commit will publish, including creates, deletes and mode changes where supported. Prepare returns a nonempty bounded review of at most 100 paths and 256 KiB of UTF-8 patch text in total; refuse larger, binary, or incomplete diffs. The server derives a short editable subject locally. Apply takes the edited message and either null for the reviewed current branch or an unused local branch name. A new branch points at the new commit. The user's current checkout stays on its original branch. No network operation is part of this feature.
 
 ## Scope and confirmation
@@ -28,6 +30,6 @@ IDs are opaque. HEAD and commit are full Git object IDs. Paths are exact reposit
 
 ## Errors and rollout
 
-Use structured error kinds `turn_commit_no_repo`, `turn_commit_unavailable`, `turn_commit_no_changes`, `turn_commit_stale`, `turn_commit_branch_exists` and `turn_commit_denied`. Denied callers receive no repository details. A stale preview requires re-reading and another explicit confirmation. Rejected new-branch names or existing destinations leave the review editable. When acknowledgement is lost, retain the exact attempted request for retry.
+Use structured error kinds `turn_commit_no_repo`, `turn_commit_unavailable`, `turn_commit_no_changes`, `turn_commit_stale`, `turn_commit_branch_exists`, `turn_commit_invalid_branch`, `turn_commit_invalid_message`, `turn_commit_identity_missing` and `turn_commit_denied`. Denied callers receive no repository details. A stale preview requires re-reading and another explicit confirmation. Rejected new-branch names or existing destinations leave the review editable. When acknowledgement is lost, retain the exact attempted request for retry.
 
 After acceptance, update the v1 spec, inventory, literal contract gates, negotiation and dispatcher together. Validate against real temporary repositories with unrelated staged and unstaged files, same-path pre-existing changes, branch movement, deleted/created paths, expired permissions, two simultaneous confirmations, restart/retry, detached HEAD and missing Git identity. Check the actual commit tree, refs, index and worktree, plus the browser's pre-confirmation and old-Core behavior. Keep the Web control gated until a real Core passes end-to-end verification.
