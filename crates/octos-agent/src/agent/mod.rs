@@ -19,6 +19,7 @@ mod loop_runner;
 pub mod loop_state;
 pub mod memory;
 mod message_repair;
+mod progress_budget;
 pub(crate) mod prompt_cache;
 pub mod prompt_segments;
 pub mod realtime;
@@ -64,15 +65,18 @@ pub const DEFAULT_WORKER_PROMPT: &str = include_str!("../prompts/worker.txt");
 /// Configuration for agent execution.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// Maximum number of LLM-loop iterations before stopping. `0` means
-    /// unlimited, which is the default for interactive and spawned agents.
-    /// A host may configure an explicit limit for an execution entry point.
+    /// Soft number of LLM-loop iterations before stopping. Fresh, verified
+    /// file mutations can buy at most two equal-sized extensions; the 3x
+    /// absolute ceiling never moves. `0` means unlimited iterations (the
+    /// default for interactive and spawned agents), not unlimited wall/token
+    /// budgets. A host may configure an explicit limit per execution entry.
     pub max_iterations: u32,
     /// Maximum total tokens (input + output) before stopping. None = unlimited.
     pub max_tokens: Option<u32>,
-    /// Activity timeout for the entire agent run. None = unlimited.
-    /// This is only enforced when the loop has not reported recent progress,
-    /// so active long-running turns are not killed just because wall time grew.
+    /// Inactivity timeout for the agent run. None = unlimited. Fresh activity
+    /// may extend this soft timeout, but not the independent 3x absolute
+    /// wall-clock backstop on bounded-iteration runs. Cancellation and configured
+    /// token budgets remain independent.
     pub max_timeout: Option<std::time::Duration>,
     /// Whether to save episodes to memory.
     pub save_episodes: bool,

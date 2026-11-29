@@ -7,6 +7,7 @@ use tracing::{info, warn};
 
 use super::Agent;
 use super::activity::{DEFAULT_IDLE_TIMEOUT_SECS, LoopActivityState};
+use super::progress_budget::{IterationDecision, ProgressBudget};
 use crate::progress::ProgressEvent;
 
 /// Reason why the agent loop stopped due to budget constraints.
@@ -25,9 +26,18 @@ pub(super) enum BudgetStop {
     MaxIterations {
         limit: u32,
     },
+    /// The non-extendable ceiling after all mutation-based extensions.
+    AbsoluteIterations {
+        limit: u32,
+    },
     MaxTokens {
         used: u32,
         limit: u32,
+    },
+    /// Absolute elapsed-time backstop; unlike `ActivityTimeout`, recent tool
+    /// activity and new mutations do not extend it.
+    WallClockTimeout {
+        limit: Duration,
     },
     ActivityTimeout {
         limit: Duration,
@@ -38,6 +48,15 @@ pub(super) enum BudgetStop {
 }
 
 impl BudgetStop {
+    pub(super) fn is_absolute(&self) -> bool {
+        matches!(
+            self,
+            Self::AbsoluteIterations { .. }
+                | Self::MaxTokens { .. }
+                | Self::WallClockTimeout { .. }
+        )
+    }
+
     pub(super) fn message(&self) -> String {
         match self {
             Self::Shutdown => String::new(),
@@ -52,8 +71,21 @@ impl BudgetStop {
                      unlimited run, max_iterations=0 disables the iteration cap."
                 )
             }
+            Self::AbsoluteIterations { limit } => {
+                format!(
+                    "The absolute iteration budget is exhausted at {limit} iterations. \
+                     New mutations cannot extend this ceiling. Report completed work and \
+                     what remains."
+                )
+            }
             Self::MaxTokens { used, limit } => {
-                format!("Token budget exceeded ({used} of {limit}).")
+                format!("Absolute token budget exhausted ({used} of {limit}).")
+            }
+            Self::WallClockTimeout { limit } => {
+                format!(
+                    "Absolute wall-clock budget exhausted ({:.0}s); progress cannot extend it.",
+                    limit.as_secs_f64()
+                )
             }
             Self::ActivityTimeout { limit } => {
                 format!("Activity timeout ({:.0}s limit).", limit.as_secs_f64())
@@ -91,19 +123,38 @@ impl Agent {
         start: Instant,
         total_usage: &TokenUsage,
         activity: &LoopActivityState,
+        progress: &mut ProgressBudget,
     ) -> Option<BudgetStop> {
         use std::sync::atomic::Ordering;
 
         if self.shutdown.load(Ordering::Acquire) {
             return Some(BudgetStop::Shutdown);
         }
-        // `0` disables the iteration cap, including for spawned agents.
-        // Explicit host limits, cancellation, idle detection and per-call
-        // timeouts retain their own independent semantics.
-        if self.config.max_iterations > 0 && iteration >= self.config.max_iterations {
-            return Some(BudgetStop::MaxIterations {
-                limit: self.config.max_iterations,
-            });
+        // Absolute budgets win simultaneous soft/idle stops, so their promised
+        // terminal synthesis cannot be bypassed by a different stop variant.
+        if let Some(limit) = progress.absolute_wall_stop(start.elapsed()) {
+            return Some(BudgetStop::WallClockTimeout { limit });
+        }
+        if let Some(max_tokens) = self.config.max_tokens {
+            let used = budget_tokens_used(total_usage);
+            if used >= max_tokens {
+                return Some(BudgetStop::MaxTokens {
+                    used,
+                    limit: max_tokens,
+                });
+            }
+        }
+        // `0` disables the iteration cap, including for spawned agents. A
+        // positive cap is soft only while fresh verified mutations remain;
+        // its absolute ceiling can never be extended.
+        match progress.iteration_decision(iteration) {
+            IterationDecision::SoftLimit(limit) => {
+                return Some(BudgetStop::MaxIterations { limit });
+            }
+            IterationDecision::AbsoluteLimit(limit) => {
+                return Some(BudgetStop::AbsoluteIterations { limit });
+            }
+            IterationDecision::Continue => {}
         }
         let idle_timeout = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
         if activity.has_timed_out(idle_timeout) {
@@ -114,15 +165,6 @@ impl Agent {
         if let Some(timeout) = self.config.max_timeout {
             if start.elapsed() > timeout && !activity.recently_active_within(timeout) {
                 return Some(BudgetStop::ActivityTimeout { limit: timeout });
-            }
-        }
-        if let Some(max_tokens) = self.config.max_tokens {
-            let used = budget_tokens_used(total_usage);
-            if used >= max_tokens {
-                return Some(BudgetStop::MaxTokens {
-                    used,
-                    limit: max_tokens,
-                });
             }
         }
         None
@@ -137,8 +179,8 @@ impl Agent {
                     iterations: iteration,
                 });
             }
-            BudgetStop::MaxIterations { limit } => {
-                warn!(iteration, max = *limit, "hit max iterations limit");
+            BudgetStop::MaxIterations { limit } | BudgetStop::AbsoluteIterations { limit } => {
+                warn!(iteration, max = *limit, "hit iteration budget limit");
                 self.reporter()
                     .report(ProgressEvent::MaxIterationsReached { limit: *limit });
             }
@@ -149,8 +191,8 @@ impl Agent {
                     limit: *limit,
                 });
             }
-            BudgetStop::ActivityTimeout { limit } => {
-                warn!(limit_s = limit.as_secs(), "hit activity timeout");
+            BudgetStop::WallClockTimeout { limit } | BudgetStop::ActivityTimeout { limit } => {
+                warn!(limit_s = limit.as_secs(), "hit wall/activity timeout");
                 self.reporter()
                     .report(ProgressEvent::ActivityTimeoutReached {
                         elapsed: *limit,
@@ -239,10 +281,11 @@ pub(super) fn checkpoint_budget_exhaustion(
     stop: &BudgetStop,
     iteration: u32,
 ) -> Option<String> {
-    // Only the ITERATION-cap stop checkpoints: MaxTokens/Shutdown/timeouts
-    // have different re-dispatch semantics and stay on the legacy path.
-    let BudgetStop::MaxIterations { limit } = stop else {
-        return None;
+    // Only iteration-cap stops checkpoint: MaxTokens/Shutdown/timeouts have
+    // different re-dispatch semantics and stay on the legacy path.
+    let limit = match stop {
+        BudgetStop::MaxIterations { limit } | BudgetStop::AbsoluteIterations { limit } => *limit,
+        _ => return None,
     };
     let dir = workdir?;
     if !dir.join(".git").exists() {
