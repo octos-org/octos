@@ -54,7 +54,7 @@ impl BotOwner {
     pub(crate) fn claim(
         dir: &Path,
         platform: &str,
-        bot: i64,
+        bot: impl std::fmt::Display,
         holder: &str,
         wait: Duration,
     ) -> Result<Self, String> {
@@ -91,6 +91,19 @@ impl BotOwner {
         }
         std::fs::write(&note, format!("{holder}, pid {}", std::process::id())).map_err(unusable)?;
         Ok(Self { file })
+    }
+
+    /// Feishu's app id is public and identifies the bot across token rotations.
+    pub(crate) fn claim_feishu(dir: &Path, app_id: &str, holder: &str) -> Result<Self, String> {
+        if !app_id
+            .strip_prefix("cli_")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(
+                "invalid Feishu app_id (expected cli_ followed by letters or digits)".into(),
+            );
+        }
+        Self::claim(dir, "feishu", app_id, holder, HANDOFF)
     }
 
     /// A gateway's Telegram channel takes its bot before it starts, or does

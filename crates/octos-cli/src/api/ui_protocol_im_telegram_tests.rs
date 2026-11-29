@@ -16,7 +16,7 @@ use super::super::im_bridge::tests::ME;
 use super::super::im_config::start;
 use super::super::tests::test_support::*;
 use super::*;
-use crate::config::{ServeImBinding, ServeImChannel, ServeImPlatform};
+use crate::config::{ServeImBinding, ServeImChannel};
 
 const TOKEN: &str = "900:fake-secret";
 const GROUP: i64 = -100_200;
@@ -186,8 +186,7 @@ fn entries(session: &SessionKey) -> Vec<ServeImChannel> {
         profile: CHAT_PROFILE.into(),
         session: session.0.clone(),
     };
-    vec![ServeImChannel {
-        platform: ServeImPlatform::Telegram,
+    vec![ServeImChannel::Telegram {
         token_env: "TG".into(),
         allowed_senders: vec![ME],
         ttl_secs: 600,
@@ -271,6 +270,7 @@ async fn a_direct_message_runs_once_across_a_redelivery_and_a_restart() {
         owners.path(),
         "serve",
         &url,
+        super::super::im_feishu::API,
     )
     .await;
     let im = im.unwrap();
@@ -313,6 +313,7 @@ async fn a_direct_message_runs_once_across_a_redelivery_and_a_restart() {
         owners.path(),
         "serve",
         &url,
+        super::super::im_feishu::API,
     )
     .await;
     let _im = im.unwrap();
@@ -344,6 +345,7 @@ async fn a_rate_limited_refusal_does_not_hold_up_the_next_stop() {
         owners.path(),
         "serve",
         &url,
+        super::super::im_feishu::API,
     )
     .await;
     let _im = im.unwrap();

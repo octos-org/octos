@@ -20,7 +20,7 @@
 //! the turn that already ran and runs nothing.
 //!
 //! `octos serve` makes a bridge for each `serve.im` bot (T-0654), fed by
-//! the bot's Telegram transport (T-0663). The tests here drive it with a
+//! Telegram polling or a Feishu callback. The tests here drive it with a
 //! fake channel. Attachments, IM approvals and an outbox that redelivers
 //! results are later work.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -48,52 +48,86 @@ const STOPS_DIR: &str = "im_bridge_stops";
 /// to live, now or after a restart, accepts a `/stop` whose decision is gone.
 pub(crate) const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Stable platform identity. Telegram message numbers are ordered and their
+/// original byte encoding is part of the persisted turn-id contract. Feishu
+/// supplies opaque identifiers and a separate millisecond creation time.
+pub(crate) trait PlatformId:
+    Clone + Eq + std::hash::Hash + std::fmt::Display + Send + Sync + 'static
+{
+    fn hash_part(&self, hash: &mut Sha256);
+    fn message_order(&self, sent_at: DateTime<Utc>) -> i64;
+    fn shared_sender(&self) -> bool;
+}
+
+impl PlatformId for i64 {
+    fn hash_part(&self, hash: &mut Sha256) {
+        hash.update(self.to_le_bytes());
+    }
+    fn message_order(&self, _: DateTime<Utc>) -> i64 {
+        *self
+    }
+    fn shared_sender(&self) -> bool {
+        SHARED_SENDERS.contains(self)
+    }
+}
+
+impl PlatformId for String {
+    fn hash_part(&self, hash: &mut Sha256) {
+        hash.update((self.len() as u64).to_le_bytes());
+        hash.update(self.as_bytes());
+    }
+    fn message_order(&self, sent_at: DateTime<Utc>) -> i64 {
+        sent_at.timestamp_millis()
+    }
+    fn shared_sender(&self) -> bool {
+        false
+    }
+}
+
 /// A bot account on an IM platform: the channel a chat is on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ImChannelId {
+pub(crate) struct ImChannelId<I = i64> {
     pub(crate) platform: String,
-    /// The platform's numeric id of the bot account.
-    pub(crate) bot: i64,
+    /// The platform's stable bot account id.
+    pub(crate) bot: I,
 }
 
 /// The bridge's side of a channel: who it is, and how a reply goes out.
 #[async_trait::async_trait]
-pub(crate) trait ImChannel: Send + Sync {
-    fn id(&self) -> ImChannelId;
+pub(crate) trait ImChannel<I: PlatformId = i64>: Send + Sync {
+    fn id(&self) -> ImChannelId<I>;
     /// Send a turn's result.
-    async fn send(&self, chat: i64, text: &str, reply_to: Option<i64>) -> eyre::Result<()>;
+    async fn send(&self, chat: I, text: &str, reply_to: Option<I>) -> eyre::Result<()>;
     /// Answer a message while it is handled: a refusal or a command's reply.
     /// The messages after it wait on this, so a channel that waits out rate
     /// limits in `send` does not here (T-0665).
-    async fn answer(&self, chat: i64, text: &str, reply_to: Option<i64>) -> eyre::Result<()> {
+    async fn answer(&self, chat: I, text: &str, reply_to: Option<I>) -> eyre::Result<()> {
         self.send(chat, text, reply_to).await
     }
 }
 
 /// Who sent a message, as the platform tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImSender {
-    /// A person's account, by its numeric id.
-    Person(i64),
+pub(crate) enum ImSender<I = i64> {
+    /// A person's account, by its platform id.
+    Person(I),
     /// A bot's account.
-    Bot(i64),
+    Bot(I),
     /// Sent in the name of a chat, as an anonymous group admin or a channel
     /// post is: no one person sent it.
-    Chat(i64),
+    Chat(I),
 }
 
 /// One message the channel received.
 #[derive(Debug, Clone)]
-pub(crate) struct ImMessage {
-    pub(crate) chat: i64,
+pub(crate) struct ImMessage<I = i64> {
+    pub(crate) chat: I,
     /// A one-to-one chat between the sender and the bot.
     pub(crate) direct: bool,
-    pub(crate) sender: ImSender,
-    /// The platform's id of the message in its chat, which grows with the
-    /// order messages were sent in (Telegram message ids and Discord
-    /// snowflakes do). A button press has none (Telegram gives a callback no
-    /// message id), and the bridge makes none up.
-    pub(crate) message_id: Option<i64>,
+    pub(crate) sender: ImSender<I>,
+    /// Platform message identity, used for durable deduplication. Telegram's
+    /// numeric ids also provide ordering. Feishu supplies creation time separately.
+    pub(crate) message_id: Option<I>,
     /// When the platform says it was sent; never when the bridge got it.
     pub(crate) sent_at: Option<DateTime<Utc>>,
     pub(crate) text: String,
@@ -103,10 +137,10 @@ pub(crate) struct ImMessage {
 /// A chat on the bridge's channel, its one sender, and the octos chat they
 /// drive.
 #[derive(Debug, Clone)]
-pub(crate) struct ImBinding {
-    pub(crate) channel: ImChannelId,
-    pub(crate) chat: i64,
-    pub(crate) sender: i64,
+pub(crate) struct ImBinding<I = i64> {
+    pub(crate) channel: ImChannelId<I>,
+    pub(crate) chat: I,
+    pub(crate) sender: I,
     pub(crate) target: BoundChat,
 }
 
@@ -165,11 +199,11 @@ pub(crate) enum Delivery {
     Revoked,
 }
 
-pub(crate) struct ServeImBridge {
+pub(crate) struct ServeImBridge<I = i64> {
     turns: ExternalTurns,
-    channel: Arc<dyn ImChannel>,
-    allowed: HashSet<i64>,
-    bindings: StdMutex<Vec<ImBinding>>,
+    channel: Arc<dyn ImChannel<I>>,
+    allowed: HashSet<I>,
+    bindings: StdMutex<Vec<ImBinding<I>>>,
     /// How old a message may be, by its platform time, and still run.
     ttl: Duration,
     /// The turn the bridge last started in each chat, while it runs, and
@@ -177,17 +211,17 @@ pub(crate) struct ServeImBridge {
     running: StdMutex<HashMap<SessionKey, (TurnId, i64)>>,
     /// The chats, neither bound nor direct, already told they are not
     /// linked: each is told once while the bridge runs (T-0665).
-    told_unlinked: StdMutex<HashSet<i64>>,
+    told_unlinked: StdMutex<HashSet<I>>,
 }
 
-impl ServeImBridge {
+impl<I: PlatformId> ServeImBridge<I> {
     /// Refuse bindings that would let a message reach anything the operator
     /// did not name for one person.
     pub(crate) fn new(
         turns: ExternalTurns,
-        channel: Arc<dyn ImChannel>,
-        allowed: Vec<i64>,
-        bindings: Vec<ImBinding>,
+        channel: Arc<dyn ImChannel<I>>,
+        allowed: Vec<I>,
+        bindings: Vec<ImBinding<I>>,
         ttl: Duration,
     ) -> Result<Arc<Self>, String> {
         if allowed.is_empty() {
@@ -199,11 +233,11 @@ impl ServeImBridge {
         let mut chats = HashSet::new();
         let mut sessions = HashSet::new();
         for binding in &bindings {
-            let chat = binding.chat;
+            let chat = &binding.chat;
             if binding.channel != channel.id() {
                 return Err(format!("chat {chat}: bound on another channel"));
             }
-            if SHARED_SENDERS.contains(&binding.sender) {
+            if binding.sender.shared_sender() {
                 return Err(format!(
                     "chat {chat}: sender {} speaks for many people",
                     binding.sender
@@ -215,7 +249,7 @@ impl ServeImBridge {
                     binding.sender
                 ));
             }
-            if !chats.insert(chat) {
+            if !chats.insert(chat.clone()) {
                 return Err(format!("chat {chat} is bound twice"));
             }
             if !sessions.insert(binding.target.session_id().clone()) {
@@ -238,15 +272,15 @@ impl ServeImBridge {
 
     /// Unbind `chat`. Its next message is refused, and the result of a turn
     /// still running for it is not sent.
-    pub(crate) fn revoke(&self, chat: i64) {
+    pub(crate) fn revoke(&self, chat: I) {
         self.lock_bindings().retain(|binding| binding.chat != chat);
     }
 
-    fn lock_bindings(&self) -> std::sync::MutexGuard<'_, Vec<ImBinding>> {
+    fn lock_bindings(&self) -> std::sync::MutexGuard<'_, Vec<ImBinding<I>>> {
         self.bindings.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn binding(&self, chat: i64) -> Option<ImBinding> {
+    fn binding(&self, chat: I) -> Option<ImBinding<I>> {
         let bindings = self.lock_bindings();
         bindings
             .iter()
@@ -254,14 +288,14 @@ impl ServeImBridge {
             .cloned()
     }
 
-    pub(crate) async fn handle(self: &Arc<Self>, message: ImMessage) -> Handled {
+    pub(crate) async fn handle(self: &Arc<Self>, message: ImMessage<I>) -> Handled {
         let refusal = 'checks: {
-            let Some(binding) = self.binding(message.chat) else {
+            let Some(binding) = self.binding(message.chat.clone()) else {
                 let told = |chat| {
                     let mut told = self.told_unlinked.lock().unwrap_or_else(|p| p.into_inner());
                     !told.insert(chat)
                 };
-                if !message.direct && told(message.chat) {
+                if !message.direct && told(message.chat.clone()) {
                     return Handled::Ignored;
                 }
                 break 'checks Refusal::UnknownChat;
@@ -269,11 +303,11 @@ impl ServeImBridge {
             if !message.direct {
                 break 'checks Refusal::NotDirect;
             }
-            match message.sender {
-                ImSender::Person(id) if id == binding.sender && self.allowed.contains(&id) => {}
+            match &message.sender {
+                ImSender::Person(id) if id == &binding.sender && self.allowed.contains(id) => {}
                 _ => break 'checks Refusal::NotAllowed,
             }
-            let Some(message_id) = message.message_id else {
+            let Some(message_id) = message.message_id.clone() else {
                 break 'checks Refusal::NoMessageId;
             };
             let Some(sent_at) = message.sent_at else {
@@ -296,7 +330,7 @@ impl ServeImBridge {
             }
             return match text.strip_prefix('/') {
                 Some(command) => self.command(&binding, message_id, sent_at, command).await,
-                None => self.start(binding, message_id, text).await,
+                None => self.start(binding, message_id, sent_at, text).await,
             };
         };
         self.refuse(message.chat, message.message_id, refusal).await
@@ -304,8 +338,8 @@ impl ServeImBridge {
 
     async fn command(
         &self,
-        binding: &ImBinding,
-        message_id: i64,
+        binding: &ImBinding<I>,
+        message_id: I,
         sent_at: DateTime<Utc>,
         command: &str,
     ) -> Handled {
@@ -314,7 +348,7 @@ impl ServeImBridge {
                 Some(_) => "A turn is running.",
                 None => "Nothing is running.",
             },
-            Some("stop") => match self.stop(binding, message_id, sent_at).await {
+            Some("stop") => match self.stop(binding, message_id.clone(), sent_at).await {
                 Ok(Some(reply)) => reply,
                 // Stopped: the stopped turn's result answers.
                 Ok(None) => return Handled::Answered,
@@ -322,11 +356,16 @@ impl ServeImBridge {
             },
             _ => {
                 return self
-                    .refuse(binding.chat, Some(message_id), Refusal::UnknownCommand)
+                    .refuse(
+                        binding.chat.clone(),
+                        Some(message_id),
+                        Refusal::UnknownCommand,
+                    )
                     .await;
             }
         };
-        self.answer(binding.chat, reply, Some(message_id)).await;
+        self.answer(binding.chat.clone(), reply, Some(message_id))
+            .await;
         Handled::Answered
     }
 
@@ -338,16 +377,16 @@ impl ServeImBridge {
     /// its /stop can no longer be accepted. Returns the reply, if any.
     async fn stop(
         &self,
-        binding: &ImBinding,
-        message_id: i64,
+        binding: &ImBinding<I>,
+        message_id: I,
         sent_at: DateTime<Utc>,
     ) -> Result<Option<&'static str>, Repeated> {
         let target = self
             .running_turn(binding.target.session_id())
-            .filter(|(_, started_by)| *started_by < message_id)
+            .filter(|(_, started_by)| *started_by < message_id.message_order(sent_at))
             .map(|(turn_id, _)| turn_id);
         let decisions = binding.target.profile().data_dir().join(STOPS_DIR);
-        let decision = decisions.join(turn_id_for(binding, message_id).0.to_string());
+        let decision = decisions.join(turn_id_for(binding, message_id.clone()).0.to_string());
         // After this no bridge accepts the /stop (see `handle`), whatever
         // its time to live: none may have more than `MAX_TTL`.
         let deadline = chrono::TimeDelta::from_std(MAX_TTL)
@@ -374,8 +413,14 @@ impl ServeImBridge {
         }
     }
 
-    async fn start(self: &Arc<Self>, binding: ImBinding, message_id: i64, text: &str) -> Handled {
-        let turn_id = turn_id_for(&binding, message_id);
+    async fn start(
+        self: &Arc<Self>,
+        binding: ImBinding<I>,
+        message_id: I,
+        sent_at: DateTime<Utc>,
+        text: &str,
+    ) -> Handled {
+        let turn_id = turn_id_for(&binding, message_id.clone());
         let events = self.turns.subscribe(&binding.target);
         match self
             .turns
@@ -386,12 +431,16 @@ impl ServeImBridge {
             Ok(Started::Already(record)) => return Handled::Duplicate(record),
             Err(error) => {
                 let refusal = Refusal::NotStarted(error.message);
-                return self.refuse(binding.chat, Some(message_id), refusal).await;
+                return self
+                    .refuse(binding.chat.clone(), Some(message_id), refusal)
+                    .await;
             }
         }
         let session = binding.target.session_id().clone();
-        self.lock_running()
-            .insert(session, (turn_id.clone(), message_id));
+        self.lock_running().insert(
+            session,
+            (turn_id.clone(), message_id.message_order(sent_at)),
+        );
         let bridge = self.clone();
         Handled::Started(tokio::spawn(async move {
             let outcome = bridge.turns.ended(&binding.target, &turn_id, events).await;
@@ -401,8 +450,8 @@ impl ServeImBridge {
 
     async fn deliver(
         &self,
-        binding: ImBinding,
-        message_id: i64,
+        binding: ImBinding<I>,
+        message_id: I,
         turn_id: TurnId,
         outcome: Result<(TurnRecord, Option<String>), RpcError>,
     ) -> Delivery {
@@ -416,7 +465,7 @@ impl ServeImBridge {
                 running.remove(session);
             }
         }
-        let delivery = if self.binding(binding.chat).is_none() {
+        let delivery = if self.binding(binding.chat.clone()).is_none() {
             Delivery::Revoked
         } else {
             let content = match outcome {
@@ -428,13 +477,13 @@ impl ServeImBridge {
             };
             match self
                 .channel
-                .send(binding.chat, &content, Some(message_id))
+                .send(binding.chat.clone(), &content, Some(message_id))
                 .await
             {
                 Ok(()) => Delivery::Sent,
                 Err(error) => {
                     tracing::warn!(
-                        chat = binding.chat,
+                        chat = %binding.chat,
                         turn_id = %turn_id.0,
                         %error,
                         "IM result send failed; it may still have arrived, so it is not resent"
@@ -460,7 +509,7 @@ impl ServeImBridge {
         self.lock_running().get(session).cloned()
     }
 
-    async fn refuse(&self, chat: i64, message_id: Option<i64>, refusal: Refusal) -> Handled {
+    async fn refuse(&self, chat: I, message_id: Option<I>, refusal: Refusal) -> Handled {
         let reply = match &refusal {
             Refusal::UnknownChat => "This chat is not linked to octos.".to_owned(),
             Refusal::NotDirect => "Only a direct chat with this bot can be used.".to_owned(),
@@ -479,9 +528,9 @@ impl ServeImBridge {
         Handled::Refused(refusal)
     }
 
-    async fn answer(&self, chat: i64, text: &str, reply_to: Option<i64>) {
-        if let Err(error) = self.channel.answer(chat, text, reply_to).await {
-            tracing::warn!(chat, %error, "IM reply send failed");
+    async fn answer(&self, chat: I, text: &str, reply_to: Option<I>) {
+        if let Err(error) = self.channel.answer(chat.clone(), text, reply_to).await {
+            tracing::warn!(%chat, %error, "IM reply send failed");
         }
     }
 }
@@ -536,17 +585,17 @@ fn forget_expired_stops(dir: &Path) {
 
 /// The turn id of a message: its channel, chat, sender and platform id
 /// always name the same turn.
-fn turn_id_for(binding: &ImBinding, message_id: i64) -> TurnId {
+fn turn_id_for<I: PlatformId>(binding: &ImBinding<I>, message_id: I) -> TurnId {
     let mut hash = Sha256::new();
     hash.update(binding.channel.platform.len().to_le_bytes());
     hash.update(binding.channel.platform.as_bytes());
     for part in [
-        binding.channel.bot,
-        binding.chat,
-        binding.sender,
-        message_id,
+        &binding.channel.bot,
+        &binding.chat,
+        &binding.sender,
+        &message_id,
     ] {
-        hash.update(part.to_le_bytes());
+        part.hash_part(&mut hash);
     }
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&hash.finalize()[..16]);

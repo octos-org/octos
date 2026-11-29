@@ -461,6 +461,60 @@ async fn handle_webhook(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
+    webhook_event(
+        state.encrypt_key.as_deref(),
+        state.verification_token.as_deref(),
+        headers,
+        body,
+        |event| async move {
+            match state.inbound_tx.send(event).await {
+                Ok(()) => "ok".into_response(),
+                Err(_) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        },
+    )
+    .await
+}
+
+/// Verify and decrypt a serve-owned callback before handing it to the bound Chat.
+/// The HTTP acknowledgment waits for admission, independently of model completion.
+pub async fn signed_webhook<F, Fut>(
+    encrypt_key: &str,
+    verification_token: &str,
+    headers: axum::http::HeaderMap,
+    body: String,
+    dispatch: F,
+) -> axum::response::Response
+where
+    F: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = axum::response::Response>,
+{
+    use axum::response::IntoResponse;
+    if encrypt_key.is_empty() || verification_token.is_empty() {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    webhook_event(
+        Some(encrypt_key),
+        Some(verification_token),
+        headers,
+        body,
+        dispatch,
+    )
+    .await
+}
+
+async fn webhook_event<F, Fut>(
+    encrypt_key: Option<&str>,
+    verification_token: Option<&str>,
+    headers: axum::http::HeaderMap,
+    body: String,
+    dispatch: F,
+) -> axum::response::Response
+where
+    F: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = axum::response::Response>,
+{
+    use axum::response::IntoResponse;
     // Try to parse the body as JSON
     let body_json: serde_json::Value = match serde_json::from_str(&body) {
         Ok(v) => v,
@@ -487,7 +541,7 @@ async fn handle_webhook(
     //
     // NB: nested `if let` instead of `if let ... && condition` let-chain
     // — workspace MSRV is 1.85.0 and let-chains stabilized in Rust 1.88.
-    if let Some(ref ek) = state.encrypt_key {
+    if let Some(ek) = encrypt_key {
         if !is_plaintext_url_verification {
             let timestamp = headers
                 .get("X-Lark-Request-Timestamp")
@@ -560,7 +614,7 @@ async fn handle_webhook(
 
     // Decrypt if encrypted
     let event_json = if let Some(encrypt_str) = body_json.get("encrypt").and_then(|v| v.as_str()) {
-        if let Some(ref ek) = state.encrypt_key {
+        if let Some(ek) = encrypt_key {
             match decrypt_lark_event(ek, encrypt_str) {
                 Ok(decrypted) => match serde_json::from_str(&decrypted) {
                     Ok(v) => v,
@@ -610,7 +664,7 @@ async fn handle_webhook(
     // envelopes — accept either. On an armed channel a MISSING or empty
     // token is refused exactly like a wrong one (#2756): absent must not
     // mean verified.
-    if let Some(ref vt) = state.verification_token {
+    if let Some(vt) = verification_token {
         let event_token = event_json
             .get("token")
             .or_else(|| event_json.pointer("/header/token"))
@@ -626,10 +680,7 @@ async fn handle_webhook(
         }
     }
 
-    // Forward event to the channel for processing
-    let _ = state.inbound_tx.send(event_json).await;
-
-    "ok".into_response()
+    dispatch(event_json).await
 }
 
 pub struct FeishuChannel {
@@ -684,6 +735,31 @@ impl FeishuChannel {
             encrypt_key: None,
             verification_token: None,
         }
+    }
+
+    /// The HTTP client used by a serve-owned bot. Its caller supplies the Open API
+    /// root so the same transport can be exercised against a local Feishu service.
+    pub fn serve_bot(app_id: &str, secret: &str, api: &str) -> Self {
+        let mut channel = Self::new(
+            app_id,
+            secret,
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+            "cn",
+            PathBuf::new(),
+        );
+        channel.base_url = api.to_owned();
+        channel
+    }
+
+    /// A Feishu reply is confirmed only when the platform returns its new message id.
+    pub async fn reply_text(&self, parent: &str, text: &str) -> Result<()> {
+        let content = serde_json::json!({ "text": text }).to_string();
+        self.reply_message_returning_id(parent, "text", &content)
+            .await?
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| eyre::eyre!("Feishu did not confirm the reply"))?;
+        Ok(())
     }
 
     /// Set mode: "ws" for WebSocket, "webhook" for HTTP webhook.
@@ -1046,6 +1122,7 @@ impl FeishuChannel {
             .send()
             .await
             .wrap_err("failed to reply Feishu message")?
+            .error_for_status()?
             .json()
             .await?;
 

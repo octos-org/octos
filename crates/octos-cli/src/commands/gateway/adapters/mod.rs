@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use octos_bus::{ChannelManager, SessionManager};
 use tokio::sync::{Mutex, Notify};
 
-#[cfg(feature = "telegram")]
+#[cfg(any(feature = "telegram", feature = "feishu"))]
 use crate::bot_owner::BotOwner;
 use crate::config::ChannelEntry;
 
@@ -79,7 +79,7 @@ pub type TaskRelaunchCb =
 
 /// The bots a gateway's channels consume (T-0654): where their locks are,
 /// who this gateway is, and the locks it holds while it runs.
-#[cfg(feature = "telegram")]
+#[cfg(any(feature = "telegram", feature = "feishu"))]
 pub struct BotOwners<'a> {
     pub dir: Option<&'a Path>,
     pub holder: &'a str,
@@ -112,7 +112,7 @@ pub struct ChannelRegistrationCtx<'a> {
     pub on_session_deleted: Option<SessionDeletedCallback>,
     #[cfg(feature = "matrix")]
     pub matrix_channel: &'a mut Option<Arc<octos_bus::MatrixChannel>>,
-    #[cfg(feature = "telegram")]
+    #[cfg(any(feature = "telegram", feature = "feishu"))]
     pub bot_owners: BotOwners<'a>,
 }
 
@@ -150,7 +150,13 @@ pub fn register_all(
             #[cfg(feature = "email")]
             "email" => email::register(channel_mgr, entry, ctx.shutdown)?,
             #[cfg(feature = "feishu")]
-            "feishu" | "lark" => feishu::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
+            "feishu" | "lark" => feishu::register(
+                channel_mgr,
+                entry,
+                ctx.shutdown,
+                ctx.media_dir,
+                &mut ctx.bot_owners,
+            )?,
             #[cfg(feature = "twilio")]
             "twilio" => twilio::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
             #[cfg(feature = "wecom")]

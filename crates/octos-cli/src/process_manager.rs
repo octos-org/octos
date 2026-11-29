@@ -853,7 +853,7 @@ impl ProcessManager {
                                             .lock()
                                             .await
                                             .iter()
-                                            .find(|line| line.contains(crate::bot_owner::REFUSED))
+                                            .find(|line| line.contains(crate::bot_owner::REFUSED) || line.contains("feishu channel refused:"))
                                             .map(|line| line.trim().to_string());
                                         if let Some(line) = refused {
                                             pm.record_configuration_error(&pid2, line).await;
