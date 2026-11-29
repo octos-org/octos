@@ -913,6 +913,19 @@ impl ProfileRuntime {
         self: &Arc<Self>,
         reload: &Arc<ProfilePluginReloadConfig>,
     ) -> Result<Arc<Self>> {
+        // T-0718 review r2: sample the fingerprint BEFORE the skill inputs
+        // load — like the bootstrap path — so an install/remove landing
+        // mid-build is caught by the after scan below and retried once by
+        // the caller instead of pairing stale inputs with a fresh
+        // fingerprint.
+        let before = skills_layer_fingerprint(
+            &reload
+                .plugin_dirs
+                .iter()
+                .cloned()
+                .chain([self.data_dir.join("skills")])
+                .collect::<Vec<_>>(),
+        );
         let (mut tools, plugin_result) =
             build_profile_plugin_layer(&self.profile_id, reload, true).await?;
         let pipeline_factory = self.pipeline_factory.as_ref().map(|factory| {
@@ -1049,7 +1062,7 @@ impl ProfileRuntime {
                 .exists()
                 .then_some(skills_dir_candidate),
             skills_fingerprint,
-            fingerprint_moved: false,
+            fingerprint_moved: before != skills_fingerprint,
             plugin_env_template: self.plugin_env_template.clone(),
             tool_policy: self.tool_policy.clone(),
             default_sandbox: self.default_sandbox.clone(),
