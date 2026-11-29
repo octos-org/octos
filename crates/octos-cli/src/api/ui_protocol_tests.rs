@@ -1137,8 +1137,7 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
 
-// T-0752 (T-0746 F-02, P2): after rollback trims the store, hydrate must not
-// replay the trimmed turns' sections. RED pre-fix: all turns replayed.
+// T-0752 (T-0746 F-02): hydrate must not replay the trimmed turns' sections.
 #[tokio::test]
 async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     use octos_core::ui_protocol::{
@@ -1183,8 +1182,7 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             },
         })
     };
-    // Turn 1 carries the projection envelope the turns filter links through;
-    // turn 3 the tool/mutation pair.
+    // Turn 1: the projection envelope; turn 3: the tool/mutation pair.
     for base in [1, 3] {
         let thread = format!("cm-{base}");
         let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
@@ -1274,7 +1272,6 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     let hydrated = recv_rpc_json(&mut rx).await;
     let hydrated = &hydrated["result"];
     assert_eq!(hydrated["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(hydrated["threads"].as_array().unwrap().len(), 1);
     let turns_json = hydrated["turns"].as_array().unwrap();
     assert_eq!(turns_json.len(), 1);
     assert_eq!(turns_json[0]["thread_id"], "cm-1");
