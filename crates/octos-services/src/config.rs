@@ -514,43 +514,41 @@ pub struct ServeConfig {
     pub im: Vec<ServeImChannel>,
 }
 
-/// One bot in `serve.im`.
+/// Platform-specific credentials and stable identifiers for one serve-owned bot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServeImChannel {
-    #[serde(rename = "type")]
-    pub platform: ServeImPlatform,
-    /// The environment variable that holds the bot's token.
-    pub token_env: String,
-    /// The numeric ids of the people who may use the bot. Unlike a gateway
-    /// channel's, an empty list allows no one.
-    pub allowed_senders: Vec<i64>,
-    /// How old a message may be, by its platform time, and still run.
-    #[serde(default = "default_serve_im_ttl_secs")]
-    pub ttl_secs: u64,
-    pub bindings: Vec<ServeImBinding>,
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ServeImChannel {
+    Telegram {
+        token_env: String,
+        allowed_senders: Vec<i64>,
+        #[serde(default = "default_serve_im_ttl_secs")]
+        ttl_secs: u64,
+        bindings: Vec<ServeImBinding<i64>>,
+    },
+    Feishu {
+        app_id: String,
+        app_secret_env: String,
+        encrypt_key_env: String,
+        verification_token_env: String,
+        webhook_port: u16,
+        allowed_senders: Vec<String>,
+        #[serde(default = "default_serve_im_ttl_secs")]
+        ttl_secs: u64,
+        bindings: Vec<ServeImBinding<String>>,
+    },
 }
 
 fn default_serve_im_ttl_secs() -> u64 {
     600
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ServeImPlatform {
-    Telegram,
-}
-
-/// A chat with the bot, its one sender, and the octos chat they drive.
+/// One private chat, its owner and the existing Octos Chat it drives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ServeImBinding {
-    /// The platform's numeric id of the chat.
-    pub chat: i64,
-    /// The platform's numeric id of the person.
-    pub sender: i64,
+pub struct ServeImBinding<I = i64> {
+    pub chat: I,
+    pub sender: I,
     pub profile: String,
-    /// The chat session, as `<profile>:api:<chat>`.
     pub session: String,
 }
 

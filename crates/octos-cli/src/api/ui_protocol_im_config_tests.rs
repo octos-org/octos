@@ -20,7 +20,7 @@ fn env(name: &str) -> Option<String> {
 
 /// `serve.im` with one bot binding `who`'s chat to `session`, changed by
 /// `edit`, as serve would parse it.
-fn config(
+pub(crate) fn config(
     who: i64,
     session: &SessionKey,
     edit: impl FnOnce(&mut Value),
@@ -44,7 +44,16 @@ async fn assemble_on(
     holder: &str,
     channel: &Arc<FakeChannel>,
 ) -> Result<ServeIm, String> {
-    assemble(state, entries, env, owners, holder, |_, _| channel.clone()).await
+    assemble(
+        state,
+        entries,
+        env,
+        owners,
+        holder,
+        |_, _| channel.clone(),
+        im_feishu::API,
+    )
+    .await
 }
 
 /// Changes the first binding's `field` to `value`.
