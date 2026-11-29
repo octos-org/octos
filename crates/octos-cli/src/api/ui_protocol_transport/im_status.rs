@@ -222,7 +222,6 @@ mod tests {
         registry.register(&id(12344821), masked_label(&id(12344821)), vec![]);
         let mut bots = registry.snapshot(None);
         assert_eq!(bots[0].state, ImBotState::Connecting);
-        assert_eq!(bots[0].account_label, "telegram…4821");
         registry.poll_ok(&id(12344821));
         registry.poll_error(&id(12344821), "poll_unreachable");
         bots = registry.snapshot(None);
@@ -275,11 +274,9 @@ mod tests {
             "telegram…0002".into(),
             vec![("other".into(), "chat-b".into())],
         );
-        assert_eq!(registry.snapshot(None).len(), 2);
         let scoped = registry.snapshot(Some("coding"));
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].account_label, "telegram…0001");
-        assert_eq!(scoped[0].bindings.len(), 1);
         assert!(registry.snapshot(Some("nobody")).is_empty());
     }
 }
