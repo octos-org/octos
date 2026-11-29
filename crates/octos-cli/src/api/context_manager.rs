@@ -196,10 +196,6 @@ impl SemanticBlockId {
     fn for_first_item(item: &TranscriptItem) -> Self {
         Self(format!("semblk_{}", item.id.as_str()))
     }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 /// Semantic units derived from the v2 append-only ledger. These are
