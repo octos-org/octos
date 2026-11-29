@@ -646,4 +646,68 @@ async fn a_chat_never_mounts_the_snapshot_manager() {
         runtime.agent.snapshot_manager().is_some(),
         "a code session lost snapshots"
     );
+
+// T-0754 (T-0746 F-04): a fork child downloads attachments its inherited
+// history references from the parent's chat folder; an unrelated chat and a
+// plain session are still refused. RED pre-fix: the child got 403.
+#[tokio::test]
+async fn fork_child_downloads_the_parents_chat_attachments() {
+    let (temp, _hidden) = chat_workspace::tempdir_with_hidden_guard();
+    let (mut state, profile) = state_with_profile_llm(temp.path(), PROFILE, unused_llm()).await;
+    with_profile_store(&mut state, &temp.path().join("store"), &profile);
+    let parent = chat_key("parent");
+    let root = create_chat(&state, parent.clone())
+        .await
+        .expect("parent chat");
+    let attachment = root.join("alpha-output.md");
+    std::fs::write(&attachment, "ALPHA").unwrap();
+    // A forked child lives in the profile's per-user store with its
+    // parent_key in the meta line, mirroring what session/fork persists.
+    let child = SessionKey::with_profile(PROFILE, "api", "parent-fork");
+    let child_dir = profile
+        .data_dir
+        .join("users")
+        .join(octos_bus::session::encode_path_component(&child.0))
+        .join("sessions");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let meta = serde_json::json!({
+        "schema_version": 1,
+        "session_key": child.0,
+        "parent_key": parent.0,
+        "created_at": "2026-11-29T00:00:00Z",
+        "updated_at": "2026-11-29T00:00:00Z",
+    });
+    std::fs::write(
+        child_dir.join("default.jsonl"),
+        format!(
+            "{meta}
+"
+        ),
+    )
+    .unwrap();
+    let direct = octos_bus::SessionManager::session_parent_key(&profile.data_dir, &child);
+    assert_eq!(direct.as_ref(), Some(&parent), "direct lineage");
+    let owner = memory_user(PROFILE);
+    let path = "alpha-output.md".to_string();
+    // Parent and fork child read the attachment; an unrelated chat and a
+    // plain (non-fork) session do not.
+    for (session, expected) in [
+        (Some(&parent), Ok(b"ALPHA".as_ref())),
+        (Some(&child), Ok(b"ALPHA".as_ref())),
+        (
+            Some(&chat_key("other")),
+            Err(axum::http::StatusCode::FORBIDDEN),
+        ),
+        (
+            Some(&chat_key("plain")),
+            Err(axum::http::StatusCode::FORBIDDEN),
+        ),
+    ] {
+        let got = download_file(&state, &owner, session, &path).await;
+        assert_eq!(got.as_deref().map_err(|err| *err), expected, "{session:?}");
+    }
+    // The child's own (empty) workspace files stay readable as before.
+    record_session(&state, child.clone()).await;
+    let download = download_file(&state, &owner, Some(&child), &path).await;
+    assert_eq!(download.as_deref(), Ok(b"ALPHA".as_ref()));
 }

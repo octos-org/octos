@@ -2924,6 +2924,36 @@ impl SessionManager {
         Some(session.messages.into_iter().enumerate().collect())
     }
 
+    /// The session's recorded fork parent, from the meta line only (no
+    /// transcript load). T-0754: file downloads resolve a fork child's
+    /// ancestor chat folders through this chain. Bounded read (first 64 KiB),
+    /// fail-closed `None` on any miss.
+    pub fn session_parent_key(data_dir: &Path, key: &SessionKey) -> Option<SessionKey> {
+        let base_key = key.base_key();
+        let encoded_base = SessionHandle::encode_path_component(base_key);
+        let topic = key.topic().unwrap_or("default");
+        let encoded_topic = SessionHandle::encode_path_component(topic);
+        let name = format!("{encoded_topic}.jsonl");
+        let per_user = data_dir
+            .join("users")
+            .join(&encoded_base)
+            .join("sessions")
+            .join(&name);
+        // Legacy flat files encode the WHOLE key, not the topic stem.
+        let legacy = Self::session_path_static(&data_dir.join("sessions"), key);
+        let path = [per_user, legacy].into_iter().find(|path| path.is_file())?;
+        let file = std::fs::File::open(path).ok()?;
+        use std::io::{BufRead, BufReader, Read};
+        let mut first = String::new();
+        BufReader::new(file.take(64 * 1024))
+            .read_line(&mut first)
+            .ok()?;
+        serde_json::from_str::<SessionMeta>(first.trim_end())
+            .ok()
+            .and_then(|m| m.parent_key)
+            .map(SessionKey)
+    }
+
     /// Static version of `session_path` — used by `SessionHandle` too.
     pub(crate) fn session_path_static(sessions_dir: &Path, key: &SessionKey) -> PathBuf {
         // Max encoded name length: 200 chars + ".jsonl" (6) = 206, well within 255.

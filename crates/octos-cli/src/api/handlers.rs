@@ -66,6 +66,30 @@ pub(crate) fn response_path_for_profile_file(
         .or_else(|| encode_tmp_upload_handle(path, path.file_name().and_then(|name| name.to_str())))
 }
 
+/// The chat folders of the session's fork ancestors (T-0754). Each hop reads
+/// the parent's meta line only; any miss ends the chain. Depth-capped so a
+/// hand-edited lineage cycle cannot spin the request.
+fn ancestor_chat_folders(
+    data_dir: &std::path::Path,
+    session_id: &octos_core::SessionKey,
+) -> Vec<std::path::PathBuf> {
+    let mut folders = Vec::new();
+    let mut current = session_id.clone();
+    for _ in 0..8 {
+        let Some(parent) = octos_bus::SessionManager::session_parent_key(data_dir, &current) else {
+            break;
+        };
+        if let Some(chat) = crate::runtime::chat_workspace::lookup(data_dir, &parent)
+            .ok()
+            .flatten()
+        {
+            folders.push(chat.root);
+        }
+        current = parent;
+    }
+    folders
+}
+
 fn resolve_scoped_download_path(
     base_dir: &std::path::Path,
     request_path: &str,
@@ -77,7 +101,15 @@ fn resolve_scoped_download_path(
         request_path,
         auth_profile,
         session.workspace.as_deref(),
-    )?;
+    )
+    // T-0754: an attachment reference the fork inherited resolves against
+    // the ancestor's chat folder, not just the child's own workspace.
+    .or_else(|| {
+        session
+            .ancestor_chats
+            .iter()
+            .find_map(|chat| resolve_within_workspace(chat, request_path))
+    })?;
     // A file in any profile's chats folder is served only to a request
     // naming the chat that owns it, as that chat is bound now
     // (UPCR-2026-R1EFC56A3), whichever resolver found it.
@@ -85,10 +117,13 @@ fn resolve_scoped_download_path(
     let in_chats = crate::runtime::chat_workspace::is_reserved(dirs, &path);
     let owned = || {
         let path = std::fs::canonicalize(&path);
-        session
-            .chat
-            .as_ref()
-            .is_some_and(|chat| path.is_ok_and(|path| path.starts_with(chat)))
+        path.is_ok_and(|path| {
+            session
+                .chat
+                .iter()
+                .chain(session.ancestor_chats.iter())
+                .any(|chat| path.starts_with(chat))
+        })
     };
     (!in_chats || owned()).then_some(path)
 }
@@ -215,6 +250,10 @@ struct FileRequestSession {
     workspace: Option<std::path::PathBuf>,
     /// Its folder, when the session is a chat bound to a usable one.
     chat: Option<std::path::PathBuf>,
+    /// T-0754: a fork child inherits its ancestors' chat folders for
+    /// downloads — its copied history references attachments written under
+    /// the parent's chat folder. Bounded parent_key walk, fail closed.
+    ancestor_chats: Vec<std::path::PathBuf>,
 }
 
 fn file_request_session(
@@ -247,6 +286,7 @@ fn file_request_session(
         chat: chat.map(|chat| chat.root),
         data_dir,
         profile,
+        ancestor_chats: Vec::new(),
     }
 }
 
@@ -3746,13 +3786,20 @@ pub async fn serve_file_by_query(
     // #1377: the authenticated requester's profile gates upload-tmpdir downloads
     // (no cross-tenant) and authorizes a session-relative `uploads/<name>` path.
     let auth_profile = request_owner_profile(&state, &headers, identity);
-    let session = file_request_session(
+    let mut session = file_request_session(
         &state,
         &headers,
         identity,
         &data_dir,
         params.get("session").map(String::as_str),
     );
+    // T-0754: a fork child may download attachments its copied history
+    // references from an ancestor's chat folder. The child itself need not
+    // be a chat: lineage comes from the parent's fork record.
+    if let (Some(session_id), Some(dir)) = (params.get("session"), session.data_dir.as_deref()) {
+        let key = octos_core::SessionKey(session_id.clone());
+        session.ancestor_chats = ancestor_chat_folders(dir, &key);
+    }
     let delivery_profile = if params.contains_key("session") {
         session.profile.as_deref()
     } else {
