@@ -358,17 +358,14 @@ async fn handle_session_hydrate(
     // T-0752: every ledger-derived section is scoped to threads that survived
     // the store's trim — a rolled-back turn's envelopes, tool events, and file
     // mutations must not rebuild it after a refresh.
-    let call_thread: std::collections::HashMap<String, String> = replayed_tool_envelopes
-        .as_deref()
-        .unwrap_or_default()
+    // alan0x r2: the map comes from the SAME retained history the mutation
+    // scan uses — `replayed_tool_envelopes` is cursor-scoped and absent
+    // without v2 negotiation, which would orphan a rolled-back start.
+    let call_thread: std::collections::HashMap<String, String> = retained
         .iter()
-        .filter_map(|envelope| {
-            let octos_core::ui_protocol::PayloadV2::ToolStart { tool_call_id, .. } =
-                &envelope.payload
-            else {
-                return None;
-            };
-            Some((tool_call_id.clone(), envelope.thread_id.clone()))
+        .filter_map(|entry| {
+            super::ui_protocol_ledger::tool_start_reference(&entry.event)
+                .map(|(call, thread)| (call.to_owned(), thread.to_owned()))
         })
         .collect();
     let envelope_survives = |envelope: &octos_core::ui_protocol::EnvelopeV2| {
@@ -401,10 +398,13 @@ async fn handle_session_hydrate(
             // (a rollback) is not replayed — otherwise a refreshed client
             // rebuilds the rolled-back turn from lifecycle state even though
             // its messages are gone.
+            // A live turn may have no persisted thread yet (alan0x r2):
+            // `thread_id: None` means the ledger has not assigned one, so it
+            // cannot be a rolled-back turn — keep it.
             .filter(|turn| {
                 turn.thread_id
                     .as_deref()
-                    .is_some_and(|thread_id| surviving_thread_ids.contains(thread_id))
+                    .is_none_or(|thread_id| surviving_thread_ids.contains(thread_id))
             })
             .collect(),
         )
