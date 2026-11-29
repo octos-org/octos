@@ -169,8 +169,7 @@ async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() 
     chat_workspace::FAIL_FOLDER_REMOVAL.with(|fail| fail.set(false));
     let transcript = octos_bus::SessionHandle::session_exists(&profile.data_dir, &a);
     assert!(root_a.is_dir() && !gone(&a) && transcript);
-    // T-0793 (N12 P1): the chat's snapshot store must not survive the
-    // delete either — plant a fake one with a marker object inside.
+    // T-0793 (N12 P1): the chat's snapshot store must not survive the delete.
     let snap = profile
         .data_dir
         .join("snapshots")
@@ -205,8 +204,7 @@ async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() 
     );
     assert_eq!(set(full, None).await, Err(json!("runtime_unavailable")));
     assert!(writable_runtime(&profile, &b, &elsewhere).await.is_err());
-    // BH3GEI r4: a legacy store planted for the broken folder still goes —
-    // the sweep derives the path from the record, never the symlink target.
+    // BH3GEI r4: the broken folder's legacy store still goes (record-derived, never the symlink).
     let snap_broken = profile
         .data_dir
         .join("snapshots")

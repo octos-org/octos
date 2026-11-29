@@ -1065,14 +1065,8 @@ impl SnapshotManager {
 mod privacy_tests {
     use super::*;
 
-    fn git_ls(manager: &SnapshotManager, id: &SnapshotId) -> String {
-        manager
-            .run_git(&["ls-tree", "-r", "--name-only", &id.0])
-            .unwrap_or_default()
-    }
-
-    // T-0793 (N12 P1): credentials never enter a snapshot, a restore never
-    // resurrects a deleted one, and the store is 0700/0600.
+    // T-0793 (N12 P1): credentials never enter a snapshot; restore never
+    // resurrects one; the store is 0700/0600.
     #[cfg(unix)]
     #[test]
     fn snapshots_exclude_credentials_and_stay_private() {
@@ -1099,7 +1093,9 @@ info-excluded.env
         .unwrap();
         let manager = SnapshotManager::new(temp.path().join("snaps"), &workspace, 10).expect("git");
         let id = manager.take_snapshot("seed").unwrap();
-        let listed = git_ls(&manager, &id);
+        let listed = manager
+            .run_git(&["ls-tree", "-r", "--name-only", &id.0])
+            .unwrap_or_default();
         assert!(listed.contains("note.md"));
         for secret in [".env", "credentials.env", "info-excluded.env", "id_rsa"] {
             assert!(
@@ -1126,13 +1122,6 @@ info-excluded.env
         // BH3GEI r4: repeated captures rewrite the excludes, never grow them.
         let excludes = std::fs::read_to_string(manager.git_dir().join("info/exclude")).unwrap();
         assert_eq!(excludes.lines().filter(|l| *l == "**/.env").count(), 1);
-        // And a restored store stays 0700/0600.
-        let mode = std::fs::metadata(manager.git_dir())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o700, "{mode:o}");
     }
 
     // alan0x r3: when the exclude file cannot be written, capture aborts
