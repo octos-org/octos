@@ -104,23 +104,9 @@ fn resolve_scoped_download_path(
     )
     // T-0754: an attachment reference the fork inherited resolves against
     // the ancestor's chat folder, not just the child's own workspace.
-    .or_else(|| {
-        // A referenced inherited attachment only — an unrelated ancestor
-        // file must not even resolve for the child.
-        let referenced = session.inherited_references.iter().any(|reference| {
-            reference == request_path
-                || reference
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|name| name == request_path)
-        });
-        referenced.then(|| {
-            session
-                .ancestor_chats
-                .iter()
-                .find_map(|chat| resolve_within_workspace(chat, request_path))
-        })?
-    })?;
+    // A referenced inherited attachment only — an unrelated ancestor
+    // file must not even resolve for the child.
+    .or_else(|| inherited_reference_file(session, request_path))?;
     // A file in any profile's chats folder is served only to a request
     // naming the chat that owns it, as that chat is bound now
     // (UPCR-2026-R1EFC56A3), whichever resolver found it.
@@ -134,13 +120,7 @@ fn resolve_scoped_download_path(
                     .ancestor_chats
                     .iter()
                     .any(|chat| path.starts_with(chat))
-                    && session.inherited_references.iter().any(|reference| {
-                        reference == request_path
-                            || reference
-                                .rsplit('/')
-                                .next()
-                                .is_some_and(|name| name == request_path)
-                    }))
+                    && inherited_reference_file(session, request_path).is_some())
         })
     };
     (!in_chats || owned()).then_some(path)
@@ -194,6 +174,30 @@ fn upload_tmpdir_tenant(p: &std::path::Path) -> Option<String> {
 /// Resolve a workspace-relative download path (e.g. `uploads/<name>`) under
 /// `workspace_root`. Canonical containment + traversal guards keep it inside
 /// that workspace.
+/// T-0754 (alan0x r3): the request is authorized against an ancestor only
+/// when it resolves — inside that ancestor root — to the SAME canonical
+/// file an inherited reference resolves to. A same-named file elsewhere
+/// in the ancestor (the reference names `sub/att.png`, the request asks
+/// for `att.png` at the root) never matches.
+fn inherited_reference_file(
+    session: &FileRequestSession,
+    request_path: &str,
+) -> Option<std::path::PathBuf> {
+    session.ancestor_chats.iter().find_map(|chat| {
+        let requested =
+            std::fs::canonicalize(resolve_within_workspace(chat, request_path)?).ok()?;
+        session
+            .inherited_references
+            .iter()
+            .any(|reference| {
+                resolve_within_workspace(chat, reference)
+                    .and_then(|resolved| std::fs::canonicalize(resolved).ok())
+                    .is_some_and(|referenced| referenced == requested)
+            })
+            .then_some(requested)
+    })
+}
+
 fn resolve_within_workspace(
     workspace_root: &std::path::Path,
     request_path: &str,

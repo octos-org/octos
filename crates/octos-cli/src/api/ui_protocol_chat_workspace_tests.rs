@@ -681,7 +681,7 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
     let inherited = serde_json::json!({
         "role": "user",
         "content": "here is the alpha output",
-        "media": ["alpha-output.md"],
+        "media": ["alpha-output.md", "sub/att.png"],
         "timestamp": "2026-11-29T00:00:01Z",
     });
     std::fs::write(
@@ -697,6 +697,11 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
     // read it (alan0x P1 — the grant is reference-level, not folder-level).
     let unrelated = root.join("parent-only.txt");
     std::fs::write(&unrelated, "not inherited").unwrap();
+    // alan0x r3: the reference names sub/att.png; the same-named file at
+    // the ancestor ROOT is a different file and stays closed.
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/att.png"), "referenced").unwrap();
+    std::fs::write(root.join("att.png"), "unrelated").unwrap();
     let direct = octos_bus::SessionManager::session_parent_key(&profile.data_dir, &child);
     assert_eq!(direct.as_ref(), Some(&parent), "direct lineage");
     let owner = memory_user(PROFILE);
@@ -734,5 +739,19 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
             .await
             .as_deref(),
         Ok(b"not inherited".as_ref())
+    );
+    // alan0x r3: identity, not basename — sub/att.png serves, root att.png
+    // does not.
+    let sub = "sub/att.png".to_string();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &sub)
+            .await
+            .as_deref(),
+        Ok(b"referenced".as_ref())
+    );
+    let root_att = "att.png".to_string();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &root_att).await,
+        Err(axum::http::StatusCode::FORBIDDEN)
     );
 }
