@@ -1243,6 +1243,55 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
     let selection = stored(&state, &child);
     assert_eq!(selection.mode, PermissionProfileMode::WorkspaceWrite);
     assert_eq!(selection.network, PermissionNetworkPolicy::Allow);
+
+    // Execution-level deny regression (T-0746's write_file proof): the
+    // forked read_only child's REAL effective permissions feed the write
+    // tool the way the registry does — the write is refused and no file is
+    // created. The workspace_write/deny child writes but stays offline.
+    let ro_child = run_fork(
+        "ro-exec",
+        Some((
+            PermissionProfileMode::ReadOnly,
+            PermissionNetworkPolicy::Deny,
+        )),
+    )
+    .await;
+    let perms = effective_permissions_for_session(&state, &ro_child, None)
+        .await
+        .expect("child permissions resolve");
+    assert_eq!(
+        perms.permission_profile,
+        octos_agent::PermissionProfile::ReadOnly
+    );
+    assert_eq!(perms.file_access, octos_agent::FileAccessMode::ReadOnly);
+    assert_ne!(perms.network, octos_agent::NetworkPolicy::Allowed);
+    let write = octos_agent::WriteFileTool::new(temp.path()).with_file_access(perms.file_access);
+    let target = temp.path().join("fork-probe-746.md");
+    let result = octos_agent::Tool::execute(
+        &write,
+        &serde_json::json!({"path": target.display().to_string(), "content": "FORK_ONLY_746"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !result.success,
+        "a read_only fork child must not write: {}",
+        result.output
+    );
+    assert!(!target.exists(), "the refused write must leave no file");
+    let ww_child = run_fork(
+        "ww-exec",
+        Some((
+            PermissionProfileMode::WorkspaceWrite,
+            PermissionNetworkPolicy::Deny,
+        )),
+    )
+    .await;
+    let perms = effective_permissions_for_session(&state, &ww_child, None)
+        .await
+        .expect("child permissions resolve");
+    assert_eq!(perms.file_access, octos_agent::FileAccessMode::ReadWrite);
+    assert_ne!(perms.network, octos_agent::NetworkPolicy::Allowed);
 }
 
 // ---- UPCR-2026-023 pending-question reconnect + capability gating ----
