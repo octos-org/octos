@@ -21658,11 +21658,14 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 params.profile_id.as_deref(),
                 connection_profile_id,
             )?;
-            orchestrator.list_agent_artifacts(AgentRequest {
-                agent_id: params.agent_id,
-                session_id: params.session_id,
-                profile_id,
-            })
+            orchestrator.list_agent_artifacts(
+                AgentRequest {
+                    agent_id: params.agent_id,
+                    session_id: params.session_id,
+                    profile_id,
+                },
+                None,
+            )
         }
         AutonomyCommand::TaskArtifactList(params) => {
             // Spec-conforming clients (UPCR-2026-019 / M13) pass `task_id`;
@@ -21673,11 +21676,14 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 params.profile_id.as_deref(),
                 connection_profile_id,
             )?;
-            orchestrator.list_agent_artifacts(AgentRequest {
-                agent_id,
-                session_id: params.session_id,
-                profile_id,
-            })
+            orchestrator.list_agent_artifacts(
+                AgentRequest {
+                    agent_id,
+                    session_id: params.session_id,
+                    profile_id,
+                },
+                params.task_id.as_deref(),
+            )
         }
         AutonomyCommand::AgentArtifactRead(params) => {
             let profile_id = resolve_autonomy_profile_id(
@@ -34635,11 +34641,14 @@ fn task_artifact_list_result(
         params.agent_id.as_deref(),
     )?;
     if let Some(agent_id) = agent_id {
-        let result = orchestrator.list_agent_artifacts(AgentRequest {
-            agent_id: agent_id.clone(),
-            session_id: Some(params.session_id.clone()),
-            profile_id,
-        })?;
+        let result = orchestrator.list_agent_artifacts(
+            AgentRequest {
+                agent_id: agent_id.clone(),
+                session_id: Some(params.session_id.clone()),
+                profile_id,
+            },
+            Some(&params.task_id.to_string()),
+        )?;
         let artifacts = result
             .get("artifacts")
             .and_then(Value::as_array)

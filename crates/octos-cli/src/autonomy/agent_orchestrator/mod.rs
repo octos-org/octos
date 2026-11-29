@@ -9629,14 +9629,33 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
         }))
     }
 
-    fn list_agent_artifacts(&self, request: AgentRequest) -> Result<Value, RpcError> {
+    fn list_agent_artifacts(
+        &self,
+        request: AgentRequest,
+        task_id: Option<&str>,
+    ) -> Result<Value, RpcError> {
         let state = self.state();
         let agent = get_agent(&state, &request)?;
-        Ok(json!({
+        let mut result = json!({
             "agent_id": agent.agent_id,
             "session_id": agent.session_id,
             "artifacts": agent.artifacts.iter().map(agent_artifact_json).collect::<Vec<_>>()
-        }))
+        });
+        if let Some(task_id) = task_id {
+            let session = request
+                .session_id
+                .as_ref()
+                .ok_or_else(|| RpcError::invalid_params("task_id requires session_id"))?;
+            let bound_id = agent.task_id.as_ref().map(ToString::to_string);
+            if bound_id.as_deref() != Some(task_id) {
+                return Err(RpcError::invalid_params(
+                    "task_id does not match the resolved agent",
+                ));
+            }
+            result["session_id"] = json!(session);
+            result["task_id"] = json!(task_id);
+        }
+        Ok(result)
     }
 
     fn read_agent_artifact(&self, request: AgentArtifactReadRequest) -> Result<Value, RpcError> {
