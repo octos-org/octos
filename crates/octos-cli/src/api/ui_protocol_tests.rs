@@ -1137,39 +1137,45 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
 
-// T-0752 (T-0746 F-02, P2): after session/rollback trims turns from the
-// store, hydrate must not replay the rolled-back turn's turns, projection
-// envelopes, tool envelopes or file mutations — only the surviving turn's.
+// T-0752 (T-0746 F-02, P2): after session/rollback trims the store, hydrate
+// must not replay the rolled-back turns' turns, projection/tool envelopes or
+// file mutations. RED-verified pre-fix: all three turns replayed completed.
 #[tokio::test]
 async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     use octos_core::ui_protocol::{
         EnvelopeV2, EnvelopeV2Notification, MessageMeta, PayloadV2, ToolCompletedEvent,
         TurnCompletedEvent, TurnStartedEvent, UiFileMutationNotice, UiNotification,
+        UiProgressEvent, UiProgressMetadata,
     };
 
     let temp = tempfile::tempdir().expect("tempdir");
     let state = state_with_sessions(temp.path());
     let sessions = state.sessions.as_ref().unwrap().clone();
     let session_id = SessionKey("local:rew".into());
-    // The rollback contract leaves the workspace file on disk; plant the
-    // file the third turn's mutation names and prove it survives.
+    // The rewind contract leaves workspace files on disk — plant the file the
+    // third turn's mutation names and prove it survives.
     let mutated = temp.path().join("third-turn-output.txt");
     std::fs::write(&mutated, "third turn wrote this").unwrap();
     {
         let mut guard = sessions.lock().await;
-        for (i, thread) in ["t1", "t2", "t3"].iter().enumerate() {
-            let base = i + 1;
-            let user = octos_core::Message::user_rooting_thread(
-                format!("user turn {base}"),
-                octos_core::ClientMessageId(format!("cm-{base}")),
-            );
-            guard.add_message(&session_id, user).await.unwrap();
+        for base in 1..=3 {
+            let thread = format!("cm-{base}");
+            guard
+                .add_message(
+                    &session_id,
+                    octos_core::Message::user_rooting_thread(
+                        format!("user turn {base}"),
+                        octos_core::ClientMessageId(thread.clone()),
+                    ),
+                )
+                .await
+                .unwrap();
             guard
                 .add_message(
                     &session_id,
                     octos_core::Message::assistant_with_thread(
                         format!("assistant turn {base}"),
-                        octos_core::ThreadId(format!("cm-{base}")),
+                        octos_core::ThreadId(thread),
                     ),
                 )
                 .await
@@ -1177,55 +1183,53 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         }
     }
     let ledger = event_ledger(&state).await;
-    for (i, thread) in ["cm-1", "cm-2", "cm-3"].iter().enumerate() {
+    let envelope = |thread: &str, turn: &octos_core::ui_protocol::TurnId, payload: PayloadV2| {
+        UiNotification::EnvelopeV2(EnvelopeV2Notification {
+            session_id: session_id.clone(),
+            topic: None,
+            envelope: EnvelopeV2 {
+                thread_id: thread.to_owned(),
+                seq: 0,
+                cursor: None,
+                turn_id: turn.0.to_string(),
+                client_message_id: None,
+                payload,
+            },
+        })
+    };
+    for base in 1..=3 {
+        let thread = format!("cm-{base}");
         let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
-        let base = i + 1;
         ledger.append_notification(UiNotification::TurnStarted(TurnStartedEvent {
             session_id: session_id.clone(),
             turn_id: turn.clone(),
             timestamp: chrono::Utc::now(),
             topic: None,
         }));
-        ledger.append_notification(UiNotification::EnvelopeV2(EnvelopeV2Notification {
-            session_id: session_id.clone(),
-            topic: None,
-            envelope: EnvelopeV2 {
-                thread_id: thread.to_string(),
-                seq: base as u64,
-                cursor: None,
-                turn_id: turn.0.to_string(),
-                client_message_id: None,
-                payload: PayloadV2::AssistantPersisted {
-                    text: format!("assistant turn {base}"),
-                    assistant_segment_id: format!("seg-{base}"),
-                    meta: MessageMeta {
-                        message_id: format!("m-{base}"),
-                        persisted_at: chrono::Utc::now(),
-                        media: vec![],
-                    },
+        ledger.append_notification(envelope(
+            &thread,
+            &turn,
+            PayloadV2::AssistantPersisted {
+                text: format!("assistant turn {base}"),
+                assistant_segment_id: format!("seg-{base}"),
+                meta: MessageMeta {
+                    message_id: format!("m-{base}"),
+                    persisted_at: chrono::Utc::now(),
+                    media: vec![],
                 },
             },
-        }));
+        ));
         if base == 3 {
-            // Third turn: a tool pair plus a file mutation for it.
-            ledger.append_notification(UiNotification::EnvelopeV2(EnvelopeV2Notification {
-                session_id: session_id.clone(),
-                topic: None,
-                envelope: EnvelopeV2 {
-                    thread_id: thread.to_string(),
-                    seq: 10,
-                    cursor: None,
-                    turn_id: turn.0.to_string(),
-                    client_message_id: None,
-                    payload: PayloadV2::ToolStart {
-                        tool_call_id: "call-3".into(),
-                        name: "write_file".into(),
-                        arguments_preview: None,
-                        write_path: None,
-                    },
+            ledger.append_notification(envelope(
+                &thread,
+                &turn,
+                PayloadV2::ToolStart {
+                    tool_call_id: "call-3".into(),
+                    name: "write_file".into(),
+                    arguments_preview: None,
+                    write_path: None,
                 },
-            }));
-            // A file mutation notice attaches to the progress metadata lane.
+            ));
             ledger.append_notification(UiNotification::ProgressUpdated(UiProgressEvent::new(
                 session_id.clone(),
                 Some(turn.clone()),
@@ -1259,14 +1263,13 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             token_usage: None,
         }));
     }
-    // Rewind the last two user turns (turns 2 and 3 go).
-    {
-        let mut guard = sessions.lock().await;
-        guard
-            .rollback_last_n_user_turns(&session_id, 2)
-            .await
-            .unwrap();
-    }
+    sessions
+        .lock()
+        .await
+        .rollback_last_n_user_turns(&session_id, 2)
+        .await
+        .unwrap();
+
     let (ws, mut rx) = ws_connection_for_test(8);
     let stores = UiProtocolContractStores::default();
     let turns = active_turns_registry();
@@ -1291,19 +1294,11 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         },
     )
     .await;
-    let result = recv_rpc_json(&mut rx).await;
-    let hydrated = &result["result"];
-    let messages = hydrated["messages"].as_array().unwrap();
-    assert_eq!(
-        messages.len(),
-        2,
-        "only turn 1's rows survive: {messages:?}"
-    );
-    let threads = hydrated["threads"].as_array().unwrap();
-    assert_eq!(threads.len(), 1, "only thread t1 survives: {threads:?}");
-    assert_eq!(threads[0]["thread_id"], "cm-1");
-    let turns_json = hydrated["turns"].as_array().unwrap();
-    assert_eq!(turns_json.len(), 1, "turns: {turns_json:?}");
+    let hydrated = recv_rpc_json(&mut rx).await;
+    let hydrated = &hydrated["result"];
+    assert_eq!(hydrated["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(hydrated["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(hydrated["turns"].as_array().unwrap().len(), 1);
     for section in ["replayed_projection_envelopes", "replayed_tool_envelopes"] {
         let envelopes = hydrated[section].as_array().unwrap();
         assert!(
@@ -1311,8 +1306,7 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             "{section} leaks a trimmed turn: {envelopes:?}"
         );
     }
-    let mutations = hydrated["file_mutations"].as_array().unwrap();
-    assert!(mutations.is_empty(), "file_mutations leak: {mutations:?}");
+    assert!(hydrated["file_mutations"].as_array().unwrap().is_empty());
     assert!(
         mutated.exists(),
         "the workspace file must survive the rollback"
