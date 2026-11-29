@@ -1143,9 +1143,8 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
 #[tokio::test]
 async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     use octos_core::ui_protocol::{
-        EnvelopeV2, EnvelopeV2Notification, MessageMeta, PayloadV2, ToolCompletedEvent,
-        TurnCompletedEvent, TurnStartedEvent, UiFileMutationNotice, UiNotification,
-        UiProgressEvent, UiProgressMetadata,
+        EnvelopeV2, EnvelopeV2Notification, MessageMeta, PayloadV2, TurnCompletedEvent,
+        UiFileMutationNotice, UiNotification, UiProgressEvent, UiProgressMetadata,
     };
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1200,25 +1199,24 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     for base in 1..=3 {
         let thread = format!("cm-{base}");
         let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
-        ledger.append_notification(UiNotification::TurnStarted(TurnStartedEvent {
-            session_id: session_id.clone(),
-            turn_id: turn.clone(),
-            timestamp: chrono::Utc::now(),
-            topic: None,
-        }));
-        ledger.append_notification(envelope(
-            &thread,
-            &turn,
-            PayloadV2::AssistantPersisted {
-                text: format!("assistant turn {base}"),
-                assistant_segment_id: format!("seg-{base}"),
-                meta: MessageMeta {
-                    message_id: format!("m-{base}"),
-                    persisted_at: chrono::Utc::now(),
-                    media: vec![],
+        // Only turn 1 needs the projection envelope: the turns filter links
+        // a turn to its thread through it. Turns 2/3 keep their lifecycle so
+        // a pre-fix hydrate would still replay them (the RED shape).
+        if base == 1 {
+            ledger.append_notification(envelope(
+                &thread,
+                &turn,
+                PayloadV2::AssistantPersisted {
+                    text: format!("assistant turn {base}"),
+                    assistant_segment_id: format!("seg-{base}"),
+                    meta: MessageMeta {
+                        message_id: format!("m-{base}"),
+                        persisted_at: chrono::Utc::now(),
+                        media: vec![],
+                    },
                 },
-            },
-        ));
+            ));
+        }
         if base == 3 {
             ledger.append_notification(envelope(
                 &thread,
@@ -1241,16 +1239,6 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
                     ..UiProgressMetadata::new("file")
                 },
             )));
-            ledger.append_notification(UiNotification::ToolCompleted(ToolCompletedEvent {
-                session_id: session_id.clone(),
-                topic: None,
-                turn_id: turn.clone(),
-                tool_call_id: "call-3".into(),
-                tool_name: "write_file".into(),
-                success: Some(true),
-                output_preview: None,
-                duration_ms: None,
-            }));
         }
         ledger.append_notification(UiNotification::TurnCompleted(TurnCompletedEvent {
             session_id: session_id.clone(),
