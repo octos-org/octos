@@ -22,7 +22,7 @@ currently supports) or sourced from a live disk-routed stdout/stderr stream
 additive: no existing field, method, notification, enum variant, capability
 flag, or protocol identifier is modified.
 
-A supervised shell snapshot can include the first 4096 bytes of combined stdout and stderr. Reads resolve the owning session’s transcript store, including workspace-scoped and ephemeral stores.
+A supervised shell snapshot can include the first 4096 bytes of combined stdout and stderr. Reads resolve the owning session’s transcript store, including workspace-scoped and ephemeral stores. A projection with no output files emits `output_files: []`.
 
 ## Motivation
 

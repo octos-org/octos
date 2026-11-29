@@ -3268,7 +3268,7 @@ pub struct TaskOutputReadResult {
     pub lifecycle_state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_detail: Option<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub output_files: Vec<String>,
     pub limitations: Vec<TaskOutputReadLimitation>,
 }

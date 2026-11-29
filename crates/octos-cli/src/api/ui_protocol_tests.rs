@@ -3232,11 +3232,11 @@ async fn should_reconcile_and_settle_goal_rows_in_m9_task_output_fixture() {
     let restored_id =
         seed_owed_terminal_goal_task(&data_dir, &session, &ledger, &goal_id, "m9-existing").await;
 
-    let (ws, _rx) = ws_connection_for_test(32);
+    let (ws, mut rx) = ws_connection_for_test(32);
     let ui_ledger = Arc::new(UiProtocolLedger::new(32));
     let (_interrupt_tx, interrupt_rx) = mpsc::channel(1);
     run_m9_fixture_turn(
-        ws,
+        ws.clone(),
         state.clone(),
         ui_ledger,
         Arc::new(UiProtocolContractStores::default()),
@@ -3249,22 +3249,25 @@ async fn should_reconcile_and_settle_goal_rows_in_m9_task_output_fixture() {
     .await;
 
     await_goal_task_row(&ledger, &restored_id, "complete").await;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let settled = ledger
-            .tasks_for_goal(&goal_id)
-            .unwrap()
-            .iter()
-            .any(|task| task.task_id != restored_id && task.status == "failed");
-        if settled {
-            break;
+    let task_id = loop {
+        let frame = recv_rpc_json(&mut rx).await;
+        if frame["method"] == "task/updated" {
+            break frame["params"]["task_id"].as_str().unwrap().to_owned();
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "fixture row did not settle"
-        );
-        tokio::task::yield_now().await;
-    }
+    };
+    assert_ne!(task_id, restored_id);
+    await_goal_task_row(&ledger, &task_id, "failed").await;
+    let params =
+        serde_json::from_value(json!({"session_id": session, "task_id": task_id})).unwrap();
+    handle_task_output_read(&ws, &state, Some(profile), "read".into(), params).await;
+    let reply = recv_rpc_response_with_id(&mut rx, "read").await;
+    assert_eq!(reply["result"]["output_files"], json!([]));
+    assert!(
+        reply["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fixture output line one")
+    );
 }
 
 // ---------------------------------------------------------------------------

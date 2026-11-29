@@ -35962,7 +35962,7 @@ async fn run_m9_fixture_turn(
         }
         M9ProtocolFixture::TaskOutput => {
             match seed_m9_task_output_fixture(
-                state.as_ref(),
+                &state,
                 &session_id,
                 runtime_profile_id,
                 ws.clone(),
