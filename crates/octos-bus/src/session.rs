@@ -2941,17 +2941,57 @@ impl SessionManager {
             .join(&name);
         // Legacy flat files encode the WHOLE key, not the topic stem.
         let legacy = Self::session_path_static(&data_dir.join("sessions"), key);
-        let path = [per_user, legacy].into_iter().find(|path| path.is_file())?;
-        let file = std::fs::File::open(path).ok()?;
-        use std::io::{BufRead, BufReader, Read};
-        let mut first = String::new();
-        BufReader::new(file.take(64 * 1024))
-            .read_line(&mut first)
-            .ok()?;
-        serde_json::from_str::<SessionMeta>(first.trim_end())
-            .ok()
+        let read_meta = |path: &Path| -> Option<SessionMeta> {
+            let file = std::fs::File::open(path).ok()?;
+            use std::io::{BufRead, BufReader, Read};
+            let mut first = String::new();
+            BufReader::new(file.take(64 * 1024))
+                .read_line(&mut first)
+                .ok()?;
+            serde_json::from_str::<SessionMeta>(first.trim_end()).ok()
+        };
+        // alan0x r2: merge like the canonical loader — a valid fork may
+        // carry lineage only in the flat copy (or vice versa).
+        read_meta(&per_user)
             .and_then(|m| m.parent_key)
+            .or_else(|| read_meta(&legacy).and_then(|m| m.parent_key))
             .map(SessionKey)
+    }
+
+    /// The attachment paths the session's (rollback-folded) history
+    /// references — the media entries of its durable rows. T-0754 r2: the
+    /// fork child's download grant is limited to references it actually
+    /// inherited. Bounded read, fail-closed empty on any miss.
+    pub fn session_media_references(data_dir: &Path, key: &SessionKey) -> Vec<String> {
+        let base_key = key.base_key();
+        let encoded_base = SessionHandle::encode_path_component(base_key);
+        let topic = key.topic().unwrap_or("default");
+        let encoded_topic = SessionHandle::encode_path_component(topic);
+        let name = format!("{encoded_topic}.jsonl");
+        let per_user = data_dir
+            .join("users")
+            .join(&encoded_base)
+            .join("sessions")
+            .join(&name);
+        let legacy = Self::session_path_static(&data_dir.join("sessions"), key);
+        let mut references = Vec::new();
+        for path in [per_user, legacy] {
+            let Ok(content) = (|path: &Path| -> std::io::Result<String> {
+                use std::io::Read;
+                let file = std::fs::File::open(path)?;
+                let mut content = String::new();
+                file.take(8 * 1024 * 1024).read_to_string(&mut content)?;
+                Ok(content)
+            })(&path) else {
+                continue;
+            };
+            references.extend(
+                assemble_session_messages(content.lines())
+                    .into_iter()
+                    .flat_map(|message| message.media),
+            );
+        }
+        references
     }
 
     /// Static version of `session_path` — used by `SessionHandle` too.

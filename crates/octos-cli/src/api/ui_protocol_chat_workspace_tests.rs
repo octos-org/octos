@@ -677,14 +677,26 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
         "created_at": "2026-11-29T00:00:00Z",
         "updated_at": "2026-11-29T00:00:00Z",
     });
+    // The child's inherited history references the attachment.
+    let inherited = serde_json::json!({
+        "role": "user",
+        "content": "here is the alpha output",
+        "media": ["alpha-output.md"],
+        "timestamp": "2026-11-29T00:00:01Z",
+    });
     std::fs::write(
         child_dir.join("default.jsonl"),
         format!(
             "{meta}
+{inherited}
 "
         ),
     )
     .unwrap();
+    // An unrelated parent file created after the fork: the child must NOT
+    // read it (alan0x P1 — the grant is reference-level, not folder-level).
+    let unrelated = root.join("parent-only.txt");
+    std::fs::write(&unrelated, "not inherited").unwrap();
     let direct = octos_bus::SessionManager::session_parent_key(&profile.data_dir, &child);
     assert_eq!(direct.as_ref(), Some(&parent), "direct lineage");
     let owner = memory_user(PROFILE);
@@ -710,4 +722,17 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
     record_session(&state, child.clone()).await;
     let download = download_file(&state, &owner, Some(&child), &path).await;
     assert_eq!(download.as_deref(), Ok(b"ALPHA".as_ref()));
+    // Unreferenced parent files stay closed to the child; the parent still
+    // reads its own.
+    let unrelated_path = "parent-only.txt".to_string();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &unrelated_path).await,
+        Err(axum::http::StatusCode::FORBIDDEN)
+    );
+    assert_eq!(
+        download_file(&state, &owner, Some(&parent), &unrelated_path)
+            .await
+            .as_deref(),
+        Ok(b"not inherited".as_ref())
+    );
 }

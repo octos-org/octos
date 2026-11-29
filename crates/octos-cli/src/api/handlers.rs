@@ -105,10 +105,21 @@ fn resolve_scoped_download_path(
     // T-0754: an attachment reference the fork inherited resolves against
     // the ancestor's chat folder, not just the child's own workspace.
     .or_else(|| {
-        session
-            .ancestor_chats
-            .iter()
-            .find_map(|chat| resolve_within_workspace(chat, request_path))
+        // A referenced inherited attachment only — an unrelated ancestor
+        // file must not even resolve for the child.
+        let referenced = session.inherited_references.iter().any(|reference| {
+            reference == request_path
+                || reference
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name == request_path)
+        });
+        referenced.then(|| {
+            session
+                .ancestor_chats
+                .iter()
+                .find_map(|chat| resolve_within_workspace(chat, request_path))
+        })?
     })?;
     // A file in any profile's chats folder is served only to a request
     // naming the chat that owns it, as that chat is bound now
@@ -118,11 +129,18 @@ fn resolve_scoped_download_path(
     let owned = || {
         let path = std::fs::canonicalize(&path);
         path.is_ok_and(|path| {
-            session
-                .chat
-                .iter()
-                .chain(session.ancestor_chats.iter())
-                .any(|chat| path.starts_with(chat))
+            session.chat.iter().any(|chat| path.starts_with(chat))
+                || (session
+                    .ancestor_chats
+                    .iter()
+                    .any(|chat| path.starts_with(chat))
+                    && session.inherited_references.iter().any(|reference| {
+                        reference == request_path
+                            || reference
+                                .rsplit('/')
+                                .next()
+                                .is_some_and(|name| name == request_path)
+                    }))
         })
     };
     (!in_chats || owned()).then_some(path)
@@ -250,10 +268,12 @@ struct FileRequestSession {
     workspace: Option<std::path::PathBuf>,
     /// Its folder, when the session is a chat bound to a usable one.
     chat: Option<std::path::PathBuf>,
-    /// T-0754: a fork child inherits its ancestors' chat folders for
-    /// downloads — its copied history references attachments written under
-    /// the parent's chat folder. Bounded parent_key walk, fail closed.
+    /// T-0754: a fork child may read an attachment under an ancestor's
+    /// chat folder only when its inherited history REFERENCES that path —
+    /// folder-level ownership must not leak unrelated parent files
+    /// (alan0x P1). Bounded parent_key walk, fail closed.
     ancestor_chats: Vec<std::path::PathBuf>,
+    inherited_references: Vec<String>,
 }
 
 fn file_request_session(
@@ -287,6 +307,7 @@ fn file_request_session(
         data_dir,
         profile,
         ancestor_chats: Vec::new(),
+        inherited_references: Vec::new(),
     }
 }
 
@@ -3799,6 +3820,8 @@ pub async fn serve_file_by_query(
     if let (Some(session_id), Some(dir)) = (params.get("session"), session.data_dir.as_deref()) {
         let key = octos_core::SessionKey(session_id.clone());
         session.ancestor_chats = ancestor_chat_folders(dir, &key);
+        session.inherited_references =
+            octos_bus::SessionManager::session_media_references(dir, &key);
     }
     let delivery_profile = if params.contains_key("session") {
         session.profile.as_deref()
