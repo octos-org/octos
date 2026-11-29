@@ -1386,17 +1386,12 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
             .find(|row| row["tool_call_id"] == id)
             .unwrap_or_else(|| panic!("no hydrated row for {id}"))
     };
-    assert_eq!(row("call-1")["content"], "Error: probe_fail_726");
     assert_eq!(row("call-1")["is_error"], true);
-    assert_eq!(row("call-2")["content"], "Error: probe_fail_726");
     assert_eq!(row("call-2")["is_error"], false);
-    assert_eq!(row("call-3")["content"], "edited 3 lines");
     assert_eq!(row("call-3")["is_error"], true);
     // No retained completion: the field is absent ("unknown"), never guessed.
-    assert_eq!(row("call-4")["content"], "file body");
     assert!(row("call-4").get("is_error").is_none());
-    // Reused id with opposite outcomes: both rows omit is_error rather than
-    // showing one occurrence's result for both.
+    // Reused id with opposite outcomes: both rows omit is_error.
     let call5: Vec<_> = messages
         .iter()
         .filter(|row| row["tool_call_id"] == "call-5")

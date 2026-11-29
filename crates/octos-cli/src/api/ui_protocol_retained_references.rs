@@ -384,7 +384,6 @@ mod tests {
             },
         ));
         let stripped = strip_outcome_preview(&event);
-        // The outcome survives the strip; the 3 KiB preview does not.
         assert_eq!(
             tool_completed_outcome(&stripped).map(|(_, ok)| ok),
             Some(Some(false))
