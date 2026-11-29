@@ -1236,7 +1236,10 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             token_usage: None,
         }));
     }
-    sessions
+    state
+        .sessions
+        .as_ref()
+        .unwrap()
         .lock()
         .await
         .rollback_last_n_user_turns(&session_id, 2)
