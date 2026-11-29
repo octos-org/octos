@@ -1,4 +1,5 @@
 //! Docker container sandbox.
+// T-0808 demo: sandbox comment change — PR must RUN macOS jobs.
 
 use std::path::Path;
 
