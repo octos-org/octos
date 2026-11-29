@@ -1,6 +1,7 @@
 //! Turn-local failure accounting. Independent calls in a parallel batch count as
 //! one attempt. A successful diagnostic does not mean an attachment was delivered.
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use octos_core::{Message, MessageRole, ToolCall};
 use serde_json::Value;
@@ -8,31 +9,68 @@ use serde_json::Value;
 const REPEATED_FAILURES: usize = 3;
 const COMMAND_WINDOW: usize = 12;
 
-#[derive(Default)]
+struct CommandFailure {
+    at: Instant,
+    reason: String,
+}
+
 pub(super) struct ToolFailures {
+    round_limit: usize,
+    interactive_secs: u64,
     failed_rounds: usize,
     failed_deliveries: usize,
     // Keep recent foreground command outcomes so an occasional successful probe
     // cannot turn a series of failed installation attempts into an unbounded wait.
-    command_errors: VecDeque<Option<String>>,
+    command_errors: VecDeque<Option<CommandFailure>>,
 }
 
 impl ToolFailures {
-    pub(super) fn before_command(&self, call: &ToolCall, interactive_secs: u64) -> Option<String> {
+    pub(super) fn new(round_limit: u32, interactive_secs: u64) -> Self {
+        Self {
+            round_limit: round_limit.max(1) as usize,
+            interactive_secs,
+            failed_rounds: 0,
+            failed_deliveries: 0,
+            command_errors: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn before_command(&self, call: &ToolCall) -> Option<String> {
         if !foreground_exec(&call.name, &call.arguments) {
             return None;
         }
         let timeout = crate::tools::coding_tools::exec_timeout_secs(
             call.arguments.get("timeout_secs").and_then(Value::as_u64),
         );
-        if timeout <= interactive_secs {
+        self.command_stop_reason(Some(timeout))
+    }
+
+    fn command_stop_reason(&self, requested: Option<u64>) -> Option<String> {
+        let interactive_secs = self.interactive_secs;
+        let mut errors = self.command_errors.iter().flatten();
+        let first = errors.next()?;
+        let last = errors.next_back()?;
+        let count = errors.count() + 2;
+        if count < REPEATED_FAILURES {
             return None;
         }
-        let mut errors = self.command_errors.iter().rev().flatten();
-        let last = errors.next()?;
-        let count = errors.count() + 1;
-        (count >= REPEATED_FAILURES).then(|| format!(
-            "Stopped before another foreground command requesting {timeout}s after {count} recent command failures. Last command error: {last}. Review the completed steps and send a follow-up if you want to continue."
+        let reason = if count >= self.round_limit {
+            format!(
+                "Stopped after {count} unsuccessful foreground command rounds in the last {COMMAND_WINDOW} rounds."
+            )
+        } else if first.at.elapsed() >= Duration::from_secs(interactive_secs) {
+            format!(
+                "Stopped after {count} recent command failures spanning the {interactive_secs}s interactive retry budget."
+            )
+        } else {
+            let timeout = requested.filter(|t| *t > interactive_secs)?;
+            format!(
+                "Stopped before another foreground command requesting {timeout}s after {count} recent command failures."
+            )
+        };
+        Some(format!(
+            "{reason} Review the completed steps and send a follow-up if you want to continue.\nLast command error: {}",
+            last.reason
         ))
     }
 
@@ -41,7 +79,6 @@ impl ToolFailures {
         calls: &[ToolCall],
         outcomes: &[(String, bool)],
         rows: &[Message],
-        round_limit: u32,
     ) -> Option<String> {
         let mut last_error = None;
         let mut delivery_error = None;
@@ -82,8 +119,16 @@ impl ToolFailures {
             self.command_errors.push_back(if command_succeeded {
                 None
             } else {
-                command_error.map(error_excerpt)
+                command_error.map(|error| CommandFailure {
+                    at: Instant::now(),
+                    reason: error_excerpt(error),
+                })
             });
+            if !command_succeeded {
+                if let Some(reason) = self.command_stop_reason(None) {
+                    return Some(reason);
+                }
+            }
         }
         if delivered {
             self.failed_deliveries = 0;
@@ -101,7 +146,7 @@ impl ToolFailures {
         } else {
             self.failed_rounds + 1
         };
-        let limit = round_limit.max(1) as usize;
+        let limit = self.round_limit;
         if self.failed_rounds < limit {
             return None;
         }
@@ -120,7 +165,10 @@ fn foreground_exec(name: &str, args: &Value) -> bool {
 }
 
 fn error_excerpt(result: &str) -> String {
-    let output = result.split("\n\n[").next().unwrap_or(result);
+    // Command tools append generic sandbox guidance after the process output.
+    // Preserve the reported failure in the summary.
+    let output = result.split("\n[sandbox]").next().unwrap_or(result);
+    let output = output.split("\n\n[").next().unwrap_or(output);
     let reason = output
         .lines()
         .map(str::trim)

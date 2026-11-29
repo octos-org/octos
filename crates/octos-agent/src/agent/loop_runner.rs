@@ -1266,7 +1266,10 @@ impl Agent {
                 // arguments is still the same terminal operation and must
                 // not execute again.
                 let mut terminal_tools_for_turn = HashSet::new();
-                let mut tool_failures = super::tool_failures::ToolFailures::default();
+                let mut tool_failures = super::tool_failures::ToolFailures::new(
+                    retry_state.limits.tool_execution,
+                    self.config.default_interactive_tool_timeout_secs,
+                );
                 let mut turn_ledger = self.new_turn_ledger();
                 // #1691 (codex gap G6): fire the in-band budget reminder once,
                 // when the run first crosses ~80% of its iteration cap.
@@ -2051,10 +2054,7 @@ impl Agent {
                             // pre-execution stops belong to legacy periodic mode.
                             for raw_call in &response.tool_calls {
                                 let tc = self.effective_tool_call(raw_call);
-                                if let Some(reason) = tool_failures.before_command(
-                                    &tc,
-                                    self.config.default_interactive_tool_timeout_secs,
-                                ) {
+                                if let Some(reason) = tool_failures.before_command(&tc) {
                                     return Err(attach_evidence_progress(
                                         eyre::eyre!(reason),
                                         &turn,
@@ -2447,7 +2447,6 @@ impl Agent {
                                 &sanitized_response.tool_calls,
                                 &iter_tool_success,
                                 &turn_output_log.messages[log_start..],
-                                retry_state.limits.tool_execution,
                             ) {
                                 return Err(attach_evidence_progress(
                                     eyre::eyre!(reason),

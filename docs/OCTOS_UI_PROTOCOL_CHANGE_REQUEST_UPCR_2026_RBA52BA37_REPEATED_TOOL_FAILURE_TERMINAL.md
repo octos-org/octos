@@ -8,7 +8,7 @@ T-0806 concerns supervised Chat and Code turns. The two N22 observations involve
 
 Count unsuccessful tool rounds within one user turn using the dispatcher's success bits. A round containing any success resets the general counter. Its limit comes from the existing tool-execution retry budget (default five). Three failed rounds involving file delivery stop the turn even with unrelated diagnostics in between. Successful delivery resets this counter.
 
-When three of the last twelve foreground exec_command rounds failed, a request for another foreground command with a timeout exceeding the configured interactive budget (default 120 seconds) ends the turn before starting that command. A follow-up starts with fresh counters. Ordinary long commands keep their requested timeout, and commands that explicitly yield a session retain their normal semantics.
+When three of the last twelve foreground exec_command rounds failed, a request for another foreground command with a timeout exceeding the configured interactive budget (default 120 seconds) ends the turn before starting that command. The retry sequence also ends once those recent failures span the configured interactive timeout. Five failed foreground command rounds in the same window use the existing tool-execution limit even when failures are fast. These checks cover ordinary-timeout commands interleaved with successful probes. A follow-up starts with fresh counters. Ordinary long commands keep their requested timeout, and commands that explicitly yield a session retain their normal semantics.
 
 ## Protocol and compatibility
 
