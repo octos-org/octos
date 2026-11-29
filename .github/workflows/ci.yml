@@ -656,6 +656,13 @@ jobs:
       # the end, one CI attempt reports every gate; merge_group and push
       # evaluation are unchanged.
       - name: Test-line ratchet
+        # Run even when an earlier independent gate already failed (alan0x
+        # #3398 review): with no step-level `if`, GitHub applies success(),
+        # and a PR failing BOTH UPCR and the ratchet would report only the
+        # UPCR failure — the approval requirement would surface one run
+        # later. Same pattern as check-windows-suite: `!cancelled()` still
+        # honours a manual cancel or timeout.
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}

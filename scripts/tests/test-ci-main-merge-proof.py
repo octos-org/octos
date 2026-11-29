@@ -259,6 +259,11 @@ class MainMergeProofTests(unittest.TestCase):
                             # evaluated the identical refs, so skipping would
                             # only hide a conclusion the proof already paid for.
                             self.assertNotIn("main_dedup", step)
+                            # alan0x #3398: a step without `if` inherits
+                            # success() and would be skipped when an earlier
+                            # independent gate failed, hiding the ratchet's own
+                            # conclusion in a combined failure.
+                            self.assertIn("if: ${{ !cancelled() }}", step)
                         elif name == "check" and step in light_prefix:
                             self.assertNotIn("main_dedup", step)
                         else:
