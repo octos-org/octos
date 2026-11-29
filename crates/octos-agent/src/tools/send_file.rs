@@ -548,7 +548,7 @@ impl Tool for SendFileTool {
             output.push_str(
                 "\nFor a text table, read the saved file with read_file before reporting counts or \
                  totals unless you already checked this final version. If you cannot verify a figure, \
-                 refer to the attachment. A short handoff is enough for a brief; preserve its source \
+                 refer to the attachment. A short handoff is enough for a brief. Preserve its source \
                  qualifications if summarizing it.",
             );
         }

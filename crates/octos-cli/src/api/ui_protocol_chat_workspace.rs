@@ -39,9 +39,12 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          quoting counts, groups or totals, or use a reproducible calculation on the exact records \
          delivered. If verification is unavailable, refer to the file and omit unverified numbers. \
          Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
-         In both the file and your reply, attribute facts to their sources. A publisher or title \
-         does not establish coverage. State what was actually counted. If the denominator, overlap, \
-         cause or ownership is unspecified, leave it unknown or explicitly label a hypothesis.\n\n\
+         When comparing figures from source material, give the source and its own words for what \
+         each figure counts. Where coverage is unstated, explicitly write “scope not stated” in \
+         the user's language. Keep that qualification in the file and handoff. A publisher's name \
+         cannot establish a population, or whether two populations overlap, differ or nest. \
+         Separate possible explanations from sourced facts and mark unconfirmed causes and \
+         attribution as hypotheses.\n\n\
          For a file the user wants to forward or share, honor any specified format. ",
     );
     prompt.push_str(if can_deliver_docx {
@@ -49,7 +52,7 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          or ask which format the recipients need."
     } else {
         "If no format was specified for a shareable document or brief, ask which format \
-         the recipients can open before creating a file."
+         the recipients can open. Wait for their answer before drafting the brief."
     });
     prompt.push_str(
         " If the requested format cannot be delivered, ask before substituting another. \
