@@ -1219,6 +1219,17 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
         let child = parent.fork_child(&format!("{name}-child"));
         let stored = effective_session_permission_state(&state, &child, None).unwrap();
         assert_eq!(stored.selection.mode, expect_mode, "{name}: mode");
+        // alan0x P1: the child's record is DURABLE by the time fork returns
+        // (persisted before the transcript was published).
+        if selection.is_some() {
+            let disk = crate::runtime::session_permissions::load_session_permission(
+                &data_dir, None, &child,
+            );
+            assert!(
+                matches!(disk, Ok(Some(_))),
+                "{name}: no durable record for the child"
+            );
+        }
         // The execution gate rejects danger_full_access in Local (non-solo)
         // runtime mode by design — the inherited selection is what matters
         // there; the executable gate is exercised for the safe modes below.
