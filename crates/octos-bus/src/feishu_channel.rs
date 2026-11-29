@@ -503,6 +503,20 @@ where
     .await
 }
 
+fn url_verification(event: &serde_json::Value) -> bool {
+    event["type"].as_str() == Some("url_verification")
+}
+
+fn challenge_response(event: &serde_json::Value) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match event["challenge"].as_str().filter(|s| !s.is_empty()) {
+        Some(challenge) => {
+            axum::Json(serde_json::json!({ "challenge": challenge })).into_response()
+        }
+        None => axum::http::StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
 async fn webhook_event<F, Fut>(
     encrypt_key: Option<&str>,
     verification_token: Option<&str>,
@@ -528,19 +542,9 @@ where
         }
     };
 
-    // Plaintext url_verification challenge — answer before requiring the
-    // event-signature headers, since Lark's setup probe may arrive without
-    // them. Encrypted url_verification (with `encrypt` field) is handled
-    // after signature verification + decryption below. See codex review on
-    // PR #1163.
-    let is_plaintext_url_verification = body_json.get("encrypt").is_none()
-        && body_json.get("type").and_then(|v| v.as_str()) == Some("url_verification");
+    let is_plaintext_url_verification =
+        body_json.get("encrypt").is_none() && url_verification(&body_json);
 
-    // Signature verification: fail-closed when encrypt_key is set (#862).
-    // Skipped for plaintext url_verification (handled above).
-    //
-    // NB: nested `if let` instead of `if let ... && condition` let-chain
-    // — workspace MSRV is 1.85.0 and let-chains stabilized in Rust 1.88.
     if let Some(ek) = encrypt_key {
         if !is_plaintext_url_verification {
             let timestamp = headers
@@ -557,6 +561,25 @@ where
                 .unwrap_or("");
 
             if timestamp.is_empty() || nonce.is_empty() || expected_sig.is_empty() {
+                // Feishu can register a callback before sending signed events.
+                // Only an authenticated challenge can leave this branch with a 200.
+                if let (None, Some(cipher), Some(token)) = (
+                    headers.get("X-Lark-Signature"),
+                    body_json["encrypt"].as_str(),
+                    verification_token.filter(|t| !t.is_empty()),
+                ) {
+                    let setup = decrypt_lark_event(ek, cipher)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+                    if let Some(event) = setup.filter(|event| {
+                        url_verification(event)
+                            && event["token"].as_str().is_some_and(|actual| {
+                                constant_time_eq(actual.as_bytes(), token.as_bytes())
+                            })
+                    }) {
+                        return challenge_response(&event);
+                    }
+                }
                 warn!(
                     has_timestamp = !timestamp.is_empty(),
                     has_nonce = !nonce.is_empty(),
@@ -648,16 +671,6 @@ where
         body_json
     };
 
-    // Handle url_verification challenge
-    if event_json.get("type").and_then(|v| v.as_str()) == Some("url_verification") {
-        let challenge = event_json
-            .get("challenge")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        info!("Feishu webhook: url_verification challenge received");
-        return axum::Json(serde_json::json!({"challenge": challenge})).into_response();
-    }
-
     // Verification token check (for non-encrypted plaintext events, and
     // decrypted encrypted events). The token arrives top-level on v1.0
     // shapes and url_verification probes, at `header.token` on v2.0
@@ -680,6 +693,9 @@ where
         }
     }
 
+    if url_verification(&event_json) {
+        return challenge_response(&event_json);
+    }
     dispatch(event_json).await
 }
 
@@ -1962,33 +1978,7 @@ mod tests {
         );
     }
 
-    // ---- Fail-closed signature verification regression tests (#862) ----
-    //
-    // Pre-fix, missing any of the three Lark signature headers silently
-    // skipped verification when an encrypt_key was configured. These tests
-    // pin the fail-closed contract: with a secret, ANY missing header
-    // returns 401 Unauthorized.
-
-    // ---- Replay protection: signature-timestamp freshness (#2773) ----
-    //
-    // The signature pins the timestamp but nothing consulted the clock, so
-    // a captured validly-signed event re-verified forever once the 60s
-    // message dedup expired. The contract now: timestamps outside the
-    // tolerance window (either direction — the Stripe norm) are refused
-    // with 403, and unparseable ones fail closed like a non-string token.
-
-    // ---- Verification token check regression tests (#2751, #2756) ----
-    //
-    // The plaintext-event token compare goes through the canonical
-    // constant-time helper. The armed-channel contract (#2756): a MISSING
-    // or empty token is refused exactly like a wrong one — a configured
-    // verification_token means credential-less events never forward. The
-    // unarmed-channel passthrough stays unchanged.
-
-    /// Mount the same one-route Router `start_webhook` serves and drive it
-    /// over a real TCP socket, so the status codes above are observed the
-    /// way Lark's push observes them (real HTTP framing, axum extractors,
-    /// handler, inbound forwarding).
+    /// Exercise the production webhook router over HTTP.
     async fn spawn_webhook_router(
         encrypt_key: Option<&str>,
         verification_token: Option<&str>,
@@ -2089,6 +2079,22 @@ mod tests {
         let mut buf = iv.to_vec();
         buf.extend_from_slice(&encryptor.encrypt_padded_vec_mut::<Pkcs7>(plaintext.as_bytes()));
         BASE64.encode(buf)
+    }
+
+    #[tokio::test]
+    async fn encrypted_url_verification_echoes_challenge_without_dispatch() {
+        let (addr, mut inbound) = spawn_webhook_router(Some("key"), Some("token")).await;
+        let challenge = r#"{"type":"url_verification","token":"token","challenge":"setup-id"}"#;
+        let response = Client::new()
+            .post(format!("http://{addr}/webhook/event"))
+            .json(&serde_json::json!({"encrypt": lark_encrypt("key", challenge)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let reply: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(reply, serde_json::json!({"challenge":"setup-id"}));
+        assert!(inbound.try_recv().is_err());
     }
 
     #[tokio::test]
