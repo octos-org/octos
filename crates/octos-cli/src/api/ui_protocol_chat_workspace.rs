@@ -28,6 +28,34 @@ fn is_chat_session(state: &AppState, session_id: &SessionKey) -> bool {
     !matches!(session_chat_workspace(state, session_id), Ok(None))
 }
 
+/// A shareable Word document needs both creation and attachment in this turn.
+fn can_deliver_chat_docx(can_write: bool, reachable: impl Fn(&str) -> bool) -> bool {
+    can_write && reachable("create_office_file") && reachable("send_file")
+}
+
+fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
+    prompt.push_str(
+        "\n\nWhen summarizing a structured file you produced, read the finished file back before \
+         quoting counts, groups or totals, or use a reproducible calculation on the exact records \
+         delivered. If verification is unavailable, refer to the file and omit unverified numbers. \
+         Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
+         In both the file and your reply, attribute facts to their sources. Label inferred causes, \
+         scope or ownership as hypotheses, and say when the material leaves them unknown.\n\n\
+         For a file the user wants to forward or share, honor any specified format. ",
+    );
+    prompt.push_str(if can_deliver_docx {
+        "If no format was specified for a shareable document or brief, use Word (.docx), \
+         or ask which format the recipients need."
+    } else {
+        "If no format was specified for a shareable document or brief, ask which format \
+         the recipients can open before creating a file."
+    });
+    prompt.push_str(
+        " If the requested format cannot be delivered, ask before substituting another. \
+         Delivering Markdown, CSV, base64 or a generation script does not fulfill a request for Word, PDF or Excel.",
+    );
+}
+
 /// A recorded chat whose folder is missing, unreadable or a symlink is
 /// refused, never opened or recreated as something else.
 fn chat_workspace_unavailable(session_id: &SessionKey, error: std::io::Error) -> RpcError {

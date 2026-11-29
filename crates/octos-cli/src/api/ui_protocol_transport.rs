@@ -41532,7 +41532,8 @@ async fn run_standalone_turn(
         super::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
     // A chat's turn keeps only the chat tools, whatever was registered above.
-    if session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id) {
+    let chat_turn = session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id);
+    if chat_turn {
         chat_workspace::confine_chat_tools(&mut tool_registry);
     }
     let tool_registry = Arc::new(tool_registry);
@@ -41608,6 +41609,13 @@ async fn run_standalone_turn(
         system_prompt_base.clone(),
         workspace_root.as_deref().filter(|_| app_context_allowed),
     );
+    if chat_turn {
+        let can_deliver_docx = can_deliver_chat_docx(
+            session_runtime.permissions.file_access.allows_write(),
+            |name| tool_registry.is_tool_model_reachable(name),
+        );
+        append_chat_delivery_guidance(&mut stable_system_prompt, can_deliver_docx);
+    }
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
 

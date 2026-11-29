@@ -36,6 +36,22 @@ async fn fixture_cleanup_unregisters_the_profile_chats_root() {
     }
 }
 
+#[test]
+fn shareable_word_document_requires_writable_chat_and_reachable_delivery_tools() {
+    let both = &["create_office_file", "send_file"][..];
+    for (writable, tools, expected) in [
+        (true, both, true),
+        (false, both, false),
+        (true, &both[..1], false),
+        (true, &both[1..], false),
+    ] {
+        assert_eq!(
+            can_deliver_chat_docx(writable, |name| tools.contains(&name)),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() {
     let (temp, _hidden) = chat_workspace::tempdir_with_hidden_guard();
