@@ -66,6 +66,9 @@ jobs:
             echo "CMAKE_GENERATOR=Ninja"
             echo "CC_aarch64_pc_windows_msvc=clang-cl"
             echo "CXX_aarch64_pc_windows_msvc=clang-cl"
+            # cl.exe only warns about try/throw without /EHsc; clang-cl
+            # refuses (llama-cpp-sys-2's own C++ wrappers use them).
+            echo "CXXFLAGS_aarch64_pc_windows_msvc=/EHsc"
           } >> "$GITHUB_ENV"
       # Ninja and clang-cl need the ARM64 MSVC libraries and Windows SDK on
       # the environment, which the Visual Studio generator found by itself.
