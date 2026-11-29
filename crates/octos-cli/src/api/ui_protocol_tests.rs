@@ -1239,7 +1239,7 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
     // Execution-level deny regression (T-0746's write proof): the forked
     // read_only child's real effective permissions feed the write tool — the
     // write is refused and no file is created.
-    let child = SessionKey("local:ro:ro-child".into());
+    let child = SessionKey("local:ro".into()).fork_child("ro-child");
     let perms = effective_permissions_for_session(&state, &child, None)
         .await
         .unwrap();
