@@ -82,6 +82,7 @@ async fn cancel_recording_pair() -> (
 
 fn cancel_recording_tool(service: Arc<RunningService<RoleClient, ClientInfo>>) -> McpTool {
     McpTool {
+        approval: None,
         name: "slow".into(),
         description: "A slow remote call".into(),
         input_schema: json!({"type": "object", "properties": {}}),
@@ -225,6 +226,7 @@ async fn should_send_mcp_screenshot_pixels_to_the_main_model() {
     let cancel = service.cancellation_token();
     let mut registry = ToolRegistry::new();
     registry.register(McpTool {
+        approval: None,
         name: "screenshot".into(),
         description: "Take a screenshot".into(),
         input_schema: json!({"type":"object","properties":{}}),

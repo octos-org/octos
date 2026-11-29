@@ -468,6 +468,7 @@ struct McpServerRuntimeStatus {
 /// A discovered MCP tool bound to its live session.
 #[derive(Clone)]
 struct McpToolSpec {
+    connector_id: Option<String>,
     name: String,
     description: String,
     input_schema: serde_json::Value,
@@ -622,6 +623,7 @@ impl McpClient {
                             continue;
                         }
                         tools.push(McpToolSpec {
+                            connector_id: config.id.clone(),
                             name: tool.name.to_string(),
                             description: tool
                                 .description
@@ -826,23 +828,75 @@ impl McpClient {
                 );
                 continue;
             }
-            registry.register_with_origin(
-                McpTool {
-                    name: spec.name,
-                    description: spec.description,
-                    input_schema: spec.input_schema,
-                    service: spec.service,
-                    concurrency_class: spec.concurrency_class,
-                    workspace: registry.workspace_root().map(std::path::Path::to_path_buf),
-                },
-                crate::tools::ToolOrigin::Mcp,
-            );
+            spec.register(registry, None);
+        }
+    }
+
+    /// Add tools for a negotiated Chat turn. A grant selects a stable provider
+    /// ID captured during discovery; name-only legacy connectors stay closed.
+    pub fn register_chat_tools(
+        &self,
+        registry: &mut ToolRegistry,
+        grants: &std::collections::HashMap<String, Arc<dyn McpChatApproval>>,
+    ) {
+        let mut candidates = std::collections::BTreeMap::new();
+        for spec in &self.tools {
+            let Some(grant) = spec.connector_id.as_ref().and_then(|id| grants.get(id)) else {
+                continue;
+            };
+            if Self::PROTECTED_NAMES.contains(&spec.name.as_str())
+                || registry.is_builtin_name(&spec.name)
+                || registry.get_tool(&spec.name).is_some()
+            {
+                continue;
+            }
+            // The model calls by name. Two eligible services declaring the
+            // same name cannot safely share that slot.
+            candidates
+                .entry(&spec.name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some((spec, grant)));
+        }
+        for (spec, grant) in candidates.into_values().flatten() {
+            spec.clone().register(registry, Some(Arc::clone(grant)));
         }
     }
 }
 
+impl McpToolSpec {
+    fn register(self, registry: &mut ToolRegistry, approval: Option<Arc<dyn McpChatApproval>>) {
+        registry.register_with_origin(
+            McpTool {
+                name: self.name,
+                description: self.description,
+                input_schema: self.input_schema,
+                service: self.service,
+                concurrency_class: self.concurrency_class,
+                workspace: registry.workspace_root().map(std::path::Path::to_path_buf),
+                approval,
+            },
+            crate::tools::ToolOrigin::Mcp,
+        );
+    }
+}
+
+/// Per-provider, per-Chat authorization at the actual MCP send. The runtime
+/// owns durable grants and the interactive approval channel.
+#[async_trait]
+pub trait McpChatApproval: Send + Sync {
+    async fn authorize(&self, tool: &str, args: &serde_json::Value) -> Result<McpChatPermit>;
+}
+
+pub struct McpChatPermit {
+    /// Held until the transport accepts this request. Revocation takes the
+    /// corresponding exclusive lock, so queued calls cannot cross it.
+    pub dispatch_guard: Box<dyn Send + Sync>,
+    pub revoked: tokio_util::sync::CancellationToken,
+}
+
 /// A tool backed by an MCP server session.
 struct McpTool {
+    approval: Option<Arc<dyn McpChatApproval>>,
     name: String,
     description: String,
     input_schema: serde_json::Value,
@@ -853,6 +907,10 @@ struct McpTool {
 
 #[async_trait]
 impl Tool for McpTool {
+    fn blocks_on_human_input(&self) -> bool {
+        self.approval.is_some()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -888,44 +946,54 @@ impl Tool for McpTool {
         // of only dropping the local future while the remote work continues.
         let request =
             rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(param));
+        let permit = match &self.approval {
+            Some(approval) => Some(approval.authorize(&self.name, args).await?),
+            None => None,
+        };
         let handle = self
             .service
             .send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options())
             .await
             .map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?;
+        let revoked = permit.map(|permit| permit.revoked);
         let request_id = handle.id.clone();
         let timed = timeout(TOOL_CALL_TIMEOUT, handle.await_response());
-        let result = match ctx.turn_cancel.clone() {
-            Some(token) => {
-                tokio::pin!(timed);
-                tokio::select! {
-                    r = &mut timed => Some(r),
-                    _ = token.cancelled() => {
-                        // Best-effort per the MCP spec: the notification rides
-                        // the same transport; a dead transport fails silently.
-                        // Dropping the response future ends the local wait.
-                        let _ = self
-                            .service
-                            .notify_cancelled(rmcp::model::CancelledNotificationParam::new(
-                                Some(request_id),
-                                Some("turn interrupted".into()),
-                            ))
-                            .await;
-                        None
-                    }
-                }
+        let cancelled = |token: Option<tokio_util::sync::CancellationToken>| async move {
+            match token {
+                Some(token) => token.cancelled_owned().await,
+                None => std::future::pending().await,
             }
-            None => Some(timed.await),
         };
-        let Some(result) = result else {
-            return Ok(ToolResult {
-                output: format!(
-                    "MCP tool '{}' call cancelled: the turn was interrupted (Stop / turn/interrupt / work-secret revocation). The server was sent notifications/cancelled for this request; a server that ignores it may still finish the call remotely — verify before assuming the operation did not happen.",
-                    self.name
-                ),
-                success: false,
-                ..Default::default()
-            });
+        let result = tokio::select! {
+            result = timed => Ok(result),
+            _ = cancelled(ctx.turn_cancel.clone()) => Err("turn interrupted"),
+            _ = cancelled(revoked) => Err("connector access revoked"),
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(reason) => {
+                let notified = self
+                    .service
+                    .notify_cancelled(rmcp::model::CancelledNotificationParam::new(
+                        Some(request_id),
+                        Some(reason.into()),
+                    ))
+                    .await
+                    .is_ok();
+                let detail = if notified {
+                    "Sent notifications/cancelled. The server may still finish the call."
+                } else {
+                    "Could not send notifications/cancelled. The remote outcome is unknown."
+                };
+                return Ok(ToolResult {
+                    output: format!(
+                        "MCP tool '{}' call cancelled: {reason}. {detail}",
+                        self.name
+                    ),
+                    success: false,
+                    ..Default::default()
+                });
+            }
         };
 
         let result = result
