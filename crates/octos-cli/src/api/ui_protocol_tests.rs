@@ -1144,7 +1144,6 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         EnvelopeV2, EnvelopeV2Notification, MessageMeta, PayloadV2, TurnCompletedEvent,
         UiFileMutationNotice, UiNotification, UiProgressEvent, UiProgressMetadata,
     };
-
     let temp = tempfile::tempdir().expect("tempdir");
     let state = state_with_sessions(temp.path());
     let session_id = SessionKey("local:rew".into());
