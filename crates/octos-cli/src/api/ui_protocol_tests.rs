@@ -3427,6 +3427,7 @@ async fn should_reconcile_owed_goal_rows_when_standalone_turn_runs() {
     let profile = "goal-ws-standalone";
     let session = SessionKey::with_profile(profile, "api", "standalone");
     let GoalRowFixture {
+        _cleanup,
         dir: _dir,
         hidden: _hidden,
         state,
@@ -3469,6 +3470,7 @@ async fn should_reconcile_owed_goal_rows_when_cached_supervisor_restores() {
     let profile = "goal-ws-cached-restore";
     let session = SessionKey::with_profile(profile, "api", "cached-restore");
     let GoalRowFixture {
+        _cleanup,
         dir: _dir,
         hidden: _hidden,
         state,
