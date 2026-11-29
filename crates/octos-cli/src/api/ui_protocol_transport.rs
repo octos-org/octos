@@ -12954,29 +12954,24 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
     //
     // Families with no registry entry have no key-env/route metadata and can't
     // be onboarded, so they're skipped.
-    let canonical: octos_llm::QosCatalog = serde_json::from_str(CANONICAL_MODEL_CATALOG)
+    #[derive(Deserialize)]
+    struct Catalog {
+        models: Vec<CatalogModel>,
+    }
+    #[derive(Deserialize)]
+    struct CatalogModel {
+        #[serde(flatten)]
+        entry: octos_llm::ModelCatalogEntry,
+        endpoints: Option<Value>,
+        supports_vision: Option<bool>,
+        supports_tools: Option<bool>,
+    }
+    let canonical: Catalog = serde_json::from_str(CANONICAL_MODEL_CATALOG)
         .map_err(|error| RpcError::internal_error(format!("canonical model catalog: {error}")))?;
 
-    // `endpoints` (alternative provisioning routes — e.g. AutoDL/WiseModel) is
-    // onboarding metadata that `ModelCatalogEntry` doesn't model, so read it
-    // straight from the canonical JSON keyed by `provider`. This keeps the TUI
-    // onboarding route-picker (Official + alternatives) that the retired
-    // providers.json used to supply, without polluting the routing catalog type.
-    let endpoints_by_provider: std::collections::HashMap<String, Value> =
-        serde_json::from_str::<Value>(CANONICAL_MODEL_CATALOG)
-            .ok()
-            .and_then(|catalog| catalog.get("models").and_then(Value::as_array).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|model| {
-                let provider = model.get("provider")?.as_str()?.to_owned();
-                let endpoints = model.get("endpoints")?.clone();
-                Some((provider, endpoints))
-            })
-            .collect();
-
     let mut families = serde_json::Map::new();
-    for entry in &canonical.models {
+    for model in canonical.models {
+        let entry = model.entry;
         let Some((family_id, model_id)) = entry.provider.split_once('/') else {
             continue;
         };
@@ -12986,9 +12981,13 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
         let Some(reg) = octos_llm::registry::lookup(family_id) else {
             continue;
         };
-        let family = families
-            .entry(reg.name.to_owned())
-            .or_insert_with(|| json!({ "env": reg.api_key_env.unwrap_or(""), "models": [] }));
+        let family = families.entry(reg.name.to_owned()).or_insert_with(|| {
+            json!({
+                "env": reg.api_key_env.unwrap_or(""),
+                "default_base_url": reg.default_base_url,
+                "models": []
+            })
+        });
         let Some(models) = family.get_mut("models").and_then(Value::as_array_mut) else {
             continue;
         };
@@ -13003,8 +13002,14 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
                 "max_output": entry.max_output,
                 "context_window": entry.context_window,
             });
-            if let Some(endpoints) = endpoints_by_provider.get(&entry.provider) {
-                model_json["endpoints"] = endpoints.clone();
+            if let Some(endpoints) = model.endpoints {
+                model_json["endpoints"] = endpoints;
+            }
+            if let Some(vision) = model.supports_vision {
+                model_json["supports_vision"] = json!(vision);
+            }
+            if let Some(tools) = model.supports_tools {
+                model_json["supports_tools"] = json!(tools);
             }
             models.push(model_json);
         }
