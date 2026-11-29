@@ -873,7 +873,7 @@ impl SnapshotManager {
                 .wrap_err("failed to initialise snapshot repository")?;
         }
         self.write_self_exclude();
-        self.write_sensitive_excludes();
+        self.write_sensitive_excludes()?;
         self.restrict_permissions();
         Ok(())
     }
@@ -916,8 +916,10 @@ impl SnapshotManager {
     /// `core.excludesFile=/dev/null` and separate git dir otherwise swallow
     /// `.env`, `credentials.env` and info-excluded secrets verbatim, and a
     /// restore would resurrect a deleted one. The workspace `.git` is only
-    /// READ, never modified.
-    fn write_sensitive_excludes(&self) {
+    /// READ, never modified. alan0x r3: a failed write ABORTS the capture —
+    /// the next commit would persist credentials under exactly the failure
+    /// the rules were meant to cover.
+    fn write_sensitive_excludes(&self) -> Result<()> {
         const SENSITIVE: &[&str] = &[
             "**/.env",
             "**/.env.*",
@@ -940,23 +942,16 @@ impl SnapshotManager {
             );
         }
         let exclude_dir = self.git_dir.join("info");
-        if let Err(err) = std::fs::create_dir_all(&exclude_dir).and_then(|_| {
-            let path = exclude_dir.join("exclude");
-            let existing = std::fs::read_to_string(&path).unwrap_or_default();
-            std::fs::write(
-                &path,
-                format!(
-                    "{existing}{}
-",
-                    lines.join(
-                        "
-"
-                    )
-                ),
-            )
-        }) {
-            tracing::warn!(error = %err, "failed to write snapshot sensitive excludes");
-        }
+        std::fs::create_dir_all(&exclude_dir)
+            .and_then(|_| {
+                let path = exclude_dir.join("exclude");
+                let existing = std::fs::read_to_string(&path).unwrap_or_default();
+                let mut content = existing;
+                content.push_str(&lines.join("\n"));
+                content.push('\n');
+                std::fs::write(&path, content)
+            })
+            .wrap_err("failed to write snapshot sensitive excludes; refusing to capture")
     }
 
     /// T-0793 (N12 P1): the snapshot store must not inherit the process
@@ -1150,5 +1145,22 @@ info-excluded.env
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700, "{mode:o}");
+    }
+
+    // alan0x r3: when the exclude file cannot be written, capture aborts
+    // instead of persisting credentials without the privacy rules.
+    #[test]
+    fn capture_aborts_when_sensitive_excludes_cannot_be_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("note.md"), "public").unwrap();
+        let root = temp.path().join("snaps");
+        let manager = SnapshotManager::new(&root, &workspace, 10).expect("git");
+        // Pre-place `info` as a FILE so the exclude write must fail.
+        let git_dir = root.join(workspace_hash(&workspace));
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("info"), "blocked").unwrap();
+        assert!(manager.take_snapshot("x").is_err());
     }
 }
