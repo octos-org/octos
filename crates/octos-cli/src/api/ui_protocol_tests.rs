@@ -1147,12 +1147,11 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
 
     let temp = tempfile::tempdir().expect("tempdir");
     let state = state_with_sessions(temp.path());
-    let sessions = state.sessions.as_ref().unwrap().clone();
     let session_id = SessionKey("local:rew".into());
     let mutated = temp.path().join("third-turn-output.txt");
     std::fs::write(&mutated, "third turn wrote this").unwrap();
     {
-        let mut guard = sessions.lock().await;
+        let mut guard = state.sessions.as_ref().unwrap().lock().await;
         for base in 1..=3 {
             let thread = format!("cm-{base}");
             guard
