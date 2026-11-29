@@ -1149,22 +1149,21 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     let session_id = SessionKey("local:rew".into());
     let mutated = temp.path().join("third-turn-output.txt");
     std::fs::write(&mutated, "third turn wrote this").unwrap();
-    {
-        let mut guard = state.sessions.as_ref().unwrap().lock().await;
-        for base in 1..=3 {
-            let thread = format!("cm-{base}");
-            guard
-                .add_message(
-                    &session_id,
-                    octos_core::Message::user_rooting_thread(
-                        format!("user turn {base}"),
-                        octos_core::ClientMessageId(thread),
-                    ),
-                )
-                .await
-                .unwrap();
-        }
+    let mut guard = state.sessions.as_ref().unwrap().lock().await;
+    for base in 1..=3 {
+        let thread = format!("cm-{base}");
+        guard
+            .add_message(
+                &session_id,
+                octos_core::Message::user_rooting_thread(
+                    format!("user turn {base}"),
+                    octos_core::ClientMessageId(thread),
+                ),
+            )
+            .await
+            .unwrap();
     }
+    drop(guard);
     let ledger = event_ledger(&state).await;
     let envelope = |thread: &str, turn: &octos_core::ui_protocol::TurnId, payload: PayloadV2| {
         UiNotification::EnvelopeV2(EnvelopeV2Notification {
@@ -1180,7 +1179,6 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             },
         })
     };
-    // Turn 1: the projection envelope; turn 3: the tool/mutation pair.
     for base in [1, 3] {
         let thread = format!("cm-{base}");
         let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
