@@ -11,12 +11,11 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::post};
 use octos_bus::telegram_api::Update;
 
-use super::super::external_turns::tests::{restart, scripted, serve, unique};
+use super::super::external_turns::tests::{Fixture, restart, scripted, serve, unique};
 use super::super::im_bridge::tests::ME;
-use super::super::im_config::start;
+use super::super::im_config::{ServeIm, start, tests::config};
 use super::super::tests::test_support::*;
 use super::*;
-use crate::config::{ServeImBinding, ServeImChannel};
 
 const TOKEN: &str = "900:fake-secret";
 const GROUP: i64 = -100_200;
@@ -178,20 +177,25 @@ fn env(name: &str) -> Option<String> {
     (name == "TG").then(|| TOKEN.to_owned())
 }
 
-/// My direct chat with bot 900, bound to `session`.
-fn entries(session: &SessionKey) -> Vec<ServeImChannel> {
-    let binding = ServeImBinding {
-        chat: ME,
-        sender: ME,
-        profile: CHAT_PROFILE.into(),
-        session: session.0.clone(),
-    };
-    vec![ServeImChannel::Telegram {
-        token_env: "TG".into(),
-        allowed_senders: vec![ME],
-        ttl_secs: 600,
-        bindings: vec![binding],
-    }]
+/// Start the fake Telegram transport for this fixture's bound chat.
+async fn start_telegram(
+    fx: &Fixture,
+    chat: &SessionKey,
+    owners: &std::path::Path,
+    api: &str,
+) -> ServeIm {
+    let entries = config(ME, chat, |_| {}).unwrap();
+    start(
+        &fx.state,
+        &entries,
+        env,
+        owners,
+        "serve",
+        api,
+        super::super::im_feishu::API,
+    )
+    .await
+    .unwrap()
 }
 
 async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
@@ -263,17 +267,7 @@ async fn a_direct_message_runs_once_across_a_redelivery_and_a_restart() {
     fake.answer_next("getUpdates", Some((StatusCode::BAD_GATEWAY, "Bad Gateway")));
     fake.push(update(50, ME, "private", "hello"));
     fake.push(update(51, GROUP, "group", "hello all"));
-    let im = start(
-        &fx.state,
-        &entries(&chat),
-        env,
-        owners.path(),
-        "serve",
-        &url,
-        super::super::im_feishu::API,
-    )
-    .await;
-    let im = im.unwrap();
+    let im = start_telegram(&fx, &chat, owners.path(), &url).await;
     let sends = until("both replies", || {
         Some(fake.sends()).filter(|s| s.len() == 2)
     })
@@ -306,17 +300,7 @@ async fn a_direct_message_runs_once_across_a_redelivery_and_a_restart() {
     fake.push(update(50, ME, "private", "hello"));
     fake.push(update(52, ME, "private", "again"));
     let fx = restart(dir.path(), llm.clone()).await;
-    let im = start(
-        &fx.state,
-        &entries(&chat),
-        env,
-        owners.path(),
-        "serve",
-        &url,
-        super::super::im_feishu::API,
-    )
-    .await;
-    let _im = im.unwrap();
+    let _im = start_telegram(&fx, &chat, owners.path(), &url).await;
     until("asking from 53", || fake.asked_from(53).then_some(())).await;
     let sends = until("the reply", || Some(fake.sends()).filter(|s| !s.is_empty())).await;
     assert_eq!(sends, [(ME, "reply: again".into(), Some(52), true)]);
@@ -338,17 +322,7 @@ async fn a_rate_limited_refusal_does_not_hold_up_the_next_stop() {
     fake.answer_next("sendMessage", Some(slow_down));
     fake.push(update(70, GROUP, "group", "hello all"));
     fake.push(update(71, ME, "private", "/stop"));
-    let im = start(
-        &fx.state,
-        &entries(&chat),
-        env,
-        owners.path(),
-        "serve",
-        &url,
-        super::super::im_feishu::API,
-    )
-    .await;
-    let _im = im.unwrap();
+    let _im = start_telegram(&fx, &chat, owners.path(), &url).await;
     let sends = until("the /stop's answer", || {
         Some(fake.sends()).filter(|s| s.len() == 2)
     })

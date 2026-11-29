@@ -20,7 +20,7 @@ fn env(name: &str) -> Option<String> {
 
 /// `serve.im` with one bot binding `who`'s chat to `session`, changed by
 /// `edit`, as serve would parse it.
-fn config(
+pub(crate) fn config(
     who: i64,
     session: &SessionKey,
     edit: impl FnOnce(&mut Value),
