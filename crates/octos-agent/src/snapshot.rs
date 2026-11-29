@@ -510,6 +510,7 @@ impl SnapshotManager {
         let ref_name = format!("{SNAPSHOT_REF_PREFIX}/{millis:016}-{seq:06}-{short}");
         self.run_git(&["update-ref", &ref_name, &commit])?;
 
+        self.restrict_permissions();
         if let Err(err) = self.prune() {
             tracing::warn!(error = %err, "snapshot prune failed");
         }
@@ -872,6 +873,8 @@ impl SnapshotManager {
                 .wrap_err("failed to initialise snapshot repository")?;
         }
         self.write_self_exclude();
+        self.write_sensitive_excludes();
+        self.restrict_permissions();
         Ok(())
     }
 
@@ -907,6 +910,91 @@ impl SnapshotManager {
             tracing::warn!(error = %err, "failed to write snapshot self-exclude");
         }
     }
+
+    /// T-0793 (N12 P1): credential-shaped files and the workspace's own
+    /// `.git/info/exclude` rules never enter a snapshot — the store's
+    /// `core.excludesFile=/dev/null` and separate git dir otherwise swallow
+    /// `.env`, `credentials.env` and info-excluded secrets verbatim, and a
+    /// restore would resurrect a deleted one. The workspace `.git` is only
+    /// READ, never modified.
+    fn write_sensitive_excludes(&self) {
+        const SENSITIVE: &[&str] = &[
+            "**/.env",
+            "**/.env.*",
+            "**/credentials.env",
+            "**/id_rsa",
+            "**/id_rsa.*",
+            "**/id_ed25519",
+            "**/id_ed25519.*",
+            "**/*.pem",
+            "**/*.key",
+        ];
+        let mut lines: Vec<String> = SENSITIVE.iter().map(|p| p.to_string()).collect();
+        if let Ok(user_rules) = std::fs::read_to_string(self.workspace.join(".git/info/exclude")) {
+            lines.extend(
+                user_rules
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                    .map(str::to_owned),
+            );
+        }
+        let exclude_dir = self.git_dir.join("info");
+        if let Err(err) = std::fs::create_dir_all(&exclude_dir).and_then(|_| {
+            let path = exclude_dir.join("exclude");
+            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            std::fs::write(
+                &path,
+                format!(
+                    "{existing}{}
+",
+                    lines.join(
+                        "
+"
+                    )
+                ),
+            )
+        }) {
+            tracing::warn!(error = %err, "failed to write snapshot sensitive excludes");
+        }
+    }
+
+    /// T-0793 (N12 P1): the snapshot store must not inherit the process
+    /// umask (observed 0775 dirs / 0444 objects holding private content).
+    /// Force 0700 dirs / 0600 files after every repo mutation.
+    #[cfg(unix)]
+    fn restrict_permissions(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        let root_mode = 0o700;
+        if let Ok(meta) = std::fs::symlink_metadata(&self.git_dir)
+            && meta.permissions().mode() & 0o777 != root_mode
+        {
+            let _ =
+                std::fs::set_permissions(&self.git_dir, std::fs::Permissions::from_mode(root_mode));
+        }
+        let mut stack = vec![self.git_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(path.clone());
+                }
+                let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+                if meta.permissions().mode() & 0o777 != mode {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn restrict_permissions(&self) {}
 
     /// Newest snapshot ref's commit hash, if any snapshot exists.
     fn newest_snapshot_commit(&self) -> Result<Option<String>> {
@@ -991,5 +1079,76 @@ impl SnapshotManager {
             return "snapshot".to_string();
         }
         octos_core::truncated_utf8(cleaned, MAX_LABEL_BYTES, "…")
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    fn git_ls(manager: &SnapshotManager, id: &SnapshotId) -> String {
+        manager
+            .run_git(&["ls-tree", "-r", "--name-only", &id.0])
+            .unwrap_or_default()
+    }
+
+    // T-0793 (N12 P1): credentials never enter a snapshot, a restore never
+    // resurrects a deleted one, and the store is 0700/0600.
+    #[cfg(unix)]
+    #[test]
+    fn snapshots_exclude_credentials_and_stay_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(workspace.join(".git/info")).unwrap();
+        for (name, body) in [
+            (".env", "FAKE_MARKER_ENV_T0793"),
+            ("credentials.env", "FAKE_MARKER_CREDS_T0793"),
+            ("info-excluded.env", "FAKE_MARKER_INFO_T0793"),
+            ("id_rsa", "FAKE_MARKER_KEY_T0793"),
+            ("note.md", "public"),
+        ] {
+            std::fs::write(workspace.join(name), body).unwrap();
+        }
+        std::fs::write(
+            workspace.join(".git/info/exclude"),
+            "# user rules
+info-excluded.env
+",
+        )
+        .unwrap();
+        let manager = SnapshotManager::new(temp.path().join("snaps"), &workspace, 10).expect("git");
+        let id = manager.take_snapshot("seed").unwrap();
+        let listed = git_ls(&manager, &id);
+        assert!(listed.contains("note.md"));
+        for secret in [".env", "credentials.env", "info-excluded.env", "id_rsa"] {
+            assert!(
+                !listed.lines().any(|f| f == secret),
+                "{secret} entered: {listed}"
+            );
+        }
+        // The store is private, not umask-shaped.
+        let mode = std::fs::metadata(manager.git_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "{mode:o}");
+        // A deleted credential is not resurrected by restore.
+        std::fs::remove_file(workspace.join(".env")).unwrap();
+        manager.take_snapshot("after-delete").unwrap();
+        manager.restore(&id).unwrap();
+        assert!(
+            !workspace.join(".env").exists(),
+            "restore resurrected a deleted credential"
+        );
+        assert!(workspace.join("note.md").exists());
+        // And a restored store stays 0700/0600.
+        let mode = std::fs::metadata(manager.git_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "{mode:o}");
     }
 }

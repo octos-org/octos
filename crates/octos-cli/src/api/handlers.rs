@@ -3144,9 +3144,31 @@ pub async fn delete_session(
         // A chat's folder goes before its transcript and its record after it,
         // so a folder that cannot be removed leaves the whole chat, and
         // deleting it again retries (UPCR-2026-R1EFC56A3).
+        let chat_snapshot_dir = crate::runtime::chat_workspace::lookup(&sess.data_dir(), &key)
+            .ok()
+            .flatten()
+            .map(|chat| chat.root);
         if let Err(error) = super::ui_protocol_transport::remove_session_chat_folder(&state, &key) {
             tracing::warn!(session_key = %key, %error, "failed to remove the chat workspace");
             return chat_workspace_not_deleted();
+        }
+        // T-0793 (N12 P1): the chat's snapshot store keeps plaintext copies
+        // OUTSIDE the chat folder and must not survive the delete. Chat
+        // folders are per-session, so only this session's snapshot dir goes
+        // — never another session's or workspace's store. (Code sessions
+        // share a workspace's snapshot store by design; that boundary is
+        // recorded in the task.)
+        if let Some(chat_root) = chat_snapshot_dir {
+            let dir = sess
+                .data_dir()
+                .join("snapshots")
+                .join(octos_agent::snapshot::workspace_hash(&chat_root));
+            if dir.is_dir()
+                && let Err(error) = std::fs::remove_dir_all(&dir)
+            {
+                tracing::warn!(session_key = %key, %error, "failed to remove the chat snapshot store");
+                return chat_workspace_not_deleted();
+            }
         }
         let existed = match sess.clear_existing(&key).await {
             Ok(existed) => existed,
