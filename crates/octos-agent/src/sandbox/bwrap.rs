@@ -6,6 +6,9 @@ use tokio::process::Command;
 
 use super::{BLOCKED_ENV_VARS, Sandbox};
 
+type HiddenMounts = (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
+type HiddenMountsResult = std::io::Result<HiddenMounts>;
+
 /// Linux sandbox using bubblewrap (bwrap).
 pub struct BwrapSandbox {
     pub(crate) allow_network: bool,
@@ -14,6 +17,10 @@ pub struct BwrapSandbox {
     /// Default constructions use `true` (read-write `--bind`) to preserve
     /// the historical writable-workspace behaviour.
     pub(crate) workspace_write: bool,
+    /// A host-created deliverable directory owned by one spawn. Bound rw AFTER
+    /// the read-only cwd bind so it is the sole shell-write exception; a
+    /// missing source makes bwrap fail closed instead of running unconfined.
+    pub(crate) deliverable_root: Option<PathBuf>,
     /// TARGETED write to a repo's `.git` common dir (from a fleet worker's
     /// `FsGrant::Host`). `Some(<repo>/.git)` adds a single `--bind <repo>/.git
     /// <repo>/.git` (rw) ON TOP OF the usual system-ro / tmpfs / cwd binds, so a
@@ -26,6 +33,91 @@ pub struct BwrapSandbox {
     pub(crate) repo_git_write: Option<PathBuf>,
     /// UPCR-2026-034 `read_parent` (see `SandboxConfig::read_only_view`).
     pub(crate) read_only_view: Option<Box<super::SandboxReadOnlyView>>,
+    /// UPCR-2026-R1EFC56A3 (see `SandboxConfig::hidden_folders`).
+    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+}
+
+/// How the sandbox hides `hidden`: each existing folder inside a `bound`
+/// folder (bound as given; compared resolved) is covered by an empty tmpfs,
+/// and a bound folder inside a hidden one is covered whole. Returns the
+/// folders to cover and, for a writable `cwd`, the folders between it and a
+/// hidden folder (source, destination), to bind over themselves first: a
+/// mount point cannot be renamed or removed, so the shell cannot move a
+/// hidden folder out from under the next command's mounts.
+fn hidden_mounts(
+    hidden: &octos_core::HiddenFolders,
+    cwd: &Path,
+    view_root: Option<&Path>,
+    cwd_writable: bool,
+) -> HiddenMountsResult {
+    let mut covers = std::collections::BTreeSet::new();
+    let mut pins = std::collections::BTreeSet::new();
+    let bound = std::iter::once(cwd).chain(view_root);
+    let bound: Vec<(&Path, PathBuf)> = bound
+        .filter_map(|path| Some((path, std::fs::canonicalize(path).ok()?)))
+        .collect();
+    let command_roots: Vec<PathBuf> = std::iter::once(cwd.to_path_buf())
+        .chain(view_root.map(Path::to_path_buf))
+        .collect();
+    for registered in hidden.folders() {
+        let folder = match std::fs::canonicalize(&registered) {
+            Ok(folder) => {
+                hidden
+                    .resolve_existing_folder(&registered, &folder)
+                    .map_err(|reason| {
+                        std::io::Error::other(format!(
+                            "hidden folder {} failed ownership validation: {reason}",
+                            registered.display()
+                        ))
+                    })?;
+                folder
+            }
+            Err(error) => match hidden.resolve_missing_folder(&registered, &command_roots) {
+                Ok(true) => {
+                    let folder = std::fs::canonicalize(&registered).map_err(|error| {
+                        std::io::Error::new(
+                            error.kind(),
+                            format!(
+                                "hidden folder {} was restored but still cannot resolve: {error}",
+                                registered.display()
+                            ),
+                        )
+                    })?;
+                    hidden
+                        .resolve_existing_folder(&registered, &folder)
+                        .map_err(|reason| {
+                            std::io::Error::other(format!(
+                                "hidden folder {} failed ownership validation after restore: {reason}",
+                                registered.display()
+                            ))
+                        })?;
+                    folder
+                }
+                Ok(false) => continue,
+                Err(reason) => {
+                    return Err(std::io::Error::other(format!(
+                        "cannot resolve hidden folder {}: {error}; {reason}",
+                        registered.display()
+                    )));
+                }
+            },
+        };
+        for (path, real) in &bound {
+            if let Ok(below) = folder.strip_prefix(real) {
+                covers.insert(path.join(below));
+                if cwd_writable && *path == cwd {
+                    let mut between = PathBuf::new();
+                    for part in below.parent().into_iter().flat_map(Path::components) {
+                        between.push(part);
+                        pins.insert((real.join(&between), path.join(&between)));
+                    }
+                }
+            } else if real.starts_with(&folder) {
+                covers.insert(path.to_path_buf());
+            }
+        }
+    }
+    Ok((covers.into_iter().collect(), pins.into_iter().collect()))
 }
 
 impl Sandbox for BwrapSandbox {
@@ -107,6 +199,14 @@ impl Sandbox for BwrapSandbox {
         };
         cmd.arg(workspace_bind).arg(&*cwd_str).arg(&*cwd_str);
 
+        // #1796: a read-only spawn still owns its host-seeded deliverable
+        // directory. Re-bind exactly that directory rw on top of the cwd ro
+        // bind (they normally name the same path). This does not expose a
+        // sibling workspace or any other host directory.
+        if let Some(root) = &self.deliverable_root {
+            cmd.arg("--bind").arg(root).arg(root);
+        }
+
         // TARGETED repo `.git` write (fleet worktree worker granted
         // `FsGrant::Host`): rw-bind ONLY the repo's `.git` common dir so a
         // `git commit` in the checkout can reach objects/refs/worktree-admin (all
@@ -121,6 +221,31 @@ impl Sandbox for BwrapSandbox {
         if let Some(git_dir) = &self.repo_git_write {
             let git_str = git_dir.to_string_lossy();
             cmd.arg("--bind").arg(&*git_str).arg(&*git_str);
+        }
+
+        // Folders the shell never sees (every profile's chats folder, for a
+        // session that is not a chat): an empty tmpfs over each one inside a
+        // bound folder, after the binds so it lands on top, with the folders
+        // leading to it pinned in place.
+        if let Some(hidden) = &self.hidden_folders {
+            let view_root = self.read_only_view.as_ref().map(|view| view.root.as_path());
+            let (covers, pins) = match hidden_mounts(hidden, cwd, view_root, self.workspace_write) {
+                Ok(mounts) => mounts,
+                Err(error) => {
+                    return super::refusing_command(
+                        &format!(
+                            "sandbox bwrap: {error}. Refusing to run the command because a hidden folder could not be covered."
+                        ),
+                        cwd,
+                    );
+                }
+            };
+            for (source, destination) in pins {
+                cmd.arg("--bind").arg(source).arg(destination);
+            }
+            for cover in covers {
+                cmd.arg("--tmpfs").arg(cover);
+            }
         }
 
         // /dev minimal
@@ -148,8 +273,10 @@ mod tests {
     fn test_bwrap_sandbox_env_sanitization() {
         let sb = BwrapSandbox {
             read_only_view: None,
+            hidden_folders: None,
             allow_network: false,
             workspace_write: true,
+            deliverable_root: None,
             repo_git_write: None,
         };
         let cmd = sb.wrap_command("ls", Path::new("/tmp"));
@@ -170,5 +297,32 @@ mod tests {
                 "bwrap should env_remove {var}"
             );
         }
+    }
+
+    #[test]
+    fn should_refuse_when_hidden_folder_was_renamed() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("cwd");
+        let hidden_path = temp.path().join("hidden");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&hidden_path).unwrap();
+        std::fs::rename(&hidden_path, temp.path().join("renamed")).unwrap();
+        let hidden = octos_core::HiddenFolders::default();
+        hidden.add(hidden_path).unwrap();
+        let sb = BwrapSandbox {
+            read_only_view: None,
+            hidden_folders: Some(hidden),
+            allow_network: false,
+            workspace_write: true,
+            deliverable_root: None,
+            repo_git_write: None,
+        };
+        let cmd = sb.wrap_command("echo must-not-run", &cwd);
+        assert_ne!(cmd.as_std().get_program(), "bwrap");
+        assert!(
+            cmd.as_std()
+                .get_args()
+                .all(|arg| arg != "echo must-not-run")
+        );
     }
 }

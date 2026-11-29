@@ -557,7 +557,11 @@ pub async fn delete_profile(
         if sub_data_dir.exists() {
             if let Err(e) = std::fs::remove_dir_all(&sub_data_dir) {
                 tracing::warn!(profile = %sub.id, dir = %sub_data_dir.display(), error = %e, "failed to clean up sub-account data directory");
+            } else {
+                crate::runtime::chat_workspace::unregister_profile(&sub_data_dir);
             }
+        } else {
+            crate::runtime::chat_workspace::unregister_profile(&sub_data_dir);
         }
         let _ = store.delete(&sub.id);
     }
@@ -582,7 +586,11 @@ pub async fn delete_profile(
         if data_dir.exists() {
             if let Err(e) = std::fs::remove_dir_all(&data_dir) {
                 tracing::warn!(profile = %id, dir = %data_dir.display(), error = %e, "failed to clean up data directory");
+            } else {
+                crate::runtime::chat_workspace::unregister_profile(&data_dir);
             }
+        } else {
+            crate::runtime::chat_workspace::unregister_profile(&data_dir);
         }
     }
 
@@ -4029,18 +4037,10 @@ pub async fn list_cron_jobs(
         .jobs
         .iter()
         .map(|j| {
-            let next_in = j.state.next_run_at_ms.map(|t| {
-                let secs = (t - now_ms) / 1000;
-                if secs < 0 {
-                    "overdue".to_string()
-                } else if secs < 60 {
-                    format!("{secs}s")
-                } else if secs < 3600 {
-                    format!("{}m", secs / 60)
-                } else {
-                    format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
-                }
-            });
+            let next_in = j
+                .state
+                .next_run_at_ms
+                .map(|t| super::cron_panel::format_next_in(t, now_ms));
             let last_run = j.state.last_run_at_ms.map(|t| {
                 chrono::DateTime::from_timestamp_millis(t)
                     .map(|dt| dt.to_rfc3339())
@@ -4050,7 +4050,7 @@ pub async fn list_cron_jobs(
                 "id": j.id,
                 "name": j.name,
                 "enabled": j.enabled,
-                "schedule": serde_json::to_value(&j.schedule).unwrap_or_default(),
+                "schedule": j.schedule.for_display(),
                 "message": truncate_str(&j.payload.message, 100),
                 "channel": j.payload.channel,
                 "last_run": last_run,

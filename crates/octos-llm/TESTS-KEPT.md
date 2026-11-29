@@ -134,3 +134,17 @@ Concrete `EmbedQueueFull` shedding/backfill tests live in `octos-embed-llama` an
 - `cargo +1.97.1 test -p octos-llm --lib -- --list` — 807 lib tests listed; every exact name above is present in that output.
 - `python3 wake/test-lines.py` at `main@ed914b5f` — octos **458,756 lines / 12,113 counted tests**, octos-llm **24,398 / 875** (attribute-count baseline; the test binary reports 807 discoverable lib tests).
 - This PR adds only this Markdown inventory; it neither deletes nor modifies tests or production code.
+
+## OrcaRouter family (#2219)
+
+| Test | Category | Property guarded |
+|---|---:|---|
+| `registry::orcarouter::tests::should_apply_gpt5_hints_to_a_prefixed_orcarouter_model_on_the_wire` | 3 | A provider-prefixed id (`openai/gpt-5`) keeps its full form on the wire while hints derive from the upstream name: `max_completion_tokens` (never `max_tokens`), no `temperature`, and the configured `reasoning_effort` is preserved. |
+| `registry::orcarouter::tests::should_let_explicit_hint_overrides_win_over_detected_gpt5_defaults` | 3 | An explicit `model_hints` override beats the detected GPT-5 defaults on the same prefixed id: plain `max_tokens`, forwarded `temperature`, and no `reasoning_effort` field. |
+
+## Declared task inputs (UPCR-2026-RBC0874AA)
+
+| Test | Category | Property guarded |
+|---|---:|---|
+| `openai::tests::should_say_whether_the_model_takes_images_through_any_wrapper` | 2 | Whether the model takes image input is answered through the provider wrappers, so a declared image is reported unsupported instead of attached and then stripped. |
+| `openai::tests::should_fail_instead_of_resending_without_an_image_the_task_requires` | 5 | A request that carries a required task-input image the endpoint refuses is not sent again text-only, on `chat` or `chat_stream`, with or without an optional one beside it; it fails with the reason leading the error. A request with only an optional one goes again without it, and that is recorded once for its task's report. A later request, whose required image the model has already answered, falls back and says in that message's text that the image is not in it. |

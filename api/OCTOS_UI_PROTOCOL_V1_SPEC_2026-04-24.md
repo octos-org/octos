@@ -146,8 +146,17 @@ Session-ingress transport rules:
   conservatively included; other sessions/profiles are unaffected.
 - Authenticated ingress binding and interactive turn admission also observe the
   grant revision. A replaced or invalidated generation is retired before fresh
-  work is admitted. A stale socket's later text frame or teardown cannot cancel
-  work admitted under a newer grant or by a browser after that retirement.
+  work is admitted. Authoritative bind/turn snapshots hold a shared lock on the
+  stable `work_secrets.lock` sidecar through observation, background-work
+  admission, and ActiveTurn insertion; CLI issue/revoke/reissue uses the
+  corresponding exclusive lock across load→modify→rename. Thus a completed
+  mutation either precedes the snapshot or follows admission, never lands between
+  them. Snapshot lock/read work stays off the global turn-registry lock. If that
+  snapshot cannot be read, a bound work-secret caller fails closed; the existing
+  non-mutating fallback is limited to callers without an ingress generation.
+  A stale
+  socket's later text frame or teardown cannot cancel work admitted under a newer
+  grant or by a browser after that retirement.
   Queue ticks do not poll grants. Revoking and then disconnecting without another
   text frame, disconnecting before revocation, or leaving a sibling socket idle
   does not by itself trigger background cleanup. Valid-grant disconnect also
@@ -604,6 +613,7 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
 - `session/files/read` (gate `session.files.read.v1`, accepted `UPCR-2026-057`)
 - `workspace/list`, `workspace/register`, `workspace/get`, `session/create` (gate `workspace.session_refs.v1`, accepted `UPCR-2026-060`)
 - `catalog/bootstrap` (gate `catalog.bootstrap.v1`, UPCR-2026-R9631FCFB)
+- `session/chat/create` (gate `session.chat_workspace.v1`, UPCR-2026-R1EFC56A3)
 - `system/status.get`
 - `content/list`, `content/delete`, `content/bulk_delete`
 - `memory/overview`, `memory/entity`, `cron/create`, `cron/delete`, `cron/list`, `cron/toggle`
@@ -1011,6 +1021,12 @@ M15 agent/goal/loop autonomy (accepted `UPCR-2026-021`):
 - `loop/updated`, `loop/fired`
 - `monitor/updated`, `monitor/fired`, `monitor/expired`
 
+On a connection pinned to an authenticated profile scope, durable
+`agent/updated` frames are delivered (live and on reconnect replay) only
+when the stamped `agent.profile_id` equals that scope; unscoped (admin /
+routed-header) and stdio connections receive every profile's frames
+(`UPCR-2026-R8C3A1D2E`).
+
 M16 context lifecycle (gate `context.lifecycle.v1`):
 
 - `context/compaction_completed`, `context/compaction_started`, `context/normalization_reported`
@@ -1037,13 +1053,18 @@ Peer staging (#1801 v3, ungated):
   `session_id` plus `topic`, `slug`, `brief`, `brief_path`, `cwd`,
   `worktree_branch?`, and `profile_id` — the same facts a `peer/prepare`
   result entry carries. Durable: reconnect replay redelivers it, so clients
-  dedup by existing session for the topic.
+  dedup by existing session for the topic. On a connection pinned to an
+  authenticated profile scope the frame is delivered only when its
+  `profile_id` equals that scope; unscoped and stdio connections receive
+  every profile's frames (`UPCR-2026-R8C3A1D2E`).
 - `peer/closed` — agent-initiated peer teardown: the model's `peer_close`
   tool retired a staged peer (durable brief and optional fenced worktree
   evicted), so the client tears down the peer pane it opened (topic
   `peer-<slug>`). `params` carry the ORIGINATING `session_id` plus `topic`,
   `slug`, and `profile_id`. Durable: reconnect replay redelivers it, so
-  clients dedup by the already-closed peer for the topic.
+  clients dedup by the already-closed peer for the topic. The same
+  profile-scoped delivery rule as `peer/staged` applies
+  (`UPCR-2026-R8C3A1D2E`).
 
 Host-registered peer tools (UPCR-2026-035; sent only to the connection that
 registered a host-owned app peer's tools with `peer/tools/register`):
@@ -1120,6 +1141,16 @@ Minimum params:
   a different mode fails with `invalid_params`, `data.kind =
   "work_mode_mismatch"`: a session's mode never changes. `session/create`
   accepts the same field.
+- chat folders (`UPCR-2026-R1EFC56A3`, ungated): a chat made by
+  `session/chat/create` opens only in its own folder. Without `cwd` it opens
+  there; any other `cwd` fails with `invalid_params`, `data.kind =
+  "chat_workspace_mismatch"` and `data.workspace_root`. Any other session whose
+  `cwd` is a chat folder, is below one, or is the profile data directory or
+  its `chats` folder fails with
+  `permission_denied`,
+  `data.kind = "chat_workspace_reserved"`. A chat whose folder is missing or
+  is not a real directory fails with `permission_denied`, `data.kind =
+  "chat_workspace_unavailable"`.
 
 Expected result:
 
@@ -1846,6 +1877,10 @@ Clients must use that method list to enable or disable slash commands.
 
 - returns runtime status for the selected profile/session plus a runtime policy
   stamp containing provider/model/profile/tool/sandbox-visible state
+- requires an existing session in the authenticated canonical scope; empty,
+  unknown, and deleted IDs return `unknown_session`, and an authenticated
+  cross-profile call returns the `session/open` scope-mismatch error. See
+  UPCR-2026-RC81B9296.
 - when `context.lifecycle.v1` is advertised, also returns compact context
   inspection fields:
   - `context_state`: active model-visible context generation, transcript hash,
@@ -1940,13 +1975,48 @@ Clients must use that method list to enable or disable slash commands.
 `permission/profile/list`:
 
 - request includes `session_id`
+- requires an existing session in the authenticated canonical scope; it never
+  creates an implicit default for an empty, unknown, or deleted ID
+  (UPCR-2026-RC81B9296)
+- legacy no-runtime raw IDs use a durable owner marker only for genuinely new
+  canonical storage identities; existing unowned transcripts in any raw/default,
+  active, or segmented layout cannot be claimed in either bare-first or alias-first
+  order. Base/`#default` aliases share
+  the marker, long IDs use bounded hash-suffixed
+  filenames, and missing/corrupt/mismatched markers fail closed
 - returns `current` plus server-supported permission profiles
+- a successful explicit selection survives Core restart; only a missing durable
+  record inherits the configured server default (UPCR-2026-R2E4C10A7)
+- omitted and explicit `default` topics share the durable record, payload identity,
+  cache, generation key, existence preflight, and runtime invalidation; SET evicts
+  and bootstrap-generation-fences both exact runtime spellings. Over-limit sidecar
+  components use bounded hash-suffixed paths in a `~` namespace disjoint from
+  literal encodings, without relocating valid legacy paths or colliding with a
+  short raw ID named like the bounded stem.
+  Base deletion unlinks every sidecar in the verified authorized scope without
+  parsing doomed records, and clears matching cache/in-flight-read generations;
+  ordinary corrupt-record reads still fail closed
 - local solo servers MAY include `danger_full_access`; tenant/cloud servers
   must omit it or reject attempts to select it
 
 `permission/profile/set`:
 
 - request includes `session_id` and partial `update`
+- validates authenticated session ownership and real existence before changing
+  state; cross-scope calls make no mutation, while empty, unknown, and deleted
+  IDs return `unknown_session` (UPCR-2026-RC81B9296)
+- persists the complete mode/network/approval selection atomically before
+  updating memory or returning success; a durable write failure returns
+  `session_permission_io`, poisons the in-process selection, and invalidates the
+  cached runtime rather than continuing with wider cached permissions
+- once admitted, the complete write→session-anchor→runtime-invalidation operation
+  is owned by a bounded application task (64 slots), retains the session mutation
+  guard, and survives RPC cancellation/disconnection. Capacity is rejected before
+  the first write; a successful RPC response still follows invalidation
+- corrupt, partial, misplaced, unsupported-version, or unreadable durable records
+  fail closed (`session_permission_invalid` or `session_permission_io`), never as
+  a legacy default; recovered dangerous choices are revalidated against the
+  current runtime mode (UPCR-2026-R2E4C10A7)
 - accepted `mode` values are `read_only`, `workspace_write`, and
   `danger_full_access`
 - accepted `update.approval_policy` values are `on-request`, `on_request`,
@@ -1957,6 +2027,11 @@ Clients must use that method list to enable or disable slash commands.
   `network=allowed`
 - dangerous full-host access is rejected outside local solo mode using
   `permission_denied` and `data.kind = "permission_profile_disallowed"`
+- host-managed external connections do not advertise SET/LIST or
+  `permission.profile.v1` in hello, config capabilities, direct open results, or
+  recipient-side live/replayed SessionOpened projections; shared ledger records
+  keep the host view. Direct calls still return `external_method_denied`. Host/admin advertisements
+  are unchanged (UPCR-2026-R63A91C4E)
 
 `auth/status`, `auth/send_code`, `auth/verify`, `auth/me`, `auth/logout`:
 
@@ -2274,6 +2349,14 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   rows under a workspace unless the result attests that scope.
 - With `session.work_mode.v1` negotiated, every row carries `work_mode`
   (`"chat" | "code"`, `UPCR-2026-R6982BEFC`); without it, no row does.
+- `{ work_mode: "chat", profile_id? }` lists a profile's chats
+  (`UPCR-2026-R1EFC56A3`). It requires `session.chat_workspace.v1`; without it
+  the request fails with `invalid_params`, `data.kind = "feature_required"`.
+  No `cwd`, `workspace_id` or `cursor` may accompany it, and `work_mode:
+  "code"` is refused. `profile_id` follows the same scope rules as above.
+  Rows are `SessionInfo` plus `work_mode: "chat"` and the chat's
+  `workspace_root`, newest first. The result attests `work_mode: "chat"` and
+  `profile_id`; it is not paginated.
 - Enumeration is read-only: a missing store returns an empty list without
   creating directories or changing the folder's active profile or global
   default. Existing flat and per-user history remains readable without
@@ -2281,6 +2364,46 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
 - Errors: collection endpoint; an unexpected 404 surfaces as
   `resource_not_found` with `data.resource_type = "session"` rather than
   `unknown_session`.
+
+#### `session/chat/create` (UPCR-2026-R1EFC56A3)
+
+- Gate: `session.chat_workspace.v1` (strict; `method_not_supported` without
+  it). Not available over stdio.
+- Params type: `ChatCreateParams` — `{ session_id, profile_id }`. The id must
+  be `<profile_id>:api:<chat>` with no topic, otherwise `invalid_params`,
+  `data.kind = "chat_session_id_invalid"`. Profile scope is checked as for
+  `session/open`.
+- Result type: `ChatCreateResult` — `{ session_id, profile_id,
+  workspace_root, work_mode: "chat" }`. The server creates the chat's private
+  folder and a binding record beside it (mode `0700`), and records the session
+  with `work_mode: "chat"`. Profiles that existed before the server started
+  keep the original `<profile data dir>/chats/<name>/` layout; a Profile
+  registered while the server runs uses the server-level root fixed at
+  startup, under `<shared server data root>/chats/` (the same root for split
+  registry/runtime roots), so every sandbox already knows the root before its
+  profile exists. A client must use the returned
+  `workspace_root` and must not derive the path. Creating the same chat again
+  returns the same folder. An existing session
+  that is not a chat fails with `invalid_params`, `data.kind =
+  "session_exists"`.
+- The chat's session is fenced to the folder whatever a client asks for:
+  scoped file tools with no shared zones, a fixed set of compiled-in tools (no
+  shell, network, delegation, plugin or MCP tools), `send_file` only from the
+  folder, and the transcript kept in the profile store. Its permission is
+  `read_only` with network `deny` until set otherwise, and
+  `permission/profile/set` refuses `danger_full_access` or network `allow`
+  (`permission_denied`, `data.kind = "chat_permission_bound"`).
+  `session/files/read` resolves its files in the folder.
+- A chat whose folder is missing or is not a real directory is still a chat:
+  it keeps the permission bound, refuses to run, serves no files, and
+  `session/open` and `session/chat/create` fail with `permission_denied`,
+  `data.kind = "chat_workspace_unavailable"`. This holds for a chat that is
+  already open: a cached runtime is re-checked on every reuse, and the
+  chat's tools and `send_file` stay pinned to the folder the session was
+  admitted with. Deleting the session still deletes a broken chat.
+- Deleting the session deletes the folder, the transcript and the record, in
+  that order. If one cannot be removed, the delete fails and the session stays
+  a chat, so deleting it again retries. `/clear` keeps them.
 
 #### Workspace and SessionRef catalog (UPCR-2026-060)
 
@@ -2377,6 +2500,9 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   non-UTF-8 names are skipped (the string protocol cannot address them
   without identity ambiguity). Authorization is unchanged (routed-profile
   gate plus the session-owner check mirrored from `session/files/read`).
+  A session that is not a chat never lists any profile's chat folders, even
+  when its workspace holds them (UPCR-2026-R1EFC56A3); a `prefix` inside
+  them fails with `data.kind = "chat_workspace_reserved"`.
 
 #### `session/files/read`
 
@@ -2387,7 +2513,7 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
 - Result type: `SessionFilesReadResult` — `{ session_id, path, size_bytes, offset, eof, mime_type, encoding, content_base64 }`. `encoding` is `"base64"`; only the requested chunk is returned. `size_bytes` is the full file size and `eof` marks whether this chunk reaches the current end. Clients may reassemble binary files in multiple requests.
 - Limits: files over 32 MiB return `workspace_file_too_large`. One base64 response stays below the 1 MiB WS frame limit.
 - Authorization and containment: the same session/profile workspace owner as #1377. The approved root is canonicalized once (allowing legitimate symlinked ancestors), then on Unix it and every user-controlled relative component are opened relative to a trusted directory descriptor with `O_NOFOLLOW` (non-Unix uses checked paths); type and size are validated on the opened descriptor. Absolute paths, traversal, directories, non-regular files and ancestor/leaf symlink escapes are refused. Host-managed external access is separately reviewable and, when enabled, requires that this connection has already opened the same session; another session returns `external_session_not_opened`.
-- Errors: `method_not_supported` without the feature, plus typed `data.kind` values `workspace_file_invalid_path`, `workspace_file_escape`, `workspace_file_not_found`, `workspace_file_not_regular`, `workspace_file_too_large`, `workspace_file_offset_out_of_range`, `workspace_file_invalid_length`, `session_workspace_not_found`, and `workspace_file_access_denied`. Absolute host paths are never included.
+- Errors: `method_not_supported` without the feature, plus typed `data.kind` values `workspace_file_invalid_path`, `workspace_file_escape`, `workspace_file_not_found`, `workspace_file_not_regular`, `workspace_file_too_large`, `workspace_file_offset_out_of_range`, `workspace_file_invalid_length`, `session_workspace_not_found`, and `workspace_file_access_denied`. A session that is not a chat cannot read a file in any profile's chat folders, even when its workspace holds them: `permission_denied` with `data.kind = "chat_workspace_reserved"` (UPCR-2026-R1EFC56A3). Absolute host paths are never included.
 
 #### `session/execution_environment/read`
 
@@ -2887,8 +3013,11 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 
 - Gate: `auxiliary.rest_to_ws.v1`; host-managed external clients are denied.
 - `cron/create` accepts `{session_id,schedule,message,deliver?,channel?,chat_id?,mode?,timezone?}`. `schedule` is tagged `kind`: `At {at_ms}`, `Every {every_ms}`, or `Cron {expr}`. `mode` is `agent` or `notify`. `Cron.expr` has exactly six fields with seconds first (for example `0 0 9 * * *`), and each whitespace token must be exactly one lexical cron field rather than glued input reinterpreted as another field. It must have no explicit year and at least one upcoming occurrence on or before 2099-12-31 in the requested timezone (including DST-gap handling, not a UTC-only check); later or uncomputable results are rejected under this explicit product year limit, not a cron-library sentinel assumption. Malformed, five-field, seven-field, glued-field, explicit/past-year, and impossible-date input returns 400 before `cron.json` is created or rewritten. A supplied `timezone` must be a valid IANA name or create returns 400 instead of silently using UTC. The server generates the id and stamps the exact session/effective-profile origin. Result: `{job}` rendered as a list row.
+- New `Cron.expr` input uses weekday **0 or 7 = Sunday, 1 = Monday, …, 6 = Saturday**. `MON-FRI` and `1-5` select the same weekdays. Names are case-insensitive; ascending ranges, comma lists and positive steps are supported. Ranges/steps expand before Sunday aliases merge: `5-7` is Friday/Saturday/Sunday, `1-5/2` is Monday/Wednesday/Friday, and `*/2` is Sunday/Tuesday/Thursday/Saturday. A stepped point (`1/2`) runs from that point through 7; descending ranges (including `MON-SUN`) are rejected. The existing seconds-first expression format and other calendar fields remain unchanged; this does not adopt Unix cron's day-of-month OR day-of-week rule.
+- New expressions are stored and returned with weekday names (or `*` for all days). Existing persisted numeric expressions retain their historical cron-crate semantics (1 = Sunday, 7 = Saturday); list/create/toggle rows project those stored values to names without rewriting storage. Thus an old `1-5` is displayed as `SUN,MON,TUE,WED,THU`, and copying it into a new create preserves the old execution days. Clients should display/copy the returned expression, not reinterpret numbers from an older cached row; use names when targeting older servers. Legacy display is rebuilt from parsed fields, including lists/ranges with internal spaces; explicit year restrictions remain visible, but the six-field create contract is unchanged. CLI/tool input retains field-internal list/range/step whitespace and optional years; OUP checks the original six whitespace tokens before normalization and does not accept those extended forms.
 - `cron/delete` accepts `{session_id,job_id}` and is idempotent after successful scope resolution. A missing job in that profile returns `{deleted: true}`; a present job whose persistence fails is an error, not a success.
-- Effective profile is shared by create/delete/list/toggle. A tenant host wins and rejects a mismatched session prefix; a user remains confined to its own profile; an admin token with a profile-prefixed session uses that registered profile (`profile_not_found` if unknown), while an unprefixed session retains the admin default. Scoped list/toggle omit `session_id` to preserve legacy behavior. Stored invalid jobs are not migrated by this contract.
+- Effective profile is shared by create/delete/list/toggle. A tenant host wins and rejects a mismatched session prefix; a user remains confined to its own profile; an admin token with a profile-prefixed session uses that registered profile (`profile_not_found` if unknown), while an unprefixed session retains the admin default. Scoped list/toggle omit `session_id` to preserve legacy behavior. Stored schedules are not rewritten; unrepresentable timing is isolated as described below.
+- `At.at_ms` must be a representable UTC instant before 2100-01-01T00:00:00Z; unrepresentable values (including `i64::MIN`) return 400 before persistence. Representable past instants remain accepted. At runtime, an unrepresentable stored `At.at_ms` or `next_run_at_ms` disables only that job with `next_run: null`, `last_status: "error"`, and an explanatory `last_error`; healthy jobs continue. The schedule remains for repair and explicit re-enable. Quarantine is persisted; a failed write is warned and the job stays disabled in memory until startup retries. Listing an inactive store does not rewrite it and renders an invalid deadline as `next_in: "invalid timestamp"`. See [UPCR-058](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_058_CRON_CREATE_DELETE.md).
 - Acknowledged delivery remains unchanged: queue acceptance is the commit point. Delivery refusal retains `last_error` and disables after five 15-minute retries; startup catch-up is one late occurrence, not a replay of every missed interval.
 
 #### `cron/toggle`

@@ -440,6 +440,7 @@ mod execution_gate_tests {
         let sandbox = crate::sandbox::DockerSandbox {
             config: crate::sandbox::DockerConfig::default(),
             allow_network: false,
+            hidden_folders: None,
         };
         let error = match require_confined_lifecycle_sandbox(Box::new(sandbox)) {
             Ok(_) => panic!("Docker must not satisfy the lifecycle execution gate"),
@@ -645,8 +646,10 @@ mod execution_gate_tests {
                 Box::new(crate::sandbox::BwrapSandbox {
                     allow_network: false,
                     workspace_write: true,
+                    deliverable_root: None,
                     repo_git_write: None,
                     read_only_view: None,
+                    hidden_folders: None,
                 })
             } else {
                 Box::new(RecordingSandbox::default())
@@ -740,11 +743,13 @@ mod execution_gate_tests {
             read_allow_paths: vec![dir.to_string_lossy().into_owned()],
             strict_read_paths: false,
             workspace_write: true,
+            deliverable_root: None,
             repo_git_write: None,
             build_cache_slot: None,
             write_allow_globs: None,
             toolchain_write_grants: crate::sandbox::ToolchainWriteGrants::default(),
             read_only_view: None,
+            hidden_folders: None,
         };
         let executor = LifecycleExecutor::new(
             Box::new(LifecycleSandboxAdapter(Box::new(sandbox))),

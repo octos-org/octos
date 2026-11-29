@@ -12,7 +12,7 @@
 //! eviction.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -449,6 +449,62 @@ impl SessionRuntimeCache {
         .await
     }
 
+    /// Return a cached runtime without building one. A miss means the caller
+    /// must not infer filesystem facts; it can only defer checks to the turn
+    /// that owns the session.
+    pub fn peek(
+        &self,
+        profile: &Arc<ProfileRuntime>,
+        session_key: &SessionKey,
+    ) -> Option<Arc<SessionRuntime>> {
+        let key_root =
+            super::session::resolve_sessions_root_from_hint(profile, None, self.sessions_in_cwd);
+        let key = (profile.profile_id.clone(), session_key.clone(), key_root);
+        self.inner
+            .try_read()
+            .ok()?
+            .get(&key)
+            .map(|entry| entry.runtime.clone())
+    }
+
+    /// Return only an already-bootstrapped runtime for this exact profile,
+    /// session and sessions root. Follow-up authorization uses this to avoid
+    /// creating workspaces or policy markers for an unknown session.
+    pub async fn get_cached_with_hint(
+        &self,
+        profile: &Arc<ProfileRuntime>,
+        session_key: SessionKey,
+        workspace_hint: Option<PathBuf>,
+    ) -> Option<Arc<SessionRuntime>> {
+        let key_root = super::session::resolve_sessions_root_from_hint(
+            profile,
+            workspace_hint.as_deref(),
+            self.sessions_in_cwd,
+        );
+        let key = (profile.profile_id.clone(), session_key, key_root);
+        let mut guard = self.inner.write().await;
+        let entry = guard.get_mut(&key)?;
+        if !Arc::ptr_eq(&entry.runtime.profile, profile) || !entry.runtime.app_binding_is_current()
+        {
+            return None;
+        }
+        entry.last_used = Instant::now();
+        Some(Arc::clone(&entry.runtime))
+    }
+
+    /// The exact root used by both cached lookup and runtime bootstrap.
+    pub fn sessions_root_for_hint(
+        &self,
+        profile: &Arc<ProfileRuntime>,
+        workspace_hint: Option<&Path>,
+    ) -> PathBuf {
+        super::session::resolve_sessions_root_from_hint(
+            profile,
+            workspace_hint,
+            self.sessions_in_cwd,
+        )
+    }
+
     /// Look up or build a session runtime using explicit effective
     /// permissions. Callers should invalidate a cached session before changing
     /// permission policy; cache hits intentionally keep the first bootstrapped
@@ -530,7 +586,11 @@ impl SessionRuntimeCache {
                         // was bound (or rebound) to an app is stale — it
                         // carries the profile's memory, its workspace and its
                         // permissions. Drop it and rebuild.
-                        if entry.runtime.app_binding_is_current() {
+                        // UPCR-2026-R1EFC56A3: likewise a chat whose folder
+                        // was removed or replaced since it was cached.
+                        if entry.runtime.app_binding_is_current()
+                            && entry.runtime.chat_binding_is_current()
+                        {
                             entry.last_used = Instant::now();
                             hit = Some(Arc::clone(&entry.runtime));
                         } else {
@@ -611,7 +671,10 @@ impl SessionRuntimeCache {
                     // Caller-supplied epoch (tied to the permission snapshot),
                     // not a post-wait re-sample — see the param doc.
                     let session_generation_at_start = permissions_epoch;
-                    let result = SessionRuntime::bootstrap_with_permissions_and_sandbox(
+                    // Boxed: the session bootstrap future is large, and every
+                    // request that opens a session awaits it inside its own
+                    // future, on worker-thread (and 2 MiB test-thread) stacks.
+                    let result = Box::pin(SessionRuntime::bootstrap_with_permissions_and_sandbox(
                         profile,
                         session_key.clone(),
                         workspace_hint,
@@ -621,7 +684,7 @@ impl SessionRuntimeCache {
                         // session relocates its store to `<cwd>/.octos` only
                         // when this is on; no-hint sessions ignore it.
                         self.sessions_in_cwd,
-                    )
+                    ))
                     .await;
                     match result {
                         Ok(runtime) => {
@@ -821,15 +884,27 @@ impl SessionRuntimeCache {
     /// embeds the old sandbox/network policy, and the connection may not know
     /// which profile id the session was opened under (codex P1 ×2 on #1639).
     pub async fn invalidate_session(&self, session_key: &SessionKey) {
+        let canonical = super::session_ownership::raw_storage_identity(session_key);
+        let mut invalidated = vec![canonical.clone()];
+        if canonical.topic().is_none() {
+            // Base and explicit #default share durable permissions, but runtime
+            // cache keys intentionally retain the caller's spelling. Evict both
+            // and fence both in-flight bootstrap generations after any SET.
+            invalidated.push(SessionKey(format!("{}#default", canonical.0)));
+        }
         {
             let mut generations = self
                 .session_generations
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *generations.entry(session_key.clone()).or_insert(0) += 1;
+            for key in &invalidated {
+                *generations.entry(key.clone()).or_insert(0) += 1;
+            }
         }
         let mut guard = self.inner.write().await;
-        guard.retain(|(_, key_session, _), _| key_session != session_key);
+        guard.retain(|(_, key_session, _), _| {
+            super::session_ownership::raw_storage_identity(key_session) != canonical
+        });
     }
 
     /// Drop every cached runtime whose session has `topic`, under any base
@@ -961,5 +1036,28 @@ async fn background_sweep_loop(inner: CacheStorage, idle_ttl: Duration, shutdown
                 guard.retain(|_, entry| now.duration_since(entry.last_used) < idle_ttl);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn should_invalidate_base_and_explicit_default_bootstrap_generations() {
+        let cache = SessionRuntimeCache::new(2, Duration::from_secs(60));
+        let base = SessionKey::with_profile("unit-cache", "api", "shared");
+        let alias = SessionKey(format!("{}#default", base.0));
+        let other = SessionKey(format!("{}#work", base.0));
+
+        cache.invalidate_session(&base).await;
+        assert_eq!(cache.session_generation(&base), 1);
+        assert_eq!(cache.session_generation(&alias), 1);
+        assert_eq!(cache.session_generation(&other), 0);
+
+        cache.invalidate_session(&alias).await;
+        assert_eq!(cache.session_generation(&base), 2);
+        assert_eq!(cache.session_generation(&alias), 2);
+        assert_eq!(cache.session_generation(&other), 0);
     }
 }

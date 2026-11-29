@@ -98,6 +98,8 @@ Deployment behavior depends on `config.mode`:
 - `tenant` — Default end-user machine setup. Direct installs land on `/app/` the same way; managed registration setup can also configure the machine's public tunnel. `/admin/` remains the admin dashboard.
 - `cloud` — Advanced relay-host setup. `/` serves the landing page, `/app/` serves the octos-web app, and `/admin/` remains the admin dashboard.
 
+> **Deprecation (RFC #3262):** the `/app` web client (octos-web) is deprecated and will be removed in a future release — use [octoscode-web](https://github.com/octos-org/octoscode-web) as the web client instead. Until removal, `/app` loads with a visible deprecation banner announcing the replacement.
+
 `~/.octos/config.json` is the file that `octos serve` reads at startup. Tenant and local installs create it through the normal installers; host installs can now bootstrap it with `scripts/cloud-host-deploy.sh`, which writes `mode: "cloud"` plus the relay settings used by the landing page and frps plugin.
 
 ### 2.1.1 Cloud Host Bootstrap
@@ -151,6 +153,16 @@ To remove an installation:
 | Cloud VPS (+ data)   | `bash scripts/cloud-host-deploy.sh --uninstall --purge` |
 
 On a tenant, the uninstall flag stops and removes both `octos-serve` and `frpc` services, deletes `/etc/frp` and `/usr/local/bin/frpc`, stops Caddy if present, and (on Linux) removes the firewall rules it added. The data directory (`~/.octos`) is always preserved unless you delete it manually.
+
+### 2.1.4 Windows install PATH
+
+A Windows install is **not fully zero-config**: the binary lands in a directory that is usually not on your `PATH`, so a fresh terminal cannot run `octos` by bare name until you add it. `install.ps1` installs to `$HOME\.octos\bin` (override with `-Prefix` or `$env:OCTOS_PREFIX`); the remote `scripts/deploy.ps1` installs to `C:\octos\bin` by default. Add the directory to your user PATH once:
+
+```powershell
+[Environment]::SetEnvironmentVariable('Path', "$HOME\.octos\bin;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
+```
+
+`octos doctor` locates the binary even when it is off-PATH — it scans `$HOME\.octos\bin` (via `USERPROFILE` when `HOME` is unset), any `OCTOS_PREFIX`, and the deploy default `C:\octos\bin` — and prints it as `off PATH` with the exact directory to add, rather than reporting "none found" on a correctly installed host. Until PATH is updated, run it by full path, e.g. `& "$HOME\.octos\bin\octos.exe" doctor`.
 
 On the cloud VPS, `cloud-host-deploy.sh --uninstall` calls `install.sh --uninstall` internally and additionally stops and removes `frps.service` and the Caddy host configuration. Using plain `install.sh --uninstall` on the VPS is not recommended because it removes `/etc/frp` and `/usr/local/bin/frpc` without stopping `frps.service`.
 
@@ -289,7 +301,7 @@ Full walkthrough (including a minimal Python client): `docs/OCTOS_WORK_SECRET_SE
 
 ## 3. Setting Up LLM Providers
 
-Octos supports 17 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
+Octos supports 18 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
 
 ### 3.1 Supported Providers
 
@@ -299,10 +311,12 @@ Octos supports 17 LLM provider families out of the box. Cloud providers require 
 | `openai` | `OPENAI_API_KEY` | gpt-4o | Native OpenAI | — |
 | `gemini` | `GEMINI_API_KEY` | gemini-2.5-flash | Native Gemini | — |
 | `openrouter` | `OPENROUTER_API_KEY` | anthropic/claude-sonnet-4-20250514 | Native OpenRouter | — |
+| `orcarouter` | `ORCAROUTER_API_KEY` | openai/gpt-4o-mini | OpenAI-compatible (`https://api.orcarouter.ai/v1`) | — |
 | `r9s` | `R9S_API_KEY` | claude-sonnet-4-6 | Anthropic / OpenAI auto-detected | `r9s.ai` |
 | `deepseek` | `DEEPSEEK_API_KEY` | deepseek-chat | OpenAI-compatible | — |
 | `groq` | `GROQ_API_KEY` | llama-3.3-70b-versatile | OpenAI-compatible | — |
-| `moonshot` | `MOONSHOT_API_KEY` | kimi-k2.5 | OpenAI-compatible | `kimi` |
+| `moonshot` | `MOONSHOT_API_KEY` | kimi-k2.5 | OpenAI-compatible (`https://api.moonshot.ai/v1`) | `kimi` |
+| `moonshot-coding` | `KIMI_CODING_API_KEY` | k3 | OpenAI-compatible (`https://api.kimi.com/coding/v1`, Kimi Coding Plan) | `kimi-coding` |
 | `dashscope` | `DASHSCOPE_API_KEY` | qwen-max | OpenAI-compatible | `qwen` |
 | `minimax` | `MINIMAX_API_KEY` | MiniMax-Text-01 | OpenAI-compatible | — |
 | `minimax-cn` | `MINIMAX_CN_API_KEY` | MiniMax-M3 | OpenAI-compatible | `minimaxi` |
@@ -343,6 +357,19 @@ Octos supports 17 LLM provider families out of the box. Cloud providers require 
 3. Click "Create new API key" (新建 API Key)
 4. Copy the key
 5. Set it: `export MOONSHOT_API_KEY="your-key"`
+
+**Kimi Coding Plan (`moonshot-coding`, model `k3`):**
+1. Subscribe to the Kimi Coding Plan and get its `sk-kimi-…` key from the
+   [Kimi coding console](https://www.kimi.com/coding)
+2. Set it: `export KIMI_CODING_API_KEY="sk-kimi-…"`
+3. The family targets `https://api.kimi.com/coding/v1` and defaults to the
+   `k3` model (aliases: `kimi-coding`; key env fallbacks: `KIMI_API_KEY`,
+   `MOONSHOT_API_KEY`).
+4. Coding-plan keys and standard Moonshot keys are NOT interchangeable: the
+   coding endpoint rejects ordinary Moonshot keys, and the standard Moonshot
+   endpoint rejects coding-plan keys. Pick the family that matches your key —
+   the two are never auto-detected from a model name, so a coding key cannot
+   be silently routed to the wrong endpoint.
 
 **OpenAI:**
 1. Go to [OpenAI API Keys](https://platform.openai.com/api-keys)
@@ -400,7 +427,7 @@ Set `provider` and `model` in your config:
 ```json
 {
   "provider": "moonshot",
-  "model": "kimi-2.5",
+  "model": "kimi-k2.5",
   "api_key_env": "KIMI_API_KEY"
 }
 ```
@@ -546,7 +573,7 @@ Configure a priority-ordered fallback chain. If the primary provider fails (401,
 ```json
 {
   "provider": "moonshot",
-  "model": "kimi-2.5",
+  "model": "kimi-k2.5",
   "fallback_models": [
     {
       "provider": "deepseek",
@@ -791,7 +818,7 @@ curl -X POST http://localhost:50080/api/admin/profiles \
     "enabled": false,
     "config": {
       "provider": "moonshot",
-      "model": "kimi-2.5",
+      "model": "kimi-k2.5",
       "api_key_env": "KIMI_API_KEY",
       "gateway": {
         "channels": [
@@ -802,6 +829,47 @@ curl -X POST http://localhost:50080/api/admin/profiles \
     }
   }'
 ```
+
+#### Explicit chat → profile routing (#1506)
+
+A gateway channel entry can pin specific chats to a specific profile with
+`chat_profile_map` (and, on Discord, `guild_profile_map`) in its `settings`:
+
+```json
+{"type": "telegram",
+ "settings": {"chat_profile_map": {"-1001234567890": "work-bot"}}}
+```
+
+```json
+{"type": "discord",
+ "settings": {"chat_profile_map": {"123456789012345678": "work-bot"},
+              "guild_profile_map": {"987654321098765432": "guild-bot"}}}
+```
+
+Semantics:
+
+- **Routing is by chat, not by sender.** Ordinary Telegram messages and
+  callback-query button presses take the same authoritative route. On
+  Discord a channel-id hit wins over the guild fallback.
+- **No map hit = legacy behavior.** The gateway's existing single-profile
+  routing applies unchanged; sessions, workspaces, and memory stay
+  per-profile isolated (a chat routed to another profile never shares
+  session history with the default one).
+- **A mapped target must resolve.** If the mapped profile is missing or its
+  runtime cannot be built, the message is **dropped and logged** (the sender
+  gets no reply) — it is never silently delivered to the default profile.
+  Fix the mapping or register the profile. The same refusal applies when a
+  Discord thread-parent channel lookup fails while a `chat_profile_map`
+  entry exists (an empty or guild-only map skips that lookup entirely).
+- **Malformed maps are config errors** at channel startup (non-object,
+  non-string or empty ids), not silent no-ops.
+- **Same chat, different instances:** the maps live in each channel entry's
+  own settings, so two bot instances can route the same chat id to two
+  different profiles. There is no global map to conflict with; per-entry
+  settings are the whole precedence story.
+
+Migration: existing entries need no change (absent maps parse as empty).
+Adding a map only affects messages arriving after the channel restarts.
 
 ### 8.2 Profile Lifecycle (Start / Stop / Restart)
 
@@ -885,7 +953,7 @@ curl -X POST http://localhost:50080/api/admin/test-provider \
   -H "Content-Type: application/json" \
   -d '{
     "provider": "moonshot",
-    "model": "kimi-2.5",
+    "model": "kimi-k2.5",
     "api_key_env": "KIMI_API_KEY"
   }'
 ```
@@ -987,7 +1055,7 @@ The `switch_model` tool allows users to list available LLM providers and switch 
 User: What models are available?
 
 Bot: [uses switch_model tool with action="list"]
-     Current model: moonshot/kimi-2.5
+     Current model: moonshot/kimi-k2.5
 
      Available providers:
        - anthropic (default: claude-sonnet-4-20250514) [ready]
@@ -1009,7 +1077,7 @@ User: Switch to deepseek-chat
 
 Bot: [uses switch_model tool with action="switch", model="deepseek-chat"]
      Switched to deepseek/deepseek-chat.
-     Previous model (moonshot/kimi-2.5) is kept as fallback.
+     Previous model (moonshot/kimi-k2.5) is kept as fallback.
 ```
 
 ```
@@ -1017,7 +1085,7 @@ User: Use GPT-4o instead
 
 Bot: [uses switch_model tool with action="switch", model="gpt-4o"]
      Switched to openai/gpt-4o.
-     Previous model (moonshot/kimi-2.5) is kept as fallback.
+     Previous model (moonshot/kimi-k2.5) is kept as fallback.
 ```
 
 ### 10.3 How Fallback Works
@@ -2304,6 +2372,7 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | `OPENAI_API_KEY` | OpenAI API key |
 | `GEMINI_API_KEY` | Google Gemini API key |
 | `OPENROUTER_API_KEY` | OpenRouter API key |
+| `ORCAROUTER_API_KEY` | OrcaRouter API key (`sk-orca-…`) |
 | `DEEPSEEK_API_KEY` | DeepSeek API key |
 | `GROQ_API_KEY` | Groq API key |
 | `MOONSHOT_API_KEY` | Moonshot/Kimi API key |

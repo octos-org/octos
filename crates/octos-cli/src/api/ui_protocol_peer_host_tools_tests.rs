@@ -3,6 +3,7 @@
 //! visibility per turn, routing to the host (`peer/tool/call` →
 //! `peer/tool/result`), timeouts, and risk gating through the existing
 //! approval path.
+use super::tests::test_support::{RawRpc, stub_reply, stub_tool_call};
 use super::*;
 
 use crate::peers::host_tools::{apply_session_host_tools, resolve_session_host_tools};
@@ -43,7 +44,7 @@ async fn fixture() -> Fx {
 /// The "dev" profile used by both the unit fixture and the scripted e2e
 /// fixture: same openai/gpt-4o-mini shape, only the env credential pair
 /// differs (test key vs scripted-e2e key).
-fn dev_profile(env_key: &str, env_value: &str) -> crate::profiles::UserProfile {
+pub(super) fn dev_profile(env_key: &str, env_value: &str) -> crate::profiles::UserProfile {
     crate::profiles::UserProfile {
         id: "dev".to_string(),
         name: "Dev".to_string(),
@@ -377,7 +378,7 @@ fn app_approver(
     let (ws, rx) = ws_connection_for_test(64);
     std::mem::forget(rx);
     Arc::new(UiProtocolApprovalRequester {
-        ws,
+        ws: Arc::new(ws),
         ledger: Arc::new(UiProtocolLedger::new(64)),
         contracts: contracts.clone(),
         state: fx.state.clone(),
@@ -645,34 +646,11 @@ impl octos_llm::LlmProvider for ScriptedHostToolLlm {
                     .push(message.content.clone());
             }
         }
-        let usage = octos_llm::TokenUsage {
-            input_tokens: 10,
-            output_tokens: 5,
-            ..Default::default()
-        };
         if call == 0 {
-            Ok(octos_llm::ChatResponse {
-                content: None,
-                reasoning_content: None,
-                tool_calls: vec![octos_core::ToolCall {
-                    id: "call_1".into(),
-                    name: self.tool.clone(),
-                    arguments: self.args.clone(),
-                    metadata: None,
-                }],
-                stop_reason: octos_llm::StopReason::ToolUse,
-                usage,
-                provider_index: None,
-            })
+            let call = stub_tool_call("call_1", &self.tool, self.args.clone());
+            Ok(stub_reply(None, vec![call]))
         } else {
-            Ok(octos_llm::ChatResponse {
-                content: Some("done".into()),
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                stop_reason: octos_llm::StopReason::EndTurn,
-                usage,
-                provider_index: None,
-            })
+            Ok(stub_reply(Some("done"), Vec::new()))
         }
     }
 
@@ -795,18 +773,7 @@ impl octos_llm::LlmProvider for RecordingLlm {
             .collect::<Vec<_>>()
             .join("\n---\n");
         self.requests.lock().unwrap().push(text);
-        Ok(octos_llm::ChatResponse {
-            content: Some("ok".into()),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            stop_reason: octos_llm::StopReason::EndTurn,
-            usage: octos_llm::TokenUsage {
-                input_tokens: 1,
-                output_tokens: 1,
-                ..Default::default()
-            },
-            provider_index: None,
-        })
+        Ok(stub_reply(Some("ok"), Vec::new()))
     }
 
     fn model_id(&self) -> &str {
@@ -853,10 +820,7 @@ async fn should_refuse_host_tool_registration_and_results_when_the_connection_is
     }
     // ...and so does the handler behind it, even with the peer's host token.
     let (ws, mut rx) = external_ws(8);
-    let ledger = Arc::new(UiProtocolLedger::new(16));
-    let contracts = Arc::new(UiProtocolContractStores::default());
-    let active_turns: SharedActiveTurns = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    let connection_turns: SharedConnectionTurns = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let rpc = RawRpc::new(&fx.state, &ws);
     for (id, method) in [
         ("ext-register", APPUI_METHOD_PEER_TOOLS_REGISTER),
         ("ext-result", APPUI_METHOD_PEER_TOOL_RESULT),
@@ -864,20 +828,8 @@ async fn should_refuse_host_tool_registration_and_results_when_the_connection_is
     ] {
         let mut call_params = params.clone();
         call_params["call_id"] = json!("call-1");
-        let handled = handle_raw_appui_rpc(
-            &ws,
-            &fx.state,
-            &ledger,
-            &contracts,
-            &active_turns,
-            &connection_turns,
-            ConnectionUiFeatures::stdio_defaults(),
-            None,
-            id.into(),
-            &RpcRequest::new(id.to_string(), method, call_params),
-        )
-        .await;
-        assert!(handled);
+        let features = ConnectionUiFeatures::stdio_defaults();
+        assert!(rpc.call(method, features, id, call_params).await);
         assert_eq!(
             rpc_error_kind(rx.recv().await.unwrap()),
             super::super::host_managed::EXTERNAL_METHOD_DENIED
@@ -1088,6 +1040,7 @@ fn send_input_request(message: &str, occurrence: &str) -> octos_agent::PeerSendI
         slug: "news".into(),
         message: message.into(),
         occurrence_id: occurrence.into(),
+        inputs: Vec::new(),
     }
 }
 
@@ -1239,36 +1192,10 @@ async fn wait_frame(frames: &Frames, pick: impl Fn(&Value) -> bool) -> Value {
     panic!("no matching frame in {:?}", frames.lock().unwrap());
 }
 
-/// One `turn/start` on `session` from `ws`; whether it was admitted.
+/// One `turn/start` on `session` from `ws`, with the contract stores
+/// (approvals, questions) its requesters park on; whether it was admitted.
 #[allow(clippy::too_many_arguments)]
 async fn start_turn(
-    e: &E2e,
-    ws: &WsConnection,
-    active_turns: &SharedActiveTurns,
-    request_id: &str,
-    session: &SessionKey,
-    turn_id: &TurnId,
-    text: &str,
-    origin: Option<octos_core::ui_protocol::TurnOrigin>,
-) -> bool {
-    start_turn_in(
-        e,
-        ws,
-        active_turns,
-        &Arc::new(UiProtocolContractStores::default()),
-        request_id,
-        session,
-        turn_id,
-        text,
-        origin,
-    )
-    .await
-}
-
-/// [`start_turn`] with the contract stores (approvals, questions) the turn's
-/// requesters park on.
-#[allow(clippy::too_many_arguments)]
-async fn start_turn_in(
     e: &E2e,
     ws: &WsConnection,
     active_turns: &SharedActiveTurns,
@@ -1347,18 +1274,7 @@ impl octos_llm::LlmProvider for GatedLlm {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        Ok(octos_llm::ChatResponse {
-            content: Some("ok".into()),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            stop_reason: octos_llm::StopReason::EndTurn,
-            usage: octos_llm::TokenUsage {
-                input_tokens: 1,
-                output_tokens: 1,
-                ..Default::default()
-            },
-            provider_index: None,
-        })
+        Ok(stub_reply(Some("ok"), Vec::new()))
     }
 
     fn model_id(&self) -> &str {
@@ -1443,6 +1359,7 @@ async fn peer_input_turn_id(e: &E2e, frames: &Frames, text: &str, occurrence: &s
         &e.system.0,
         &TurnId::new(),
         send_input_request(text, occurrence),
+        None,
     )
     .expect("delivered to the host");
     let input = wait_frame(frames, |f| {
@@ -1470,6 +1387,7 @@ async fn start_turn_when_free(
             e,
             &e.ws,
             active,
+            &Arc::new(UiProtocolContractStores::default()),
             &format!("{request_id}-{attempt}"),
             session,
             turn_id,
@@ -1602,6 +1520,7 @@ async fn should_run_the_person_lane_while_the_system_agent_lane_is_busy() {
     let peer = shared_peer(&e);
     let context = sharing_context(&e, "ui-1");
     let active: SharedActiveTurns = Arc::new(TokioMutex::new(HashMap::new()));
+    let contracts = Arc::new(UiProtocolContractStores::default());
 
     // The system agent's turn holds the model.
     let input_turn = peer_input_turn_id(&e, &frames, "SUMMARIZE_TODAY", "call_1").await;
@@ -1610,6 +1529,7 @@ async fn should_run_the_person_lane_while_the_system_agent_lane_is_busy() {
             &e,
             &e.ws,
             &active,
+            &contracts,
             "s1",
             &peer,
             &input_turn,
@@ -1630,6 +1550,7 @@ async fn should_run_the_person_lane_while_the_system_agent_lane_is_busy() {
             &e,
             &e.ws,
             &active,
+            &contracts,
             "p1",
             &context,
             &person_turn,
@@ -1734,33 +1655,14 @@ impl octos_llm::LlmProvider for LaneLlm {
             .map(|m| m.content.clone())
             .unwrap_or_default();
         let after_tool = messages.last().is_some_and(|m| m.role == MessageRole::Tool);
-        let usage = octos_llm::TokenUsage {
-            input_tokens: 1,
-            output_tokens: 1,
-            ..Default::default()
-        };
-        let reply = |content: &str| octos_llm::ChatResponse {
-            content: Some(content.into()),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            stop_reason: octos_llm::StopReason::EndTurn,
-            usage: usage.clone(),
-            provider_index: None,
-        };
+        let reply = |content: &str| stub_reply(Some(content), Vec::new());
         if own.contains("SEND_IT") && !after_tool {
-            return Ok(octos_llm::ChatResponse {
-                content: Some("Sending the mail now.".into()),
-                reasoning_content: None,
-                tool_calls: vec![octos_core::ToolCall {
-                    id: "call_send".into(),
-                    name: "mail_send".into(),
-                    arguments: json!({"draft_id": "d-secret-args"}),
-                    metadata: None,
-                }],
-                stop_reason: octos_llm::StopReason::ToolUse,
-                usage,
-                provider_index: None,
-            });
+            let send = stub_tool_call(
+                "call_send",
+                "mail_send",
+                json!({"draft_id": "d-secret-args"}),
+            );
+            return Ok(stub_reply(Some("Sending the mail now."), vec![send]));
         }
         if own.contains("SEND_IT") {
             return Ok(reply("done"));
@@ -1843,7 +1745,7 @@ async fn should_show_the_person_lane_a_system_agent_turn_waiting_for_approval() 
     // The system agent's turn parks on the approval of a destructive tool.
     let input_turn = peer_input_turn_id(&e, &frames, "SEND_IT", "call_1").await;
     assert!(
-        start_turn_in(
+        start_turn(
             &e,
             &e.ws,
             &active,
@@ -2015,6 +1917,352 @@ async fn should_finish_a_retry_when_an_earlier_attempt_erased_the_provisioned_wo
     assert_eq!(result["errors"], json!([]), "{result}");
     assert!(!ns_root.exists());
     assert!(!peers_root(&fx).join("mail").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn should_rescan_state1_residue_with_the_persisted_owner_intent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture().await;
+    let provisioned = dunce::canonicalize(&fx.data_dir)
+        .unwrap()
+        .join(crate::runtime::memory_namespace::APP_WORKSPACES_DIR)
+        .join("app/mail/acct-1");
+    std::fs::create_dir_all(&provisioned).unwrap();
+    let prepared = raw_peer_prepare(
+        &fx.state,
+        &rpc(
+            APPUI_METHOD_PEER_PREPARE,
+            json!({
+                "brief": "You are the Mail app's assistant.",
+                "names": ["Mail"],
+                "session_id": fx.system,
+                "memory_namespace": "app/mail/acct-1",
+                "cwd": provisioned.to_string_lossy(),
+            }),
+        ),
+        None,
+    )
+    .await
+    .expect("stage the mail peer");
+    let token = prepared["host_token"].as_str().unwrap().to_owned();
+    let peer_dir = peers_root(&fx).join("mail");
+    let blocked = peer_dir.join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("residue"), b"partial erase").unwrap();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let (ws, _rx) = ws_connection_for_test(8);
+    let error = purge(&fx.state, &ws, &fx.system, "mail", &token)
+        .await
+        .unwrap_err();
+    assert_eq!(error.data.unwrap()["kind"], "peer_purge_incomplete");
+    assert!(crate::peers::purge::slug_tombstone_exists(
+        &peers_root(&fx),
+        "mail"
+    ));
+    assert!(!crate::peers::purge::slug_tombstone_is_finalized(
+        &peers_root(&fx),
+        "mail"
+    ));
+
+    // State 2 stays fail-closed while the brief survives but the binding and
+    // closed marker were torn away by the partial erase. remove_dir_all order
+    // is arbitrary, so normalize the exact residue instead of assuming which
+    // authorization leaves the real erase reached first.
+    let remove_if_present = |leaf: &str| {
+        if let Err(error) = std::fs::remove_file(peer_dir.join(leaf)) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{leaf}");
+        }
+    };
+    remove_if_present("host_binding.json");
+    remove_if_present("closed");
+    if !peer_dir.join("brief.md").exists() {
+        std::fs::write(
+            peer_dir.join("brief.md"),
+            "You are the Mail app's assistant.",
+        )
+        .unwrap();
+    }
+    if !peer_dir.join("originator").exists() {
+        std::fs::write(peer_dir.join("originator"), fx.system.0.as_bytes()).unwrap();
+    }
+    let stale_session = SessionKey(format!("{}#peer-mail", fx.system.base_key()));
+    assert!(matches!(
+        crate::peers::app_binding::resolve_session_app_binding(&peers_root(&fx), &stale_session),
+        crate::peers::app_binding::SessionAppBinding::Refused(_)
+    ));
+
+    // State 1: the ordinary retry can no longer resolve or authorize the
+    // residue from the staged files. A fresh WS also proves there is no live
+    // host route to fall back on. The pre-authorized durable intent must drive
+    // the rescan, not the missing task id/brief by themselves.
+    remove_if_present("brief.md");
+    remove_if_present("originator");
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (retry_ws, _retry_rx) = ws_connection_for_test(8);
+    let (concurrent_ws, _concurrent_rx) = ws_connection_for_test(8);
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            purge(&fx.state, &retry_ws, &fx.system, "mail", &token),
+            purge(&fx.state, &concurrent_ws, &fx.system, "mail", &token),
+        )
+    })
+    .await
+    .expect("concurrent State1 rescans must not block the broker on closed WS turns");
+    for outcome in [&first, &second] {
+        match outcome {
+            Ok(result) => assert!(
+                result["purged"] == true || result["already_purged"] == true,
+                "{result}"
+            ),
+            Err(error) => assert_eq!(
+                error.data.as_ref().unwrap()["kind"],
+                "peer_purge_in_progress",
+                "concurrent retries must coalesce, not both erase: {error:?}"
+            ),
+        }
+    }
+    let retry = [&first, &second]
+        .into_iter()
+        .find_map(|outcome| {
+            outcome
+                .as_ref()
+                .ok()
+                .filter(|result| result["purged"] == true)
+        })
+        .expect("one authorized State1 rescan finishes");
+    assert_eq!(retry["purged"], true, "{retry}");
+    assert!(!peer_dir.exists());
+
+    let (repeat_ws, _repeat_rx) = ws_connection_for_test(8);
+    let repeated = purge(&fx.state, &repeat_ws, &fx.system, "mail", &token)
+        .await
+        .expect("a completed rescan is idempotent");
+    assert_eq!(repeated["already_purged"], true, "{repeated}");
+}
+
+#[tokio::test]
+async fn should_finish_only_metadata_when_restart_follows_the_token_tombstone() {
+    let fx = fixture().await;
+    let provisioned = dunce::canonicalize(&fx.data_dir)
+        .unwrap()
+        .join(crate::runtime::memory_namespace::APP_WORKSPACES_DIR)
+        .join("app/mail/acct-1");
+    std::fs::create_dir_all(&provisioned).unwrap();
+    let prepared = raw_peer_prepare(
+        &fx.state,
+        &rpc(
+            APPUI_METHOD_PEER_PREPARE,
+            json!({
+                "brief": "You are the Mail app's assistant.",
+                "names": ["Mail"],
+                "session_id": fx.system,
+                "memory_namespace": "app/mail/acct-1",
+                "cwd": provisioned.to_string_lossy(),
+            }),
+        ),
+        None,
+    )
+    .await
+    .expect("stage the mail peer");
+    let token = prepared["host_token"].as_str().unwrap().to_owned();
+    let peer_dir = peers_root(&fx).join("mail");
+    let binding = crate::peers::app_binding::read_peer_host_binding(&peers_root(&fx), "mail")
+        .expect("host binding");
+    let intent = crate::peers::purge::PurgeIntent::new(
+        "mail".into(),
+        Some("Mail".into()),
+        fx.system.0.clone(),
+        binding.clone(),
+        crate::peers::app_binding::context_bindings(&peers_root(&fx), "mail"),
+    );
+    let purged_at = "2026-11-20T18:00:00Z";
+    crate::peers::purge::write_purge_intent(&peers_root(&fx), &intent).unwrap();
+    crate::peers::purge::write_slug_tombstone(&peers_root(&fx), "mail", purged_at).unwrap();
+    crate::peers::purge::write_token_tombstone(
+        &peers_root(&fx),
+        &binding.token_sha256,
+        &crate::peers::purge::PurgeTombstone {
+            slug: "mail".into(),
+            name: Some("Mail".into()),
+            originator: fx.system.0.clone(),
+            memory_namespace: binding.memory_namespace.clone(),
+            purged_at: purged_at.into(),
+            errors: Vec::new(),
+        },
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&peer_dir).unwrap();
+    let sentinel = provisioned.join("must-not-be-erased-by-a-metadata-retry");
+    std::fs::write(&sentinel, b"metadata only").unwrap();
+
+    // Simulate a restart immediately after the token tombstone became durable
+    // but before slug finalization and intent cleanup. The retry must finish
+    // only those metadata steps, never repeat the destructive erase.
+    let (retry_ws, _retry_rx) = ws_connection_for_test(8);
+    let result = purge(&fx.state, &retry_ws, &fx.system, "mail", &token)
+        .await
+        .expect("the completed purge remains idempotent across restart");
+    assert_eq!(result["already_purged"], true, "{result}");
+    assert!(crate::peers::purge::slug_tombstone_is_finalized(
+        &peers_root(&fx),
+        "mail"
+    ));
+    assert!(!fx.data_dir.join("peer-purges/intents/mail.json").exists());
+    assert!(sentinel.exists());
+}
+
+#[tokio::test]
+async fn should_refuse_an_old_intent_when_the_slug_is_a_new_generation() {
+    let fx = fixture().await;
+    let provisioned_a = dunce::canonicalize(&fx.data_dir)
+        .unwrap()
+        .join(crate::runtime::memory_namespace::APP_WORKSPACES_DIR)
+        .join("app/mail/generation-a");
+    std::fs::create_dir_all(&provisioned_a).unwrap();
+    let prepared_a = raw_peer_prepare(
+        &fx.state,
+        &rpc(
+            APPUI_METHOD_PEER_PREPARE,
+            json!({
+                "brief": "Generation A",
+                "names": ["Mail"],
+                "session_id": fx.system,
+                "memory_namespace": "app/mail/generation-a",
+                "cwd": provisioned_a.to_string_lossy(),
+            }),
+        ),
+        None,
+    )
+    .await
+    .expect("stage generation A");
+    let token_a = prepared_a["host_token"].as_str().unwrap().to_owned();
+    let peer_dir = peers_root(&fx).join("mail");
+    let binding_a = crate::peers::app_binding::read_peer_host_binding(&peers_root(&fx), "mail")
+        .expect("generation A binding");
+    let intent_a = crate::peers::purge::PurgeIntent::new(
+        "mail".into(),
+        Some("Mail".into()),
+        fx.system.0.clone(),
+        binding_a,
+        Vec::new(),
+    );
+    crate::peers::purge::write_purge_intent(&peers_root(&fx), &intent_a).unwrap();
+    crate::peers::purge::write_slug_tombstone(&peers_root(&fx), "mail", "2026-11-21T00:00:00Z")
+        .unwrap();
+    // A crashed after its residue directory disappeared but before the token
+    // tombstone/finalization. The unfinalized slug and old intent survive.
+    std::fs::remove_dir_all(&peer_dir).unwrap();
+
+    let provisioned_b = dunce::canonicalize(&fx.data_dir)
+        .unwrap()
+        .join(crate::runtime::memory_namespace::APP_WORKSPACES_DIR)
+        .join("app/mail/generation-b");
+    std::fs::create_dir_all(&provisioned_b).unwrap();
+    // Bypass the public reservation fence to prove the retry fence remains a
+    // second line of defense against a different staged binding.
+    let binding_b = crate::peers::app_binding::PeerHostBinding {
+        version: 1,
+        cwd: provisioned_b,
+        memory_namespace: "app/mail/generation-b".into(),
+        token_sha256: crate::peers::app_binding::token_digest("generation-b-token"),
+    };
+    std::fs::create_dir(&peer_dir).unwrap();
+    std::fs::write(peer_dir.join("brief.md"), "Generation B").unwrap();
+    std::fs::write(peer_dir.join("originator"), fx.system.0.as_bytes()).unwrap();
+    crate::peers::app_binding::write_host_binding_in(&peer_dir, &binding_b).unwrap();
+    assert!(peer_dir.join("brief.md").exists());
+
+    let (retry_ws, _retry_rx) = ws_connection_for_test(8);
+    let error = purge(&fx.state, &retry_ws, &fx.system, "mail", &token_a)
+        .await
+        .expect_err("generation A's intent must not authorize deleting generation B");
+    assert!(
+        error.data.as_ref().is_some_and(|data| {
+            data["kind"] == "peer_originator_mismatch"
+                || data["kind"] == "peer_host_token_mismatch"
+                || data["kind"] == "peer_not_found"
+        }),
+        "{error:?}"
+    );
+    assert!(peer_dir.join("brief.md").exists());
+    assert!(peer_dir.join("host_binding.json").exists());
+}
+
+#[tokio::test]
+async fn should_refuse_re_staging_while_purge_recovery_is_unfinished() {
+    let fx = fixture().await;
+    let provisioned_a = dunce::canonicalize(&fx.data_dir)
+        .unwrap()
+        .join(crate::runtime::memory_namespace::APP_WORKSPACES_DIR)
+        .join("app/mail/reservation-a");
+    std::fs::create_dir_all(&provisioned_a).unwrap();
+    raw_peer_prepare(
+        &fx.state,
+        &rpc(
+            APPUI_METHOD_PEER_PREPARE,
+            json!({
+                "brief": "Generation A",
+                "names": ["Mail"],
+                "session_id": fx.system,
+                "memory_namespace": "app/mail/reservation-a",
+                "cwd": provisioned_a.to_string_lossy(),
+            }),
+        ),
+        None,
+    )
+    .await
+    .expect("stage generation A");
+    let peer_dir = peers_root(&fx).join("mail");
+    let binding_a = crate::peers::app_binding::read_peer_host_binding(&peers_root(&fx), "mail")
+        .expect("generation A binding");
+    let intent_a = crate::peers::purge::PurgeIntent::new(
+        "mail".into(),
+        Some("Mail".into()),
+        fx.system.0.clone(),
+        binding_a,
+        Vec::new(),
+    );
+    crate::peers::purge::write_purge_intent(&peers_root(&fx), &intent_a).unwrap();
+    std::fs::remove_dir_all(&peer_dir).unwrap();
+    let provisioned_b = dunce::canonicalize(&fx.data_dir)
+        .unwrap()
+        .join(crate::runtime::memory_namespace::APP_WORKSPACES_DIR)
+        .join("app/mail/reservation-b");
+    std::fs::create_dir_all(&provisioned_b).unwrap();
+    let prepare_b = || {
+        rpc(
+            APPUI_METHOD_PEER_PREPARE,
+            json!({
+                "brief": "Generation B",
+                "names": ["Mail"],
+                "session_id": fx.system,
+                "memory_namespace": "app/mail/reservation-b",
+                "cwd": provisioned_b.to_string_lossy(),
+            }),
+        )
+    };
+
+    raw_peer_prepare(&fx.state, &prepare_b(), None)
+        .await
+        .expect_err("a live intent must block a new generation even before the slug tombstone");
+    assert!(!peer_dir.exists());
+    crate::peers::purge::write_slug_tombstone(&peers_root(&fx), "mail", "2026-11-21T00:00:00Z")
+        .unwrap();
+    raw_peer_prepare(&fx.state, &prepare_b(), None)
+        .await
+        .expect_err("an unfinalized slug must block a new generation");
+    assert!(!peer_dir.exists());
+
+    crate::peers::purge::finalize_slug_tombstone(&peers_root(&fx), "mail", "2026-11-21T00:01:00Z")
+        .unwrap();
+    crate::peers::purge::remove_purge_intent(&peers_root(&fx), "mail").unwrap();
+    raw_peer_prepare(&fx.state, &prepare_b(), None)
+        .await
+        .expect("a finalized purge with no live intent permits a new generation");
+    assert!(peer_dir.join("brief.md").exists());
 }
 
 // ---------------------------------------------------------------------------
