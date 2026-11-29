@@ -487,32 +487,6 @@ jobs:
       # and head. merge_group enforces against its own base; push to main
       # only reports. Exemption: `test-growth-approved` applied by a human
       # maintainer — the shared agent account never counts.
-      - name: Test-line ratchet
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
-          MG_HEAD_REF: ${{ github.event.merge_group.head_ref }}
-        run: |
-          set -euo pipefail
-          case "$EVENT_NAME" in
-            pull_request) BASE="$PR_BASE_SHA"; HEAD_SHA="$PR_HEAD_SHA"; REPORT_ONLY=false ;;
-            merge_group) BASE="$MG_BASE_SHA"; HEAD_SHA="$MG_HEAD_SHA"; REPORT_ONLY=false
-              if [ -z "$PR_NUMBER" ] && [[ "$MG_HEAD_REF" =~ pr-([0-9]+)- ]]; then
-                PR_NUMBER="${BASH_REMATCH[1]}"
-              fi ;;
-            *) BASE=HEAD~1; HEAD_SHA=HEAD; REPORT_ONLY=true ;;
-          esac
-          args=(--repo . --base "$BASE" --head "$HEAD_SHA")
-          if [ "$REPORT_ONLY" = true ]; then args+=(--report-only); fi
-          if [ -n "$PR_NUMBER" ]; then args+=(--pr "$PR_NUMBER" --repo-slug "${{ github.repository }}"); fi
-          python3 scripts/ci-test-line-ratchet.py --self-test
-          python3 scripts/ci-test-line-ratchet.py "${args[@]}"
-
       - name: UPCR decentralized merge-lane proof
         run: bash scripts/tests/test-upcr-decentralized-registry.sh
 
@@ -674,6 +648,46 @@ jobs:
           cargo test -p octos-llm test_qos_ranking_changes_lane_selection -- --nocapture
           cargo test -p octos-llm test_derive_cold_start_catalog_assigns_non_zero_scores -- --nocapture
           cargo test -p octos-llm test_compatible_fallbacks_prefers_lower_seeded_qos_score -- --nocapture
+
+      # Run the ratchet LAST: a PR whose tests grew waits on a maintainer
+      # approval, and while it was red early every later gate (UPCR, fmt,
+      # Clippy, doc tests) silently never ran — approvals then surfaced
+      # second failures and burned another CI round (T-0765, #3384). At
+      # the end, one CI attempt reports every gate; merge_group and push
+      # evaluation are unchanged.
+      - name: Test-line ratchet
+        # Run even when an earlier independent gate already failed (alan0x
+        # #3398 review): with no step-level `if`, GitHub applies success(),
+        # and a PR failing BOTH UPCR and the ratchet would report only the
+        # UPCR failure — the approval requirement would surface one run
+        # later. Same pattern as check-windows-suite: `!cancelled()` still
+        # honours a manual cancel or timeout.
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          MG_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request) BASE="$PR_BASE_SHA"; HEAD_SHA="$PR_HEAD_SHA"; REPORT_ONLY=false ;;
+            merge_group) BASE="$MG_BASE_SHA"; HEAD_SHA="$MG_HEAD_SHA"; REPORT_ONLY=false
+              if [ -z "$PR_NUMBER" ] && [[ "$MG_HEAD_REF" =~ pr-([0-9]+)- ]]; then
+                PR_NUMBER="${BASH_REMATCH[1]}"
+              fi ;;
+            *) BASE=HEAD~1; HEAD_SHA=HEAD; REPORT_ONLY=true ;;
+          esac
+          args=(--repo . --base "$BASE" --head "$HEAD_SHA")
+          if [ "$REPORT_ONLY" = true ]; then args+=(--report-only); fi
+          if [ -n "$PR_NUMBER" ]; then args+=(--pr "$PR_NUMBER" --repo-slug "${{ github.repository }}"); fi
+          python3 scripts/ci-test-line-ratchet.py --self-test
+          python3 scripts/ci-test-line-ratchet.py "${args[@]}"
+
 
   # ── Sharded heavy-crate test jobs ────────────────────────────────────────
   # These crates each pull in a >100MB rlib closure (chromiumoxide, lettre,
