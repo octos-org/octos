@@ -1,4 +1,4 @@
-# UPCR-2026-RBA52BA37 — Terminate a conversation turn after repeated tool failures
+# UPCR-2026-RD8B7C057 — Terminate a conversation turn after repeated tool failures
 
 Status: proposed
 
