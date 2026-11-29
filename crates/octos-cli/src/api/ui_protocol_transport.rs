@@ -31542,9 +31542,25 @@ async fn handle_session_fork(
             .profile_id()
             .map(ToOwned::to_owned)
             .or_else(|| resolved_profile_id.clone());
-        let inherit = match session_permission_profiles()
+        // alan0x r3: after a restart the in-memory store is cold — a parent
+        // whose explicit selection lives only on disk must still be
+        // inherited. Load the durable record on a warm-cache miss; a poisoned
+        // record fails closed either way.
+        let inherit_data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+            .map(|runtime| runtime.data_dir.clone())
+            .unwrap_or_else(|| sessions_guard.data_dir());
+        let parent_state = session_permission_profiles()
             .get_state_explicit(&params.session_id, fork_profile.as_deref())
-        {
+            .map(Some)
+            .unwrap_or_else(|| {
+                crate::runtime::session_permissions::load_session_permission(
+                    &inherit_data_dir,
+                    fork_profile.as_deref(),
+                    &params.session_id,
+                )
+                .transpose()
+            });
+        let inherit = match parent_state {
             Some(parent_state) => {
                 let stored = match parent_state {
                     Ok(stored) => stored,

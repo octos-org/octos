@@ -1201,6 +1201,11 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
             )
             .unwrap();
             session_permission_profiles().set(parent.clone(), None, stored.selection, None);
+            // alan0x r3: the ro row simulates a restart — cold cache, the
+            // selection survives only on disk and must still be inherited.
+            if name == "ro" {
+                session_permission_profiles().remove(&parent, None);
+            }
         }
         let (ws, _rx) = ws_connection_for_test(8);
         handle_session_fork(
