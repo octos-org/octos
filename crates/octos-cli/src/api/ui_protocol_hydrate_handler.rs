@@ -108,7 +108,7 @@ async fn handle_session_hydrate(
     // historical retained source records through the projector too, so an old
     // on-disk turn/spawn_complete row remains readable without restoring a
     // legacy wire lane.
-    let replayed_envelopes = if features.projection_envelope_v2 && include_set.messages {
+    let mut replayed_envelopes = if features.projection_envelope_v2 && include_set.messages {
         Some(
             replayed
                 .iter()
@@ -129,7 +129,7 @@ async fn handle_session_hydrate(
     } else {
         None
     };
-    let replayed_tool_envelopes = if features.projection_envelope_v2 && include_set.messages {
+    let mut replayed_tool_envelopes = if features.projection_envelope_v2 && include_set.messages {
         Some(
             replayed
                 .iter()
@@ -147,7 +147,7 @@ async fn handle_session_hydrate(
         None
     };
 
-    let (replayed_projection_envelopes, projection_thread_sequences) =
+    let (mut replayed_projection_envelopes, projection_thread_sequences) =
         if features.projection_envelope_v2 && include_set.messages {
             let projected = replayed
                 .iter()
@@ -329,11 +329,11 @@ async fn handle_session_hydrate(
         } else {
             None
         };
-        let threads_projection = if include_set.threads || include_set.turns {
-            Some(build_thread_graph_entries(session))
-        } else {
-            None
-        };
+        // T-0752: computed unconditionally — it is also the surviving-thread
+        // authority for scoping the ledger-derived sections after a rollback
+        // (the store's rollback markers already trimmed it; the append-only
+        // ledger still holds the trimmed turns' events).
+        let threads_projection = Some(build_thread_graph_entries(session));
         (messages, threads_projection, context, context_state)
     };
 
@@ -345,6 +345,44 @@ async fn handle_session_hydrate(
         None
     };
 
+    let surviving_thread_ids: std::collections::HashSet<&str> = threads_projection
+        .as_ref()
+        .map(|(threads, _)| {
+            threads
+                .iter()
+                .map(|entry| entry.thread_id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // T-0752: every ledger-derived section is scoped to threads that survived
+    // the store's trim — a rolled-back turn's envelopes, tool events, and file
+    // mutations must not rebuild it after a refresh.
+    let call_thread: std::collections::HashMap<String, String> = replayed_tool_envelopes
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|envelope| {
+            let octos_core::ui_protocol::PayloadV2::ToolStart { tool_call_id, .. } =
+                &envelope.payload
+            else {
+                return None;
+            };
+            Some((tool_call_id.clone(), envelope.thread_id.clone()))
+        })
+        .collect();
+    let envelope_survives = |envelope: &octos_core::ui_protocol::EnvelopeV2| {
+        surviving_thread_ids.contains(envelope.thread_id.as_str())
+    };
+    if let Some(envelopes) = replayed_envelopes.as_mut() {
+        envelopes.retain(envelope_survives);
+    }
+    if let Some(envelopes) = replayed_tool_envelopes.as_mut() {
+        envelopes.retain(envelope_survives);
+    }
+    if let Some(envelopes) = replayed_projection_envelopes.as_mut() {
+        envelopes.retain(envelope_survives);
+    }
     let turns = if include_set.turns {
         let projected_threads = threads_projection
             .as_ref()
@@ -357,7 +395,18 @@ async fn handle_session_hydrate(
                 &replayed,
                 &projected_threads,
             )
-            .await,
+            .await
+            .into_iter()
+            // T-0752: a turn whose thread did not survive the store's trim
+            // (a rollback) is not replayed — otherwise a refreshed client
+            // rebuilds the rolled-back turn from lifecycle state even though
+            // its messages are gone.
+            .filter(|turn| {
+                turn.thread_id
+                    .as_deref()
+                    .is_some_and(|thread_id| surviving_thread_ids.contains(thread_id))
+            })
+            .collect(),
         )
     } else {
         None
@@ -397,12 +446,26 @@ async fn handle_session_hydrate(
         None
     };
 
-    let file_mutations = include_set.messages.then(|| {
-        retained
-            .iter()
-            .filter_map(|entry| super::ui_protocol_ledger::file_mutation(&entry.event).cloned())
-            .collect()
-    });
+    let mut file_mutations: Option<Vec<octos_core::ui_protocol::UiFileMutationNotice>> =
+        include_set.messages.then(|| {
+            retained
+                .iter()
+                .filter_map(|entry| super::ui_protocol_ledger::file_mutation(&entry.event).cloned())
+                .collect()
+        });
+
+    if let Some(mutations) = file_mutations.as_mut() {
+        // T-0752: a mutation's thread comes from its tool call's start
+        // envelope (the map captured pre-filter above); a mutation without
+        // one is session-level and stays.
+        mutations.retain(|notice| {
+            notice
+                .tool_call_id
+                .as_deref()
+                .and_then(|call| call_thread.get(call).map(String::as_str))
+                .is_none_or(|thread| surviving_thread_ids.contains(thread))
+        });
+    }
 
     let result = SessionHydrateResult {
         file_mutations,
