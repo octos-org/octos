@@ -3683,6 +3683,13 @@ fn context_inspection_reuses_an_unchanged_checkpoint_and_persists_edits() {
     let checkpoint = std::fs::read(&path).unwrap();
     assert_eq!(inspect(&history), first);
     assert_eq!(std::fs::read(&path).unwrap(), checkpoint);
+    // A valid canonical ledger with a broken active projection is repairable.
+    let mut broken: Value = serde_json::from_slice(&checkpoint).unwrap();
+    broken["active_item_ids"] = json!([]);
+    std::fs::write(&path, serde_json::to_vec(&broken).unwrap()).unwrap();
+    assert_eq!(inspect(&history), first);
+    let repaired: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(repaired["active_item_ids"].as_array().unwrap().len(), 1);
     history[0] = octos_core::Message::user("edited");
     assert_ne!(inspect(&history), first);
     assert_ne!(std::fs::read(&path).unwrap(), checkpoint);

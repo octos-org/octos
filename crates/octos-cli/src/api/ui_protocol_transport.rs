@@ -3775,7 +3775,7 @@ fn appui_context_inspection_snapshot(
     // already contains this exact state, just as it does on session/open.
     if session_id.profile_id().is_some()
         && (ledger_status != crate::context_manager::ContextLedgerLoadStatus::Loaded
-            || manager.source_history_adopted())
+            || manager.snapshot_repaired())
         && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
     {
@@ -4356,7 +4356,7 @@ fn appui_context_open_snapshot(
     let snapshot_is_worth_writing = ledger_status
         != crate::context_manager::ContextLedgerLoadStatus::Loaded
         || !lifecycle_notifications.is_empty()
-        || manager.source_history_adopted();
+        || manager.snapshot_repaired();
     if snapshot_is_worth_writing
         && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
