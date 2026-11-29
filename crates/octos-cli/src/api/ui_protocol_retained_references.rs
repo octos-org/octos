@@ -187,8 +187,17 @@ impl<'a, F: Fn(&UiProtocolLedgerEvent) -> bool> References<'a, F> {
             }
             self.mutation_count += 1;
         }
+        // BH3GEI r2: an outcome-only tool/completed carries up to 2 KiB of
+        // output_preview the outcome map never reads — strip it so a long
+        // tool-heavy session does not blow the reference byte cap the
+        // pre-T-0732 scans never charged it against.
+        let event = if file_mutation(event).is_none() && !identity_reference(event) {
+            strip_outcome_preview(event)
+        } else {
+            event.clone()
+        };
         self.reference_bytes += bounded_json_size(
-            event,
+            &event,
             REFERENCE_BYTES - self.reference_bytes,
             "reference_bytes_limit",
             REFERENCE_BYTES,
@@ -201,13 +210,25 @@ impl<'a, F: Fn(&UiProtocolLedgerEvent) -> bool> References<'a, F> {
                     stream: self.session.0.clone(),
                     seq,
                 },
-                event: event.clone(),
+                event,
                 recorded_at,
                 from_connection: None,
                 external_prompt,
             });
         Ok(())
     }
+}
+
+/// The outcome-only copy of a tool/completed row: call id and success
+/// intact, the bulky preview dropped.
+fn strip_outcome_preview(event: &UiProtocolLedgerEvent) -> UiProtocolLedgerEvent {
+    let mut event = event.clone();
+    if let UiProtocolLedgerEvent::Notification(UiNotification::ToolCompleted(completed)) =
+        &mut event
+    {
+        completed.output_preview = None;
+    }
+    event
 }
 
 fn bounded_json_size(
@@ -340,4 +361,39 @@ fn read_references<F: Fn(&UiProtocolLedgerEvent) -> bool>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // BH3GEI r2: the outcome lane strips the bulky preview so a tool-heavy
+    // session cannot blow the 8 MiB reference cap it never charged before.
+    #[test]
+    fn outcome_only_rows_drop_their_output_preview() {
+        let completed =
+            UiNotification::ToolCompleted(octos_core::ui_protocol::ToolCompletedEvent {
+                session_id: SessionKey("local:s".into()),
+                topic: None,
+                turn_id: octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7()),
+                tool_call_id: "call-1".into(),
+                tool_name: "exec".into(),
+                success: Some(false),
+                output_preview: Some("x".repeat(3 * 1024)),
+                duration_ms: None,
+            });
+        let event = UiProtocolLedgerEvent::Notification(completed);
+        assert!(tool_completed_outcome(&event).is_some());
+        let stripped = strip_outcome_preview(&event);
+        // The outcome survives the strip; the 3 KiB preview does not.
+        assert_eq!(
+            tool_completed_outcome(&stripped).map(|(_, ok)| ok),
+            Some(Some(false))
+        );
+        let UiProtocolLedgerEvent::Notification(UiNotification::ToolCompleted(row)) = &stripped
+        else {
+            panic!("not the completion");
+        };
+        assert!(row.output_preview.is_none());
+    }
 }
