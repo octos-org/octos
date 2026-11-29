@@ -14,7 +14,6 @@ use octos_bus::telegram_api::Update;
 use super::super::external_turns::tests::{Fixture, restart, scripted, serve, unique};
 use super::super::im_bridge::tests::ME;
 use super::super::im_config::{ServeIm, start, tests::config};
-use super::super::tests::test_support::*;
 use super::*;
 
 const TOKEN: &str = "900:fake-secret";
