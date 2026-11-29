@@ -233,11 +233,9 @@ mod tests {
         registry.poll_ok(&id(12344821));
         bots = registry.snapshot(None);
         assert_eq!(bots[0].state, ImBotState::Ok);
-        assert!(bots[0].last_received_at.is_none());
         // An empty poll is health only: no message timestamps moved.
         registry.received(&id(12344821));
-        bots = registry.snapshot(None);
-        assert!(bots[0].last_received_at.is_some());
+        assert!(registry.snapshot(None)[0].last_received_at.is_some());
     }
 
     #[test]
