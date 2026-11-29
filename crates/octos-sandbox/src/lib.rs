@@ -108,3 +108,5 @@ mod tests {
         assert!(host_managed_command(&missing).is_err());
     }
 }
+
+// T-0808 demo: sandbox change, do not merge.
