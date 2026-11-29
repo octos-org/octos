@@ -661,6 +661,9 @@ impl Agent {
         messages: &mut Vec<Message>,
     ) -> LoopErrorAction {
         let classified = self.classify_loop_error(error, None);
+        if octos_llm::LlmError::rate_limit_retries_exhausted(error) {
+            return LoopErrorAction::Bail;
+        }
         let decision = self.dispatch_loop_error(&classified, retry_state, iteration);
         match decision {
             LoopDecision::Continue => {

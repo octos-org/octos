@@ -122,6 +122,41 @@ impl LlmProvider for MixedTerminalScript {
     }
 }
 
+#[tokio::test]
+async fn exhausted_provider_rate_limit_ends_the_turn_without_resubmitting() {
+    let script = Arc::new(MixedTerminalScript(StdMutex::new(VecDeque::from([
+        Err(LlmError::rate_limited(Some(0)).into()),
+        Err(LlmError::rate_limited(Some(0)).into()),
+        Ok(end_turn("unexpected extra request", 1, 1)),
+    ]))));
+    let provider =
+        octos_llm::RetryProvider::new(script.clone()).with_config(octos_llm::RetryConfig {
+            max_retries: 1,
+            max_delay: std::time::Duration::ZERO,
+            ..Default::default()
+        });
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
+    let agent = Agent::new(
+        AgentId::new("rate-limit"),
+        Arc::new(provider),
+        ToolRegistry::new(),
+        memory,
+    );
+    let result = agent
+        .process_message("summarize the meeting", &[], vec![])
+        .await;
+    assert_eq!(
+        script.0.lock().unwrap().len(),
+        1,
+        "the next user turn owns the next request"
+    );
+    assert!(matches!(
+        HarnessError::classify_report(&result.unwrap_err(), None),
+        HarnessError::RateLimited { .. }
+    ));
+}
+
 fn mixed_terminal_response(content: &str, input: u32, output: u32) -> ChatResponse {
     let mut response = end_turn(content, input, output);
     response.reasoning_content = Some("Still inspecting the image.".into());
