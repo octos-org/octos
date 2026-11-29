@@ -14,6 +14,8 @@ mod im_bridge;
 mod im_config;
 #[path = "ui_protocol_im_feishu.rs"]
 mod im_feishu;
+#[path = "ui_protocol_transport/im_status.rs"]
+pub(crate) mod im_status;
 #[path = "ui_protocol_im_telegram.rs"]
 mod im_telegram;
 #[path = "ui_protocol_memory_entries.rs"]
@@ -8744,6 +8746,10 @@ async fn ui_protocol_connection(
             UiCommand::SystemStatusGet(params) => {
                 handle_system_status_get(&ws, &state, id, params).await;
             }
+            UiCommand::ImStatusGet(params) => {
+                im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
+                    .await;
+            }
             UiCommand::ContentList(params) => {
                 handle_content_list(
                     &ws,
@@ -9917,6 +9923,10 @@ where
                 }
                 UiCommand::SystemStatusGet(params) => {
                     handle_system_status_get(&ws, &state, id, params).await;
+                }
+                UiCommand::ImStatusGet(params) => {
+                    im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
+                        .await;
                 }
                 UiCommand::ContentList(params) => {
                     handle_content_list(&ws, &state, &connection_headers, None, false, id, params)
@@ -22979,6 +22989,7 @@ fn session_ingress_callable_method(method: &str) -> bool {
             | APPUI_METHOD_SERVER_SHUTDOWN
             | octos_core::ui_protocol::methods::SESSION_LIST
             | octos_core::ui_protocol::methods::SYSTEM_STATUS_GET
+            | octos_core::ui_protocol::methods::IM_STATUS_GET
             | octos_core::ui_protocol::methods::CONTENT_LIST
             | octos_core::ui_protocol::methods::CONTENT_DELETE
             | octos_core::ui_protocol::methods::CONTENT_BULK_DELETE
@@ -23069,6 +23080,7 @@ fn validate_session_ingress_command_scope(
         | UiCommand::LaunchResolve(_)
         | UiCommand::SessionList(_)
         | UiCommand::SystemStatusGet(_)
+        | UiCommand::ImStatusGet(_)
         | UiCommand::ContentList(_)
         | UiCommand::ContentDelete(_)
         | UiCommand::ContentBulkDelete(_)

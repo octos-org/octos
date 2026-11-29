@@ -119,7 +119,7 @@ fn bridge(fx: &Fixture, chats: &[&BoundChat]) -> (Arc<ServeImBridge>, Arc<FakeCh
         .zip(chats)
         .map(|(id, chat)| binding(id, ME, chat))
         .collect();
-    let bridge = ServeImBridge::new(turns, channel.clone(), vec![ME], bindings, TTL).unwrap();
+    let bridge = ServeImBridge::new(turns, channel.clone(), vec![ME], bindings, TTL, Default::default()).unwrap();
     (bridge, channel)
 }
 
@@ -229,7 +229,8 @@ async fn the_bridge_refuses_in_the_chat_what_it_cannot_tie_to_its_one_person() {
     ];
     for (allowed, bindings, why) in refused {
         let channel = Arc::new(FakeChannel::default());
-        let error = ServeImBridge::new(turns(), channel, allowed, bindings, TTL).err();
+        let error =
+            ServeImBridge::new(turns(), channel, allowed, bindings, TTL, Default::default()).err();
         assert!(
             error.as_deref().unwrap_or_default().contains(why),
             "{error:?}"
@@ -453,7 +454,7 @@ async fn a_stop_decision_lasts_while_its_stop_can_be_accepted() {
         let turns = ExternalTurns::new(fx.state.clone(), fx.ledger.clone(), fx.contracts.clone());
         let channel = Arc::new(FakeChannel::default());
         let bindings = vec![binding(chat, ME, target)];
-        ServeImBridge::new(turns, channel, vec![ME], bindings, ttl)
+        ServeImBridge::new(turns, channel, vec![ME], bindings, ttl, Default::default())
     };
     assert!(bridge(ME, &first, MAX_TTL + Duration::from_secs(1)).is_err());
     // On one profile: a bridge that accepts a message for a day, and one

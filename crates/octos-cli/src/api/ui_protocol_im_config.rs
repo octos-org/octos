@@ -106,8 +106,9 @@ pub(crate) async fn start(
     let mut im = assemble(state, entries, env, owners_dir, holder, channel, feishu_api).await?;
     let bots = bots.into_inner().unwrap_or_else(|p| p.into_inner());
     let polled = im.bridges.iter().cloned().zip(bots);
+    let status = state.im_status.clone();
     let mut pollers: Vec<tokio::task::JoinHandle<()>> = polled
-        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot)))
+        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot, status.clone())))
         .collect();
     // Projected approvals outlive their buttons: sweep them past the TTL so
     // the original message is marked expired even without a press.
@@ -187,6 +188,7 @@ pub(crate) async fn assemble(
                     allowed_senders.clone(),
                     bindings,
                     Duration::from_secs(*ttl_secs),
+                    state.im_status.clone(),
                 )
                 .map_err(refuse)?;
                 im.bridges.push(bridge);
@@ -237,6 +239,7 @@ pub(crate) async fn assemble(
                     allowed_senders.clone(),
                     bindings,
                     Duration::from_secs(*ttl_secs),
+                    state.im_status.clone(),
                 )
                 .map_err(refuse)?;
                 let listener =
