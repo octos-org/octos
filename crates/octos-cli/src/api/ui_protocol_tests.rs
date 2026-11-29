@@ -3667,6 +3667,27 @@ fn should_seed_a_keepers_folder_only_when_it_agrees_with_the_scope_of_its_sessio
     assert_eq!(orchestrator.goal_scope(&live), None);
 }
 
+#[test]
+fn context_inspection_reuses_an_unchanged_checkpoint_and_persists_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = SessionKey("coding:api:history-inspection".into());
+    assert!(session.profile_id().is_some());
+    let mut history = vec![octos_core::Message::user("first")];
+    let inspect = |messages: &[octos_core::Message]| {
+        let (status, state) = appui_context_inspection_snapshot(dir.path(), &session, messages);
+        assert_eq!(status["state"]["transcript_hash"], state.transcript_hash);
+        state.transcript_hash
+    };
+    let path = crate::context_manager::context_ledger_path(dir.path(), &session.0);
+    let first = inspect(&history);
+    let checkpoint = std::fs::read(&path).unwrap();
+    assert_eq!(inspect(&history), first);
+    assert_eq!(std::fs::read(&path).unwrap(), checkpoint);
+    history[0] = octos_core::Message::user("edited");
+    assert_ne!(inspect(&history), first);
+    assert_ne!(std::fs::read(&path).unwrap(), checkpoint);
+}
+
 // ---------------------------------------------------------------------------
 // #2089 item 1 — wiring-presence for the issue's two WS sites (per-turn
 // installer; cached adapter shared by its call sites): real request/turn,
