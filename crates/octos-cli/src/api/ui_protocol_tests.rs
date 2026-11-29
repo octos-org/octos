@@ -1137,9 +1137,8 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
 
-// T-0752 (T-0746 F-02, P2): after session/rollback trims the store, hydrate
-// must not replay the rolled-back turns' turns, projection/tool envelopes or
-// file mutations. RED-verified pre-fix: all three turns replayed completed.
+// T-0752 (T-0746 F-02, P2): after rollback trims the store, hydrate must not
+// replay the trimmed turns' sections. RED pre-fix: all turns replayed.
 #[tokio::test]
 async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     use octos_core::ui_protocol::{
@@ -1151,8 +1150,6 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     let state = state_with_sessions(temp.path());
     let sessions = state.sessions.as_ref().unwrap().clone();
     let session_id = SessionKey("local:rew".into());
-    // The rewind contract leaves workspace files on disk — plant the file the
-    // third turn's mutation names and prove it survives.
     let mutated = temp.path().join("third-turn-output.txt");
     std::fs::write(&mutated, "third turn wrote this").unwrap();
     {
@@ -1187,8 +1184,7 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         })
     };
     // Turn 1 carries the projection envelope the turns filter links through;
-    // turn 3 carries the tool/mutation pair. Turn 2 needs nothing — rollback
-    // drops it with turn 3 either way.
+    // turn 3 the tool/mutation pair.
     for base in [1, 3] {
         let thread = format!("cm-{base}");
         let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
