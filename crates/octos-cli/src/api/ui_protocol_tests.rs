@@ -1149,6 +1149,8 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     let session_id = SessionKey("local:rew".into());
     let mutated = temp.path().join("third-turn-output.txt");
     std::fs::write(&mutated, "third turn wrote this").unwrap();
+    let first = temp.path().join("first-turn-output.txt");
+    std::fs::write(&first, "first turn wrote this").unwrap();
     let mut guard = state.sessions.as_ref().unwrap().lock().await;
     for base in 1..=3 {
         let thread = format!("cm-{base}");
@@ -1182,6 +1184,31 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     for base in [1, 3] {
         let thread = format!("cm-{base}");
         let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
+        let start = |call: &str| {
+            envelope(
+                &thread,
+                &turn,
+                PayloadV2::ToolStart {
+                    tool_call_id: call.into(),
+                    name: "write_file".into(),
+                    arguments_preview: None,
+                    write_path: None,
+                },
+            )
+        };
+        let progress = |path: &std::path::Path| {
+            UiNotification::ProgressUpdated(UiProgressEvent::new(
+                session_id.clone(),
+                Some(turn.clone()),
+                UiProgressMetadata {
+                    file_mutation: Some(UiFileMutationNotice {
+                        tool_call_id: Some("call-3".into()),
+                        ..UiFileMutationNotice::new(path.display().to_string(), "write")
+                    }),
+                    ..UiProgressMetadata::new("file")
+                },
+            ))
+        };
         // Only turn 1 needs the projection envelope: the turns filter links
         // a turn to its thread through it. Turns 2/3 keep their lifecycle so
         // a pre-fix hydrate would still replay them (the RED shape).
@@ -1199,29 +1226,14 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
                     },
                 },
             ));
+            // alan0x r3: turn 1 also ran call-3 — the reused id must not
+            // drag turn 1's mutation down with the rolled-back turn 3.
+            ledger.append_notification(start("call-3"));
+            ledger.append_notification(progress(&first));
         }
         if base == 3 {
-            ledger.append_notification(envelope(
-                &thread,
-                &turn,
-                PayloadV2::ToolStart {
-                    tool_call_id: "call-3".into(),
-                    name: "write_file".into(),
-                    arguments_preview: None,
-                    write_path: None,
-                },
-            ));
-            ledger.append_notification(UiNotification::ProgressUpdated(UiProgressEvent::new(
-                session_id.clone(),
-                Some(turn.clone()),
-                UiProgressMetadata {
-                    file_mutation: Some(UiFileMutationNotice {
-                        tool_call_id: Some("call-3".into()),
-                        ..UiFileMutationNotice::new(mutated.display().to_string(), "write")
-                    }),
-                    ..UiProgressMetadata::new("file")
-                },
-            )));
+            ledger.append_notification(start("call-3"));
+            ledger.append_notification(progress(&mutated));
         }
         ledger.append_notification(UiNotification::TurnCompleted(TurnCompletedEvent {
             session_id: session_id.clone(),
@@ -1281,7 +1293,14 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             "{section} leaks"
         );
     }
-    assert!(hydrated["file_mutations"].as_array().unwrap().is_empty());
+    let mutations = hydrated["file_mutations"].as_array().unwrap();
+    assert_eq!(mutations.len(), 1);
+    assert!(
+        mutations[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("first-turn-output.txt")
+    );
     assert!(mutated.exists(), "the file survives the rollback");
 }
 

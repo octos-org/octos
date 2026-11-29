@@ -358,16 +358,6 @@ async fn handle_session_hydrate(
     // T-0752: every ledger-derived section is scoped to threads that survived
     // the store's trim — a rolled-back turn's envelopes, tool events, and file
     // mutations must not rebuild it after a refresh.
-    // alan0x r2: the map comes from the SAME retained history the mutation
-    // scan uses — `replayed_tool_envelopes` is cursor-scoped and absent
-    // without v2 negotiation, which would orphan a rolled-back start.
-    let call_thread: std::collections::HashMap<String, String> = retained
-        .iter()
-        .filter_map(|entry| {
-            super::ui_protocol_ledger::tool_start_reference(&entry.event)
-                .map(|(call, thread)| (call.to_owned(), thread.to_owned()))
-        })
-        .collect();
     let envelope_survives = |envelope: &octos_core::ui_protocol::EnvelopeV2| {
         surviving_thread_ids.contains(envelope.thread_id.as_str())
     };
@@ -446,26 +436,38 @@ async fn handle_session_hydrate(
         None
     };
 
-    let mut file_mutations: Option<Vec<octos_core::ui_protocol::UiFileMutationNotice>> =
+    let file_mutations: Option<Vec<octos_core::ui_protocol::UiFileMutationNotice>> =
         include_set.messages.then(|| {
-            retained
-                .iter()
-                .filter_map(|entry| super::ui_protocol_ledger::file_mutation(&entry.event).cloned())
-                .collect()
+            // T-0752 + alan0x r3: resolve each mutation to the thread of the
+            // LATEST tool start for its call BEFORE the mutation row — the
+            // retained list is seq-ordered, so a reused call id attributes
+            // each occurrence to its own turn, not the last one globally.
+            let mut threads: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut rows = Vec::new();
+            for entry in &retained {
+                if let Some((call, thread)) =
+                    super::ui_protocol_ledger::tool_start_reference(&entry.event)
+                {
+                    threads.insert(call.to_owned(), thread.to_owned());
+                }
+                if let Some(notice) = super::ui_protocol_ledger::file_mutation(&entry.event) {
+                    let thread = notice
+                        .tool_call_id
+                        .as_deref()
+                        .and_then(|call| threads.get(call).cloned());
+                    rows.push((notice.clone(), thread));
+                }
+            }
+            // A mutation whose resolved thread was rolled back is dropped; a
+            // session-level mutation (no start row) stays.
+            rows.retain(|(_, thread)| {
+                thread
+                    .as_deref()
+                    .is_none_or(|thread| surviving_thread_ids.contains(thread))
+            });
+            rows.into_iter().map(|(notice, _)| notice).collect()
         });
-
-    if let Some(mutations) = file_mutations.as_mut() {
-        // T-0752: a mutation's thread comes from its tool call's start
-        // envelope (the map captured pre-filter above); a mutation without
-        // one is session-level and stays.
-        mutations.retain(|notice| {
-            notice
-                .tool_call_id
-                .as_deref()
-                .and_then(|call| call_thread.get(call).map(String::as_str))
-                .is_none_or(|thread| surviving_thread_ids.contains(thread))
-        });
-    }
 
     let result = SessionHydrateResult {
         file_mutations,
