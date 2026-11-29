@@ -21,11 +21,44 @@ concurrency:
   # with the PR event's cancel-in-progress:true policy.
 
 jobs:
+  # T-0808: hosted macOS is the team's bottleneck, so on pull_request the
+  # macOS leg runs only when the diff can affect macOS. The verdict comes
+  # from the SAME rule as ci.yml's scope job (scripts/ci-select-scope.py,
+  # --macos-relevance-only): sandbox/permission surfaces, cfg(target_os =
+  # "macos") content, Cargo.lock/Cargo.toml, workflows, rust-toolchain;
+  # uncertain paths count as "run". push and workflow_dispatch are
+  # unaffected — the macOS leg always runs there.
+  changes:
+    name: macOS relevance gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      macos_relevant: ${{ steps.gate.outputs.macos_relevant }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - id: gate
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-select-scope.py --repo . --base "$PR_BASE_SHA"             --macos-relevance-only --out /tmp/octos-macos-gate.json
+          echo "macos_relevant=$(jq -r .macos_relevant /tmp/octos-macos-gate.json)" >> "$GITHUB_OUTPUT"
+
   confinement:
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
+    # On a pull_request the macOS leg honours the gate; the Linux leg is
+    # unaffected. Outside pull_request the condition short-circuits before
+    # reading the (skipped) changes job.
+    if: >-
+      matrix.os != 'macos-15'
+      || github.event_name != 'pull_request'
+      || needs.changes.outputs.macos_relevant == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:

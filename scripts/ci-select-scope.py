@@ -45,6 +45,65 @@ CROSS_CRATE_FULL = (
 )
 PLATFORM_MARKERS = ("windows", "macos", "darwin", "linux", "process", "shell", "spawn", "signal", "sandbox")
 
+# T-0808: hosted macOS capacity is the team's bottleneck, so a PR runs the
+# macOS jobs only when its diff can plausibly affect macOS. This is the
+# platform gate's "run" list; anything outside it AND owned by a Cargo
+# package (or a web component) skips macOS on PRs, while merge_group, main
+# pushes and Nightly keep running macOS unconditionally.
+#
+# Minimum rule (shu 11-29): sandbox/permission surfaces, files carrying
+# `cfg(target_os = "macos")` (content scan), Cargo.lock/Cargo.toml,
+# .github/workflows/ and rust-toolchain. Uncertain paths (unmapped assets)
+# fail closed to "run". The name marker catches a file like
+# `sandbox/macos.rs` even before its content is read.
+MACOS_RELEVANT = (
+    # Sandboxing, permission and confinement surfaces.
+    "crates/octos-sandbox/*",
+    "crates/octos-agent/src/sandbox/*",
+    "crates/octos-cli/src/runtime/*",
+    "crates/octos-cli/src/api/host_managed*",
+    "crates/octos-core/src/session_scope*",
+    # Apple-facing embedder/ABI surfaces (embed-llama-metal, mobile FFI).
+    "crates/octos-embed-llama/*",
+    "crates/octos-ffi/*",
+    "crates/octos-pyo3/*",
+    "crates/octos-uniffi/*",
+)
+MACOS_NAME_MARKERS = ("macos", "darwin", "apple", "sandbox", "confinement")
+MACOS_CFG_MARKERS = ('"macos"', '"apple"', "darwin")
+
+
+def is_macos_relevant(repo: Path, path: str, deleted: set[str]) -> bool:
+    """Whether a changed path can affect macOS — the PR macOS gate (T-0808).
+
+    Fail closed: anything we cannot confidently classify returns True.
+    """
+    if any(marker in PurePosixPath(path).name.lower() for marker in MACOS_NAME_MARKERS):
+        return True
+    if matches(path, MACOS_RELEVANT):
+        return True
+    # Lockfile, manifests, rust-toolchain, workflows, scripts and other
+    # always-full paths can change what macOS compiles or runs.
+    if matches(path, ALWAYS_FULL):
+        return True
+    if is_doc(path):
+        return False
+    if path.endswith(".rs") and path not in deleted:
+        source = repo / path
+        if source.is_file():
+            text = source.read_text(errors="replace")
+            if "cfg(" in text and any(marker in text for marker in MACOS_CFG_MARKERS):
+                return True
+        return False
+    if path.startswith(("dashboard/", "swarm-app/")):
+        return False
+    if path.startswith("crates/"):
+        # A mapped Cargo package's platform-neutral code does not need the
+        # macOS legs on a PR; the merge group still runs them.
+        return False
+    # Unknown asset — never let the gate silently skip macOS.
+    return True
+
 
 def matches(path: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
@@ -424,7 +483,7 @@ def changed_test_command(repo: Path, path: str, package: str, root: str) -> list
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, required=True)
-    parser.add_argument("--inventory", type=Path, required=True)
+    parser.add_argument("--inventory", type=Path, required=False)
     parser.add_argument("--base")
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--files", nargs="*", help="explicit files for a dry run instead of git diff")
@@ -434,6 +493,12 @@ def main() -> None:
         "--full-ci",
         action="store_true",
         help="select every package for a merge group/main/full-ci-label override",
+    )
+    parser.add_argument(
+        "--macos-relevance-only",
+        action="store_true",
+        help="emit only the PR macOS gate verdict (no inventory needed); used "
+             "by workflows without a scope job, e.g. host-managed-sandbox",
     )
     args = parser.parse_args()
     repo = args.repo.resolve()
@@ -469,6 +534,18 @@ def main() -> None:
         files = sorted(set(changed_files))
     if not files:
         raise SystemExit("empty changed-file list; refusing empty CI evidence")
+
+    if args.macos_relevance_only:
+        verdict = args.full_ci or any(is_macos_relevant(repo, path, deleted) for path in files)
+        output = {
+            "schema": "octos-ci-macos-gate-v1",
+            "files": files,
+            "macos_relevant": verdict,
+        }
+        args.out.write_text(json.dumps(output, indent=2, sort_keys=True) + "\n")
+        print(json.dumps({"macos_relevant": verdict}, sort_keys=True))
+        return
+
     inventory = json.loads(args.inventory.read_text())
     packages = inventory["packages"]
     roots = sorted(
@@ -481,6 +558,10 @@ def main() -> None:
         {"path": "--full-ci", "decision": "full-ci", "reason": "event or label requires the complete matrix"}
     ] if args.full_ci else []
     full_ci = args.full_ci
+    macos_relevant = args.full_ci
+    macos_reasons = []
+    if args.full_ci:
+        macos_reasons.append({"path": "--full-ci", "decision": "macos", "reason": "event or label requires the complete matrix, macOS included"})
     windows_commands: dict[str, set[tuple[str, ...]]] = {
         "windows_cli_lib_commands": set(),
         "windows_cli_integration_commands": set(),
@@ -488,6 +569,12 @@ def main() -> None:
     }
     for path in files:
         owner = next(((root, name) for root, name in roots if path == root or path.startswith(root + "/")), None)
+        if is_macos_relevant(repo, path, deleted):
+            if not macos_relevant:
+                macos_relevant = True
+                macos_reasons.append({"path": path, "decision": "macos", "reason": "sandbox/permission, macOS cfg content, or CI/manifest surface"})
+            else:
+                macos_reasons.append({"path": path, "decision": "macos", "reason": "sandbox/permission, macOS cfg content, or CI/manifest surface"})
         if owner is not None and path not in deleted:
             command = changed_test_command(repo, path, owner[1], owner[0])
             if command is not None:
@@ -556,6 +643,8 @@ def main() -> None:
         "mode": mode,
         "docs_only": docs_only,
         "full_ci": full_ci,
+        "macos_relevant": macos_relevant,
+        "macos_reasons": macos_reasons,
         "reasons": reasons,
         "selector_rule": "changed Cargo packages plus all declared direct dependents (normal/build/dev/optional/target superset)",
         **{

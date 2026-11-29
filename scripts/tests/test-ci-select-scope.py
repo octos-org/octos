@@ -53,6 +53,59 @@ class SelectCiScopeTests(unittest.TestCase):
             return {"error": result.stderr, "returncode": result.returncode}
         return json.loads(self.out.read_text())
 
+    def test_pr_macos_gate_skips_platform_neutral_full_ci_paths(self) -> None:
+        # T-0808: serve.rs and doctor.rs still force the full Linux matrix,
+        # but on a PR they no longer occupy hosted macOS.
+        for path in ("crates/octos-cli/src/commands/serve.rs", "crates/octos-cli/src/commands/doctor.rs"):
+            with self.subTest(path=path):
+                selected = self.select(path)
+                self.assertTrue(selected["full_ci"], f"{path} must stay full-ci")
+                self.assertFalse(selected["macos_relevant"], f"{path} must skip macOS on PR")
+
+    def test_pr_macos_gate_keeps_sandbox_permission_and_cfg_paths(self) -> None:
+        for path in (
+            "crates/octos-cli/src/runtime/chat_workspace.rs",
+            "crates/octos-agent/src/sandbox/docker.rs",
+            "crates/octos-core/src/session_scope.rs",
+            "crates/octos-sandbox/src/main.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain",
+            ".github/workflows/ci.yml",
+            # Platform cfg content outside any trigger directory: the content
+            # scan, not a path rule, must flag this for macOS.
+            "crates/octos-llm/src/vision.rs",
+        ):
+            with self.subTest(path=path):
+                selected = self.select(path)
+                self.assertTrue(selected["macos_relevant"], f"{path} must keep macOS on PR")
+
+    def test_pr_macos_gate_fails_closed_on_unknown_asset(self) -> None:
+        selected = self.select("weird-root-asset.xyz")
+        self.assertTrue(selected["full_ci"])
+        self.assertTrue(selected["macos_relevant"])
+
+    def test_pr_macos_gate_skips_docs_web_and_plain_rust(self) -> None:
+        for path in ("docs/ARCHITECTURE.md", "dashboard/src/App.tsx", "crates/octos-cli/src/commands/chat.rs"):
+            with self.subTest(path=path):
+                selected = self.select(path)
+                self.assertFalse(selected["macos_relevant"], f"{path} must skip macOS on PR")
+
+    def test_full_ci_override_keeps_macos(self) -> None:
+        selected = self.select("docs/ARCHITECTURE.md", force_full=True)
+        self.assertTrue(selected["macos_relevant"])
+
+    def test_macos_relevance_only_mode_needs_no_inventory(self) -> None:
+        command = ["python3", str(SCRIPT), "--repo", str(REPO), "--macos-relevance-only",
+                   "--files", "crates/octos-cli/src/commands/serve.rs", "--out", str(self.out)]
+        result = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(self.out.read_text())["macos_relevant"])
+        command[-3] = "crates/octos-agent/src/sandbox/docker.rs"
+        result = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(self.out.read_text())["macos_relevant"])
+
     def test_docs_only(self) -> None:
         selected = self.select("docs/ARCHITECTURE.md", "README.md")
         self.assertEqual(selected["mode"], "docs")
