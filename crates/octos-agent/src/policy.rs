@@ -249,6 +249,11 @@ impl EffectivePermissions {
         if matches!(self.network, NetworkPolicy::Allowed) {
             sandbox.allow_network = true;
         }
+        self.constrain_workspace_writes(&mut sandbox);
+        sandbox
+    }
+
+    pub(crate) fn constrain_workspace_writes(self, sandbox: &mut SandboxConfig) {
         // Mirror the file-tool write policy onto the shell sandbox: a
         // read-only profile mounts/binds the workspace read-only so
         // shell/bash/exec_command cannot write to it either. WorkspaceWrite
@@ -263,7 +268,6 @@ impl EffectivePermissions {
                 sandbox.docker.mount_mode = MountMode::ReadOnly;
             }
         }
-        sandbox
     }
 
     /// Build the shell command policy for these permissions.
