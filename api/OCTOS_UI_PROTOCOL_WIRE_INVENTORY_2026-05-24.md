@@ -59,6 +59,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `turn/interrupt` | shipped base method, UPCR-2026-008 typed fields |
 | `approval/respond` | shipped base method, UPCR-2026-001 optional fields |
 | `approval/scopes/list` | shipped, UPCR-2026-001 |
+| `approval/scopes/revoke` | shipped, UPCR-2026-R3F8ED0A0 |
 | `permission/profile/list` | shipped, UPCR-2026-018; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
 | `permission/profile/set` | shipped, UPCR-2026-018; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
 | `diff/preview/get` | shipped base method |

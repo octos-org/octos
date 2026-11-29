@@ -3492,3 +3492,87 @@ async fn should_reconcile_owed_goal_rows_when_cached_supervisor_restores() {
     );
     await_goal_task_row(&ledger, &restored_id, "complete").await;
 }
+
+// ---- UPCR-2026-R3F8ED0A0 approval/scopes/revoke ----
+
+// A revoke removes exactly one entry; an absent entry is a false receipt,
+// a malformed pair is invalid params, and the next matching lookup asks
+// again. Other entries and other sessions are untouched.
+#[tokio::test]
+async fn approval_scopes_revoke_removes_exactly_one_entry() {
+    use crate::contracts::scope::{ApprovalScopeKind, MatchKey};
+    use octos_core::ui_protocol::{ApprovalDecision, ApprovalScopesRevokeParams};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = state_with_sessions(temp.path());
+    let stores = UiProtocolContractStores::default();
+    let session = SessionKey("local:scope-revoke".into());
+    let other = SessionKey("local:scope-other".into());
+    let turn = TurnId(uuid::Uuid::now_v7());
+    for (s, kind, key) in [
+        (
+            &session,
+            ApprovalScopeKind::ApproveForTool,
+            MatchKey::Tool("exec".into()),
+        ),
+        (
+            &session,
+            ApprovalScopeKind::ApproveForTool,
+            MatchKey::Tool("write_file".into()),
+        ),
+        (
+            &session,
+            ApprovalScopeKind::ApproveForTurn,
+            MatchKey::Turn(turn.clone()),
+        ),
+        (
+            &other,
+            ApprovalScopeKind::ApproveForTool,
+            MatchKey::Tool("exec".into()),
+        ),
+    ] {
+        assert!(
+            stores
+                .scopes
+                .record(s, kind, key, ApprovalDecision::Approve)
+        );
+    }
+    let _ = state;
+    async fn ask(stores: &UiProtocolContractStores, params: ApprovalScopesRevokeParams) -> Value {
+        let (ws, mut rx) = ws_connection_for_test(8);
+        super::handle_approval_scopes_revoke(&ws, &stores.scopes, None, "r".into(), params).await;
+        recv_rpc_json(&mut rx).await
+    }
+    let params = |scope: &str, scope_match: &str| ApprovalScopesRevokeParams {
+        session_id: session.clone(),
+        scope: scope.into(),
+        scope_match: scope_match.into(),
+    };
+    // The exact pair from a list: the entry goes, its siblings stay.
+    let done = ask(&stores, params("tool", "exec")).await;
+    assert_eq!(done["result"]["revoked"], true);
+    let remaining = stores.scopes.list_for_session(&session);
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|e| e.scope_match != "exec"));
+    // The other session's identical pair is untouched.
+    assert_eq!(stores.scopes.list_for_session(&other).len(), 1);
+    // The next matching request asks again (no lookup hit on a fresh turn —
+    // the surviving turn entry legitimately resolves only its own turn).
+    let fresh_turn = TurnId(uuid::Uuid::now_v7());
+    assert!(
+        stores
+            .scopes
+            .lookup(&session, "exec", &fresh_turn)
+            .is_none(),
+        "revoked tool still auto-resolves"
+    );
+    // Retry-safe receipt: already gone → revoked: false, not an error.
+    let retry = ask(&stores, params("tool", "exec")).await;
+    assert_eq!(retry["result"]["revoked"], false);
+    // A malformed pair (turn scope, no id) is invalid params, and so is a
+    // once-scope — no entry could ever match it.
+    for pair in [("turn", "exec"), ("request", "*")] {
+        let bad = ask(&stores, params(pair.0, pair.1)).await;
+        assert_eq!(bad["error"]["data"]["kind"], "invalid_params", "{pair:?}");
+    }
+}
