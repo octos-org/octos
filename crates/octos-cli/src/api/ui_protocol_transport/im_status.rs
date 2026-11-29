@@ -130,26 +130,51 @@ impl ImStatusRegistry {
                         _ => ImBotState::Ok,
                     },
                 };
+                // BH3GEI r2: activity timestamps, counters and the error are
+                // BOT-WIDE — a profile-scoped caller must not observe
+                // another profile's traffic through them. Scoped snapshots
+                // expose connectivity (state + own bindings) only.
+                let scoped = profile_id.is_some();
                 ImBotStatus {
                     platform: record.platform.clone(),
                     account_label: record.account_label.clone(),
                     state,
                     bindings,
-                    last_received_at: record.last_received_at,
-                    last_sent_at: record.last_sent_at,
-                    unconfirmed_outbound_count: record.unconfirmed_outbound,
-                    last_error: record.last_error.as_ref().map(|(at, code)| ImStatusError {
-                        at: *at,
-                        code: code.clone(),
-                    }),
+                    last_received_at: if scoped {
+                        None
+                    } else {
+                        record.last_received_at
+                    },
+                    last_sent_at: if scoped { None } else { record.last_sent_at },
+                    unconfirmed_outbound_count: if scoped {
+                        0
+                    } else {
+                        record.unconfirmed_outbound
+                    },
+                    last_error: if scoped {
+                        None
+                    } else {
+                        record.last_error.as_ref().map(|(at, code)| ImStatusError {
+                            at: *at,
+                            code: code.clone(),
+                        })
+                    },
                 }
             })
             .collect()
     }
 }
 
+/// A masked binding target: the raw session identifier never leaves the
+/// server — only its last four characters (BH3GEI r2).
+pub(crate) fn masked_target_label(target: &str) -> String {
+    let chars: Vec<char> = target.chars().collect();
+    let tail: String = chars.iter().skip(chars.len().saturating_sub(4)).collect();
+    format!("…{tail}")
+}
+
 /// `"4821…"` → `"…4821"`: a masked id, never a full account number.
-pub(crate) fn masked_label(id: &ImChannelId) -> String {
+pub(crate) fn masked_label<I: std::fmt::Display>(id: &ImChannelId<I>) -> String {
     let digits = id.bot.to_string();
     let tail = &digits[digits.len().saturating_sub(4)..];
     format!("{}…{tail}", id.platform)
@@ -166,6 +191,20 @@ pub(crate) async fn handle_im_status_get(
     params: ImStatusGetParams,
 ) {
     let method = methods::IM_STATUS_GET;
+    match params.scope.as_deref() {
+        None | Some("global") => {}
+        Some(other) => {
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::invalid_params(format!(
+                    "{method}: unknown scope {other:?} (absent or \"global\")"
+                ))
+                .with_data(json!({ "kind": "invalid_params" })),
+            );
+            return;
+        }
+    }
     if params.scope.as_deref() == Some("global") && connection_profile_id.is_some() {
         let _ = send_rpc_error(
             ws,
@@ -257,6 +296,14 @@ mod tests {
             },
         );
         assert_eq!(registry.snapshot(None)[0].state, ImBotState::Unreachable);
+    }
+
+    // BH3GEI r2: binding targets are masked — the raw session id never leaves.
+    #[test]
+    fn binding_labels_are_masked() {
+        let label = masked_target_label("coding:telegram:chat-alpha");
+        assert_eq!(label, "…lpha");
+        assert!(!label.contains("chat-alpha"));
     }
 
     #[test]

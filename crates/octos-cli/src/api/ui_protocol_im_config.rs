@@ -174,6 +174,21 @@ pub(crate) async fn assemble(
                 if !bots.insert((id.platform.clone(), bot.to_string())) {
                     return Err(refuse(format!("telegram bot {bot} is listed twice")));
                 }
+                // UPCR-2026-R0181A057: the bot exists for `im/status/get` from
+                // its config entry, before any poll succeeded (`connecting`).
+                state.im_status.register(
+                    &id,
+                    super::im_status::masked_label(&id),
+                    bindings
+                        .iter()
+                        .map(|binding| {
+                            (
+                                binding.profile.clone(),
+                                super::im_status::masked_target_label(&binding.session),
+                            )
+                        })
+                        .collect(),
+                );
                 im._owners.push(
                     BotOwner::claim(owners_dir, "telegram", bot, holder, HANDOFF)
                         .map_err(refuse)?,
@@ -227,6 +242,21 @@ pub(crate) async fn assemble(
                     platform: "feishu".into(),
                     bot: app_id.clone(),
                 };
+                // UPCR-2026-R0181A057: the bot exists for `im/status/get` from
+                // its config entry, before any poll succeeded (`connecting`).
+                state.im_status.register(
+                    &id,
+                    super::im_status::masked_label(&id),
+                    bindings
+                        .iter()
+                        .map(|binding| {
+                            (
+                                binding.profile.clone(),
+                                super::im_status::masked_target_label(&binding.session),
+                            )
+                        })
+                        .collect(),
+                );
                 let bindings = bound_chats(state, &id, bindings).await.map_err(refuse)?;
                 let bot = FeishuBot {
                     id,

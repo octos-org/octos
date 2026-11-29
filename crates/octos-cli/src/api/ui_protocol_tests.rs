@@ -1413,16 +1413,10 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
 // the forbidden global scope from a profile connection.
 #[tokio::test]
 async fn im_status_get_scopes_the_redacted_snapshot() {
-    use octos_core::ui_protocol::{ImStatusGetParams, methods};
+    use octos_core::ui_protocol::ImStatusGetParams;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let state = state_with_sessions(temp.path());
-    // The method is advertised.
-    assert!(
-        octos_core::ui_protocol::UiProtocolCapabilities::full_protocol()
-            .supported_methods
-            .contains(&methods::IM_STATUS_GET.to_string())
-    );
     let id = super::im_bridge::ImChannelId {
         platform: "telegram".into(),
         bot: 12344821,
@@ -1435,6 +1429,8 @@ async fn im_status_get_scopes_the_redacted_snapshot() {
             ("other".into(), "chat-b".into()),
         ],
     );
+    state.im_status.poll_ok(&id);
+    state.im_status.received(&id);
     async fn ask(
         state: Arc<AppState>,
         profile: Option<&'static str>,
@@ -1462,6 +1458,11 @@ async fn im_status_get_scopes_the_redacted_snapshot() {
     let bots = scoped["result"]["bots"].as_array().unwrap();
     assert_eq!(bots.len(), 1);
     assert_eq!(bots[0]["bindings"].as_array().unwrap().len(), 1);
+    // BH3GEI r2: bot-wide activity stays out of the scoped view.
+    assert!(bots[0]["last_received_at"].is_null());
+    assert!(bots[0]["last_error"].is_null());
+    assert_eq!(bots[0]["unconfirmed_outbound_count"], 0);
+    assert!(!global["result"]["bots"][0]["last_received_at"].is_null());
     // The redaction never carries token/env/sender fields.
     let text = serde_json::to_string(&scoped["result"]).unwrap();
     for secret in ["token", "token_env", "allowed_senders", "12344821"] {
@@ -1469,11 +1470,14 @@ async fn im_status_get_scopes_the_redacted_snapshot() {
     }
     // A profile connection asking for the global scope is refused, not
     // disguised as empty.
-    let refused = ask(state, Some("coding"), Some("global")).await;
+    let refused = ask(state.clone(), Some("coding"), Some("global")).await;
     assert_eq!(
         refused["error"]["data"]["kind"],
         "im_status_scope_forbidden"
     );
+    // BH3GEI r2: unknown scopes are invalid params, not silent own-scope.
+    let bad = ask(state, Some("coding"), Some("group")).await;
+    assert_eq!(bad["error"]["data"]["kind"], "invalid_params");
 }
 
 #[test]

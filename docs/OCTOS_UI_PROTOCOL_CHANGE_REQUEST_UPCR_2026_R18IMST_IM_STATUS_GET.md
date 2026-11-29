@@ -40,18 +40,23 @@ stand-ins; an unconfigured serve answers `200` with `bots: []`.
     (`auth_failed`, `poll_unreachable`, `rate_limited`, `delivery_unconfirmed`,
     `internal`), translated client-side. Raw API bodies, log lines and
     credentialed URLs are never transmitted.
-  - `bindings[]` — `{ target_label }`: the bound chat's authorized title or
-    a masked id; no raw chat/sender ids.
+  - `bindings[]` — `{ target_label }`: a MASKED binding target (only its
+    last four characters, e.g. `…lpha`); the raw session/chat identifier
+    never leaves the server.
 
 ### Authorization
 
 The snapshot is scoped by the caller, never by client-supplied ids: an
 admin connection gets the global view; a profile-scoped connection gets
-only bots with bindings targeting its profile, with bindings, errors and
-counts filtered server-side. A profile-scoped caller MAY pass
-`scope: "global"`; without admin authority that fails with
-`im_status_scope_forbidden` — an authorization error is never disguised as
-an empty snapshot.
+only bots with bindings targeting its profile. Bot-wide activity fields
+(`last_received_at`, `last_sent_at`, `unconfirmed_outbound_count`,
+`last_error`) are ADMIN-GLOBAL ONLY — the profile-scoped view reports
+connectivity (`state`, own `bindings`) with those fields zeroed, since a
+bot serving several profiles cannot attribute them to one. A
+profile-scoped caller MAY pass `scope: "global"`; without admin authority
+that fails with `im_status_scope_forbidden` — an authorization error is
+never disguised as an empty snapshot. Any `scope` value other than
+`"global"` (or absent) is an `invalid_params` error.
 
 ### Privacy boundary
 
