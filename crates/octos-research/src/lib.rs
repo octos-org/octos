@@ -28,8 +28,30 @@ pub mod extract;
 pub mod filter;
 pub mod item;
 pub mod lang;
-#[cfg(feature = "metasearch")]
+// T-0834 (#3411): the metasearch VM (makepad-stitch) uses the x86_64-only
+// `extern "sysv64"` ABI and does not compile for aarch64-pc-windows-msvc;
+// its deps are absent there (see Cargo.toml). The HTTP fetcher types are
+// makepad-free and live in the top-level [`http`] module so the `browser`
+// feature keeps working on that target; the facade keeps `enabled()`
+// callable so plan/provider code reads "no metasearch on this target"
+// without a cfg at every call site.
+#[cfg(feature = "http")]
+pub mod http;
+#[cfg(all(feature = "metasearch", not(all(windows, target_arch = "aarch64"))))]
 pub mod metasearch;
+#[cfg(all(feature = "metasearch", all(windows, target_arch = "aarch64")))]
+pub mod metasearch {
+    /// The provider id the plan and hit attribution use.
+    pub const PROVIDER_ID: &str = "metasearch";
+
+    /// The metasearch cannot run on Windows ARM64 (makepad-stitch is
+    /// x86_64-only), whatever the environment says.
+    pub fn enabled(_env: impl Fn(&str) -> Option<String>) -> bool {
+        false
+    }
+    #[cfg(feature = "http")]
+    pub use crate::http;
+}
 #[cfg(feature = "fetch")]
 pub mod net;
 pub mod plan;
@@ -39,7 +61,11 @@ pub mod reader;
 pub mod robots;
 pub mod text;
 pub mod throttle;
-#[cfg(all(feature = "metasearch", feature = "extract"))]
+#[cfg(all(
+    feature = "metasearch",
+    feature = "extract",
+    not(all(windows, target_arch = "aarch64"))
+))]
 pub mod toolbox;
 pub mod urls;
 

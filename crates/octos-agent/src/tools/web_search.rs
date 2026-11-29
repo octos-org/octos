@@ -92,6 +92,8 @@ pub struct WebSearchTool {
     config: Option<Arc<super::tool_config::ToolConfigStore>>,
     provider_keys: HashMap<String, String>,
     /// octos metasearch, built on first use (it takes the provider keys).
+    /// Absent on Windows ARM64: makepad-stitch is x86_64-only (T-0834).
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
     metasearch: Arc<std::sync::OnceLock<octos_research::metasearch::Metasearch>>,
     /// Results-page search override; `None` = the environment decides.
     serp_scrape: Option<bool>,
@@ -116,6 +118,7 @@ impl WebSearchTool {
                 .unwrap_or_else(|_| Client::new()),
             config: None,
             provider_keys: HashMap::new(),
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
             metasearch: Arc::default(),
             serp_scrape: None,
         }
@@ -140,6 +143,7 @@ impl WebSearchTool {
 
     /// Use this metasearch instead of the default one (tests, embedders
     /// with their own fetcher or engines).
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
     pub fn with_metasearch(self, metasearch: octos_research::metasearch::Metasearch) -> Self {
         let _ = self.metasearch.set(metasearch);
         self
@@ -147,6 +151,7 @@ impl WebSearchTool {
 
     /// The metasearch, sharing the process-wide rate limits and cache.
     /// Profile provider keys (e.g. `brave`) are passed to keyed engines.
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
     fn metasearch(&self) -> &octos_research::metasearch::Metasearch {
         self.metasearch.get_or_init(|| {
             let keys = self
@@ -1092,6 +1097,7 @@ impl WebSearchTool {
         Ok(body)
     }
 
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
     async fn metasearch_search(
         &self,
         query: &str,
@@ -1172,6 +1178,7 @@ impl WebSearchTool {
         let mut challenges = Vec::new();
         let mut browser_notice = None;
         // The metasearch covers every requested language in one call.
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
         if providers.contains(&octos_research::Provider::Metasearch) {
             let resp = self.metasearch_search(query, count, c, &langs).await;
             for e in &resp.engines {

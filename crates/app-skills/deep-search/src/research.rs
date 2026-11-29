@@ -394,7 +394,14 @@ async fn run_provider(
     let lang_primary = lang.map(octos_research::lang::primary);
     let key = |k: &str| env_nonempty(k).ok_or_else(|| format!("{k} not set"));
     let hits = match p {
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
         Provider::Metasearch => metasearch_round(opts, query, lang, count).await?,
+        // T-0834: the plan never selects it here (enabled() is false), but a
+        // hand-written config could — refuse honestly.
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        Provider::Metasearch => {
+            return Err("the metasearch is unavailable on Windows ARM64".to_string());
+        }
         Provider::Gdelt => {
             gdelt_throttle().wait("api.gdeltproject.org", None).await;
             let url = free::gdelt_request_url(query, lang, since, count as usize, opts.now);
@@ -572,6 +579,7 @@ async fn run_provider(
 
 /// The process-wide metasearch (shares rate limits, cache and engine
 /// health across rounds).
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn metasearch() -> &'static octos_research::metasearch::Metasearch {
     static M: OnceLock<octos_research::metasearch::Metasearch> = OnceLock::new();
     M.get_or_init(|| {
@@ -583,6 +591,7 @@ fn metasearch() -> &'static octos_research::metasearch::Metasearch {
     })
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 /// One metasearch call for `query` in `lang`.
 async fn metasearch_round(
     opts: &Options,

@@ -24,7 +24,10 @@
 //! request. Keys stay in the host: the core attaches them after the script
 //! has built the request.
 
-pub mod http;
+// The fetcher types moved to the crate root (T-0834) so the `browser`
+// feature compiles on Windows ARM64, where the rest of this module is
+// gated out; the `metasearch::http` path is preserved.
+pub use crate::http;
 #[cfg(all(feature = "impersonate", not(windows)))]
 pub mod impersonate;
 pub mod manifest;
