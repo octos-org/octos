@@ -41314,6 +41314,32 @@ async fn run_standalone_turn(
     );
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
+    if session_runtime.chat_root.is_some() {
+        stable_system_prompt.push_str(
+            "\n\nFor a download, honor the requested file format. Use send_file on the finished \
+             artifact and confirm delivery only after it succeeds. If a table request is ambiguous, \
+             provide a file or ask whether the user wants a workbook. A script or inline table \
+             does not fulfill a workbook request. This Chat has no verified PDF renderer. For PDF, \
+             explain the limitation and ask before creating anything in a different format.",
+        );
+        if !session_runtime.permissions.file_access.allows_write() {
+            stable_system_prompt.push_str(
+                " This Chat is read-only. If the request needs a new file, immediately explain \
+                 that generation is unavailable. Keep the current permissions and ask whether \
+                 the user wants an inline result. Do not search for another writer.",
+            );
+        } else if tool_registry.get_tool("create_office_file").is_some() {
+            stable_system_prompt.push_str(
+                " Use create_office_file for native Excel (.xlsx), Word (.docx), and PowerPoint \
+                 (.pptx). Use numeric cells and formula objects for calculated values.",
+            );
+        } else {
+            stable_system_prompt.push_str(
+                " Native Office generation is unavailable in this Chat. Explain this up front \
+                 and ask before offering an alternative. Do not probe for another generator.",
+            );
+        }
+    }
 
     // Only the dedicated steer continuation consumes its sidecar receipt.
     // Keep this bookkeeping out of the stable system prompt/cache prefix.

@@ -656,6 +656,13 @@ impl SessionRuntime {
         // RFC-0 (#1289): the `activate_tools` meta-tool was removed — every
         // enabled tool is emitted every turn, so there is no per-session
         // meta-tool to re-register or wire.
+        if let Some(root) = &chat_root
+            && !super::host_scope::active()
+            && permissions.file_access.allows_write()
+            && tools.origin("write_file") == Some(octos_agent::ToolOrigin::Builtin)
+        {
+            tools.register(super::chat_office::ChatOffice(root.clone()));
+        }
         profile.apply_tool_envelope(&mut tools);
         if super::host_scope::active() {
             // Replace only tools the profile already retained. Their opens

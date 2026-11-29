@@ -74,6 +74,7 @@ pub(crate) const CHAT_TOOLS: &[&str] = &[
     "glob",
     "grep",
     "write_file",
+    "create_office_file",
     "edit_file",
     "diff_edit",
     "apply_patch",
@@ -1139,7 +1140,10 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
 /// Cut a registry down to the compiled-in [`CHAT_TOOLS`]: a plugin or MCP tool
 /// that takes one of their names is dropped too.
 pub(crate) fn confine_chat_tools(tools: &mut octos_agent::ToolRegistry) {
-    tools.retain_builtin(|name| CHAT_TOOLS.contains(&name));
+    let writable = tools.origin("write_file") == Some(octos_agent::ToolOrigin::Builtin);
+    tools.retain_builtin(|name| {
+        CHAT_TOOLS.contains(&name) && (name != "create_office_file" || writable)
+    });
 }
 
 #[cfg(all(test, feature = "api"))]
