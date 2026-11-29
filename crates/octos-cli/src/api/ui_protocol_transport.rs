@@ -34380,8 +34380,7 @@ async fn handle_cron_list(
         .await;
     match result {
         Ok(result) => {
-            // The application result is forwarded field-for-field per
-            // `CronListResult`; the RPC envelope carries success.
+            // The RPC envelope carries success; the result follows CronListResult.
             let jobs = result.jobs;
             let count = result.count;
             let gateway_running = result.gateway_running;
@@ -34397,6 +34396,7 @@ async fn handle_cron_list(
                     "jobs": jobs,
                     "count": count,
                     "gateway_running": gateway_running,
+                    "folder_trigger_supported": result.folder_trigger_supported,
                     "truncated": truncated,
                 }),
             );

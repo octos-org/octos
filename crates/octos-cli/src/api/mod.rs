@@ -18,6 +18,7 @@ mod delivered_media;
 mod events;
 mod events_harness;
 mod file_mutations;
+pub(crate) mod folder_jobs;
 mod frps_plugin;
 pub(crate) mod handlers;
 pub(crate) mod host_managed;

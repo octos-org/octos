@@ -65,6 +65,7 @@ url = { workspace = true }
 sha2 = { workspace = true }
 semver = { workspace = true }
 fs2 = { workspace = true }
+cap-primitives = "4.0.3"
 subtle = { workspace = true, optional = true }
 getrandom = "0.2"
 constant_time_eq = "0.3"
