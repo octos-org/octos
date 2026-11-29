@@ -1641,7 +1641,7 @@ async fn unified_terminal_sink_failure_with_ack_queues_recovery_under_profile() 
 #[tokio::test]
 async fn active_only_steer_never_starts_a_replacement_turn() {
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let (state, _profile) =
+    let (state, _profile, _cleanup) =
         state_with_profile_llm(dir.path(), MAIN_PROFILE_ID, Arc::new(NoopLlm)).await;
     assert!(
         !UiProtocolCapabilities::first_server_slice()
@@ -1789,7 +1789,7 @@ async fn host_scope_denies_an_already_loaded_foreign_profile() {
         return;
     }
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let (mut state, _profile) =
+    let (mut state, _profile, _cleanup) =
         state_with_profile_llm(dir.path(), "allowed", Arc::new(NoopLlm)).await;
     let foreign = make_m11e_profile_with_llm_and_sandbox(
         "foreign",
@@ -2666,7 +2666,8 @@ async fn registry_search_reports_the_core_host_platform_for_reviewed_install() {
 #[tokio::test]
 async fn permission_set_reloads_default_alias_runtime_policy() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, profile) = state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
+    let (state, profile, _cleanup) =
+        state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
     let base = SessionKey::with_profile("alpha", "api", "chat");
     let alias = SessionKey(format!("{}#default", base.0));
     let other = SessionKey(format!("{}#work", base.0));
@@ -2792,7 +2793,8 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
 #[tokio::test]
 async fn permission_set_cancellation_still_invalidates_writable_runtime() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, profile) = state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
+    let (state, profile, _cleanup) =
+        state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
     let base = SessionKey::with_profile("alpha", "api", "cancel-set");
     let mut sessions = octos_bus::SessionManager::open(&profile.data_dir).unwrap();
     sessions.ensure_session_record(&base).await.unwrap();
@@ -3144,8 +3146,11 @@ async fn seed_owed_terminal_goal_task(
 }
 
 struct GoalRowFixture {
-    dir: tempfile::TempDir,
+    // Keep both cleanup handles ahead of TempDir: unregister roots before
+    // the directory disappears (fields drop in declaration order).
+    _cleanup: crate::runtime::chat_workspace::HiddenFixtureCleanup,
     hidden: crate::runtime::chat_workspace::HiddenFixtureGuard,
+    dir: tempfile::TempDir,
     state: Arc<AppState>,
     /// Profile data dir; here also the session runtime's root.
     data_dir: PathBuf,
@@ -3165,7 +3170,8 @@ async fn goal_row_fixture(
         default_agent_orchestrator,
     };
     let (dir, hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let (state, runtime) = state_with_profile_llm(dir.path(), profile_id, Arc::new(NoopLlm)).await;
+    let (state, runtime, _cleanup) =
+        state_with_profile_llm(dir.path(), profile_id, Arc::new(NoopLlm)).await;
     default_agent_orchestrator()
         .set_goal(GoalSetRequest {
             session_id: session.clone(),
@@ -3198,8 +3204,9 @@ async fn goal_row_fixture(
         })
         .unwrap();
     GoalRowFixture {
-        dir,
+        _cleanup,
         hidden,
+        dir,
         state,
         data_dir: runtime.data_dir.clone(),
         goal_id,
@@ -3420,6 +3427,7 @@ async fn should_reconcile_owed_goal_rows_when_standalone_turn_runs() {
     let profile = "goal-ws-standalone";
     let session = SessionKey::with_profile(profile, "api", "standalone");
     let GoalRowFixture {
+        _cleanup,
         dir: _dir,
         hidden: _hidden,
         state,
@@ -3462,6 +3470,7 @@ async fn should_reconcile_owed_goal_rows_when_cached_supervisor_restores() {
     let profile = "goal-ws-cached-restore";
     let session = SessionKey::with_profile(profile, "api", "cached-restore");
     let GoalRowFixture {
+        _cleanup,
         dir: _dir,
         hidden: _hidden,
         state,
