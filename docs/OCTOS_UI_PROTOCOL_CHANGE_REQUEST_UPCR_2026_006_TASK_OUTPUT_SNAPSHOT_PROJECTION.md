@@ -22,6 +22,8 @@ currently supports) or sourced from a live disk-routed stdout/stderr stream
 additive: no existing field, method, notification, enum variant, capability
 flag, or protocol identifier is modified.
 
+A supervised shell snapshot can include the first 4096 bytes of combined stdout and stderr. Reads resolve the owning session’s transcript store, including workspace-scoped and ephemeral stores.
+
 ## Motivation
 
 The M6-M9 harness audit (`docs/OCTOS_HARNESS_AUDIT_M6_M9_2026-04-30.md` § M9

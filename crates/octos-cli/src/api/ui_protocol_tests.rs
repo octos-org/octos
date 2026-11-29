@@ -1456,6 +1456,7 @@ fn unified_terminal_test_task(
         completed_at: Some(now),
         output_files: vec![],
         error: error.map(str::to_owned),
+        shell_output_preview: None,
         final_output: None,
         failed_by_observer: false,
         session_key: Some(session.to_string()),
@@ -3226,17 +3227,10 @@ async fn should_reconcile_and_settle_goal_rows_in_m9_task_output_fixture() {
         state,
         goal_id,
         ledger,
-        ..
+        data_dir,
     } = goal_row_fixture(&session, profile, "cover M9 restore").await;
-    let session_data_dir = state.sessions.as_ref().unwrap().lock().await.data_dir();
-    let restored_id = seed_owed_terminal_goal_task(
-        &session_data_dir,
-        &session,
-        &ledger,
-        &goal_id,
-        "m9-existing",
-    )
-    .await;
+    let restored_id =
+        seed_owed_terminal_goal_task(&data_dir, &session, &ledger, &goal_id, "m9-existing").await;
 
     let (ws, _rx) = ws_connection_for_test(32);
     let ui_ledger = Arc::new(UiProtocolLedger::new(32));

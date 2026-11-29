@@ -3053,7 +3053,7 @@ pub async fn delete_session(
                 "failed to remove deleted session's session_ref registry rows");
         }
         super::ui_protocol_transport::restore_session_chat_folder(&state, &key);
-        let Some(sessions) = super::ui_protocol_transport::resolve_sessions_for_delete(
+        let Some(sessions) = super::ui_protocol_transport::resolve_session_transcript_manager(
             &state,
             None,
             routed_profile_id.as_deref(),

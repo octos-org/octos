@@ -37,9 +37,9 @@ pub(crate) async fn resolve_sessions_for_lookup(
     .flatten()
 }
 
-/// Delete needs only the authoritative transcript manager, never an executable
+/// Task output and deletion need the authoritative transcript manager, never an executable
 /// runtime. A corrupt permission record must not make the session undeletable.
-pub(crate) async fn resolve_sessions_for_delete(
+pub(crate) async fn resolve_session_transcript_manager(
     state: &Arc<AppState>,
     connection_profile_id: Option<&str>,
     routed_profile_id: Option<&str>,
