@@ -367,8 +367,7 @@ fn read_references<F: Fn(&UiProtocolLedgerEvent) -> bool>(
 mod tests {
     use super::*;
 
-    // BH3GEI r2: the outcome lane strips the bulky preview so a tool-heavy
-    // session cannot blow the 8 MiB reference cap it never charged before.
+    // BH3GEI r2: the strip keeps the 8 MiB reference cap honest.
     #[test]
     fn outcome_only_rows_drop_their_output_preview() {
         let event = UiProtocolLedgerEvent::Notification(UiNotification::ToolCompleted(
