@@ -1462,3 +1462,89 @@ pub(crate) fn stub_tool_call(id: &str, name: &str, arguments: Value) -> octos_co
         metadata: None,
     }
 }
+
+// ---- T-0752: shared ledger-event constructors for hydrate tests ----
+
+/// A v2 projection envelope for `thread`/`turn` carrying `payload`.
+pub(crate) fn envelope_v2(
+    session: &SessionKey,
+    thread: &str,
+    turn: &octos_core::ui_protocol::TurnId,
+    payload: octos_core::ui_protocol::PayloadV2,
+) -> octos_core::ui_protocol::UiNotification {
+    use octos_core::ui_protocol::{EnvelopeV2, EnvelopeV2Notification, UiNotification};
+    UiNotification::EnvelopeV2(EnvelopeV2Notification {
+        session_id: session.clone(),
+        topic: None,
+        envelope: EnvelopeV2 {
+            thread_id: thread.to_owned(),
+            seq: 0,
+            cursor: None,
+            turn_id: turn.0.to_string(),
+            client_message_id: None,
+            payload,
+        },
+    })
+}
+
+/// A tool-start envelope for `call`.
+pub(crate) fn tool_start_envelope(
+    session: &SessionKey,
+    thread: &str,
+    turn: &octos_core::ui_protocol::TurnId,
+    call: &str,
+) -> octos_core::ui_protocol::UiNotification {
+    envelope_v2(
+        session,
+        thread,
+        turn,
+        octos_core::ui_protocol::PayloadV2::ToolStart {
+            tool_call_id: call.into(),
+            name: "write_file".into(),
+            arguments_preview: None,
+            write_path: None,
+        },
+    )
+}
+
+/// A progress notification carrying a file mutation for `call`.
+pub(crate) fn file_mutation_progress(
+    session: &SessionKey,
+    turn: &octos_core::ui_protocol::TurnId,
+    call: &str,
+    path: &str,
+) -> octos_core::ui_protocol::UiNotification {
+    use octos_core::ui_protocol::{
+        UiFileMutationNotice, UiNotification, UiProgressEvent, UiProgressMetadata,
+    };
+    UiNotification::ProgressUpdated(UiProgressEvent::new(
+        session.clone(),
+        Some(turn.clone()),
+        UiProgressMetadata {
+            file_mutation: Some(UiFileMutationNotice {
+                tool_call_id: Some(call.into()),
+                ..UiFileMutationNotice::new(path, "write")
+            }),
+            ..UiProgressMetadata::new("file")
+        },
+    ))
+}
+
+/// A turn-completed notification.
+pub(crate) fn turn_completed(
+    session: &SessionKey,
+    turn: octos_core::ui_protocol::TurnId,
+) -> octos_core::ui_protocol::UiNotification {
+    octos_core::ui_protocol::UiNotification::TurnCompleted(
+        octos_core::ui_protocol::TurnCompletedEvent {
+            session_id: session.clone(),
+            topic: None,
+            turn_id: turn,
+            cursor: None,
+            tokens_in: None,
+            tokens_out: None,
+            session_result: None,
+            token_usage: None,
+        },
+    )
+}
