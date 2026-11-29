@@ -2172,10 +2172,13 @@ jobs:
             check-darwin e2e-changes security deliverable-sandbox; do
             result=$(echo "$RESULTS" | jq -r --arg job "$job" '.[$job].result')
             skippable=false
+            # A bash case runs only its first matching clause, so each job
+            # appears in one pattern and carries all its skip reasons there.
             case "$job" in
-              test-octos-cli|check-matrix|check-darwin) [ "$research_only" = true ] && skippable=true ;;
+              test-octos-cli|check-matrix) [ "$research_only" = true ] && skippable=true ;;
+              check-darwin) { [ "$research_only" = true ] || [ "$macos_relevant" = false ]; } && skippable=true ;;
               check-windows) [ "$windows_neutral" = true ] && skippable=true ;;
-              check-darwin|security) [ "$macos_relevant" = false ] && skippable=true ;;
+              security) [ "$macos_relevant" = false ] && skippable=true ;;
             esac
             if [ "$result" = skipped ] && [ "$full_ci" = false ]; then
               case "$job" in

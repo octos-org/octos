@@ -71,6 +71,9 @@ MACOS_RELEVANT = (
 )
 MACOS_NAME_MARKERS = ("macos", "darwin", "apple", "sandbox", "confinement")
 MACOS_CFG_MARKERS = ('"macos"', '"apple"', "darwin")
+# `cfg(all(unix, not(target_os = "linux")))` compiles on macOS and never on
+# the Linux runners, so it is macOS code without naming macOS.
+MACOS_CFG_NOT_LINUX = re.compile(r'not\(\s*target_os\s*=\s*"linux"\s*\)')
 
 
 def is_macos_relevant(repo: Path, path: str, deleted: set[str]) -> bool:
@@ -88,13 +91,16 @@ def is_macos_relevant(repo: Path, path: str, deleted: set[str]) -> bool:
         return True
     if is_doc(path):
         return False
-    if path.endswith(".rs") and path not in deleted:
+    if path.endswith(".rs"):
         source = repo / path
-        if source.is_file():
-            text = source.read_text(errors="replace")
-            if "cfg(" in text and any(marker in text for marker in MACOS_CFG_MARKERS):
-                return True
-        return False
+        # A deleted or unreadable file cannot be scanned: fail closed.
+        if path in deleted or not source.is_file():
+            return True
+        text = source.read_text(errors="replace")
+        return "cfg(" in text and (
+            any(marker in text for marker in MACOS_CFG_MARKERS)
+            or MACOS_CFG_NOT_LINUX.search(text) is not None
+        )
     if path.startswith(("dashboard/", "swarm-app/")):
         return False
     if path.startswith("crates/"):

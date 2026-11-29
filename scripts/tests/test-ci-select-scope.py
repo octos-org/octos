@@ -54,9 +54,9 @@ class SelectCiScopeTests(unittest.TestCase):
         return json.loads(self.out.read_text())
 
     def test_pr_macos_gate_skips_platform_neutral_full_ci_paths(self) -> None:
-        # T-0808: serve.rs and doctor.rs still force the full Linux matrix,
-        # but on a PR they no longer occupy hosted macOS.
-        for path in ("crates/octos-cli/src/commands/serve.rs", "crates/octos-cli/src/commands/doctor.rs"):
+        # T-0808: doctor.rs and session_actor.rs still force the full Linux
+        # matrix, but on a PR they no longer occupy hosted macOS.
+        for path in ("crates/octos-cli/src/commands/doctor.rs", "crates/octos-cli/src/session_actor.rs"):
             with self.subTest(path=path):
                 selected = self.select(path)
                 self.assertTrue(selected["full_ci"], f"{path} must stay full-ci")
@@ -75,6 +75,9 @@ class SelectCiScopeTests(unittest.TestCase):
             # Platform cfg content outside any trigger directory: the content
             # scan, not a path rule, must flag this for macOS.
             "crates/octos-llm/src/vision.rs",
+            # `cfg(all(unix, not(target_os = "linux")))`: macOS-only code
+            # that never names macOS.
+            "crates/octos-cli/src/commands/serve.rs",
         ):
             with self.subTest(path=path):
                 selected = self.select(path)
@@ -84,6 +87,11 @@ class SelectCiScopeTests(unittest.TestCase):
         selected = self.select("weird-root-asset.xyz")
         self.assertTrue(selected["full_ci"])
         self.assertTrue(selected["macos_relevant"])
+
+    def test_pr_macos_gate_fails_closed_on_deleted_rust(self) -> None:
+        # A deleted file cannot be scanned for macOS cfg content.
+        path = "crates/octos-cli/src/commands/doctor.rs"
+        self.assertTrue(self.select(path, deleted=(path,))["macos_relevant"])
 
     def test_pr_macos_gate_skips_docs_web_and_plain_rust(self) -> None:
         for path in ("docs/ARCHITECTURE.md", "dashboard/src/App.tsx", "crates/octos-cli/src/commands/chat.rs"):
@@ -97,7 +105,7 @@ class SelectCiScopeTests(unittest.TestCase):
 
     def test_macos_relevance_only_mode_needs_no_inventory(self) -> None:
         command = ["python3", str(SCRIPT), "--repo", str(REPO), "--macos-relevance-only",
-                   "--files", "crates/octos-cli/src/commands/serve.rs", "--out", str(self.out)]
+                   "--files", "crates/octos-cli/src/commands/doctor.rs", "--out", str(self.out)]
         result = subprocess.run(command, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(json.loads(self.out.read_text())["macos_relevant"])

@@ -7,6 +7,8 @@ import re
 import unittest
 from pathlib import Path
 
+import yaml
+
 REPO = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
     "ci_main_merge_proof", REPO / "scripts" / "ci-main-merge-proof.py"
@@ -308,14 +310,37 @@ class MainMergeProofTests(unittest.TestCase):
                 self.assertIn("github.event_name != 'pull_request'", section)
         required = workflow_job("ci-required")
         self.assertIn("macos_relevant=$(echo \"$RESULTS\" | jq -r '.scope.outputs.macos_relevant')", required)
-        self.assertIn('check-darwin|security) [ "$macos_relevant" = false ] && skippable=true ;;', required)
+        # bash runs only the first matching case clause: a job listed twice
+        # silently loses its second skip reason.
+        clauses = re.findall(r"^\s+([a-z0-9|-]+)\) (.+;;)$", required.split('case "$job" in', 1)[1].split("esac", 1)[0], re.MULTILINE)
+        owners = [job for pattern, _ in clauses for job in pattern.split("|")]
+        self.assertEqual(len(owners), len(set(owners)), owners)
+        rules = {job: rule for pattern, rule in clauses for job in pattern.split("|")}
+        self.assertIn('[ "$research_only" = true ]', rules["check-darwin"])
+        self.assertIn('[ "$macos_relevant" = false ]', rules["check-darwin"])
+        self.assertIn('[ "$macos_relevant" = false ]', rules["security"])
 
     def test_confinement_macos_leg_follows_same_verdict(self):
-        text = (REPO / ".github" / "workflows" / "host-managed-sandbox.yml").read_text()
-        self.assertIn("macOS relevance gate", text)
-        self.assertIn("--macos-relevance-only", text)
-        self.assertIn("needs.changes.outputs.macos_relevant == 'true'", text)
-        self.assertIn("matrix.os != 'macos-15'", text)
+        workflow = yaml.safe_load((REPO / ".github" / "workflows" / "host-managed-sandbox.yml").read_text())
+        changes, confinement = workflow["jobs"]["changes"], workflow["jobs"]["confinement"]
+        # The gate runs on every event, so push and workflow_dispatch never
+        # inherit a skipped dependency, and only shapes the matrix.
+        self.assertNotIn("if", changes)
+        gate = "\n".join(step.get("run", "") for step in changes["steps"])
+        self.assertIn("--macos-relevance-only", gate)
+        self.assertIn('if [ "$relevant" = false ]', gate)
+        self.assertIn('os=["ubuntu-24.04","macos-15"]', gate)
+        self.assertEqual(confinement["needs"], "changes")
+        self.assertNotIn("if", confinement)
+        self.assertEqual(confinement["strategy"]["matrix"]["os"], "${{ fromJSON(needs.changes.outputs.os) }}")
+
+    def test_no_job_level_if_reads_matrix(self):
+        # `matrix` is not available in jobs.<id>.if; GitHub rejects the whole
+        # file and the run shows up only as a "workflow file issue".
+        for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+            for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertNotIn("matrix.", str(job.get("if", "")))
 
     def test_agent_targets_fail_closed_without_hashfile_guards(self):
         security = workflow_job("security")
