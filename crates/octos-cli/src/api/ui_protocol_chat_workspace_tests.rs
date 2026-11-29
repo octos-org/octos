@@ -205,8 +205,16 @@ async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() 
     );
     assert_eq!(set(full, None).await, Err(json!("runtime_unavailable")));
     assert!(writable_runtime(&profile, &b, &elsewhere).await.is_err());
+    // BH3GEI r4: a legacy store planted for the broken folder still goes —
+    // the sweep derives the path from the record, never the symlink target.
+    let snap_broken = profile
+        .data_dir
+        .join("snapshots")
+        .join(octos_agent::snapshot::workspace_hash(&root_b));
+    std::fs::create_dir_all(&snap_broken).unwrap();
     assert!(delete(&b).await.is_success() && gone(&b));
     assert!(elsewhere.is_dir() && !root_b.exists());
+    assert!(!snap_broken.exists(), "broken-folder store survived");
 }
 
 /// TEST-DIET category 3: a chat's tools refuse `../`, absolute paths and
