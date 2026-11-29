@@ -290,6 +290,33 @@ class MainMergeProofTests(unittest.TestCase):
         self.assertNotIn("main_dedup", workflow_job("check-arm"))
 
 
+    def test_pr_macos_jobs_follow_scope_verdict(self):
+        # T-0808: hosted macOS is the team's bottleneck, so on pull_request
+        # the macOS jobs honour scope's macos_relevant verdict while
+        # merge_group/main/Nightly keep running them. Assert the gate on
+        # every macOS job and in the required aggregator.
+        scope = workflow_job("scope")
+        self.assertIn("macos_relevant: ${{ steps.scope.outputs.macos_relevant }}", scope)
+        self.assertIn("macos_relevant=$(jq -r '.macos_relevant'", scope)
+        # Outside pull_request the verdict is forced true, so merge_group
+        # and main runs keep macOS unconditionally.
+        self.assertIn('if [ "${{ github.event_name }}" != "pull_request" ]; then', scope)
+        for name in ("check-darwin", "security", "e2e-tool-regression"):
+            with self.subTest(job=name):
+                section = workflow_job(name)
+                self.assertIn("needs.scope.outputs.macos_relevant == 'true'", section)
+                self.assertIn("github.event_name != 'pull_request'", section)
+        required = workflow_job("ci-required")
+        self.assertIn("macos_relevant=$(echo \"$RESULTS\" | jq -r '.scope.outputs.macos_relevant')", required)
+        self.assertIn('check-darwin|security) [ "$macos_relevant" = false ] && skippable=true ;;', required)
+
+    def test_confinement_macos_leg_follows_same_verdict(self):
+        text = (REPO / ".github" / "workflows" / "host-managed-sandbox.yml").read_text()
+        self.assertIn("macOS relevance gate", text)
+        self.assertIn("--macos-relevance-only", text)
+        self.assertIn("needs.changes.outputs.macos_relevant == 'true'", text)
+        self.assertIn("matrix.os != 'macos-15'", text)
+
     def test_agent_targets_fail_closed_without_hashfile_guards(self):
         security = workflow_job("security")
         self.assertNotIn("hashFiles('crates/octos-agent/tests/security_sandbox.rs')", security)
