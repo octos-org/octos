@@ -813,9 +813,9 @@ struct PersistedTaskRecord {
     task: BackgroundTask,
 }
 
-// Wall-clock order remains authoritative across supervisors. On an exact
-// tie, accept only lifecycle progress supported by the live transition rules.
-fn task_snapshot_advances(candidate: &BackgroundTask, existing: &BackgroundTask) -> bool {
+/// Compare snapshots from supervisors that can concurrently append to one task ledger.
+/// On a timestamp tie, accept only lifecycle progress supported by the live transition rules.
+pub fn task_snapshot_advances(candidate: &BackgroundTask, existing: &BackgroundTask) -> bool {
     match candidate.updated_at.cmp(&existing.updated_at) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
@@ -3218,6 +3218,7 @@ impl TaskSupervisor {
                 return;
             }
             task.shell_output_preview = Some(String::from_utf8_lossy(bytes).into_owned());
+            task.updated_at = Utc::now();
             task.clone()
         };
         self.persist_snapshot(&snapshot);

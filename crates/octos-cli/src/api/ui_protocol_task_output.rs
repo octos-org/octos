@@ -99,7 +99,11 @@ fn read_latest_task_snapshot(
         {
             continue;
         }
-        latest = Some(record.task);
+        if latest.as_ref().is_none_or(|existing| {
+            octos_agent::task_supervisor::task_snapshot_advances(&record.task, existing)
+        }) {
+            latest = Some(record.task);
+        }
     }
     Ok(latest)
 }
