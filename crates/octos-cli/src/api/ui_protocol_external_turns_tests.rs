@@ -464,6 +464,10 @@ async fn the_entry_answers_and_stops_only_its_own_turns_and_records_no_scope() {
 /// call, so the triage can see the FINAL context a queued turn got.
 struct ContextCapture {
     calls: StdMutex<Vec<Vec<(String, String)>>>,
+    /// Set once a "hold" prompt has ENTERED the provider call — lets the
+    /// test interrupt mid-inference instead of racing cancellation against
+    //  admission (alan0x r4).
+    hold_entered: tokio::sync::watch::Sender<bool>,
 }
 
 #[async_trait::async_trait]
@@ -485,6 +489,7 @@ impl octos_llm::LlmProvider for ContextCapture {
             .map(|m| m.content.clone())
             .unwrap_or_default();
         if prompt.contains("hold") {
+            let _ = self.hold_entered.send(true);
             tokio::time::sleep(Duration::from_secs(600)).await;
         }
         Ok(stub_reply(Some(&format!("reply: {prompt}")), Vec::new()))
@@ -503,8 +508,10 @@ impl octos_llm::LlmProvider for ContextCapture {
 #[tokio::test]
 async fn a_queued_turn_after_interrupt_gets_history_plus_its_own_text() {
     let dir = tempfile::tempdir().unwrap();
+    let (hold_tx, mut hold_rx) = tokio::sync::watch::channel(false);
     let llm = Arc::new(ContextCapture {
         calls: StdMutex::default(),
+        hold_entered: hold_tx,
     });
     let (state, _) = state_with_profile_llm(dir.path(), CHAT_PROFILE, llm.clone()).await;
     let ledger = event_ledger(&state).await;
@@ -532,6 +539,13 @@ async fn a_queued_turn_after_interrupt_gets_history_plus_its_own_text() {
     fx.entry
         .start(&chat, old_turn.clone(), "hold 逐条编号写出三百条键盘建议")
         .await
+        .unwrap();
+    // alan0x r4: `start` returns at admission — wait for the provider call
+    // to actually begin, so the interrupt exercises mid-inference
+    // cancellation instead of pre-inference abort.
+    tokio::time::timeout(Duration::from_secs(5), hold_rx.wait_for(|entered| *entered))
+        .await
+        .expect("the held turn reached the provider")
         .unwrap();
     fx.entry.interrupt(&chat, old_turn.clone()).await.unwrap();
     assert_eq!(fx.ended(&chat, &old_turn).await, TurnRecord::Interrupted);
