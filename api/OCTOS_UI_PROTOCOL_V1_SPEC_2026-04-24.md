@@ -570,6 +570,7 @@ Session, turn, and approval core:
 - `thread/graph/get` (gate `state.thread_graph.v1`, accepted `UPCR-2026-010`)
 - `approval/respond`
 - `approval/scopes/list` (approval-scope discovery; first-server slice)
+- `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0: per-entry revocation of a remembered approval scope; first-server slice)
 - `user_question/respond` (gate `user_question.v1`, proposed `UPCR-2026-023`)
 - `permission/profile/list`, `permission/profile/set`
   (accepted `UPCR-2026-018`)

@@ -1231,6 +1231,9 @@ pub mod methods {
     pub const TURN_INTERRUPT: &str = "turn/interrupt";
     pub const APPROVAL_RESPOND: &str = "approval/respond";
     pub const APPROVAL_SCOPES_LIST: &str = "approval/scopes/list";
+    /// UPCR-2026-R3F8ED0A0: revoke one remembered approval scope entry for
+    /// the current session by `(scope, scope_match)`.
+    pub const APPROVAL_SCOPES_REVOKE: &str = "approval/scopes/revoke";
     /// UPCR-2026-023 `user_question/respond` — answer a structured
     /// `user_question/requested` event. Gated by `user_question.v1`.
     pub const USER_QUESTION_RESPOND: &str = "user_question/respond";
@@ -1625,6 +1628,7 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::TURN_INTERRUPT,
     methods::APPROVAL_RESPOND,
     methods::APPROVAL_SCOPES_LIST,
+    methods::APPROVAL_SCOPES_REVOKE,
     methods::SESSION_BTW,
     methods::SESSION_APPEND_MESSAGE,
     methods::USER_QUESTION_RESPOND,
@@ -1777,6 +1781,7 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::TURN_INTERRUPT,
     methods::APPROVAL_RESPOND,
     methods::APPROVAL_SCOPES_LIST,
+    methods::APPROVAL_SCOPES_REVOKE,
     methods::SESSION_BTW,
     methods::SESSION_APPEND_MESSAGE,
     methods::USER_QUESTION_RESPOND,
@@ -2243,6 +2248,7 @@ pub enum UiResultKind {
     TurnInterrupt,
     ApprovalRespond,
     ApprovalScopesList,
+    ApprovalScopesRevoke,
     PermissionProfileList,
     PermissionProfileSet,
     DiffPreviewGet,
@@ -2272,6 +2278,7 @@ pub fn first_server_result_kind_for_method(method: &str) -> Option<UiResultKind>
         methods::TURN_INTERRUPT => Some(UiResultKind::TurnInterrupt),
         methods::APPROVAL_RESPOND => Some(UiResultKind::ApprovalRespond),
         methods::APPROVAL_SCOPES_LIST => Some(UiResultKind::ApprovalScopesList),
+        methods::APPROVAL_SCOPES_REVOKE => Some(UiResultKind::ApprovalScopesRevoke),
         methods::PERMISSION_PROFILE_LIST => Some(UiResultKind::PermissionProfileList),
         methods::PERMISSION_PROFILE_SET => Some(UiResultKind::PermissionProfileSet),
         methods::DIFF_PREVIEW_GET => Some(UiResultKind::DiffPreviewGet),
@@ -2722,6 +2729,25 @@ pub struct ApprovalScopeEntry {
     /// Bound `turn_id` for `turn`-scoped entries; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
+}
+
+/// `approval/scopes/revoke` params (UPCR-2026-R3F8ED0A0): the session and
+/// the exact `(scope, scope_match)` pair `approval/scopes/list` returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalScopesRevokeParams {
+    pub session_id: SessionKey,
+    /// The entry's scope (`turn` / `session` / `tool` or an accepted alias).
+    pub scope: String,
+    /// The entry's match key as listed (`*`, a turn id, or a tool name).
+    pub scope_match: String,
+}
+
+/// `approval/scopes/revoke` result: `revoked` is `false` when no matching
+/// entry existed (already revoked or never recorded) — a receipt, not an
+/// error, so retries are safe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalScopesRevokeResult {
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5167,6 +5193,7 @@ pub enum UiCommand {
     TurnInterrupt(TurnInterruptParams),
     ApprovalRespond(ApprovalRespondParams),
     ApprovalScopesList(ApprovalScopesListParams),
+    ApprovalScopesRevoke(ApprovalScopesRevokeParams),
     UserQuestionRespond(UserQuestionRespondParams),
     PermissionProfileList(PermissionProfileListParams),
     PermissionProfileSet(PermissionProfileSetParams),
@@ -5242,6 +5269,7 @@ impl UiCommand {
             Self::TurnInterrupt(_) => methods::TURN_INTERRUPT,
             Self::ApprovalRespond(_) => methods::APPROVAL_RESPOND,
             Self::ApprovalScopesList(_) => methods::APPROVAL_SCOPES_LIST,
+            Self::ApprovalScopesRevoke(_) => methods::APPROVAL_SCOPES_REVOKE,
             Self::UserQuestionRespond(_) => methods::USER_QUESTION_RESPOND,
             Self::PermissionProfileList(_) => methods::PERMISSION_PROFILE_LIST,
             Self::PermissionProfileSet(_) => methods::PERMISSION_PROFILE_SET,
@@ -5317,6 +5345,7 @@ impl UiCommand {
             Self::TurnInterrupt(params) => serde_json::to_value(params),
             Self::ApprovalRespond(params) => serde_json::to_value(params),
             Self::ApprovalScopesList(params) => serde_json::to_value(params),
+            Self::ApprovalScopesRevoke(params) => serde_json::to_value(params),
             Self::UserQuestionRespond(params) => serde_json::to_value(params),
             Self::PermissionProfileList(params) => serde_json::to_value(params),
             Self::PermissionProfileSet(params) => serde_json::to_value(params),
@@ -5413,6 +5442,9 @@ impl UiCommand {
             methods::APPROVAL_RESPOND => Ok(Self::ApprovalRespond(decode_params(method, params)?)),
             methods::APPROVAL_SCOPES_LIST => {
                 Ok(Self::ApprovalScopesList(decode_params(method, params)?))
+            }
+            methods::APPROVAL_SCOPES_REVOKE => {
+                Ok(Self::ApprovalScopesRevoke(decode_params(method, params)?))
             }
             methods::USER_QUESTION_RESPOND => {
                 Ok(Self::UserQuestionRespond(decode_params(method, params)?))
@@ -5841,6 +5873,7 @@ pub enum UiRpcResult {
     TurnInterrupt(TurnInterruptResult),
     ApprovalRespond(ApprovalRespondResult),
     ApprovalScopesList(ApprovalScopesListResult),
+    ApprovalScopesRevoke(ApprovalScopesRevokeResult),
     PermissionProfileList(PermissionProfileListResult),
     PermissionProfileSet(PermissionProfileSetResult),
     DiffPreviewGet(DiffPreviewGetResult),
@@ -5870,6 +5903,7 @@ impl UiRpcResult {
             Self::TurnInterrupt(_) => UiResultKind::TurnInterrupt,
             Self::ApprovalRespond(_) => UiResultKind::ApprovalRespond,
             Self::ApprovalScopesList(_) => UiResultKind::ApprovalScopesList,
+            Self::ApprovalScopesRevoke(_) => UiResultKind::ApprovalScopesRevoke,
             Self::PermissionProfileList(_) => UiResultKind::PermissionProfileList,
             Self::PermissionProfileSet(_) => UiResultKind::PermissionProfileSet,
             Self::DiffPreviewGet(_) => UiResultKind::DiffPreviewGet,
@@ -5901,6 +5935,7 @@ impl UiRpcResult {
             Self::TurnInterrupt(_) => Some(methods::TURN_INTERRUPT),
             Self::ApprovalRespond(_) => Some(methods::APPROVAL_RESPOND),
             Self::ApprovalScopesList(_) => Some(methods::APPROVAL_SCOPES_LIST),
+            Self::ApprovalScopesRevoke(_) => Some(methods::APPROVAL_SCOPES_REVOKE),
             Self::PermissionProfileList(_) => Some(methods::PERMISSION_PROFILE_LIST),
             Self::PermissionProfileSet(_) => Some(methods::PERMISSION_PROFILE_SET),
             Self::DiffPreviewGet(_) => Some(methods::DIFF_PREVIEW_GET),
@@ -5932,6 +5967,7 @@ impl UiRpcResult {
             Self::TurnInterrupt(result) => serde_json::to_value(result),
             Self::ApprovalRespond(result) => serde_json::to_value(result),
             Self::ApprovalScopesList(result) => serde_json::to_value(result),
+            Self::ApprovalScopesRevoke(result) => serde_json::to_value(result),
             Self::PermissionProfileList(result) => serde_json::to_value(result),
             Self::PermissionProfileSet(result) => serde_json::to_value(result),
             Self::DiffPreviewGet(result) => serde_json::to_value(result),
@@ -5981,6 +6017,9 @@ impl UiRpcResult {
             methods::APPROVAL_RESPOND => Ok(Self::ApprovalRespond(decode_result(method, result)?)),
             methods::APPROVAL_SCOPES_LIST => {
                 Ok(Self::ApprovalScopesList(decode_result(method, result)?))
+            }
+            methods::APPROVAL_SCOPES_REVOKE => {
+                Ok(Self::ApprovalScopesRevoke(decode_result(method, result)?))
             }
             methods::PERMISSION_PROFILE_LIST => {
                 Ok(Self::PermissionProfileList(decode_result(method, result)?))

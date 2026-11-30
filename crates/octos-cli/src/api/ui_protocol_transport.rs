@@ -169,7 +169,7 @@ use super::ws_slash;
 use crate::contracts::approvals::PendingApprovalStore;
 use crate::contracts::diff::PendingDiffPreviewStore;
 use crate::contracts::questions::PendingQuestionStore;
-use crate::contracts::scope::ScopePolicy;
+use crate::contracts::scope::{MatchKey, ScopePolicy};
 use crate::contracts::voice_admission::VoiceAdmissionClaim;
 use crate::contracts::{UiProtocolContractStores, contract_stores};
 // Phase 3 (goal-in-chat): the peer staging / addressing / parked-prompt layer
@@ -8426,6 +8426,16 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
+            UiCommand::ApprovalScopesRevoke(params) => {
+                handle_approval_scopes_revoke(
+                    &ws,
+                    &contracts.scopes,
+                    connection_profile_id,
+                    id,
+                    params,
+                )
+                .await;
+            }
             UiCommand::UserQuestionRespond(params) => {
                 handle_user_question_respond(
                     &ws,
@@ -9581,6 +9591,16 @@ where
                 }
                 UiCommand::ApprovalScopesList(params) => {
                     handle_approval_scopes_list(
+                        &ws,
+                        &contracts.scopes,
+                        connection_profile_id_owned.as_deref(),
+                        id,
+                        params,
+                    )
+                    .await;
+                }
+                UiCommand::ApprovalScopesRevoke(params) => {
+                    handle_approval_scopes_revoke(
                         &ws,
                         &contracts.scopes,
                         connection_profile_id_owned.as_deref(),
@@ -23088,6 +23108,7 @@ fn validate_session_ingress_command_scope(
         UiCommand::ApprovalRespond(params) => params.session_id.clone(),
         UiCommand::UserQuestionRespond(params) => params.session_id.clone(),
         UiCommand::ApprovalScopesList(params) => params.session_id.clone(),
+        UiCommand::ApprovalScopesRevoke(params) => params.session_id.clone(),
         UiCommand::PermissionProfileList(params) => params.session_id.clone(),
         UiCommand::PermissionProfileSet(params) => params.session_id.clone(),
         UiCommand::DiffPreviewGet(params) => params.session_id.clone(),
@@ -30026,6 +30047,54 @@ async fn handle_approval_scopes_list(
                 Some(id),
                 RpcError::internal_error(format!(
                     "failed to serialize approval/scopes/list result: {error}"
+                )),
+            );
+        }
+    }
+}
+
+/// `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0): remove one remembered
+/// scope entry for the caller's session. Same ownership validation as the
+/// list; a malformed `(scope, scope_match)` pair is invalid params, an
+/// absent entry is an honest `revoked: false` receipt, and a revoked
+/// `tool`/`session` entry makes the next matching request ask again.
+async fn handle_approval_scopes_revoke(
+    ws: &WsConnection,
+    scopes: &ScopePolicy,
+    connection_profile_id: Option<&str>,
+    id: String,
+    params: octos_core::ui_protocol::ApprovalScopesRevokeParams,
+) {
+    if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
+        send_scope_error(ws, id, error);
+        return;
+    }
+    let kind = ApprovalScopeKind::from_scope_str(&params.scope);
+    let Some(match_key) = MatchKey::from_wire_parts(kind, &params.scope_match) else {
+        let _ = send_rpc_error(
+            ws,
+            Some(id),
+            RpcError::invalid_params(format!(
+                "approval/scopes/revoke: no entry can match scope {:?} with match {:?}",
+                params.scope, params.scope_match
+            ))
+            .with_data(json!({ "kind": "invalid_params" })),
+        );
+        return;
+    };
+    let result = octos_core::ui_protocol::ApprovalScopesRevokeResult {
+        revoked: scopes.revoke(&params.session_id, kind, &match_key),
+    };
+    match serde_json::to_value(result) {
+        Ok(result) => {
+            let _ = send_rpc_result(ws, id, result);
+        }
+        Err(error) => {
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::internal_error(format!(
+                    "failed to serialize approval/scopes/revoke result: {error}"
                 )),
             );
         }
