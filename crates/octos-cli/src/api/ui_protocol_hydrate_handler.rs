@@ -147,7 +147,7 @@ async fn handle_session_hydrate(
         None
     };
 
-    let (mut replayed_projection_envelopes, projection_thread_sequences) =
+    let (mut replayed_projection_envelopes, mut projection_thread_sequences) =
         if features.projection_envelope_v2 && include_set.messages {
             let projected = replayed
                 .iter()
@@ -376,6 +376,17 @@ async fn handle_session_hydrate(
     }
     if let Some(envelopes) = replayed_projection_envelopes.as_mut() {
         envelopes.retain(envelope_survives);
+    }
+    // alan0x r5: the resume checkpoints must follow the same trim — a
+    // checkpoint for a thread whose projection was dropped would resume a
+    // client onto a rolled-back stream.
+    if let Some(sequences) = projection_thread_sequences.as_mut() {
+        sequences.retain(|thread_id, _| {
+            surviving_thread_ids.contains(thread_id.as_str())
+                || thread_id
+                    .split_once(":background:")
+                    .is_some_and(|(parent, _)| surviving_thread_ids.contains(parent))
+        });
     }
     let live_turn_id = {
         let registry = active_turns.lock().await;

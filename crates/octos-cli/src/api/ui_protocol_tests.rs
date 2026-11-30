@@ -1196,18 +1196,16 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         ledger.append_notification(progress(path));
         ledger.append_notification(turn_completed(&session_id, turn));
     }
-    // alan0x r4: cm-1's background stream survives with its parent; cm-3's goes.
+    // cm-1's background stream survives with its parent; cm-3's goes.
     let t = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
-    ledger.append_notification(envelope(
-        "cm-1:background:task-9",
-        &t,
-        background_child_completed("cm-1", "task-9"),
-    ));
-    ledger.append_notification(envelope(
-        "cm-3:background:task-5",
-        &t,
-        background_child_completed("cm-3", "task-5"),
-    ));
+    for (parent, task) in [("cm-1", "task-9"), ("cm-3", "task-5")] {
+        let stream = format!("{parent}:background:{task}");
+        ledger.append_notification(envelope(
+            &stream,
+            &t,
+            background_child_completed(parent, task),
+        ));
+    }
     state
         .sessions
         .as_ref()
@@ -1236,6 +1234,14 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     let turns_json = hydrated["turns"].as_array().unwrap();
     assert_eq!(turns_json.len(), 1);
     assert_eq!(turns_json[0]["thread_id"], "cm-1");
+    // alan0x r5: checkpoints follow the same trim.
+    let checkpoints: Vec<&str> = hydrated["projection_thread_sequences"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(checkpoints, ["cm-1", "cm-1:background:task-9"]);
     for section in ["replayed_projection_envelopes", "replayed_tool_envelopes"] {
         let envelopes = hydrated[section].as_array().unwrap();
         assert!(
@@ -1243,23 +1249,16 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             "{section}"
         );
     }
-    // Background completions replay in the messages lane.
-    let messages_lane = hydrated["replayed_envelopes"].as_array().unwrap();
-    assert!(
-        messages_lane
-            .iter()
-            .any(|e| e["thread_id"] == "cm-1:background:task-9"),
-        "a surviving parent's background completion went missing"
-    );
-    assert!(
-        messages_lane
-            .iter()
-            .all(|e| e["thread_id"] != "cm-3:background:task-5"),
-        "a rolled-back parent's background completion replayed"
-    );
-    // alan0x r4: incremental read — turn 3's linking envelope precedes the
-    // cursor, so its thread is unresolvable; the completed-but-rolled-back
-    // turn must NOT reappear with thread_id None.
+    // Background: cm-1's kept, cm-3's gone.
+    let bg_threads: Vec<&str> = hydrated["replayed_envelopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["thread_id"].as_str())
+        .filter(|t| t.contains(":background:"))
+        .collect();
+    assert_eq!(bg_threads, ["cm-1:background:task-9"]);
+    // alan0x r4: incremental read must not reappear the rolled-back turn.
     let head_seq = hydrated["cursor"]["seq"].as_u64().unwrap();
     let incremental = hydrate_now(
         &state,
