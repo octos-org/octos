@@ -1,4 +1,5 @@
 //! `octos doctor` — flutter-doctor-style local diagnostics.
+// T-0808 post-merge demo: platform-neutral comment change.
 //!
 //! Runs the shared, product-agnostic checks from `octos-diagnostics` against an
 //! octos-server [`ProductSpec`] and renders them through the shared [`Report`]:
