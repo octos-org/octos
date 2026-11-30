@@ -359,7 +359,14 @@ async fn handle_session_hydrate(
     // the store's trim — a rolled-back turn's envelopes, tool events, and file
     // mutations must not rebuild it after a refresh.
     let envelope_survives = |envelope: &octos_core::ui_protocol::EnvelopeV2| {
-        surviving_thread_ids.contains(envelope.thread_id.as_str())
+        let thread_id = envelope.thread_id.as_str();
+        // alan0x r4: a background child completes on its own
+        // `<parent>:background:<task>` stream — keep it when the PARENT
+        // thread survived the trim (parent thread ids contain no colon).
+        surviving_thread_ids.contains(thread_id)
+            || thread_id
+                .split_once(":background:")
+                .is_some_and(|(parent, _)| surviving_thread_ids.contains(parent))
     };
     if let Some(envelopes) = replayed_envelopes.as_mut() {
         envelopes.retain(envelope_survives);
@@ -370,6 +377,12 @@ async fn handle_session_hydrate(
     if let Some(envelopes) = replayed_projection_envelopes.as_mut() {
         envelopes.retain(envelope_survives);
     }
+    let live_turn_id = {
+        let registry = active_turns.lock().await;
+        registry
+            .get(&params.session_id)
+            .map(|entry| entry.turn_id.clone())
+    };
     let turns = if include_set.turns {
         let projected_threads = threads_projection
             .as_ref()
@@ -388,13 +401,17 @@ async fn handle_session_hydrate(
             // (a rollback) is not replayed — otherwise a refreshed client
             // rebuilds the rolled-back turn from lifecycle state even though
             // its messages are gone.
-            // A live turn may have no persisted thread yet (alan0x r2):
-            // `thread_id: None` means the ledger has not assigned one, so it
-            // cannot be a rolled-back turn — keep it.
+            // A live turn may have no persisted thread yet (alan0x r2); an
+            // INCREMENTAL read can also fail to resolve a completed turn's
+            // thread (its linking envelope precedes the cursor). `None` is
+            // kept only for the turn still in the active registry (alan0x
+            // r4): a completed turn with no resolvable thread in the
+            // surviving graph is a rolled-back turn — drop it.
             .filter(|turn| {
                 turn.thread_id
                     .as_deref()
-                    .is_none_or(|thread_id| surviving_thread_ids.contains(thread_id))
+                    .map(|thread_id| surviving_thread_ids.contains(thread_id))
+                    .unwrap_or_else(|| live_turn_id.as_ref() == Some(&turn.turn_id))
             })
             .collect(),
         )

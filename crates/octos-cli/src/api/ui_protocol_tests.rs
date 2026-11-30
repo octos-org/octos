@@ -1196,6 +1196,18 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         ledger.append_notification(progress(path));
         ledger.append_notification(turn_completed(&session_id, turn));
     }
+    // alan0x r4: cm-1's background stream survives with its parent; cm-3's goes.
+    let t = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
+    ledger.append_notification(envelope(
+        "cm-1:background:task-9",
+        &t,
+        background_child_completed("cm-1", "task-9"),
+    ));
+    ledger.append_notification(envelope(
+        "cm-3:background:task-5",
+        &t,
+        background_child_completed("cm-3", "task-5"),
+    ));
     state
         .sessions
         .as_ref()
@@ -1206,32 +1218,20 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         .await
         .unwrap();
 
-    let (ws, mut rx) = ws_connection_for_test(8);
     let stores = UiProtocolContractStores::default();
     let turns = active_turns_registry();
-    handle_session_hydrate(
-        &ws,
+    let hydrated = hydrate_now(
         &state,
         &ledger,
-        &stores.approvals,
-        &stores.user_questions,
+        &stores,
         &turns,
+        &session_id,
         None,
-        None,
-        ConnectionUiFeatures {
-            projection_envelope_v2: true,
-            ..Default::default()
-        },
-        "h".into(),
-        SessionHydrateParams {
-            session_id: session_id.clone(),
-            after: None,
-            include: vec![],
-        },
+        vec![],
+        true,
     )
     .await;
-    let hydrated = recv_rpc_json(&mut rx).await;
-    let hydrated = &hydrated["result"];
+    let hydrated = &hydrated;
     assert_eq!(hydrated["messages"].as_array().unwrap().len(), 1);
     let turns_json = hydrated["turns"].as_array().unwrap();
     assert_eq!(turns_json.len(), 1);
@@ -1243,6 +1243,39 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
             "{section}"
         );
     }
+    // Background completions replay in the messages lane.
+    let messages_lane = hydrated["replayed_envelopes"].as_array().unwrap();
+    assert!(
+        messages_lane
+            .iter()
+            .any(|e| e["thread_id"] == "cm-1:background:task-9"),
+        "a surviving parent's background completion went missing"
+    );
+    assert!(
+        messages_lane
+            .iter()
+            .all(|e| e["thread_id"] != "cm-3:background:task-5"),
+        "a rolled-back parent's background completion replayed"
+    );
+    // alan0x r4: incremental read — turn 3's linking envelope precedes the
+    // cursor, so its thread is unresolvable; the completed-but-rolled-back
+    // turn must NOT reappear with thread_id None.
+    let head_seq = hydrated["cursor"]["seq"].as_u64().unwrap();
+    let incremental = hydrate_now(
+        &state,
+        &ledger,
+        &stores,
+        &turns,
+        &session_id,
+        Some(head_seq - 1),
+        vec!["turns".into()],
+        false,
+    )
+    .await;
+    assert!(
+        incremental["turns"].as_array().unwrap().is_empty(),
+        "incremental hydrate resurrected a rolled-back turn"
+    );
     let mutations = hydrated["file_mutations"].as_array().unwrap();
     assert_eq!(mutations.len(), 1);
     assert!(

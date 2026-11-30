@@ -1548,3 +1548,66 @@ pub(crate) fn turn_completed(
         },
     )
 }
+
+/// A background-child completion payload on the child's own stream.
+pub(crate) fn background_child_completed(
+    parent: &str,
+    task: &str,
+) -> octos_core::ui_protocol::PayloadV2 {
+    octos_core::ui_protocol::PayloadV2::BackgroundChildCompleted {
+        parent_turn_id: format!("turn-{parent}"),
+        response_to_client_message_id: None,
+        task_id: task.to_owned(),
+        content: "done".into(),
+        tool_call_id: None,
+        message_id: format!("bgm-{task}"),
+        source: "background".into(),
+        persisted_at: chrono::Utc::now(),
+        media: vec![],
+    }
+}
+
+/// Hydrate a session and return the result payload. `after_seq` sets the
+/// incremental cursor on the session stream.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn hydrate_now(
+    state: &std::sync::Arc<crate::api::AppState>,
+    ledger: &std::sync::Arc<super::super::UiProtocolLedger>,
+    stores: &super::super::UiProtocolContractStores,
+    turns: &super::super::SharedActiveTurns,
+    session_id: &octos_core::SessionKey,
+    after_seq: Option<u64>,
+    include: Vec<String>,
+    projection_v2: bool,
+) -> serde_json::Value {
+    use super::super::{
+        ConnectionUiFeatures, SessionHydrateParams, UiCursor, handle_session_hydrate,
+    };
+    let (ws, mut rx) = ws_connection_for_test(8);
+    handle_session_hydrate(
+        &ws,
+        state,
+        ledger,
+        &stores.approvals,
+        &stores.user_questions,
+        turns,
+        None,
+        None,
+        ConnectionUiFeatures {
+            projection_envelope_v2: projection_v2,
+            ..Default::default()
+        },
+        "h".into(),
+        SessionHydrateParams {
+            session_id: session_id.clone(),
+            after: after_seq.map(|seq| UiCursor {
+                stream: session_id.0.clone(),
+                seq,
+            }),
+            include,
+        },
+    )
+    .await;
+    let response = recv_rpc_json(&mut rx).await;
+    response["result"].clone()
+}
