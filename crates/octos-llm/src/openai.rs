@@ -952,6 +952,49 @@ impl ModelOutputDiscovery for OpenAIProvider {
     }
 }
 
+/// Some compatible endpoints return their exact tokenizer counts on an oversized
+/// request. Keep the prompt and attachments byte-identical for the single retry.
+fn fit_rejected_output(request: &mut OpenAIRequest<'_>, body: &str) -> bool {
+    fn remaining(body: &str, sent_output: u32) -> Option<u32> {
+        let error: serde_json::Value = serde_json::from_str(body).ok()?;
+        let message = error["error"]["message"].as_str()?;
+        let (_, counts) = message.split_once("maximum context length is ")?;
+        let (window, counts) = counts.split_once(" tokens. However, you requested ")?;
+        let (total, counts) = counts.split_once(" tokens (")?;
+        let (input, counts) = counts.split_once(" in the messages, ")?;
+        let (output, _) = counts.split_once(" in the completion)")?;
+        let (window, total, input, output): (u32, u32, u32, u32) = (
+            window.parse().ok()?,
+            total.parse().ok()?,
+            input.parse().ok()?,
+            output.parse().ok()?,
+        );
+        let available = window.checked_sub(input)?;
+        (output == sent_output
+            && input.checked_add(output)? == total
+            && available > 0
+            && available < sent_output)
+            .then_some(available)
+    }
+    let Some(output) = request
+        .max_tokens
+        .as_mut()
+        .or(request.max_completion_tokens.as_mut())
+    else {
+        return false;
+    };
+    let Some(available) = remaining(body, *output) else {
+        return false;
+    };
+    tracing::info!(
+        requested = *output,
+        available,
+        "retrying with output space measured by the endpoint"
+    );
+    *output = available;
+    true
+}
+
 #[async_trait]
 impl LlmProvider for OpenAIProvider {
     async fn chat(
@@ -961,7 +1004,7 @@ impl LlmProvider for OpenAIProvider {
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
         let config = &self.output_config(config, messages, tools).await;
-        let request = self.build_request(messages, tools, config, false);
+        let mut request = self.build_request(messages, tools, config, false);
         self.trace_prompt_cache_input(&request, config);
         let mut response = self.post_chat(&request).await?;
 
@@ -976,10 +1019,18 @@ impl LlmProvider for OpenAIProvider {
         // again with the video parts replaced by a note, so the turn proceeds
         // and the model is told what it did not get to see.
         let status = response.status().as_u16();
-        if (status == 400 || status == 422) && request_has_user_media(messages, &self.hints) {
+        if (status == 400 || status == 422)
+            && (request
+                .max_tokens
+                .or(request.max_completion_tokens)
+                .is_some()
+                || request_has_user_media(messages, &self.hints))
+        {
             let body = response.text().await.unwrap_or_default();
             let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-            let retry = if !fail_fast
+            let retry = if !fail_fast && fit_rejected_output(&mut request, &body) {
+                Some(request)
+            } else if !fail_fast
                 && request_has_user_videos(messages, &self.hints)
                 && is_video_modality_error(&body)
             {
@@ -1170,17 +1221,25 @@ impl LlmProvider for OpenAIProvider {
         config: &ChatConfig,
     ) -> Result<ChatStream> {
         let config = &self.output_config(config, messages, tools).await;
-        let request = self.build_request(messages, tools, config, false);
+        let mut request = self.build_request(messages, tools, config, false);
         self.trace_prompt_cache_input(&request, config);
         let mut response = self.post_chat_stream(&request).await?;
 
         // Graceful image-modality fallback (see `chat()`): retry once
         // text-only if the endpoint rejected the image content parts.
         let status = response.status().as_u16();
-        if (status == 400 || status == 422) && request_has_user_media(messages, &self.hints) {
+        if (status == 400 || status == 422)
+            && (request
+                .max_tokens
+                .or(request.max_completion_tokens)
+                .is_some()
+                || request_has_user_media(messages, &self.hints))
+        {
             let text = response.text().await.unwrap_or_default();
             let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-            let retry = if !fail_fast
+            let retry = if !fail_fast && fit_rejected_output(&mut request, &text) {
+                Some(request)
+            } else if !fail_fast
                 && request_has_user_videos(messages, &self.hints)
                 && is_video_modality_error(&text)
             {
@@ -1210,7 +1269,7 @@ impl LlmProvider for OpenAIProvider {
             } else {
                 let body = crate::provider::truncate_error_body(&text);
                 return Err(crate::error::LlmError::from_status_with_label(
-                    400,
+                    status,
                     &body,
                     format!("{}/{}", self.provider_label, self.model),
                 )
@@ -2146,6 +2205,77 @@ mod tests {
     /// The body string that `is_image_modality_error` recognises as an image-
     /// modality 400 (matches the `"does not support image"` arm).
     const IMAGE_MODALITY_400_BODY: &str = r#"{"error":{"message":"This model does not support image input","type":"invalid_request_error"}}"#;
+
+    #[tokio::test]
+    async fn endpoint_counts_resize_only_the_output_reservation_once() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                if body["max_tokens"] == 700 {
+                    return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "error":{"message":"This model's maximum context length is 1100 tokens. However, you requested 1350 tokens (650 in the messages, 700 in the completion)."}
+                    }));
+                }
+                if body["stream"] == true {
+                    return ResponseTemplate::new(200).set_body_raw("data: [DONE]\n\n","text/event-stream");
+                }
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop","index":0}],
+                    "usage":{"prompt_tokens":650,"completion_tokens":1}
+                }))
+            }).mount(&server).await;
+        let provider = OpenAIProvider::new("fixture", "gpt-4o").with_base_url(server.uri());
+        let messages = [Message::user("keep this input")];
+        let config = ChatConfig {
+            max_tokens: Some(700),
+            ..Default::default()
+        };
+        provider.chat(&messages, &[], &config).await.unwrap();
+        let _stream = provider.chat_stream(&messages, &[], &config).await.unwrap();
+        let wire = server.received_requests().await.unwrap();
+        assert_eq!(wire.len(), 4);
+        for calls in wire.chunks_exact(2) {
+            let mut first: serde_json::Value = calls[0].body_json().unwrap();
+            let second: serde_json::Value = calls[1].body_json().unwrap();
+            assert_eq!(first["max_tokens"], 700);
+            first["max_tokens"] = serde_json::json!(450);
+            assert_eq!(first, second);
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_context_refusal_preserves_the_request() {
+        let provider = OpenAIProvider::new("fixture", "gpt-4o");
+        let messages = [Message::user("same input")];
+        let config = ChatConfig {
+            max_tokens: Some(700),
+            ..Default::default()
+        };
+        let mut request = provider.build_request(&messages, &[], &config, false);
+        request.max_completion_tokens = request.max_tokens.take();
+        for (window, total, input, output, resized) in [
+            (600, 1350, 650, 700, false),
+            (650, 1350, 650, 700, false),
+            (1100, 1349, 650, 700, false),
+            (1100, 1450, 650, 800, false),
+            (1500, 1350, 650, 700, false),
+            (1100, 1350, 650, 700, true),
+        ] {
+            let body = serde_json::json!({"error":{"message":format!(
+                "This model's maximum context length is {window} tokens. However, you requested {total} tokens ({input} in the messages, {output} in the completion)."
+            )}}).to_string();
+            assert_eq!(fit_rejected_output(&mut request, &body), resized);
+            assert_eq!(request.max_tokens, None);
+            assert_eq!(
+                request.max_completion_tokens,
+                Some(if resized { 450 } else { 700 })
+            );
+        }
+    }
 
     #[tokio::test]
     async fn should_not_retry_text_only_when_failfast_on_image_modality_400_stream() {
