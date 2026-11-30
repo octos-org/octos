@@ -1062,6 +1062,9 @@ mod tests {
     async fn should_isolate_invalid_timestamps_and_recover_repaired_jobs() {
         // A wrapped deadline or invalid At must neither panic nor starve the
         // real 500ms neighbour, and saturating to zero must not execute bad work.
+        // The window is generous: bad rows fire immediately and panic; a truly
+        // starved neighbour is still caught by the timeout. CI runners under
+        // load repeatedly missed 2.5s for three 500ms ticks (T-0870).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cron.json");
         let (tx, mut rx) = mpsc::channel(32);
@@ -1101,7 +1104,7 @@ mod tests {
         drop(seed);
         let service = std::sync::Arc::new(CronService::new(&path, tx.clone()));
         service.start();
-        let observed = tokio::time::timeout(std::time::Duration::from_millis(2500), async {
+        let observed = tokio::time::timeout(std::time::Duration::from_millis(10_000), async {
             let (mut normal_fires, mut overdue_fires) = (0, 0);
             while normal_fires < 3 || overdue_fires < 1 {
                 match rx.recv().await.unwrap().content.as_str() {
