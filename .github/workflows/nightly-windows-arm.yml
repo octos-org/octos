@@ -52,6 +52,30 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.8.1
+      # llama.cpp (embed-llama, on by default) refuses MSVC on ARM: "MSVC is
+      # not supported for ARM, use clang" (#3432). On the hosted runner, build
+      # C/C++ with clang-cl through Ninja; both ship with the windows-11-arm
+      # image (C:\Program Files\LLVM\bin, C:\Tools\Ninja). CMAKE_GENERATOR_TOOLSET
+      # cannot do this: the cmake crate always passes its own -T for Visual
+      # Studio generators. The self-hosted VM keeps its toolchain unchanged.
+      - name: Use clang-cl and Ninja for C/C++ (hosted runner)
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          {
+            echo "CMAKE_GENERATOR=Ninja"
+            echo "CC_aarch64_pc_windows_msvc=clang-cl"
+            echo "CXX_aarch64_pc_windows_msvc=clang-cl"
+            # cl.exe only warns about try/throw without /EHsc; clang-cl
+            # refuses (llama-cpp-sys-2's own C++ wrappers use them).
+            echo "CXXFLAGS_aarch64_pc_windows_msvc=/EHsc"
+          } >> "$GITHUB_ENV"
+      # Ninja and clang-cl need the ARM64 MSVC libraries and Windows SDK on
+      # the environment, which the Visual Studio generator found by itself.
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        if: runner.environment == 'github-hosted'
+        with:
+          arch: arm64
       - name: Check the all-feature CLI surface
         run: cargo check -p octos-cli --features "${{ env.FEATURES }}" --locked
       # should_block_dangerous_docker_cwd needs a Docker daemon, which this
