@@ -525,7 +525,9 @@ pub(crate) fn validate(
             render =
                 Some(review::decode_image(&bound_bytes(ctx, &candidate["render"])?)?.to_rgb8());
         }
-        let image = render.as_ref().unwrap();
+        let image = render
+            .as_ref()
+            .expect("the candidate render was decoded above");
         let area = source_artwork::pixels(rect, canvas, image.dimensions())?;
         ensure!(
             area[2] > 0 && area[3] > 0,
@@ -546,7 +548,13 @@ pub(crate) fn validate(
             }
             let [x, y, w, h] = source_artwork::pixels(rect, canvas, size)?;
             let [_, _, ow, oh] = area;
-            let crop = image::imageops::crop_imm(original.as_ref().unwrap(), x, y, w, h);
+            let crop = image::imageops::crop_imm(
+                original.as_ref().expect("the original was decoded above"),
+                x,
+                y,
+                w,
+                h,
+            );
             let matched =
                 image::imageops::resize(&*crop, ow, oh, image::imageops::FilterType::Triangle);
             let before = edge_count(&matched, [0, 0, ow, oh], 24);
@@ -561,7 +569,11 @@ pub(crate) fn validate(
             objects = Some(native_shapes(ctx, &candidate["artifact"])?);
         }
         let object_id = string(item, "object_id")?;
-        let values = objects.as_ref().unwrap().get(object_id).map(Vec::as_slice);
+        let values = objects
+            .as_ref()
+            .expect("native shapes were loaded above")
+            .get(object_id)
+            .map(Vec::as_slice);
         let Some([native]) = values else {
             anyhow::bail!("no unique visible editable text object {object_id} for {id}")
         };

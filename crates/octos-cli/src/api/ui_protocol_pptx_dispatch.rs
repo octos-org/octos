@@ -273,7 +273,7 @@ impl AssignmentQueue<'_> {
             "make" | "repair" => "candidate",
             "review" => "verdict",
             "arbitrate" => "decision",
-            _ => unreachable!(),
+            other => return Err(eyre!("phase {other} has no page activity receipt")),
         };
         let admission = if coordinator_issued && job.candidate_sha256.is_some() {
             // An existing deck may be adopted before all native receipts have
@@ -373,7 +373,7 @@ impl AssignmentQueue<'_> {
                     )
                     .into(),
                 ),
-                _ => unreachable!(),
+                other => return Err(eyre!("phase {other} has no page output")),
             }),
         )
         .map_err(Into::into)

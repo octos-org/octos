@@ -607,7 +607,7 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
         );
     }
     let mut qa = json!({"kind":QA,"task_id":policy["task_id"],"package_preflight":preflight,"review":review.summary,
-        "output":assembly["output"],"page_count":assembly["pages"].as_array().unwrap().len(),"checks":checks});
+        "output":assembly["output"],"page_count":assembly["pages"].as_array().context("assembly evidence has no page list")?.len(),"checks":checks});
     if qa["review"]["mode"] == "per_page" {
         qa["assembly"] = review.receipt.clone();
     }

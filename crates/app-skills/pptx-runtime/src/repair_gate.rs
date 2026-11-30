@@ -92,7 +92,9 @@ pub(crate) fn validate(
                     )?;
                     native_reports = Some((original, measured));
                 }
-                let (original, measured) = native_reports.as_ref().unwrap();
+                let (original, measured) = native_reports
+                    .as_ref()
+                    .expect("native reports were measured above");
                 ensure!(
                     native_failure(original, candidate, id)
                         && native_failure(measured, candidate, id),
@@ -104,7 +106,7 @@ pub(crate) fn validate(
                 if dimensions.is_none() {
                     dimensions = Some(image::image_dimensions(ctx.verify(&candidate["render"])?)?);
                 }
-                let (w, h) = dimensions.unwrap();
+                let (w, h) = dimensions.expect("render dimensions were read above");
                 let rect = f["box"]
                     .as_array()
                     .context("visible finding needs box [x,y,width,height] in rendered pixels")?;

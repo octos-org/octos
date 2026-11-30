@@ -688,16 +688,20 @@ fn stable_state(ctx: &Context, binding: &Value, mut state: Value) -> Value {
         state["reason"] = json!(
             "candidate publication changed during assessment; assess the current pointer again"
         );
-        state.as_object_mut().unwrap().remove("score");
-        state.as_object_mut().unwrap().remove("reviewer_session");
-        state.as_object_mut().unwrap().remove("verdict_id");
-        state.as_object_mut().unwrap().remove("replaces_verdict_id");
-        state.as_object_mut().unwrap().remove("review_binding");
-        state.as_object_mut().unwrap().remove("disposition");
-        state
+        let fields = state
             .as_object_mut()
-            .unwrap()
-            .remove("review_disposition_needed");
+            .expect("page state is a JSON object: its fields were just assigned");
+        for stale in [
+            "score",
+            "reviewer_session",
+            "verdict_id",
+            "replaces_verdict_id",
+            "review_binding",
+            "disposition",
+            "review_disposition_needed",
+        ] {
+            fields.remove(stale);
+        }
     }
     state
 }

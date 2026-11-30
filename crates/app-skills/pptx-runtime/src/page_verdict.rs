@@ -481,8 +481,11 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
         if !same && !evidence.contains(&bound) {
             evidence.push(bound);
         }
+        let fields = v
+            .as_object_mut()
+            .expect("verdict is a JSON object: its disposition was just assigned");
         for field in reserved {
-            v.as_object_mut().unwrap().remove(field);
+            fields.remove(field);
         }
         v
     } else {

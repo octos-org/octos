@@ -89,7 +89,10 @@ fn follow(events: &[Value]) -> Result<String> {
 /// external effects. Earlier observed events stay in the journal.
 fn projection(events: &[Value]) -> Vec<Value> {
     if let Some(i) = events.iter().rposition(|e| e["replay_from"].is_array()) {
-        let mut projected = events[i]["replay_from"].as_array().unwrap().clone();
+        let mut projected = events[i]["replay_from"]
+            .as_array()
+            .expect("rposition matched an array")
+            .clone();
         projected.extend_from_slice(&events[i..]);
         projected
     } else {
@@ -192,7 +195,9 @@ pub(super) fn advance_bound(
         "native disposition differs from workflow phase {next}"
     );
     if kind != "start" {
-        events.last_mut().unwrap()["next"] = json!(next);
+        events
+            .last_mut()
+            .expect("a receipt other than start was appended above")["next"] = json!(next);
     }
     journal["next"] = json!(next);
     journal["workflow_sha256"] = json!(fingerprint);

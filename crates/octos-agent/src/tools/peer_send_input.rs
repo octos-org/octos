@@ -207,7 +207,10 @@ impl Tool for PeerSendInputTool {
             }
         });
         if self.page_batch.is_some() {
-            schema.as_object_mut().unwrap().remove("required");
+            schema
+                .as_object_mut()
+                .expect("the schema literal is a JSON object")
+                .remove("required");
             schema["properties"]["pptx_batch"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$",
                 "description":"Send the prepared page assignments. Pass just the digest returned by pptx_tool(page_assignments). Retrying the same assignment is idempotent."});
             schema["oneOf"] = json!([{"required":["slug","message"]},{"required":["pptx_batch"]}]);

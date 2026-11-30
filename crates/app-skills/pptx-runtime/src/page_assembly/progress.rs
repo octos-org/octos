@@ -140,7 +140,7 @@ fn refresh(ctx: &Context, plan: &Value) -> Result<Value> {
     let relative_output = output.strip_prefix(&ctx.root)?.to_string_lossy();
     let status = |hash: &Value| {
         json!({"output": if hash.is_null() { Value::Null } else { json!({"path":relative_output,"sha256":hash}) },
-        "pages":page_ids,"total_pages":plan["pages"].as_array().unwrap().len(),"quality_approved":false})
+        "pages":page_ids,"total_pages":plan["pages"].as_array().expect("approved_slides read the page roster").len(),"quality_approved":false})
     };
     let inputs = json!({"engine_revision":crate::ENGINE_REV,"pages":pages});
     if prior["inputs"] == inputs

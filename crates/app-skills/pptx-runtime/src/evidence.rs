@@ -112,7 +112,7 @@ pub(crate) fn init_workflow_policy(ctx: &Context, r: &Value, resume: bool) -> Re
                 !crate::page_gate::identity(arbiter).trim().is_empty()
                     && pages["pages"]
                         .as_array()
-                        .unwrap()
+                        .expect("page_gate::independent checked the page roster")
                         .iter()
                         .all(|p| p["reviewer_session"]
                             .as_str()

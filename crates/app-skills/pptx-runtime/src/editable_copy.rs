@@ -233,7 +233,9 @@ fn blocks(doc: &Presentation, page: &spec::Page) -> Result<Vec<String>> {
         let mut end = 0;
         let mut indexes = Vec::new();
         for t in parts {
-            let [start, next] = t.copy_range.unwrap();
+            let [start, next] = t
+                .copy_range
+                .expect("fragments only hold texts with a copy range");
             if start != end || next <= start || next > chars.len() {
                 break;
             }
