@@ -1137,11 +1137,9 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
 
-// T-0751 (N13 P1): a fork inherits the parent's explicit permission
-// selection — never silently widens read_only/deny into the workspace_write/
-// allow defaults. Table covers the three explicit modes, the no-record
-// default, and the execution-level deny (the real permission gate feeding
-// the write tool exactly as the registry does).
+// T-0751 (N13 P1): a fork inherits the parent's explicit permission selection
+// — never silently widens read_only/deny into the defaults. The table covers
+// all three explicit modes, the no-record default, and the execution gate.
 #[tokio::test]
 async fn fork_inherits_the_parents_explicit_permission_profile() {
     use octos_core::ui_protocol::{
@@ -1152,7 +1150,10 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
     let state = state_with_sessions(temp.path());
     let sessions = state.sessions.as_ref().unwrap().clone();
     let data_dir = temp.path().to_path_buf();
-    // (name, parent selection, expected mode, expected file_access, network allowed)
+    let stored = |mode, network| StoredSessionPermissionProfile {
+        selection: PermissionProfileSelection { mode, network },
+        approval_policy: None,
+    };
     let cases = [
         (
             "ro",
@@ -1192,10 +1193,7 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
             .await
             .unwrap();
         if let Some((mode, network)) = selection {
-            let stored = StoredSessionPermissionProfile {
-                selection: PermissionProfileSelection { mode, network },
-                approval_policy: None,
-            };
+            let stored = stored(mode, network);
             crate::runtime::session_permissions::persist_session_permission(
                 &data_dir, None, &parent, stored,
             )
@@ -1216,13 +1214,7 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
                 &data_dir,
                 None,
                 &orphan,
-                StoredSessionPermissionProfile {
-                    selection: PermissionProfileSelection {
-                        mode: Mode::ReadOnly,
-                        network: Net::Deny,
-                    },
-                    approval_policy: None,
-                },
+                stored(Mode::ReadOnly, Net::Deny),
             )
             .unwrap();
         }
