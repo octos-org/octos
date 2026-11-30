@@ -548,7 +548,11 @@ pub(crate) trait AgentOrchestrator: Send + Sync {
     fn list_agents(&self, request: AgentListRequest) -> Result<Value, RpcError>;
     fn read_agent_status(&self, request: AgentRequest) -> Result<Value, RpcError>;
     fn read_agent_output(&self, request: AgentOutputRequest) -> Result<Value, RpcError>;
-    fn list_agent_artifacts(&self, request: AgentRequest) -> Result<Value, RpcError>;
+    fn list_agent_artifacts(
+        &self,
+        request: AgentRequest,
+        task_id: Option<&str>,
+    ) -> Result<Value, RpcError>;
     fn read_agent_artifact(&self, request: AgentArtifactReadRequest) -> Result<Value, RpcError>;
     fn interrupt_agent(&self, request: AgentRequest) -> Result<Value, RpcError>;
     fn close_agent(&self, request: AgentRequest) -> Result<Value, RpcError>;
