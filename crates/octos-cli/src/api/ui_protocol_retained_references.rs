@@ -29,6 +29,22 @@ pub(crate) fn file_mutation(event: &UiProtocolLedgerEvent) -> Option<&UiFileMuta
     }
 }
 
+/// A tool-start envelope row: the call→thread linkage a hydrate file
+/// mutation resolves through (T-0752 r2). Kept by the same retained scan
+/// so a rolled-back start inside the cursor window maps exactly like the
+/// mutation it owns.
+pub(crate) fn tool_start_reference(event: &UiProtocolLedgerEvent) -> Option<(&str, &str)> {
+    let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) = event else {
+        return None;
+    };
+    let octos_core::ui_protocol::PayloadV2::ToolStart { tool_call_id, .. } =
+        &envelope.envelope.payload
+    else {
+        return None;
+    };
+    Some((tool_call_id, &envelope.envelope.thread_id))
+}
+
 fn identity_reference(event: &UiProtocolLedgerEvent) -> bool {
     matches!(event,
         UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(notification))
@@ -49,7 +65,9 @@ impl UiProtocolLedger {
         identities: bool,
     ) -> Result<Vec<LedgeredUiProtocolEvent>, RpcError> {
         self.retained_references(session_id, through, |event| {
-            file_mutation(event).is_some() || (identities && identity_reference(event))
+            file_mutation(event).is_some()
+                || tool_start_reference(event).is_some()
+                || (identities && identity_reference(event))
         })
     }
 
