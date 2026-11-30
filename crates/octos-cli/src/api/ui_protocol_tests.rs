@@ -1214,7 +1214,7 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
         };
         if selection.is_none() {
             let orphan = parent.fork_child(&format!("{name}-child"));
-            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, true);
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, true).unwrap();
             let (ws, mut rx) = ws_connection_for_test(8);
             handle_session_fork(&ws, &state, None, None, "f0".into(), params("child")).await;
             let refused = recv_rpc_json(&mut rx).await;
@@ -1222,7 +1222,7 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
                 refused["error"]["data"]["kind"],
                 "fork_permission_inherit_failed"
             );
-            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, false);
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, false).unwrap();
         }
         let (ws, _rx) = ws_connection_for_test(8);
         handle_session_fork(&ws, &state, None, None, "f".into(), params("child")).await;
