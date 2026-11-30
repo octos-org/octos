@@ -1605,6 +1605,7 @@ Minimum params:
 Result fields (subset relevant to this spec; see `TaskOutputReadResult` for
 the full struct):
 
+- `output_files` — list of output paths, including an empty array for a task without files.
 - `source` — open snake_case enum identifying the read source. Today's
   runtime always emits `runtime_projection`; future sources (e.g. a
   disk-routed stdout/stderr stream) will introduce additional variants.

@@ -30145,8 +30145,19 @@ async fn handle_task_output_read(
         send_scope_error(ws, id, error);
         return;
     }
-
-    match ui_protocol_task_output::read_task_output(state, params).await {
+    let Some(sessions) =
+        resolve_session_transcript_manager(state, connection_profile_id, None, &params.session_id)
+            .await
+    else {
+        let _ = send_rpc_error(
+            ws,
+            Some(id),
+            runtime_unavailable_error("Session storage unavailable"),
+        );
+        return;
+    };
+    let data_dir = sessions.lock().await.data_dir();
+    match ui_protocol_task_output::read_task_output_from_data_dir(&data_dir, params) {
         Ok(result) => match serde_json::to_value(result) {
             Ok(result) => {
                 let _ = send_rpc_result(ws, id, result);
@@ -35951,7 +35962,7 @@ async fn run_m9_fixture_turn(
         }
         M9ProtocolFixture::TaskOutput => {
             match seed_m9_task_output_fixture(
-                state.as_ref(),
+                &state,
                 &session_id,
                 runtime_profile_id,
                 ws.clone(),
@@ -38422,7 +38433,7 @@ print(f"{agent_id}: {finding}")
 
 #[cfg(any(test, feature = "transport-test-fixtures"))]
 async fn seed_m9_task_output_fixture(
-    state: &AppState,
+    state: &Arc<AppState>,
     session_id: &SessionKey,
     resolved_profile_id: Option<&str>,
     ws: WsConnection,
@@ -38432,7 +38443,14 @@ async fn seed_m9_task_output_fixture(
     // fixture's own events on a non-`_main` connection.
     runtime_profile_id: Option<&str>,
 ) -> Result<TaskId, String> {
-    let Some(sessions) = &state.sessions else {
+    let Some(sessions) = resolve_session_transcript_manager(
+        state,
+        runtime_profile_id,
+        resolved_profile_id,
+        session_id,
+    )
+    .await
+    else {
         return Err("Sessions not available".to_owned());
     };
     let (data_dir, session_path) = {
