@@ -1341,6 +1341,21 @@ impl ProfileRuntime {
         )?;
         let llm = bundle.llm.clone();
         let adaptive_router = bundle.adaptive_router.clone();
+        if let Some(ref router) = adaptive_router {
+            match crate::usage_ledger::PersistentUsageLedger::open(data_dir).await {
+                Ok(ledger) => router.set_qos_history_recorder(Arc::new(
+                    crate::qos_history::PersistentQosHistoryRecorder::new(
+                        profile.id.clone(),
+                        Arc::new(ledger),
+                    ),
+                )),
+                Err(error) => warn!(
+                    profile_id = %profile.id,
+                    %error,
+                    "QoS history unavailable; adaptive routing continues without persistence"
+                ),
+            }
+        }
         let runtime_qos_catalog = bundle.runtime_qos_catalog.clone();
         // T-0549: the SAME pool/classifier objects the router holds.
         let credential_pool = bundle.credential_pool.clone();

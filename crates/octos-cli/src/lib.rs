@@ -102,6 +102,7 @@ pub mod profile_qr;
 pub mod profiles;
 pub mod project_templates;
 mod qos_catalog;
+pub mod qos_history;
 pub mod runtime;
 pub mod session_actor;
 pub mod skill_dev_tool;

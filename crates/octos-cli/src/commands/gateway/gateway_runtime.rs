@@ -1309,6 +1309,16 @@ impl GatewayRuntime {
                 .await
                 .wrap_err("failed to open usage ledger")?,
         );
+        if let Some(ref router) = adaptive_router_ref {
+            router.set_qos_history_recorder(Arc::new(
+                crate::qos_history::PersistentQosHistoryRecorder::new(
+                    profile_id
+                        .clone()
+                        .unwrap_or_else(|| octos_core::MAIN_PROFILE_ID.to_owned()),
+                    usage_ledger.clone(),
+                ),
+            ));
+        }
 
         // Build ActorFactory with all shared resources
         let actor_factory = ActorFactory {

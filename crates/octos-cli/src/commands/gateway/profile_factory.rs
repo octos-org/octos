@@ -1038,6 +1038,14 @@ impl ProfileActorFactoryBuilder {
             crate::usage_ledger::PersistentUsageLedger::open_sync(&profile_data_dir)
                 .wrap_err("failed to open profile usage ledger")?,
         );
+        if let Some(ref router) = adaptive_router {
+            router.set_qos_history_recorder(Arc::new(
+                crate::qos_history::PersistentQosHistoryRecorder::new(
+                    profile_id,
+                    usage_ledger.clone(),
+                ),
+            ));
+        }
 
         Ok(ActorFactory {
             agent_config: self.agent_config.clone(),
