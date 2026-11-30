@@ -459,3 +459,150 @@ async fn the_entry_answers_and_stops_only_its_own_turns_and_records_no_scope() {
     fx.entry.interrupt(&chat, own_turn.clone()).await.unwrap();
     assert_eq!(fx.ended(&chat, &own_turn).await, TurnRecord::Interrupted);
 }
+
+/// T-0757 (T-0749 F-02): a provider that records every message of every
+/// call, so the triage can see the FINAL context a queued turn got.
+struct ContextCapture {
+    calls: StdMutex<Vec<Vec<(String, String)>>>,
+    /// Set once a "hold" prompt has ENTERED the provider call — lets the
+    /// test interrupt mid-inference instead of racing cancellation against
+    //  admission (alan0x r4).
+    hold_entered: tokio::sync::watch::Sender<bool>,
+}
+
+#[async_trait::async_trait]
+impl octos_llm::LlmProvider for ContextCapture {
+    async fn chat(
+        &self,
+        messages: &[Message],
+        _tools: &[octos_llm::ToolSpec],
+        _config: &octos_llm::ChatConfig,
+    ) -> eyre::Result<octos_llm::ChatResponse> {
+        let seen = messages
+            .iter()
+            .map(|m| (m.role.as_str().to_owned(), m.content.clone()))
+            .collect::<Vec<_>>();
+        self.calls.lock().unwrap().push(seen);
+        let prompt = messages
+            .iter()
+            .rfind(|m| m.role == MessageRole::User)
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        if prompt.contains("hold") {
+            let _ = self.hold_entered.send(true);
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+        Ok(stub_reply(Some(&format!("reply: {prompt}")), Vec::new()))
+    }
+    fn model_id(&self) -> &str {
+        "context-capture"
+    }
+    fn provider_name(&self) -> &str {
+        "stub"
+    }
+}
+
+// Interrupt a held turn, then run the queued turn: its provider context is
+// the session history plus the queued text as the LAST user message — no
+// duplicated turns, nothing from another chat.
+#[tokio::test]
+async fn a_queued_turn_after_interrupt_gets_history_plus_its_own_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hold_tx, mut hold_rx) = tokio::sync::watch::channel(false);
+    let llm = Arc::new(ContextCapture {
+        calls: StdMutex::default(),
+        hold_entered: hold_tx,
+    });
+    let (state, _unused_profile, _profile_cleanup) =
+        state_with_profile_llm(dir.path(), CHAT_PROFILE, llm.clone()).await;
+    let ledger = event_ledger(&state).await;
+    let contracts = Arc::new(UiProtocolContractStores::default());
+    let entry = ExternalTurns::new(state.clone(), ledger.clone(), contracts.clone());
+    let profile = BoundProfile::verify(&state, CHAT_PROFILE).await.unwrap();
+    let fx = Fixture {
+        state,
+        _hidden: _profile_cleanup,
+        ledger,
+        contracts,
+        entry,
+        profile,
+    };
+    let chat = fx.chat(&unique("ctx")).await;
+    // Another chat's marker must never cross sessions.
+    let other = fx.chat(&unique("ctx-other")).await;
+    let marker = TurnId::new();
+    fx.entry
+        .start(&other, marker.clone(), "OTHER-CHAT-MARKER-749")
+        .await
+        .unwrap();
+    assert_eq!(fx.ended(&other, &marker).await, TurnRecord::Completed);
+
+    let old_turn = TurnId::new();
+    fx.entry
+        .start(&chat, old_turn.clone(), "hold 逐条编号写出三百条键盘建议")
+        .await
+        .unwrap();
+    // alan0x r4: `start` returns at admission — wait for the provider call
+    // to actually begin, so the interrupt exercises mid-inference
+    // cancellation instead of pre-inference abort.
+    tokio::time::timeout(Duration::from_secs(5), hold_rx.wait_for(|entered| *entered))
+        .await
+        .expect("the held turn reached the provider")
+        .unwrap();
+    fx.entry.interrupt(&chat, old_turn.clone()).await.unwrap();
+    assert_eq!(fx.ended(&chat, &old_turn).await, TurnRecord::Interrupted);
+
+    let queued = TurnId::new();
+    fx.entry
+        .start(
+            &chat,
+            queued.clone(),
+            "KEY749-QUEUE：只回复 KEY749_QUEUED_DONE，不用工具。",
+        )
+        .await
+        .unwrap();
+    assert_eq!(fx.ended(&chat, &queued).await, TurnRecord::Completed);
+
+    let calls = llm.calls.lock().unwrap();
+    let queued_call = calls
+        .iter()
+        .find(|call| {
+            call.iter()
+                .any(|(_, text)| text.contains("KEY749_QUEUED_DONE"))
+        })
+        .expect("the queued turn called the provider");
+    let users: Vec<&String> = queued_call
+        .iter()
+        .filter(|(role, _)| role == "user")
+        .map(|(_, text)| text)
+        .collect();
+    // Exactly one user row carries the queued text, and it is the final
+    // user row — a duplicated queue delivery must fail this (alan0x r3).
+    assert_eq!(
+        users
+            .iter()
+            .filter(|text| text.contains("KEY749_QUEUED_DONE"))
+            .count(),
+        1,
+        "{users:?}"
+    );
+    assert_eq!(
+        users.last().unwrap().as_str(),
+        "KEY749-QUEUE：只回复 KEY749_QUEUED_DONE，不用工具。"
+    );
+    // The interrupted turn's prompt survives as history, exactly once.
+    assert_eq!(
+        users
+            .iter()
+            .filter(|text| text.contains("逐条编号写出三百条"))
+            .count(),
+        1,
+        "{users:?}"
+    );
+    // No other session's rows crossed in.
+    assert!(
+        !queued_call
+            .iter()
+            .any(|(_, text)| text.contains("OTHER-CHAT-MARKER-749"))
+    );
+}
