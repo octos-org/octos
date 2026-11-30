@@ -198,14 +198,19 @@ async fn handle_session_hydrate(
     // completions for one id disagree, the outcome is ambiguous and the row
     // omits is_error ("unknown") instead of showing one occurrence's result
     // for both.
-    let completions_by_id: std::collections::HashMap<String, Vec<bool>> = {
-        let mut by_id: std::collections::HashMap<String, Vec<bool>> =
-            std::collections::HashMap::new();
+    let completions_by_id: std::collections::HashMap<
+        String,
+        Vec<(bool, octos_core::ui_protocol::TurnId)>,
+    > = {
+        let mut by_id: std::collections::HashMap<
+            String,
+            Vec<(bool, octos_core::ui_protocol::TurnId)>,
+        > = std::collections::HashMap::new();
         for event in &retained {
-            if let Some((id, Some(success))) =
+            if let Some((id, Some(success), turn)) =
                 super::ui_protocol_ledger::tool_completed_outcome(&event.event)
             {
-                by_id.entry(id).or_default().push(success);
+                by_id.entry(id).or_default().push((success, turn));
             }
         }
         by_id
@@ -278,6 +283,20 @@ async fn handle_session_hydrate(
         // durable tool row with it can be matched — the row count must equal
         // the retained completions and they must agree. A completion that
         // fell out of retention must not lend its outcome to an older row.
+        // alan0x r4: equal counts do not identify the matching call — a
+        // rolled-back turn's completion must not lend its outcome to a
+        // surviving row that reused the id. Resolve each completion's turn
+        // to its thread through the retained ledger projection and keep it
+        // only when that thread survived; a turn with no ledger linkage
+        // falls back to the count rule.
+        // Unconditional, matching main's T-0752 merge: also the surviving-
+        // thread authority for scoping the ledger-derived sections.
+        let threads_projection = Some(build_thread_graph_entries(session));
+        let surviving_threads: std::collections::HashSet<&str> = threads_projection
+            .iter()
+            .flat_map(|(graph, _)| graph.iter())
+            .map(|entry| entry.thread_id.as_str())
+            .collect();
         let tool_outcomes: std::collections::HashMap<String, bool> = {
             let mut rows_by_id: std::collections::HashMap<&str, usize> =
                 std::collections::HashMap::new();
@@ -291,9 +310,39 @@ async fn handle_session_hydrate(
             completions_by_id
                 .iter()
                 .filter_map(|(id, outcomes)| {
+                    let outcomes: Vec<bool> = outcomes
+                        .iter()
+                        .filter(|(_, turn)| {
+                            match project_turn_from_ledger(turn, &retained).thread_id {
+                                Some(thread) => surviving_threads.contains(thread.as_str()),
+                                // alan0x r5: the start fell outside retention —
+                                // is_none_or would admit a rolled-back turn's
+                                // completion. Keep an unlinked completion only
+                                // when no retained start for this call id
+                                // belongs to a DIFFERENT turn (evidence the id
+                                // was reused across turns).
+                                None => !retained.iter().any(|event| {
+                                    let UiProtocolLedgerEvent::Notification(
+                                        UiNotification::EnvelopeV2(envelope),
+                                    ) = &event.event
+                                    else {
+                                        return false;
+                                    };
+                                    matches!(
+                                        &envelope.envelope.payload,
+                                        PayloadV2::ToolStart { tool_call_id, .. }
+                                            if tool_call_id == id
+                                                && envelope.envelope.turn_id != turn.0.to_string()
+                                    )
+                                }),
+                            }
+                        })
+                        .map(|(outcome, _)| *outcome)
+                        .collect();
                     (rows_by_id.get(id.as_str()).copied().unwrap_or(0) == outcomes.len()
+                        && !outcomes.is_empty()
                         && outcomes.iter().all(|&o| o == outcomes[0]))
-                    .then_some((id.clone(), outcomes[0]))
+                    .then(|| (id.clone(), outcomes[0]))
                 })
                 .collect()
         };
@@ -381,11 +430,8 @@ async fn handle_session_hydrate(
         } else {
             None
         };
-        // T-0752: computed unconditionally — it is also the surviving-thread
-        // authority for scoping the ledger-derived sections after a rollback
-        // (the store's rollback markers already trimmed it; the append-only
-        // ledger still holds the trimmed turns' events).
-        let threads_projection = Some(build_thread_graph_entries(session));
+        // T-0752: the surviving-thread authority — built above (T-0732 r5
+        // hoisted it ahead of the outcomes oracle).
         (messages, threads_projection, context, context_state)
     };
 

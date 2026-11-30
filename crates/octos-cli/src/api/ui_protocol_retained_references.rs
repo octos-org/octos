@@ -43,16 +43,20 @@ pub(crate) fn tool_start_reference(event: &UiProtocolLedgerEvent) -> Option<(&st
         return None;
     };
     Some((tool_call_id, &envelope.envelope.thread_id))
+}
+
 /// A retained tool completion's `(tool_call_id, success)` outcome — the
 /// hydrate rows derive `is_error` from these (UPCR-2026-086), never from
 /// the row text.
 pub(crate) fn tool_completed_outcome(
     event: &UiProtocolLedgerEvent,
-) -> Option<(String, Option<bool>)> {
+) -> Option<(String, Option<bool>, octos_core::ui_protocol::TurnId)> {
     match event {
-        UiProtocolLedgerEvent::Notification(UiNotification::ToolCompleted(completed)) => {
-            Some((completed.tool_call_id.clone(), completed.success))
-        }
+        UiProtocolLedgerEvent::Notification(UiNotification::ToolCompleted(completed)) => Some((
+            completed.tool_call_id.clone(),
+            completed.success,
+            completed.turn_id.clone(),
+        )),
         _ => None,
     }
 }
@@ -81,6 +85,11 @@ impl UiProtocolLedger {
                 || tool_start_reference(event).is_some()
                 || (identities && identity_reference(event))
                 || tool_completed_outcome(event).is_some()
+                // alan0x r4: tool starts link a completion's turn to its
+                // thread — needed to drop rolled-back turns' outcomes.
+                || matches!(event,
+                    UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope))
+                        if matches!(envelope.envelope.payload, PayloadV2::ToolStart { .. }))
         })
     }
 
@@ -383,7 +392,7 @@ mod tests {
             },
         ));
         let stripped = strip_outcome_preview(&event);
-        let outcome = tool_completed_outcome(&stripped).map(|(_, ok)| ok);
+        let outcome = tool_completed_outcome(&stripped).map(|(_, ok, _)| ok);
         assert_eq!(outcome, Some(Some(false)));
         assert!(serde_json::to_string(&stripped).unwrap().len() < 512);
     }
