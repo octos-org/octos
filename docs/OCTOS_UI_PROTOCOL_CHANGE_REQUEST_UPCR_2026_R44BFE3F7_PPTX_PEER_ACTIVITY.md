@@ -1,4 +1,4 @@
-# UPCR 2026 PPTX peer activity dispatch
+# UPCR-2026-R44BFE3F7 — PPTX peer activity dispatch
 
 The Octos host binds a page plan to its coordinator session, workspace, digest and assigned peer stage IDs. A batch peer send uses that authorization to dispatch independent page work. The coordinator can reconcile a backlog of checkpoint lifetimes in its active session. A peer completing an admitted activity can wake the assigned reviewer or worker on the bound occurrence. The cover workflow uses OctoScript to select the next page operation from durable events.
 
