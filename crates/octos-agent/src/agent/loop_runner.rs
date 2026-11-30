@@ -1482,6 +1482,13 @@ impl Agent {
 
                     let iteration = turn.advance_iteration();
                     turn_output_log.provenance.final_iteration = iteration;
+                    super::progress_check::append(
+                        &mut messages,
+                        Some(turn_output_log.messages.as_mut_slice()),
+                        iteration,
+                        turn_started_at.elapsed(),
+                        self.config.max_iterations,
+                    );
                     // #1691 (codex gap G6): as the run approaches its iteration
                     // cap, warn the model in-band ONCE (~80%) so a long task
                     // converges on a written deliverable instead of silently
