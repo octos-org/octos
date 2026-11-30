@@ -1675,8 +1675,9 @@ pub(crate) async fn seed_tool_turn(
     thread: &str,
     call_id: &str,
     output: &str,
-) -> octos_core::ui_protocol::TurnId {
+) -> Result<octos_core::ui_protocol::TurnId, String> {
     use octos_core::{ClientMessageId, Message, ThreadId};
+    let err = |e: eyre::Report| e.to_string();
     let mut sessions = sessions.lock().await;
     sessions
         .add_message(
@@ -1684,18 +1685,18 @@ pub(crate) async fn seed_tool_turn(
             Message::user_rooting_thread(format!("turn {thread}"), ClientMessageId(thread.into())),
         )
         .await
-        .unwrap();
+        .map_err(err)?;
     sessions
         .add_message(
             session,
             Message::tool_with_thread(output.to_owned(), call_id, ThreadId(thread.into())),
         )
         .await
-        .unwrap();
+        .map_err(err)?;
     drop(sessions);
     let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
     ledger.append_notification(tool_start_envelope(session, thread, &turn, call_id));
-    turn
+    Ok(turn)
 }
 
 /// Rows for a threaded tool turn WITHOUT the start envelope (its link aged
@@ -1706,8 +1707,9 @@ pub(crate) async fn seed_tool_rows(
     thread: &str,
     call_id: &str,
     output: &str,
-) {
+) -> Result<(), String> {
     use octos_core::{ClientMessageId, Message, ThreadId};
+    let err = |e: eyre::Report| e.to_string();
     let mut sessions = sessions.lock().await;
     sessions
         .add_message(
@@ -1715,14 +1717,14 @@ pub(crate) async fn seed_tool_rows(
             Message::user_rooting_thread(format!("turn {thread}"), ClientMessageId(thread.into())),
         )
         .await
-        .unwrap();
+        .map_err(err)?;
     sessions
         .add_message(
             session,
             Message::tool_with_thread(output.to_owned(), call_id, ThreadId(thread.into())),
         )
         .await
-        .unwrap();
+        .map_err(err)
 }
 
 /// Seed the outcome table: per-id retained completions on unlinked turns

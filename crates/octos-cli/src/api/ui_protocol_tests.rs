@@ -1183,12 +1183,12 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         }
     }
     let ledger = event_ledger(&state).await;
-    // call-4 unrecorded; call-5 ambiguous; call-6 boundary.
     seed_outcome_completions(&ledger, &session_id);
     // alan0x r4: rolled-back B reused call-7; A's row must not inherit it.
     let sessions = state.sessions.as_ref().unwrap();
-    let _turn_a = seed_tool_turn(sessions, &ledger, &session_id, "ta", "call-7", "a ok").await;
-    let turn_b = seed_tool_turn(sessions, &ledger, &session_id, "tb", "call-7", "b boom").await;
+    let seed = |t, c, o| seed_tool_turn(sessions, &ledger, &session_id, t, c, o);
+    let _turn_a = seed("ta", "call-7", "a ok").await.unwrap();
+    let turn_b = seed("tb", "call-7", "b boom").await.unwrap();
     sessions
         .lock()
         .await
@@ -1197,9 +1197,10 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         .unwrap();
     let b_completion = tool_completed(&session_id, &turn_b, "call-7", "exec", Some(true));
     ledger.append_notification(b_completion);
-    // alan0x r5: B8's start aged out — A8's retained start is the reuse evidence.
-    let _turn_a8 = seed_tool_turn(sessions, &ledger, &session_id, "ta8", "call-8", "a8 ok").await;
-    seed_tool_rows(sessions, &session_id, "tb8", "call-8", "b8 boom").await;
+    let _turn_a8 = seed("ta8", "call-8", "a8 ok").await.unwrap();
+    seed_tool_rows(sessions, &session_id, "tb8", "call-8", "b8 boom")
+        .await
+        .unwrap();
     sessions
         .lock()
         .await
@@ -1257,7 +1258,6 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         .collect();
     assert_eq!(call6.len(), 2);
     assert!(call6.iter().all(|row| row.get("is_error").is_none()));
-    // r4/r5: B's completion excluded; call-8's start-less one stays out too.
     assert!(row("call-7").get("is_error").is_none());
     assert!(row("call-8").get("is_error").is_none());
 }
