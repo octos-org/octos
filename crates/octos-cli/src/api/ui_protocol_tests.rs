@@ -1137,6 +1137,155 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
 
+// T-0752 (T-0746 F-02): hydrate must not replay the trimmed turns' sections.
+#[tokio::test]
+async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
+    use octos_core::ui_protocol::{MessageMeta, PayloadV2};
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = state_with_sessions(temp.path());
+    let session_id = SessionKey("local:rew".into());
+    let mutated = temp.path().join("third-turn-output.txt");
+    std::fs::write(&mutated, "third turn wrote this").unwrap();
+    let first = std::path::PathBuf::from("first-turn-output.txt");
+    let mut guard = state.sessions.as_ref().unwrap().lock().await;
+    for base in 1..=3 {
+        guard
+            .add_message(
+                &session_id,
+                octos_core::Message::user_rooting_thread(
+                    format!("user turn {base}"),
+                    octos_core::ClientMessageId(format!("cm-{base}")),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    drop(guard);
+    let ledger = event_ledger(&state).await;
+    let envelope = |thread: &str, turn: &octos_core::ui_protocol::TurnId, payload: PayloadV2| {
+        envelope_v2(&session_id, thread, turn, payload)
+    };
+    for (base, path) in [(1, &first), (3, &mutated)] {
+        let thread = format!("cm-{base}");
+        let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
+        let start = |call: &str| tool_start_envelope(&session_id, &thread, &turn, call);
+        let progress = |path: &std::path::Path| {
+            file_mutation_progress(&session_id, &turn, "call-3", &path.display().to_string())
+        };
+        // Only turn 1 needs the projection envelope: the turns filter links
+        // a turn to its thread through it. Turns 2/3 keep their lifecycle so
+        // a pre-fix hydrate would still replay them (the RED shape).
+        if base == 1 {
+            ledger.append_notification(envelope(
+                &thread,
+                &turn,
+                PayloadV2::AssistantPersisted {
+                    text: format!("assistant turn {base}"),
+                    assistant_segment_id: format!("seg-{base}"),
+                    meta: MessageMeta {
+                        message_id: format!("m-{base}"),
+                        persisted_at: chrono::Utc::now(),
+                        media: vec![],
+                    },
+                },
+            ));
+        }
+        // alan0x r3: both turns ran call-3 — the reused id must not drag
+        // turn 1's mutation down with the rolled-back turn 3.
+        ledger.append_notification(start("call-3"));
+        ledger.append_notification(progress(path));
+        ledger.append_notification(turn_completed(&session_id, turn));
+    }
+    // cm-1's background stream survives with its parent; cm-3's goes.
+    let t = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
+    for (parent, task) in [("cm-1", "task-9"), ("cm-3", "task-5")] {
+        let stream = format!("{parent}:background:{task}");
+        ledger.append_notification(envelope(
+            &stream,
+            &t,
+            background_child_completed(parent, task),
+        ));
+    }
+    state
+        .sessions
+        .as_ref()
+        .unwrap()
+        .lock()
+        .await
+        .rollback_last_n_user_turns(&session_id, 2)
+        .await
+        .unwrap();
+
+    let stores = UiProtocolContractStores::default();
+    let turns = active_turns_registry();
+    let hydrated = hydrate_now(
+        &state,
+        &ledger,
+        &stores,
+        &turns,
+        &session_id,
+        None,
+        vec![],
+        true,
+    )
+    .await;
+    let hydrated = &hydrated;
+    assert_eq!(hydrated["messages"].as_array().unwrap().len(), 1);
+    let turns_json = hydrated["turns"].as_array().unwrap();
+    assert_eq!(turns_json.len(), 1);
+    assert_eq!(turns_json[0]["thread_id"], "cm-1");
+    // alan0x r5: checkpoints follow the same trim.
+    let checkpoints: Vec<&str> = hydrated["projection_thread_sequences"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(checkpoints, ["cm-1", "cm-1:background:task-9"]);
+    for section in ["replayed_projection_envelopes", "replayed_tool_envelopes"] {
+        let envelopes = hydrated[section].as_array().unwrap();
+        assert!(
+            envelopes.iter().all(|e| e["thread_id"] == "cm-1"),
+            "{section}"
+        );
+    }
+    // Background: cm-1's kept, cm-3's gone.
+    let bg_threads: Vec<&str> = hydrated["replayed_envelopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["thread_id"].as_str())
+        .filter(|t| t.contains(":background:"))
+        .collect();
+    assert_eq!(bg_threads, ["cm-1:background:task-9"]);
+    // alan0x r4: incremental read must not reappear the rolled-back turn.
+    let head_seq = hydrated["cursor"]["seq"].as_u64().unwrap();
+    let incremental = hydrate_now(
+        &state,
+        &ledger,
+        &stores,
+        &turns,
+        &session_id,
+        Some(head_seq - 1),
+        vec!["turns".into()],
+        false,
+    )
+    .await;
+    assert!(
+        incremental["turns"].as_array().unwrap().is_empty(),
+        "incremental hydrate resurrected a rolled-back turn"
+    );
+    let mutations = hydrated["file_mutations"].as_array().unwrap();
+    assert_eq!(mutations.len(), 1);
+    assert!(
+        mutations[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("first-turn-output.txt")
+    );
+    assert!(mutated.exists(), "the file survives the rollback");
+}
+
 // ---- UPCR-2026-023 pending-question reconnect + capability gating ----
 
 // ----- UPCR-2026-007: capability advertisement on `SessionOpened` -----

@@ -1494,3 +1494,152 @@ pub(crate) fn stub_tool_call(id: &str, name: &str, arguments: Value) -> octos_co
         metadata: None,
     }
 }
+
+// ---- T-0752: shared ledger-event constructors for hydrate tests ----
+
+/// A v2 projection envelope for `thread`/`turn` carrying `payload`.
+pub(crate) fn envelope_v2(
+    session: &SessionKey,
+    thread: &str,
+    turn: &octos_core::ui_protocol::TurnId,
+    payload: octos_core::ui_protocol::PayloadV2,
+) -> octos_core::ui_protocol::UiNotification {
+    use octos_core::ui_protocol::{EnvelopeV2, EnvelopeV2Notification, UiNotification};
+    UiNotification::EnvelopeV2(EnvelopeV2Notification {
+        session_id: session.clone(),
+        topic: None,
+        envelope: EnvelopeV2 {
+            thread_id: thread.to_owned(),
+            seq: 0,
+            cursor: None,
+            turn_id: turn.0.to_string(),
+            client_message_id: None,
+            payload,
+        },
+    })
+}
+
+/// A tool-start envelope for `call`.
+pub(crate) fn tool_start_envelope(
+    session: &SessionKey,
+    thread: &str,
+    turn: &octos_core::ui_protocol::TurnId,
+    call: &str,
+) -> octos_core::ui_protocol::UiNotification {
+    envelope_v2(
+        session,
+        thread,
+        turn,
+        octos_core::ui_protocol::PayloadV2::ToolStart {
+            tool_call_id: call.into(),
+            name: "write_file".into(),
+            arguments_preview: None,
+            write_path: None,
+        },
+    )
+}
+
+/// A progress notification carrying a file mutation for `call`.
+pub(crate) fn file_mutation_progress(
+    session: &SessionKey,
+    turn: &octos_core::ui_protocol::TurnId,
+    call: &str,
+    path: &str,
+) -> octos_core::ui_protocol::UiNotification {
+    use octos_core::ui_protocol::{
+        UiFileMutationNotice, UiNotification, UiProgressEvent, UiProgressMetadata,
+    };
+    UiNotification::ProgressUpdated(UiProgressEvent::new(
+        session.clone(),
+        Some(turn.clone()),
+        UiProgressMetadata {
+            file_mutation: Some(UiFileMutationNotice {
+                tool_call_id: Some(call.into()),
+                ..UiFileMutationNotice::new(path, "write")
+            }),
+            ..UiProgressMetadata::new("file")
+        },
+    ))
+}
+
+/// A turn-completed notification.
+pub(crate) fn turn_completed(
+    session: &SessionKey,
+    turn: octos_core::ui_protocol::TurnId,
+) -> octos_core::ui_protocol::UiNotification {
+    octos_core::ui_protocol::UiNotification::TurnCompleted(
+        octos_core::ui_protocol::TurnCompletedEvent {
+            session_id: session.clone(),
+            topic: None,
+            turn_id: turn,
+            cursor: None,
+            tokens_in: None,
+            tokens_out: None,
+            session_result: None,
+            token_usage: None,
+        },
+    )
+}
+
+/// A background-child completion payload on the child's own stream.
+pub(crate) fn background_child_completed(
+    parent: &str,
+    task: &str,
+) -> octos_core::ui_protocol::PayloadV2 {
+    octos_core::ui_protocol::PayloadV2::BackgroundChildCompleted {
+        parent_turn_id: format!("turn-{parent}"),
+        response_to_client_message_id: None,
+        task_id: task.to_owned(),
+        content: "done".into(),
+        tool_call_id: None,
+        message_id: format!("bgm-{task}"),
+        source: "background".into(),
+        persisted_at: chrono::Utc::now(),
+        media: vec![],
+    }
+}
+
+/// Hydrate a session and return the result payload. `after_seq` sets the
+/// incremental cursor on the session stream.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn hydrate_now(
+    state: &std::sync::Arc<crate::api::AppState>,
+    ledger: &std::sync::Arc<super::super::UiProtocolLedger>,
+    stores: &super::super::UiProtocolContractStores,
+    turns: &super::super::SharedActiveTurns,
+    session_id: &octos_core::SessionKey,
+    after_seq: Option<u64>,
+    include: Vec<String>,
+    projection_v2: bool,
+) -> serde_json::Value {
+    use super::super::{
+        ConnectionUiFeatures, SessionHydrateParams, UiCursor, handle_session_hydrate,
+    };
+    let (ws, mut rx) = ws_connection_for_test(8);
+    handle_session_hydrate(
+        &ws,
+        state,
+        ledger,
+        &stores.approvals,
+        &stores.user_questions,
+        turns,
+        None,
+        None,
+        ConnectionUiFeatures {
+            projection_envelope_v2: projection_v2,
+            ..Default::default()
+        },
+        "h".into(),
+        SessionHydrateParams {
+            session_id: session_id.clone(),
+            after: after_seq.map(|seq| UiCursor {
+                stream: session_id.0.clone(),
+                seq,
+            }),
+            include,
+        },
+    )
+    .await;
+    let response = recv_rpc_json(&mut rx).await;
+    response["result"].clone()
+}
