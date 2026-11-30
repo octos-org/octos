@@ -31473,7 +31473,7 @@ async fn handle_session_fork(
                 .map(ToOwned::to_owned)
         })
         .or_else(|| session_open_profiles().lookup(&params.session_id));
-    let (new_key, copied, inherit, fork_profile) = {
+    let (new_key, copied, inherit, fork_profile, inherit_data_dir) = {
         let mut sessions_guard = sessions.lock().await;
         // Reserve the child key across the whole check-then-write: the
         // durable `session_known` check below cannot see a concurrent
@@ -31616,7 +31616,13 @@ async fn handle_session_fork(
             .fork(&params.session_id, &params.new_chat_id, copy)
             .await
         {
-            Ok(new_key) => (new_key, copied_upper as u32, inherit, fork_profile),
+            Ok(new_key) => (
+                new_key,
+                copied_upper as u32,
+                inherit,
+                fork_profile,
+                inherit_data_dir,
+            ),
             Err(error) => {
                 drop(sessions_guard);
                 let _ = send_rpc_error(
@@ -31650,6 +31656,29 @@ async fn handle_session_fork(
             stored.selection,
             stored.approval_policy,
         );
+    } else {
+        // alan0x r4 (P1): a failed earlier fork may have left an ORPHAN
+        // permission record for this child key (written before the crash,
+        // transcript never created). Now that the fork succeeded WITHOUT a
+        // parent selection, the child must fall through to the defaults —
+        // not inherit a stale record from a fork that never happened.
+        let data_dir = inherit_data_dir;
+        let orphan_key = new_key.clone();
+        let orphan_profile = fork_profile.clone();
+        let cleared = tokio::task::spawn_blocking(move || {
+            crate::runtime::session_permissions::clear_session_permission(
+                &data_dir,
+                orphan_profile.as_deref(),
+                &orphan_key,
+            )
+        })
+        .await;
+        if !matches!(cleared, Ok(Ok(()))) {
+            tracing::warn!(
+                session_key = %new_key,
+                "failed to clear an orphan fork permission record"
+            );
+        }
     }
 
     let result = octos_core::ui_protocol::SessionForkResult {

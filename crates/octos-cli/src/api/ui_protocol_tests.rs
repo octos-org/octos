@@ -1207,6 +1207,25 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
                 session_permission_profiles().remove(&parent, None);
             }
         }
+        // alan0x r4: the plain case plants an ORPHAN record at the child key
+        // (as a crashed earlier fork would) — the successful fork must clear
+        // it, not leave the child stuck at read_only.
+        if selection.is_none() {
+            let orphan = parent.fork_child(&format!("{name}-child"));
+            crate::runtime::session_permissions::persist_session_permission(
+                &data_dir,
+                None,
+                &orphan,
+                StoredSessionPermissionProfile {
+                    selection: PermissionProfileSelection {
+                        mode: Mode::ReadOnly,
+                        network: Net::Deny,
+                    },
+                    approval_policy: None,
+                },
+            )
+            .unwrap();
+        }
         let (ws, _rx) = ws_connection_for_test(8);
         handle_session_fork(
             &ws,
