@@ -3222,6 +3222,7 @@ async fn should_reconcile_and_settle_goal_rows_in_m9_task_output_fixture() {
     // Bare session: the routed profile alone identifies the tenant ledger (no `_main` fallback).
     let session = SessionKey::new("api", "m9-goal-row-restore");
     let GoalRowFixture {
+        _cleanup,
         dir: _dir,
         hidden: _hidden,
         state,
