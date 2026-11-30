@@ -1494,3 +1494,30 @@ pub(crate) fn stub_tool_call(id: &str, name: &str, arguments: Value) -> octos_co
         metadata: None,
     }
 }
+
+/// Plant a permission record for a key — `as_dir` plants a directory at the
+/// record path so the clear must fail (fork fail-closed case).
+pub(crate) fn plant_permission_record(
+    data_dir: &std::path::Path,
+    key: &octos_core::SessionKey,
+    mode: octos_core::ui_protocol::PermissionProfileMode,
+    network: octos_core::ui_protocol::PermissionNetworkPolicy,
+    as_dir: bool,
+) {
+    let stored = crate::runtime::session_permissions::StoredSessionPermissionProfile {
+        selection: octos_core::ui_protocol::PermissionProfileSelection { mode, network },
+        approval_policy: None,
+    };
+    let path = crate::runtime::session_permissions::permission_record_path(data_dir, None, key);
+    if path.is_dir() {
+        std::fs::remove_dir(&path).unwrap();
+    }
+    if as_dir {
+        // A directory at the record path: every clear attempt must fail.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        return;
+    }
+    crate::runtime::session_permissions::persist_session_permission(data_dir, None, key, stored)
+        .unwrap();
+}

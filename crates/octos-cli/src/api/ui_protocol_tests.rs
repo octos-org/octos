@@ -1205,33 +1205,28 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
                 session_permission_profiles().remove(&parent, None);
             }
         }
-        // alan0x r4: the plain case plants an ORPHAN record at the child key
-        // (as a crashed earlier fork would) — the successful fork must clear
-        // it, not leave the child stuck at read_only.
+        // alan0x r5: the plain case plants an ORPHAN record at the child
+        // key — first a DIRECTORY so the clear fails and the fork is refused
+        // (fail closed), then a clearable record that must be cleared.
+        let params = |suffix: &str| octos_core::ui_protocol::SessionForkParams {
+            session_id: parent.clone(),
+            new_chat_id: format!("{name}-{suffix}"),
+            copy_messages: None,
+        };
         if selection.is_none() {
             let orphan = parent.fork_child(&format!("{name}-child"));
-            crate::runtime::session_permissions::persist_session_permission(
-                &data_dir,
-                None,
-                &orphan,
-                stored(Mode::ReadOnly, Net::Deny),
-            )
-            .unwrap();
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, true);
+            let (ws, mut rx) = ws_connection_for_test(8);
+            handle_session_fork(&ws, &state, None, None, "f0".into(), params("child")).await;
+            let refused = recv_rpc_json(&mut rx).await;
+            assert_eq!(
+                refused["error"]["data"]["kind"],
+                "fork_permission_inherit_failed"
+            );
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, false);
         }
         let (ws, _rx) = ws_connection_for_test(8);
-        handle_session_fork(
-            &ws,
-            &state,
-            None,
-            None,
-            "f".into(),
-            octos_core::ui_protocol::SessionForkParams {
-                session_id: parent.clone(),
-                new_chat_id: format!("{name}-child"),
-                copy_messages: None,
-            },
-        )
-        .await;
+        handle_session_fork(&ws, &state, None, None, "f".into(), params("child")).await;
         let child = parent.fork_child(&format!("{name}-child"));
         let stored = effective_session_permission_state(&state, &child, None).unwrap();
         assert_eq!(stored.selection.mode, expect_mode, "{name}: mode");
