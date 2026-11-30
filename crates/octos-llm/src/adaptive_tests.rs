@@ -223,4 +223,64 @@ fn auto_escalation_state_is_session_scoped() {
 // RFC-3 (#1292) — lane-aware provider selection
 // ──────────────────────────────────────────────────────────────────
 
+struct QosHistory {
+    events: Mutex<Vec<QosAttemptEvent>>,
+    full: AtomicBool,
+}
+impl QosHistory {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            full: AtomicBool::new(false),
+        }
+    }
+}
+impl QosHistoryRecorder for QosHistory {
+    fn record_attempt(&self, event: QosAttemptEvent) {
+        if !self.full.load(Ordering::Relaxed) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+}
+#[tokio::test]
+async fn should_record_success_failure_attempts_with_run_attribution() {
+    let router = AdaptiveRouter::new(
+        vec![
+            mock_provider("primary", "m1", 5, true, "Primary"),
+            mock_provider("fallback", "m2", 1, false, ""),
+        ],
+        &[],
+        AdaptiveConfig {
+            probe_probability: 0.0,
+            ..Default::default()
+        },
+    );
+    let history = Arc::new(QosHistory::new());
+    router.set_qos_history_recorder(history.clone());
+    with_router_context(
+        RouterContext {
+            session_id: Some("session-a".into()),
+            turn_id: Some("run-a".into()),
+        },
+        router.chat(&[], &[], &ChatConfig::default()),
+    )
+    .await
+    .unwrap();
+    let events = history.events.lock().unwrap().clone();
+    assert_eq!(events.len(), 2, "events={events:?}");
+    assert_eq!(events[1].kind, QosAttemptKind::Retry);
+    assert_eq!(events[1].session_id.as_deref(), Some("session-a"));
+    assert_eq!(events[1].run_id.as_deref(), Some("run-a"));
+    let json = serde_json::to_string(&*events).unwrap();
+    assert!(!json.contains("429") && !json.contains("rate limited"));
+    history.full.store(true, Ordering::Relaxed);
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        router.chat(&[], &[], &ChatConfig::default()),
+    )
+    .await
+    .expect("routing waited for full QoS history")
+    .unwrap();
+}
+
 // ── FailFast policy tests ─────────────────────────────────────────────
