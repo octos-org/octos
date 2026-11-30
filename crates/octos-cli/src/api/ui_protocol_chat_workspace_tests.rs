@@ -199,9 +199,25 @@ async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() 
     chat_workspace::FAIL_FOLDER_REMOVAL.with(|fail| fail.set(false));
     let transcript = octos_bus::SessionHandle::session_exists(&profile.data_dir, &a);
     assert!(root_a.is_dir() && !gone(&a) && transcript);
+    // T-0793 (N12 P1): the chat's snapshot store must not survive the delete.
+    let snap = profile
+        .data_dir
+        .join("snapshots")
+        .join(octos_agent::snapshot::workspace_hash(&root_a));
+    std::fs::create_dir_all(snap.join("objects")).unwrap();
+    std::fs::write(snap.join("objects/aa"), "FAKE_CHAT_MARKER_T0793").unwrap();
+    let snap_b = profile
+        .data_dir
+        .join("snapshots")
+        .join(octos_agent::snapshot::workspace_hash(&root_b));
+    std::fs::create_dir_all(&snap_b).unwrap();
     assert!(delete(&a).await.is_success() && gone(&a));
     assert!(!root_a.exists());
-    assert!(root_b.is_dir());
+    assert!(!snap.exists(), "the deleted chat's snapshot store survived");
+    assert!(
+        root_b.is_dir() && snap_b.is_dir(),
+        "another chat lost its store"
+    );
 
     // A recorded chat whose folder is gone, or is a symlink, stays a chat: it
     // is refused, never run elsewhere, keeps its limits, and still deletes.
@@ -218,8 +234,15 @@ async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() 
     );
     assert_eq!(set(full, None).await, Err(json!("runtime_unavailable")));
     assert!(writable_runtime(&profile, &b, &elsewhere).await.is_err());
+    // BH3GEI r4: the broken folder's legacy store still goes (record-derived, never the symlink).
+    let snap_broken = profile
+        .data_dir
+        .join("snapshots")
+        .join(octos_agent::snapshot::workspace_hash(&root_b));
+    std::fs::create_dir_all(&snap_broken).unwrap();
     assert!(delete(&b).await.is_success() && gone(&b));
     assert!(elsewhere.is_dir() && !root_b.exists());
+    assert!(!snap_broken.exists(), "broken-folder store survived");
 }
 
 /// TEST-DIET category 3: a chat's tools refuse `../`, absolute paths and
@@ -536,4 +559,49 @@ async fn chat_tools_cannot_leave_the_chat_folder() {
             octos_bus::session_artifacts::delivered_copy_path(&profile.data_dir, &a, &reference);
         assert!(!copy.exists(), "a download copy of {reference}");
     }
+}
+
+// T-0793 (N12 P1): a chat session never mounts the snapshot manager, even
+// with profile snapshots enabled — no snapshot of a 0700 chat folder can
+// land outside the hidden root. A code session keeps the feature.
+#[tokio::test]
+async fn a_chat_never_mounts_the_snapshot_manager() {
+    let (temp, _hidden) = chat_workspace::tempdir_with_hidden_guard();
+    let data_dir = temp.path().join("profiles").join(PROFILE).join("data");
+    let mut profile = make_m11e_profile_with_llm_and_sandbox(
+        PROFILE,
+        &data_dir,
+        unused_llm(),
+        octos_agent::SandboxConfig::default(),
+    )
+    .await;
+    Arc::get_mut(&mut profile).unwrap().snapshots = Some(octos_agent::SnapshotConfig {
+        enabled: true,
+        keep_last: 10,
+    });
+    let sessions = Arc::new(tokio::sync::Mutex::new(
+        octos_bus::SessionManager::open(temp.path()).expect("session manager"),
+    ));
+    let mut profiles = std::collections::HashMap::new();
+    profiles.insert(PROFILE.to_string(), profile.clone());
+    let state = Arc::new(AppState {
+        profiles,
+        sessions: Some(sessions),
+        ..AppState::empty_for_tests()
+    });
+    let chat = chat_key("no-snap");
+    let root = create_chat(&state, chat.clone()).await.expect("chat");
+    let runtime = writable_runtime(&profile, &chat, &root).await.unwrap();
+    assert!(
+        runtime.agent.snapshot_manager().is_none(),
+        "a chat mounted the snapshot manager"
+    );
+    let code = chat_key("code-snap");
+    let top = temp.path().join("code-ws");
+    std::fs::create_dir_all(&top).unwrap();
+    let runtime = writable_runtime(&profile, &code, &top).await.unwrap();
+    assert!(
+        runtime.agent.snapshot_manager().is_some(),
+        "a code session lost snapshots"
+    );
 }
