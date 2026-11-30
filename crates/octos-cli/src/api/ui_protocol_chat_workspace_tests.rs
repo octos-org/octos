@@ -251,7 +251,8 @@ async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() 
 #[tokio::test]
 async fn hot_installed_skill_reaches_the_next_session_lookup_without_restart() {
     let (temp, _hidden) = chat_workspace::tempdir_with_hidden_guard();
-    let (mut state, profile) = state_with_profile_llm(temp.path(), PROFILE, unused_llm()).await;
+    let (mut state, profile, _cleanup) =
+        state_with_profile_llm(temp.path(), PROFILE, unused_llm()).await;
     with_profile_store(&mut state, &temp.path().join("store"), &profile);
     let has_skill =
         |rt: &Arc<crate::runtime::ProfileRuntime>| rt.system_prompt.contains("hot-skill-iris");

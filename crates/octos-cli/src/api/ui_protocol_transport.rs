@@ -26353,6 +26353,56 @@ fn insert_profile_runtime_if_current(
 /// rebuilds eagerly; both paths converge on the same runtime state. On a
 /// rebuild error the stale runtime keeps serving (logged) — a half-written
 /// skill tree must not take chat down.
+/// alan0x r4 (P2): the recursive fingerprint scan walks and stats every
+/// file under every plugin root — it runs on a blocking thread, and
+/// concurrent requests for the same profile coalesce onto one scan.
+fn skill_scan_inflight() -> &'static tokio::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<u64>>>,
+> {
+    static INFLIGHT: std::sync::OnceLock<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<u64>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(Default::default)
+}
+
+async fn skills_layer_fingerprint_async(profile_id: &str, dirs: Vec<std::path::PathBuf>) -> u64 {
+    let fallback = dirs.clone();
+    let mut rx = {
+        let mut map = skill_scan_inflight().lock().await;
+        match map.get(profile_id) {
+            Some(rx) => rx.clone(),
+            None => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                map.insert(profile_id.to_owned(), rx.clone());
+                let profile = profile_id.to_owned();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::runtime::profile::skills_layer_fingerprint(&dirs)
+                    })
+                    .await
+                    .ok();
+                    let _ = tx.send(result);
+                    skill_scan_inflight().lock().await.remove(&profile);
+                });
+                rx
+            }
+        }
+    };
+    let result = rx
+        .wait_for(|result| result.is_some())
+        .await
+        .ok()
+        .and_then(|guard| *guard);
+    match result {
+        Some(fingerprint) => fingerprint,
+        // The scanner task vanished without a result (join failure); scan
+        // inline rather than stall the request.
+        None => crate::runtime::profile::skills_layer_fingerprint(&fallback),
+    }
+}
+
 async fn ensure_profile_runtime_skills_fresh(
     state: &AppState,
     profile_id: &str,
@@ -26363,14 +26413,13 @@ async fn ensure_profile_runtime_skills_fresh(
     if dynamic_profile_runtime_key(state, profile_id).is_none() {
         return runtime;
     }
-    let fresh = crate::runtime::profile::skills_layer_fingerprint(
-        &runtime
-            .plugin_dirs
-            .iter()
-            .cloned()
-            .chain([runtime.data_dir.join("skills")])
-            .collect::<Vec<_>>(),
-    );
+    let dirs = runtime
+        .plugin_dirs
+        .iter()
+        .cloned()
+        .chain([runtime.data_dir.join("skills")])
+        .collect::<Vec<_>>();
+    let fresh = skills_layer_fingerprint_async(profile_id, dirs).await;
     if fresh == runtime.skills_fingerprint {
         return runtime;
     }
