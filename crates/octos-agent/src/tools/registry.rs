@@ -16,13 +16,13 @@ use crate::task_supervisor::TaskSupervisor;
 use super::CodeStructureTool;
 use super::policy::{self, ToolPolicy};
 use super::{
-    ApplyPatchTool, AskUserQuestionTool, BrowserTool, CheckWorkspaceContractTool, CloseAgentTool,
-    ConfigureToolTool, DiffEditTool, EditFileTool, ExecCommandTool, GlobTool, GrepTool,
-    ImageGenerationTool, ListDirTool, ReadFileTool, RequestUserInputTool, ResumeAgentTool,
-    SendInputTool, ShellTool, SpawnAgentTool, Tool, ToolCatalogEntry, ToolConfigStore, ToolResult,
-    ToolSearchTool, ToolSuggestTool, UpdatePlanTool, ViewImageTool, WaitAgentTool,
-    WatchExternalJobTool, WebFetchTool, WebSearchTool, WorkspaceDiffTool, WorkspaceLogTool,
-    WorkspaceShowTool, WriteFileTool, WriteStdinTool,
+    ApplyPatchTool, AskUserQuestionTool, BrowserTool, CargoFetchTool, CheckWorkspaceContractTool,
+    CloseAgentTool, ConfigureToolTool, DiffEditTool, EditFileTool, ExecCommandTool, GlobTool,
+    GrepTool, ImageGenerationTool, ListDirTool, ReadFileTool, RequestUserInputTool,
+    ResumeAgentTool, SendInputTool, ShellTool, SpawnAgentTool, Tool, ToolCatalogEntry,
+    ToolConfigStore, ToolResult, ToolSearchTool, ToolSuggestTool, UpdatePlanTool, ViewImageTool,
+    WaitAgentTool, WatchExternalJobTool, WebFetchTool, WebSearchTool, WorkspaceDiffTool,
+    WorkspaceLogTool, WorkspaceShowTool, WriteFileTool, WriteStdinTool,
 };
 use crate::sandbox::{NoSandbox, Sandbox};
 
@@ -41,7 +41,10 @@ fn policy_equivalent_tool_names(name: &str) -> Vec<&str> {
     }
 }
 
-fn evaluate_provider_policy_equivalent(policy: &ToolPolicy, name: &str) -> policy::PolicyDecision {
+pub(super) fn evaluate_provider_policy_equivalent(
+    policy: &ToolPolicy,
+    name: &str,
+) -> policy::PolicyDecision {
     let names = policy_equivalent_tool_names(name);
     for entry in &policy.deny {
         if names
@@ -57,7 +60,7 @@ fn evaluate_provider_policy_equivalent(policy: &ToolPolicy, name: &str) -> polic
         || policy.allow.iter().any(|entry| {
             names
                 .iter()
-                .any(|candidate| policy::entry_matches(entry, candidate))
+                .any(|candidate| policy::allow_entry_matches(entry, candidate))
         })
     {
         return policy::PolicyDecision::Allow;
@@ -1233,7 +1236,7 @@ impl ToolRegistry {
                     preserved.contains(name)
                         || allow_entries
                             .iter()
-                            .any(|entry| policy::entry_matches(entry, name))
+                            .any(|entry| policy::allow_entry_matches(entry, name))
                 });
             }
             ProfileTools::DenyList { tools: deny } => {
@@ -1747,6 +1750,12 @@ impl ToolRegistry {
             .register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
         registry.register(WebSearchTool::new());
         registry.register(WebFetchTool::new());
+        registry.register(
+            CargoFetchTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access)
+                .with_registry_credentials(permissions.permission_profile.is_dangerous()),
+        );
         registry.register(BrowserTool::new());
         registry.register(CheckWorkspaceContractTool::new(cwd));
         registry.register(WorkspaceLogTool::new(cwd));
@@ -1876,6 +1885,7 @@ impl ToolRegistry {
         "glob",
         "grep",
         "list_dir",
+        "cargo_fetch",
         "check_workspace_contract",
         "workspace_log",
         "workspace_show",
@@ -1983,6 +1993,14 @@ impl ToolRegistry {
         registry.register(GrepTool::new(cwd));
         registry
             .register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        if self.get("cargo_fetch").is_some() {
+            registry.register(
+                CargoFetchTool::new(cwd)
+                    .with_filesystem_scope(permissions.filesystem_scope)
+                    .with_file_access(permissions.file_access)
+                    .with_registry_credentials(permissions.permission_profile.is_dangerous()),
+            );
+        }
         registry.register(CheckWorkspaceContractTool::new(cwd));
         registry.register(WorkspaceLogTool::new(cwd));
         registry.register(WorkspaceShowTool::new(cwd));

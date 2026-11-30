@@ -257,12 +257,22 @@ fn parse_grant(value: Option<&Value>, task_id: &str) -> Result<WorkerGrant, Stri
         Some(fs) => parse_fs(fs, task_id)?,
     };
 
+    let cargo_registry_credentials = match obj.get("cargo_registry_credentials") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(format!(
+                "task `{task_id}`: `grant.cargo_registry_credentials` must be a boolean"
+            ));
+        }
+    };
     let grant = WorkerGrant {
         network,
         tools,
         fs: fs.scope,
         write_paths: fs.write_paths,
         create_only: fs.create_only,
+        cargo_registry_credentials,
     };
     grant
         .validate()
@@ -398,6 +408,12 @@ fn parse_fs(value: &Value, task_id: &str) -> Result<ParsedFs, String> {
 /// user/system-owned (see the module docs). Keep in sync with the
 /// `input_schema` enum below.
 const MODEL_ALLOWED_TRANSITIONS: [&str; 2] = ["complete", "blocked"];
+
+fn may_delegate_registry_credentials(ctx: &ToolContext) -> bool {
+    ctx.effective_permissions
+        .as_ref()
+        .is_some_and(|permissions| permissions.is_dangerous())
+}
 
 fn session_from_ctx(ctx: &ToolContext) -> Option<SessionKey> {
     ctx.parent_session_key
@@ -719,7 +735,11 @@ impl Tool for GoalPlanTool {
                                     "tools": {
                                         "type": "array",
                                         "items": { "type": "string" },
-                                        "description": "The tools the worker may hold. Omit = the base file tools (read_file/write_file/edit_file/glob/grep/list_dir/shell). Add web_fetch/web_search (each REQUIRES a network grant)."
+                                        "description": "The tools the worker may hold. Omit = the base file tools (read_file/write_file/edit_file/glob/grep/list_dir/shell). cargo_fetch/web_fetch/web_search each REQUIRE a network grant; cargo_fetch also honors the fs write fence."
+                                    },
+                                    "cargo_registry_credentials": {
+                                        "type": "boolean",
+                                        "description": "Explicitly allow cargo_fetch to read origin-bound CARGO_REGISTRIES_* host credentials. Omit = denied; network alone never grants them. Keeper must have DangerFullAccess."
                                     },
                                     "fs": {
                                         "description": "Omit/workspace: read+write in own scratch dir. host: full daemon-user filesystem access; grant only if needed. Object: only listed workspace-relative paths are writable (* and ? per segment; no **); all others read-only. Enforced for file tools and shell. create_only permits creation, never edits, overwrites or deletion.",
@@ -796,7 +816,13 @@ impl Tool for GoalPlanTool {
             }
         };
         match default_agent_orchestrator()
-            .model_create_fleet_plan(&session_id, &self.profile_id, tasks, fleet_now_ms())
+            .model_create_fleet_plan(
+                &session_id,
+                &self.profile_id,
+                tasks,
+                may_delegate_registry_credentials(ctx),
+                fleet_now_ms(),
+            )
             .await
         {
             Ok(outcome) => Ok(ToolResult {
@@ -963,6 +989,10 @@ impl Tool for GoalGrantTool {
                             "additionalProperties": false
                         },
                         "tools": { "type": "array", "items": { "type": "string" } },
+                        "cargo_registry_credentials": {
+                            "type": "boolean",
+                            "description": "Explicitly allow cargo_fetch to use origin-bound CARGO_REGISTRIES_* host credentials; omit = denied. Keeper must have DangerFullAccess."
+                        },
                         "fs": {
                             "description": "\"workspace\" | \"host\", or the #1976 per-path write fence object {\"write\": [globs], \"create_only\": bool} (same shape as goal_plan's task grant).",
                             "oneOf": [
@@ -1045,6 +1075,7 @@ impl Tool for GoalGrantTool {
                 &self.profile_id,
                 task_id,
                 grant,
+                may_delegate_registry_credentials(ctx),
                 fleet_now_ms(),
             )
             .await
@@ -2020,17 +2051,14 @@ impl Tool for MonitorDeleteTool {
 }
 
 #[cfg(test)]
-mod declared_inputs_tests {
+mod tests {
     use super::*;
     use octos_core::task_inputs::{DeclaredInput, InputKind};
-
     fn plan(task: Value) -> Value {
         json!({ "tasks": [task] })
     }
-
     #[test]
     fn should_offer_task_inputs_to_the_planner_and_carry_them_onto_the_task() {
-        // The keeper is told what declaring an input does...
         let schema = GoalPlanTool::new("p").input_schema();
         let field = &schema["properties"]["tasks"]["items"]["properties"]["inputs"];
         assert!(
@@ -2040,7 +2068,6 @@ mod declared_inputs_tests {
                 .contains("FIRST model request"),
             "{field}"
         );
-        // ...and what it declares reaches the task.
         let tasks = parse_task_specs(&plan(json!({
             "task_id": "fix",
             "title": "Fix the failing test",
@@ -2050,7 +2077,6 @@ mod declared_inputs_tests {
             ],
         })))
         .unwrap();
-
         assert_eq!(
             tasks[0].inputs,
             [
@@ -2062,7 +2088,6 @@ mod declared_inputs_tests {
             ]
         );
     }
-
     #[test]
     fn should_reject_plan_when_a_tasks_inputs_are_malformed() {
         for bad in [
@@ -2082,20 +2107,9 @@ mod declared_inputs_tests {
             );
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn plan(task: Value) -> Value {
-        json!({ "tasks": [task] })
-    }
-
     fn full_trust() -> Value {
         json!({ "fs": "host", "network": { "mode": "full" } })
     }
-
     #[test]
     fn should_make_the_named_command_an_acceptance_criterion_when_task_names_a_failing_test() {
         let tasks = parse_task_specs(&plan(json!({
@@ -2105,7 +2119,6 @@ mod tests {
             "grant": full_trust(),
         })))
         .unwrap();
-
         let task = &tasks[0];
         let goal = task
             .failing_test
@@ -2122,7 +2135,6 @@ mod tests {
             },
         );
     }
-
     #[test]
     fn should_name_the_listed_criterion_when_failing_test_is_also_an_acceptance_command() {
         let tasks = parse_task_specs(&plan(json!({
@@ -2133,7 +2145,6 @@ mod tests {
             "grant": full_trust(),
         })))
         .unwrap();
-
         let task = &tasks[0];
         assert_eq!(task.acceptance.len(), 2, "the command is not listed twice");
         assert_eq!(
@@ -2141,7 +2152,6 @@ mod tests {
             task.acceptance[1].id,
         );
     }
-
     #[test]
     fn should_leave_task_ordinary_when_no_failing_test_is_named() {
         for task in [
@@ -2152,7 +2162,6 @@ mod tests {
             assert_eq!(tasks[0].failing_test, None);
         }
     }
-
     #[test]
     fn should_reject_plan_when_failing_test_is_not_a_command_string() {
         for bad in [json!(""), json!("   "), json!(42), json!(["cargo", "test"])] {
@@ -2169,7 +2178,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn should_describe_failing_test_in_the_plan_tool_schema() {
         let schema = GoalPlanTool::new("p").input_schema();
@@ -2180,5 +2188,18 @@ mod tests {
             description.contains("fs=host") && description.contains("network.mode=full"),
             "the keeper must be told which grant a failing test needs: {description}",
         );
+    }
+    #[test]
+    fn should_require_dangerous_keeper_for_registry_credential_delegation() {
+        let mut ctx = ToolContext::zero();
+        assert!(!may_delegate_registry_credentials(&ctx));
+        ctx.effective_permissions = Some(std::sync::Arc::new(
+            octos_agent::EffectivePermissions::workspace_write(),
+        ));
+        assert!(!may_delegate_registry_credentials(&ctx));
+        ctx.effective_permissions = Some(std::sync::Arc::new(
+            octos_agent::EffectivePermissions::danger_full_access(),
+        ));
+        assert!(may_delegate_registry_credentials(&ctx));
     }
 }

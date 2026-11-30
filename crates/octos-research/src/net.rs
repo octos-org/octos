@@ -206,6 +206,45 @@ pub async fn pinned_get(
     initial_url: &str,
     cfg: PinnedFetch<'_>,
 ) -> Result<reqwest::Response, String> {
+    pinned_get_inner(initial_url, cfg, None).await
+}
+
+/// Authenticated variant of [`pinned_get`]. The raw Cargo `Authorization`
+/// value is scoped to the initial scheme/host/port origin: redirects are still
+/// checked, but another origin never receives the credential.
+pub async fn pinned_get_with_authorization(
+    initial_url: &str,
+    authorization: &str,
+    cfg: PinnedFetch<'_>,
+) -> Result<reqwest::Response, String> {
+    pinned_get_inner(initial_url, cfg, Some(authorization)).await
+}
+
+fn retain_authorization_for_redirect(
+    authorization: &mut Option<&str>,
+    next: &Url,
+    authenticated_origin: &url::Origin,
+) {
+    if next.origin() != *authenticated_origin {
+        *authorization = None;
+    }
+}
+
+fn sensitive_authorization(value: &str) -> Result<reqwest::header::HeaderValue, String> {
+    let mut header = reqwest::header::HeaderValue::from_str(value)
+        .map_err(|_| "invalid authorization header".to_string())?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+async fn pinned_get_inner(
+    initial_url: &str,
+    cfg: PinnedFetch<'_>,
+    mut authorization: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let auth_origin = Url::parse(initial_url)
+        .map_err(|_| "invalid URL".to_string())?
+        .origin();
     let mut current = initial_url.to_string();
     for _ in 0..MAX_REDIRECTS {
         if let Some(pre_check) = cfg.pre_check {
@@ -222,8 +261,19 @@ pub async fn pinned_get(
         let client = pinned_builder(&host, &addrs, cfg.timeout, cfg.user_agent)
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))?;
-        let response = client
-            .get(&current)
+        let mut request = client.get(&current);
+        let current_origin = Url::parse(&current)
+            .map_err(|_| "invalid URL".to_string())?
+            .origin();
+        if let Some(authorization) = authorization
+            && current_origin == auth_origin
+        {
+            request = request.header(
+                reqwest::header::AUTHORIZATION,
+                sensitive_authorization(authorization)?,
+            );
+        }
+        let response = request
             .send()
             .await
             .map_err(|e| format!("fetch failed: {e}"))?;
@@ -235,10 +285,13 @@ pub async fn pinned_get(
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| "redirect with no Location header".to_string())?;
-        current = Url::parse(&current)
+        let next = Url::parse(&current)
             .and_then(|b| b.join(location))
-            .map_err(|_| format!("invalid redirect URL: {location}"))?
-            .to_string();
+            .map_err(|_| format!("invalid redirect URL: {location}"))?;
+        // A → B → A must not resurrect the credential. Once a chain leaves
+        // its authenticated origin, it stays anonymous forever.
+        retain_authorization_for_redirect(&mut authorization, &next, &auth_origin);
+        current = next.to_string();
     }
     Err(format!("too many redirects (max {MAX_REDIRECTS})"))
 }
@@ -296,7 +349,6 @@ pub async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test]
     async fn should_block_private_urls_without_network() {
         for url in [
@@ -340,7 +392,6 @@ mod tests {
             "error must keep the module's fail-closed taxonomy: {err}"
         );
     }
-
     #[test]
     fn should_block_answer_set_containing_private_ip() {
         // A mixed answer (public + private) is how a rebinding resolver
@@ -355,7 +406,6 @@ mod tests {
             "private answers must be reported with the module's taxonomy"
         );
     }
-
     // --- pinned_get's pre-check ordering ---
 
     /// The per-host gate must fire BEFORE [`check_url`]: a refused host
@@ -375,5 +425,19 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, "gate said no");
+    }
+    #[test]
+    fn should_drop_sensitive_authorization_permanently_after_cross_origin_redirect() {
+        let a = Url::parse("https://registry.example.com/").unwrap();
+        let b = Url::parse("https://cdn.example.com/").unwrap();
+        let mut authorization = Some("secret-token");
+        retain_authorization_for_redirect(&mut authorization, &b, &a.origin());
+        retain_authorization_for_redirect(&mut authorization, &a, &a.origin());
+        assert!(authorization.is_none(), "A → B → A stays anonymous");
+        assert!(
+            sensitive_authorization("secret-token")
+                .unwrap()
+                .is_sensitive()
+        );
     }
 }

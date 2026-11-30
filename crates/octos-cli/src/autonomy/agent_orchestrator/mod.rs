@@ -8350,10 +8350,21 @@ impl InProcessAgentOrchestrator {
         session_id: &SessionKey,
         profile_id: &str,
         tasks: Vec<TaskSpec>,
+        registry_credentials_allowed: bool,
         now_ms: u64,
     ) -> Result<Value, String> {
         if tasks.is_empty() {
             return Err("goal_plan requires at least one task".to_owned());
+        }
+        if !registry_credentials_allowed
+            && tasks
+                .iter()
+                .any(|task| task.grant.cargo_registry_credentials)
+        {
+            return Err(
+                "cargo registry credential delegation requires DangerFullAccess on the keeper"
+                    .to_owned(),
+            );
         }
         // The tool passes the PLAIN wire key; re-scope to THIS folder's goal
         // (mirrors `model_transition_goal`).
@@ -8662,6 +8673,7 @@ impl InProcessAgentOrchestrator {
         profile_id: &str,
         task_id: &str,
         grant: Option<WorkerGrant>,
+        registry_credentials_allowed: bool,
         now_ms: u64,
     ) -> Result<Value, String> {
         let key = self.scoped_goal_key(session_id);
@@ -8726,6 +8738,12 @@ impl InProcessAgentOrchestrator {
         // re-`validate()`d — an incoherent grant never reaches the plan/worker,
         // and the keeper can always grant LESS than requested.
         let chosen = grant.unwrap_or_else(|| requested.clone());
+        if chosen.cargo_registry_credentials && !registry_credentials_allowed {
+            return Err(
+                "cargo registry credential delegation requires DangerFullAccess on the keeper"
+                    .to_owned(),
+            );
+        }
         chosen
             .validate()
             .map_err(|e| format!("invalid grant: {e}"))?;

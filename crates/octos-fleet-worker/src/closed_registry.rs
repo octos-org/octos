@@ -28,8 +28,8 @@ use octos_agent::sandbox::Sandbox;
 use octos_agent::tools::policy::ToolPolicy;
 use octos_agent::tools::write_grant::{WriteGrantViolationSink, WritePathGrant};
 use octos_agent::tools::{
-    EditFileTool, GlobTool, GrepTool, ListDirTool, ReadFileTool, ShellTool, ToolRegistry,
-    WebFetchTool, WebSearchTool, WriteFileTool,
+    CargoFetchTool, EditFileTool, GlobTool, GrepTool, ListDirTool, ReadFileTool, ShellTool,
+    ToolRegistry, WebFetchTool, WebSearchTool, WriteFileTool,
 };
 use octos_fleet::WorkerGrant;
 
@@ -208,11 +208,24 @@ pub fn build_fleet_worker_registry(
             "glob" => r.register(GlobTool::new(cwd).with_filesystem_scope(scope)),
             "grep" => r.register(GrepTool::new(cwd).with_filesystem_scope(scope)),
             "list_dir" => r.register(ListDirTool::new(cwd).with_filesystem_scope(scope)),
+            "cargo_fetch" => {
+                let mut tool = match grant.network.web_allowlist() {
+                    Some(hosts) => CargoFetchTool::new(cwd).with_host_allowlist(hosts.to_vec()),
+                    None => CargoFetchTool::new(cwd),
+                }
+                .with_filesystem_scope(scope)
+                .with_file_access(access)
+                .with_registry_credentials(grant.cargo_registry_credentials);
+                if let Some(fence) = &write_fence {
+                    tool = tool.with_write_grant(fence.clone());
+                }
+                r.register(tool);
+            }
             // The network content tools — buildable ONLY under a network grant
             // (`validate()` rejects them under `None`). `web_fetch` ENFORCES the
             // per-host allowlist (`Hosts` → the list; `Full` → unrestricted, the
-            // private-IP block still applies). This is the ONLY network path
-            // under `Hosts` (the shell has no raw egress there).
+            // private-IP block still applies). These tools are the ONLY network
+            // paths under `Hosts` (the shell has no raw egress there).
             "web_fetch" => {
                 let tool = match grant.network.web_allowlist() {
                     Some(hosts) => WebFetchTool::new().with_host_allowlist(hosts.to_vec()),

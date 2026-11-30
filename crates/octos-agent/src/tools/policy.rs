@@ -88,13 +88,15 @@ impl ToolPolicy {
             }
         }
 
-        // Empty allow list = allow everything not denied.
+        // Empty allow preserves the repository's existing unrestricted default,
+        // including exact-allow-only tools. A NON-EMPTY "*" filter is different:
+        // it must explicitly name those tools rather than expanding implicitly.
         if self.allow.is_empty() {
             return PolicyDecision::Allow;
         }
 
         for entry in &self.allow {
-            if entry_matches(entry, tool_name) {
+            if allow_entry_matches(entry, tool_name) {
                 return PolicyDecision::Allow;
             }
         }
@@ -152,11 +154,26 @@ impl ToolPolicy {
 }
 
 /// Check if a policy entry (group, wildcard, or exact name) matches a tool name.
+fn exact_allow_only(tool_name: &str) -> bool {
+    tool_name == "cargo_fetch"
+}
+
+/// Allow-list matching for capabilities whose write/credential effects must be
+/// granted explicitly. Group and wildcard allows never match these tools.
+pub(crate) fn allow_entry_matches(entry: &str, tool_name: &str) -> bool {
+    (!exact_allow_only(tool_name) || entry == tool_name) && entry_matches(entry, tool_name)
+}
+
 pub(crate) fn entry_matches(entry: &str, tool_name: &str) -> bool {
     // Robot-tier groups resolve through the dynamic registry so integrators
     // register tool-to-tier mappings at runtime.
     if entry_is_robot_group(entry) {
         return robot_groups::group_covers_tool(entry, tool_name);
+    }
+    // Deny-only capability classifications. The allow evaluator filters these
+    // entries out for exact-allow tools before reaching this matcher.
+    if exact_allow_only(tool_name) && matches!(entry, "group:fs" | "group:web") {
+        return true;
     }
     // Static named groups (group:fs, group:runtime, ...)
     if let Some(tools) = expand_group(entry) {
@@ -370,4 +387,46 @@ pub fn keep_tool_in_slides_session(tool_name: &str) -> bool {
         tool_name,
         "mofa_slides" | "mofa_make" | "mofa_describe_content_type"
     ) || !tool_name.starts_with("mofa_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::ProfileTools;
+    #[test]
+    fn cargo_fetch_requires_exact_allow_and_retains_deny_coverage() {
+        let policy = |allow: &[&str], deny: &[&str]| ToolPolicy {
+            allow: allow.iter().map(|entry| (*entry).to_owned()).collect(),
+            deny: deny.iter().map(|entry| (*entry).to_owned()).collect(),
+            ..ToolPolicy::default()
+        };
+        let provider_allowed = |policy: &ToolPolicy| {
+            super::super::registry::evaluate_provider_policy_equivalent(policy, "cargo_fetch")
+                == PolicyDecision::Allow
+        };
+        assert!(policy(&[], &[]).is_allowed("cargo_fetch"));
+        let exact = policy(&["cargo_fetch"], &[]);
+        assert!(exact.is_allowed("cargo_fetch"));
+        assert!(provider_allowed(&exact));
+        for entry in ["group:web", "group:fs", "*"] {
+            let allow = policy(&[entry], &[]);
+            let deny = policy(&[], &[entry]);
+            assert!(!allow.is_allowed("cargo_fetch"));
+            assert!(!deny.is_allowed("cargo_fetch"));
+            assert!(
+                !ProfileTools::AllowList {
+                    tools: vec![entry.to_owned()],
+                }
+                .allows("cargo_fetch")
+            );
+            assert!(
+                !ProfileTools::DenyList {
+                    tools: vec![entry.to_owned()],
+                }
+                .allows("cargo_fetch")
+            );
+            assert!(!provider_allowed(&allow));
+            assert!(!provider_allowed(&deny));
+        }
+    }
 }

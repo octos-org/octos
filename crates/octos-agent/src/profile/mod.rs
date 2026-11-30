@@ -107,10 +107,12 @@ pub enum ProfileSource {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ProfileTools {
-    /// Pass-through filter — registry is not narrowed.
+    /// Pass-through filter — the existing unrestricted registry default,
+    /// including tools whose non-empty allow lists require an exact name.
     #[default]
     Default,
-    /// Explicit whitelist. Only listed tools (or groups) are kept.
+    /// Explicit whitelist. Only listed tools (or groups) are kept. Exact-allow
+    /// capabilities are not granted indirectly by a group or wildcard.
     AllowList {
         /// Tool names or `group:<id>` references to keep.
         #[serde(default)]
@@ -137,14 +139,17 @@ impl ProfileTools {
     /// predicate FIRST and skip registration when the profile excludes
     /// the tool.
     pub fn allows(&self, tool_name: &str) -> bool {
-        use crate::tools::policy::entry_matches;
+        use crate::tools::policy::{allow_entry_matches, entry_matches};
         match self {
             Self::Default => true,
             Self::AllowList { tools } => {
                 // Empty allow lists are treated as pass-through by
                 // `filter_by_profile` (with a warning); agree with it so
                 // the bootstrap gate never drops a tool the filter keeps.
-                tools.is_empty() || tools.iter().any(|entry| entry_matches(entry, tool_name))
+                tools.is_empty()
+                    || tools
+                        .iter()
+                        .any(|entry| allow_entry_matches(entry, tool_name))
             }
             Self::DenyList { tools } => !tools.iter().any(|entry| entry_matches(entry, tool_name)),
         }

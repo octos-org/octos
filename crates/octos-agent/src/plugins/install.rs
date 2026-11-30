@@ -551,13 +551,14 @@ mod execution_gate_tests {
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            // Windows/Other resolve to AppContainer or Docker; both must either
-            // honour the policy or refuse with the Docker env reason.
+            // Windows/Other may use AppContainer, refuse Docker's env loss, or
+            // fail closed with no backend; none may run the command unconfined.
             for requires_network in [false, true] {
                 match lifecycle_sandbox(&dir, requires_network) {
                     Ok(_) => {}
                     Err(e) => assert!(
-                        e.to_string().contains("hardware_lifecycle.env"),
+                        e.to_string().contains("hardware_lifecycle.env")
+                            || e.to_string().contains("found no sandbox backend"),
                         "unexpected refusal on network={requires_network}: {e}"
                     ),
                 }

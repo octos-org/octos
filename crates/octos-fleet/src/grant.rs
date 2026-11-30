@@ -35,7 +35,7 @@ pub const BASE_TOOLS: &[&str] = &[
 ];
 
 /// Every tool a master MAY grant a worker in PR A: the base file tools plus the
-/// two network content tools. A grant naming anything outside this catalog is
+/// network content tools. A grant naming anything outside this catalog is
 /// rejected at validation — the operator cannot grant a tool the host cannot
 /// build. Extensible (message/etc.) in later PRs.
 pub const GRANTABLE_TOOLS: &[&str] = &[
@@ -46,6 +46,7 @@ pub const GRANTABLE_TOOLS: &[&str] = &[
     "grep",
     "list_dir",
     "shell",
+    "cargo_fetch",
     "web_fetch",
     "web_search",
 ];
@@ -53,7 +54,7 @@ pub const GRANTABLE_TOOLS: &[&str] = &[
 /// The network content tools — buildable ONLY under a network grant (`Hosts`
 /// or `Full`). Granting one under [`NetworkGrant::None`] is an incoherent grant
 /// (a network tool with no network) and is rejected at validation.
-pub const WEB_TOOLS: &[&str] = &["web_fetch", "web_search"];
+pub const WEB_TOOLS: &[&str] = &["cargo_fetch", "web_fetch", "web_search"];
 
 /// The network egress a worker is granted.
 ///
@@ -187,6 +188,10 @@ pub struct WorkerGrant {
     /// `octos_agent::sandbox::SandboxConfig::write_allow_globs`).
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub create_only: bool,
+    /// Separate opt-in to read host `CARGO_REGISTRIES_*` credentials. Network
+    /// and artifact-write grants never imply access to those secrets.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub cargo_registry_credentials: bool,
 }
 
 fn base_tools_vec() -> Vec<String> {
@@ -212,6 +217,7 @@ impl WorkerGrant {
             // #1976: no per-path fence — the binary fs scope governs writes.
             write_paths: None,
             create_only: false,
+            cargo_registry_credentials: false,
         }
     }
 
@@ -261,6 +267,9 @@ impl WorkerGrant {
                     return Err(GrantError::WebToolWithoutNetwork(tool.clone()));
                 }
             }
+        }
+        if self.cargo_registry_credentials && !self.tools.iter().any(|tool| tool == "cargo_fetch") {
+            return Err(GrantError::CargoCredentialsWithoutTool);
         }
         // #1976 — per-path write fence coherence:
         // - a fence under `fs: Host` is incoherent (Host lets the shell reach
@@ -361,6 +370,8 @@ pub enum GrantError {
     UnknownTool(String),
     /// A web tool was granted under [`NetworkGrant::None`].
     WebToolWithoutNetwork(String),
+    /// Host Cargo credentials were granted without the tool that uses them.
+    CargoCredentialsWithoutTool,
     /// A [`NetworkGrant::Hosts`] grant with an empty allowlist (fail-open trap).
     EmptyHostAllowlist,
     /// #1976 — a per-path write fence combined with `fs: Host` (incoherent:
@@ -390,6 +401,10 @@ impl std::fmt::Display for GrantError {
                 f,
                 "tool `{tool}` needs a network grant — set network to `hosts` (allowlist) \
                  or `full`, or drop the tool"
+            ),
+            GrantError::CargoCredentialsWithoutTool => write!(
+                f,
+                "cargo_registry_credentials requires the `cargo_fetch` tool grant"
             ),
             GrantError::EmptyHostAllowlist => write!(
                 f,
@@ -424,7 +439,13 @@ impl std::error::Error for GrantError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    fn grant(network: NetworkGrant, tools: &[&str]) -> WorkerGrant {
+        WorkerGrant {
+            network,
+            tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+            ..WorkerGrant::minimal()
+        }
+    }
     #[test]
     fn grant_defaults_and_legacy_shapes_stay_minimal_and_unfenced() {
         let g = WorkerGrant::minimal();
@@ -462,70 +483,57 @@ mod tests {
         assert!(!g.create_only);
         let json = serde_json::to_string(&WorkerGrant::minimal()).unwrap();
         assert!(
-            !json.contains("write_paths") && !json.contains("create_only"),
+            !json.contains("write_paths")
+                && !json.contains("create_only")
+                && !json.contains("cargo_registry_credentials"),
             "unfenced grant must serialize without #1976 keys: {json}"
         );
     }
 
     #[test]
     fn grant_unknown_tool_is_rejected() {
-        let g = WorkerGrant {
-            tools: vec!["read_file".into(), "definitely_not_a_tool".into()],
-            ..WorkerGrant::minimal()
-        };
+        let g = grant(NetworkGrant::None, &["read_file", "definitely_not_a_tool"]);
         assert_eq!(
             g.validate(),
             Err(GrantError::UnknownTool("definitely_not_a_tool".into())),
         );
     }
-
     #[test]
     fn grant_web_tool_without_network_is_rejected() {
         // A network tool under NetworkGrant::None is incoherent.
-        let g = WorkerGrant {
-            network: NetworkGrant::None,
-            tools: vec!["read_file".into(), "web_fetch".into()],
-            ..WorkerGrant::minimal()
-        };
+        let g = grant(NetworkGrant::None, &["read_file", "web_fetch"]);
         assert_eq!(
             g.validate(),
             Err(GrantError::WebToolWithoutNetwork("web_fetch".into())),
         );
         // Same tool under Hosts/Full is fine.
-        let hosts = WorkerGrant {
-            network: NetworkGrant::Hosts(vec!["example.com".into()]),
-            tools: vec!["read_file".into(), "web_fetch".into()],
-            ..WorkerGrant::minimal()
-        };
+        let mut hosts = grant(
+            NetworkGrant::Hosts(vec!["example.com".into()]),
+            &["read_file", "web_fetch"],
+        );
         hosts.validate().expect("web_fetch under Hosts is valid");
+        hosts.cargo_registry_credentials = true;
+        assert_eq!(
+            hosts.validate(),
+            Err(GrantError::CargoCredentialsWithoutTool)
+        );
     }
-
     #[test]
     fn grant_empty_hosts_allowlist_is_rejected() {
         // A `Hosts` grant with an empty allowlist is a fail-OPEN trap (an empty
         // list must never read as "unrestricted"). validate() rejects it — the
         // operator meant `None`.
-        let empty = WorkerGrant {
-            network: NetworkGrant::Hosts(vec![]),
-            tools: vec!["read_file".into(), "web_fetch".into()],
-            ..WorkerGrant::minimal()
-        };
+        let empty = grant(NetworkGrant::Hosts(vec![]), &["read_file", "web_fetch"]);
         assert_eq!(empty.validate(), Err(GrantError::EmptyHostAllowlist));
         // A list of only blanks is equally empty.
-        let blanks = WorkerGrant {
-            network: NetworkGrant::Hosts(vec!["  ".into()]),
-            tools: vec!["read_file".into()],
-            ..WorkerGrant::minimal()
-        };
+        let blanks = grant(NetworkGrant::Hosts(vec!["  ".into()]), &["read_file"]);
         assert_eq!(blanks.validate(), Err(GrantError::EmptyHostAllowlist));
     }
-
     #[test]
     fn network_grant_egress_and_allowlist_semantics() {
         assert!(!NetworkGrant::None.allows_raw_egress());
         assert!(!NetworkGrant::Hosts(vec!["example.com".into()]).allows_raw_egress());
         assert!(NetworkGrant::Full.allows_raw_egress(), "Full = raw egress");
-
         assert_eq!(
             NetworkGrant::Hosts(vec!["a.com".into(), "b.com".into()]).web_allowlist(),
             Some(&["a.com".to_string(), "b.com".to_string()][..]),
@@ -553,7 +561,6 @@ mod tests {
         };
         assert_eq!(g.validate(), Err(GrantError::WritePathsWithHostFs));
     }
-
     #[test]
     fn create_only_without_write_paths_is_rejected() {
         // `create_only` modifies the allowlist; with no allowlist there is
@@ -564,7 +571,6 @@ mod tests {
         };
         assert_eq!(g.validate(), Err(GrantError::CreateOnlyWithoutWritePaths));
     }
-
     #[test]
     fn write_path_patterns_are_validated() {
         // v1 pattern syntax (#1976): workspace-RELATIVE, `*`/`?` wildcards
