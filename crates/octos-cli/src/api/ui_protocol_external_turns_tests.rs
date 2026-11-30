@@ -513,13 +513,15 @@ async fn a_queued_turn_after_interrupt_gets_history_plus_its_own_text() {
         calls: StdMutex::default(),
         hold_entered: hold_tx,
     });
-    let (state, _) = state_with_profile_llm(dir.path(), CHAT_PROFILE, llm.clone()).await;
+    let (state, _unused_profile, _profile_cleanup) =
+        state_with_profile_llm(dir.path(), CHAT_PROFILE, llm.clone()).await;
     let ledger = event_ledger(&state).await;
     let contracts = Arc::new(UiProtocolContractStores::default());
     let entry = ExternalTurns::new(state.clone(), ledger.clone(), contracts.clone());
     let profile = BoundProfile::verify(&state, CHAT_PROFILE).await.unwrap();
     let fx = Fixture {
         state,
+        _hidden: _profile_cleanup,
         ledger,
         contracts,
         entry,
