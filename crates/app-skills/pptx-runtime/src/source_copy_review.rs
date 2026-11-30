@@ -354,14 +354,13 @@ pub fn review(ctx: &Context, request: &Value) -> Result<Value> {
         .get(FIELD)
         .map(|binding| receipt(ctx, binding))
         .transpose()?;
-    if let (Some(binding), Some(saved)) = (row.get(FIELD), &previous) {
-        if saved["current_revision"] == before
-            && saved["input_revision"] == expected
-            && saved["report"] == value
-            && saved.get("plate") == plate.as_ref()
-        {
-            return Ok(response(binding, saved));
-        }
+    if let (Some(binding), Some(saved)) = (row.get(FIELD), &previous)
+        && saved["current_revision"] == before
+        && saved["input_revision"] == expected
+        && saved["report"] == value
+        && saved.get("plate") == plate.as_ref()
+    {
+        return Ok(response(binding, saved));
     }
     ensure!(
         !ctx.path(review_routes::PLAN_PATH)?.exists(),

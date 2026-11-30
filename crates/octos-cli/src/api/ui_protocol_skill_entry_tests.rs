@@ -304,7 +304,7 @@ async fn exercise_entry(path: std::path::PathBuf) {
     runtime.plugin_tool_names.extend(loaded.tool_names);
 
     default_agent_orchestrator()
-        .configure_supervisor_store(&data.join("supervisor"))
+        .configure_supervisor_store(data.join("supervisor"))
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
@@ -426,7 +426,7 @@ fn check_page_handoffs(work: &Path, peers: &Path) {
             .unwrap();
     let scheduler = default_agent_orchestrator();
     let store = SupervisorStore::new(
-        &std::path::PathBuf::from(std::env::var_os("OCTOS_DATA_DIR").unwrap()).join("supervisor"),
+        std::path::PathBuf::from(std::env::var_os("OCTOS_DATA_DIR").unwrap()).join("supervisor"),
     );
     let count_parent = || {
         store

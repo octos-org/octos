@@ -137,8 +137,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_publish_handoff_is_explicit_bounded_and_has_no_recipient_argument() {
-        let tool =
-            PeerPublishTool::new(Arc::new(|m| Ok(m))).with_handoff(|m, id| Ok(format!("{id} {m}")));
+        let tool = PeerPublishTool::new(Arc::new(Ok)).with_handoff(|m, id| Ok(format!("{id} {m}")));
         assert_eq!(
             tool.execute(&json!({"message":"working"}))
                 .await
