@@ -1,151 +1,29 @@
-//! Slides-delivery workflow definition.
-//!
-//! Declares the expected workspace artifacts and completion validators for
-//! the native delivery workflow. DOT execution is not part of this runtime.
+//! Workspace contract for presentation delivery. The installed PPTX skill owns authoring.
 use crate::workflow_runtime::{
     WorkflowInstance, WorkflowKind, WorkflowLimits, WorkflowPhase, WorkflowTerminalOutput,
 };
-use octos_agent::workspace_policy::{
-    MagicByteKind, Validator, ValidatorFileSource, ValidatorPhaseKind, ValidatorSpec,
-    WorkspacePolicyWorkspace,
-};
-use octos_agent::{
-    ValidationPolicy, WorkspaceArtifactsPolicy, WorkspacePolicy, WorkspacePolicyKind,
-    WorkspaceSnapshotTrigger, WorkspaceTrackingPolicy, WorkspaceVersionControlPolicy,
-    WorkspaceVersionControlProvider,
-};
-use std::collections::BTreeMap;
+use octos_agent::{WorkspacePolicy, WorkspaceProjectKind};
 
 pub fn build() -> WorkflowInstance {
     WorkflowInstance {
         kind: WorkflowKind::Slides,
-        label: "Slides deliverable".to_string(),
-        ack_message: "Slides generation has started in the background. Only the final deck will be delivered once the workspace contract is satisfied.".to_string(),
+        label: "Slides deliverable".into(),
+        ack_message: "Presentation work has started.".into(),
         current_phase: WorkflowPhase::new("design"),
-        allowed_tools: vec![
-            "mofa_slides".into(),
-            "read_file".into(),
-            "write_file".into(),
-            "edit_file".into(),
-            "shell".into(),
-            "glob".into(),
-            "check_background_tasks".into(),
-            "check_workspace_contract".into(),
-        ],
-        limits: WorkflowLimits {
-            max_search_passes: None,
-            max_pipeline_runs: None,
-            max_dialogue_lines: Some(24),
-            target_audio_minutes: None,
-            max_generate_calls: Some(1),
-        },
+        allowed_tools: [
+            "pptx_tool", "discover_tools", "run_tool", "read_file", "write_file", "edit_file",
+            "glob", "shell", "peer_handoff", "peer_send_input", "check_workspace_contract",
+        ].into_iter().map(str::to_owned).collect(),
+        limits: WorkflowLimits::default(),
         terminal_output: WorkflowTerminalOutput {
             deliver_final_artifact_only: true,
             forbid_intermediate_files: true,
             required_artifact_kind: "presentation".into(),
         },
-        additional_instructions: "You are a background slides producer. Follow the runtime-owned phases in order: design, generate_deck, deliver_result. Write the slide script first, validate it before generation, call mofa_slides once, and deliver only the final deck artifact. Do not send intermediate previews, scratch PNGs, or alternate deck exports.\n\nM8 Runtime Parity W2.E: at the end of each phase, call check_workspace_contract once and surface the typed result back to the user as a single-line confirmation of the form \"\u{2713} <phase> phase: validators passed (<n>/<n>)\" — for example \"\u{2713} design phase: validators passed (3/3)\". If a phase's validators reject the artifacts, instead emit \"\u{2717} <phase> phase: validators failed (<failed>/<total>) — <reason>\" before moving on.".to_string(),
+        additional_instructions: "Load the installed pptx skill and follow its authoring and review workflow. For editable reconstruction from page references, submit the page set together using the installed workflow_start capability when available. Deliver the final presentation after its review and workspace checks pass.".into(),
     }
-}
-
-/// Build the slides workspace policy. When `slug` is `Some`, the
-/// artifact globs are baked with the project's slug so they point at
-/// the canonical post-rebind location
-/// (`skill-output/slides/<slug>/output/...`). When `slug` is `None`,
-/// generic patterns are used (suitable for the `for_kind(Slides)`
-/// default and tests that don't know the slug).
-pub fn workspace_policy_for_slug(slug: Option<&str>) -> WorkspacePolicy {
-    let (primary, deck, previews) = match slug {
-        Some(s) => (
-            format!("skill-output/slides/{s}/output/deck.pptx"),
-            format!("skill-output/slides/{s}/output/deck.pptx"),
-            format!("skill-output/slides/{s}/output/**/slide-*.png"),
-        ),
-        None => (
-            "output/deck.pptx".into(),
-            "output/deck.pptx".into(),
-            "output/**/slide-*.png".into(),
-        ),
-    };
-    let mut policy = workspace_policy();
-    policy.artifacts = WorkspaceArtifactsPolicy {
-        entries: BTreeMap::from([
-            ("primary".into(), primary),
-            ("deck".into(), deck),
-            ("previews".into(), previews),
-        ]),
-    };
-    policy
 }
 
 pub fn workspace_policy() -> WorkspacePolicy {
-    WorkspacePolicy {
-        schema_version: octos_agent::WORKSPACE_POLICY_SCHEMA_VERSION,
-        workspace: WorkspacePolicyWorkspace {
-            kind: WorkspacePolicyKind::Slides,
-        },
-        version_control: WorkspaceVersionControlPolicy {
-            provider: WorkspaceVersionControlProvider::Git,
-            auto_init: true,
-            trigger: WorkspaceSnapshotTrigger::TurnEnd,
-            fail_on_error: true,
-        },
-        tracking: WorkspaceTrackingPolicy {
-            ignore: vec![
-                "history/**".into(),
-                "output/**".into(),
-                "skill-output/**".into(),
-                "*.pptx".into(),
-                "*.tmp".into(),
-                ".DS_Store".into(),
-            ],
-        },
-        validation: ValidationPolicy {
-            on_turn_end: vec![
-                "file_exists:script.js".into(),
-                "file_exists:memory.md".into(),
-                "file_exists:changelog.md".into(),
-            ],
-            on_source_change: Vec::new(),
-            // Path-based `file_exists` checks were removed: the deck
-            // lands under `<workspace>/skill-output/slides/<slug>/` via
-            // the host's plugin work-dir rebind (outside the project
-            // dir), so the previous `file_exists:output/...` could
-            // never match in production. The MagicBytes validator
-            // below now consumes the plugin's `files_to_send` list via
-            // the SpawnOnlyFiles source.
-            on_completion: Vec::new(),
-            // octos #997: gate the slides project on the PPTX
-            // magic-bytes signature so an HTML "success" deck trips
-            // the contract. Uses `SpawnOnlyFiles` source — the spawn
-            // loop wires `files_to_send` through to
-            // `run_project_root_validators`, which filters to files
-            // belonging to this project
-            // (`<session>/skill-output/slides/<slug>/` or the legacy
-            // `<session>/slides/<slug>/`) before passing them to the
-            // validator runner.
-            validators: vec![Validator {
-                id: "slides.mofa_slides.pptx_magic_bytes".into(),
-                required: true,
-                soft_fail: false,
-                timeout_ms: None,
-                phase: ValidatorPhaseKind::Completion,
-                spec: ValidatorSpec::MagicBytes {
-                    glob: String::new(),
-                    format: MagicByteKind::Pptx,
-                    source: ValidatorFileSource::SpawnOnlyFiles,
-                    extension: Some("pptx".into()),
-                },
-            }],
-        },
-        artifacts: WorkspaceArtifactsPolicy {
-            entries: BTreeMap::from([
-                ("primary".into(), "output/deck.pptx".into()),
-                ("deck".into(), "output/deck.pptx".into()),
-                ("previews".into(), "output/**/slide-*.png".into()),
-            ]),
-        },
-        spawn_tasks: BTreeMap::new(),
-        compaction: None,
-    }
+    WorkspacePolicy::for_kind(WorkspaceProjectKind::Slides)
 }

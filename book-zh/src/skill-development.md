@@ -45,7 +45,7 @@
 
 下列属于 **插件工具**（本指南）：
 
-- **`fm_tts`**、**`mofa_slides`**、**`mofa_publish`**、**`search`**（原 `deep_search`）— 能力本身。每个都是具体实现，常包装外部运行时（Python、Chromium、原生 CLI），版本独立于宿主。
+- **`fm_tts`**、**`pptx_tool`**、**`mofa_publish`**、**`search`**（原 `deep_search`）— 能力本身。每个都是具体实现，常包装外部运行时（Python、Chromium、原生 CLI），版本独立于宿主。
 - **`qwen-tts`** 声音克隆 — 包装外部 HTTP API + 鉴权；按租户凭据；无需重编 octos 即可更新。
 
 下列才适合作为**插件 hook**（仅在它属于**可选增强**、缺失也不影响工具本身的情况下）：
@@ -57,7 +57,7 @@
 
 `pipeline-guard` 曾是一个插件 hook，其失败模式具体展示了正确性关键的不变量与尽力而为增强之间的类别错位。它的内联替代实现以及后来未使用的 `octos-pipeline` crate 均已删除；crate 删除于 #3044，早期代码可从 git 历史查阅。值得保留的经验是：对于正确性关键、不可定制的逻辑，小型确定性的进程内函数与类型化失败路径，胜过独立二进制、JSON IPC 和 manifest 解析器。
 
-**推广** — 如果将来其他工具也需要类似的调用前参数加工（比如 `mofa_slides` 强制套用默认 style），应该让 workspace 契约框架新增变体，而不是每个工具自己加一个 hook 插件：
+**推广** — 如果将来其他工具也需要类似的调用前参数加工（比如 `mofa_comic` 强制套用默认 style），应该让 workspace 契约框架新增变体，而不是每个工具自己加一个 hook 插件：
 
 ```rust
 pub enum ValidatorSpec {
@@ -887,11 +887,12 @@ scp target/release/weather remote:~/.octos/profiles/alice/data/skills/weather/ma
       SKILL.md
       manifest.json
       styles/*.toml     ← 打包的资源文件
-    mofa-slides/
-      main
+    pptx/
       SKILL.md
+      references/
+    pptx-runtime/
+      main
       manifest.json
-      styles/*.toml
 ```
 
 **重要：** 技能二进制文件以 `main` 的形式保留在其技能目录中。它们**不会**被复制到 `~/.cargo/bin/` 或任何全局位置。插件加载器在 `<skill-dir>/main` 处找到它们。

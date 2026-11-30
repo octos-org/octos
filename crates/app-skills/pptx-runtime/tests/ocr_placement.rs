@@ -2,6 +2,49 @@ use octos_pptx::{Context, fs::sha_file};
 use serde_json::{Value, json};
 
 #[test]
+fn reversed_detector_vertices_preserve_both_authored_reading_directions_on_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = Context::new(temp.path()).unwrap();
+    image::RgbImage::new(640, 320)
+        .save(temp.path().join("ref.png"))
+        .unwrap();
+    let hash = sha_file(&temp.path().join("ref.png")).unwrap();
+    let quad = [[364, 130], [324, 154], [310, 134], [350, 110]];
+    ctx.write_json(
+        "ocr.json",
+        &json!({"canvas":[640,320],"source_sha256":hash,"lines":[
+        {"id":"upright","text":"Up","box":[310,110,54,44],"polygon":quad},
+        {"id":"inverted","text":"Down","box":[310,110,54,44],"polygon":quad}]}),
+    )
+    .unwrap();
+    ctx.write_json("source.json",&json!({"schema_version":1,
+        "canvas":{"width_px":640,"height_px":320,"width_in":6.4,"height_in":3.2},
+        "styles":{"s":{"font":"Inter","size_pt":10}},
+        "pages":[{"id":"slide","background":"ref.png","design":"ref.png","copy":{"a":"Up","b":"Down"},
+            "texts":[{"id":"a","text":"Up","style":"s","rotation":0,"box":[240,110,145,32],"source_line_ids":["upright"]},
+                     {"id":"b","text":"Down","style":"s","rotation":180,"box":[240,110,145,32],"source_line_ids":["inverted"]}]}]})).unwrap();
+    ctx.execute(json!({"action":"build","spec":"source.json","output":"page"}))
+        .unwrap();
+    assert_eq!(
+        ctx.json("page/cycle.json").unwrap()["verified_text_rotations"],
+        2
+    );
+    let doc = octos_pptx::deck::open(&ctx, &ctx.path("page/editable.pptx").unwrap()).unwrap();
+    for (name, expected) in [("octos:text:a", -30.964), ("octos:text:b", 149.036)] {
+        let shape = doc.slides[0]
+            .shapes
+            .iter()
+            .find(|shape| shape.name == name)
+            .unwrap();
+        let actual = shape.xfrm.as_ref().unwrap().rot;
+        assert!(
+            octos_pptx::geometry::angle(actual, expected).abs() < 0.01,
+            "{name}: {actual}"
+        );
+    }
+}
+
+#[test]
 fn build_anchor_survives_repairs_but_ignores_ambiguous_or_rejected_ocr() {
     let root = tempfile::tempdir().unwrap();
     let ctx = Context::new(root.path()).unwrap();

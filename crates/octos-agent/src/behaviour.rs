@@ -92,6 +92,7 @@ pub fn notifications(results: &[(String, ActionResult)]) -> Vec<String> {
 ///
 /// Supported actions:
 /// - `file_exists:<glob>` — at least one file matches the glob pattern
+/// - `file_signature:<format>:<glob>` — each matched workspace file has the format signature
 /// - `file_size_min:<glob>:<bytes>` — matched files are at least N bytes
 /// - `file_count_eq:<glob>:<count>` — exactly N files match the glob or named target
 /// - `file_count_min:<glob>:<count>` — at least N files match the glob or named target
@@ -114,6 +115,7 @@ pub(crate) fn run_action_with_context(
 
     match kind {
         "file_exists" => action_file_exists(workspace_root, context, arg),
+        "file_signature" => action_file_signature(workspace_root, arg),
         "file_size_min" => action_file_size_min(workspace_root, context, arg),
         "file_count_eq" => action_file_count_eq(workspace_root, context, arg),
         "file_count_min" => action_file_count_min(workspace_root, context, arg),
@@ -234,6 +236,30 @@ fn action_file_exists(
         debug!(pattern, count = matches.len(), "file_exists check passed");
         Ok(ActionResult::Pass)
     }
+}
+
+fn action_file_signature(root: &Path, arg: &str) -> Result<ActionResult> {
+    let (format, pattern) = arg
+        .split_once(':')
+        .ok_or_else(|| eyre!("file_signature expects format:glob"))?;
+    let kind: crate::workspace_policy::MagicByteKind =
+        serde_json::from_value(serde_json::Value::String(format.to_owned()))?;
+    let files = resolve_glob(root, pattern)?;
+    if files.is_empty() {
+        return Ok(ActionResult::Fail {
+            reason: format!("no files match pattern: {pattern}"),
+        });
+    }
+    for file in files {
+        if !file.is_file()
+            || !kind.matches(&crate::validators::read_magic_prefix(&file).map_err(|e| eyre!(e))?)
+        {
+            return Ok(ActionResult::Fail {
+                reason: format!("{pattern} failed the {format} signature check"),
+            });
+        }
+    }
+    Ok(ActionResult::Pass)
 }
 
 fn action_file_size_min(

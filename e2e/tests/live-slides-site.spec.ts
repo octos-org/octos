@@ -24,9 +24,9 @@ const PROFILE_ID = process.env.OCTOS_PROFILE || "dspfac";
 const BASE_URL = process.env.OCTOS_TEST_URL || "http://localhost:3000";
 
 // The canonical skill names in mofa-org/mofa-skills are hyphenated:
-// `mofa-slides` and `mofa-site` (singular). The dashboard's installed-skill
+// `pptx-runtime` and `mofa-site` (singular). The dashboard's installed-skill
 // listing returns these exact names.
-const REQUIRED_SLIDES_SKILLS = ["mofa-slides"] as const;
+const REQUIRED_SLIDES_SKILLS = ["pptx-runtime"] as const;
 
 test.setTimeout(600_000);
 
@@ -38,7 +38,7 @@ test.setTimeout(600_000);
  *    know whether the skill is present, so we shouldn't quietly mark the
  *    test as missing-skill-skip.
  *
- * The slides + site flows depend on `mofa_slides` and `mofa_sites` being
+ * The slides + site flows depend on `pptx_tool` and `mofa_sites` being
  * pre-provisioned on the target host. Tenant state has historically drifted
  * across the mini fleet (mini2 had them, mini1/3/4 did not), so we gate
  * execution on actual API state rather than assuming. Distinguishing
@@ -146,7 +146,7 @@ test.describe("Live deliverable flows", () => {
 
     await sendAndWait(
       page,
-      'Design a 2-slide deck about browser acceptance. Slide 1 should say "Browser Slides Acceptance". Slide 2 should prove the final deck is visible. Use style nb-pro. Show the outline only. Do not generate yet.',
+      'Design a 2-slide deck about browser acceptance. Slide 1 should say "Browser Slides Acceptance". Slide 2 should prove the final deck is visible. Show the outline only. Do not generate yet.',
       {
         label: "slides-design",
         maxWait: 90_000,

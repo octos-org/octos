@@ -106,9 +106,11 @@ impl SkillsLoader {
 
     /// True when `name` is permitted by the active filter (or no filter).
     fn skill_allowed(&self, name: &str) -> bool {
-        self.filter
-            .as_ref()
-            .is_none_or(|filter| filter.allows(name))
+        !octos_plugin::is_retired_slides_skill(name)
+            && self
+                .filter
+                .as_ref()
+                .is_none_or(|filter| filter.allows(name))
     }
 
     /// Add an additional skills directory (appends `/skills` to the given dir).
@@ -179,10 +181,8 @@ impl SkillsLoader {
 
         // Skill layering v1: drop skills disabled by the active selection
         // filter so they are absent from the prompt summary and never treated
-        // as always-on. A `None` filter retains everything (backwards-compatible).
-        if self.filter.is_some() {
-            skills.retain(|s: &SkillInfo| self.skill_allowed(&s.name));
-        }
+        // as always-on. Retired packages are omitted for all profiles.
+        skills.retain(|s: &SkillInfo| self.skill_allowed(&s.name));
 
         skills.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(skills)

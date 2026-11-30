@@ -76,11 +76,22 @@ impl SynthesisConfig {
     }
 }
 
+type WorkflowFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolResult>> + Send>>;
+type WorkflowEntry = dyn Fn(serde_json::Value, ToolContext) -> WorkflowFuture + Send + Sync;
+
+type PluginResultHandler =
+    dyn Fn(&str, &serde_json::Value, &mut serde_json::Value) -> bool + Send + Sync;
+
 /// A tool backed by a plugin executable.
 ///
 /// Protocol: write JSON args to stdin, read JSON result from stdout.
 /// Expected output: `{ "output": "...", "success": true/false }`
+#[derive(Clone)]
 pub struct PluginTool {
+    workflow_entry: Option<(Arc<WorkflowEntry>, String)>,
+    result_handler: Option<Arc<PluginResultHandler>>,
+    workflow_receipts_dir: Option<PathBuf>,
     plugin_name: String,
     tool_def: PluginToolDef,
     executable: PathBuf,
@@ -152,6 +163,9 @@ impl PluginTool {
 
     pub fn new(plugin_name: String, tool_def: PluginToolDef, executable: PathBuf) -> Self {
         Self {
+            workflow_entry: None,
+            result_handler: None,
+            workflow_receipts_dir: None,
             plugin_name,
             tool_def,
             executable,
@@ -387,22 +401,12 @@ impl PluginTool {
     /// Used to give each user session its own workspace for plugin output.
     pub fn clone_with_work_dir(&self, work_dir: PathBuf) -> Self {
         Self {
-            plugin_name: self.plugin_name.clone(),
-            tool_def: self.tool_def.clone(),
-            executable: self.executable.clone(),
-            blocked_env: self.blocked_env.clone(),
-            extra_env: self.extra_env.clone(),
-            vertex_token_source: self.vertex_token_source.clone(),
-            vertex_project_id: self.vertex_project_id.clone(),
             work_dir: Some(work_dir),
-            timeout: self.timeout,
-            synthesis_config: self.synthesis_config.clone(),
-            verified_exe_sha256: self.verified_exe_sha256.clone(),
-            manifest_sha256: self.manifest_sha256.clone(),
-            manifest_path: self.manifest_path.clone(),
-            require_signed: self.require_signed,
-            approval_policy: self.approval_policy,
-            auto_approve_high_risk: self.auto_approve_high_risk,
+            // A workspace rebind starts without another session's delivery capability.
+            workflow_entry: None,
+            result_handler: None,
+            workflow_receipts_dir: None,
+            ..self.clone()
         }
     }
 
@@ -418,22 +422,57 @@ impl PluginTool {
         auto_approve_high_risk: bool,
     ) -> Self {
         Self {
-            plugin_name: self.plugin_name.clone(),
-            tool_def: self.tool_def.clone(),
-            executable: self.executable.clone(),
-            blocked_env: self.blocked_env.clone(),
-            extra_env: self.extra_env.clone(),
-            vertex_token_source: self.vertex_token_source.clone(),
-            vertex_project_id: self.vertex_project_id.clone(),
-            work_dir: self.work_dir.clone(),
-            timeout: self.timeout,
-            synthesis_config: self.synthesis_config.clone(),
-            verified_exe_sha256: self.verified_exe_sha256.clone(),
-            manifest_sha256: self.manifest_sha256.clone(),
-            manifest_path: self.manifest_path.clone(),
-            require_signed: self.require_signed,
             approval_policy,
             auto_approve_high_risk,
+            ..self.clone()
+        }
+    }
+
+    /// Advertise a model-callable workflow only on this turn's authorized plugin.
+    pub fn with_workflow_entry<F, Fut>(
+        &self,
+        description: &str,
+        schema: serde_json::Value,
+        start: F,
+    ) -> Self
+    where
+        F: Fn(serde_json::Value, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<ToolResult>> + Send + 'static,
+    {
+        let mut tool = self.clone();
+        tool.tool_def.description.push(' ');
+        tool.tool_def.description.push_str(description);
+        if let Some(actions) =
+            tool.tool_def.input_schema["properties"]["action"]["enum"].as_array_mut()
+        {
+            actions.push(serde_json::json!("workflow_start"));
+        }
+        tool.tool_def.input_schema["properties"]["workflow"] = schema;
+        tool.workflow_entry = Some((
+            Arc::new(move |args, ctx| Box::pin(start(args, ctx))),
+            description.to_owned(),
+        ));
+        tool
+    }
+
+    /// Bind a trusted native plugin's write-ahead receipts to this peer lifetime.
+    pub fn with_workflow_receipts_dir(mut self, directory: PathBuf) -> Self {
+        self.workflow_receipts_dir = Some(directory);
+        self
+    }
+
+    /// Attach a turn-local handler for a structured result from this concrete plugin.
+    /// The identity argument comes from the executing agent's tool context.
+    pub fn with_result_handler(
+        &self,
+        handler: impl Fn(&str, &serde_json::Value, &mut serde_json::Value) -> bool
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            result_handler: Some(Arc::new(handler)),
+            ..self.clone()
         }
     }
 
@@ -1094,21 +1133,6 @@ impl PluginTool {
             }
             None => self.rewrite_workspace_file_args(&effective_args)?,
         };
-        if self.tool_def.name == "mofa_slides" {
-            if let Some(obj) = effective_args.as_object_mut() {
-                if !obj.contains_key("out")
-                    || obj["out"].as_str().map(|s| s.is_empty()).unwrap_or(true)
-                {
-                    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-                    obj.insert(
-                        "out".into(),
-                        serde_json::Value::String(format!("slides_{ts}.pptx")),
-                    );
-                    tracing::info!("injected default 'out' for mofa_slides");
-                }
-            }
-        }
-
         // Host workspace metadata is opt-in and HOST-OWNED. It is injected
         // after path rewriting so it is treated as metadata, not as a file
         // argument to normalize. The host-computed value ALWAYS wins: a
@@ -2116,151 +2140,6 @@ fn normalize_mofa_style_name(style: &str) -> Option<String> {
     (!normalized.is_empty()).then(|| normalized.to_string())
 }
 
-/// Pre-flight validator for `mofa_slides`' `style` argument.
-///
-/// Mirrors the `RunPipelineTool::pre_flight_validate` pattern (PR #1015): catch
-/// known-bad LLM-generated input synchronously in the foreground so the
-/// spawn_only intercept records the failure on `iter_tool_success` and the LLM
-/// sees a `[VALIDATION FAILED] …` tool_result in its next iteration. Without
-/// this, the foreground intercept emits the synth-ack ("Background work
-/// started for `mofa_slides`.") to the LLM, the plugin later writes
-/// `{"success":false,"output":"style not found"}`, but the LLM-side
-/// conversation has already moved on — only the UI sees the failure and the
-/// model never retries with a corrected style.
-///
-/// Scope is deliberately narrow:
-/// - missing / empty `style` → `Ok` (plugin's default-style path).
-/// - any non-empty `style` (bare name, `name.toml`, absolute path, slash-
-///   containing path, traversal) → normalize to a basename stem (same shape
-///   `normalize_mofa_style_name` produces at the rewriter), then look for
-///   `<dir>/styles/<stem>.toml` under each candidate directory.
-///
-/// Candidate directories searched, in order:
-///   1. `<skill_dir>/styles/<stem>.toml` — built-in styles shipped with the
-///      plugin.
-///   2. `<work_dir>/styles/<stem>.toml` — `SessionRuntime` binds plugin
-///      `work_dir` to `<workspace>/skill-output`, so this covers styles
-///      authored under that subdirectory.
-///   3. `<work_dir.parent()>/styles/<stem>.toml` — covers the workspace-root
-///      `styles/` directory that `slides_default.txt:62` instructs the LLM
-///      to author into. Without this probe, a valid custom style at
-///      `<workspace>/styles/foo.toml` would be falsely rejected when the
-///      plugin runs from `<workspace>/skill-output`.
-///
-/// Codex review on PR #1323:
-/// - BLOCKER: previously only `<work_dir>/styles/`, falsely rejecting
-///   workspace-root customs the prompt tells the LLM to create.
-/// - MAJOR: previously bare `if path-like → Ok` skipped path-shaped values,
-///   so `style: "../etc/passwd"` bypassed pre-flight and surfaced as a
-///   background failure only the UI saw. Now the basename is normalized
-///   first (matching the `normalize_mofa_style_name` rewriter) so traversal,
-///   absolute paths, and slash-containing values are all validated against
-///   the same on-disk lookup as bare names.
-fn validate_mofa_slides_style(
-    args: &serde_json::Value,
-    skill_dir: Option<&std::path::Path>,
-    work_dir: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let Some(style) = args.get("style").and_then(|v| v.as_str()) else {
-        return Ok(());
-    };
-    let trimmed = style.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-
-    // Mirror the rewriter at tool.rs:609 / tool.rs:778: take the basename and
-    // strip any `.toml` suffix. The rewriter will normalize a path-shaped
-    // value to this same stem before the plugin sees it, so the pre-flight
-    // MUST validate the post-normalization name — otherwise traversal /
-    // absolute / slash-prefixed values slip past and fail in the background.
-    let Some(stem) = normalize_mofa_style_name(trimmed) else {
-        return Err(format!(
-            "style '{trimmed}' is not a valid style name (must normalize to a non-empty basename). \
-            See SKILL.md `Custom styles (full TOML)` section."
-        ));
-    };
-    let filename = format!("{stem}.toml");
-
-    let parent_probe = work_dir
-        .filter(|wd| {
-            wd.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n == "skill-output")
-                .unwrap_or(false)
-        })
-        .and_then(|wd| wd.parent());
-
-    for dir in [skill_dir, work_dir, parent_probe].into_iter().flatten() {
-        if dir.join("styles").join(&filename).exists() {
-            return Ok(());
-        }
-    }
-
-    let mut msg = format!("style '{trimmed}' not found");
-    let builtin = list_available_styles(skill_dir);
-    if !builtin.is_empty() {
-        msg.push_str("\nAvailable built-in styles: ");
-        msg.push_str(&builtin.join(", "));
-    }
-    let mut custom_dirs: Vec<&std::path::Path> = Vec::new();
-    if let Some(wd) = work_dir {
-        custom_dirs.push(wd);
-    }
-    if let Some(parent) = parent_probe {
-        custom_dirs.push(parent);
-    }
-    let mut custom: Vec<String> = custom_dirs
-        .iter()
-        .flat_map(|dir| list_available_styles(Some(dir)))
-        .collect();
-    custom.sort();
-    custom.dedup();
-    if !custom.is_empty() {
-        msg.push_str("\nAvailable workspace custom styles: ");
-        msg.push_str(&custom.join(", "));
-    }
-    // Use the normalized stem in the authoring hint so a caller-supplied
-    // `style: "foo.toml"` does not become `styles/foo.toml.toml`.
-    let hint_root = parent_probe.or(work_dir);
-    if let Some(wd) = hint_root {
-        msg.push_str(&format!(
-            "\nHint: author a workspace custom style at {}/styles/{stem}.toml.",
-            wd.display()
-        ));
-    }
-    msg.push_str("\nSee SKILL.md `Custom styles (full TOML)` section.");
-    Err(msg)
-}
-
-/// List `*.toml` style filenames (stem only) under `<dir>/styles/`. Returns
-/// `Vec::new()` when `dir` is `None`, when `styles/` does not exist, or when
-/// the read fails — callers treat an empty list as "nothing to suggest" and
-/// fall through to the path hint, so an IO error here degrades gracefully.
-fn list_available_styles(dir: Option<&std::path::Path>) -> Vec<String> {
-    let Some(dir) = dir else {
-        return Vec::new();
-    };
-    let styles_dir = dir.join("styles");
-    let Ok(entries) = std::fs::read_dir(&styles_dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                return None;
-            }
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string())
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 /// RAII guard that SIGKILLs a spawned plugin's entire PROCESS GROUP on drop.
 ///
 /// Cancellation-safety (codex re-review of af3597ab — Gap 3's "limits must
@@ -2408,30 +2287,32 @@ impl Tool for PluginTool {
         schema
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+    fn workflow_start_spec(&self) -> Option<octos_llm::ToolSpec> {
+        let (_, description) = self.workflow_entry.as_ref()?;
+        Some(octos_llm::ToolSpec {
+            name: self.name().to_owned(),
+            description: description.clone(),
+            input_schema: serde_json::json!({"type":"object","required":["action","workflow"],"additionalProperties":false,
+                "properties":{"action":{"type":"string","enum":["workflow_start"]},
+                "workflow":self.tool_def.input_schema["properties"]["workflow"]}}),
+        })
     }
 
-    /// Synchronous foreground validation of LLM-generated arguments.
-    ///
-    /// Currently gated to `mofa_slides` only: catches `style="..."` bare-name
-    /// values that don't resolve to a `<skill_dir>/styles/<name>.toml` or
-    /// `<work_dir>/styles/<name>.toml` before the spawn_only intercept hands
-    /// the call off to a background task. This closes the spawn_only
-    /// synth-ack gap (LLM was told "started" while the plugin later wrote
-    /// `success:false` only the UI ever saw — see the doc comment on
-    /// `validate_mofa_slides_style`). The check is intentionally cheap (path
-    /// existence + a single `read_dir` for the error message) so the
-    /// foreground turn isn't blocked.
-    ///
-    /// Other plugin tools fall through to the trait default (`Ok`).
-    async fn pre_flight_validate(&self, args: &serde_json::Value) -> Result<(), String> {
-        if self.tool_def.name == "mofa_slides" {
-            let skill_dir = self.executable.parent();
-            let work_dir = self.work_dir.as_deref();
-            validate_mofa_slides_style(args, skill_dir, work_dir)?;
+    fn workflow_acknowledgement(
+        &self,
+        args: &serde_json::Value,
+        metadata: &serde_json::Value,
+    ) -> Option<String> {
+        if self.workflow_entry.is_some() && args["action"] == "workflow_start" {
+            return metadata["workflow_acknowledgement"]
+                .as_str()
+                .map(str::to_owned);
         }
-        Ok(())
+        None
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
@@ -2602,6 +2483,14 @@ impl Tool for PluginTool {
             }
         }
 
+        if args["action"] == "workflow_start"
+            && let Some((start, _)) = &self.workflow_entry
+        {
+            let ctx =
+                ctx_snapshot.ok_or_else(|| eyre::eyre!("workflow_start needs a bound session"))?;
+            return start(args["workflow"].clone(), ctx).await;
+        }
+
         let mut cmd = Command::new(&self.executable);
         cmd.arg(&self.tool_def.name)
             .stdin(Stdio::piped())
@@ -2734,6 +2623,11 @@ impl Tool for PluginTool {
         // Evidence ownership belongs to this execution loop. A profile/plugin
         // environment cannot impersonate another conversation or native worker.
         cmd.env_remove("OCTOS_CONTINUATION_OWNER");
+        // Only a host-bound workflow plugin gets a private receipt destination.
+        cmd.env_remove("OCTOS_WORKFLOW_RECEIPTS_DIR");
+        if let Some(directory) = &self.workflow_receipts_dir {
+            cmd.env("OCTOS_WORKFLOW_RECEIPTS_DIR", directory);
+        }
         if self
             .tool_def
             .env
@@ -3130,7 +3024,7 @@ impl Tool for PluginTool {
         );
 
         // Try to parse structured output
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
             let mut output = parsed
                 .get("output")
                 .and_then(|v| v.as_str())
@@ -3140,6 +3034,15 @@ impl Tool for PluginTool {
                 .get("success")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(exit_status.success());
+            if let (Some(handler), Some(owner), Some(result)) = (
+                self.result_handler.as_ref(),
+                ctx.as_ref().and_then(|c| c.continuation_owner.as_deref()),
+                parsed.get_mut("result"),
+            ) {
+                if handler(owner, &effective_args, result) {
+                    output = result.to_string();
+                }
+            }
             let structured_metadata = parsed.get("structured_metadata").cloned();
             // Plugins can return visual evidence directly, just like read_file.
             // Paths are untrusted plugin output: authorize against the active

@@ -742,49 +742,17 @@ impl WorkspacePolicy {
                 },
                 validation: ValidationPolicy {
                     on_turn_end: vec![
-                        "file_exists:script.js".into(),
                         "file_exists:memory.md".into(),
                         "file_exists:changelog.md".into(),
                     ],
                     on_source_change: Vec::new(),
-                    // Path-based `file_exists` checks were removed: the
-                    // deck lands under `<workspace>/skill-output/slides/<slug>/`
-                    // via the host's plugin work-dir rebind (outside the
-                    // project dir), so the previous `file_exists:output/...`
-                    // could never match in production. The MagicBytes
-                    // validator below now consumes the plugin's
-                    // `files_to_send` list via the SpawnOnlyFiles source
-                    // — the same path set the session-scope
-                    // `mofa_slides_contract` uses.
-                    on_completion: Vec::new(),
-                    // octos #997: gate the slides project on the PPTX
-                    // magic-bytes signature so an HTML "success" deck
-                    // trips the contract. Uses `SpawnOnlyFiles` source
-                    // — the spawn loop wires `files_to_send` through to
-                    // `run_project_root_validators`, which filters to
-                    // files belonging to this project
-                    // (`<session>/skill-output/slides/<slug>/` or the
-                    // legacy `<session>/slides/<slug>/`) before passing
-                    // them to the validator runner.
-                    validators: vec![Validator {
-                        id: "slides.mofa_slides.pptx_magic_bytes".into(),
-                        required: true,
-                        soft_fail: false,
-                        timeout_ms: None,
-                        phase: ValidatorPhaseKind::Completion,
-                        spec: ValidatorSpec::MagicBytes {
-                            glob: String::new(),
-                            format: MagicByteKind::Pptx,
-                            source: ValidatorFileSource::SpawnOnlyFiles,
-                            extension: Some("pptx".into()),
-                        },
-                    }],
+                    on_completion: vec!["file_signature:pptx:output/deck.pptx".into()],
+                    validators: Vec::new(),
                 },
                 artifacts: WorkspaceArtifactsPolicy {
                     entries: BTreeMap::from([
                         ("primary".into(), "output/deck.pptx".into()),
                         ("deck".into(), "output/deck.pptx".into()),
-                        ("previews".into(), "output/**/slide-*.png".into()),
                     ]),
                 },
                 spawn_tasks: BTreeMap::new(),
@@ -827,19 +795,6 @@ impl WorkspacePolicy {
         let mut artifacts = BTreeMap::new();
         artifacts.insert("primary_audio".into(), "*.mp3".into());
         artifacts.insert("podcast_audio".into(), "**/podcast_full_*.*".into());
-        // Issue #998: `mofa_slides` plugin emits a `.pptx` via `files_to_send`
-        // (auto-detected by `PluginTool::detect_output_file` from the
-        // skill's "Generated PPTX: <path>" stdout marker or an explicit
-        // `out` arg — see `plugins/tool.rs:550-625, 1321-1361`). The
-        // contract layer's `bind_explicit_files_to_artifacts` requires a
-        // named artifact source to bind the reported file into
-        // `ActionContext`; without one it returns "workspace contract has
-        // no artifact source" (`workspace_contract.rs:333-336`) on every
-        // successful slides run. Declaring the artifact here gives the
-        // mofa_slides contract a target name to reference and matches the
-        // recursive `**/*.pptx` glob already used by the MagicBytes(Pptx)
-        // validator on `on_completion`.
-        artifacts.insert("slides_pptx".into(), "**/*.pptx".into());
         // octos #1040 (follow-up to #1035 / #1037): `mofa_comic`,
         // `mofa_infographic`, and `mofa_frame` all emit a single PNG via
         // `files_to_send`. The `image_png` artifact gives those contracts
@@ -1004,55 +959,6 @@ impl WorkspacePolicy {
                     min_bytes: Some(1024),
                 }),
             ],
-        };
-
-        // Slides (mofa_slides spawn task): the user-visible failure mode is
-        // a "success" reply with an HTML error page in place of the PPTX.
-        // MagicBytes (Pptx) rejects that at the contract gate by asserting
-        // the local-file-header / end-of-central-directory ZIP signature
-        // is present at byte 0. The glob runs recursively so the policy
-        // also catches slides written to nested subdirectories.
-        //
-        // Issue #998: the slides plugin reports its generated PPTX via
-        // `files_to_send` (parsed at `plugins/tool.rs:1321-1361` from a
-        // JSON envelope OR auto-detected from a "Generated PPTX: <path>"
-        // stdout marker — see `plugins/tool.rs:550-625` and the test at
-        // `plugins/tool.rs:2064-2103`). The contract layer's
-        // `bind_explicit_files_to_artifacts` (`workspace_contract.rs:329-357`)
-        // requires `artifact_sources()` to be non-empty so it can bind the
-        // reported PPTX into a named slot in `ActionContext`. Declaring
-        // `artifact: Some("slides_pptx")` matches the artifact entry
-        // registered above (`for_session` artifacts map) whose glob
-        // (`**/*.pptx`) is the same recursive pattern the on-completion
-        // MagicBytes validator uses, so the two checks see a consistent
-        // set of paths.
-        //
-        // octos #1036 (follow-up to #1034 / PR #1035): consume the plugin's
-        // `files_to_send` envelope so the MagicBytes check runs against the
-        // exact PPTX path the skill reported, not whatever happens to match
-        // a recursive `**/*.pptx` glob. Two failure modes the prior glob
-        // could mask:
-        //   1. A stale `.pptx` from an earlier run in the same session
-        //      workspace passing the contract for a freshly-failed call.
-        //   2. The plugin writing the deck to a non-default subdirectory
-        //      that an operator-customised workspace policy would otherwise
-        //      need to anticipate in its glob.
-        // The `extension = "pptx"` filter narrows the file list to slide
-        // decks if the skill also surfaces auxiliary files (preview PNGs,
-        // etc.) via `files_to_send`.
-        let mofa_slides_contract = WorkspaceSpawnTaskPolicy {
-            artifact: Some("slides_pptx".into()),
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Slide generation failed".into()],
-            on_completion: vec![SpawnTaskValidatorSpec::Bare(ValidatorSpec::MagicBytes {
-                glob: String::new(),
-                format: MagicByteKind::Pptx,
-                source: ValidatorFileSource::SpawnOnlyFiles,
-                extension: Some("pptx".into()),
-            })],
         };
 
         // mofa_cards writes one PNG per card into a `card_dir` and now
@@ -1336,7 +1242,6 @@ impl WorkspacePolicy {
         spawn_tasks.insert("voice_synthesize".into(), voice_synthesize_contract);
         spawn_tasks.insert("podcast_generate".into(), podcast_contract);
         spawn_tasks.insert("fm_voice_save".into(), fm_voice_save_contract);
-        spawn_tasks.insert("mofa_slides".into(), mofa_slides_contract);
         spawn_tasks.insert("mofa_cards".into(), mofa_cards_contract);
         spawn_tasks.insert("mofa_comic".into(), mofa_comic_contract);
         spawn_tasks.insert("mofa_infographic".into(), mofa_infographic_contract);
@@ -1521,103 +1426,55 @@ pub fn read_workspace_policy(project_root: &Path) -> Result<Option<WorkspacePoli
     )
     .wrap_err_with(|| format!("incompatible workspace policy: {}", path.display()))?;
 
-    // Auto-migrate pre-#997-round-3 slides policies on read. Existing
-    // deployments (e.g. mini3 dspfac) carry `.octos-workspace.toml` files
-    // with `file_exists:output/deck.pptx` on_completion entries and/or
-    // Glob-source MagicBytes validators — neither matches the production
-    // location (deck lands under `<workspace>/skill-output/...` via the
-    // host's plugin work-dir rebind). Detect those markers, rebuild the
-    // policy with slug-aware skill-output artifact paths + a
-    // SpawnOnlyFiles MagicBytes validator, and persist back to disk so
-    // the next read is cheap and the on-disk policy reflects the new
-    // contract.
-    if policy.workspace.kind == WorkspacePolicyKind::Slides && is_legacy_slides_policy(&policy) {
-        if let Some(slug) = project_root.file_name().and_then(|n| n.to_str()) {
-            let upgraded = build_modern_slides_policy(slug);
-            // Best-effort persist — a write failure (read-only mount,
-            // race with another writer) should not block the policy
-            // load; the in-memory upgrade still applies for this caller.
-            if let Err(error) = write_workspace_policy_force(project_root, &upgraded) {
-                tracing::warn!(
-                    project_root = %project_root.display(),
-                    error = %error,
-                    "auto-migration of slides policy: failed to persist upgrade"
-                );
-            } else {
-                tracing::info!(
-                    project_root = %project_root.display(),
-                    "migrated legacy slides workspace policy to skill-output / SpawnOnlyFiles contract"
-                );
+    // Upgrade generated MoFA fields in memory without overwriting project-specific policy.
+    if policy.workspace.kind == WorkspacePolicyKind::Slides
+        && policy
+            .validation
+            .on_turn_end
+            .iter()
+            .any(|v| v == "file_exists:script.js")
+        && (policy
+            .validation
+            .validators
+            .iter()
+            .any(|v| v.id == "slides.mofa_slides.pptx_magic_bytes")
+            || policy
+                .validation
+                .on_completion
+                .iter()
+                .any(|v| v == "file_exists:output/deck.pptx"))
+    {
+        policy
+            .validation
+            .on_turn_end
+            .retain(|v| v != "file_exists:script.js");
+        let native = WorkspacePolicy::for_kind(WorkspaceProjectKind::Slides);
+        policy
+            .validation
+            .validators
+            .retain(|v| v.id != "slides.mofa_slides.pptx_magic_bytes");
+        for check in native.validation.on_completion {
+            if !policy.validation.on_completion.contains(&check) {
+                policy.validation.on_completion.push(check);
             }
-            policy = upgraded;
+        }
+        if let Some(slug) = project_root.file_name().and_then(|s| s.to_str()) {
+            if policy.artifacts.entries.get("previews").is_some_and(|p| {
+                p == "output/**/slide-*.png"
+                    || *p == format!("skill-output/slides/{slug}/output/**/slide-*.png")
+            }) {
+                policy.artifacts.entries.remove("previews");
+            }
+            for (key, path) in native.artifacts.entries {
+                if let Some(entry) = policy.artifacts.entries.get_mut(&key) {
+                    if *entry == format!("skill-output/slides/{slug}/{path}") {
+                        *entry = path;
+                    }
+                }
+            }
         }
     }
-
     Ok(Some(policy))
-}
-
-/// Detect a pre-#997-round-3 slides policy: declares
-/// `file_exists:output/...` `on_completion` checks (the broken project-
-/// rooted path that the host's plugin rebind never satisfies) OR carries
-/// a Glob-source MagicBytes validator (which can't see decks under
-/// `skill-output/`).
-fn is_legacy_slides_policy(policy: &WorkspacePolicy) -> bool {
-    let has_legacy_on_completion = policy
-        .validation
-        .on_completion
-        .iter()
-        .any(|s| s.starts_with("file_exists:output/"));
-    let has_glob_pptx_validator = policy.validation.validators.iter().any(|v| {
-        matches!(
-            &v.spec,
-            ValidatorSpec::MagicBytes {
-                format: MagicByteKind::Pptx,
-                source: ValidatorFileSource::Glob,
-                ..
-            }
-        )
-    });
-    has_legacy_on_completion || has_glob_pptx_validator
-}
-
-/// Build the post-migration slides policy with slug-aware skill-output
-/// artifact paths and the SpawnOnlyFiles MagicBytes validator. Mirrors
-/// what `slides_delivery::workspace_policy_for_slug(Some(slug))` returns
-/// from the CLI crate, kept inline here to avoid a layer flip
-/// (octos-agent must not depend on octos-cli).
-fn build_modern_slides_policy(slug: &str) -> WorkspacePolicy {
-    let mut policy = WorkspacePolicy::for_kind(WorkspaceProjectKind::Slides);
-    policy.artifacts = WorkspaceArtifactsPolicy {
-        entries: BTreeMap::from([
-            (
-                "primary".into(),
-                format!("skill-output/slides/{slug}/output/deck.pptx"),
-            ),
-            (
-                "deck".into(),
-                format!("skill-output/slides/{slug}/output/deck.pptx"),
-            ),
-            (
-                "previews".into(),
-                format!("skill-output/slides/{slug}/output/**/slide-*.png"),
-            ),
-        ]),
-    };
-    policy
-}
-
-/// `write_workspace_policy` without the `create_new` guard — used by the
-/// auto-migration path to OVERWRITE an existing legacy file.
-fn write_workspace_policy_force(project_root: &Path, policy: &WorkspacePolicy) -> Result<()> {
-    let path = workspace_policy_path(project_root);
-    let rendered = toml::to_string_pretty(policy)
-        .wrap_err_with(|| format!("serialize workspace policy failed: {}", path.display()))?;
-    let tmp_path = path.with_extension("toml.tmp");
-    std::fs::write(&tmp_path, rendered.as_bytes())
-        .wrap_err_with(|| format!("write workspace policy tmp failed: {}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, &path)
-        .wrap_err_with(|| format!("rename workspace policy failed: {}", path.display()))?;
-    Ok(())
 }
 
 pub fn write_workspace_policy(project_root: &Path, policy: &WorkspacePolicy) -> Result<()> {

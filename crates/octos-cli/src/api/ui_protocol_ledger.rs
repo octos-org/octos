@@ -267,13 +267,13 @@ pub(crate) struct LedgeredUiProtocolEvent {
 // ---------- On-disk record ----------
 
 #[derive(Debug, Serialize, Deserialize)]
-struct LedgerDiskRecord {
+struct LedgerDiskRecord<E = UiProtocolLedgerEvent> {
     /// Schema version for the on-disk format. Bump when the record shape
     /// changes incompatibly. Recovery skips records with unknown versions
     /// and logs a warning.
     v: u32,
     seq: u64,
-    event: UiProtocolLedgerEvent,
+    event: E,
     /// Durable append time used by terminal projections. Additive and absent
     /// on old records, so disk/snapshot format versions stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -457,6 +457,38 @@ fn parse_ledger_disk_record(line: &str) -> Result<ParsedLedgerDiskRecord, serde_
     match serde_json::from_str::<LedgerDiskRecord>(line) {
         Ok(record) => Ok(ParsedLedgerDiskRecord::Record(record)),
         Err(canonical_err) => {
+            // A tagged Serde enum buffers its payload. With serde_json's
+            // arbitrary_precision feature this can turn a real JSON decimal
+            // (e.g. token cost) into a map before an f64 field is visited.
+            // Decode the same typed progress event directly from the raw bytes.
+            // Both the discriminator and payload still reject duplicate fields.
+            #[derive(Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum ProgressKind {
+                Progress,
+            }
+            #[derive(Deserialize)]
+            struct ProgressTag {
+                #[serde(rename = "record_kind")]
+                _kind: ProgressKind,
+            }
+            if canonical_err.is_data()
+                && canonical_err
+                    .to_string()
+                    .starts_with("invalid type: map, expected f")
+                && let Ok(raw) =
+                    serde_json::from_str::<LedgerDiskRecord<&serde_json::value::RawValue>>(line)
+                && serde_json::from_str::<ProgressTag>(raw.event.get()).is_ok()
+                && let Ok(progress) = serde_json::from_str::<UiProgressEvent>(raw.event.get())
+            {
+                return Ok(ParsedLedgerDiskRecord::Record(LedgerDiskRecord {
+                    v: raw.v,
+                    seq: raw.seq,
+                    event: UiProtocolLedgerEvent::Progress(progress),
+                    recorded_at: raw.recorded_at,
+                    external_prompt: raw.external_prompt,
+                }));
+            }
             if let Ok(legacy) = serde_json::from_str::<LegacyMessagePersistedDiskRecord>(line) {
                 return Ok(ParsedLedgerDiskRecord::LegacyMessagePersisted {
                     v: legacy.v,
@@ -4285,6 +4317,35 @@ include!("ui_protocol_ledger_recovery.rs");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_decimal_progress_recovers_without_accepting_duplicate_fields() {
+        let row = r#"{"v":1,"seq":2,"event":{"record_kind":"progress","session_id":"test:local:peer","metadata":{"kind":"token_cost_update","token_cost":{"response_cost":0.00123,"session_cost":0.23456}}}}"#;
+        let ParsedLedgerDiskRecord::Record(record) = parse_ledger_disk_record(row).unwrap() else {
+            panic!("wrong record kind");
+        };
+        let UiProtocolLedgerEvent::Progress(progress) = record.event else {
+            panic!("wrong event kind");
+        };
+        assert_eq!(
+            progress.metadata.token_cost.unwrap().response_cost,
+            Some(0.00123)
+        );
+        for bad in [
+            row.replace(
+                r#""record_kind":"progress""#,
+                r#""record_kind":"progress","record_kind":"progress""#,
+            ),
+            row.replace(r#""seq":2"#, r#""seq":2,"seq":3"#),
+            row.replace(
+                r#""response_cost":0.00123"#,
+                r#""response_cost":0.00123,"response_cost":1"#,
+            ),
+            row.replace("0.00123", r#"{"unexpected":"value"}"#),
+        ] {
+            assert!(parse_ledger_disk_record(&bad).is_err());
+        }
+    }
 
     const LEAKED_OPENAI_KEY: &str = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
     const LEAKED_BEARER_KEY: &str = "sk-live-XXXXXXXXXXXXXXXXXXXXXXXX";

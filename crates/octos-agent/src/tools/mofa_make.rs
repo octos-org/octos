@@ -220,7 +220,7 @@ impl MofaMakeTool {
         if entries.is_empty() {
             return "Generate content via AI workflows. No content_type \
                     is registered yet — install a mofa-* skill (e.g. \
-                    mofa-slides, mofa-podcast) to populate the enum."
+                    mofa-comic, mofa-podcast) to populate the enum."
                 .to_string();
         }
         let mut s = String::from(

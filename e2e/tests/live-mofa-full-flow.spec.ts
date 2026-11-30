@@ -224,19 +224,6 @@ const FEATURES: FeatureStep[] = [
     timeout_ms: 600_000,
   },
   {
-    name: 'mofa-slides',
-    prompt: '生成一个关于 AI 智能体技术发展的幻灯片 (mofa slides, full deck)',
-    expected_markers: [
-      'slides',
-      '幻灯片',
-      '.pptx',
-      'deck',
-      'pptx',
-      'slide',
-    ],
-    timeout_ms: 600_000,
-  },
-  {
     name: 'mofa-sites',
     prompt: '生成一个产品介绍网站 (mofa sites, full site preview)',
     expected_markers: [

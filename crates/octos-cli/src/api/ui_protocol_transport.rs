@@ -2,6 +2,8 @@
 
 use octos_core::ui_protocol::user_question_cancelled_reasons;
 
+#[path = "ui_protocol_cover_workflow.rs"]
+mod cover_workflow;
 #[path = "ui_protocol_transport/dto.rs"]
 mod dto;
 #[path = "ui_protocol_durable_delivery.rs"]
@@ -20,12 +22,18 @@ mod im_telegram;
 mod memory_entries;
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
+#[path = "ui_protocol_pptx_dispatch.rs"]
+mod pptx_dispatch;
 #[path = "ui_protocol_session_turn_service.rs"]
 mod session_turn_service;
+#[path = "ui_protocol_skill_workflow.rs"]
+mod skill_workflow;
 #[path = "ui_protocol_turn_connection.rs"]
 mod turn_connection;
 #[path = "ui_protocol_persistence.rs"]
 mod ui_protocol_persistence;
+#[path = "ui_protocol_workflow_activity.rs"]
+mod workflow_activity;
 #[path = "ui_protocol_workspace_team.rs"]
 mod workspace_team_rpc;
 use super::delivered_media::store_delivered_media_copies;
@@ -592,6 +600,7 @@ const APPUI_FEATURE_PROFILE_LOCAL_CREATE_REQUESTED_ID_V1: &str =
 /// with no sticky profile). Advertised alongside `profile.local_create.v1`;
 /// purely additive. Gates the onboarding "Make this your default brain?" prompt.
 const APPUI_FEATURE_PROFILE_LOCAL_CREATE_DEFAULT_V1: &str = "profile.local_create.default.v1";
+const APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1: &str = "peer.workflow_dispatch.v1";
 const APPUI_FEATURE_PERMISSION_PROFILE_V1: &str = "permission.profile.v1";
 const APPUI_FEATURE_RUNTIME_POLICY_STAMP_V1: &str = "runtime.policy_stamp.v1";
 const APPUI_FEATURE_CONTEXT_LIFECYCLE_V1: &str = "context.lifecycle.v1";
@@ -2789,6 +2798,16 @@ impl ConnectionUiFeatures {
             &mut capabilities.supported_features,
             APPUI_FEATURE_PERMISSION_PROFILE_V1,
         );
+        if capabilities
+            .supported_methods
+            .iter()
+            .any(|method| method == APPUI_METHOD_PEER_PREPARE)
+        {
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1,
+            );
+        }
         if self.voice_asr_admission_v1 {
             push_capability_feature(
                 &mut capabilities.supported_features,
@@ -6181,6 +6200,25 @@ fn appui_session_keepalive_interval(idle_ttl: std::time::Duration) -> std::time:
     (idle_ttl / 4).clamp(APPUI_SESSION_KEEPALIVE_MIN, APPUI_SESSION_KEEPALIVE_MAX)
 }
 
+#[cfg(test)]
+static TEST_WORKFLOW_EVENTS_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn appui_recovery_tick() -> tokio::time::Interval {
+    let period = Duration::from_secs(2);
+    let first = tokio::time::Instant::now();
+    // The isolated WebSocket fixture must succeed using only ready events.
+    #[cfg(test)]
+    let first = if TEST_WORKFLOW_EVENTS_ONLY.load(Ordering::Relaxed) {
+        first + Duration::from_secs(3600)
+    } else {
+        first
+    };
+    let mut timer = tokio::time::interval_at(first, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
+
 /// Whether a keep-alive round is due, recording the tick when it is.
 fn appui_keepalive_due(
     last: &mut Option<std::time::Instant>,
@@ -7929,8 +7967,8 @@ async fn ui_protocol_connection(
     // sends (the Pongs our binary Pings elicit included). The keepalive tick
     // below closes the connection once it goes stale.
     let mut last_inbound = std::time::Instant::now();
-    let mut appui_continuation_tick = tokio::time::interval(Duration::from_secs(2));
-    appui_continuation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut workflow_ready = default_agent_orchestrator().subscribe_ready();
+    let mut appui_continuation_tick = appui_recovery_tick();
     // Frames the housekeeping drain lifted off the socket while an inline
     // dispatch was running. They are replayed through the per-frame path
     // below — draining must never swallow one, or its JSON-RPC id is never
@@ -8021,6 +8059,7 @@ async fn ui_protocol_connection(
                 // runs them.
                 if !connection_is_external {
                     drain_appui_due_master_continuations(
+                        None,
                         &ws,
                         &state,
                         &ledger,
@@ -8046,6 +8085,16 @@ async fn ui_protocol_connection(
                 Some(Ok(msg)) => msg,
                 Some(Err(_)) | None => break,
             },
+            ready = workflow_ready.recv() => {
+                if let Ok((target, profile)) = ready && !connection_is_external {
+                    let wire = wire_key_from_goal_key(&target);
+                    let open = live_forwarders.lock().await.contains_key(&wire).then_some(wire).into_iter().collect();
+                    drain_appui_due_master_continuations(Some((target, profile)), &ws, &state, &ledger,
+                        &contracts, &active_turns, &connection_turns, connection_profile_id.or(routed_profile_id).or(session_open_profile_id.as_deref()),
+                        &open, false, features).await;
+                }
+                continue;
+            }
             }
         };
         last_inbound = std::time::Instant::now();
@@ -9257,8 +9306,8 @@ where
     let mut connection_profile_id_owned: Option<String> = None;
     let mut last_orchestration: HashMap<SessionKey, SessionOrchestrationEvent> = HashMap::new();
     let mut last_session_keepalive: Option<std::time::Instant> = None;
-    let mut appui_continuation_tick = tokio::time::interval(Duration::from_secs(2));
-    appui_continuation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut workflow_ready = default_agent_orchestrator().subscribe_ready();
+    let mut appui_continuation_tick = appui_recovery_tick();
     let failed_notify = ws.failed_notify();
     let mut writer_finished = false;
     let mut writer_exit_error: Option<eyre::Report> = None;
@@ -9294,6 +9343,7 @@ where
                         appui_keep_open_sessions_alive(&state, &open_sessions).await;
                     }
                     drain_appui_due_master_continuations(
+                        None,
                         &ws,
                         &state,
                         &ledger,
@@ -9333,6 +9383,16 @@ where
                             continue;
                         }
                     }
+                }
+                ready = workflow_ready.recv() => {
+                    if let Ok((target, profile)) = ready && embedded.as_ref().is_none_or(|control| control.continuations_enabled.load(Ordering::Acquire)) {
+                        let wire = wire_key_from_goal_key(&target);
+                        let open = live_forwarders.lock().await.contains_key(&wire).then_some(wire).into_iter().collect();
+                        drain_appui_due_master_continuations(Some((target, profile)), &ws, &state, &ledger,
+                            &contracts, &active_turns, &connection_turns, connection_profile_id_owned.as_deref(),
+                            &open, embedded.is_some(), features).await;
+                    }
+                    continue;
                 }
             };
             if ws.is_failed() {
@@ -16337,6 +16397,9 @@ async fn raw_snapshot_restore(
 
 #[derive(Debug, Deserialize)]
 struct RawPeerPrepareParams {
+    /// Host workflow that consumes the peer's completion receipts.
+    #[serde(default)]
+    workflow_run: Option<String>,
     #[serde(default)]
     inputs: Option<Value>,
     /// The durable task contract for the peer session.
@@ -16590,6 +16653,16 @@ async fn raw_peer_prepare(
             "declared inputs require an ordinary staged peer",
         ));
     }
+    if let Some(run) = params.workflow_run.as_deref() {
+        if run.is_empty()
+            || run.len() > 128
+            || !run
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(RpcError::invalid_params("invalid workflow_run identifier"));
+        }
+    }
     let brief = params.brief.trim();
     if brief.is_empty() {
         return Err(RpcError::invalid_params("brief is required"));
@@ -16691,29 +16764,41 @@ async fn raw_peer_prepare(
         }
     };
 
-    let input_scope =
-        if inputs.is_empty() {
-            None
-        } else {
-            let owner = params.session_id.as_ref().ok_or_else(|| {
-                RpcError::invalid_params("declared inputs require an open owning session")
-            })?;
-            let owner_root = session_workspace_root_for_state(state, owner).ok_or_else(|| {
-                RpcError::invalid_params("open the owning session before staging inputs")
-            })?;
-            let owner_root = dunce::canonicalize(owner_root)
-                .map_err(|_| RpcError::invalid_params("owning workspace is unavailable"))?;
-            if dunce::canonicalize(&workspace_root).ok().as_ref() != Some(&owner_root) {
-                return Err(RpcError::invalid_params(
-                    "stage inputs in the owning session's workspace",
-                ));
-            }
-            let runtime =
-                session_runtime_with_effective_permissions(state, owner, Some(&profile_id)).await?;
-            Some(runtime.agent.session_scope().cloned().ok_or_else(|| {
-                RpcError::invalid_params("owning session has no active input scope")
-            })?)
-        };
+    // Declared inputs and workflow result routing both act for an open owner,
+    // in that owner's own workspace.
+    let input_scope = if inputs.is_empty() && params.workflow_run.is_none() {
+        None
+    } else {
+        if params.memory_namespace.is_some() || params.resume {
+            return Err(RpcError::invalid_params(
+                "workflow_run requires an ordinary staged peer",
+            ));
+        }
+        let owner = params.session_id.as_ref().ok_or_else(|| {
+            RpcError::invalid_params(
+                "declared inputs and workflow_run require an open owning session",
+            )
+        })?;
+        let owner_root = session_workspace_root_for_state(state, owner).ok_or_else(|| {
+            RpcError::invalid_params("open the owning session before staging inputs or a workflow")
+        })?;
+        let owner_root = dunce::canonicalize(owner_root)
+            .map_err(|_| RpcError::invalid_params("owning workspace is unavailable"))?;
+        if dunce::canonicalize(&workspace_root).ok().as_ref() != Some(&owner_root) {
+            return Err(RpcError::invalid_params(
+                "stage inputs and workflow peers in the owning session's workspace",
+            ));
+        }
+        let runtime =
+            session_runtime_with_effective_permissions(state, owner, Some(&profile_id)).await?;
+        let scope = runtime.agent.session_scope().cloned();
+        if !inputs.is_empty() && scope.is_none() {
+            return Err(RpcError::invalid_params(
+                "owning session has no active input scope",
+            ));
+        }
+        scope
+    };
     let seed = params
         .title
         .as_deref()
@@ -16872,6 +16957,7 @@ async fn raw_peer_prepare(
         let member_host_binding = host_binding.clone();
         let member_inputs = inputs.clone();
         let member_scope = input_scope.clone();
+        let workflow_run = params.workflow_run.clone();
         let member = tokio::task::spawn_blocking(move || {
             crate::peers::stage_peer_with_inputs(
                 &member_peers_root,
@@ -16891,6 +16977,7 @@ async fn raw_peer_prepare(
                 member_host_binding.as_ref(),
                 &member_inputs,
                 member_scope,
+                workflow_run.as_deref(),
             )
         })
         .await
@@ -16926,7 +17013,7 @@ async fn raw_peer_prepare(
             &model_lane_keys,
         );
         let lane = read_peer_model_lane(&peers_root, &member.slug);
-        entries.push(json!({
+        let mut entry = json!({
             "slug": member.slug,
             "topic": member.topic,
             "brief_path": member.brief_path.to_string_lossy(),
@@ -16945,7 +17032,11 @@ async fn raw_peer_prepare(
             // Returned ONCE, at creation: the credential for every later
             // control call on this host-owned app peer.
             "host_token": minted_token.as_ref().map(|(token, _)| token.clone()),
-        }));
+        });
+        if let Some(run) = &params.workflow_run {
+            entry["workflow_run"] = json!(run);
+        }
+        entries.push(entry);
     }
 
     // Scalar fields mirror the FIRST peer (the n=1 shape older clients read);
@@ -19629,8 +19720,9 @@ const PEER_GATHER_TOOL_OUTPUT_CAP: usize = 48 * 1024;
 const PEER_GATHER_TOOL_BRIEF_PREVIEW_CHARS: usize = 200;
 
 /// Compose the plain-text blackboard view the `peer_gather` tool returns:
-/// one section per peer (done = a result file exists; peers write results
-/// when their turns end), total output capped at
+/// one section per peer. Headlines follow current execution; `done` is used
+/// only for an idle peer with a delivered result. Delivered results are historical.
+/// Missing result files do not establish running execution. Total output capped at
 /// [`PEER_GATHER_TOOL_OUTPUT_CAP`] by truncating evenly across peers with a
 /// note steering the model to per-slug reads.
 fn compose_peer_gather_text_with_truncation(rows: &[PeerBlackboardRow]) -> (String, bool) {
@@ -19640,22 +19732,40 @@ fn compose_peer_gather_text_with_truncation(rows: &[PeerBlackboardRow]) -> (Stri
     let mut sections: Vec<String> = rows
         .iter()
         .map(|row| {
+            let execution = &row.execution_facet;
             let status = if row.closed {
                 "closed"
-            } else if row.result.is_some() {
-                "done"
             } else {
-                "still running"
+                match execution.execution {
+                    "running" => "running",
+                    "queued" => "queued",
+                    "idle" if row.result.is_some() => "done",
+                    "idle" => "idle",
+                    "failed" => "failed",
+                    "closed" => "closed",
+                    _ if row.result.is_some() => "result available; execution unknown",
+                    _ => "unknown",
+                }
             };
             let brief_preview: String = row
                 .brief
                 .chars()
                 .take(PEER_GATHER_TOOL_BRIEF_PREVIEW_CHARS)
                 .collect();
-            let body = row
-                .result
-                .as_deref()
-                .unwrap_or("(still running — no result yet)");
+            let body = match row.result.as_deref() {
+                Some(result) => format!("Latest delivered result (historical):\n{result}"),
+                None => "(no delivered result recorded)".to_owned(),
+            };
+            let prior_result_note = if row.result.is_some()
+                && matches!(execution.execution, "queued" | "running")
+            {
+                format!(
+                    "\nThe current turn is {}; the result below is from an earlier turn.",
+                    execution.execution
+                )
+            } else {
+                String::new()
+            };
             // Address by NAME; annotate the slug when it differs so the model
             // can still pass slugs to a targeted peer_gather.
             let header = if row.name == row.slug {
@@ -19663,7 +19773,10 @@ fn compose_peer_gather_text_with_truncation(rows: &[PeerBlackboardRow]) -> (Stri
             } else {
                 format!("## peer {} [{}] ({status})", row.name, row.slug)
             };
-            format!("{header}\nBrief: {brief_preview}\n\n{body}\n")
+            format!(
+                "{header}\nCurrent execution: exec={} round={} rounds_delivered={}{prior_result_note}\nBrief: {brief_preview}\n\n{body}\n",
+                execution.execution, execution.round, execution.rounds_delivered
+            )
         })
         .collect();
     let joined_len =
@@ -19871,6 +19984,193 @@ fn commit_gathered_peer_results(
         ));
     }
     peer_io::write_peer_file_atomic(peers_root, &peer_consumption_leaf(master), &body)
+}
+
+/// OUP-prepared peers need not have a supervised task id. Bind this turn to
+/// the staged directory's durable UUID as well as the peer's recorded owner.
+/// A purge followed by a re-stage under the same slug starts a new lifetime.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PeerCheckpointHandoff {
+    slug: String,
+    stage_id: uuid::Uuid,
+    task_id: Option<String>,
+    master: SessionKey,
+    workspace: PathBuf,
+}
+
+impl PeerCheckpointHandoff {
+    fn read(
+        dir: &Path,
+        profile: &str,
+        slug: &str,
+        initialize: Option<&std::sync::MutexGuard<'_, ()>>,
+    ) -> Option<Self> {
+        if dir
+            .join(crate::peers::app_binding::HOST_BINDING_LEAF)
+            .symlink_metadata()
+            .is_ok()
+            || peer_io::read_peer_control_file(dir, "closed", peer_io::PEER_FILE_READ_CAP_SMALL)
+                .ok()?
+                .is_some()
+        {
+            return None;
+        }
+        let owner = peer_io::read_peer_file(dir, "originator", peer_io::PEER_FILE_READ_CAP_SMALL)?;
+        let master = SessionKey(owner.trim().to_owned());
+        if master.profile_id() != Some(profile)
+            || master.chat_id().is_empty()
+            || master.0.chars().any(char::is_control)
+            || master.topic().is_some_and(|topic| {
+                topic.starts_with("peer-")
+                    || topic.starts_with(crate::peers::app_binding::PEER_CONTEXT_TOPIC_PREFIX)
+            })
+        {
+            return None;
+        }
+        let task_id = match peer_io::read_peer_identity_file(dir, "lifetime.json") {
+            peer_io::PeerFileRead::Missing => None, // peer/prepare has no supervised task record.
+            peer_io::PeerFileRead::Valid(_) => {
+                Some(trusted_lifetime_projection(dir, profile, slug)?.task_id)
+            }
+            peer_io::PeerFileRead::Invalid(_) => return None,
+        };
+        let workspace = PathBuf::from(peer_io::read_peer_file(
+            dir,
+            "workspace-root",
+            peer_io::PEER_FILE_READ_CAP_SMALL,
+        )?);
+        if !workspace.is_absolute() {
+            return None;
+        }
+        let stage_id = match peer_io::read_peer_control_file(dir, "checkpoint-stage-id", 64).ok()? {
+            Some(id) => uuid::Uuid::parse_str(&id).ok()?,
+            None => {
+                let guard = initialize?;
+                let id = uuid::Uuid::new_v4();
+                peer_io::write_peer_file_durable_locked(
+                    dir,
+                    "checkpoint-stage-id",
+                    &id.to_string(),
+                    guard,
+                )
+                .ok()?;
+                id
+            }
+        };
+        Some(Self {
+            slug: slug.to_owned(),
+            stage_id,
+            task_id,
+            master,
+            workspace,
+        })
+    }
+
+    fn capture(
+        root: &Path,
+        profile: &str,
+        session: &SessionKey,
+        caller_workspace: &Path,
+    ) -> Option<Self> {
+        let (peer_profile, slug) = peer_slug_and_profile(session)?;
+        if peer_profile != profile || peer_trusted_session(profile, slug).as_ref() != Some(session)
+        {
+            return None;
+        }
+        let dir = staged_peer_dir(root, slug)?;
+        let lock = peer_io::mutation_lock(&dir);
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let binding = Self::read(&dir, profile, slug, Some(&guard))?;
+        let cwd = match peer_io::read_peer_file(&dir, "workspace-mode", 64)?.as_str() {
+            "shared" => binding.workspace.clone(),
+            "fenced" => dir.join("wt"),
+            _ => return None,
+        };
+        (dunce::canonicalize(cwd).ok()? == dunce::canonicalize(caller_workspace).ok()?)
+            .then_some(binding)
+    }
+
+    fn master_has_staged_workspace(&self, profile: &str) -> bool {
+        // session/open can retain the Windows verbatim prefix while peer/prepare
+        // records the DOS spelling. Both paths already passed admission checks.
+        session_workspace_root_for_profile(Some(profile), &self.master)
+            .is_some_and(|active| dunce::simplified(&active) == dunce::simplified(&self.workspace))
+    }
+
+    fn publish(
+        &self,
+        orchestrator: &InProcessAgentOrchestrator,
+        root: &Path,
+        session: &SessionKey,
+        turn: &str,
+        message: &str,
+        handoff_id: &str,
+    ) -> Result<String, String> {
+        use crate::autonomy::agent_orchestrator::PeerSendInputEnqueueOutcome;
+        if message.trim().is_empty() || message.len() > 8192 {
+            return Err("Checkpoint must contain 1..8192 UTF-8 bytes".into());
+        }
+        let (profile, slug) =
+            peer_slug_and_profile(session).ok_or("Caller is not a staged peer")?;
+        if slug != self.slug {
+            return Err("Caller is not the publishing peer".into());
+        }
+        let dir = staged_peer_dir(root, &self.slug).ok_or("Peer is no longer staged")?;
+        let lock = peer_io::mutation_lock(&dir);
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let wire = peer_wire_registry()
+            .by_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if wire.get(&peer_wire_key(profile, &self.slug)) != Some(session)
+            || Self::read(&dir, profile, &self.slug, None).as_ref() != Some(self)
+        {
+            return Err("Staged peer or supervisor binding changed".into());
+        }
+        if self.task_id.is_some()
+            && !trusted_lifetime_projection(&dir, profile, slug).is_some_and(|lifetime| {
+                lifetime.turn_id.as_deref() == Some(turn)
+                    && matches!(
+                        lifetime.phase,
+                        LifetimePhase::Running | LifetimePhase::Pending
+                    )
+            })
+        {
+            return Err("Publishing turn no longer owns the supervised peer".into());
+        }
+        let target = orchestrator.scoped_goal_key(&self.master);
+        if !self.master_has_staged_workspace(profile) {
+            return Err("Supervisor must open the staged workspace to receive this handoff".into());
+        }
+        let checkpoint = json!({"version":1, "session":session, "turn_id":turn, "message":message,
+            "handoff_id":handoff_id, "is_completion":false});
+        let envelope = json!({"publication":self, "checkpoint":checkpoint});
+        match orchestrator.enqueue_peer_checkpoint_handoff(
+            &target,
+            profile,
+            self.stage_id,
+            handoff_id,
+            envelope.to_string(),
+            || {
+                peer_io::write_peer_file_durable_locked(
+                    &dir,
+                    "checkpoint.json",
+                    &checkpoint.to_string(),
+                    &guard,
+                )
+            },
+        ) {
+            PeerSendInputEnqueueOutcome::Queued => Ok(format!(
+                "Checkpoint published. Supervisor handoff {handoff_id} queued."
+            )),
+            PeerSendInputEnqueueOutcome::Duplicate => Ok(format!(
+                "Supervisor handoff {handoff_id} was already accepted."
+            )),
+            PeerSendInputEnqueueOutcome::PersistFailed => Err(format!(
+                "Could not durably publish supervisor handoff {handoff_id}. Retry the same ID."
+            )),
+        }
+    }
 }
 
 fn publish_peer_checkpoint(
@@ -20380,6 +20680,9 @@ fn peer_results_ready_note(peers_root: &Path, session_id: &SessionKey) -> Option
         let Some(dir) = staged_peer_dir(peers_root, &slug) else {
             continue;
         };
+        if peer_io::peer_regular_file_exists(&dir, "workflow-run") {
+            continue;
+        }
         // Stat-first (anchored mtime): no result file means nothing to
         // announce, skip before touching any other file.
         let Some(result_mtime) = peer_io::peer_file_mtime(&dir, "result.md")
@@ -20435,7 +20738,7 @@ fn peer_results_ready_note(peers_root: &Path, session_id: &SessionKey) -> Option
 }
 
 /// One peer of a master's fleet, as read off the blackboard by
-/// [`collect_owned_peer_results`]. A named struct rather than a tuple so the
+/// [`collect_synthesis_peer_results`]. A named struct rather than a tuple so the
 /// compiler enumerates every call site when a field is added.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct OwnedPeer {
@@ -20743,7 +21046,7 @@ fn reset_peer_fleet_synthesis_if_cleared(peers_root: &Path, master: &str) {
     }
     // Only a genuinely-read EMPTY owned set resets. `None` (scan error) or any
     // remaining owned peer leaves the marker in place.
-    if collect_owned_peer_results(peers_root, master).is_none_or(|owned| !owned.is_empty()) {
+    if collect_synthesis_peer_results(peers_root, master).is_none_or(|owned| !owned.is_empty()) {
         return;
     }
     remove_peer_fleet_synthesized_stamp(peers_root, master);
@@ -20903,7 +21206,7 @@ fn absorb_person_round_into_fleet_marks(peers_root: &Path, peer_dir: &Path, slug
     }
 }
 
-/// Enumerate every peer OWNED by `master` under `peers_root`, each paired with
+/// Enumerate every conversational peer owned by `master` under `peers_root`, each paired with
 /// whether it has a `result.md`. "Owned" = a REAL staged peer (non-symlink dir
 /// carrying `brief.md`, via [`staged_peer_dir`]) whose `originator` file equals
 /// `master`. CLOSED peers (retired via `peer_close`) are EXCLUDED — a retired
@@ -20915,7 +21218,7 @@ fn absorb_person_round_into_fleet_marks(peers_root: &Path, peer_dir: &Path, slug
 /// The caller MUST treat `None` as "can't determine this pass" and fail closed
 /// (never reset the marker, never fire), so a transient scan error is never
 /// mistaken for a cleared fleet.
-fn collect_owned_peer_results(peers_root: &Path, master: &str) -> Option<Vec<OwnedPeer>> {
+fn collect_synthesis_peer_results(peers_root: &Path, master: &str) -> Option<Vec<OwnedPeer>> {
     let read_dir = std::fs::read_dir(peers_root).ok()?;
     let mut owned = Vec::new();
     for entry in read_dir.flatten() {
@@ -20936,7 +21239,7 @@ fn collect_owned_peer_results(peers_root: &Path, master: &str) -> Option<Vec<Own
 /// `None` when it is not a live owned peer.
 ///
 /// Single definition of "owned", shared by the per-master scan
-/// ([`collect_owned_peer_results`]) and the boot-time all-fleets scan
+/// ([`collect_synthesis_peer_results`]) and the boot-time all-fleets scan
 /// ([`collect_peer_fleets_by_master`]) so the two can never disagree about
 /// which peers a fleet has — a divergence would let the boot sweep judge a
 /// fleet against a different membership than the turn-terminal edges do.
@@ -20945,7 +21248,9 @@ fn read_owned_peer_entry(peers_root: &Path, slug: String) -> Option<(String, Own
     // followed, and the `.synthesized-*` stamp files (not dirs) are skipped.
     let dir = staged_peer_dir(peers_root, &slug)?;
     // Retired peer: neither blocks nor keeps the fleet alive.
-    if peer_io::peer_regular_file_exists(&dir, "closed") {
+    if peer_io::peer_regular_file_exists(&dir, "closed")
+        || peer_io::peer_regular_file_exists(&dir, "workflow-run")
+    {
         return None;
     }
     // After the atomic owner-before-brief write in `stage_peer`, a visible
@@ -20977,7 +21282,7 @@ fn read_owned_peer_entry(peers_root: &Path, slug: String) -> Option<(String, Own
 
 /// Every live peer under `peers_root`, grouped by the master that staged it.
 ///
-/// The inverse of [`collect_owned_peer_results`], which needs the master up
+/// The inverse of [`collect_synthesis_peer_results`], which needs the master up
 /// front. The boot sweep (#2033) has no master to start from — nothing is
 /// terminating, there is no session in hand — so it discovers the fleets from
 /// the directory itself, in ONE scan rather than one scan per candidate master.
@@ -21147,7 +21452,7 @@ async fn evaluate_and_enqueue_fleet_synthesis(
     // this pass (no fire, no reset) rather than mistake an unreadable dir for a
     // cleared fleet.
     let orchestrator = default_agent_orchestrator();
-    let Some(owned) = collect_owned_peer_results(peers_root, master) else {
+    let Some(owned) = collect_synthesis_peer_results(peers_root, master) else {
         return;
     };
     // #2024: what this master has already written up, per peer. Read ONCE for
@@ -23009,18 +23314,20 @@ fn filter_capabilities_for_session_ingress(capabilities: &mut UiProtocolCapabili
     capabilities
         .supported_methods
         .retain(|method| session_ingress_callable_method(method));
-    filter_peer_prepare_inputs_capability(capabilities);
+    filter_peer_prepare_features(capabilities);
 }
 
-fn filter_peer_prepare_inputs_capability(capabilities: &mut UiProtocolCapabilities) {
+/// Features that qualify `peer/prepare` (declared inputs, workflow result
+/// routing) are advertised only where the connection can call it.
+fn filter_peer_prepare_features(capabilities: &mut UiProtocolCapabilities) {
     if !capabilities
         .supported_methods
         .iter()
         .any(|m| m == APPUI_METHOD_PEER_PREPARE)
     {
-        capabilities
-            .supported_features
-            .retain(|f| f != APPUI_FEATURE_PEER_PREPARE_INPUTS);
+        capabilities.supported_features.retain(|f| {
+            f != APPUI_FEATURE_PEER_PREPARE_INPUTS && f != APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1
+        });
     }
 }
 
@@ -23030,7 +23337,7 @@ fn filter_capabilities_for_host_managed_external(capabilities: &mut UiProtocolCa
     capabilities.supported_methods.retain(|method| {
         crate::api::host_managed::EXTERNAL_ALLOWED_METHODS.contains(&method.as_str())
     });
-    filter_peer_prepare_inputs_capability(capabilities);
+    filter_peer_prepare_features(capabilities);
     if !capabilities.supported_methods.iter().any(|method| {
         matches!(
             method.as_str(),
@@ -28191,7 +28498,7 @@ async fn peer_synthesis_was_consumed(
     {
         return false;
     }
-    let Some(owned) = collect_owned_peer_results(&root, &master.0) else {
+    let Some(owned) = collect_synthesis_peer_results(&root, &master.0) else {
         return false;
     };
     // Do not retire a wake if the fleet has expanded with unseen work. The
@@ -28279,12 +28586,14 @@ async fn maybe_spawn_appui_master_continuation_runner(
     else {
         return false;
     };
-    let runtime_state = MasterContinuationRuntimeState::idle().with_approval_pending(
-        !contracts
-            .approvals
-            .pending_for_session(&session_id)
-            .is_empty(),
-    );
+    let runtime_state = MasterContinuationRuntimeState::idle()
+        .with_workflow_activities()
+        .with_approval_pending(
+            !contracts
+                .approvals
+                .pending_for_session(&session_id)
+                .is_empty(),
+        );
     // #2066 round 3 (codex fix 2) — ATOMIC drain-and-claim, the same
     // primitive the session actor uses: the in-flight claim and the pop
     // happen under ONE state lock, so this path can never pop a one-shot it
@@ -28308,6 +28617,70 @@ async fn maybe_spawn_appui_master_continuation_runner(
         // (if any) drops here and releases immediately.
         return false;
     };
+    let scheduler = default_agent_orchestrator();
+    let activity = match workflow_activity::PeerActivity::from_item(&continuation) {
+        Ok(activity) => activity,
+        Err(error) => {
+            tracing::error!(%error, "invalid durable workflow activity");
+            scheduler.mark_continuation_completed(
+                &continuation,
+                Some(format!("invalid_workflow_activity: {error}")),
+            );
+            return false;
+        }
+    };
+    if let Some(activity) = &activity {
+        let decision = resolve_session_profile_runtime(state, Some(&profile_id))
+            .ok_or_else(|| eyre::eyre!("workflow profile unavailable"))
+            .and_then(|runtime| activity.preflight(&runtime.data_dir, &continuation, scheduler));
+        match decision {
+            Ok(None) => (),
+            Ok(Some(reason)) => {
+                scheduler.mark_continuation_completed(&continuation, Some(reason.to_owned()));
+                drop(claim_guard);
+                scheduler.signal_pending(&goal_storage_key, &profile_id);
+                return false;
+            }
+            Err(error) => {
+                tracing::error!(%error, "unable to reconcile durable workflow event");
+                scheduler.reinsert_peer_continuation(continuation);
+                return false;
+            }
+        }
+    }
+    if matches!(&continuation.reason, MasterContinuationReason::External(kind)
+        if kind == crate::autonomy::agent_orchestrator::PEER_CHECKPOINT_HANDOFF_KIND)
+    {
+        let binding = continuation
+            .metadata
+            .get("envelope")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|envelope| {
+                serde_json::from_value::<PeerCheckpointHandoff>(envelope["publication"].clone())
+                    .ok()
+            });
+        let current = binding.as_ref().is_some_and(|binding| {
+            binding.master == session_id
+                && session_workspace_root_for_profile(Some(&profile_id), &session_id).as_ref()
+                    == Some(&binding.workspace)
+                && resolve_session_profile_runtime(state, Some(&profile_id))
+                    .and_then(|runtime| {
+                        staged_peer_dir(&runtime.data_dir.join("peers"), &binding.slug)
+                    })
+                    .and_then(|dir| {
+                        PeerCheckpointHandoff::read(&dir, &profile_id, &binding.slug, None)
+                    })
+                    .as_ref()
+                    == Some(binding)
+        });
+        if !current {
+            default_agent_orchestrator().mark_continuation_completed(
+                &continuation,
+                Some("retired_peer_handoff_binding_changed".to_owned()),
+            );
+            return false;
+        }
+    }
     if peer_synthesis_was_consumed(state, &continuation, &active).await {
         default_agent_orchestrator().mark_continuation_completed(
             &continuation,
@@ -28474,6 +28847,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
         || matches!(
             &continuation.reason,
             MasterContinuationReason::External(kind) if kind == workspace_team::MESSAGE_KIND
+                || kind == crate::autonomy::agent_orchestrator::PEER_CHECKPOINT_HANDOFF_KIND
                 || kind == crate::autonomy::agent_orchestrator::CRON_FIRE_EXTERNAL_KIND
         );
     let cache_reservation = match reserve_peer_build_cache_turn(
@@ -28493,6 +28867,8 @@ async fn maybe_spawn_appui_master_continuation_runner(
     // interactive turn-start path.
     let turn_cancel = tokio_util::sync::CancellationToken::new();
     let turn_cancel_for_agent = turn_cancel.clone();
+    let wake_session = goal_storage_key.clone();
+    let wake_profile = profile_id.clone();
     let handle = tokio::spawn(async move {
         let _cache_reservation = cache_reservation;
         if start_rx.await.is_err() {
@@ -28565,6 +28941,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
         // retry/replay. `None` for every other continuation kind (unchanged).
         let turn_dispatched = requires_message_dispatch
             .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let physical_turn = params.turn_id.0.to_string();
         run_standalone_turn(
             Arc::new(ws_for_turn),
             state_for_turn,
@@ -28576,7 +28953,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
             prompt,
             None,
             routed_profile_id,
-            turn_state_for_task,
+            turn_state_for_task.clone(),
             interrupt_rx,
             Some(steer_buffer_for_turn),
             true,
@@ -28630,7 +29007,45 @@ async fn maybe_spawn_appui_master_continuation_runner(
         let agent_dispatched = turn_dispatched
             .as_ref()
             .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
-        if continuation_may_complete(requires_message_dispatch, agent_dispatched) {
+        let workflow_interrupted = activity.is_some()
+            && matches!(
+                *turn_state_for_task.lock().await,
+                TurnState::Terminal(TerminalReason::Interrupted) | TurnState::Interrupting { .. }
+            );
+        if workflow_interrupted
+            || continuation_may_complete(requires_message_dispatch, agent_dispatched)
+        {
+            if let Some(activity) = activity {
+                use octos_workflows::activity::WorkerExit;
+                let exit = match *turn_state_for_task.lock().await {
+                    TurnState::Terminal(TerminalReason::Completed) => WorkerExit::Returned,
+                    TurnState::Terminal(TerminalReason::Interrupted)
+                    | TurnState::Interrupting { .. } => WorkerExit::Interrupted,
+                    _ => WorkerExit::Failed,
+                };
+                let returned = workflow_activity::WorkerReturn {
+                    exit,
+                    turn_id: physical_turn,
+                };
+                match activity.record_exit(&continuation, scheduler, &returned) {
+                    Ok(()) => scheduler.mark_continuation_completed(
+                        &continuation,
+                        Some("workflow_worker_exit_durable".into()),
+                    ),
+                    Err(error) => {
+                        tracing::error!(%error, "unable to persist workflow worker exit");
+                        let mut pending = continuation;
+                        pending.metadata.insert(
+                            workflow_activity::UNSAVED_EXIT.into(),
+                            serde_json::to_string(&returned).expect("worker exit serializes"),
+                        );
+                        scheduler.reinsert_peer_continuation(pending);
+                    }
+                }
+                drop(_in_flight_guard);
+                scheduler.signal_pending(&wake_session, &wake_profile);
+                return;
+            }
             default_agent_orchestrator().mark_continuation_completed(
                 &continuation,
                 Some("processed_by_appui_turn_runtime".to_owned()),
@@ -28646,6 +29061,10 @@ async fn maybe_spawn_appui_master_continuation_runner(
                  injection for live retry"
             );
             default_agent_orchestrator().reinsert_peer_continuation(continuation);
+        }
+        drop(_in_flight_guard);
+        if agent_dispatched {
+            scheduler.signal_pending(&wake_session, &wake_profile);
         }
     });
 
@@ -28747,6 +29166,7 @@ fn continuation_may_complete(is_peer_injection: bool, agent_dispatched: bool) ->
 // per-request dependency list, not a missing struct.
 #[allow(clippy::too_many_arguments)]
 async fn drain_appui_due_master_continuations(
+    ready_target: Option<(SessionKey, String)>,
     ws: &WsConnection,
     state: &Arc<AppState>,
     ledger: &Arc<UiProtocolLedger>,
@@ -28762,7 +29182,20 @@ async fn drain_appui_due_master_continuations(
     features: ConnectionUiFeatures,
 ) {
     let orchestrator = default_agent_orchestrator();
-    for (storage_key, profile_id) in orchestrator.due_loop_targets(profile_filter, 8) {
+    let targets = match ready_target {
+        Some((key, profile)) if profile_filter.is_none_or(|p| p == profile) => vec![(key, profile)],
+        Some(_) => return,
+        None => orchestrator.due_loop_targets_with_filter(
+            profile_filter,
+            8,
+            Some(&|key, _| {
+                let wire = wire_key_from_goal_key(key);
+                (!restrict_to_open_sessions || open_sessions.contains(&wire))
+                    && peer_target_deliverable_on_connection(&wire, open_sessions)
+            }),
+        ),
+    };
+    for (storage_key, profile_id) in targets {
         // #1666 residue — a scoped goal target fires only for the currently
         // active folder of its wire id (a backgrounded folder's goal is
         // skipped until it is re-opened), so a stale-cwd continuation can never
@@ -39824,6 +40257,7 @@ async fn run_standalone_turn(
         .media
         .iter()
         .any(|file_ref| octos_bus::media::is_audio(&file_ref.path));
+    let mut managed_pptx_peer = false;
     let mut tool_registry = session_runtime.tools.snapshot_excluding(&[]);
     tool_registry.set_active_context(normalize_tool_context(params.tool_context.as_deref()));
     // Stamp the per-turn snapshot with this session's key so
@@ -39880,23 +40314,10 @@ async fn run_standalone_turn(
         }
     }
 
-    // Slides session structural guardrail — PR #1265 follow-up.
-    //
-    // The gateway path applies the same activate-media + mofa_* retain in
-    // `session_actor.rs` (search for `keep_tool_in_slides_session`). The
-    // WS turn handler was missing the equivalent, so slides topics opened
-    // through the web dashboard kept the full `mofa_*` plugin surface —
-    // weaker fallback models could and did misroute the workflow to
-    // `mofa_list_styles`, `mofa_site`, `mofa_youtube`, etc. instead of
-    // following the prompt's `glob("styles/*.toml")` + `mofa_slides`
-    // discipline (see `prompts/slides_default.txt`). Mirror the gateway
-    // pattern: retain only `mofa_slides` among the `mofa_*` skills.
-    // Non-`mofa_*` tools (file ops, web, shell, send_file, contract
-    // checks) are untouched. RFC-0 (#1289): no `activate("group:media")`
-    // step — deferral was removed, so all enabled tools are already visible.
+    // Match the gateway's tool selection for named slides projects.
     let is_slides_session = session_id
         .topic()
-        .is_some_and(|topic| topic.starts_with("slides"));
+        .is_some_and(|topic| topic == "slides" || topic.starts_with("slides "));
     if is_slides_session {
         tool_registry.retain(octos_agent::keep_tool_in_slides_session);
     }
@@ -40970,6 +41391,25 @@ async fn run_standalone_turn(
         // never hand off recursively. The staged event is sent DURABLE so a
         // briefly-disconnected client still opens the peer on replay.
         if peer_handoff_allowed_for_session(&session_id) {
+            let master = session_id.clone();
+            let profile = session_runtime.profile.profile_id.clone();
+            let workspace = session_runtime.workspace_root.clone();
+            tool_registry.register(octos_agent::PeerCheckpointInboxTool::new(
+                move |ids, after| {
+                    if session_workspace_root_for_profile(Some(&profile), &master).as_ref()
+                        != Some(&workspace)
+                    {
+                        return Err("Supervisor workspace binding changed".into());
+                    }
+                    default_agent_orchestrator().peer_checkpoint_inbox(
+                        &master,
+                        &profile,
+                        &workspace,
+                        &ids,
+                        after.as_deref(),
+                    )
+                },
+            ));
             let peer_ws = ws.clone();
             let peer_ledger = ledger.clone();
             // #1868 Phase 1 — enroll the peer as SUPERVISED work. Peers were
@@ -41141,11 +41581,73 @@ async fn run_standalone_turn(
             let profile = session_runtime.profile.profile_id.clone();
             let caller = session_id.clone();
             let turn = turn_id.clone();
-            tool_registry.register(octos_agent::PeerPublishTool::new(Arc::new(
-                move |message| {
-                    publish_peer_checkpoint(&root, &profile, &caller, &turn.0.to_string(), &message)
-                },
-            )));
+            let handoff = PeerCheckpointHandoff::capture(
+                &root,
+                &profile,
+                &caller,
+                &session_runtime.workspace_root,
+            );
+            let publish_root = root.clone();
+            let publish_profile = profile.clone();
+            let publish_caller = caller.clone();
+            let turn = turn.0.to_string();
+            let publish_turn = turn.clone();
+            let mut tool = octos_agent::PeerPublishTool::new(Arc::new(move |message| {
+                publish_peer_checkpoint(
+                    &publish_root,
+                    &publish_profile,
+                    &publish_caller,
+                    &publish_turn,
+                    &message,
+                )
+            }));
+            if let Some(binding) = handoff {
+                let router = pptx_dispatch::PublicationRouter {
+                    root: root.clone(),
+                    profile: profile.clone(),
+                    caller: caller.clone(),
+                    stage: binding.clone(),
+                    turn: turn.clone(),
+                };
+                managed_pptx_peer = match router.skill_run() {
+                    Ok(run) => run.is_some(),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read peer workflow ownership");
+                        true // Keep process-launching tools closed on a control-store error.
+                    }
+                };
+                if let Some(plugin) = tool_registry
+                    .get("pptx_tool")
+                    .and_then(|t| {
+                        t.as_any()
+                            .downcast_ref::<octos_agent::plugins::PluginTool>()
+                    })
+                    .filter(|t| t.plugin_name() == "pptx-runtime")
+                {
+                    let receipts = router.receipts_dir();
+                    let mut hooked = plugin.with_result_handler(move |owner, args, result| {
+                        router.observe(default_agent_orchestrator(), owner, args, result)
+                    });
+                    if managed_pptx_peer {
+                        hooked = hooked.with_workflow_receipts_dir(receipts);
+                    }
+                    let origin = tool_registry
+                        .origin("pptx_tool")
+                        .expect("registered plugin origin");
+                    tool_registry.register_with_origin(hooked, origin);
+                }
+                tool = tool.with_handoff(move |message, id| {
+                    binding.publish(
+                        default_agent_orchestrator(),
+                        &root,
+                        &caller,
+                        &turn,
+                        &message,
+                        &id,
+                    )
+                });
+            }
+            tool_registry.register(tool);
         }
 
         // `peer_list` — the compact status INDEX companion to `peer_gather`:
@@ -41290,8 +41792,25 @@ async fn run_standalone_turn(
                 turn_id.clone(),
                 crate::peers::host_tools::PEER_INPUT_ANSWER_WAIT,
             );
-            tool_registry
-                .register(octos_agent::PeerSendInputTool::new(send_input).with_answer(answer));
+            let dispatch_root = session_runtime.profile.data_dir.join("peers");
+            let dispatch_profile = session_runtime.profile.profile_id.clone();
+            let dispatch_workspace = session_runtime.workspace_root.clone();
+            let dispatch_master = session_id.clone();
+            tool_registry.register(
+                octos_agent::PeerSendInputTool::new(send_input)
+                    .with_answer(answer)
+                    .with_page_batch(move |digest| {
+                        pptx_dispatch::deliver(
+                            default_agent_orchestrator(),
+                            &dispatch_workspace,
+                            &dispatch_root,
+                            &dispatch_profile,
+                            &dispatch_master,
+                            digest,
+                        )
+                        .map_err(|e| e.to_string())
+                    }),
+            );
 
             // `peer_close` — retire a running peer the caller created (#1842:
             // the close STOPS it — the callback interrupts its in-flight turn).
@@ -41531,6 +42050,75 @@ async fn run_standalone_turn(
     if session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id) {
         chat_workspace::confine_chat_tools(&mut tool_registry);
     }
+    let mut skill_entry_hint = None;
+    if managed_pptx_peer {
+        skill_workflow::confine_page_tools(&mut tool_registry);
+        skill_entry_hint = Some(
+            "Submit your page work with the native pptx_tool. The host receives the result and runs the next workflow step.",
+        );
+    }
+    if !managed_pptx_peer
+        && !ws.is_external()
+        && session_runtime
+            .profile
+            .human_approval_rules
+            .as_ref()
+            .is_none_or(|rules| {
+                ["peer_handoff", "peer_send_input", "run_tool"]
+                    .iter()
+                    .all(|name| {
+                        rules.matching_rule(name).is_none_or(|rule| {
+                            rule.action == octos_agent::approval::ApprovalRuleAction::DefaultAllow
+                        })
+                    })
+            })
+        && [
+            "peer_handoff",
+            "peer_send_input",
+            "pptx_tool",
+            "run_tool",
+            "discover_tools",
+        ]
+        .iter()
+        .all(|name| {
+            tool_registry.is_tool_model_reachable(name)
+                && session_runtime.agent.profile().is_none_or(|p| {
+                    octos_agent::tools::ToolPermissions::from_profile(&p).is_tool_allowed(name)
+                })
+        })
+        && let Some(original) = tool_registry.get("pptx_tool").cloned()
+        && let Some(plugin) = original
+            .as_any()
+            .downcast_ref::<octos_agent::plugins::PluginTool>()
+        && plugin.plugin_name() == "pptx-runtime"
+        && session_id.profile_id() == Some(session_runtime.profile.profile_id.as_str())
+    {
+        let host = skill_workflow::Host {
+            state: state.clone(),
+            ledger: ledger.clone(),
+            contracts: contracts.clone(),
+            connection: ws.connection_id(),
+            features,
+            master: session_id.clone(),
+            profile: session_runtime.profile.profile_id.clone(),
+            data_dir: session_runtime.profile.data_dir.clone(),
+            workspace: session_runtime.workspace_root.clone(),
+        };
+        let native = original.clone();
+        let hint = "For a request to reconstruct existing slide images as an editable PowerPoint, the installed pptx skill has a host-managed entry. Call pptx_tool directly once with action=workflow_start and the complete ordered page list and output filename. Use the supplied workspace-relative filenames directly. The host checks that each input exists and is readable, so named files do not need a preliminary shell listing. The workflow creates makers and independent reviewers. Explanations and inspections use the ordinary read-only route.";
+        skill_entry_hint = Some(hint);
+        let hooked =
+            plugin.with_workflow_entry(hint, skill_workflow::schema(), move |args, ctx| {
+                let host = host.clone();
+                let native = native.clone();
+                async move { host.start(args, ctx, native).await }
+            });
+        let origin = tool_registry
+            .origin("pptx_tool")
+            .expect("registered plugin origin");
+        tool_registry.grant_direct_surface("pptx_tool");
+        tool_registry.register_with_origin(hooked, origin);
+    }
     let tool_registry = Arc::new(tool_registry);
 
     // C1 fix: `progress_tx` / `progress_dropped` are now created earlier
@@ -41606,6 +42194,10 @@ async fn run_standalone_turn(
     );
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
+    if let Some(hint) = skill_entry_hint {
+        stable_system_prompt.push_str("\n\n");
+        stable_system_prompt.push_str(hint);
+    }
 
     // Only the dedicated steer continuation consumes its sidecar receipt.
     // Keep this bookkeeping out of the stable system prompt/cache prefix.

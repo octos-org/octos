@@ -112,3 +112,48 @@ Do not resize the source to the canvas dimensions just to simplify placement.
 Use the [Rust runtime](rust-runtime.md) actions `cycle`, `fit`, `patch` and `inspect`.
 One-page work uses the same schema and `page` selector; assemble by referencing
 accepted page data in the final spec. No worker code or adapters are required.
+
+## Native wrapped bullet items
+
+Declare one `bullet_lists` entry per column and indentation level. Supply one
+row per observed baseline with its source ID, marker-inclusive text and OCR box.
+For a page with registered OCR, use its existing row IDs so independent review
+can trace each wrapped line to the original. Other lists keep their author-supplied row IDs.
+The content plan (`copy`) has one entry per **item**, keyed by its first row ID.
+Use the full sentence with its intended spaces. The right edge is the content
+boundary of the list; the hanging indent is the distance from the marker to
+the body text. Supply the list's usable bottom edge so each item has room for the
+font's full line height. All three measurements use source pixels. Use a
+top-left-aligned style with wrapping. An optional `region` links the list to
+an existing owner region for native QA.
+
+```json
+{
+  "copy":{"r1":"Make the full report editable","r3":"Preserve diagrams"},
+  "texts":[],
+  "bullet_lists":[{"style":"body","right_px":500,"bottom_px":220,"hanging_px":24,"rows":[
+    {"id":"r1","text":"• Make the full","box":[80,120,150,24]},
+    {"id":"r2","text":"report editable","box":[104,150,160,24]},
+    {"id":"r3","text":"• Preserve diagrams","box":[80,180,220,24]}
+  ]}]
+}
+```
+
+When OCR misses a visible marker, the maker can set `"marker":"•"` on that
+body row after checking the reference. Keep adjacent card labels, subheadings
+and nested levels in their own scopes. A continuation must align with the
+body, sit within the line spacing of the preceding row, and match the item's
+authoritative copy. Resolve an ambiguous row against the reference before
+building. A new marker always starts a new item. Never add a manual newline
+to reproduce an OCR baseline.
+
+On reopen, `cycle.json.native_bullets` lists each verified native paragraph and
+all source row IDs it covers. The independent reviewer compares wrap position
+and hanging alignment against the reference using the rendered PPTX and the
+`wrapped_lines` in its inspection. Count each source occurrence once, including
+when two rows are in one shape. For reconstruction the default `marker_owner:"artwork"` leaves each marker
+in the artwork and offsets all body lines equally. Check each source marker
+against the actual blank. If processing removed one, restore that marker from
+the same reference position as artwork. The editable and blank renders should
+have exactly the same markers. Use `marker_owner:"paragraph"` when creating
+a native PowerPoint list whose artwork has no markers.

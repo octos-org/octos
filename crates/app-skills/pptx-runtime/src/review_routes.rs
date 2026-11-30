@@ -18,8 +18,54 @@ fn same_identity(a: &str, b: &str) -> bool {
     a.strip_prefix("session:").unwrap_or(a) == b.strip_prefix("session:").unwrap_or(b)
 }
 
+pub fn per_page(ctx: &Context) -> Result<bool> {
+    Ok(load_plan(ctx)?["mode"] == "per_page")
+}
+
+pub(crate) fn workspace_plan(ctx: &Context, request: &Value, owner: &str) -> Result<Value> {
+    if request.get("verification_mode").is_none()
+        && ctx.path(crate::page_gate::PLAN)?.try_exists()?
+    {
+        let roster = ctx.json(crate::page_gate::PLAN)?;
+        if roster["schema_version"] == 2
+            && roster["pages"]
+                .as_array()
+                .is_some_and(|pages| pages.len() > 1)
+        {
+            return per_page_plan(request);
+        }
+    }
+    plan(request, owner)
+}
+
+/// Older page plans used independent page signoff as their delivery gate.
+pub(crate) fn requires_final_review(ctx: &Context) -> Result<bool> {
+    let route = load_plan(ctx)?;
+    if route["mode"] != "per_page" {
+        return Ok(true);
+    }
+    let roster = ctx.json(ctx.verify(&route["page_plan"])?)?;
+    Ok(roster["require_final_review"] == true)
+}
+
+fn per_page_plan(request: &Value) -> Result<Value> {
+    ensure!(
+        request.get("reviewer_agent").is_none(),
+        "assign a separate reviewer_session to each plan page"
+    );
+    Ok(
+        json!({"mode":"per_page","repair_gate":crate::repair_gate::VERSION,"fidelity_contract":crate::fidelity::CONTRACT}),
+    )
+}
+
 pub fn plan(request: &Value, owner: &str) -> Result<Value> {
-    match request["verification_mode"].as_str().unwrap_or("strict") {
+    let mode = match request.get("verification_mode") {
+        Some(mode) => mode
+            .as_str()
+            .context("verification_mode must be a string")?,
+        None => "strict",
+    };
+    match mode {
         "strict" => Ok(json!({"mode":"strict","fidelity_contract":crate::fidelity::CONTRACT})),
         "independent_visual" => {
             let reviewer = string(request, "reviewer_agent")?;
@@ -43,7 +89,8 @@ pub fn plan(request: &Value, owner: &str) -> Result<Value> {
                 "native_failures_overridable":false,"eligible_unknown_codes":["OWNER_UNVERIFIED","OWNER_BOUNDARY_UNVERIFIED","COMPOSITE_INK_UNVERIFIED","ARTWORK_CONTACT_UNVERIFIED"]}),
             )
         }
-        _ => anyhow::bail!("verification_mode must be strict or independent_visual"),
+        "per_page" => per_page_plan(request),
+        _ => anyhow::bail!("verification_mode must be strict, independent_visual or per_page"),
     }
 }
 pub fn permitted(ctx: &Context) -> Result<bool> {
@@ -93,16 +140,24 @@ pub fn authorized(ctx: &Context, policy: &Value, review: &Value, cycle: &Value) 
     if plan["mode"] != "independent_visual" || !review["attestation"].is_object() {
         return Ok(false);
     }
-    let Some(reviewer) = attested_reviewer(ctx, review, cycle)? else {
+    let Some((receipt, body)) = line_attestation(ctx, review, cycle)? else {
         return Ok(false);
     };
-    Ok(["reviewer_agent", "arbiter_agent"].iter().any(|k| {
-        plan[k]
+    if receipt["schema"] == crate::review_merge::SCHEMA {
+        crate::review_merge::validate(ctx, policy, &body, &receipt, cycle)?;
+        return Ok(true);
+    }
+    ensure!(
+        receipt["schema"] == "pptx-review-attestation-v1",
+        "unknown review receipt schema"
+    );
+    let reviewer = string(&receipt, "reviewer")?;
+    Ok(["reviewer_agent", "arbiter_agent"]
+        .iter()
+        .any(|k| plan[k].as_str().is_some_and(|r| same_identity(r, reviewer)))
+        && !policy["owner_agent"]
             .as_str()
-            .is_some_and(|r| same_identity(r, &reviewer))
-    }) && !policy["owner_agent"]
-        .as_str()
-        .is_some_and(|o| same_identity(o, &reviewer)))
+            .is_some_and(|o| same_identity(o, reviewer)))
 }
 
 /// A strict job may use a distinct runtime peer without a preassigned visual arbiter.
@@ -117,28 +172,35 @@ pub(crate) fn independent_line_reviewer(
     if authorized || load_plan(ctx)?["mode"] != "strict" {
         return Ok(authorized);
     }
-    let reviewer = attested_reviewer(ctx, review, cycle)?;
-    Ok(reviewer
-        .zip(policy["owner_agent"].as_str())
-        .is_some_and(|(peer, owner)| !same_identity(&peer, owner)))
+    let Some((receipt, _)) = line_attestation(ctx, review, cycle)? else {
+        return Ok(false);
+    };
+    Ok(receipt["schema"] == "pptx-review-attestation-v1"
+        && receipt["reviewer"]
+            .as_str()
+            .zip(policy["owner_agent"].as_str())
+            .is_some_and(|(peer, owner)| !same_identity(peer, owner)))
 }
 
-fn attested_reviewer(ctx: &Context, review: &Value, cycle: &Value) -> Result<Option<String>> {
+fn line_attestation(
+    ctx: &Context,
+    review: &Value,
+    cycle: &Value,
+) -> Result<Option<(Value, Value)>> {
     if !review["attestation"].is_object() {
         return Ok(None);
     }
     let receipt = ctx.json(ctx.verify(&review["attestation"])?)?;
     let mut body = review.clone();
     body.as_object_mut()
-        .context("review_routes::authorized: missing required value")?
+        .context("invalid review")?
         .remove("attestation");
     ensure!(
-        receipt["schema"] == "pptx-review-attestation-v1"
-            && receipt["cycle"] == *cycle
+        receipt["cycle"] == *cycle
             && receipt["review_sha256"] == crate::fs::digest(&serde_json::to_vec(&body)?),
         "review attestation is stale or belongs to different evidence"
     );
-    Ok(Some(string(&receipt, "reviewer")?.to_owned()))
+    Ok(Some((receipt, body)))
 }
 
 pub fn arbiter_authorized(
@@ -293,7 +355,12 @@ pub fn feedback(qa: &Value, review: &Value, accepted: &BTreeSet<String>, plan: &
                 "native_status":f["status"],"decision":decision,"next_action":next})
         })
         .collect::<Vec<_>>();
+    let instruction = if plan["mode"] == "independent_visual" {
+        "Reviewer uses measurement_reviews with each exact ID, decision and concrete visual basis. Object checks alone do not adjudicate native unknowns. Remaining fail/unknown checks are incomplete acceptance; Supervisor may report a blocker, never declare the deck accepted. Do not edit a correct slide or change the frozen plan to clear measurement gaps."
+    } else {
+        "Strict verification has no measurement_reviews or native_review_candidates route. Native fail/unknown checks remain incomplete acceptance; Supervisor must report the concrete measurement/contract blocker, never declare the deck accepted. Object and reference-fidelity observations are still required where present, but they do not adjudicate native QA unknowns. Do not edit a correct slide or change the frozen plan to clear measurement gaps."
+    };
     json!({"remaining":remaining,"accepted_count":accepted.len(),
-        "instruction":"Reviewer uses measurement_reviews with each exact ID, decision and concrete visual basis. Object checks alone do not adjudicate native unknowns. Remaining fail/unknown checks are incomplete acceptance; Supervisor may report a blocker, never declare the deck accepted. Do not edit a correct slide or change the frozen plan to clear measurement gaps.",
+        "instruction":instruction,
         "native_status_unchanged":true,"quality_approved":false})
 }

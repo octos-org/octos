@@ -64,7 +64,7 @@ These belong in **workspace contract** (`workspace_policy.toml`, see `crates/oct
 
 These belong as **plugin tools** (this guide):
 
-- **`fm_tts`**, **`mofa_slides`**, **`mofa_publish`**, **`search`** (formerly `deep_search`) — the work itself. Each is the capability implementation, often wraps an external runtime (Python, Chromium, native CLI), ships versioned independently of the host.
+- **`fm_tts`**, **`pptx_tool`**, **`mofa_publish`**, **`search`** (formerly `deep_search`) — the work itself. Each is the capability implementation, often wraps an external runtime (Python, Chromium, native CLI), ships versioned independently of the host.
 - **`qwen-tts`** voice clone — wraps an external HTTP API with auth; per-tenant credentials; ergonomic to update without recompiling octos.
 
 These belong as **plugin hooks** ONLY when they are **optional enrichment** (the tool would still work without them):
@@ -82,7 +82,7 @@ The useful lesson is preserved: a small deterministic in-process function with a
 typed failure path is preferable to a separate binary, JSON IPC, and manifest
 parser for correctness-critical, non-customizable logic.
 
-**Generalization** — if future tools need similar pre-call mutation (e.g. `mofa_slides` enforcing a style default), the workspace contract framework should grow a new variant rather than each tool adding its own hook plugin:
+**Generalization** — if future tools need similar pre-call mutation (e.g. `mofa_comic` enforcing a style default), the workspace contract framework should grow a new variant rather than each tool adding its own hook plugin:
 
 ```rust
 pub enum ValidatorSpec {

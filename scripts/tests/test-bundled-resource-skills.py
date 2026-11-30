@@ -32,7 +32,7 @@ class BundledResources(unittest.TestCase):
             self.assertFalse(path.is_symlink(), path)
             if not path.is_file():
                 continue
-            self.assertIn(path.suffix, {'.md', '.py', '.txt', '.yaml'}, path)
+            self.assertIn(path.suffix, {'.md', '.octoscript', '.py', '.txt', '.yaml'}, path)
             self.assertNotRegex(path.read_text(), r'/Users/[^\s/]+/|/home/(?:cloud|ychen)/|sk-proj-[A-Za-z0-9_-]{20,}')
 
     def test_setup_check_is_read_only_and_does_not_expose_keys(self):

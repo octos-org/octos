@@ -712,6 +712,14 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   on its first turn. Host-owned/resumed app peers reject nonempty declarations.
   Clients requiring delivery must check the feature before sending the field
   because older servers can ignore it.
+- With the `peer.workflow_dispatch.v1` feature, an open owner session may
+  stage ordinary peers in its workspace with optional `inputs` (the
+  `peer_handoff` declarations) and an optional `workflow_run` identifier
+  (1–128 ASCII letters, digits, hyphens, dots or underscores). Fenced peers
+  still validate inputs against their checkout. Each staged member echoes its
+  workflow identifier. Its durable result goes to the workflow; live completion
+  and server recovery omit that member from automatic master synthesis.
+  The client starts the admitted peer through the usual open/start methods.
 - `peer/prepare` host-owned app peers (accepted `UPCR-2026-034`, additive
   fields; a server that lists `peer/context/open` honors them): optional
   `model` names a configured `sub_provider` lane exactly like

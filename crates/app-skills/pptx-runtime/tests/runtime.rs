@@ -61,6 +61,76 @@ fn fixture(root: &std::path::Path) -> Context {
 }
 
 #[test]
+fn cycle_checks_maker_removals_before_rendering_or_releasing_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = fixture(dir.path());
+    let run = |intent: Value, output: &str| {
+        ctx.execute(json!({
+            "action":"cycle","spec":"deck.json","output":output,"width":64,"repair_intent":intent
+        }))
+    };
+    ctx.write_json("edits.json", &json!({"remove_ids":["tilted","heading"]}))
+        .unwrap();
+    let first = ctx.binding("edits.json").unwrap();
+    let err = run(first.clone(), "retained").unwrap_err().to_string();
+    assert!(
+        err.contains("repair_execution_conflict")
+            && err.contains("tilted")
+            && err.contains("heading")
+    );
+    assert!(!dir.path().join("retained").exists());
+    ctx.replace_json("edits.json", &json!({"remove_ids":["discarded-copy"]}))
+        .unwrap();
+    assert!(
+        run(first, "stale")
+            .unwrap_err()
+            .to_string()
+            .contains("intent changed")
+    );
+    let replacement = ctx.binding("edits.json").unwrap();
+    let receipt = run(replacement.clone(), "fixed").unwrap();
+    assert_eq!(
+        ctx.json("fixed/cycle.json").unwrap()["repair_intent"],
+        replacement
+    );
+    assert_eq!(receipt["quality_approved"], false);
+    assert_eq!(
+        receipt["peer_review_handoff"]["ready_for_independent_review"],
+        true
+    );
+    ctx.write_json("postbuild-edits.json", &json!({"remove_ids":["tilted"]}))
+        .unwrap();
+    let render = ctx.execute(json!({"action":"render","input":"fixed/editable.pptx",
+        "output":"postbuild-preview","repair_intent":ctx.binding("postbuild-edits.json").unwrap()}));
+    assert!(
+        render
+            .unwrap_err()
+            .to_string()
+            .contains("repair_execution_conflict")
+    );
+    assert!(!dir.path().join("postbuild-preview/render.json").exists());
+    ctx.write_json(
+        "replace.json",
+        &json!({"remove_ids":["tilted"],"upsert_texts":[
+        {"id":"tilted","text":"Rotated label"},{"id":"tilted","rotation":348.0}]}),
+    )
+    .unwrap();
+    run(ctx.binding("replace.json").unwrap(), "replace-then-update").unwrap();
+    ctx.replace_json(
+        "replace.json",
+        &json!({"remove_ids":[],"upsert_texts":[
+        {"id":"tilted","text":"Other","rotation":0},{"id":"ghost"}]}),
+    )
+    .unwrap();
+    let err = run(ctx.binding("replace.json").unwrap(), "failed-updates")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("text differs") && err.contains("expected rotation") && err.contains("ghost")
+    );
+}
+
+#[test]
 fn delivery_retarget_and_source_preview_bindings_preserve_existing_history() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
