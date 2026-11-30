@@ -183,19 +183,17 @@ fn inherited_reference_file(
     session: &FileRequestSession,
     request_path: &str,
 ) -> Option<std::path::PathBuf> {
-    session.ancestor_chats.iter().find_map(|chat| {
-        let requested =
-            std::fs::canonicalize(resolve_within_workspace(chat, request_path)?).ok()?;
-        session
-            .inherited_references
-            .iter()
-            .any(|reference| {
-                resolve_within_workspace(chat, reference)
-                    .and_then(|resolved| std::fs::canonicalize(resolved).ok())
-                    .is_some_and(|referenced| referenced == requested)
-            })
-            .then_some(requested)
-    })
+    session
+        .inherited_references
+        .iter()
+        .find_map(|(root, reference)| {
+            let requested =
+                std::fs::canonicalize(resolve_within_workspace(root, request_path)?).ok()?;
+            resolve_within_workspace(root, reference)
+                .and_then(|resolved| std::fs::canonicalize(resolved).ok())
+                .is_some_and(|referenced| referenced == requested)
+                .then_some(requested)
+        })
 }
 
 fn resolve_within_workspace(
@@ -277,7 +275,8 @@ struct FileRequestSession {
     /// folder-level ownership must not leak unrelated parent files
     /// (alan0x P1). Bounded parent_key walk, fail closed.
     ancestor_chats: Vec<std::path::PathBuf>,
-    inherited_references: Vec<String>,
+    /// (source chat root, reference path) pairs — r6: bound at fork time.
+    inherited_references: Vec<(std::path::PathBuf, String)>,
 }
 
 fn file_request_session(
@@ -3825,7 +3824,22 @@ pub async fn serve_file_by_query(
         let key = octos_core::SessionKey(session_id.clone());
         session.ancestor_chats = ancestor_chat_folders(dir, &key);
         session.inherited_references =
-            octos_bus::SessionManager::session_media_references(dir, &key);
+            octos_bus::SessionManager::session_media_references(dir, &key)
+                .into_iter()
+                // r6: resolve each grant ONLY against the chat folder of the
+                // session it was inherited from — a relative path is
+                // ambiguous across nested forks (alan0x P2).
+                .filter_map(|grant| {
+                    let root = crate::runtime::chat_workspace::lookup(
+                        dir,
+                        &octos_core::SessionKey(grant.source_session.clone()),
+                    )
+                    .ok()
+                    .flatten()?
+                    .root;
+                    Some((root, grant.path))
+                })
+                .collect();
     }
     let delivery_profile = if params.contains_key("session") {
         session.profile.as_deref()

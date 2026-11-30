@@ -1643,3 +1643,79 @@ pub(crate) async fn hydrate_now(
     let response = recv_rpc_json(&mut rx).await;
     response["result"].clone()
 }
+
+/// Write a minimal session meta file (per-user layout) with an optional
+/// parent — the nested-fork fixture plumbing.
+pub(crate) fn write_session_meta(
+    data_dir: &std::path::Path,
+    session_key: &octos_core::SessionKey,
+    parent_key: &octos_core::SessionKey,
+) {
+    let dir = data_dir
+        .join("users")
+        .join(octos_bus::session::encode_path_component(&session_key.0))
+        .join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("default.jsonl"),
+        serde_json::json!({
+            "schema_version": 1,
+            "session_key": session_key.0,
+            "parent_key": parent_key.0,
+            "created_at": "2026-11-29T00:00:00Z",
+            "updated_at": "2026-11-29T00:00:00Z",
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+}
+
+/// Write a forked child's per-user session file: meta with the bound
+/// inherited-media grants, then the inherited rows.
+pub(crate) fn write_fork_child_session(
+    data_dir: &std::path::Path,
+    child: &octos_core::SessionKey,
+    parent: &octos_core::SessionKey,
+    grants: &[&str],
+    inherited_media: &[&str],
+    post_fork_media: Option<&str>,
+) {
+    let dir = data_dir
+        .join("users")
+        .join(octos_bus::session::encode_path_component(&child.0))
+        .join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let grants: Vec<_> = grants
+        .iter()
+        .map(|path| serde_json::json!({"source_session": parent.0, "path": path}))
+        .collect();
+    let meta = serde_json::json!({
+        "schema_version": 1,
+        "session_key": child.0,
+        "parent_key": parent.0,
+        "created_at": "2026-11-29T00:00:00Z",
+        "updated_at": "2026-11-29T00:00:00Z",
+        "fork_inherited_media": grants,
+    });
+    let row = serde_json::json!({
+        "role": "user",
+        "content": "here is the alpha output",
+        "media": inherited_media,
+        "timestamp": "2026-11-29T00:00:01Z",
+    });
+    std::fs::write(dir.join("default.jsonl"), {
+        let mut content = format!("{meta}\n{row}\n");
+        if let Some(media) = post_fork_media {
+            let late = serde_json::json!({
+                "role": "user",
+                "content": "new row after the fork",
+                "media": [media],
+                "timestamp": "2026-11-29T00:00:02Z",
+            });
+            content.push_str(&format!("{late}\n"));
+        }
+        content
+    })
+    .unwrap();
+}

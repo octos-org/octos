@@ -1306,6 +1306,15 @@ fn merge_child_contracts(
     merged
 }
 
+/// One inherited attachment reference bound to the session whose chat
+/// folder it resolves in (T-0754 r6): a bare relative path is ambiguous
+/// across nested forks — two ancestors may contain the same name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InheritedMediaRef {
+    pub source_session: String,
+    pub path: String,
+}
+
 /// Metadata stored as the first line of each JSONL session file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionMeta {
@@ -1339,7 +1348,7 @@ struct SessionMeta {
     /// ONLY this list, so later rows, rollbacks and truncation cannot move
     /// the boundary. Empty for never-forked sessions and legacy files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    fork_inherited_media: Vec<String>,
+    fork_inherited_media: Vec<InheritedMediaRef>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     /// How many sealed segments precede this file (see [`segments_dir`]).
@@ -1403,7 +1412,7 @@ pub struct Session {
     pub work_mode: Option<String>,
     /// Attachment references inherited at fork time (T-0754 r5) — the
     /// server-owned download-grant boundary. Empty for never-forked sessions.
-    pub fork_inherited_media: Vec<String>,
+    pub fork_inherited_media: Vec<InheritedMediaRef>,
     /// The loaded window of the transcript: every visible message from seq
     /// `base_seq` onward. Equal to the whole history unless the session is
     /// larger than the load budget (see [`session_load_budget_bytes`]).
@@ -2973,7 +2982,7 @@ impl SessionManager {
     /// references — the media entries of its durable rows. T-0754 r2: the
     /// fork child's download grant is limited to references it actually
     /// inherited. Bounded read, fail-closed empty on any miss.
-    pub fn session_media_references(data_dir: &Path, key: &SessionKey) -> Vec<String> {
+    pub fn session_media_references(data_dir: &Path, key: &SessionKey) -> Vec<InheritedMediaRef> {
         let base_key = key.base_key();
         let encoded_base = SessionHandle::encode_path_component(base_key);
         let topic = key.topic().unwrap_or("default");
@@ -3000,14 +3009,8 @@ impl SessionManager {
                     use std::io::{BufRead, BufReader};
                     BufReader::new(file).lines().next()?.ok()
                 })
-                .and_then(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
-                .and_then(|meta| {
-                    meta["fork_inherited_media"].as_array().map(|refs| {
-                        refs.iter()
-                            .filter_map(|r| r.as_str().map(str::to_owned))
-                            .collect::<Vec<_>>()
-                    })
-                })
+                .and_then(|line| serde_json::from_str::<SessionMeta>(&line).ok())
+                .map(|meta| meta.fork_inherited_media)
             else {
                 continue;
             };
@@ -3490,13 +3493,31 @@ impl SessionManager {
             // snapshotted server-side at fork time — positional counting
             // cannot be confused by a later rollback that drops inherited
             // rows. Bounded: an over-cap history narrows to the newest refs.
+            // r6 (alan0x P2): each reference is bound to its SOURCE session
+            // — the parent's inherited grants propagate with their sources,
+            // and this parent's own copied rows bind to the parent. A path
+            // bound to two different sources is ambiguous and dropped.
             fork_inherited_media: {
-                let mut refs: Vec<String> = messages.iter().flat_map(|m| m.media.clone()).collect();
-                let overflow = refs.len().saturating_sub(256);
-                if overflow > 0 {
-                    refs.drain(..overflow);
+                let mut grants: Vec<InheritedMediaRef> = parent
+                    .fork_inherited_media
+                    .iter()
+                    .filter(|grant| messages.iter().any(|m| m.media.contains(&grant.path)))
+                    .cloned()
+                    .collect();
+                for media in messages.iter().flat_map(|m| m.media.iter()) {
+                    if let Some(existing) = grants.iter().position(|g| g.path == *media) {
+                        if grants[existing].source_session != parent_key.0 {
+                            grants.remove(existing);
+                        }
+                    } else {
+                        grants.push(InheritedMediaRef {
+                            source_session: parent_key.0.clone(),
+                            path: media.clone(),
+                        });
+                    }
                 }
-                refs
+                grants.truncate(256);
+                grants
             },
             messages,
             base_seq: 0,
@@ -4584,17 +4605,15 @@ impl SessionHandle {
             changed = true;
         }
         if child.session.messages.is_empty() {
-            child.session.fork_inherited_media = {
-                let mut refs: Vec<String> = parent_history
-                    .iter()
-                    .flat_map(|m| m.media.clone())
-                    .collect();
-                let overflow = refs.len().saturating_sub(256);
-                if overflow > 0 {
-                    refs.drain(..overflow);
-                }
-                refs
-            };
+            child.session.fork_inherited_media = parent_history
+                .iter()
+                .flat_map(|m| m.media.iter())
+                .map(|media| InheritedMediaRef {
+                    source_session: parent_key.0.clone(),
+                    path: media.clone(),
+                })
+                .take(256)
+                .collect();
             child.session.messages = parent_history;
             changed = true;
             seeded_history = true;

@@ -666,36 +666,14 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
     // A forked child lives in the profile's per-user store with its
     // parent_key in the meta line, mirroring what session/fork persists.
     let child = SessionKey::with_profile(PROFILE, "api", "parent-fork");
-    let child_dir = profile
-        .data_dir
-        .join("users")
-        .join(octos_bus::session::encode_path_component(&child.0))
-        .join("sessions");
-    std::fs::create_dir_all(&child_dir).unwrap();
-    let meta = serde_json::json!({
-        "schema_version": 1,
-        "session_key": child.0,
-        "parent_key": parent.0,
-        "created_at": "2026-11-29T00:00:00Z",
-        "updated_at": "2026-11-29T00:00:00Z",
-        "fork_inherited_media": ["alpha-output.md", "sub/att.png"],
-    });
-    // The child's inherited history references the attachment.
-    let inherited = serde_json::json!({
-        "role": "user",
-        "content": "here is the alpha output",
-        "media": ["alpha-output.md", "sub/att.png"],
-        "timestamp": "2026-11-29T00:00:01Z",
-    });
-    std::fs::write(
-        child_dir.join("default.jsonl"),
-        format!(
-            "{meta}
-{inherited}
-"
-        ),
-    )
-    .unwrap();
+    super::test_support::write_fork_child_session(
+        &profile.data_dir,
+        &child,
+        &parent,
+        &["alpha-output.md", "sub/att.png", "dup.txt"],
+        &["alpha-output.md", "sub/att.png"],
+        Some("late.txt"),
+    );
     // An unrelated parent file created after the fork: the child must NOT
     // read it (alan0x P1 — the grant is reference-level, not folder-level).
     let unrelated = root.join("parent-only.txt");
@@ -757,19 +735,32 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
         download_file(&state, &owner, Some(&child), &root_att).await,
         Err(axum::http::StatusCode::FORBIDDEN)
     );
+    // alan0x r6: grants are bound to their source chat — the grandparent's
+    // same-named file must not be served through the child's parent-bound
+    // grant, and deleting the bound file must not fall back to it.
+    let grandparent = chat_key("grandparent");
+    let g_root = create_chat(&state, grandparent.clone()).await.unwrap();
+    std::fs::write(g_root.join("dup.txt"), "grandparent's").unwrap();
+    // P's own record names G as its parent, making the child nested.
+    super::test_support::write_session_meta(&profile.data_dir, &parent, &grandparent);
+    std::fs::write(root.join("dup.txt"), "parent's").unwrap();
+    let dup = "dup.txt".to_string();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &dup)
+            .await
+            .as_deref(),
+        Ok(b"parent's".as_ref()),
+        "the grant must serve the BOUND source's file"
+    );
+    std::fs::remove_file(root.join("dup.txt")).unwrap();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &dup).await,
+        Err(axum::http::StatusCode::FORBIDDEN),
+        "the grandparent's same-named file must not be substituted"
+    );
     // alan0x r5: the grant is the server-owned fork_inherited_media list —
     // rows appended after the fork never expand it.
     std::fs::write(root.join("late.txt"), "post-fork only").unwrap();
-    let late = serde_json::json!({
-        "role": "user",
-        "content": "new row after the fork",
-        "media": ["late.txt"],
-        "timestamp": "2026-11-29T00:00:02Z",
-    });
-    let path = child_dir.join("default.jsonl");
-    let mut on_disk = std::fs::read_to_string(&path).unwrap();
-    on_disk.push_str(&format!("{late}\n"));
-    std::fs::write(&path, on_disk).unwrap();
     let late = "late.txt".to_string();
     assert_eq!(
         download_file(&state, &owner, Some(&child), &late).await,
