@@ -1650,12 +1650,12 @@ pub(crate) fn write_session_meta(
     data_dir: &std::path::Path,
     session_key: &octos_core::SessionKey,
     parent_key: &octos_core::SessionKey,
-) {
+) -> std::io::Result<()> {
     let dir = data_dir
         .join("users")
         .join(octos_bus::session::encode_path_component(&session_key.0))
         .join("sessions");
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir)?;
     std::fs::write(
         dir.join("default.jsonl"),
         serde_json::json!({
@@ -1668,7 +1668,6 @@ pub(crate) fn write_session_meta(
         .to_string()
             + "\n",
     )
-    .unwrap();
 }
 
 /// Write a forked child's per-user session file: meta with the bound
@@ -1680,12 +1679,12 @@ pub(crate) fn write_fork_child_session(
     grants: &[&str],
     inherited_media: &[&str],
     post_fork_media: Option<&str>,
-) {
+) -> std::io::Result<()> {
     let dir = data_dir
         .join("users")
         .join(octos_bus::session::encode_path_component(&child.0))
         .join("sessions");
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir)?;
     let grants: Vec<_> = grants
         .iter()
         .map(|path| serde_json::json!({"source_session": parent.0, "path": path}))
@@ -1717,5 +1716,4 @@ pub(crate) fn write_fork_child_session(
         }
         content
     })
-    .unwrap();
 }

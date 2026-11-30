@@ -673,7 +673,8 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
         &["alpha-output.md", "sub/att.png", "dup.txt"],
         &["alpha-output.md", "sub/att.png"],
         Some("late.txt"),
-    );
+    )
+    .unwrap();
     // An unrelated parent file created after the fork: the child must NOT
     // read it (alan0x P1 — the grant is reference-level, not folder-level).
     let unrelated = root.join("parent-only.txt");
@@ -742,7 +743,7 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
     let g_root = create_chat(&state, grandparent.clone()).await.unwrap();
     std::fs::write(g_root.join("dup.txt"), "grandparent's").unwrap();
     // P's own record names G as its parent, making the child nested.
-    super::test_support::write_session_meta(&profile.data_dir, &parent, &grandparent);
+    super::test_support::write_session_meta(&profile.data_dir, &parent, &grandparent).unwrap();
     std::fs::write(root.join("dup.txt"), "parent's").unwrap();
     let dup = "dup.txt".to_string();
     assert_eq!(
