@@ -1334,6 +1334,11 @@ struct SessionMeta {
     /// survives its rewrites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     work_mode: Option<String>,
+    /// Rows inherited at fork time (T-0754 r4): the download grant is bound
+    /// to this prefix. `None` for never-forked sessions and for files
+    /// written before the field existed — those read as whole-history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_copied_messages: Option<usize>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     /// How many sealed segments precede this file (see [`segments_dir`]).
@@ -1365,6 +1370,7 @@ impl SessionMeta {
             title_manual: false,
             child_contracts: Vec::new(),
             work_mode: None,
+            fork_copied_messages: None,
             created_at: now,
             updated_at: now,
             sealed_segments: 0,
@@ -1394,6 +1400,9 @@ pub struct Session {
     /// Chat / Code mode the session was created in (UPCR-2026-R6982BEFC), as
     /// stored. Set once, on the record's first write; `None` reads as Code.
     pub work_mode: Option<String>,
+    /// Rows inherited at fork time (T-0754 r4) — the bound for the ancestor
+    /// download grant. `None` for sessions never forked.
+    pub fork_copied_messages: Option<usize>,
     /// The loaded window of the transcript: every visible message from seq
     /// `base_seq` onward. Equal to the whole history unless the session is
     /// larger than the load budget (see [`session_load_budget_bytes`]).
@@ -1437,6 +1446,7 @@ impl Session {
             messages: vec![],
             base_seq: 0,
             sealed_segments: 0,
+            fork_copied_messages: None,
             loaded_sealed: 0,
             created_at: now,
             updated_at: now,
@@ -2976,20 +2986,41 @@ impl SessionManager {
         let legacy = Self::session_path_static(&data_dir.join("sessions"), key);
         let mut references = Vec::new();
         for path in [per_user, legacy] {
+            // T-0754 r4 (alan0x P2): a truncated 8 MiB prefix proves nothing —
+            // a rollback marker past the cut would still be folded back in by
+            // the scan. Refuse a file that cannot be read whole (fail closed).
             let Ok(content) = (|path: &Path| -> std::io::Result<String> {
                 use std::io::Read;
                 let file = std::fs::File::open(path)?;
+                if file.metadata()?.len() > 8 * 1024 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "session transcript exceeds the reference-scan budget",
+                    ));
+                }
                 let mut content = String::new();
-                file.take(8 * 1024 * 1024).read_to_string(&mut content)?;
+                (&file).read_to_string(&mut content)?;
                 Ok(content)
             })(&path) else {
                 continue;
             };
-            references.extend(
-                assemble_session_messages(content.lines())
-                    .into_iter()
-                    .flat_map(|message| message.media),
-            );
+            // T-0754 r4 (alan0x P1): the grant is bound to the fork point —
+            // only rows INHERITED at fork count. Folding trims from the end,
+            // so the first `copied` surviving rows are a subset of the copied
+            // prefix; rows appended after the fork never expand the grant. A
+            // child without the marker (pre-field forks) reads whole-history.
+            let copied = content
+                .lines()
+                .next()
+                .and_then(|meta| serde_json::from_str::<serde_json::Value>(meta).ok())
+                .and_then(|meta| meta["fork_copied_messages"].as_u64())
+                .map(|copied| copied as usize);
+            let messages = assemble_session_messages(content.lines());
+            let inherited = match copied {
+                Some(copied) => messages.into_iter().take(copied).collect(),
+                None => messages,
+            };
+            references.extend(inherited.into_iter().flat_map(|message| message.media));
         }
         references
     }
@@ -3139,6 +3170,7 @@ impl SessionManager {
                     title_manual: meta.title_manual,
                     child_contracts: meta.child_contracts,
                     work_mode: meta.work_mode,
+                    fork_copied_messages: meta.fork_copied_messages,
                     messages: fold_session_timeline(timeline),
                     base_seq,
                     sealed_segments,
@@ -3260,6 +3292,9 @@ impl SessionManager {
                             per_user_meta.child_contracts,
                         ),
                         work_mode: per_user_meta.work_mode.or(flat_meta.work_mode),
+                        fork_copied_messages: per_user_meta
+                            .fork_copied_messages
+                            .or(flat_meta.fork_copied_messages),
                         messages,
                         base_seq,
                         sealed_segments,
@@ -3310,6 +3345,7 @@ impl SessionManager {
             .map(|session| session.child_contracts.clone())
             .unwrap_or_default();
         let work_mode = session_peek.and_then(|s| s.work_mode.clone());
+        let fork_copied_messages = session_peek.and_then(|s| s.fork_copied_messages);
         let key_str = key.0.clone();
         let msg_json = serde_json::to_string(message)?;
 
@@ -3333,6 +3369,7 @@ impl SessionManager {
                 title_manual,
                 child_contracts,
                 work_mode,
+                fork_copied_messages,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 sealed_segments,
@@ -3391,6 +3428,7 @@ impl SessionManager {
             title_manual: session.title_manual,
             child_contracts: session.child_contracts.clone(),
             work_mode: session.work_mode.clone(),
+            fork_copied_messages: session.fork_copied_messages,
             created_at: session.created_at,
             updated_at: session.updated_at,
             // Set by `rewrite_active_from_window` from the session's window.
@@ -3453,6 +3491,7 @@ impl SessionManager {
             title_manual: false,
             child_contracts: vec![],
             work_mode,
+            fork_copied_messages: Some(messages.len()),
             messages,
             base_seq: 0,
             sealed_segments: 0,
@@ -3916,6 +3955,7 @@ impl SessionManager {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: session_key_str,
                 parent_key: None,
+                fork_copied_messages: None,
                 topic: if topic.is_empty() {
                     None
                 } else {
@@ -4538,7 +4578,9 @@ impl SessionHandle {
             changed = true;
         }
         if child.session.messages.is_empty() {
+            let copied = parent_history.len();
             child.session.messages = parent_history;
+            child.session.fork_copied_messages = Some(copied);
             changed = true;
             seeded_history = true;
         }
@@ -4910,6 +4952,7 @@ impl SessionHandle {
             title_manual: self.session.title_manual,
             child_contracts: self.session.child_contracts.clone(),
             work_mode: self.session.work_mode.clone(),
+            fork_copied_messages: self.session.fork_copied_messages,
             created_at: self.session.created_at,
             updated_at: self.session.updated_at,
             // Set by `rewrite_active_from_window` from the session's window.
@@ -5016,6 +5059,7 @@ impl SessionHandle {
             title_manual: session.title_manual,
             child_contracts: session.child_contracts.clone(),
             work_mode: session.work_mode.clone(),
+            fork_copied_messages: session.fork_copied_messages,
             created_at: session.created_at,
             updated_at: session.updated_at,
             sealed_segments: 0,
@@ -5039,6 +5083,7 @@ impl SessionHandle {
         let title = self.session.title.clone();
         let title_manual = self.session.title_manual;
         let child_contracts = self.session.child_contracts.clone();
+        let fork_copied_messages = self.session.fork_copied_messages;
         let work_mode = self.session.work_mode.clone();
         let key_str = self.session.key.0.clone();
         let msg_json = serde_json::to_string(message)?;
@@ -5060,6 +5105,7 @@ impl SessionHandle {
                 title_manual,
                 child_contracts,
                 work_mode,
+                fork_copied_messages,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 sealed_segments,
@@ -5102,6 +5148,7 @@ impl SessionHandle {
             title_manual: meta.title_manual,
             child_contracts: meta.child_contracts,
             work_mode: meta.work_mode,
+            fork_copied_messages: meta.fork_copied_messages,
             messages,
             base_seq,
             sealed_segments,

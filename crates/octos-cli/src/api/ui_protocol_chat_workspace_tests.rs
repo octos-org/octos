@@ -646,6 +646,7 @@ async fn a_chat_never_mounts_the_snapshot_manager() {
         runtime.agent.snapshot_manager().is_some(),
         "a code session lost snapshots"
     );
+}
 
 // T-0754 (T-0746 F-04): a fork child downloads attachments its inherited
 // history references from the parent's chat folder; an unrelated chat and a
@@ -653,7 +654,8 @@ async fn a_chat_never_mounts_the_snapshot_manager() {
 #[tokio::test]
 async fn fork_child_downloads_the_parents_chat_attachments() {
     let (temp, _hidden) = chat_workspace::tempdir_with_hidden_guard();
-    let (mut state, profile) = state_with_profile_llm(temp.path(), PROFILE, unused_llm()).await;
+    let (mut state, profile, _cleanup) =
+        state_with_profile_llm(temp.path(), PROFILE, unused_llm()).await;
     with_profile_store(&mut state, &temp.path().join("store"), &profile);
     let parent = chat_key("parent");
     let root = create_chat(&state, parent.clone())
@@ -676,6 +678,7 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
         "parent_key": parent.0,
         "created_at": "2026-11-29T00:00:00Z",
         "updated_at": "2026-11-29T00:00:00Z",
+        "fork_copied_messages": 1,
     });
     // The child's inherited history references the attachment.
     let inherited = serde_json::json!({
@@ -753,5 +756,24 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
     assert_eq!(
         download_file(&state, &owner, Some(&child), &root_att).await,
         Err(axum::http::StatusCode::FORBIDDEN)
+    );
+    // alan0x r4 (P1): rows appended AFTER the fork never expand the grant —
+    // the reference set is bound to the copied prefix (fork_copied_messages).
+    std::fs::write(root.join("late.txt"), "post-fork only").unwrap();
+    let late = serde_json::json!({
+        "role": "user",
+        "content": "new row after the fork",
+        "media": ["late.txt"],
+        "timestamp": "2026-11-29T00:00:02Z",
+    });
+    let path = child_dir.join("default.jsonl");
+    let mut on_disk = std::fs::read_to_string(&path).unwrap();
+    on_disk.push_str(&format!("{late}\n"));
+    std::fs::write(&path, on_disk).unwrap();
+    let late = "late.txt".to_string();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &late).await,
+        Err(axum::http::StatusCode::FORBIDDEN),
+        "a post-fork reference widened the grant"
     );
 }

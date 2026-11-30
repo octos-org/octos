@@ -191,6 +191,7 @@ fn load_for_update(active: &Path, key: &SessionKey, budget: u64) -> Result<Optio
         title_manual: meta.title_manual,
         child_contracts: meta.child_contracts,
         work_mode: meta.work_mode,
+        fork_copied_messages: meta.fork_copied_messages,
         messages,
         base_seq,
         sealed_segments: sealed_total,
