@@ -678,7 +678,7 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
         "parent_key": parent.0,
         "created_at": "2026-11-29T00:00:00Z",
         "updated_at": "2026-11-29T00:00:00Z",
-        "fork_copied_messages": 1,
+        "fork_inherited_media": ["alpha-output.md", "sub/att.png"],
     });
     // The child's inherited history references the attachment.
     let inherited = serde_json::json!({
@@ -757,8 +757,8 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
         download_file(&state, &owner, Some(&child), &root_att).await,
         Err(axum::http::StatusCode::FORBIDDEN)
     );
-    // alan0x r4 (P1): rows appended AFTER the fork never expand the grant —
-    // the reference set is bound to the copied prefix (fork_copied_messages).
+    // alan0x r5: the grant is the server-owned fork_inherited_media list —
+    // rows appended after the fork never expand it.
     std::fs::write(root.join("late.txt"), "post-fork only").unwrap();
     let late = serde_json::json!({
         "role": "user",
