@@ -1,6 +1,6 @@
 # UPCR-2026-R541523F1 — Subscribe an owned resource to IM notifications
 
-Status: proposed
+Status: contract accepted in [#3467](https://github.com/octos-org/octos/pull/3467)
 
 ## Scope and capability
 
@@ -142,3 +142,16 @@ expired approval from a previously opened page. Verify account, profile and
 workspace isolation. The Web client can exercise the request/response shapes
 against fixtures while the proposal is under review. T-0928 covers integrated
 browser and loopback-channel acceptance.
+
+### Runtime coverage
+
+The [serve implementation](https://github.com/octos-org/octos/pull/3486)
+registers `notification/get`, `notification/set` and `notification/resolve`
+in the [OUP dispatcher](../crates/octos-cli/src/api/ui_protocol_notifications.rs).
+The [event observer](../crates/octos-cli/src/api/notification_events.rs)
+uses pending approvals and terminal events from the admitted turn. For a
+scheduled model turn it correlates that terminal event with the scheduler's
+occurrence key. Queue admission alone cannot establish success or failure.
+Failures before a turn starts and scheduled jobs that run without a model
+still need the scheduler's authoritative run outcome tracked in
+[#3461](https://github.com/octos-org/octos/pull/3461).
