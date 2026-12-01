@@ -36,6 +36,22 @@ async fn fixture_cleanup_unregisters_the_profile_chats_root() {
     }
 }
 
+#[test]
+fn shareable_word_document_requires_writable_chat_and_reachable_delivery_tools() {
+    let both = &["create_office_file", "send_file"][..];
+    for (writable, tools, expected) in [
+        (true, both, true),
+        (false, both, false),
+        (true, &both[..1], false),
+        (true, &both[1..], false),
+    ] {
+        assert_eq!(
+            can_deliver_chat_docx(writable, |name| tools.contains(&name)),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() {
     let (temp, _hidden) = chat_workspace::tempdir_with_hidden_guard();
@@ -334,7 +350,6 @@ async fn chat_tools_cannot_leave_the_chat_folder() {
     );
     assert_eq!(runtime.sessions_root, profile.data_dir);
     let names = runtime.tools.tool_names();
-    assert!(names.contains(&"read_file".to_owned()), "{names:?}");
     for name in &names {
         assert!(
             chat_workspace::CHAT_TOOLS.contains(&name.as_str()),
@@ -344,15 +359,14 @@ async fn chat_tools_cannot_leave_the_chat_folder() {
     let run = |name: &'static str, args: Value| run_tool(&runtime, name, args);
     let read = run("read_file", json!({ "path": "note.txt" })).await;
     assert!(read.is_ok_and(|output| output.contains("mine")));
-    let write = run(
-        "write_file",
-        json!({ "path": "draft.txt", "content": "ok" }),
-    )
-    .await;
-    assert!(
-        write.is_ok() && root_a.join("draft.txt").is_file(),
-        "{write:?}"
-    );
+    let draft = json!({ "path": "draft.txt", "content": "ok" });
+    run("write_file", draft).await.unwrap();
+    assert!(root_a.join("draft.txt").is_file());
+    let book = json!({"kind":"xlsx","output":"book.xlsx","sheets":[{"name":"Sales","rows":[[5]]}]});
+    run("create_office_file", book.clone()).await.unwrap();
+    let bytes = std::fs::read(root_a.join("book.xlsx")).unwrap();
+    assert!(bytes.starts_with(b"PK"));
+    assert!(run("create_office_file", book).await.is_err());
     // Neither read_file nor write_file gets through `path`.
     let refused = async |path: &str| {
         let read = run("read_file", json!({ "path": path })).await;

@@ -2775,7 +2775,7 @@ fn validate_slug_shape(value: &str, what: &str) -> Result<()> {
 }
 
 /// Validate a profile ID (slug format).
-fn validate_profile_id(id: &str) -> Result<()> {
+pub(crate) fn validate_profile_id(id: &str) -> Result<()> {
     validate_slug_shape(id, "profile ID")?;
     // Reserve session-key channel names: a profile id equal to a
     // channel (`api`, `slack`, `line`, …) makes the profiled key

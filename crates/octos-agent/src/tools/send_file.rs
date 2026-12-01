@@ -543,8 +543,17 @@ impl Tool for SendFileTool {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| input.file_path.clone());
 
+        let mut output = format!("File '{filename}' sent to {channel}:{chat_id}");
+        if self.base_dir_only.is_some() {
+            output.push_str(
+                "\nFor a text table, read the saved file with read_file before reporting counts or \
+                 totals unless you already checked this final version. If you cannot verify a figure, \
+                 refer to the attachment. A short handoff is enough for a brief. Preserve its source \
+                 qualifications if summarizing it.",
+            );
+        }
         Ok(ToolResult {
-            output: format!("File '{filename}' sent to {channel}:{chat_id}"),
+            output,
             success: true,
             ..Default::default()
         })

@@ -40,6 +40,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `workspace/get` | capability-gated Workspace summary lookup, UPCR-2026-060 |
 | `catalog/bootstrap` | capability-gated authenticated bounded Workspace/SessionRef page, UPCR-2026-R9631FCFB |
 | `session/list` | shipped REST-to-WS method; negotiated SessionRef catalog UPCR-2026-060; negotiated per-profile chat listing `{work_mode: "chat"}` UPCR-2026-R1EFC56A3 |
+| `session/history/search` | raw AppUI method; visible text in one authorized catalog |
 | `session/history/list` | raw AppUI method; authorized profiles and known project stores |
 | `session/snapshot` | shipped REST-to-WS method |
 | `session/messages_page` | shipped REST-to-WS method |

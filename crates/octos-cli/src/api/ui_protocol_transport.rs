@@ -531,6 +531,9 @@ const APPUI_METHOD_PEER_TOOLS_UNREGISTER: &str = "peer/tools/unregister";
 const APPUI_METHOD_TURN_STEER: &str = "turn/steer";
 #[path = "session_history.rs"]
 mod session_history;
+#[path = "session_history_search.rs"]
+mod session_history_search;
+const APPUI_METHOD_SESSION_HISTORY_SEARCH: &str = "session/history/search";
 const APPUI_METHOD_SESSION_HISTORY_LIST: &str = "session/history/list";
 const APPUI_METHOD_PROFILE_SKILLS_LIST: &str = "profile/skills/list";
 const APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH: &str = "profile/skills/registry/search";
@@ -670,6 +673,7 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_PEER_TOOLS_UNREGISTER,
     APPUI_METHOD_TURN_STEER,
     APPUI_METHOD_SESSION_HISTORY_LIST,
+    APPUI_METHOD_SESSION_HISTORY_SEARCH,
     APPUI_METHOD_PROFILE_SKILLS_LIST,
     APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH,
     APPUI_METHOD_PROFILE_SKILLS_INSTALL,
@@ -900,6 +904,7 @@ pub(crate) struct WsConnection {
     /// forwarder task's lifetime, so the synchronous send helpers can tell
     /// whether an untagged ledger append will reach this connection.
     live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, usize>>>,
+    search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
 }
 
 /// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
@@ -940,6 +945,7 @@ impl WsConnection {
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            search_cursors: Arc::default(),
         }
     }
 
@@ -971,6 +977,7 @@ impl WsConnection {
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            search_cursors: Arc::default(),
         }
     }
 
@@ -2757,6 +2764,11 @@ impl ConnectionUiFeatures {
             {
                 continue;
             }
+            if *method == APPUI_METHOD_SESSION_HISTORY_SEARCH
+                && !session_history_search::available(state, self)
+            {
+                continue;
+            }
             if is_profile_skill_appui_method(method) && state.profile_store.is_none() {
                 continue;
             }
@@ -3510,7 +3522,13 @@ fn persist_appui_context_transition(
 }
 
 fn appui_context_status_value(manager: &ContextManager) -> Value {
-    let state = manager.state();
+    appui_context_status_with_state(manager, &manager.state())
+}
+
+fn appui_context_status_with_state(
+    manager: &ContextManager,
+    state: &crate::context_manager::ContextState,
+) -> Value {
     let last_compaction = manager.compactions().last().map(|record| {
         json!({
             "compaction_id": record.compaction_id.as_str(),
@@ -3627,7 +3645,13 @@ fn context_recovery_state_string(state: &impl Serialize) -> String {
 }
 
 fn ui_context_state_for(session_id: &SessionKey, manager: &ContextManager) -> UiContextState {
-    let state = manager.state();
+    ui_context_state_from_snapshot(session_id, manager.state())
+}
+
+fn ui_context_state_from_snapshot(
+    session_id: &SessionKey,
+    state: crate::context_manager::ContextState,
+) -> UiContextState {
     UiContextState {
         session_id: session_id.clone(),
         thread_id: state.thread_id,
@@ -3749,15 +3773,7 @@ fn appui_context_inspection_snapshot(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        publish_appui_context_status(session_id, &manager);
-        let status = if session_id.profile_id().is_some() {
-            session_context_statuses()
-                .get(session_id)
-                .unwrap_or_else(|| appui_context_status_value(&manager))
-        } else {
-            appui_context_status_value(&manager)
-        };
-        return (status, ui_context_state_for(session_id, &manager));
+        return appui_context_reports(session_id, &manager, true);
     }
     let _persist_guard = persist_guard;
     let (manager, ledger_status) =
@@ -3767,28 +3783,38 @@ fn appui_context_inspection_snapshot(
         ledger_status = ?ledger_status,
         "appui context manager loaded for inspection"
     );
-    if session_id.profile_id().is_some() {
-        publish_appui_context_status(session_id, &manager);
-        if let Err(error) =
+    // A read may migrate or repair a ledger. A verified, unchanged checkpoint
+    // already contains this exact state, just as it does on session/open.
+    if session_id.profile_id().is_some()
+        && (ledger_status != crate::context_manager::ContextLedgerLoadStatus::Loaded
+            || manager.snapshot_repaired())
+        && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
-        {
-            warn!(
-                session = %session_id.0,
-                error = %error,
-                "failed to persist appui context manager inspection snapshot"
-            );
+    {
+        warn!(
+            session = %session_id.0,
+            error = %error,
+            "failed to persist appui context manager inspection snapshot"
+        );
+    }
+    appui_context_reports(session_id, &manager, session_id.profile_id().is_some())
+}
+
+/// Produce legacy status and the typed view from the same semantic projection.
+fn appui_context_reports(
+    session_id: &SessionKey,
+    manager: &ContextManager,
+    publish: bool,
+) -> (Value, UiContextState) {
+    let state = manager.state();
+    let mut status = appui_context_status_with_state(manager, &state);
+    if publish {
+        update_session_context_status(session_id, status.clone());
+        if let Some(published) = session_context_statuses().get(session_id) {
+            status = published;
         }
     }
-    (
-        if session_id.profile_id().is_some() {
-            session_context_statuses()
-                .get(session_id)
-                .unwrap_or_else(|| appui_context_status_value(&manager))
-        } else {
-            appui_context_status_value(&manager)
-        },
-        ui_context_state_for(session_id, &manager),
-    )
+    (status, ui_context_state_from_snapshot(session_id, state))
 }
 
 fn appui_context_status_snapshot_for_session(
@@ -4309,19 +4335,12 @@ fn appui_context_open_snapshot(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        publish_appui_context_status(session_id, &manager);
-        let status = if session_id.profile_id().is_some() {
-            session_context_statuses()
-                .get(session_id)
-                .unwrap_or_else(|| appui_context_status_value(&manager))
-        } else {
-            appui_context_status_value(&manager)
-        };
-        return (
-            status,
-            ui_context_state_for(session_id, &manager),
-            Vec::new(),
-        );
+        let scoped = session_id.profile_id().is_some();
+        let (status, state) = appui_context_reports(session_id, &manager, scoped);
+        if !scoped {
+            update_session_context_status(session_id, status.clone());
+        }
+        return (status, state, Vec::new());
     }
     let _persist_guard = persist_guard;
     let (mut manager, ledger_status) =
@@ -4341,7 +4360,7 @@ fn appui_context_open_snapshot(
         ),
         None => Vec::new(),
     };
-    publish_appui_context_status(session_id, &manager);
+    let (mut status, mut state) = appui_context_reports(session_id, &manager, true);
     // Rewriting the snapshot costs a full serialize + fsync of a ledger that
     // reaches tens of MB on a long session. A ledger that loaded clean, took
     // no compaction and learned nothing new is byte-identical to what is
@@ -4349,10 +4368,7 @@ fn appui_context_open_snapshot(
     let snapshot_is_worth_writing = ledger_status
         != crate::context_manager::ContextLedgerLoadStatus::Loaded
         || !lifecycle_notifications.is_empty()
-        || manager.source_history_adopted();
-    let mut status = session_context_statuses()
-        .get(session_id)
-        .unwrap_or_else(|| appui_context_status_value(&manager));
+        || manager.snapshot_repaired();
     if snapshot_is_worth_writing
         && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
@@ -4371,6 +4387,7 @@ fn appui_context_open_snapshot(
                 "open_snapshot",
                 &error,
             );
+            state = ui_context_state_for(session_id, &manager);
         }
     }
     if let Some(handoff) = episode_handoff {
@@ -4386,11 +4403,7 @@ fn appui_context_open_snapshot(
             true,
         );
     }
-    (
-        status,
-        ui_context_state_for(session_id, &manager),
-        lifecycle_notifications,
-    )
+    (status, state, lifecycle_notifications)
 }
 
 fn appui_context_history_for_agent(
@@ -22271,6 +22284,9 @@ async fn handle_raw_appui_rpc_with_identity(
             ))
             .await
         }
+        APPUI_METHOD_SESSION_HISTORY_SEARCH => {
+            session_history_search::page(ws, state, request, connection_profile_id, features).await
+        }
         APPUI_METHOD_SESSION_HISTORY_LIST => {
             session_history::list(state, request, connection_profile_id).await
         }
@@ -22886,6 +22902,7 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_SERVER_SHUTDOWN
             | APPUI_METHOD_SESSION_STATUS_READ
             | APPUI_METHOD_SESSION_HISTORY_LIST
+            | APPUI_METHOD_SESSION_HISTORY_SEARCH
             | APPUI_METHOD_PROFILE_LLM_CATALOG
             | APPUI_METHOD_PROFILE_LLM_LIST
             | APPUI_METHOD_PROFILE_LLM_UPSERT
@@ -41532,7 +41549,8 @@ async fn run_standalone_turn(
         super::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
     // A chat's turn keeps only the chat tools, whatever was registered above.
-    if session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id) {
+    let chat_turn = session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id);
+    if chat_turn {
         chat_workspace::confine_chat_tools(&mut tool_registry);
     }
     let tool_registry = Arc::new(tool_registry);
@@ -41608,8 +41626,41 @@ async fn run_standalone_turn(
         system_prompt_base.clone(),
         workspace_root.as_deref().filter(|_| app_context_allowed),
     );
+    if chat_turn {
+        let can_deliver_docx = can_deliver_chat_docx(
+            session_runtime.permissions.file_access.allows_write(),
+            |name| tool_registry.is_tool_model_reachable(name),
+        );
+        append_chat_delivery_guidance(&mut stable_system_prompt, can_deliver_docx);
+    }
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
+    if session_runtime.chat_root.is_some() {
+        stable_system_prompt.push_str(
+            "\n\nFor a download, honor the requested file format. Use send_file on the finished \
+             artifact and confirm delivery only after it succeeds. If a table request is ambiguous, \
+             provide a file or ask whether the user wants a workbook. A script or inline table \
+             does not fulfill a workbook request. This Chat has no verified PDF renderer. For PDF, \
+             explain the limitation and ask before creating anything in a different format.",
+        );
+        if !session_runtime.permissions.file_access.allows_write() {
+            stable_system_prompt.push_str(
+                " This Chat is read-only. If the request needs a new file, immediately explain \
+                 that generation is unavailable. Keep the current permissions and ask whether \
+                 the user wants an inline result. Do not search for another writer.",
+            );
+        } else if tool_registry.get_tool("create_office_file").is_some() {
+            stable_system_prompt.push_str(
+                " Use create_office_file for native Excel (.xlsx), Word (.docx), and PowerPoint \
+                 (.pptx). Use numeric cells and formula objects for calculated values.",
+            );
+        } else {
+            stable_system_prompt.push_str(
+                " Native Office generation is unavailable in this Chat. Explain this up front \
+                 and ask before offering an alternative. Do not probe for another generator.",
+            );
+        }
+    }
 
     // Only the dedicated steer continuation consumes its sidecar receipt.
     // Keep this bookkeeping out of the stable system prompt/cache prefix.

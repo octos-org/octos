@@ -25,6 +25,7 @@ wechat = ["tokio-tungstenite"]
 email = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mailparse"]
 
 [dependencies]
+dunce = "1"
 octos-core = { workspace = true }
 tokio = { workspace = true }
 lru = { workspace = true }
