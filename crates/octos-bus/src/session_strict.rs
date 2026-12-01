@@ -200,6 +200,8 @@ fn load_for_update(active: &Path, key: &SessionKey, budget: u64) -> Result<Optio
         title_manual: meta.title_manual,
         child_contracts: meta.child_contracts,
         work_mode: meta.work_mode,
+        fork_inherited_media: meta.fork_inherited_media.clone(),
+        fork_inherited_row_ids: meta.fork_inherited_row_ids.clone(),
         messages,
         base_seq,
         sealed_segments: sealed_total,
