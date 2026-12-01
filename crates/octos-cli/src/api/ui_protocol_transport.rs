@@ -1681,13 +1681,7 @@ fn effective_session_permission_state(
     // UPCR-2026-R1EFC56A3: a chat is read-only with no network unless it was
     // explicitly set otherwise, and its record survives a restart.
     if is_chat_session(state, session_id) {
-        return Ok(StoredSessionPermissionProfile {
-            selection: octos_core::ui_protocol::PermissionProfileSelection {
-                mode: octos_core::ui_protocol::PermissionProfileMode::ReadOnly,
-                network: octos_core::ui_protocol::PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: None,
-        });
+        return Ok(StoredSessionPermissionProfile::chat_default());
     }
     // The dangerous default is granted ONLY where an EXPLICIT Full Access
     // selection would also be allowed (codex P1/P2 on #1639): Local
@@ -17346,7 +17340,7 @@ fn raw_peer_context_open_from(
                 &slug,
                 &context_id,
                 &PeerContextBinding {
-                    initial_permission,
+                    initial_permission: Some(initial_permission),
                     version: 1,
                     cwd: requested_cwd.clone(),
                     memory_namespace: namespace.clone(),

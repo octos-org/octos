@@ -36,6 +36,18 @@ pub struct StoredSessionPermissionProfile {
     pub approval_policy: Option<ApprovalPolicy>,
 }
 
+impl StoredSessionPermissionProfile {
+    pub(crate) fn chat_default() -> Self {
+        Self {
+            selection: PermissionProfileSelection {
+                mode: PermissionProfileMode::ReadOnly,
+                network: PermissionNetworkPolicy::Deny,
+            },
+            approval_policy: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionPermissionError {
     pub kind: &'static str,
@@ -506,9 +518,14 @@ pub(crate) fn is_peer_permission_topic(session: &SessionKey) -> bool {
 /// profiles may share a data directory and may use identical raw wire IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InitialPeerPermission {
+    // The original, unversioned format could only hold an explicit selection.
+    #[serde(default)]
+    version: u32,
     profile_id: String,
     parent: SessionKey,
-    policy: StoredSessionPermissionProfile,
+    // A present null records the server default. A missing field is invalid.
+    #[serde(deserialize_with = "Option::deserialize")]
+    policy: Option<StoredSessionPermissionProfile>,
 }
 
 impl InitialPeerPermission {
@@ -516,30 +533,40 @@ impl InitialPeerPermission {
         data_dir: &Path,
         profile_id: Option<&str>,
         parent: &SessionKey,
-    ) -> Result<Option<Self>, SessionPermissionError> {
+    ) -> Result<Self, SessionPermissionError> {
         let profile_id = profile_id
             .or_else(|| parent.profile_id())
             .unwrap_or("_main");
-        Ok(
-            bound_session_permission(data_dir, Some(profile_id), parent)?.map(|policy| Self {
-                profile_id: profile_id.to_owned(),
-                parent: parent.clone(),
-                policy,
-            }),
-        )
+        let policy = bound_session_permission(data_dir, Some(profile_id), parent, true)?;
+        Ok(Self {
+            version: 1,
+            profile_id: profile_id.to_owned(),
+            parent: parent.clone(),
+            policy,
+        })
     }
 
     fn for_parent(
         &self,
         profile_id: Option<&str>,
         parent: &SessionKey,
-    ) -> Option<StoredSessionPermissionProfile> {
-        (self.parent == *parent
-            && self.profile_id
-                == profile_id
+    ) -> Result<Option<StoredSessionPermissionProfile>, SessionPermissionError> {
+        if self.version != 1 && !(self.version == 0 && self.policy.is_some()) {
+            return Err(SessionPermissionError::invalid(
+                "unsupported peer permission snapshot",
+            ));
+        }
+        if self.parent != *parent
+            || self.profile_id
+                != profile_id
                     .or_else(|| parent.profile_id())
-                    .unwrap_or("_main"))
-        .then_some(self.policy)
+                    .unwrap_or("_main")
+        {
+            return Err(SessionPermissionError::invalid(
+                "peer permission snapshot belongs to another binding",
+            ));
+        }
+        Ok(self.policy)
     }
 }
 
@@ -550,6 +577,7 @@ fn bound_session_permission(
     data_dir: &Path,
     profile_id: Option<&str>,
     session_id: &SessionKey,
+    capturing_parent: bool,
 ) -> Result<Option<StoredSessionPermissionProfile>, SessionPermissionError> {
     use crate::peers::{app_binding, peer_io, staged_peer_dir};
     let peers = data_dir.join("peers");
@@ -563,6 +591,13 @@ fn bound_session_permission(
         }
         if let Some(stored) = read_record(data_dir, profile_id, &current)? {
             return Ok(Some(stored));
+        }
+        // Only a chat's own key has its workspace record. Its child topic
+        // must inherit the read-only chat default before losing that identity.
+        if (capturing_parent || &current != session_id)
+            && !matches!(super::chat_workspace::lookup(data_dir, &current), Ok(None))
+        {
+            return Ok(Some(StoredSessionPermissionProfile::chat_default()));
         }
         let Some(topic) = current.topic() else {
             return Ok(None);
@@ -615,8 +650,8 @@ fn bound_session_permission(
             .map_err(|error| SessionPermissionError::invalid(error.to_string()))?;
             (owner, snapshot)
         };
-        if let Some(initial) = snapshot.and_then(|s| s.for_parent(profile_id, &parent)) {
-            return Ok(Some(initial));
+        if let Some(initial) = snapshot {
+            return initial.for_parent(profile_id, &parent);
         }
         current = parent;
     }
@@ -629,7 +664,7 @@ pub fn load_session_permission(
 ) -> Result<Option<StoredSessionPermissionProfile>, SessionPermissionError> {
     let store = session_permission_profiles();
     let (key, generation) = store.begin_read(session_id, profile_id);
-    match bound_session_permission(data_dir, profile_id, session_id) {
+    match bound_session_permission(data_dir, profile_id, session_id, false) {
         Ok(Some(state)) => {
             if store.publish_read(key, generation, Some(Ok(state))) {
                 Ok(Some(state))
@@ -804,17 +839,19 @@ pub fn clear_session_permission_scope(
 mod tests {
     use super::*;
 
+    const READ_ONLY: StoredSessionPermissionProfile = StoredSessionPermissionProfile {
+        selection: PermissionProfileSelection {
+            mode: PermissionProfileMode::ReadOnly,
+            network: PermissionNetworkPolicy::Deny,
+        },
+        approval_policy: Some(ApprovalPolicy::Never),
+    };
+
     #[test]
     fn should_clear_durable_permission_without_resurrecting_selection() {
         let directory = tempfile::tempdir().unwrap();
         let session_id = SessionKey::with_profile("unit-clear", "api", "deleted");
-        let state = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
+        let state = READ_ONLY;
         persist_session_permission(directory.path(), Some("unit-clear"), &session_id, state)
             .unwrap();
         assert!(permission_record_path(directory.path(), Some("unit-clear"), &session_id).exists());
@@ -834,13 +871,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let base = SessionKey::with_profile("unit-default", "api", "shared");
         let alias = SessionKey(format!("{}#default", base.0));
-        let state = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
+        let state = READ_ONLY;
         persist_session_permission(directory.path(), Some("unit-default"), &base, state).unwrap();
         assert_eq!(
             load_session_permission(directory.path(), Some("unit-default"), &alias)
@@ -873,13 +904,7 @@ mod tests {
     #[test]
     fn should_bound_long_base_and_topic_sidecars_and_reload_cold() {
         let directory = tempfile::tempdir().unwrap();
-        let state = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
+        let state = READ_ONLY;
         let long_base =
             SessionKey::with_profile("unit-long", "api", &format!("web-{}", "x".repeat(260)));
         let long_topic =
@@ -943,13 +968,7 @@ mod tests {
         let long_path = permission_record_path(directory.path(), Some("unit-collision"), &long);
         let colliding_path =
             permission_record_path(directory.path(), Some("unit-collision"), &colliding);
-        let state = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
+        let state = READ_ONLY;
         persist_session_permission(directory.path(), Some("unit-collision"), &long, state).unwrap();
         clear_session_permission_scope(directory.path(), Some("unit-collision"), &colliding)
             .unwrap();
@@ -970,13 +989,7 @@ mod tests {
         let session = SessionKey::with_profile("unit-race", "api", "cold-read");
         let key = SessionPermissionProfileStore::key(&session, Some("unit-race"));
         let old = StoredSessionPermissionProfile::default();
-        let restricted = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
+        let restricted = READ_ONLY;
 
         let before_set = store.generation(&key);
         store.set(

@@ -2436,12 +2436,14 @@ pub(crate) fn stage_peer_with_inputs(
         let data_dir = peers_root
             .parent()
             .ok_or_else(|| RpcError::internal_error("missing peer data directory"))?;
-        crate::runtime::session_permissions::InitialPeerPermission::capture(
-            data_dir,
-            profile_id.or_else(|| owner.profile_id()),
-            &owner,
+        Some(
+            crate::runtime::session_permissions::InitialPeerPermission::capture(
+                data_dir,
+                profile_id.or_else(|| owner.profile_id()),
+                &owner,
+            )
+            .map_err(|error| RpcError::internal_error(error.detail))?,
         )
-        .map_err(|error| RpcError::internal_error(error.detail))?
     } else {
         None
     };

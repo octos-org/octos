@@ -1338,6 +1338,29 @@ fn sharing_context(e: &E2e, context_id: &str) -> SessionKey {
     serde_json::from_value(opened["session_id"].clone()).unwrap()
 }
 
+#[tokio::test]
+async fn peer_and_context_remember_that_the_parent_used_the_default() {
+    use crate::runtime::session_permissions::{
+        load_session_permission, persist_session_permission,
+    };
+    let e = e2e_fixture(Arc::new(RecordingLlm::default()), json!({"tools": []})).await;
+    let peer = shared_peer(&e);
+    let context = sharing_context(&e, "draft");
+    for (parent, child) in [(&e.system, &peer), (&peer, &context)] {
+        persist_session_permission(
+            &e.data_dir,
+            Some("dev"),
+            parent,
+            StoredSessionPermissionProfile::chat_default(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_session_permission(&e.data_dir, Some("dev"), child).unwrap(),
+            None
+        );
+    }
+}
+
 /// Every file under `root` whose bytes contain `needle`.
 fn files_containing(root: &Path, needle: &str) -> Vec<PathBuf> {
     let mut hits = Vec::new();
