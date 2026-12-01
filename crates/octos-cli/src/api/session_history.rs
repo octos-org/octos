@@ -42,6 +42,7 @@ pub(super) async fn list(
     let hints = params.workspaces;
     let mut stores = Vec::new();
     let mut unavailable = Vec::new();
+    let mut degraded_flat = Vec::new();
     let mut scanned = Vec::new();
     let mut available_hints = std::collections::HashSet::new();
     for profile in profiles {
@@ -95,6 +96,15 @@ pub(super) async fn list(
             let project = crate::runtime::session::project_sessions_root(&canonical, &profile.id);
             available_hints.insert(root.to_string_lossy().into_owned());
             scanned.push(canonical.to_string_lossy().into_owned());
+            // Diagnose an existing-but-unusable flat entry even when there is
+            // no usable users sibling. `symlink_metadata` does not follow links,
+            // so dangling and loop links count as existing branches; a symlink
+            // to a real directory remains valid because `is_dir` follows it.
+            if std::fs::symlink_metadata(project.join("sessions")).is_ok()
+                && !project.join("sessions").is_dir()
+            {
+                degraded_flat.push(root.to_string_lossy().into_owned());
+            }
             if project.join("sessions").is_dir() || project.join("users").is_dir() {
                 // A validated existing store becomes discoverable after a restart.
                 // Never materialize a project or remember a missing store on a read.
@@ -123,7 +133,9 @@ pub(super) async fn list(
             if !root.join("sessions").is_dir() && !root.join("users").is_dir() {
                 continue;
             }
-            for row in crate::api::handlers::list_profile_sessions(&root, &busy, &profile) {
+            for mut row in crate::api::handlers::list_profile_sessions(&root, &busy, &profile) {
+                // History rows do not negotiate `session.work_mode.v1`.
+                row.work_mode = None;
                 let id = history_session_id(&profile, &row.id);
                 // Host-owned peer/context history is not a general account catalog.
                 if crate::peers::app_binding::resolve_session_app_binding(
@@ -172,6 +184,7 @@ pub(super) async fn list(
     // These are path-level diagnostics. A profile without a runtime must
     // not label a project unavailable when another authorized profile read it.
     unavailable.retain(|root| !available_hints.contains(root));
+    unavailable.extend(degraded_flat);
     let next = offset.saturating_add(rows.1.len());
     Ok(
         json!({"sessions":rows.1,"total":rows.0,"next_offset":(next < rows.0).then_some(next),

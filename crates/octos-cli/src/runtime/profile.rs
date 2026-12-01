@@ -50,33 +50,113 @@ fn ensure_profile_runtime_directories(data_dir: &Path) -> Result<()> {
     })
 }
 
+/// The shared, non-chat directories a shell may read from the octos home:
+/// the bundled and platform skill trees, when they exist. The whole home is
+/// deliberately not granted — it holds the chats roots (T-0681).
+fn octos_home_shared_read_grants(octos_home: &Path) -> Vec<String> {
+    [
+        octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR,
+        octos_agent::bootstrap::PLATFORM_SKILLS_DIR,
+    ]
+    .into_iter()
+    .map(|dir| octos_home.join(dir))
+    .filter(|dir| dir.is_dir())
+    .map(|dir| dir.to_string_lossy().into_owned())
+    .collect()
+}
+
+/// Derive the shell's read grants from the octos home: `(paths, strict)`.
+/// The shared skill trees that exist — or, on a first boot with neither
+/// (T-0698), the default system read paths under `strict`, so the macOS
+/// policy covers the workspace, the git dir and system paths instead of
+/// falling back to the legacy global `(allow file-read*)` when the derived
+/// list is empty. An explicit operator `read_allow_paths` never comes here.
+fn derive_sandbox_read_grants(octos_home: &Path) -> (Vec<String>, bool) {
+    let shared = octos_home_shared_read_grants(octos_home);
+    if !shared.is_empty() {
+        return (shared, false);
+    }
+    let system = octos_agent::sandbox::DEFAULT_READ_ALLOW_PATHS
+        .iter()
+        .filter(|path| Path::new(path).exists())
+        .map(|path| (*path).to_owned())
+        .collect();
+    (system, true)
+}
+
 /// Immutable inputs needed to rebuild only a profile's plugin-derived layer.
 /// Long-lived stores, providers, schedulers, and profile services are reused
 /// from the existing [`ProfileRuntime`].
 #[derive(Clone)]
 pub struct ProfilePluginReloadConfig {
-    base_tools: Arc<ToolRegistry>,
-    plugin_dirs: Vec<PathBuf>,
-    plugin_env: Vec<(String, String)>,
-    work_dir: PathBuf,
-    synthesis_config: Option<octos_agent::plugins::SynthesisConfig>,
-    require_signed: bool,
-    verified_cache_dir: PathBuf,
-    tool_policy: Option<ToolPolicy>,
-    context_filter: Vec<String>,
-    host_hooks: Vec<octos_agent::HookConfig>,
-    gateway_system_prompt: Option<String>,
-    skill_filter: Option<octos_agent::SkillFilter>,
+    pub(crate) base_tools: Arc<ToolRegistry>,
+    pub(crate) plugin_dirs: Vec<PathBuf>,
+    pub(crate) plugin_env: Vec<(String, String)>,
+    pub(crate) work_dir: PathBuf,
+    pub(crate) synthesis_config: Option<octos_agent::plugins::SynthesisConfig>,
+    pub(crate) require_signed: bool,
+    pub(crate) verified_cache_dir: PathBuf,
+    pub(crate) tool_policy: Option<ToolPolicy>,
+    pub(crate) context_filter: Vec<String>,
+    pub(crate) host_hooks: Vec<octos_agent::HookConfig>,
+    pub(crate) gateway_system_prompt: Option<String>,
+    pub(crate) skill_filter: Option<octos_agent::SkillFilter>,
+}
+
+/// Fingerprint the inputs a profile's skill layer was assembled from: every
+/// regular file under each plugin dir plus the profile skills dir, as
+/// (path, len, mtime) triples, sorted and hashed. Install, removal and
+/// edits all move the value; a missing dir simply contributes nothing. The
+/// scan is cheap (skill trees are a handful of files) and never follows
+/// symlinks out of the roots.
+pub(crate) fn skills_layer_fingerprint(dirs: &[PathBuf]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    let mut stack: Vec<PathBuf> = dirs.to_vec();
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                if !meta.file_type().is_symlink() {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0);
+            entries.push((path.to_string_lossy().into_owned(), meta.len(), mtime));
+        }
+    }
+    entries.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Shared owner for profile services whose shutdown cannot be tied to one
 /// replaceable `ProfileRuntime` allocation.
 pub struct ProfileRuntimeLifecycle {
+    #[cfg(feature = "api")]
+    folder_watcher: Option<tokio::task::JoinHandle<()>>,
     cron_service: Option<Arc<CronService>>,
 }
 
 impl Drop for ProfileRuntimeLifecycle {
     fn drop(&mut self) {
+        #[cfg(feature = "api")]
+        if let Some(handle) = &self.folder_watcher {
+            handle.abort();
+        }
         if let Some(ref cron) = self.cron_service {
             cron.shutdown_signal();
         }
@@ -459,6 +539,17 @@ pub struct ProfileRuntime {
     /// (`<data_dir>/skills/`). `None` when the profile has no
     /// dashboard-installed skills.
     pub skills_dir: Option<PathBuf>,
+    /// Fingerprint of the skill inputs the prompt/tools were assembled
+    /// from (T-0718). An EXTERNAL installer (the `octos skills` CLI runs
+    /// in another process) cannot raise an in-process mutation event, so
+    /// the serve session paths compare this against a fresh scan and
+    /// rebuild the runtime when it drifted — new chats see hot-installed
+    /// skills without a Core restart, and removed skills stop injecting.
+    pub skills_fingerprint: u64,
+    /// Transient build marker: the skill inputs moved between the before
+    /// and after fingerprint scans of the build that produced this runtime.
+    /// Never persisted; the rebuild wrapper retries once when set.
+    pub(crate) fingerprint_moved: bool,
 
     /// Env-var pairs every plugin spawn for this profile should
     /// inherit (`OCTOS_PROFILE_ID`, `OCTOS_VOICE_DIR`, etc.).
@@ -767,6 +858,9 @@ impl ProfileRuntime {
     /// Bind project plugins at session scope. Local adapters may open multiple
     /// cwds on one profile; none may inherit another project's executables.
     pub(crate) async fn for_workspace(self: &Arc<Self>, workspace: &Path) -> Result<Arc<Self>> {
+        if super::host_scope::active() {
+            return Ok(self.clone());
+        }
         if self.session_defaults.is_none() {
             return Ok(self.clone());
         }
@@ -810,13 +904,39 @@ impl ProfileRuntime {
                 self.profile_id
             )
         })?;
-        self.rebuild_plugin_layer_using(reload).await
+        let mut attempts = 0;
+        loop {
+            let rebuilt = self.rebuild_plugin_layer_using(reload).await?;
+            attempts += 1;
+            if !rebuilt.fingerprint_moved {
+                return Ok(rebuilt);
+            }
+            if rebuild_move_budget_exhausted(attempts) {
+                return Err(eyre::eyre!(
+                    "profile '{}' plugin inputs kept moving through {attempts} attempts; refusing to cache a stale rebuild",
+                    self.profile_id
+                ));
+            }
+        }
     }
 
     async fn rebuild_plugin_layer_using(
         self: &Arc<Self>,
         reload: &Arc<ProfilePluginReloadConfig>,
     ) -> Result<Arc<Self>> {
+        // T-0718 review r2: sample the fingerprint BEFORE the skill inputs
+        // load — like the bootstrap path — so an install/remove landing
+        // mid-build is caught by the after scan below and retried once by
+        // the caller instead of pairing stale inputs with a fresh
+        // fingerprint.
+        let before = skills_layer_fingerprint(
+            &reload
+                .plugin_dirs
+                .iter()
+                .cloned()
+                .chain([self.data_dir.join("skills")])
+                .collect::<Vec<_>>(),
+        );
         let (mut tools, plugin_result) =
             build_profile_plugin_layer(&self.profile_id, reload, true).await?;
         let pipeline_factory = self.pipeline_factory.as_ref().map(|factory| {
@@ -910,6 +1030,14 @@ impl ProfileRuntime {
                 .with_after_event_debounce(std::time::Duration::from_millis(2000)),
         ));
         let skills_dir_candidate = self.data_dir.join("skills");
+        let skills_fingerprint = skills_layer_fingerprint(
+            &reload
+                .plugin_dirs
+                .iter()
+                .cloned()
+                .chain([skills_dir_candidate.clone()])
+                .collect::<Vec<_>>(),
+        );
 
         // #20b — install the main-tree sovereignty provider for the shell
         // tool. The main tree is the process working directory (the tree the
@@ -944,6 +1072,8 @@ impl ProfileRuntime {
             skills_dir: skills_dir_candidate
                 .exists()
                 .then_some(skills_dir_candidate),
+            skills_fingerprint,
+            fingerprint_moved: before != skills_fingerprint,
             plugin_env_template: self.plugin_env_template.clone(),
             tool_policy: self.tool_policy.clone(),
             default_sandbox: self.default_sandbox.clone(),
@@ -1167,12 +1297,22 @@ impl ProfileRuntime {
         data_dir: &Path,
         octos_home: Option<&Path>,
         role: BootstrapRole,
-        config: Config,
+        mut config: Config,
         host_voice: Option<&crate::config::VoiceConfig>,
         no_retry: bool,
         provider_override: Option<Arc<dyn LlmProvider>>,
         shared: Option<SharedProfileResources>,
     ) -> Result<Arc<Self>> {
+        if super::host_scope::active() {
+            config.hooks.clear();
+            config.mcp_servers.clear();
+        }
+        super::chat_workspace::ensure_profile_data_dir_safe(data_dir).wrap_err_with(|| {
+            format!(
+                "profile '{}' data directory overlaps the server chats root",
+                profile.id
+            )
+        })?;
         ensure_profile_runtime_directories(data_dir).wrap_err_with(|| {
             format!(
                 "failed to initialize runtime directories for profile '{}'",
@@ -1199,6 +1339,7 @@ impl ProfileRuntime {
         let primary_model_id = base_provider.model_id().to_string();
         let bundle = build_adaptive_provider_chain(
             base_provider,
+            &provider_name,
             &config,
             data_dir,
             no_retry,
@@ -1206,6 +1347,21 @@ impl ProfileRuntime {
         )?;
         let llm = bundle.llm.clone();
         let adaptive_router = bundle.adaptive_router.clone();
+        if let Some(ref router) = adaptive_router {
+            match crate::usage_ledger::PersistentUsageLedger::open(data_dir).await {
+                Ok(ledger) => router.set_qos_history_recorder(Arc::new(
+                    crate::qos_history::PersistentQosHistoryRecorder::new(
+                        profile.id.clone(),
+                        Arc::new(ledger),
+                    ),
+                )),
+                Err(error) => warn!(
+                    profile_id = %profile.id,
+                    %error,
+                    "QoS history unavailable; adaptive routing continues without persistence"
+                ),
+            }
+        }
         let runtime_qos_catalog = bundle.runtime_qos_catalog.clone();
         // T-0549: the SAME pool/classifier objects the router holds.
         let credential_pool = bundle.credential_pool.clone();
@@ -1309,15 +1465,20 @@ impl ProfileRuntime {
 
         // Step 9: build the base ToolRegistry.
         //
-        // Sandbox config is profile-derived. We augment
-        // `read_allow_paths` with the octos home so the shell sandbox
-        // can read shared skills/configs (mirrors gateway's existing
-        // setup).
+        // Sandbox config is profile-derived. The shell sandbox reads the
+        // shared skill directories, NOT the whole octos home: the home also
+        // holds the chats roots, and a read grant that covers them makes the
+        // non-hiding backends (Landlock, AppContainer) refuse every shell
+        // command (T-0681). Transcripts, profile data and secrets under the
+        // home stay unreadable from the shell; operators may still grant
+        // explicit `sandbox.read_allow_paths`.
         let mut sandbox_config = config.sandbox.clone();
-        if sandbox_config.read_allow_paths.is_empty() {
-            sandbox_config
-                .read_allow_paths
-                .push(effective_octos_home.to_string_lossy().into_owned());
+        if super::host_scope::active() {
+            super::host_scope::constrain_sandbox(&mut sandbox_config);
+        } else if sandbox_config.read_allow_paths.is_empty() {
+            let (grants, strict) = derive_sandbox_read_grants(&effective_octos_home);
+            sandbox_config.read_allow_paths.extend(grants);
+            sandbox_config.strict_read_paths |= strict;
         }
         let default_sandbox = sandbox_config.clone();
         let sandbox = create_sandbox(&sandbox_config);
@@ -1333,7 +1494,10 @@ impl ProfileRuntime {
         // is already registered by `with_builtins_and_sandbox`; we
         // re-register here only when the profile carries explicit
         // provider keys to override.
-        let search_keys = profile_search_provider_keys(profile);
+        let mut search_keys = profile_search_provider_keys(profile);
+        if super::host_scope::active() {
+            super::host_scope::restrict_search_provider_keys(&mut search_keys);
+        }
         if !search_keys.is_empty() {
             tools.register(
                 octos_agent::WebSearchTool::new()
@@ -1374,6 +1538,13 @@ impl ProfileRuntime {
         } else {
             None
         };
+        // Skill development from source (experimental, operator opt-in).
+        // Part of the base tools, so a plugin reload keeps it.
+        crate::skill_dev_tool::SkillDevTool::register(
+            &mut tools,
+            data_dir.join("skills"),
+            super::host_scope::active(),
+        );
         let plugin_base_tools = Arc::new(tools.snapshot_excluding(&[]));
 
         // Step 13: plugin loading.
@@ -1393,13 +1564,20 @@ impl ProfileRuntime {
         // one-shot migration warning on first detection.
         let plugin_work_dir = data_dir.join("skill-output");
         let _ = std::fs::create_dir_all(&plugin_work_dir);
-        let mut plugin_dirs = Config::plugin_dirs_from_project(&effective_octos_home);
+        let mut plugin_dirs = if super::host_scope::active() {
+            Vec::new()
+        } else {
+            Config::plugin_dirs_from_project(&effective_octos_home)
+        };
         let platform_dir = effective_octos_home.join(octos_agent::bootstrap::PLATFORM_SKILLS_DIR);
-        if platform_dir.exists() && !plugin_dirs.contains(&platform_dir) {
+        if !super::host_scope::active()
+            && platform_dir.exists()
+            && !plugin_dirs.contains(&platform_dir)
+        {
             plugin_dirs.push(platform_dir);
         }
         let profile_skills_dir = data_dir.join("skills");
-        if !plugin_dirs.contains(&profile_skills_dir) {
+        if !super::host_scope::active() && !plugin_dirs.contains(&profile_skills_dir) {
             plugin_dirs.push(profile_skills_dir);
         }
         // --- Skill layering v1 ---
@@ -1408,7 +1586,11 @@ impl ProfileRuntime {
         // crate-agnostic filter handed to BOTH the plugin loader (tool specs)
         // and the SkillsLoader (prompt / content injection) below. `None` ⇒ no
         // skills layer ⇒ every discovered skill loads, exactly as before.
-        let skill_filter = profile.config.skills.as_ref().map(|s| s.to_agent_filter());
+        let skill_filter = if super::host_scope::active() {
+            Some(octos_agent::SkillFilter::Only(Default::default()))
+        } else {
+            profile.config.skills.as_ref().map(|s| s.to_agent_filter())
+        };
         if profile.config.skills.is_some() {
             let discovered_skill_ids: Vec<String> = build_account_skills_loader(data_dir)
                 .list_skills()
@@ -1426,6 +1608,16 @@ impl ProfileRuntime {
                 );
             }
         }
+        // T-0718 review: sample the fingerprint BEFORE the skill inputs are
+        // loaded (plugin_dirs are resolved above; the skills loader and
+        // plugin layer build below) so a mid-build install/remove is caught
+        // by the after scan at the tail.
+        let fingerprint_dirs = plugin_dirs
+            .iter()
+            .cloned()
+            .chain([data_dir.join("skills")])
+            .collect::<Vec<_>>();
+        let before = skills_layer_fingerprint(&fingerprint_dirs);
         let plugin_reload = Arc::new(ProfilePluginReloadConfig {
             base_tools: plugin_base_tools,
             plugin_dirs: plugin_dirs.clone(),
@@ -1565,8 +1757,18 @@ impl ProfileRuntime {
                         profile_id: profile.id.clone(),
                     }),
                 ));
-                cron_service.start();
+                if !super::host_scope::active() {
+                    cron_service.start();
+                }
                 let lifecycle = Arc::new(ProfileRuntimeLifecycle {
+                    #[cfg(feature = "api")]
+                    folder_watcher: cron_service.is_running().then(|| {
+                        crate::api::folder_jobs::start(
+                            data_dir.to_owned(),
+                            profile.id.clone(),
+                            cron_service.clone(),
+                        )
+                    }),
                     cron_service: Some(cron_service.clone()),
                 });
                 (cron_service, Some(lifecycle))
@@ -1686,10 +1888,14 @@ impl ProfileRuntime {
         let skills_loader = build_account_skills_loader(data_dir).with_skill_filter(skill_filter);
         let max_inject_tokens =
             crate::config::MemoryConfig::effective_max_inject_tokens(config.memory.as_ref());
-        let memory_refresh_enabled =
-            crate::config::MemoryConfig::refresh_enabled(config.memory.as_ref());
+        let memory_refresh_enabled = !super::host_scope::active()
+            && crate::config::MemoryConfig::refresh_enabled(config.memory.as_ref());
         let mut prompt_parts = build_system_prompt(
-            profile.config.gateway.system_prompt.as_deref(),
+            if super::host_scope::active() {
+                None
+            } else {
+                profile.config.gateway.system_prompt.as_deref()
+            },
             data_dir,
             data_dir,
             &skills_loader,
@@ -1733,7 +1939,11 @@ impl ProfileRuntime {
         // coding_default_hooks contract. The hook child's working directory
         // comes from the per-turn payload cwd (the workspace root), not the
         // executor, so one profile-level executor serves every session.
-        let mut all_hooks = octos_agent::workspace_policy::coding_default_hooks();
+        let mut all_hooks = if super::host_scope::active() {
+            Vec::new()
+        } else {
+            octos_agent::workspace_policy::coding_default_hooks()
+        };
         all_hooks.extend(config.hooks.clone());
         all_hooks.extend(plugin_result.hooks.clone());
         // #2153 finding 2: coalesce a burst of edits so a whole-project
@@ -1742,10 +1952,12 @@ impl ProfileRuntime {
         // several `edit_file` calls in one assistant turn collapse to a single
         // check while a later edit (a new thinking step) still gets a fresh
         // one. Breaker + debounce state are per session (see HookExecutor).
-        let hook_executor = Some(Arc::new(
-            HookExecutor::new(all_hooks)
-                .with_after_event_debounce(std::time::Duration::from_millis(2000)),
-        ));
+        let hook_executor = (!all_hooks.is_empty()).then(|| {
+            Arc::new(
+                HookExecutor::new(all_hooks)
+                    .with_after_event_debounce(std::time::Duration::from_millis(2000)),
+            )
+        });
 
         info!(
             profile_id = %profile.id,
@@ -1774,7 +1986,7 @@ impl ProfileRuntime {
         // and apply the heat policy. Runs off the bootstrap path so a large
         // bank never delays the first turn; errors only log.
         // A replacement shares stores whose upkeep already ran.
-        if shared.is_none() {
+        if shared.is_none() && !super::host_scope::active() {
             spawn_recall_maintenance(
                 recall.clone(),
                 memory_store.clone(),
@@ -1816,6 +2028,12 @@ impl ProfileRuntime {
             None
         };
 
+        super::chat_workspace::register_profile(data_dir);
+        // T-0718: the runtime carries the BEFORE fingerprint only when the
+        // inputs did not move during the build; otherwise the caller
+        // retries with fresh inputs (see rebuild_plugin_layer).
+        let skills_fingerprint = before;
+        let fingerprint_moved = skills_layer_fingerprint(&fingerprint_dirs) != before;
         Ok(Arc::new(Self {
             profile_id: profile.id.clone(),
             data_dir: data_dir.to_path_buf(),
@@ -1835,6 +2053,8 @@ impl ProfileRuntime {
             provider_name,
             credentials,
             skills_dir,
+            skills_fingerprint,
+            fingerprint_moved,
             plugin_env_template,
             tool_policy: config.tool_policy.clone(),
             default_sandbox,
@@ -2111,6 +2331,25 @@ async fn backfill_vectors_with_bounded_retry(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn should_grant_only_shared_skill_dirs_from_the_octos_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        assert!(super::octos_home_shared_read_grants(home).is_empty());
+        let dirs = "bundled-app-skills chat-workspaces profiles sessions platform-skills";
+        for dir in dirs.split(' ') {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let grants = super::octos_home_shared_read_grants(home);
+        assert!(grants.iter().any(|g| g.ends_with("bundled-app-skills")));
+        assert!(grants.iter().any(|g| g.ends_with("platform-skills")));
+        assert_eq!(
+            grants.len(),
+            2,
+            "chats roots and profile data stay ungranted"
+        );
+    }
+
     use super::*;
     use crate::profiles::{
         GatewaySettings, LlmModelSelectionConfig, LlmProfileConfig, LlmRouteConfig, ProfileConfig,
@@ -2150,12 +2389,60 @@ mod tests {
         }
     }
 
+    /// T-0718: an external installer (another process) writes/removes a
+    /// skill; the fingerprint moves both ways and a rebuilt runtime's prompt
+    /// gains/loses the skill — no Core restart involved.
+    #[tokio::test]
+    async fn hot_skill_install_and_remove_move_the_fingerprint_and_the_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("profile-data");
+        let profile = fixture_profile("hot-skill", "OCTOS_HOT_SKILL_TEST_KEY");
+        let rt = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
+            .await
+            .expect("bootstrap should succeed");
+        assert!(!rt.system_prompt.contains("hot-skill-iris"));
+        let fingerprint_of = |rt: &ProfileRuntime| {
+            skills_layer_fingerprint(
+                &rt.plugin_dirs
+                    .iter()
+                    .cloned()
+                    .chain([data_dir.join("skills")])
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(fingerprint_of(&rt), rt.skills_fingerprint);
+
+        // External install: plain filesystem writes, no in-process event.
+        let skill = data_dir.join("skills").join("hot-skill-iris");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: hot-skill-iris\ndescription: hot iris\n---\nUse LOCAL-SKILL-IRIS-713.",
+        )
+        .unwrap();
+        assert_ne!(fingerprint_of(&rt), rt.skills_fingerprint);
+        let rebuilt = rt.rebuild_plugin_layer().await.unwrap();
+        assert_ne!(rebuilt.skills_fingerprint, rt.skills_fingerprint);
+        assert_eq!(fingerprint_of(&rebuilt), rebuilt.skills_fingerprint);
+        assert!(
+            rebuilt.system_prompt.contains("hot-skill-iris"),
+            "hot install must enter the rebuilt prompt"
+        );
+
+        // Removal moves it again; the rebuilt prompt drops the skill.
+        std::fs::remove_dir_all(&skill).unwrap();
+        assert_ne!(fingerprint_of(&rebuilt), rebuilt.skills_fingerprint);
+        let rebuilt = rebuilt.rebuild_plugin_layer().await.unwrap();
+        assert!(!rebuilt.system_prompt.contains("hot-skill-iris"));
+    }
+
     /// #2691 deliberately retired DOT execution. An old graph on disk must not
     /// recreate the tool through profile bootstrap, plugin reload, session
     /// construction, or the model-facing discovery gateway.
     #[tokio::test]
     async fn profile_runtime_does_not_expose_dot_pipeline() {
         let tmp = tempfile::tempdir().unwrap();
+        let _cleanup = super::super::chat_workspace::hidden_fixture_cleanup(tmp.path());
         let data_dir = tmp.path().join("profile-data");
         let graphs = data_dir.join("pipelines");
         std::fs::create_dir_all(&graphs).unwrap();
@@ -2209,6 +2496,7 @@ mod tests {
     #[tokio::test]
     async fn native_research_synthesis_is_retained_for_plugin_reload() {
         let tmp = tempfile::tempdir().unwrap();
+        let _cleanup = super::super::chat_workspace::hidden_fixture_cleanup(tmp.path());
         let profile = fixture_profile("native-research", "OCTOS_NATIVE_RESEARCH_TEST_KEY");
         let rt = ProfileRuntime::bootstrap(&profile, tmp.path(), None, BootstrapRole::Serve)
             .await
@@ -2227,5 +2515,189 @@ mod tests {
             assert_eq!(config.model, "gpt-4o-mini");
             assert_eq!(config.api_key, "test-key-sk-fake");
         }
+    }
+
+    /// T-0698 acceptance evidence, execution level: on a real macOS host the
+    /// first-boot derived sandbox RUNS the default shell, reads the
+    /// workspace, the system paths and an existing shared skill file, and
+    /// genuinely cannot read the home credentials or the chats roots. The
+    /// body compiles everywhere and runs only on macOS (the Nightly macOS
+    /// legs execute it); other platforms return immediately.
+    #[tokio::test]
+    async fn first_boot_shell_reads_exactly_the_derived_grants_on_macos() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        // First boot: neither shared skill tree exists under the home. The
+        // fixture home must sit in the REAL user home: a tempdir lives under
+        // /private/var/folders, which the derived system grants legitimately
+        // cover — a "secret" planted there would be readable for the right
+        // reason and prove nothing.
+        let home = tempfile::Builder::new()
+            .prefix("t0698-first-boot-")
+            .tempdir_in(std::env::home_dir().expect("a home dir"))
+            .unwrap();
+        let (grants, strict) = derive_sandbox_read_grants(home.path());
+        assert!(strict);
+        // The workspace too lives in the real home (a SIBLING of the
+        // secrets home, so neither grant covers the other): a tempdir under
+        // /private/var/folders would be readable through the system grants
+        // even if the cwd grant vanished (review round 2).
+        let work = tempfile::Builder::new()
+            .prefix("t0698-work-")
+            .tempdir_in(std::env::home_dir().expect("a home dir"))
+            .unwrap();
+        std::fs::write(work.path().join("note.txt"), "workspace-ok").unwrap();
+        let credentials = home.path().join("credentials");
+        std::fs::write(&credentials, "home-secret").unwrap();
+        let chats_secret = home.path().join("chats").join("abc");
+        std::fs::create_dir_all(&chats_secret).unwrap();
+        let chats_secret = chats_secret.join("secret.txt");
+        std::fs::write(&chats_secret, "chat-secret").unwrap();
+        let config = octos_agent::SandboxConfig {
+            read_allow_paths: grants,
+            strict_read_paths: strict,
+            ..Default::default()
+        };
+        let sandbox = octos_agent::sandbox::create_sandbox(&config);
+        if sandbox.is_noop() {
+            eprintln!("T-0698 evidence: SKIP — no confining backend on this host");
+            return;
+        }
+        let run = |cmd: String| {
+            let cwd = work.path().to_path_buf();
+            let sandbox = &sandbox;
+            async move {
+                let out = sandbox
+                    .wrap_command(&cmd, &cwd)
+                    .output()
+                    .await
+                    .expect("sandboxed command spawns");
+                (
+                    out.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            }
+        };
+        let cwd = std::fs::canonicalize(work.path()).unwrap();
+        let home = std::fs::canonicalize(home.path()).unwrap();
+        let credentials = home.join("credentials");
+        let chats_secret = home.join("chats").join("abc").join("secret.txt");
+
+        // Positive: the shell itself runs, the workspace and the system
+        // paths stay readable.
+        let (code, err) = run("echo shell-ok".to_string()).await;
+        assert_eq!(code, 0, "default shell must run: {err}");
+        let (code, err) = run(format!("cat {}/note.txt", cwd.display())).await;
+        assert_eq!(code, 0, "workspace must stay readable: {err}");
+        let (code, err) = run("cat /etc/hosts".to_string()).await;
+        assert_eq!(code, 0, "system paths must stay readable: {err}");
+
+        // Negative: the home credentials and the chats roots are NOT
+        // readable — the first boot must not fall back to a global read.
+        let (code, err) = run(format!("cat {}", credentials.display())).await;
+        assert!(code != 0, "home credentials must be unreadable: {err}");
+        eprintln!("T-0698 evidence: cat credentials -> exit {code} (denied)");
+        let (code, err) = run(format!("cat {}", chats_secret.display())).await;
+        assert!(code != 0, "chats root must be unreadable: {err}");
+        eprintln!("T-0698 evidence: cat chats/abc/secret.txt -> exit {code} (denied)");
+
+        // With a shared skill tree present, its files ARE readable — again
+        // under the real home so readability can only come from the derived
+        // grant, never from a system-path overlap.
+        let home2 = tempfile::Builder::new()
+            .prefix("t0698-shared-")
+            .tempdir_in(std::env::home_dir().expect("a home dir"))
+            .unwrap();
+        let skill = home2
+            .path()
+            .join(octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR)
+            .join("skill.txt");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "skill-ok").unwrap();
+        let (grants2, strict2) = derive_sandbox_read_grants(home2.path());
+        let config2 = octos_agent::SandboxConfig {
+            read_allow_paths: grants2,
+            strict_read_paths: strict2,
+            ..Default::default()
+        };
+        let sandbox2 = octos_agent::sandbox::create_sandbox(&config2);
+        let skill = std::fs::canonicalize(&skill).unwrap();
+        let out = sandbox2
+            .wrap_command(&format!("cat {}", skill.display()), work.path())
+            .output()
+            .await
+            .expect("sandboxed command spawns");
+        assert!(
+            out.status.success(),
+            "an existing shared skill file must be readable: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        eprintln!("T-0698 evidence: cat bundled-app-skills/skill.txt -> exit 0 (readable)");
+    }
+
+    /// T-0698: a first boot with NEITHER shared skill tree derives the
+    /// system paths under strict — never an empty list (which macOS would
+    /// widen into a global `file-read*`).
+    #[test]
+    fn should_derive_system_grants_when_no_shared_skill_dirs_exist() {
+        let home = tempfile::tempdir().unwrap();
+        let (grants, strict) = derive_sandbox_read_grants(home.path());
+        assert!(strict);
+        assert!(grants.iter().all(|path| Path::new(path).is_absolute()));
+        assert!(!grants.iter().any(|path| path.contains("skills")));
+        // The system paths exist on macOS/Linux; Windows has none of them
+        // and AppContainer appends its own WINDOWS_READ_ALLOW_PATHS, so an
+        // empty list there is correct too — the cross-platform invariant is
+        // strict + no widening, not a particular length.
+        #[cfg(unix)]
+        assert!(!grants.is_empty());
+    }
+
+    /// T-0698: each existing shared tree is granted by its own exact path,
+    /// never widened by the other's absence.
+    #[test]
+    fn should_grant_only_the_shared_skill_dirs_that_exist() {
+        let home = tempfile::tempdir().unwrap();
+        let bundled = home
+            .path()
+            .join(octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR);
+        let platform = home
+            .path()
+            .join(octos_agent::bootstrap::PLATFORM_SKILLS_DIR);
+        std::fs::create_dir_all(&bundled).unwrap();
+        let (grants, strict) = derive_sandbox_read_grants(home.path());
+        assert!(!strict && grants == [bundled.to_string_lossy().into_owned()]);
+        std::fs::create_dir_all(&platform).unwrap();
+        let (grants, _) = derive_sandbox_read_grants(home.path());
+        assert_eq!(
+            grants,
+            [
+                bundled.to_string_lossy().into_owned(),
+                platform.to_string_lossy().into_owned(),
+            ]
+        );
+        std::fs::remove_dir_all(&bundled).unwrap();
+        let (grants, strict) = derive_sandbox_read_grants(home.path());
+        assert!(!strict && grants == [platform.to_string_lossy().into_owned()]);
+    }
+}
+
+/// alan0x r3: the mid-build-move retry budget — after this many moved
+/// attempts a rebuild is refused instead of cached (its after-scan
+/// fingerprint matches the settled disk, so caching would serve the stale
+/// prompt indefinitely).
+fn rebuild_move_budget_exhausted(attempts: usize) -> bool {
+    attempts >= 3
+}
+
+#[cfg(test)]
+mod rebuild_settle_tests {
+    // Movement retries while the budget lasts, then refuses.
+    #[test]
+    fn should_refuse_only_after_the_move_budget() {
+        assert!(!super::rebuild_move_budget_exhausted(1));
+        assert!(!super::rebuild_move_budget_exhausted(2));
+        assert!(super::rebuild_move_budget_exhausted(3));
     }
 }

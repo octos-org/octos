@@ -165,9 +165,36 @@ pub struct SessionRuntime {
     /// ([`Self::app_binding_is_current`]).
     pub(crate) app_binding: crate::peers::app_binding::SessionAppBinding,
     pub(crate) binding_peers_root: PathBuf,
+    /// A chat's folder as it resolved when this runtime was admitted, and
+    /// where chat records are looked up ([`Self::chat_binding_is_current`]).
+    /// Tools built for a chat turn are pinned to this folder, never to where
+    /// its path resolves later.
+    pub(crate) chat_root: Option<PathBuf>,
+    pub(crate) chat_records_dir: PathBuf,
     /// The connection whose `client_commands` declaration is currently in
     /// the prompt, so only that connection's close releases it.
     client_commands_owner: std::sync::Mutex<Option<u64>>,
+}
+
+/// Whether a non-chat session's shell carries the chat-folder guard.
+///
+/// A backend that cannot hide a folder makes the guard refuse every command
+/// while any chat folder is reserved, which every non-chat session reserves.
+/// `danger_full_access` resolves to exactly that no-sandbox backend, and the
+/// profile is admitted only in `RuntimeMode::Solo` after the operator chose
+/// to bypass the sandbox (`octos chat --dangerously-bypass-approvals-and-sandbox`,
+/// a `--solo` server). Guarding it left that mode with no shell at all, so an
+/// operator-unconfined shell is not guarded. Every other session keeps the
+/// guard, including a danger session given a real sandbox by override, and
+/// the file tools keep their own chat-folder fence either way.
+fn shell_hides_chat_folders(
+    permissions: &octos_agent::EffectivePermissions,
+    sandbox: &octos_agent::SandboxConfig,
+) -> bool {
+    let unconfined_by_operator = permissions.permission_profile
+        == octos_agent::PermissionProfile::DangerFullAccess
+        && (!sandbox.enabled || sandbox.mode == octos_agent::SandboxMode::None);
+    !unconfined_by_operator
 }
 
 /// UPCR-2026-034 `read_parent`: a request context's read-only view of its
@@ -211,6 +238,21 @@ impl SessionRuntime {
             &self.binding_peers_root,
             &self.session_key,
         ) == self.app_binding
+    }
+
+    /// Whether the session's chat binding still matches this runtime
+    /// (UPCR-2026-R1EFC56A3): no chat for a runtime built as an ordinary
+    /// session, or the intact folder a chat runtime was built in. `false`
+    /// means the runtime is stale: one cached before its session became a
+    /// chat (`session/chat/create` resolves the session store first), or a
+    /// chat whose folder was removed or replaced since. Rebuilding it fences
+    /// the chat, or refuses an unusable one.
+    pub(crate) fn chat_binding_is_current(&self) -> bool {
+        match super::chat_workspace::lookup(&self.chat_records_dir, &self.session_key) {
+            Ok(None) => self.chat_root.is_none(),
+            Ok(Some(chat)) => self.chat_root.as_ref() == Some(&chat.root),
+            Err(_) => false,
+        }
     }
 
     /// Construct a [`SessionRuntime`] for the given session key.
@@ -456,9 +498,22 @@ impl SessionRuntime {
             } else {
                 (permissions, sandbox_override)
             };
-        let had_workspace_hint = workspace_hint.is_some();
+        // UPCR-2026-R1EFC56A3: a chat runs in the folder it was created with,
+        // whatever this caller passed, takes no project settings from it, and
+        // keeps its transcript in the profile store, outside the folder.
+        let chat_root = super::chat_workspace::lookup(&profile.data_dir, &session_key)
+            .wrap_err("refusing to run a chat whose workspace is unusable")?
+            .map(|chat| chat.root);
+        let is_chat = chat_root.is_some();
+        let chat_records_dir = profile.data_dir.clone();
+        let workspace_hint = chat_root.clone().or(workspace_hint);
+        let had_workspace_hint = workspace_hint.is_some() && !is_chat;
         let workspace_root = resolve_workspace_root(profile, &session_key, workspace_hint)?;
-        let workspace_profile = profile.for_workspace(&workspace_root).await?;
+        let workspace_profile = if is_chat {
+            Arc::clone(profile)
+        } else {
+            profile.for_workspace(&workspace_root).await?
+        };
         let profile = &workspace_profile;
         std::fs::create_dir_all(&workspace_root).wrap_err_with(|| {
             format!("create workspace root failed: {}", workspace_root.display())
@@ -517,11 +572,33 @@ impl SessionRuntime {
         // path.
         let mut sandbox = sandbox_override
             .unwrap_or_else(|| permissions.apply_to_sandbox(&profile.default_sandbox));
-        if let Some((root, excluded)) = context_read_view(&bootstrapped_binding) {
+        if super::host_scope::active() {
+            if permissions.filesystem_scope.is_host()
+                || matches!(permissions.network, octos_agent::NetworkPolicy::Allowed)
+            {
+                eyre::bail!(
+                    "host-scoped sessions cannot widen filesystem or shell network permissions"
+                );
+            }
+            super::host_scope::constrain_sandbox(&mut sandbox);
+            sandbox = permissions.apply_to_sandbox(&sandbox);
+        }
+        if !super::host_scope::active()
+            && let Some((root, excluded)) = context_read_view(&bootstrapped_binding)
+        {
             sandbox.read_only_view = Some(Box::new(octos_agent::SandboxReadOnlyView {
                 root,
                 excluded,
             }));
+        }
+        // No session but a chat reaches any profile's chat folders, through
+        // its file tools (the scope below) or its shell, even from a project
+        // or home that holds them.
+        if chat_root.is_none() {
+            super::chat_workspace::register_profile(&chat_records_dir);
+            if shell_hides_chat_folders(&permissions, &sandbox) {
+                sandbox.hidden_folders = Some(super::chat_workspace::reserved_folders());
+            }
         }
         let mut tools = profile.tool_specs.rebind_cwd_with_permissions(
             &workspace_root,
@@ -579,7 +656,61 @@ impl SessionRuntime {
         // RFC-0 (#1289): the `activate_tools` meta-tool was removed — every
         // enabled tool is emitted every turn, so there is no per-session
         // meta-tool to re-register or wire.
+        if let Some(root) = &chat_root
+            && !super::host_scope::active()
+            && permissions.file_access.allows_write()
+            && tools.origin("write_file") == Some(octos_agent::ToolOrigin::Builtin)
+        {
+            tools.register(super::chat_office::ChatOffice(root.clone()));
+        }
         profile.apply_tool_envelope(&mut tools);
+        if super::host_scope::active() {
+            // Replace only tools the profile already retained. Their opens
+            // walk every component from the bound workspace dirfd, including
+            // while an untrusted shell is concurrently modifying directories.
+            use octos_agent::tools::{
+                EditFileTool, ReadFileTool, WriteFileTool, write_grant::WritePathGrant,
+            };
+            let fence = WritePathGrant::entire_workspace()?;
+            if tools.get_tool("read_file").is_some() {
+                tools.register(ReadFileTool::new(&workspace_root).with_confined_reads());
+            }
+            if tools.get_tool("write_file").is_some() {
+                tools.register(
+                    WriteFileTool::new(&workspace_root)
+                        .with_file_access(permissions.file_access)
+                        .with_write_grant(fence.clone()),
+                );
+            }
+            if tools.get_tool("edit_file").is_some() {
+                tools.register(
+                    EditFileTool::new(&workspace_root)
+                        .with_file_access(permissions.file_access)
+                        .with_write_grant(fence),
+                );
+            }
+            #[cfg(unix)]
+            {
+                use octos_agent::tools::host_confined_search::{
+                    HostConfinedImage, HostConfinedSearch, Kind,
+                };
+                for (name, kind) in [
+                    ("list_dir", Kind::List),
+                    ("glob", Kind::Glob),
+                    ("grep", Kind::Grep),
+                ] {
+                    if tools.get_tool(name).is_some() {
+                        tools.register(HostConfinedSearch::new(&workspace_root, kind));
+                    }
+                }
+                if tools.get_tool("view_image").is_some() {
+                    tools.register(HostConfinedImage::new(&workspace_root));
+                }
+            }
+        }
+        if is_chat {
+            super::chat_workspace::confine_chat_tools(&mut tools);
+        }
         let memory = match bound_memory_namespace.as_deref() {
             Some(namespace) => {
                 let memory =
@@ -696,15 +827,17 @@ impl SessionRuntime {
         // a kernel-provisioned app workspace lives under the data dir, but
         // the profile's `research/` and `skills/` hold what the system agent
         // and other apps wrote.
-        let scope_zones: Vec<PathBuf> = if workspace_under_data && bound_memory_namespace.is_none()
-        {
-            DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES
-                .iter()
-                .map(|name| scope_root.join(name))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // A chat gets none either: its folder is its whole filesystem.
+        let fenced = bound_memory_namespace.is_some() || is_chat;
+        let scope_zones: Vec<PathBuf> =
+            if !super::host_scope::active() && workspace_under_data && !fenced {
+                DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES
+                    .iter()
+                    .map(|name| scope_root.join(name))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         // Closure so the skill-zone-rejected fallback can rebuild the
         // identical scope without re-deriving every input.
         let build_scope = || {
@@ -716,6 +849,9 @@ impl SessionRuntime {
                 scope_zones.clone(),
             )
         };
+        if is_chat && permissions.filesystem_scope.is_host() {
+            eyre::bail!("session {session_key} is a chat; it cannot have host file access");
+        }
         let session_scope = if permissions.filesystem_scope.is_host() {
             // Codex round-10 P1: a `danger_full_access` session resolves
             // to `FilesystemScope::Host` — file tools are deliberately
@@ -743,10 +879,14 @@ impl SessionRuntime {
                     // dirs that fail canonicalize (fail-closed) — a raw path
                     // later replaced by a symlink to `/etc` would otherwise be
                     // legitimised as `InSkillDir`.
-                    let skill_dirs = crate::skills_scope::account_skill_read_zones(
-                        &profile.data_dir,
-                        &profile.plugin_dirs,
-                    );
+                    let skill_dirs = if super::host_scope::active() {
+                        Vec::new()
+                    } else {
+                        crate::skills_scope::account_skill_read_zones(
+                            &profile.data_dir,
+                            &profile.plugin_dirs,
+                        )
+                    };
                     let scope = scope.with_skill_read_zones(skill_dirs).unwrap_or_else(|err| {
                         tracing::warn!(
                             profile_id = %profile.profile_id,
@@ -759,7 +899,15 @@ impl SessionRuntime {
                             "scope was buildable above; rebuilding with the same inputs must succeed",
                         )
                     });
-                    Some(Arc::new(scope))
+                    // A chat's tools stay in the folder they were built for,
+                    // even if it is replaced while this runtime lives. No
+                    // other session's file tools reach any profile's chat
+                    // folders, even from a project or home that holds them.
+                    Some(Arc::new(match &chat_root {
+                        Some(root) => scope.with_pinned_workspace(root.clone()),
+                        None => scope
+                            .with_shared_hidden_folders(super::chat_workspace::reserved_folders()),
+                    }))
                 }
                 Err(err) => {
                     // A scope that cannot be built (e.g. a non-absolute hint
@@ -776,15 +924,19 @@ impl SessionRuntime {
                 }
             }
         };
-        // A host-bound app session is always fenced to its workspace: never
-        // fall back to the unscoped legacy resolver.
-        if bound_memory_namespace.is_some() && session_scope.is_none() {
-            eyre::bail!("session {session_key} is host-bound but its workspace scope failed");
+        // A host-bound app session, a host-scoped session or a chat is always
+        // fenced to its workspace: never fall back to the unscoped legacy
+        // resolver.
+        if (fenced || super::host_scope::active()) && session_scope.is_none() {
+            eyre::bail!("session {session_key} is fenced but its workspace scope failed");
         }
-        let session_scope = with_context_read_view(session_scope, &bootstrapped_binding)
-            .wrap_err_with(|| {
+        let session_scope = if super::host_scope::active() {
+            session_scope
+        } else {
+            with_context_read_view(session_scope, &bootstrapped_binding).wrap_err_with(|| {
                 format!("session {session_key}: the read view of its peer's folder")
-            })?;
+            })?
+        };
 
         // The prompt's slash commands (`/router`, `/queue`, …) are handled by
         // bus channels only; serve sessions get the client's own commands
@@ -846,12 +998,21 @@ impl SessionRuntime {
         // (chat.rs parity). Separate git dir under `<data_dir>/snapshots/` —
         // the session's own repo/index is never touched; silently unavailable
         // without a git binary (`SnapshotManager::new` returns None, logs once).
-        if let Some(snapshot_cfg) = profile.snapshots.as_ref().filter(|cfg| cfg.enabled) {
+        // T-0793 (N12 P1): a CHAT never mounts the snapshot manager — its
+        // 0700 folder would otherwise be copied to a `snapshots/<hash>` dir
+        // OUTSIDE the chat-workspaces hidden root at process-umask modes
+        // (0775/0444), surviving `session/delete`. `snapshot/list` for a
+        // chat therefore honestly reports none.
+        if !is_chat && let Some(snapshot_cfg) = profile.snapshots.as_ref().filter(|cfg| cfg.enabled)
+        {
             if let Some(manager) = octos_agent::SnapshotManager::new(
                 profile.data_dir.join("snapshots"),
                 workspace_root.clone(),
                 snapshot_cfg.keep_last,
             ) {
+                // Snapshots and restores never reach a chat folder either.
+                let reserved = super::chat_workspace::reserved_folders();
+                let manager = manager.with_hidden_folders(reserved);
                 agent = agent.with_snapshot_manager(std::sync::Arc::new(manager));
             }
         }
@@ -983,6 +1144,8 @@ impl SessionRuntime {
             memory,
             app_binding: bootstrapped_binding,
             binding_peers_root,
+            chat_root,
+            chat_records_dir,
             client_commands_owner: std::sync::Mutex::new(None),
         }))
     }
@@ -1239,6 +1402,12 @@ pub(crate) fn resolve_sessions_root_from_hint(
 ) -> PathBuf {
     if let Some(root) = &profile.session_store_root {
         return root.clone();
+    }
+    // A chat's transcript stays in the profile store (UPCR-2026-R1EFC56A3).
+    if workspace_hint
+        .is_some_and(|hint| super::chat_workspace::is_in_chat_folder(&profile.data_dir, hint))
+    {
+        return profile.data_dir.clone();
     }
     match (sessions_in_cwd, workspace_hint) {
         (true, Some(hint)) => {
@@ -1530,4 +1699,38 @@ fn validate_workspace_hint(hint: &Path) -> Result<PathBuf> {
     // Return the CANONICAL path (collapses `..`, resolves symlinks) so the
     // caller roots the session scope at a normalized workspace_root.
     Ok(canonical)
+}
+
+#[cfg(test)]
+mod shell_guard_tests {
+    use super::shell_hides_chat_folders;
+    use octos_agent::{
+        EffectivePermissions, PermissionProfile, RuntimeMode, SandboxConfig, SandboxMode,
+    };
+
+    #[test]
+    fn should_guard_the_shell_unless_the_operator_bypassed_the_sandbox() {
+        let danger = EffectivePermissions::for_runtime(
+            PermissionProfile::DangerFullAccess,
+            RuntimeMode::Solo,
+        )
+        .unwrap();
+        let unconfined = danger.apply_to_sandbox(&SandboxConfig::default());
+        assert!(!shell_hides_chat_folders(&danger, &unconfined));
+
+        let workspace = EffectivePermissions::workspace_write();
+        let confined = workspace.apply_to_sandbox(&SandboxConfig::default());
+        assert!(shell_hides_chat_folders(&workspace, &confined));
+        let no_backend = SandboxConfig {
+            mode: SandboxMode::None,
+            ..SandboxConfig::default()
+        };
+        assert!(shell_hides_chat_folders(&workspace, &no_backend));
+
+        let overridden = SandboxConfig {
+            mode: SandboxMode::Docker,
+            ..SandboxConfig::default()
+        };
+        assert!(shell_hides_chat_folders(&danger, &overridden));
+    }
 }

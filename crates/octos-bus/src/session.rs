@@ -160,6 +160,9 @@ fn rewrite_tmp_path(target: &Path) -> PathBuf {
     target.with_extension(format!("jsonl.{pid}-{seq}.tmp"))
 }
 
+#[path = "session_search.rs"]
+pub mod search;
+
 #[path = "session_tail.rs"]
 mod tail;
 
@@ -1000,6 +1003,7 @@ fn append_row_rolling(
     let mut rolled = false;
     let mut base_seq = next_seq;
     let mut manual_title = None;
+    let mut stored_work_mode = None;
     // A fresh file continues whatever segments already exist (none for a new
     // session). A file that rolls names its successor from its OWN meta: the
     // directory may also hold residue of an interrupted rewrite, which must
@@ -1012,6 +1016,9 @@ fn append_row_rolling(
             .as_ref()
             .filter(|meta| meta.title_manual)
             .map(|meta| meta.title.clone());
+        stored_work_mode = previous_meta
+            .as_ref()
+            .and_then(|meta| meta.work_mode.clone());
         let owned = previous_meta
             .map(|meta| meta.sealed_segments)
             .unwrap_or(sealed);
@@ -1073,6 +1080,9 @@ fn append_row_rolling(
             meta.title = title;
             meta.title_manual = true;
         }
+        if meta.work_mode.is_none() {
+            meta.work_mode = stored_work_mode;
+        }
         writeln!(file, "{}", serde_json::to_string(&meta)?)?;
         if rolled {
             file.sync_all()?;
@@ -1119,9 +1129,15 @@ fn rewrite_active_from_window(active: &Path, session: &Session, meta: SessionMet
     };
     // Title mutations update only disk metadata. An actor may still hold the
     // pre-rename title when it sorts/rewrites its transcript after a turn.
-    if let Some(latest) = read_session_meta(active).filter(|meta| meta.title_manual) {
-        meta.title = latest.title;
-        meta.title_manual = true;
+    // The same goes for the work mode, which only the creating open writes.
+    if let Some(latest) = read_session_meta(active) {
+        if latest.title_manual {
+            meta.title = latest.title;
+            meta.title_manual = true;
+        }
+        if meta.work_mode.is_none() {
+            meta.work_mode = latest.work_mode;
+        }
     }
     let mut content = serde_json::to_string(&meta)?;
     content.push('\n');
@@ -1326,6 +1342,10 @@ struct SessionMeta {
     title_manual: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     child_contracts: Vec<ChildSessionContract>,
+    /// See [`Session::work_mode`]. Raw, so a value this build does not know
+    /// survives its rewrites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_mode: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     /// How many sealed segments precede this file (see [`segments_dir`]).
@@ -1356,6 +1376,7 @@ impl SessionMeta {
             title: None,
             title_manual: false,
             child_contracts: Vec::new(),
+            work_mode: None,
             created_at: now,
             updated_at: now,
             sealed_segments: 0,
@@ -1382,6 +1403,9 @@ pub struct Session {
     pub title_manual: bool,
     /// Durable child-session contracts associated with this session.
     pub child_contracts: Vec<ChildSessionContract>,
+    /// Chat / Code mode the session was created in (UPCR-2026-R6982BEFC), as
+    /// stored. Set once, on the record's first write; `None` reads as Code.
+    pub work_mode: Option<String>,
     /// The loaded window of the transcript: every visible message from seq
     /// `base_seq` onward. Equal to the whole history unless the session is
     /// larger than the load budget (see [`session_load_budget_bytes`]).
@@ -1421,6 +1445,7 @@ impl Session {
             title: None,
             title_manual: false,
             child_contracts: vec![],
+            work_mode: None,
             messages: vec![],
             base_seq: 0,
             sealed_segments: 0,
@@ -1687,14 +1712,16 @@ fn is_zero_usize(v: &usize) -> bool {
 }
 
 /// One row of the title/recency session listing:
-/// `(session_key, message_count, title, updated_at)`. `title` and `updated_at`
-/// are `None` for legacy files that pre-date those meta fields (with `updated_at`
-/// falling back to the JSONL mtime when available).
+/// `(session_key, message_count, title, updated_at, last_prompt, work_mode)`.
+/// `title` and `updated_at` are `None` for legacy files that pre-date those meta
+/// fields (with `updated_at` falling back to the JSONL mtime when available);
+/// `work_mode` is the raw stored [`Session::work_mode`].
 pub type SessionTitleMetaRow = (
     String,
     usize,
     Option<String>,
     Option<DateTime<Utc>>,
+    Option<String>,
     Option<String>,
 );
 
@@ -1909,7 +1936,7 @@ impl SessionManager {
     pub fn list_sessions_with_title(&self) -> Vec<(String, usize, Option<String>)> {
         self.list_sessions_inner_with_title(false)
             .into_iter()
-            .map(|(id, count, title, _updated_at, _last_prompt)| (id, count, title))
+            .map(|(id, count, title, ..)| (id, count, title))
             .collect()
     }
 
@@ -1934,7 +1961,7 @@ impl SessionManager {
     pub fn list_top_level_sessions_with_title(&self) -> Vec<(String, usize, Option<String>)> {
         self.list_sessions_inner_with_title(true)
             .into_iter()
-            .map(|(id, count, title, _updated_at, _last_prompt)| (id, count, title))
+            .map(|(id, count, title, ..)| (id, count, title))
             .collect()
     }
 
@@ -1976,8 +2003,18 @@ impl SessionManager {
         // The walk runs through the canonical sessions dir so cache keys are
         // immune to how the data dir was spelled when the manager was opened
         // (same device as `set_scoped_message_commit_observer`).
-        let root =
-            std::fs::canonicalize(sessions_dir).unwrap_or_else(|_| sessions_dir.to_path_buf());
+        // Only a real sessions DIRECTORY is canonicalized for the walk.
+        // A plain-file / dangling / loop `sessions` branch must not be
+        // canonicalized into a redirect: `root.parent()` below derives the
+        // users branch, and following a file link would discover users from
+        // the link TARGET's parent instead of this store (T-0216). For a
+        // non-directory branch the flat read simply fails and users stay at
+        // the store itself.
+        let root = if sessions_dir.is_dir() {
+            std::fs::canonicalize(sessions_dir).unwrap_or_else(|_| sessions_dir.to_path_buf())
+        } else {
+            sessions_dir.to_path_buf()
+        };
         let mut seen = std::collections::HashSet::new();
         let mut result = Vec::new();
         // Rows land in a fresh map that merges into the shared cache when
@@ -2033,9 +2070,9 @@ impl SessionManager {
             if seen.contains(&session_key) {
                 return;
             }
-            let (title, meta_updated_at) = stored_meta
-                .map(|meta| (meta.title, Some(meta.updated_at)))
-                .unwrap_or((None, None));
+            let (title, meta_updated_at, work_mode) = stored_meta
+                .map(|meta| (meta.title, Some(meta.updated_at), meta.work_mode))
+                .unwrap_or((None, None, None));
             // Recency for the `session/list` sort. `SessionMeta.updated_at` is
             // only rewritten on create / rename / summary rewrite — NOT on an
             // ordinary message append — so an active chat's meta timestamp goes
@@ -2056,7 +2093,14 @@ impl SessionManager {
             let last_prompt = last_user_prompt_from_file(path);
             let count = Self::count_lines(path);
             seen.insert(session_key.clone());
-            let row = (session_key, count, title, updated_at, last_prompt);
+            let row = (
+                session_key,
+                count,
+                title,
+                updated_at,
+                last_prompt,
+                work_mode,
+            );
             if let Some((len, modified)) = stat {
                 fresh.insert(
                     path.to_owned(),
@@ -2292,6 +2336,20 @@ impl SessionManager {
     /// both-layout detection, and creation so a canonical writer cannot race us into a
     /// split layout.
     pub async fn ensure_session_record(&mut self, key: &SessionKey) -> Result<()> {
+        self.ensure_session_record_in_mode(key, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::ensure_session_record`] for an open that names a work mode
+    /// (UPCR-2026-R6982BEFC): a record this call creates stores `work_mode`,
+    /// an existing one keeps the mode it was created with. Returns the mode
+    /// the record stores.
+    pub async fn ensure_session_record_in_mode(
+        &mut self,
+        key: &SessionKey,
+        work_mode: Option<&str>,
+    ) -> Result<Option<String>> {
         let lock = persist_lock_for(key);
         let _guard = lock.lock().await;
         if self.session_was_deleted(key).await? {
@@ -2324,13 +2382,21 @@ impl SessionManager {
             }
         }
         if SessionHandle::session_exists(&data_dir, key) {
-            self.get_or_create(key).await;
-            return Ok(());
+            // The record is authoritative: a mirror cached before another
+            // manager created it would not know the mode.
+            let stored = self.stored_work_mode(key);
+            let session = self.get_or_create(key).await;
+            if session.work_mode.is_none() {
+                session.work_mode = stored.clone();
+            }
+            return Ok(stored);
         }
         // An alternate SessionHandle may have deleted the record while this
         // Manager still holds the old mirror. First-open discovery must never
         // rewrite that deleted history back to disk.
-        self.cache.put(key.0.clone(), Session::new(key.clone()));
+        let mut session = Session::new(key.clone());
+        session.work_mode = work_mode.map(str::to_owned);
+        self.cache.put(key.0.clone(), session);
         // SessionHandle's legacy per-user layout does not hash/truncate its
         // components. Preserve the old Manager flat-path support for oversized
         // wire ids instead of making their first session/open fail with
@@ -2351,7 +2417,16 @@ impl SessionManager {
             // not send its Manager writes back into a second flat layout.
             tokio::fs::write(first_open_marker_path(&record_path), b"session/open\n").await?;
         }
-        self.rewrite_unlocked_at(key, record_path).await
+        self.rewrite_unlocked_at(key, record_path).await?;
+        Ok(work_mode.map(str::to_owned))
+    }
+
+    /// The work mode the session's record stores, read from its meta line.
+    fn stored_work_mode(&self, key: &SessionKey) -> Option<String> {
+        [self.per_user_session_path(key), self.session_path(key)]
+            .iter()
+            .filter_map(|path| read_session_meta(path))
+            .find_map(|meta| meta.work_mode)
     }
 
     /// Record the admitted prompt's display metadata without appending the
@@ -2390,6 +2465,32 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Read-only existence preflight for follow-up authorization. Unlike
+    /// `SessionManager::open` and runtime bootstrap, this creates no directory,
+    /// workspace, discovery record, or session. It mirrors `session_known`'s
+    /// legacy-flat and canonical per-user path rules, including long-key names.
+    pub fn session_known_in_data_dir(data_dir: &Path, key: &SessionKey) -> bool {
+        let sessions_dir = data_dir.join("sessions");
+        if session_file_present(&Self::session_path_static(&sessions_dir, key)) {
+            return true;
+        }
+        session_file_present(
+            &data_dir
+                .join("users")
+                .join(encode_path_component(key.base_key()))
+                .join("sessions")
+                .join(format!(
+                    "{}.jsonl",
+                    encode_path_component(key.topic().unwrap_or("default"))
+                )),
+        )
+    }
+
+    /// Read-only tombstone preflight for the same authorization path.
+    pub fn session_was_deleted_in_data_dir(data_dir: &Path, key: &SessionKey) -> Result<bool> {
+        lifecycle::is_deleted(data_dir, key)
+    }
+
     /// Check whether a session is known to this manager. Returns `true`
     /// when the session is either resident in the LRU cache or has a
     /// JSONL file on disk under the configured `sessions_dir`. Does NOT
@@ -2408,25 +2509,7 @@ impl SessionManager {
         if self.cache.contains(&key_str) {
             return true;
         }
-        let flat_path = self.session_path(key);
-        if flat_path.exists() {
-            return true;
-        }
-        // Mirror load_from_disk's per-user fallback (this fn @ ~line 1079).
-        let base_key = key.base_key();
-        let encoded_base = encode_path_component(base_key);
-        let topic = key.topic().unwrap_or("default");
-        let encoded_topic = encode_path_component(topic);
-        let users_dir = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users");
-        let per_user_path = users_dir
-            .join(&encoded_base)
-            .join("sessions")
-            .join(format!("{encoded_topic}.jsonl"));
-        per_user_path.exists()
+        Self::session_known_in_data_dir(&self.data_dir(), key)
     }
 
     /// Add a message to a session and persist it.
@@ -2886,6 +2969,16 @@ impl SessionManager {
         sessions_dir.join(format!("{safe_name}.jsonl"))
     }
 
+    /// Bounded, collision-resistant transcript filename for sidecars that must
+    /// share the exact flat-session storage identity, including long raw keys.
+    pub fn bounded_session_file_name(key: &SessionKey) -> String {
+        Self::session_path_static(Path::new(""), key)
+            .file_name()
+            .expect("session path always has a filename")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     /// Decode a percent-encoded session filename back to the original session key.
     pub fn decode_filename(encoded: &str) -> String {
         let mut bytes = Vec::new();
@@ -2957,170 +3050,14 @@ impl SessionManager {
 
         let key_clone = key.clone();
         tokio::task::spawn_blocking(move || {
-            // Parse a session file into its meta + an un-applied timeline
-            // (messages interleaved with rollback markers). The rollback drop
-            // is DEFERRED — the flat + per-user merge below applies markers
-            // against the COMBINED transcript, so a marker co-located with one
-            // layout still trims turns that live in the other (codex P1: a
-            // mixed flat/per-user layout must not resurrect rolled-back turns).
-            fn parse_session_file(
-                path: &Path,
-                key: &SessionKey,
-                budget: u64,
-            ) -> Option<SessionWindow> {
-                load_session_window(path, key, budget)
-            }
-
-            // Fold a single file's timeline into a `Session` (per-user only or
-            // legacy flat only — the marker application is unambiguous).
-            fn session_from(window: SessionWindow, key: &SessionKey) -> Session {
-                let SessionWindow {
-                    meta,
-                    timeline,
-                    base_seq,
-                    sealed_segments,
-                    loaded_sealed,
-                } = window;
-                Session {
-                    key: key.clone(),
-                    parent_key: meta.parent_key.map(SessionKey),
-                    topic: meta.topic,
-                    summary: meta.summary,
-                    title: meta.title,
-                    title_manual: meta.title_manual,
-                    child_contracts: meta.child_contracts,
-                    messages: fold_session_timeline(timeline),
-                    base_seq,
-                    sealed_segments,
-                    loaded_sealed,
-                    created_at: meta.created_at,
-                    updated_at: meta.updated_at,
-                }
-            }
-
             let flat = session_file_present(&flat_path)
-                .then(|| parse_session_file(&flat_path, &key_clone, budget))
+                .then(|| load_session_window(&flat_path, &key_clone, budget))
                 .flatten();
             let per_user = session_file_present(&per_user_path)
-                .then(|| parse_session_file(&per_user_path, &key_clone, budget))
+                .then(|| load_session_window(&per_user_path, &key_clone, budget))
                 .flatten();
 
-            let merged = match (flat, per_user) {
-                (Some(flat), Some(per_user)) => {
-                    // Segments only ever accrue on the layout being written
-                    // to, so the window bookkeeping comes from whichever side
-                    // has them (the canonical per-user file wins a tie).
-                    let (base_seq, sealed_segments, loaded_sealed) =
-                        if per_user.sealed_segments > 0 || flat.sealed_segments == 0 {
-                            (
-                                per_user.base_seq,
-                                per_user.sealed_segments,
-                                per_user.loaded_sealed,
-                            )
-                        } else {
-                            (flat.base_seq, flat.sealed_segments, flat.loaded_sealed)
-                        };
-                    let (flat_meta, flat_timeline) = (flat.meta, flat.timeline);
-                    let (per_user_meta, per_user_timeline) = (per_user.meta, per_user.timeline);
-                    // Merge the two timelines: dedup messages by fingerprint (a
-                    // message migrated into both layouts appears once), keep
-                    // EVERY rollback marker, then order by timestamp so each
-                    // marker lands after the messages it should trim
-                    // (message-before-marker on an exact tie). Folding the
-                    // combined, ordered timeline applies the drop across BOTH
-                    // files — the fix for the mixed-layout resurrection.
-                    let mut items: Vec<SessionTimelineItem> = Vec::with_capacity(
-                        flat_timeline.len().saturating_add(per_user_timeline.len()),
-                    );
-                    let mut seen: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-
-                    for item in flat_timeline.into_iter().chain(per_user_timeline) {
-                        match item {
-                            SessionTimelineItem::Rollback { .. } => items.push(item),
-                            SessionTimelineItem::Message(message) => {
-                                // The dedup fingerprint must be synthesis-INDEPENDENT: a
-                                // legacy flat row (no persisted `thread_id`) and its
-                                // migrated per-user copy (a `thread_id` synthesized +
-                                // persisted by an earlier migration, possibly a
-                                // migration-added `client_message_id`) are the SAME
-                                // logical message. `thread_id` is only synthesized later
-                                // in `fold_session_timeline`, and neither field is content
-                                // identity, so normalize both to `None` before
-                                // fingerprinting — else the two copies fingerprint
-                                // differently, both survive, and a partial-migration
-                                // (stale flat + per-user) session doubles on reload.
-                                let mut ident = (*message).clone();
-                                ident.thread_id = None;
-                                ident.client_message_id = None;
-                                let Ok(fingerprint) = serde_json::to_string(&ident) else {
-                                    continue;
-                                };
-                                // On a cross-layout dup, keep the RICHER copy: the
-                                // migrated per-user row carries the canonical
-                                // thread_id/client_message_id the legacy flat row lacks,
-                                // so hydrate/thread projections resolve the real IDs on
-                                // reload rather than the flat row's missing/synthesized
-                                // ones (flat is processed first, so without this the
-                                // stale row would win).
-                                let richness = message.thread_id.is_some() as u8
-                                    + message.client_message_id.is_some() as u8;
-                                match seen.get(&fingerprint).copied() {
-                                    None => {
-                                        seen.insert(fingerprint, items.len());
-                                        items.push(SessionTimelineItem::Message(message));
-                                    }
-                                    Some(idx) => {
-                                        let kept = match &items[idx] {
-                                            SessionTimelineItem::Message(existing) => {
-                                                existing.thread_id.is_some() as u8
-                                                    + existing.client_message_id.is_some() as u8
-                                            }
-                                            SessionTimelineItem::Rollback { .. } => u8::MAX,
-                                        };
-                                        if richness > kept {
-                                            items[idx] = SessionTimelineItem::Message(message);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Stable sort: preserves flat-before-per-user order for
-                    // messages sharing a timestamp (matches the prior merge's
-                    // `sort_by_key(|m| m.timestamp)` stability).
-                    items.sort_by_key(|item| match item {
-                        SessionTimelineItem::Message(message) => (message.timestamp, 0u8),
-                        SessionTimelineItem::Rollback { at, .. } => (*at, 1u8),
-                    });
-                    let messages = fold_session_timeline(items);
-
-                    Session {
-                        key: key_clone.clone(),
-                        parent_key: per_user_meta
-                            .parent_key
-                            .or(flat_meta.parent_key)
-                            .map(SessionKey),
-                        topic: per_user_meta.topic.or(flat_meta.topic),
-                        summary: per_user_meta.summary.or(flat_meta.summary),
-                        title: per_user_meta.title.or(flat_meta.title),
-                        title_manual: per_user_meta.title_manual || flat_meta.title_manual,
-                        child_contracts: merge_child_contracts(
-                            flat_meta.child_contracts,
-                            per_user_meta.child_contracts,
-                        ),
-                        messages,
-                        base_seq,
-                        sealed_segments,
-                        loaded_sealed,
-                        created_at: flat_meta.created_at.min(per_user_meta.created_at),
-                        updated_at: flat_meta.updated_at.max(per_user_meta.updated_at),
-                    }
-                }
-                (Some(window), None) | (None, Some(window)) => session_from(window, &key_clone),
-                (None, None) => return None,
-            };
-
+            let merged = Self::merge_session_windows(&key_clone, flat, per_user)?;
             debug!(
                 key = %key_clone,
                 messages = merged.messages.len(),
@@ -3134,6 +3071,157 @@ impl SessionManager {
         .await
         .ok()
         .flatten()
+    }
+
+    // Reopen and read-only search fold the same cross-layout rollback timeline.
+    fn merge_session_windows(
+        key: &SessionKey,
+        flat: Option<SessionWindow>,
+        per_user: Option<SessionWindow>,
+    ) -> Option<Session> {
+        // Fold a single file's timeline into a `Session` (per-user only or
+        // legacy flat only — the marker application is unambiguous).
+        fn session_from(window: SessionWindow, key: &SessionKey) -> Session {
+            let SessionWindow {
+                meta,
+                timeline,
+                base_seq,
+                sealed_segments,
+                loaded_sealed,
+            } = window;
+            Session {
+                key: key.clone(),
+                parent_key: meta.parent_key.map(SessionKey),
+                topic: meta.topic,
+                summary: meta.summary,
+                title: meta.title,
+                title_manual: meta.title_manual,
+                child_contracts: meta.child_contracts,
+                work_mode: meta.work_mode,
+                messages: fold_session_timeline(timeline),
+                base_seq,
+                sealed_segments,
+                loaded_sealed,
+                created_at: meta.created_at,
+                updated_at: meta.updated_at,
+            }
+        }
+
+        Some(match (flat, per_user) {
+            (Some(flat), Some(per_user)) => {
+                // Segments only ever accrue on the layout being written
+                // to, so the window bookkeeping comes from whichever side
+                // has them (the canonical per-user file wins a tie).
+                let (base_seq, sealed_segments, loaded_sealed) =
+                    if per_user.sealed_segments > 0 || flat.sealed_segments == 0 {
+                        (
+                            per_user.base_seq,
+                            per_user.sealed_segments,
+                            per_user.loaded_sealed,
+                        )
+                    } else {
+                        (flat.base_seq, flat.sealed_segments, flat.loaded_sealed)
+                    };
+                let (flat_meta, flat_timeline) = (flat.meta, flat.timeline);
+                let (per_user_meta, per_user_timeline) = (per_user.meta, per_user.timeline);
+                // Merge the two timelines: dedup messages by fingerprint (a
+                // message migrated into both layouts appears once), keep
+                // EVERY rollback marker, then order by timestamp so each
+                // marker lands after the messages it should trim
+                // (message-before-marker on an exact tie). Folding the
+                // combined, ordered timeline applies the drop across BOTH
+                // files — the fix for the mixed-layout resurrection.
+                let mut items: Vec<SessionTimelineItem> =
+                    Vec::with_capacity(flat_timeline.len().saturating_add(per_user_timeline.len()));
+                let mut seen: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+
+                for item in flat_timeline.into_iter().chain(per_user_timeline) {
+                    match item {
+                        SessionTimelineItem::Rollback { .. } => items.push(item),
+                        SessionTimelineItem::Message(message) => {
+                            // The dedup fingerprint must be synthesis-INDEPENDENT: a
+                            // legacy flat row (no persisted `thread_id`) and its
+                            // migrated per-user copy (a `thread_id` synthesized +
+                            // persisted by an earlier migration, possibly a
+                            // migration-added `client_message_id`) are the SAME
+                            // logical message. `thread_id` is only synthesized later
+                            // in `fold_session_timeline`, and neither field is content
+                            // identity, so normalize both to `None` before
+                            // fingerprinting — else the two copies fingerprint
+                            // differently, both survive, and a partial-migration
+                            // (stale flat + per-user) session doubles on reload.
+                            let mut ident = (*message).clone();
+                            ident.thread_id = None;
+                            ident.client_message_id = None;
+                            let Ok(fingerprint) = serde_json::to_string(&ident) else {
+                                continue;
+                            };
+                            // On a cross-layout dup, keep the RICHER copy: the
+                            // migrated per-user row carries the canonical
+                            // thread_id/client_message_id the legacy flat row lacks,
+                            // so hydrate/thread projections resolve the real IDs on
+                            // reload rather than the flat row's missing/synthesized
+                            // ones (flat is processed first, so without this the
+                            // stale row would win).
+                            let richness = message.thread_id.is_some() as u8
+                                + message.client_message_id.is_some() as u8;
+                            match seen.get(&fingerprint).copied() {
+                                None => {
+                                    seen.insert(fingerprint, items.len());
+                                    items.push(SessionTimelineItem::Message(message));
+                                }
+                                Some(idx) => {
+                                    let kept = match &items[idx] {
+                                        SessionTimelineItem::Message(existing) => {
+                                            existing.thread_id.is_some() as u8
+                                                + existing.client_message_id.is_some() as u8
+                                        }
+                                        SessionTimelineItem::Rollback { .. } => u8::MAX,
+                                    };
+                                    if richness > kept {
+                                        items[idx] = SessionTimelineItem::Message(message);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Stable sort: preserves flat-before-per-user order for
+                // messages sharing a timestamp (matches the prior merge's
+                // `sort_by_key(|m| m.timestamp)` stability).
+                items.sort_by_key(|item| match item {
+                    SessionTimelineItem::Message(message) => (message.timestamp, 0u8),
+                    SessionTimelineItem::Rollback { at, .. } => (*at, 1u8),
+                });
+                let messages = fold_session_timeline(items);
+
+                Session {
+                    key: key.clone(),
+                    parent_key: per_user_meta
+                        .parent_key
+                        .or(flat_meta.parent_key)
+                        .map(SessionKey),
+                    topic: per_user_meta.topic.or(flat_meta.topic),
+                    summary: per_user_meta.summary.or(flat_meta.summary),
+                    title: per_user_meta.title.or(flat_meta.title),
+                    title_manual: per_user_meta.title_manual || flat_meta.title_manual,
+                    child_contracts: merge_child_contracts(
+                        flat_meta.child_contracts,
+                        per_user_meta.child_contracts,
+                    ),
+                    work_mode: per_user_meta.work_mode.or(flat_meta.work_mode),
+                    messages,
+                    base_seq,
+                    sealed_segments,
+                    loaded_sealed,
+                    created_at: flat_meta.created_at.min(per_user_meta.created_at),
+                    updated_at: flat_meta.updated_at.max(per_user_meta.updated_at),
+                }
+            }
+            (Some(window), None) | (None, Some(window)) => session_from(window, key),
+            (None, None) => return None,
+        })
     }
 
     /// Append a message to the active JSONL file, sealing it into a segment
@@ -3158,6 +3246,7 @@ impl SessionManager {
         let child_contracts = session_peek
             .map(|session| session.child_contracts.clone())
             .unwrap_or_default();
+        let work_mode = session_peek.and_then(|s| s.work_mode.clone());
         let key_str = key.0.clone();
         let msg_json = serde_json::to_string(message)?;
 
@@ -3180,6 +3269,7 @@ impl SessionManager {
                 title,
                 title_manual,
                 child_contracts,
+                work_mode,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 sealed_segments,
@@ -3237,6 +3327,7 @@ impl SessionManager {
             title: session.title.clone(),
             title_manual: session.title_manual,
             child_contracts: session.child_contracts.clone(),
+            work_mode: session.work_mode.clone(),
             created_at: session.created_at,
             updated_at: session.updated_at,
             // Set by `rewrite_active_from_window` from the session's window.
@@ -3283,6 +3374,8 @@ impl SessionManager {
     ) -> Result<SessionKey> {
         let parent = self.get_or_create(parent_key).await;
         let messages: Vec<Message> = parent.get_history(copy_messages).to_vec();
+        // A fork of a chat is a chat.
+        let work_mode = parent.work_mode.clone();
         // Shared derivation rule (SessionKey::fork_child): profile +
         // channel preserved, raw SPA parents yield raw children.
         let new_key = parent_key.fork_child(new_chat_id);
@@ -3296,6 +3389,7 @@ impl SessionManager {
             title: None,
             title_manual: false,
             child_contracts: vec![],
+            work_mode,
             messages,
             base_seq: 0,
             sealed_segments: 0,
@@ -3322,8 +3416,28 @@ impl SessionManager {
         Ok(new_key)
     }
 
-    /// Clear a session's chat history (both in-memory and on disk).
-    ///
+    /// Reset a session's chat history (`/clear`, `/reset`): the history goes,
+    /// the session stays. A session created in a work mode is left as an
+    /// empty record in that mode, so a chat stays a chat across a restart.
+    pub async fn clear(&mut self, key: &SessionKey) -> Result<()> {
+        let work_mode = self
+            .stored_work_mode(key)
+            .or_else(|| self.cache.peek(&key.0)?.work_mode.clone());
+        self.remove_transcript(key).await?;
+        if let Some(work_mode) = work_mode {
+            self.ensure_session_record_in_mode(key, Some(&work_mode))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Delete a session's chat history and its record (`/delete`, purge):
+    /// unlike [`Self::clear`], nothing is left behind to list or reopen.
+    pub async fn delete(&mut self, key: &SessionKey) -> Result<()> {
+        let _construction = crate::construction_fence::begin_session_deletion(key).await;
+        self.remove_transcript(key).await
+    }
+
     /// Removes session data from:
     /// 1. In-memory LRU cache
     /// 2. Flat layout JSONL (`sessions/{encoded_key}.jsonl`)
@@ -3331,7 +3445,7 @@ impl SessionManager {
     ///
     /// Does NOT remove the user workspace directory — workspace data (slides,
     /// git repos, artifacts) has a separate lifecycle from chat history.
-    pub async fn clear(&mut self, key: &SessionKey) -> Result<()> {
+    async fn remove_transcript(&mut self, key: &SessionKey) -> Result<()> {
         // 1. Flat layout JSONL
         let flat_path = self.session_path(key);
         // Keep the active transcript and cache available for retry if segment
@@ -3748,6 +3862,7 @@ impl SessionManager {
                 title: None,
                 title_manual: false,
                 child_contracts: vec![],
+                work_mode: None,
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 sealed_segments: 0,
@@ -4732,6 +4847,7 @@ impl SessionHandle {
             title: self.session.title.clone(),
             title_manual: self.session.title_manual,
             child_contracts: self.session.child_contracts.clone(),
+            work_mode: self.session.work_mode.clone(),
             created_at: self.session.created_at,
             updated_at: self.session.updated_at,
             // Set by `rewrite_active_from_window` from the session's window.
@@ -4767,12 +4883,17 @@ impl SessionHandle {
         self.session_path().with_extension("tasks.jsonl")
     }
 
-    /// Clear the session (in-memory and on disk).
+    /// Clear the session (in-memory and on disk). A session created in a
+    /// work mode is rewritten as an empty record in that mode before this
+    /// returns, so a restart still finds a chat.
     pub async fn clear(&mut self) -> Result<()> {
         let path = self.session_path();
         let key = self.session.key.clone();
         let root = self.observer_root.clone();
         let epoch = self.epoch.clone();
+        let mut cleared = Session::new(key.clone());
+        cleared.work_mode = self.session.work_mode.clone();
+        let record = cleared.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let lifecycle = lifecycle::Guard::acquire(&root, &key)?;
             lifecycle.check_live(&epoch)?;
@@ -4783,14 +4904,19 @@ impl SessionHandle {
                 Err(e) => return Err(e.into()),
             }
             match std::fs::remove_file(first_open_marker_path(&path)) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.into()),
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
+            if record.work_mode.is_some() {
+                std::fs::write(first_open_marker_path(&path), b"session/open\n")?;
+                Self::rewrite_blocking(&path, &record)?;
+            }
+            Ok(())
         })
         .await
         .wrap_err("join session reset")??;
-        self.session = Session::new(self.session.key.clone());
+        self.session = cleared;
         Ok(())
     }
 
@@ -4827,6 +4953,7 @@ impl SessionHandle {
             title: session.title.clone(),
             title_manual: session.title_manual,
             child_contracts: session.child_contracts.clone(),
+            work_mode: session.work_mode.clone(),
             created_at: session.created_at,
             updated_at: session.updated_at,
             sealed_segments: 0,
@@ -4850,6 +4977,7 @@ impl SessionHandle {
         let title = self.session.title.clone();
         let title_manual = self.session.title_manual;
         let child_contracts = self.session.child_contracts.clone();
+        let work_mode = self.session.work_mode.clone();
         let key_str = self.session.key.0.clone();
         let msg_json = serde_json::to_string(message)?;
 
@@ -4869,6 +4997,7 @@ impl SessionHandle {
                 title,
                 title_manual,
                 child_contracts,
+                work_mode,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 sealed_segments,
@@ -4910,6 +5039,7 @@ impl SessionHandle {
             title: meta.title,
             title_manual: meta.title_manual,
             child_contracts: meta.child_contracts,
+            work_mode: meta.work_mode,
             messages,
             base_seq,
             sealed_segments,

@@ -15,6 +15,29 @@ fn read_segment_for_update(path: &Path, active: bool) -> Result<Option<SegmentFi
             });
         }
     };
+    let (meta, timeline, suffix) = parse_strict_segment(&text, path, active)?;
+    let mut bytes = text.len() as u64;
+    if let Some(suffix) = suffix {
+        use std::io::Write;
+        // Validation above used one snapshot. Append only the repair receipt;
+        // all callers hold the session's persistence/lifecycle lock.
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        file.write_all(suffix.as_bytes())?;
+        file.sync_all()?;
+        bytes += suffix.len() as u64;
+    }
+    Ok(Some(SegmentFile {
+        meta,
+        timeline,
+        bytes,
+    }))
+}
+
+pub(super) fn parse_strict_segment(
+    text: &str,
+    path: &Path,
+    active: bool,
+) -> Result<(SessionMeta, Vec<SessionTimelineItem>, Option<String>)> {
     let mut lines = text.lines();
     let header = lines
         .next()
@@ -58,21 +81,7 @@ fn read_segment_for_update(path: &Path, active: bool) -> Result<Option<SegmentFi
         }
         offset += raw.len();
     }
-    let mut bytes = text.len() as u64;
-    if let Some(suffix) = suffix {
-        use std::io::Write;
-        // Validation above used one snapshot. Append only the repair receipt;
-        // all callers hold the session's persistence/lifecycle lock.
-        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-        file.write_all(suffix.as_bytes())?;
-        file.sync_all()?;
-        bytes += suffix.len() as u64;
-    }
-    Ok(Some(SegmentFile {
-        meta,
-        timeline,
-        bytes,
-    }))
+    Ok((meta, timeline, suffix))
 }
 
 fn load_for_update(active: &Path, key: &SessionKey, budget: u64) -> Result<Option<Session>> {
@@ -190,6 +199,7 @@ fn load_for_update(active: &Path, key: &SessionKey, budget: u64) -> Result<Optio
         title: meta.title,
         title_manual: meta.title_manual,
         child_contracts: meta.child_contracts,
+        work_mode: meta.work_mode,
         messages,
         base_seq,
         sealed_segments: sealed_total,

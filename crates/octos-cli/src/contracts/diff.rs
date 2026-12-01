@@ -950,9 +950,20 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
     let mut current_hunk: Option<DiffPreviewHunk> = None;
     let mut old_line = 0_u32;
     let mut new_line = 0_u32;
+    let mut old_remaining = 0_u32;
+    let mut new_remaining = 0_u32;
 
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
+        // Inside a hunk, consume content strictly by the declared old/new
+        // counts: a `--` or `++` line is real content (SQL/Lua/Haskell
+        // comments), never a file header. Only when the hunk's declared
+        // lines are exhausted may a new file header be recognized (T-0277).
+        if current_hunk.is_some() && old_remaining == 0 && new_remaining == 0 {
+            push_hunk(&mut current, &mut current_hunk);
+        }
+        if current_hunk.is_none()
+            && let Some(rest) = line.strip_prefix("diff --git ")
+        {
             let Some((old_path, new_path)) = parse_diff_git_paths(rest) else {
                 tracing::warn!("Unparseable diff file header; showing mutation path without hunks");
                 return None;
@@ -984,24 +995,30 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
         } else if let Some(path) = line.strip_prefix("rename to ") {
             file.path = path.to_string();
             file.status = DiffPreviewFileStatus::Renamed;
-        } else if line.starts_with("@@ ") {
+        } else if current_hunk.is_none() && line.starts_with("@@ ") {
             push_hunk(&mut current, &mut current_hunk);
-            let (old_start, new_start) = parse_hunk_starts(line).unwrap_or((1, 1));
+            let (old_start, new_start, old_count, new_count) =
+                parse_hunk_header(line).unwrap_or((1, 1, 1, 1));
             old_line = old_start;
             new_line = new_start;
+            old_remaining = old_count;
+            new_remaining = new_count;
             current_hunk = Some(DiffPreviewHunk {
                 header: line.to_string(),
                 lines: Vec::new(),
             });
-        } else if let Some(hunk) = current_hunk.as_mut() {
-            if line.starts_with("--- ") || line.starts_with("+++ ") {
-                continue;
+            if old_remaining == 0 && new_remaining == 0 {
+                push_hunk(&mut current, &mut current_hunk);
             }
+        } else if let Some(hunk) = current_hunk.as_mut() {
             let Some(first) = line.chars().next() else {
                 continue;
             };
             match first {
                 '+' => {
+                    if new_remaining == 0 {
+                        continue;
+                    }
                     hunk.lines.push(DiffPreviewLine {
                         kind: DiffPreviewLineKind::Added,
                         content: line[1..].to_string(),
@@ -1009,8 +1026,12 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
                         new_line: Some(new_line),
                     });
                     new_line += 1;
+                    new_remaining -= 1;
                 }
                 '-' => {
+                    if old_remaining == 0 {
+                        continue;
+                    }
                     hunk.lines.push(DiffPreviewLine {
                         kind: DiffPreviewLineKind::Removed,
                         content: line[1..].to_string(),
@@ -1018,8 +1039,12 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
                         new_line: None,
                     });
                     old_line += 1;
+                    old_remaining -= 1;
                 }
                 ' ' => {
+                    if old_remaining == 0 || new_remaining == 0 {
+                        continue;
+                    }
                     hunk.lines.push(DiffPreviewLine {
                         kind: DiffPreviewLineKind::Context,
                         content: line[1..].to_string(),
@@ -1028,6 +1053,8 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
                     });
                     old_line += 1;
                     new_line += 1;
+                    old_remaining -= 1;
+                    new_remaining -= 1;
                 }
                 _ => {}
             }
@@ -1042,23 +1069,53 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
 }
 
 fn parse_diff_git_paths(rest: &str) -> Option<(String, String)> {
-    let (old_path, rest) = if rest.starts_with('"') {
-        let (path, rest) = parse_git_quoted_path(rest)?;
-        (path, rest.strip_prefix(' ')?)
-    } else {
-        let (path, rest) = rest.split_once(' ')?;
-        (path.to_owned(), rest)
-    };
-    let new_path = if rest.starts_with('"') {
-        let (path, tail) = parse_git_quoted_path(rest)?;
+    if rest.starts_with('"') {
+        let (old_path, rest) = parse_git_quoted_path(rest)?;
+        let rest = rest.strip_prefix(' ')?;
+        let new_path = if rest.starts_with('"') {
+            let (path, tail) = parse_git_quoted_path(rest)?;
+            if !tail.is_empty() {
+                return None;
+            }
+            path
+        } else {
+            rest.to_owned()
+        };
+        return Some((strip_diff_prefix(&old_path), strip_diff_prefix(&new_path)));
+    }
+
+    // Mixed form: an unquoted a/ side (which cannot contain spaces) followed
+    // by a C-quoted b/ side. The unquoted split_once below would otherwise
+    // chop the quoted path at its first space (T-0249).
+    if let Some((old_path, quoted_new)) = rest.split_once(' ')
+        && quoted_new.starts_with('"')
+        && old_path.starts_with("a/")
+    {
+        let (new_path, tail) = parse_git_quoted_path(quoted_new)?;
         if !tail.is_empty() {
             return None;
         }
-        path
-    } else {
-        rest.to_owned()
-    };
-    Some((strip_diff_prefix(&old_path), strip_diff_prefix(&new_path)))
+        return Some((strip_diff_prefix(old_path), strip_diff_prefix(&new_path)));
+    }
+
+    // Git leaves ordinary spaces unquoted in this header. For the normal
+    // non-rename case, select the a/ + b/ split whose two paths are identical;
+    // this remains unambiguous even when the path itself contains " b/".
+    // Rename headers are corrected by their mandatory rename from/to lines.
+    let mut fallback = None;
+    for (index, _) in rest.match_indices(" b/") {
+        let old_path = &rest[..index];
+        let new_path = &rest[index + 1..];
+        if !old_path.starts_with("a/") {
+            continue;
+        }
+        let pair = (strip_diff_prefix(old_path), strip_diff_prefix(new_path));
+        if pair.0 == pair.1 {
+            return Some(pair);
+        }
+        fallback.get_or_insert(pair);
+    }
+    fallback
 }
 
 /// Decode Git's C-style path quoting, including octal UTF-8 bytes. JSON string
@@ -1117,16 +1174,24 @@ fn strip_diff_prefix(path: &str) -> String {
         .to_string()
 }
 
-fn parse_hunk_starts(header: &str) -> Option<(u32, u32)> {
+fn parse_hunk_header(header: &str) -> Option<(u32, u32, u32, u32)> {
     let mut parts = header.split_whitespace();
     parts.next()?;
     let old = parts.next()?.trim_start_matches('-');
     let new = parts.next()?.trim_start_matches('+');
-    Some((parse_range_start(old)?, parse_range_start(new)?))
+    let (old_start, old_count) = parse_range(old)?;
+    let (new_start, new_count) = parse_range(new)?;
+    Some((old_start, new_start, old_count, new_count))
 }
 
-fn parse_range_start(range: &str) -> Option<u32> {
-    range.split(',').next()?.parse().ok()
+fn parse_range(range: &str) -> Option<(u32, u32)> {
+    let mut parts = range.splitn(2, ',');
+    let start = parts.next()?.parse().ok()?;
+    let count = match parts.next() {
+        Some(c) => c.parse().ok()?,
+        None => 1,
+    };
+    Some((start, count))
 }
 
 fn push_hunk(file: &mut Option<DiffPreviewFile>, hunk: &mut Option<DiffPreviewHunk>) {
@@ -1147,4 +1212,190 @@ fn diff_preview_not_found_error(params: &DiffPreviewGetParams) -> RpcError {
         "preview_id": params.preview_id,
         "legacy_kind": "diff_preview_not_found",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hunk_content_lines_starting_with_dashes_and_pluses_are_not_file_headers() {
+        let diff = "diff --git a/f.sql b/f.sql
+--- a/f.sql
++++ b/f.sql
+@@ -1,2 +1,2 @@
+-- drop me
+++ new inc
+ context
+";
+        let files = parse_unified_diff_preview_files(diff).expect("parsed");
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.path, "f.sql");
+        let hunk = &file.hunks[0];
+        assert_eq!(hunk.lines.len(), 3, "no content line is swallowed");
+        assert_eq!(hunk.lines[0].content, "- drop me");
+        assert_eq!(hunk.lines[0].kind, DiffPreviewLineKind::Removed);
+        assert_eq!(hunk.lines[0].old_line, Some(1));
+        assert_eq!(hunk.lines[1].content, "+ new inc");
+        assert_eq!(hunk.lines[1].kind, DiffPreviewLineKind::Added);
+        assert_eq!(hunk.lines[1].new_line, Some(1));
+        assert_eq!(hunk.lines[2].content, "context");
+        assert_eq!(hunk.lines[2].old_line, Some(2));
+        assert_eq!(hunk.lines[2].new_line, Some(2));
+    }
+
+    #[test]
+    fn consecutive_special_lines_and_multi_file_do_not_cross_hunks() {
+        let diff = "diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,3 @@
+-- one
+-- two
+++ new one
+++ new two
+ ctx
+
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -1 +1 @@
+-- drop
+++ keep
+";
+        let files = parse_unified_diff_preview_files(diff).expect("parsed");
+        assert_eq!(files.len(), 2, "real next file header is not swallowed");
+        assert_eq!(files[0].path, "a.txt");
+        assert_eq!(files[0].hunks[0].lines.len(), 5);
+        assert_eq!(files[1].path, "b.txt");
+        assert_eq!(files[1].hunks[0].lines.len(), 2);
+        assert_eq!(files[1].hunks[0].lines[0].content, "- drop");
+        assert_eq!(files[1].hunks[0].lines[1].content, "+ keep");
+    }
+
+    #[test]
+    fn empty_hunk_is_kept_without_lines() {
+        let diff = "diff --git a/e.txt b/e.txt
+--- a/e.txt
++++ b/e.txt
+@@ -0,0 +1,0 @@
+";
+        let files = parse_unified_diff_preview_files(diff).expect("parsed");
+        assert_eq!(files.len(), 1);
+        assert!(files[0].hunks[0].lines.is_empty());
+    }
+
+    fn assert_paths(header: &str, old_expected: &str, new_expected: &str) {
+        let (old, new) = parse_diff_git_paths(header).expect(header);
+        assert_eq!(old, old_expected);
+        assert_eq!(new, new_expected);
+    }
+
+    #[test]
+    fn git_diff_paths_preserve_spaces_renames_and_quoted_utf8() {
+        // Ordinary spaces in the path must not split at the first space.
+        assert_paths(
+            "a/My Project/tracked a.txt b/My Project/tracked a.txt",
+            "My Project/tracked a.txt",
+            "My Project/tracked a.txt",
+        );
+        // Path containing the literal " b/" separator substring.
+        assert_paths(
+            "a/dir b/file.txt b/dir b/file.txt",
+            "dir b/file.txt",
+            "dir b/file.txt",
+        );
+        // Rename header paths are corrected by rename from/to lines.
+        assert_paths(
+            "a/old name.txt b/new name.txt",
+            "old name.txt",
+            "new name.txt",
+        );
+    }
+
+    #[test]
+    fn diff_git_paths_decode_quoted_paths_before_stripping_prefixes() {
+        assert_paths(
+            r#""a/quoted path.txt" "b/quoted path.txt""#,
+            "quoted path.txt",
+            "quoted path.txt",
+        );
+        // Mixed unquoted a/ + quoted b/.
+        assert_paths(r#"a/plain.txt "b/plain.txt""#, "plain.txt", "plain.txt");
+    }
+
+    #[test]
+    fn diff_git_paths_reject_malformed_quoted_headers() {
+        assert!(parse_diff_git_paths(r#""a/x.txt" "b/x.txt" extra"#).is_none());
+        assert!(parse_diff_git_paths(r#""a/x.txt"#).is_none());
+    }
+
+    #[test]
+    fn real_git_preview_preserves_tracked_untracked_and_rename_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::create_dir_all(repo.join("My Project")).unwrap();
+        std::fs::write(repo.join("My Project/tracked a.txt"), "old\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        std::fs::write(repo.join("My Project/tracked a.txt"), "new\n").unwrap();
+        let diff = git(&["diff", "HEAD"]);
+        let files = parse_unified_diff_preview_files(&diff).expect("parsed");
+        let file = files
+            .iter()
+            .find(|f| f.path == "My Project/tracked a.txt")
+            .expect("space path preserved");
+        assert_eq!(file.old_path.as_deref(), Some("My Project/tracked a.txt"));
+
+        // Untracked file with spaces (diff against /dev/null).
+        std::fs::write(
+            repo.join("My Project/new file.txt"),
+            "added
+",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "two"]);
+        std::fs::write(
+            repo.join("My Project/untracked a.txt"),
+            "u
+",
+        )
+        .unwrap();
+        let diff = git(&["diff", "HEAD"]);
+        let files = parse_unified_diff_preview_files(&diff).expect("parsed");
+        assert!(files.iter().all(|f| !f.path.is_empty()));
+
+        // Rename with spaces.
+        git(&[
+            "mv",
+            "My Project/new file.txt",
+            "My Project/renamed file.txt",
+        ]);
+        let diff = git(&["diff", "--cached", "-M", "HEAD"]);
+        let files = parse_unified_diff_preview_files(&diff).expect("parsed");
+        let renamed = files
+            .iter()
+            .find(|f| f.path == "My Project/renamed file.txt")
+            .expect("rename path preserved");
+        assert_eq!(renamed.old_path.as_deref(), Some("My Project/new file.txt"));
+    }
 }

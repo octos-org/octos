@@ -53,6 +53,67 @@ class SelectCiScopeTests(unittest.TestCase):
             return {"error": result.stderr, "returncode": result.returncode}
         return json.loads(self.out.read_text())
 
+    def test_pr_macos_gate_skips_platform_neutral_full_ci_paths(self) -> None:
+        # T-0808: doctor.rs and session_actor.rs still force the full Linux
+        # matrix, but on a PR they no longer occupy hosted macOS.
+        for path in ("crates/octos-cli/src/commands/doctor.rs", "crates/octos-cli/src/session_actor.rs"):
+            with self.subTest(path=path):
+                selected = self.select(path)
+                self.assertTrue(selected["full_ci"], f"{path} must stay full-ci")
+                self.assertFalse(selected["macos_relevant"], f"{path} must skip macOS on PR")
+
+    def test_pr_macos_gate_keeps_sandbox_permission_and_cfg_paths(self) -> None:
+        for path in (
+            "crates/octos-cli/src/runtime/chat_workspace.rs",
+            "crates/octos-agent/src/sandbox/docker.rs",
+            "crates/octos-core/src/session_scope.rs",
+            "crates/octos-sandbox/src/main.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain",
+            ".github/workflows/ci.yml",
+            # Platform cfg content outside any trigger directory: the content
+            # scan, not a path rule, must flag this for macOS.
+            "crates/octos-llm/src/vision.rs",
+            # `cfg(all(unix, not(target_os = "linux")))`: macOS-only code
+            # that never names macOS.
+            "crates/octos-cli/src/commands/serve.rs",
+        ):
+            with self.subTest(path=path):
+                selected = self.select(path)
+                self.assertTrue(selected["macos_relevant"], f"{path} must keep macOS on PR")
+
+    def test_pr_macos_gate_fails_closed_on_unknown_asset(self) -> None:
+        selected = self.select("weird-root-asset.xyz")
+        self.assertTrue(selected["full_ci"])
+        self.assertTrue(selected["macos_relevant"])
+
+    def test_pr_macos_gate_fails_closed_on_deleted_rust(self) -> None:
+        # A deleted file cannot be scanned for macOS cfg content.
+        path = "crates/octos-cli/src/commands/doctor.rs"
+        self.assertTrue(self.select(path, deleted=(path,))["macos_relevant"])
+
+    def test_pr_macos_gate_skips_docs_web_and_plain_rust(self) -> None:
+        for path in ("docs/ARCHITECTURE.md", "dashboard/src/App.tsx", "crates/octos-cli/src/commands/chat.rs"):
+            with self.subTest(path=path):
+                selected = self.select(path)
+                self.assertFalse(selected["macos_relevant"], f"{path} must skip macOS on PR")
+
+    def test_full_ci_override_keeps_macos(self) -> None:
+        selected = self.select("docs/ARCHITECTURE.md", force_full=True)
+        self.assertTrue(selected["macos_relevant"])
+
+    def test_macos_relevance_only_mode_needs_no_inventory(self) -> None:
+        command = ["python3", str(SCRIPT), "--repo", str(REPO), "--macos-relevance-only",
+                   "--files", "crates/octos-cli/src/commands/doctor.rs", "--out", str(self.out)]
+        result = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(self.out.read_text())["macos_relevant"])
+        command[-3] = "crates/octos-agent/src/sandbox/docker.rs"
+        result = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(self.out.read_text())["macos_relevant"])
+
     def test_docs_only(self) -> None:
         selected = self.select("docs/ARCHITECTURE.md", "README.md")
         self.assertEqual(selected["mode"], "docs")
@@ -249,6 +310,20 @@ class SelectCiScopeTests(unittest.TestCase):
         self.assertIn(
             ["test", "-p", "octos-cli", "--features", "api", "--bin", "octos", "tests"],
             self.commands(selected, "windows_cli_lib_commands"),
+        )
+
+    def test_binary_only_source_module_uses_its_explicit_main_binary(self) -> None:
+        root = self.fixture("binary-only-source-module", {
+            "crates/weather/Cargo.toml":
+                '[[bin]]\nname = "weather-main"\npath = "src/main.rs"\n',
+            "crates/weather/src/main.rs": "mod research;\n",
+            "crates/weather/src/research.rs":
+                "#[cfg(test)]\nmod tests {\n    #[test]\n    fn keeps_module_coverage() {}\n}\n",
+        })
+        selected = self.select("crates/weather/src/research.rs", repo=root)
+        self.assertIn(
+            ["test", "-p", "weather", "--bin", "weather-main", "research::tests"],
+            self.commands(selected, "windows_workspace_commands"),
         )
 
     def test_changed_bus_feature_modules_enable_their_test_cfg(self) -> None:

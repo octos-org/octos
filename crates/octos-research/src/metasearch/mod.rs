@@ -83,14 +83,16 @@ pub const ALLOW_OVERRIDE_ENV: &str = "OCTOS_METASEARCH_ALLOW_OVERRIDE";
 /// Default [`SearchRequest::straggler_grace`].
 pub const DEFAULT_STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 
-/// Whether the metasearch is enabled (default on).
+/// Whether the metasearch is enabled (default on; always off where the
+/// sandbox cannot run scripts, see [`sandbox::SCRIPTS_SUPPORTED`]).
 pub fn enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
-    !lookup(METASEARCH_ENV).is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
+    sandbox::SCRIPTS_SUPPORTED
+        && !lookup(METASEARCH_ENV).is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
 }
 
 /// Host configuration.
@@ -1344,5 +1346,5 @@ fn normalize_item(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
 mod tests;

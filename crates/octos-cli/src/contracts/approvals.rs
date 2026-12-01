@@ -33,8 +33,8 @@ struct ApprovalEntry {
     external: bool,
 }
 
-#[derive(Debug)]
-enum ApprovalEntryState {
+#[derive(Clone, Debug)]
+pub(crate) enum ApprovalEntryState {
     Pending,
     Responded {
         decision: ApprovalDecision,
@@ -308,6 +308,7 @@ impl PendingApprovalStore {
         event
     }
 
+    #[cfg(any(test, feature = "transport-test-fixtures"))]
     pub(crate) fn request_runtime(
         &self,
         event: ApprovalRequestedEvent,
@@ -317,6 +318,7 @@ impl PendingApprovalStore {
 
     /// [`Self::request_runtime`], recording the connection that owns the
     /// approval (see [`Self::pending_owner`]).
+    #[cfg(any(test, feature = "transport-test-fixtures"))]
     pub(crate) fn request_runtime_owned(
         &self,
         event: ApprovalRequestedEvent,
@@ -353,6 +355,24 @@ impl PendingApprovalStore {
             },
         );
         rx
+    }
+
+    /// State visible to the external connection that owns this exact turn's approval.
+    #[cfg(feature = "api")]
+    pub(crate) fn external_state(
+        &self,
+        session: &SessionKey,
+        turn: &TurnId,
+        id: &ApprovalId,
+        owner: u64,
+    ) -> Option<ApprovalEntryState> {
+        let entries = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let entry = entries.get(id)?;
+        (entry.external
+            && entry.owner_connection == Some(owner)
+            && entry.session_id == *session
+            && entry.request.as_ref()?.turn_id == *turn)
+            .then(|| entry.state.clone())
     }
 
     /// The owning connection of a PENDING approval of `session_id`: `None`

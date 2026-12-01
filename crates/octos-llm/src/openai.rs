@@ -48,10 +48,10 @@ pub struct ModelHints {
     #[serde(default)]
     pub lacks_video: bool,
 
-    /// Keep the latest complete image group through subsequent text tool calls.
-    /// Enabled by default; false explicitly selects current-batch-only images.
-    /// See tool_media::retained_images. Pixels are never resized by this
-    /// policy; video keeps its current-batch-only behavior.
+    /// Keep images from earlier tool batches in later requests, each on the row
+    /// that first showed it (see tool_media). Enabled by default; false
+    /// explicitly selects current-batch-only images. Pixels are never resized
+    /// by this policy; video keeps its current-batch-only behavior.
     #[serde(default = "default_true")]
     pub retain_tool_images: bool,
 
@@ -612,7 +612,15 @@ impl OpenAIProvider {
                 == ReasoningStyle::EffortAndThinkingToggle
                 && !tools.is_empty();
             let reasoning = if role == "assistant" && deepseek_tool_continuation {
-                m.reasoning_content.as_deref()
+                // DeepSeek checks that the field is PRESENT on every assistant
+                // row of a tool-enabled thinking request and answers HTTP 400
+                // "The `reasoning_content` in the thinking mode must be passed
+                // back to the API" when any row lacks it, e.g. a step the
+                // model answered without thinking, whose empty reasoning was
+                // not retained in history. An empty string satisfies the check
+                // (verified against api.deepseek.com, 2026-11-22), so a
+                // missing value is sent as "" rather than invented reasoning.
+                Some(m.reasoning_content.as_deref().unwrap_or(""))
             } else if role == "assistant" && needs_reasoning_stub {
                 match m.reasoning_content.as_deref() {
                     Some(r) if !r.is_empty() => Some(r),
@@ -960,6 +968,7 @@ impl LlmProvider for OpenAIProvider {
         if (status == 400 || status == 422) && request_has_user_media(messages, &self.hints) {
             let body = response.text().await.unwrap_or_default();
             let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
+            let keeps_images = must_keep_its_images(messages, &self.hints, &body);
             let retry = if !fail_fast
                 && request_has_user_videos(messages, &self.hints)
                 && is_video_modality_error(&body)
@@ -972,6 +981,7 @@ impl LlmProvider for OpenAIProvider {
                 );
                 Some(self.build_request_stripping(messages, tools, config, false, true))
             } else if !fail_fast
+                && !keeps_images
                 && request_has_user_images(messages, &self.hints)
                 && is_image_modality_error(&body)
             {
@@ -980,6 +990,7 @@ impl LlmProvider for OpenAIProvider {
                     model = %self.model,
                     "endpoint rejected image content (400); retrying text-only"
                 );
+                note_dropped_input_images(messages);
                 Some(self.build_request(messages, tools, config, true))
             } else {
                 None
@@ -990,7 +1001,7 @@ impl LlmProvider for OpenAIProvider {
                     response = self.post_chat(&retry).await?;
                 }
                 None => {
-                    let body = crate::provider::truncate_error_body(&body);
+                    let body = unretried_body(keeps_images, &body);
                     return Err(crate::error::LlmError::from_status_with_label(
                         status,
                         &body,
@@ -1160,6 +1171,7 @@ impl LlmProvider for OpenAIProvider {
         if (status == 400 || status == 422) && request_has_user_media(messages, &self.hints) {
             let text = response.text().await.unwrap_or_default();
             let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
+            let keeps_images = must_keep_its_images(messages, &self.hints, &text);
             let retry = if !fail_fast
                 && request_has_user_videos(messages, &self.hints)
                 && is_video_modality_error(&text)
@@ -1172,6 +1184,7 @@ impl LlmProvider for OpenAIProvider {
                 );
                 Some(self.build_request_stripping(messages, tools, config, false, true))
             } else if !fail_fast
+                && !keeps_images
                 && request_has_user_images(messages, &self.hints)
                 && is_image_modality_error(&text)
             {
@@ -1180,6 +1193,7 @@ impl LlmProvider for OpenAIProvider {
                     model = %self.model,
                     "endpoint rejected image content (400); retrying text-only (stream)"
                 );
+                note_dropped_input_images(messages);
                 Some(self.build_request(messages, tools, config, true))
             } else {
                 None
@@ -1188,7 +1202,7 @@ impl LlmProvider for OpenAIProvider {
                 self.trace_prompt_cache_input(&retry, config);
                 response = self.post_chat_stream(&retry).await?;
             } else {
-                let body = crate::provider::truncate_error_body(&text);
+                let body = unretried_body(keeps_images, &text);
                 return Err(crate::error::LlmError::from_status_with_label(
                     400,
                     &body,
@@ -1219,6 +1233,10 @@ impl LlmProvider for OpenAIProvider {
             sse_stream.flat_map(|event| futures::stream::iter(parse_openai_sse_events(&event)));
 
         Ok(Box::pin(event_stream))
+    }
+
+    fn accepts_image_input(&self) -> bool {
+        !self.hints.lacks_vision
     }
 
     fn model_id(&self) -> &str {
@@ -1381,6 +1399,61 @@ fn is_image_modality_error(body: &str) -> bool {
         || (b.contains("image_url") && b.contains("not support"))
 }
 
+/// Whether an endpoint's refusal of image parts leaves this request nothing
+/// to fall back to: it is the request that brings the model an image its
+/// task requires ([`vision::is_required_input_snapshot`]) — no reply follows
+/// the message that carries it. Sent again text-only, the model would do the
+/// task without that image while the task's report calls it delivered, so
+/// the request fails with the refusal instead.
+///
+/// A required image further back, in a message the model has already
+/// answered, does not hold a later request to an endpoint that takes images:
+/// that request falls back like any other, and says in the message's own
+/// text that the image is not in it ([`vision::INPUT_IMAGE_WITHHELD`]).
+fn must_keep_its_images(messages: &[Message], hints: &ModelHints, body: &str) -> bool {
+    if hints.lacks_vision || !is_image_modality_error(body) {
+        return false;
+    }
+    let unanswered = messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::Assistant)
+        .map_or(0, |last_reply| last_reply + 1);
+    messages[unanswered..].iter().any(|message| {
+        message.role == MessageRole::User
+            && message
+                .media
+                .iter()
+                .any(|path| vision::is_required_input_snapshot(path))
+    })
+}
+
+/// Record the declared input images this request is about to be sent again
+/// without, so the report that called them delivered can be corrected.
+fn note_dropped_input_images(messages: &[Message]) {
+    messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .flat_map(|message| &message.media)
+        .for_each(|path| vision::note_input_image_dropped(path));
+}
+
+/// What a refused request that is not sent again reports: the endpoint's own
+/// words, after the reason when it was the request's required image that kept
+/// it from being retried. The reason leads because error messages are cut
+/// short.
+fn unretried_body(keeps_images: bool, body: &str) -> String {
+    let body = crate::provider::truncate_error_body(body);
+    if keeps_images {
+        format!("{REQUIRED_IMAGE_REFUSED} Endpoint: {body}")
+    } else {
+        body
+    }
+}
+
+/// Leads the error of a request refused for an image its task requires.
+pub const REQUIRED_IMAGE_REFUSED: &str = "required image not delivered: the endpoint refuses \
+    image input, and the request was not sent again without it.";
+
 /// Whether the request carries at least one user-uploaded image we would have
 /// inlined (i.e. images are not already stripped by the configured
 /// `lacks_vision`). Decides whether a 400 is worth retrying text-only.
@@ -1466,7 +1539,20 @@ fn build_openai_content(
             .iter()
             .filter(|p| !vision::is_image(p) && !vision::is_video(p))
             .collect();
-        let stripped_images = hints.lacks_vision && msg.media.iter().any(|p| vision::is_image(p));
+        // A declared input image is not an upload the model can read back by
+        // name: the line of the message that calls it delivered says instead
+        // that this request is without it.
+        let uploaded = |p: &&String| vision::is_image(p) && !vision::is_input_snapshot(p);
+        let stripped_images = hints.lacks_vision && msg.media.iter().any(|p| uploaded(&p));
+        let withheld_inputs = hints.lacks_vision
+            && msg.role == MessageRole::User
+            && msg.media.iter().any(|p| vision::is_input_snapshot(p));
+        let content = if withheld_inputs {
+            msg.content
+                .replace(vision::INPUT_IMAGE_DELIVERED, vision::INPUT_IMAGE_WITHHELD)
+        } else {
+            msg.content.clone()
+        };
         let stripped_videos = msg.role == MessageRole::User
             && (hints.lacks_vision || hints.lacks_video)
             && msg.media.iter().any(|p| vision::is_video(p));
@@ -1478,7 +1564,7 @@ fn build_openai_content(
                 parts.push(path.to_string());
             }
             if stripped_images {
-                for p in msg.media.iter().filter(|p| vision::is_image(p)) {
+                for p in msg.media.iter().filter(uploaded) {
                     let name = std::path::Path::new(p)
                         .file_name()
                         .map(|f| f.to_string_lossy().to_string())
@@ -1526,7 +1612,7 @@ fn build_openai_content(
             (a, b) => a.or(b),
         };
 
-        if msg.content.is_empty() && media_note.is_none() {
+        if content.is_empty() && media_note.is_none() {
             // Tool messages require a content string (OpenAI spec).
             // User messages must not be empty (many providers reject them).
             // Assistant messages: some providers (Kimi, DeepSeek) reject omitted content,
@@ -1539,9 +1625,9 @@ fn build_openai_content(
             };
         }
         let text = match media_note {
-            Some(note) if msg.content.is_empty() => note,
-            Some(note) => format!("{}\n{note}", msg.content),
-            None => msg.content.clone(),
+            Some(note) if content.is_empty() => note,
+            Some(note) => format!("{content}\n{note}"),
+            None => content,
         };
         return Some(OpenAIContent::Text(text));
     }
@@ -1802,6 +1888,21 @@ pub(crate) fn parse_openai_sse_events(event: &SseEvent) -> Vec<StreamEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_say_whether_the_model_takes_images_through_any_wrapper() {
+        let mut hints = ModelHints::detect("deepseek-v4-flash");
+        let sees = OpenAIProvider::new("k", "deepseek-v4-flash").with_hints(hints.clone());
+        assert!(sees.accepts_image_input());
+
+        hints.lacks_vision = true;
+        let blind: std::sync::Arc<dyn LlmProvider> =
+            std::sync::Arc::new(OpenAIProvider::new("k", "text-only").with_hints(hints));
+        assert!(!blind.accepts_image_input());
+        // Whoever asks holds a wrapper, and must get the model's answer.
+        let wrapped = crate::ContextWindowOverride::new(blind, 8_000);
+        assert!(!wrapped.accepts_image_input());
+    }
     use crate::config::ChatConfig;
     use crate::provider::LlmProvider;
     use octos_core::{Message, MessageRole};
@@ -1881,7 +1982,7 @@ mod tests {
     }
 
     #[test]
-    fn should_preserve_deepseek_reasoning_when_tools_are_sent() {
+    fn should_send_deepseek_reasoning_on_every_assistant_message_when_tools_are_sent() {
         let tools = [ToolSpec {
             name: "read_file".into(),
             description: "Read a workspace file".into(),
@@ -1896,7 +1997,15 @@ mod tests {
             // the actual provider field, including on a prior non-tool answer.
             let assistant: Message =
                 serde_json::from_value(serde_json::to_value(assistant).unwrap()).unwrap();
-            let messages = [assistant, msg("Continue with the available tools")];
+            // A step whose reasoning was not retained: DeepSeek answers HTTP 400
+            // when any assistant message lacks the field, and accepts "".
+            let mut unretained = msg("Prior step without retained reasoning");
+            unretained.role = MessageRole::Assistant;
+            let messages = [
+                assistant,
+                unretained,
+                msg("Continue with the available tools"),
+            ];
             let value = serde_json::to_value(provider.build_request(
                 &messages,
                 &tools,
@@ -1908,6 +2017,7 @@ mod tests {
                 value["messages"][0]["reasoning_content"], "retained provider reasoning\n精确保留",
                 "{model}"
             );
+            assert_eq!(value["messages"][1]["reasoning_content"], "", "{model}");
         }
     }
 
@@ -2123,6 +2233,83 @@ mod tests {
             "FailFast must skip text-only retry; got {} request(s)",
             reqs.len()
         );
+    }
+
+    #[tokio::test]
+    async fn should_fail_instead_of_resending_without_an_image_the_task_requires() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(IMAGE_MODALITY_400_BODY))
+            .mount(&server)
+            .await;
+        let provider = OpenAIProvider::new("test-key", "gpt-4o").with_base_url(server.uri());
+        let frozen = |required| {
+            vision::snapshot_input_image_bytes(b"\x89PNG\r\n\x1a\n", required)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let optional = frozen(false);
+        let chats = || async {
+            let requests = server.received_requests().await.unwrap();
+            let chat = |request: &&wiremock::Request| request.url.path() == "/chat/completions";
+            requests.iter().filter(chat).count()
+        };
+
+        // A required input image, with an optional one beside it.
+        let mut messages = [msg_with_user_image()];
+        messages[0].media = vec![optional.clone(), frozen(true)];
+        let config = ChatConfig::default();
+        let refused = provider.chat(&messages, &[], &config).await.unwrap_err();
+        assert!(
+            refused.to_string().contains(REQUIRED_IMAGE_REFUSED),
+            "{refused}"
+        );
+        let refused = provider.chat_stream(&messages, &[], &config).await;
+        assert!(
+            refused.is_err_and(|error| error.to_string().contains(REQUIRED_IMAGE_REFUSED)),
+            "a stream is refused the same way"
+        );
+        assert_eq!(
+            chats().await,
+            2,
+            "one request per call: neither went again without the required image"
+        );
+        assert!(!vision::take_input_image_dropped(&optional));
+
+        // Only the optional one: the request goes again without it, and that
+        // is recorded for its task's report, once.
+        messages[0].media = vec![optional.clone()];
+        let _ = provider.chat(&messages, &[], &config).await;
+        assert_eq!(chats().await, 4);
+        assert!(vision::take_input_image_dropped(&optional));
+        assert!(!vision::take_input_image_dropped(&optional));
+
+        // The required image further back, in a message the model has
+        // answered: a later request is not held to it. It goes again
+        // text-only, and that message's own text says the image is not in it.
+        let mut first = msg_with_user_image();
+        first.content = format!("1. `page.png` — {} 1", vision::INPUT_IMAGE_DELIVERED);
+        first.media = vec![frozen(true)];
+        let later = [
+            first,
+            Message::assistant("reviewed"),
+            Message::user("now the next page"),
+        ];
+        let _ = provider.chat(&later, &[], &config).await;
+        assert_eq!(chats().await, 6);
+        let requests = server.received_requests().await.unwrap();
+        let resent = requests
+            .iter()
+            .rfind(|request| request.url.path() == "/chat/completions")
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .unwrap();
+        assert!(!resent.contains("image_url"), "{resent}");
+        assert!(resent.contains("NOT delivered (unsupported)"), "{resent}");
     }
 
     #[test]

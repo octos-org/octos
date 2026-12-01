@@ -44,6 +44,20 @@ fn workspace_path(data_dir: &Path) -> PathBuf {
     data_dir.join("workspaces.json")
 }
 
+/// Workspace roots a Code session may open for this profile, for startup
+/// validation before a shared server-level root is created.
+pub(crate) fn registered_workspace_roots(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let file: WorkspaceFile = read_json(&workspace_path(data_dir))
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.message))?;
+    Ok(file
+        .workspaces
+        .into_iter()
+        .filter(|workspace| !workspace.archived)
+        .map(|workspace| PathBuf::from(workspace.canonical_path))
+        .filter(|root| root.is_absolute())
+        .collect())
+}
+
 fn session_path(data_dir: &Path) -> PathBuf {
     data_dir.join("session-catalog.json")
 }
@@ -166,7 +180,7 @@ fn try_profile_data_dir(state: &AppState, profile_id: &str) -> Option<PathBuf> {
     super::handlers::resolve_profile_data_dir_by_id(state, profile_id).ok()
 }
 
-fn scoped_profile_ids(state: &AppState, profile_id: Option<&str>) -> Vec<String> {
+pub(crate) fn scoped_profile_ids(state: &AppState, profile_id: Option<&str>) -> Vec<String> {
     if let Some(profile_id) = profile_id {
         return vec![profile_id.to_owned()];
     }
@@ -197,6 +211,9 @@ fn canonical_allowed_roots(state: &AppState) -> Vec<PathBuf> {
 }
 
 fn workspace_allowed(state: &AppState, path: &Path) -> bool {
+    if crate::runtime::chat_workspace::workspace_inside_server_root(path) {
+        return false;
+    }
     canonical_allowed_roots(state)
         .iter()
         .any(|root| path == root || path.starts_with(root))
@@ -416,6 +433,7 @@ pub fn session_open_params_for_create(
         sandbox: None,
         after: None,
         client_commands: None,
+        work_mode: params.work_mode,
     })
 }
 

@@ -193,8 +193,8 @@ pub(crate) struct TranscriptItem {
 pub(crate) struct SemanticBlockId(String);
 
 impl SemanticBlockId {
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
+    fn for_first_item(item: &TranscriptItem) -> Self {
+        Self(format!("semblk_{}", item.id.as_str()))
     }
 }
 
@@ -695,10 +695,8 @@ pub(crate) struct ContextManager {
     /// Which durable messages this ledger consumed, when it can still say.
     /// See [`SourceHistoryChain`]; `None` means "ask the replay".
     source_history: Option<SourceHistoryChain>,
-    /// Set when [`ContextManager::adopt_verified_source_history`] gave this
-    /// ledger a chain it did not load with, so the caller knows the snapshot
-    /// on disk is worth rewriting. Never serialized.
-    source_history_adopted: bool,
+    /// Loading migrated or repaired the persisted checkpoint. Never serialized.
+    snapshot_repaired: bool,
 }
 
 /// #2131: what `recall` needs to re-materialize an output after its transcript
@@ -836,32 +834,11 @@ pub(crate) fn load_context_manager_snapshot(
         return Ok(None);
     };
     let journal_id = snapshot.journal_checkpoint_id.clone();
-    if snapshot.schema != CONTEXT_MANAGER_SCHEMA && snapshot.schema != LEGACY_CONTEXT_MANAGER_SCHEMA
-    {
-        return Err(format!(
-            "unsupported context ledger schema {} in {}",
-            snapshot.schema,
-            path.display()
-        ));
-    }
-    if snapshot.state.session_id != session_id {
-        return Err(format!(
-            "context ledger snapshot {} belongs to session {}, expected {session_id}",
-            path.display(),
-            snapshot.state.session_id
-        ));
-    }
-    if let Some(expected) = snapshot.source_head_hash.as_ref()
-        && expected != &source_head_hash_for_items(&snapshot.items)
-    {
-        return Err(format!(
-            "context ledger snapshot {} source-head hash does not match its canonical items",
-            path.display()
-        ));
-    }
+    // load_snapshot validates the checkpoint identity and source-head hash
+    // under the journal lock before applying verified transitions.
     let persisted_items = snapshot.items.clone();
     let mut manager = ContextManager::from_snapshot(snapshot);
-    context_journal::bind_loaded(
+    let normalized = context_journal::bind_loaded(
         &manager,
         data_dir,
         session_id,
@@ -869,6 +846,7 @@ pub(crate) fn load_context_manager_snapshot(
         journal_offset,
         &persisted_items,
     );
+    manager.snapshot_repaired |= normalized;
     // Committed-only load: a snapshot persisted mid-turn carries the turn's
     // source-less conversation rows. If the daemon died before turn-end
     // persistence, durable history never received them; they must not reload
@@ -877,6 +855,7 @@ pub(crate) fn load_context_manager_snapshot(
     match manager.discard_uncommitted_conversation_rows() {
         Ok(0) => {}
         Ok(dropped) => {
+            manager.snapshot_repaired = true;
             tracing::warn!(
                 session = %session_id,
                 dropped,
@@ -902,21 +881,11 @@ pub(crate) fn load_or_rebuild_context_manager(
 ) -> (ContextManager, ContextLedgerLoadStatus) {
     let session_id = session_id.into();
     match load_context_manager_snapshot(data_dir, &session_id) {
-        Ok(mut loaded)
-            if loaded
-                .as_ref()
-                .is_some_and(|manager| context_ledger_covers_history(manager, messages)) =>
-        {
-            let mut manager = loaded.take().expect("checked above");
-            // Coverage was just proven; record it so the next load is cheap.
-            manager.adopt_verified_source_history(messages);
-            (manager, ContextLedgerLoadStatus::Loaded)
-        }
         Ok(Some(mut manager)) => {
-            if rebase_context_manager_over_appended_history(&mut manager, messages) {
+            if verify_and_adopt_source_history(&mut manager, messages) {
+                (manager, ContextLedgerLoadStatus::Loaded)
+            } else if rebase_context_manager_over_appended_history(&mut manager, messages) {
                 manager.set_recovery_state(ContextRecoveryState::Rebuilt);
-                // The rebase verified the result against `messages`.
-                manager.adopt_verified_source_history(messages);
                 (manager, ContextLedgerLoadStatus::Stale)
             } else {
                 let mut rebuilt =
@@ -966,28 +935,16 @@ fn rebase_context_manager_over_appended_history(
     for (source_seq, message) in messages.iter().enumerate().skip(next_source_seq) {
         manager.record_persisted_message_merging_prompt_equivalent(message, source_seq);
     }
-    context_ledger_covers_history(manager, messages)
+    verify_and_adopt_source_history(manager, messages)
 }
 
-fn context_ledger_covers_history(manager: &ContextManager, messages: &[Message]) -> bool {
-    context_ledger_covers_history_with(manager, messages, source_history_fingerprint_enabled())
-}
-
-/// The coverage decision, with the fast path switchable.
-///
-/// Both answers must always agree: the fingerprint is an optimisation, never a
-/// different rule. `should_never_claim_coverage_the_replay_would_deny` pins
-/// that by running every fixture through both.
-fn context_ledger_covers_history_with(
-    manager: &ContextManager,
-    messages: &[Message],
-    use_fingerprint: bool,
-) -> bool {
+/// Verify durable history and retain the chain proven by that verification.
+fn verify_and_adopt_source_history(manager: &mut ContextManager, messages: &[Message]) -> bool {
     // Fast path: the ledger recorded which messages it consumed, so hashing
     // them answers the question. The slow path below replays the whole history
     // through the recorder, which costs ~0.65 s on a 2 500-message session and
     // runs on EVERY `session/open`.
-    if use_fingerprint
+    if source_history_fingerprint_enabled()
         && let Some(chain) = manager.source_history()
         && chain
             .ledger
@@ -1004,6 +961,10 @@ fn context_ledger_covers_history_with(
                 "context ledger chain does not match durable history; replaying"
             );
         }
+        if covered && chain.ledger.is_none() {
+            manager.source_history = manager.witnessed_source_history(Some(chain));
+            manager.snapshot_repaired = true;
+        }
         return covered;
     }
     #[cfg(test)]
@@ -1013,8 +974,13 @@ fn context_ledger_covers_history_with(
         manager.thread_id.clone(),
         messages,
     );
-    manager.source_high_watermark() == expected.source_high_watermark()
-        && manager.source_head_hash() == expected.source_head_hash()
+    if manager.source_high_watermark() != expected.source_high_watermark()
+        || manager.source_head_hash() != expected.source_head_hash()
+    {
+        return false;
+    }
+    manager.adopt_verified_source_history(messages);
+    true
 }
 
 #[cfg(test)]
@@ -1424,10 +1390,7 @@ fn strip_trailing_visual_marker(reply: &str) -> &str {
 
 /// #1477: remove EVERY `[[VISUAL:...]]` span (not just a trailing one) — for
 /// scrubbing a free-form compaction summary that may have folded a marker in at
-/// an arbitrary position. Self-contained twin of
-/// `api::voice_turn::remove_all_visual_markers` (see
-/// [`strip_trailing_visual_marker`] for why this module cannot call into
-/// `voice_turn`). An unterminated `[[VISUAL:` drops the remainder.
+/// an arbitrary position. An unterminated `[[VISUAL:` drops the remainder.
 fn remove_all_visual_markers(s: &str) -> String {
     const OPEN: &str = "[[VISUAL:";
     const CLOSE: &str = "]]";
@@ -1541,7 +1504,7 @@ impl ContextManager {
                     watermark: None,
                 }),
             }),
-            source_history_adopted: false,
+            snapshot_repaired: false,
         }
     }
 
@@ -1615,7 +1578,7 @@ impl ContextManager {
             // A forked child inherits the parent's rows, source refs and all:
             // it cannot speak for any history of its own.
             source_history: None,
-            source_history_adopted: false,
+            snapshot_repaired: false,
         }
     }
 
@@ -1723,12 +1686,10 @@ impl ContextManager {
         true
     }
 
-    #[cfg(feature = "api")]
     pub(crate) fn ledger_items(&self) -> &[TranscriptItem] {
         &self.ledger_items
     }
 
-    #[cfg(feature = "api")]
     pub(crate) fn compactions(&self) -> &[ContextCompactionRecord] {
         &self.compactions
     }
@@ -2021,15 +1982,14 @@ impl ContextManager {
             digest: source_history_digest(messages),
             ledger: Some(self.source_ledger_witness()),
         };
-        self.source_history_adopted = self.source_history.as_ref() != Some(&adopted);
+        self.snapshot_repaired |= self.source_history.as_ref() != Some(&adopted);
         self.source_history = Some(adopted);
     }
 
-    /// Whether this ledger gained a source-history chain it did not load with,
-    /// i.e. whether rewriting its snapshot would buy anything.
+    /// Whether loading changed state which must be written back to disk.
     #[cfg(feature = "api")]
-    pub(crate) fn source_history_adopted(&self) -> bool {
-        self.source_history_adopted
+    pub(crate) fn snapshot_repaired(&self) -> bool {
+        self.snapshot_repaired
     }
 
     /// Advance the chain by one consumed message, or drop it when this message
@@ -2058,7 +2018,10 @@ impl ContextManager {
     }
 
     pub(crate) fn state(&self) -> ContextState {
-        let semantic_head = self.semantic_blocks().into_iter().last();
+        let mut semantic_head = None;
+        visit_semantic_blocks(&self.items, |kind, _, _, members| {
+            semantic_head = Some((members[0], kind));
+        });
         ContextState {
             session_id: self.session_id.clone(),
             thread_id: self.thread_id.clone(),
@@ -2079,10 +2042,10 @@ impl ContextManager {
                 .map(|epoch| epoch.last_invalidation_reason.clone()),
             semantic_head_id: semantic_head
                 .as_ref()
-                .map(|block| block.id.as_str().to_owned()),
+                .map(|(first, _)| SemanticBlockId::for_first_item(first).0),
             semantic_head_kind: semantic_head
                 .as_ref()
-                .map(|block| semantic_block_kind_name(&block.kind).to_owned()),
+                .map(|(_, kind)| semantic_block_kind_name(kind).to_owned()),
         }
     }
 
@@ -2138,7 +2101,7 @@ impl ContextManager {
         // #1477: a snapshot persisted by a pre-fix daemon can hold
         // marker-bearing `AssistantFinal` / `CompactionSummary` items. These are
         // imported verbatim (NOT through `record_message_with_source_ref`), and
-        // `context_ledger_covers_history` will happily Load such a snapshot
+        // `verify_and_adopt_source_history` will happily Load such a snapshot
         // instead of rebuilding — so `for_prompt` would re-emit the marker to
         // the model. Scrub it at the import boundary, the snapshot-side
         // complement to the record-time sanitizer. Same for legacy raw
@@ -2201,7 +2164,10 @@ impl ContextManager {
             cache_epoch: snapshot.cache_epoch,
             ledger_rebuilt: false,
             source_history: snapshot.source_history,
-            source_history_adopted: false,
+            snapshot_repaired: repaired_projection
+                || snapshot.schema == LEGACY_CONTEXT_MANAGER_SCHEMA
+                || snapshot.source_head_hash.is_none()
+                || snapshot.journal_checkpoint_id.is_none(),
         }
     }
 
@@ -2627,7 +2593,22 @@ impl ContextManager {
                 matches!(candidate.kind, TranscriptItemKind::CompactionSummary { .. })
             })
             .map_or(0, |index| index + 1);
-        let ledger_index = after_ordered.max(after_summary);
+        let mut ledger_index = after_ordered.max(after_summary);
+        // A turn records its runtime notes (team roster, memory snapshot)
+        // before it commits its prompt, and hands the agent history, notes,
+        // prompt in that order. A durable prompt followed only by such notes
+        // therefore goes behind them. Placed ahead, the ledger no longer
+        // matches the agent's list and the turn-start coverage check records
+        // every row again. With in-flight conversation rows present the
+        // durable order alone still decides.
+        if matches!(item.kind, TranscriptItemKind::UserInput { .. })
+            && self.ledger_items[ledger_index..].iter().all(|later| {
+                later.source_ref.is_none()
+                    && matches!(later.kind, TranscriptItemKind::ContextEvent { .. })
+            })
+        {
+            ledger_index = self.ledger_items.len();
+        }
         if ledger_index >= self.ledger_items.len() {
             self.journal.dirty(self.ledger_items.len());
             self.ledger_items.push(item.clone());
@@ -4964,6 +4945,53 @@ fn rebuild_semantic_tool_groups(items: &mut [TranscriptItem]) {
 
 fn semantic_blocks_for_items(items: &[TranscriptItem]) -> Vec<SemanticBlock> {
     let mut blocks = Vec::new();
+    let mut parent_id: Option<SemanticBlockId> = None;
+    let mut prefix_hash = hash_json(&json!({
+        "schema": CONTEXT_MANAGER_SCHEMA,
+        "semantic_root": true,
+    }));
+
+    visit_semantic_blocks(items, |kind, closed, group_id, block_items| {
+        let id = SemanticBlockId::for_first_item(block_items[0]);
+        let item_ids = block_items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        let content_hash = hash_json(&json!({
+            "kind": &kind,
+            "items": block_items
+                .iter()
+                .map(|item| StableTranscriptHashItem::from(*item))
+                .collect::<Vec<_>>(),
+        }));
+        let prefix_hash_after = hash_json(&json!({
+            "parent_prefix_hash": prefix_hash,
+            "content_hash": content_hash,
+            "closed": closed,
+        }));
+        blocks.push(SemanticBlock {
+            id: id.clone(),
+            parent_id: parent_id.clone(),
+            kind,
+            group_id,
+            item_ids,
+            content_hash,
+            prefix_hash_after: prefix_hash_after.clone(),
+            estimated_tokens: estimate_semantic_block_tokens(&block_items),
+            closed,
+        });
+        parent_id = Some(id);
+        prefix_hash = prefix_hash_after;
+    });
+    blocks
+}
+
+/// Visit the same ordered, nonempty groups for states and full checkpoints.
+/// A status read only needs the last group's identity and kind.
+fn visit_semantic_blocks<'a>(
+    items: &'a [TranscriptItem],
+    mut visit: impl FnMut(SemanticBlockKind, bool, Option<String>, Vec<&'a TranscriptItem>),
+) {
     let mut index = 0usize;
     let mut consumed_group_items = HashSet::<TranscriptItemId>::new();
     let mut tool_group_members = HashMap::<String, Vec<&TranscriptItem>>::new();
@@ -4986,12 +5014,6 @@ fn semantic_blocks_for_items(items: &[TranscriptItem]) -> Vec<SemanticBlock> {
                     .iter()
                     .any(|item| matches!(item.kind, TranscriptItemKind::AssistantFinal { .. })))
     });
-    let mut parent_id: Option<SemanticBlockId> = None;
-    let mut prefix_hash = hash_json(&json!({
-        "schema": CONTEXT_MANAGER_SCHEMA,
-        "semantic_root": true,
-    }));
-
     while index < items.len() {
         if consumed_group_items.contains(&items[index].id) {
             index += 1;
@@ -5151,42 +5173,8 @@ fn semantic_blocks_for_items(items: &[TranscriptItem]) -> Vec<SemanticBlock> {
             )
         };
 
-        let item_ids = block_items
-            .iter()
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
-        let content_hash = hash_json(&json!({
-            "kind": &kind,
-            "items": block_items
-                .iter()
-                .map(|item| StableTranscriptHashItem::from(*item))
-                .collect::<Vec<_>>(),
-        }));
-        let prefix_hash_after = hash_json(&json!({
-            "parent_prefix_hash": prefix_hash,
-            "content_hash": content_hash,
-            "closed": closed,
-        }));
-        let first_item_id = item_ids
-            .first()
-            .expect("semantic block is built from at least one item");
-        let id = SemanticBlockId(format!("semblk_{}", first_item_id.as_str()));
-        blocks.push(SemanticBlock {
-            id: id.clone(),
-            parent_id: parent_id.clone(),
-            kind,
-            group_id,
-            item_ids,
-            content_hash,
-            prefix_hash_after: prefix_hash_after.clone(),
-            estimated_tokens: estimate_semantic_block_tokens(&block_items),
-            closed,
-        });
-        parent_id = Some(id);
-        prefix_hash = prefix_hash_after;
+        visit(kind, closed, group_id, block_items);
     }
-
-    blocks
 }
 
 fn estimate_semantic_block_tokens(items: &[&TranscriptItem]) -> usize {
@@ -5206,3 +5194,8 @@ fn sha256_prefixed(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     format!("sha256:{digest:x}")
 }
+
+// Runtime notes exist only with the `api` feature, so the test does too.
+#[cfg(all(test, feature = "api"))]
+#[path = "context_manager_tests.rs"]
+mod tests;

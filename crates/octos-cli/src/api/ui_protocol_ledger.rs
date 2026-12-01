@@ -81,7 +81,9 @@ const LIVE_BROADCAST_CAPACITY: usize = 256;
 
 #[path = "ui_protocol_retained_references.rs"]
 mod retained_references;
-pub(crate) use retained_references::{file_mutation, hydrate_references_error};
+pub(crate) use retained_references::{
+    file_mutation, hydrate_references_error, tool_completed_outcome, tool_start_reference,
+};
 
 // ---------- Public configuration ----------
 
@@ -991,7 +993,7 @@ impl UiProtocolLedger {
     /// (codex v2 P2). A NUL pushes that collision outside anything a
     /// legitimate client id contains; the byte is opaque to the stable dir
     /// encoding, the HashMap keys, and JSON cursor `stream` strings.
-    fn storage_session_id(&self, session_id: &SessionKey) -> SessionKey {
+    pub(super) fn storage_session_id(&self, session_id: &SessionKey) -> SessionKey {
         let scopes = self.scopes.lock().unwrap_or_else(|p| p.into_inner());
         match scopes.get(session_id.0.as_str()) {
             Some(scope) => SessionKey(format!("{}\u{0}~cwd-{scope}", session_id.0)),
@@ -1844,17 +1846,6 @@ impl UiProtocolLedger {
         )
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn append_notification_from(
-        &self,
-        notification: UiNotification,
-        from_connection: ConnectionId,
-    ) -> LedgeredUiProtocolEvent {
-        self.try_append_notification_from(notification, from_connection)
-            .expect("test ledger append must succeed")
-    }
-
     /// Progress counterpart of [`try_append_notification_from`].
     pub(crate) fn try_append_progress_from(
         &self,
@@ -1865,17 +1856,6 @@ impl UiProtocolLedger {
             UiProtocolLedgerEvent::Progress(event),
             Some(from_connection),
         )
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn append_progress_from(
-        &self,
-        event: UiProgressEvent,
-        from_connection: ConnectionId,
-    ) -> LedgeredUiProtocolEvent {
-        self.try_append_progress_from(event, from_connection)
-            .expect("test ledger progress append must succeed")
     }
 
     /// Emit one canonical v2 projection envelope under the same per-thread
@@ -2685,7 +2665,7 @@ impl UiProtocolLedger {
     /// `from_connection` tag is set on the wrapper [`LedgeredUiProtocolEvent`]
     /// AFTER the lock is released. We accept it on the signature so the
     /// call site can document intent (the new envelope path always
-    /// passes `None`; legacy `append_notification_from` paths still wrap
+    /// passes `None`; legacy `try_append_notification_from` paths still wrap
     /// the wire-tagged ledgered event manually).
     fn append_locked(
         &self,

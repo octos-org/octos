@@ -1,10 +1,17 @@
 name: Nightly Windows ARM64
 
-# Runs on the repo-owned Windows ARM64 VM on macmini3. It is separate from
-# Nightly Regression because that VM can be offline: a job waiting for it would
-# hold the nightly run and its regression issue open. Nothing requires this
-# check. To turn it off, set the repository variable OCTOS_CI_WINDOWS_ARM to
-# anything other than "on".
+# Prefers the repo-owned Windows ARM64 VM on macmini3 (OCTOS_CI_WINDOWS_ARM
+# == "on"). It is separate from Nightly Regression because that VM can be
+# offline: a job waiting for it would hold the nightly run and its regression
+# issue open. Nothing requires this check.
+#
+# While the VM is off, the hosted windows-11-arm runner (free for public
+# repositories) keeps the lane alive when OCTOS_CI_WINDOWS_ARM_HOSTED == "on".
+# To turn the whole check off, set both variables to anything other than "on".
+#
+# Pull requests that touch octos-research get a focused ARM64 job instead: it
+# is the crate that gates the OctoScript VM off Windows ARM64 (#3411), so a
+# dependency bump or a new metasearch reference must still build there.
 on:
   schedule:
     - cron: "30 10 * * *"
@@ -12,6 +19,10 @@ on:
   push:
     branches: [main]
     paths:
+      - ".github/workflows/nightly-windows-arm.yml"
+  pull_request:
+    paths:
+      - "crates/octos-research/**"
       - ".github/workflows/nightly-windows-arm.yml"
 
 concurrency:
@@ -33,8 +44,10 @@ env:
 jobs:
   check-windows-arm:
     name: Windows ARM64 workspace tests
-    if: vars.OCTOS_CI_WINDOWS_ARM == 'on'
-    runs-on: [self-hosted, Windows, ARM64, octos-windows-arm]
+    if: github.event_name != 'pull_request' && (vars.OCTOS_CI_WINDOWS_ARM == 'on' || vars.OCTOS_CI_WINDOWS_ARM_HOSTED == 'on')
+    # Same fallback pattern as check-windows in ci.yml: the self-hosted VM when
+    # it is enabled, otherwise the hosted ARM64 runner.
+    runs-on: ${{ vars.OCTOS_CI_WINDOWS_ARM == 'on' && fromJSON('["self-hosted","Windows","ARM64","octos-windows-arm"]') || 'windows-11-arm' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -46,9 +59,56 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.8.1
+      # llama.cpp (embed-llama, on by default) refuses MSVC on ARM: "MSVC is
+      # not supported for ARM, use clang" (#3432). On the hosted runner, build
+      # C/C++ with clang-cl through Ninja; both ship with the windows-11-arm
+      # image (C:\Program Files\LLVM\bin, C:\Tools\Ninja). CMAKE_GENERATOR_TOOLSET
+      # cannot do this: the cmake crate always passes its own -T for Visual
+      # Studio generators. The self-hosted VM keeps its toolchain unchanged.
+      - name: Use clang-cl and Ninja for C/C++ (hosted runner)
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          {
+            echo "CMAKE_GENERATOR=Ninja"
+            echo "CC_aarch64_pc_windows_msvc=clang-cl"
+            echo "CXX_aarch64_pc_windows_msvc=clang-cl"
+            # cl.exe only warns about try/throw without /EHsc; clang-cl
+            # refuses (llama-cpp-sys-2's own C++ wrappers use them).
+            echo "CXXFLAGS_aarch64_pc_windows_msvc=/EHsc"
+          } >> "$GITHUB_ENV"
+      # Ninja and clang-cl need the ARM64 MSVC libraries and Windows SDK on
+      # the environment, which the Visual Studio generator found by itself.
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        if: runner.environment == 'github-hosted'
+        with:
+          arch: arm64
       - name: Check the all-feature CLI surface
         run: cargo check -p octos-cli --features "${{ env.FEATURES }}" --locked
       # should_block_dangerous_docker_cwd needs a Docker daemon, which this
       # 8 GB VM doesn't run. Hosted Windows still covers it.
       - name: Test the workspace
         run: cargo test --workspace --locked --no-fail-fast -- --skip should_block_dangerous_docker_cwd
+
+  research-windows-arm:
+    name: Windows ARM64 octos-research
+    if: github.event_name == 'pull_request'
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.8.1
+        with:
+          shared-key: research-windows-arm
+      # makepad-stitch's `extern "sysv64"` fails here with E0570 unless the
+      # VM dependencies stay gated off this target.
+      - name: Check octos-research (all features)
+        run: cargo check --locked -p octos-research --all-features --tests --examples
+      - name: Check its consumers
+        run: cargo check --locked -p octos-agent -p deep-search --tests
+      - name: Test octos-research
+        run: cargo test --locked -p octos-research --all-features

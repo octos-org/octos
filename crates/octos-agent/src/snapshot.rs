@@ -223,6 +223,15 @@ fn discover_git() -> Option<PathBuf> {
     GIT_BINARY.get_or_init(|| which::which("git").ok()).clone()
 }
 
+/// Whether the workspace path `path` (from its top, `/`-separated) lies in
+/// one of `folders`.
+fn in_any(folders: &[String], path: &str) -> bool {
+    folders.iter().any(|folder| {
+        path.strip_prefix(folder.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// Platform null device, used to neutralise global/system git config.
 fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
@@ -268,6 +277,8 @@ pub struct SnapshotManager {
     /// One-shot latch for the nested-git-repository (gitlink) advisory —
     /// warn once per manager, not once per snapshot.
     gitlink_warned: AtomicBool,
+    /// Folders snapshots leave out (see [`Self::with_hidden_folders`]).
+    hidden: Option<octos_core::HiddenFolders>,
 }
 
 impl SnapshotManager {
@@ -334,7 +345,49 @@ impl SnapshotManager {
             prune_expire: DEFAULT_PRUNE_EXPIRE.to_string(),
             seq: AtomicU64::new(0),
             gitlink_warned: AtomicBool::new(false),
+            hidden: None,
         }
+    }
+
+    /// Leave the folders of `hidden` that lie in the workspace out of every
+    /// snapshot and restore, as they are at the time, so neither reads or
+    /// rewrites them (UPCR-2026-R1EFC56A3: another chat's).
+    pub fn with_hidden_folders(mut self, hidden: octos_core::HiddenFolders) -> Self {
+        self.hidden = Some(hidden);
+        self
+    }
+
+    /// The hidden folders inside the workspace, as paths from its top.
+    fn hidden_inside(&self) -> Vec<String> {
+        let Some(hidden) = &self.hidden else {
+            return Vec::new();
+        };
+        let hidden = hidden.folders().into_iter();
+        hidden
+            .map(|folder| folder.canonicalize().unwrap_or(folder))
+            .filter_map(|folder| {
+                let rel = folder.strip_prefix(&self.workspace).ok()?;
+                let rel: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                (!rel.is_empty()).then(|| rel.join("/"))
+            })
+            .collect()
+    }
+
+    /// Run git with `args` over the whole workspace but `hidden`, by magic
+    /// pathspecs: unlike ignore rules, no file in the workspace can override
+    /// them.
+    fn run_git_without(&self, args: &[&str], hidden: &[String]) -> Result<String> {
+        let excluded: Vec<String> = hidden
+            .iter()
+            .map(|rel| format!(":(top,exclude,literal){rel}"))
+            .collect();
+        let mut args = args.to_vec();
+        args.extend(["--", ":/"]);
+        args.extend(excluded.iter().map(String::as_str));
+        self.run_git(&args)
     }
 
     /// The workspace this manager snapshots.
@@ -363,8 +416,21 @@ impl SnapshotManager {
 
         // Stage the whole workspace (honours .gitignore; the user's `.git`
         // dir is never tracked by git). The snapshot repo's index
-        // stat-cache makes repeat calls incremental.
-        self.run_git(&["add", "-A"])
+        // stat-cache makes repeat calls incremental. The hidden folders stay
+        // out, and whatever an earlier snapshot staged from them leaves the
+        // index, so no new snapshot carries it.
+        let hidden = self.hidden_inside();
+        if !hidden.is_empty() {
+            let purge: Vec<String> = hidden
+                .iter()
+                .map(|rel| format!(":(top,literal){rel}"))
+                .collect();
+            let mut args = vec!["rm", "-r", "--cached", "-f", "-q", "--ignore-unmatch", "--"];
+            args.extend(purge.iter().map(String::as_str));
+            self.run_git(&args)
+                .wrap_err("failed to unstage hidden folders for snapshot")?;
+        }
+        self.run_git_without(&["add", "-A"], &hidden)
             .wrap_err("failed to stage workspace state for snapshot")?;
         let tree = self.run_git(&["write-tree"])?.trim().to_string();
 
@@ -444,6 +510,7 @@ impl SnapshotManager {
         let ref_name = format!("{SNAPSHOT_REF_PREFIX}/{millis:016}-{seq:06}-{short}");
         self.run_git(&["update-ref", &ref_name, &commit])?;
 
+        self.restrict_permissions();
         if let Err(err) = self.prune() {
             tracing::warn!(error = %err, "snapshot prune failed");
         }
@@ -555,30 +622,39 @@ impl SnapshotManager {
         // were created after it and must be removed to reach the snapshot
         // state. Ignored files are not in the index, so they are never
         // listed here.
-        let created_raw = self.run_git(&[
-            "diff",
-            "--cached",
-            "--name-only",
-            "--diff-filter=A",
-            "-z",
-            full,
-        ])?;
+        let hidden = self.hidden_inside();
+        let created_raw = self.run_git_without(
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--diff-filter=A",
+                "-z",
+                full,
+            ],
+            &hidden,
+        )?;
 
         // Write snapshot content over the work tree (restores modified
         // AND deleted files). Skipped for an empty snapshot tree, where
         // the pathspec would match nothing and git would error.
-        let has_content = !self
-            .run_git(&["ls-tree", "--name-only", full])?
-            .trim()
-            .is_empty();
+        // An older snapshot may still hold files from a hidden folder: they
+        // are never written back.
+        let has_content = self
+            .run_git(&["ls-tree", "-r", "--name-only", "-z", full])?
+            .split('\0')
+            .any(|path| !path.is_empty() && !in_any(&hidden, path));
         if has_content {
-            self.run_git(&["checkout", "-f", full, "--", "."])
+            self.run_git_without(&["checkout", "-f", full], &hidden)
                 .wrap_err("failed to check out snapshot content")?;
         }
 
         let mut created_dirs: std::collections::BTreeSet<PathBuf> = Default::default();
         let mut failed_removals: Vec<String> = Vec::new();
-        for rel in created_raw.split('\0').filter(|p| !p.is_empty()) {
+        for rel in created_raw
+            .split('\0')
+            .filter(|p| !p.is_empty() && !in_any(&hidden, p))
+        {
             let path = Path::new(rel);
             // git emits workspace-relative paths; refuse anything absolute
             // or traversing (defence in depth against a tampered snapshot
@@ -663,7 +739,9 @@ impl SnapshotManager {
             return Ok(());
         }
         // Paths this restore would change.
-        let changed = self.run_git(&["diff", "--name-only", "-z", full, &current.0])?;
+        let hidden = self.hidden_inside();
+        let changed =
+            self.run_git_without(&["diff", "--name-only", "-z", full, &current.0], &hidden)?;
         let mut conflicts: Vec<String> = Vec::new();
         for rel in changed.split('\0').filter(|p| !p.is_empty()) {
             let path = Path::new(rel);
@@ -794,42 +872,108 @@ impl SnapshotManager {
             self.run_git(&["init", "--quiet"])
                 .wrap_err("failed to initialise snapshot repository")?;
         }
-        self.write_self_exclude();
+        self.write_excludes()?;
+        self.restrict_permissions();
         Ok(())
     }
 
-    /// If the snapshots root is inside the workspace (e.g. workspace ==
-    /// home and data dir under it), exclude it via the snapshot repo's
-    /// own `info/exclude` so snapshots never recursively ingest snapshot
-    /// storage. The user's repo is untouched — this file lives in OUR git
-    /// dir.
-    fn write_self_exclude(&self) {
-        let root = match self.snapshots_root.canonicalize() {
-            Ok(root) => root,
-            Err(_) => self.snapshots_root.clone(),
-        };
-        let Ok(rel) = root.strip_prefix(&self.workspace) else {
-            return;
-        };
-        if rel.as_os_str().is_empty() {
-            tracing::warn!(
-                workspace = %self.workspace.display(),
-                "snapshots root equals the workspace; snapshots of it are skipped"
+    /// Compose the snapshot repo's `info/exclude` (T-0793 N12 P1): the
+    /// workspace's own `.git/info/exclude` rules (READ-only), then the
+    /// self-exclude when the snapshots root lives inside the workspace,
+    /// then the credential-shaped patterns LAST — gitignore's last match
+    /// wins, so a user `!` negation can never re-include a credential
+    /// (BH3GEI r4). The file is rewritten whole on every capture: no
+    /// unbounded growth, and a write failure ABORTS the snapshot (alan0x
+    /// r3) instead of capturing without the privacy rules.
+    fn write_excludes(&self) -> Result<()> {
+        const SENSITIVE: &[&str] = &[
+            "**/.env",
+            "**/.env.*",
+            "**/credentials.env",
+            "**/id_rsa",
+            "**/id_rsa.*",
+            "**/id_ed25519",
+            "**/id_ed25519.*",
+            "**/*.pem",
+            "**/*.key",
+        ];
+        let mut lines: Vec<String> = Vec::new();
+        if let Ok(user_rules) = std::fs::read_to_string(self.workspace.join(".git/info/exclude")) {
+            lines.extend(
+                user_rules
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                    .map(str::to_owned),
             );
-            return;
         }
-        let pattern: String = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
+        let root = self
+            .snapshots_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.snapshots_root.clone());
+        if let Ok(rel) = root.strip_prefix(&self.workspace) {
+            if rel.as_os_str().is_empty() {
+                tracing::warn!(
+                    workspace = %self.workspace.display(),
+                    "snapshots root equals the workspace; snapshots of it are skipped"
+                );
+            } else {
+                let pattern: String = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                lines.push(format!("/{pattern}/"));
+            }
+        }
+        lines.extend(SENSITIVE.iter().map(|p| p.to_string()));
         let exclude_dir = self.git_dir.join("info");
-        if let Err(err) = std::fs::create_dir_all(&exclude_dir)
-            .and_then(|_| std::fs::write(exclude_dir.join("exclude"), format!("/{pattern}/\n")))
+        std::fs::create_dir_all(&exclude_dir)
+            .and_then(|_| {
+                let mut content = lines.join("\n");
+                content.push('\n');
+                // BH3GEI r4: a user negation must not re-include a credential.
+                std::fs::write(exclude_dir.join("exclude"), content)
+            })
+            .wrap_err("failed to write snapshot excludes; refusing to capture")
+    }
+
+    /// T-0793 (N12 P1): the snapshot store must not inherit the process
+    /// umask (observed 0775 dirs / 0444 objects holding private content).
+    /// Force 0700 dirs / 0600 files after every repo mutation.
+    #[cfg(unix)]
+    fn restrict_permissions(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        let root_mode = 0o700;
+        if let Ok(meta) = std::fs::symlink_metadata(&self.git_dir)
+            && meta.permissions().mode() & 0o777 != root_mode
         {
-            tracing::warn!(error = %err, "failed to write snapshot self-exclude");
+            let _ =
+                std::fs::set_permissions(&self.git_dir, std::fs::Permissions::from_mode(root_mode));
+        }
+        let mut stack = vec![self.git_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(path.clone());
+                }
+                let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+                if meta.permissions().mode() & 0o777 != mode {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+                }
+            }
         }
     }
+
+    #[cfg(not(unix))]
+    fn restrict_permissions(&self) {}
 
     /// Newest snapshot ref's commit hash, if any snapshot exists.
     fn newest_snapshot_commit(&self) -> Result<Option<String>> {
@@ -914,5 +1058,85 @@ impl SnapshotManager {
             return "snapshot".to_string();
         }
         octos_core::truncated_utf8(cleaned, MAX_LABEL_BYTES, "…")
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    // T-0793 (N12 P1): credentials never enter a snapshot; restore never
+    // resurrects one; the store is 0700/0600.
+    #[cfg(unix)]
+    #[test]
+    fn snapshots_exclude_credentials_and_stay_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(workspace.join(".git/info")).unwrap();
+        for (name, body) in [
+            (".env", "FAKE_MARKER_ENV_T0793"),
+            ("credentials.env", "FAKE_MARKER_CREDS_T0793"),
+            ("info-excluded.env", "FAKE_MARKER_INFO_T0793"),
+            ("id_rsa", "FAKE_MARKER_KEY_T0793"),
+            ("note.md", "public"),
+        ] {
+            std::fs::write(workspace.join(name), body).unwrap();
+        }
+        std::fs::write(
+            workspace.join(".git/info/exclude"),
+            "# user rules
+info-excluded.env
+!.env
+",
+        )
+        .unwrap();
+        let manager = SnapshotManager::new(temp.path().join("snaps"), &workspace, 10).expect("git");
+        let id = manager.take_snapshot("seed").unwrap();
+        let listed = manager
+            .run_git(&["ls-tree", "-r", "--name-only", &id.0])
+            .unwrap_or_default();
+        assert!(listed.contains("note.md"));
+        for secret in [".env", "credentials.env", "info-excluded.env", "id_rsa"] {
+            assert!(
+                !listed.lines().any(|f| f == secret),
+                "{secret} entered: {listed}"
+            );
+        }
+        // The store is private, not umask-shaped.
+        let mode = std::fs::metadata(manager.git_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "{mode:o}");
+        // A deleted credential is not resurrected by restore.
+        std::fs::remove_file(workspace.join(".env")).unwrap();
+        manager.take_snapshot("after-delete").unwrap();
+        manager.restore(&id).unwrap();
+        assert!(
+            !workspace.join(".env").exists(),
+            "restore resurrected a deleted credential"
+        );
+        assert!(workspace.join("note.md").exists());
+        // BH3GEI r4: repeated captures rewrite the excludes, never grow them.
+        let excludes = std::fs::read_to_string(manager.git_dir().join("info/exclude")).unwrap();
+        assert_eq!(excludes.lines().filter(|l| *l == "**/.env").count(), 1);
+    }
+
+    // alan0x r3: when the exclude file cannot be written, capture aborts
+    // instead of persisting credentials without the privacy rules.
+    #[test]
+    fn capture_aborts_when_sensitive_excludes_cannot_be_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("note.md"), "public").unwrap();
+        let root = temp.path().join("snaps");
+        let manager = SnapshotManager::new(&root, &workspace, 10).expect("git");
+        // Pre-place `info` as a FILE so the exclude write must fail.
+        std::fs::create_dir_all(manager.git_dir()).unwrap();
+        std::fs::write(manager.git_dir().join("info"), "blocked").unwrap();
+        assert!(manager.take_snapshot("x").is_err());
     }
 }

@@ -22,8 +22,9 @@ pub fn preflight(ctx: &Context, path: &Path) -> Result<Value> {
             size <= 512 * 1024 * 1024,
             "expanded package exceeds 512 MiB"
         );
-        if !names.insert(f.name().to_string()) {
-            issues.push(format!("duplicate part {}", f.name()))
+        let name = f.name()?.into_owned();
+        if !names.insert(name.clone()) {
+            issues.push(format!("duplicate part {name}"))
         }
     }
     for needed in ["[Content_Types].xml", "_rels/.rels", "ppt/presentation.xml"] {
@@ -178,6 +179,25 @@ pub fn bound_cycle(ctx: &Context, path: &Path) -> Result<(Value, Spec)> {
         if let Some(design) = &p.design {
             ctx.verify(design)?;
         }
+    }
+    let mut tracked = false;
+    for file in spec
+        .pages
+        .iter()
+        .filter_map(|page| page.source_ocr.as_ref())
+    {
+        tracked |= ctx.json(ctx.verify(file)?)?["schema"] == "octos-source-lines-v1";
+    }
+    if tracked || v.get("source_lines").is_some() {
+        let lines = crate::source_lines::inventory(ctx, &spec)?;
+        ensure!(
+            v["source_lines"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                == lines,
+            "source line inventory differs from the bound spec"
+        );
     }
     for kind in ["editable", "blank"] {
         let r = &v["renders"][kind];

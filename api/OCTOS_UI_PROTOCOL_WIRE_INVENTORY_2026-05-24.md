@@ -32,12 +32,16 @@ spec and UPCR documents. The authoritative source remains code:
 | `peer/team/list` | raw AppUI extra; profile/workspace-scoped membership and update subscription |
 | `peer/team/leader/set` | raw AppUI extra; user coordinator transfer with expected revision |
 | `peer/team/message` | raw AppUI extra; durable attributed direct/broadcast message receipts |
-| `session/open` | shipped base method; optional `client_commands` param UPCR-2026-037; `accepted_client_commands` result field UPCR-2026-038; optional opaque `session_ref` resume path UPCR-2026-060 |
+| `session/open` | shipped base method; optional `client_commands` param UPCR-2026-037; `accepted_client_commands` result field UPCR-2026-038; optional opaque `session_ref` resume path UPCR-2026-060; optional `work_mode` param and result field UPCR-2026-R6982BEFC; a chat opens only in its own folder, UPCR-2026-R1EFC56A3 |
 | `session/create` | capability-gated create in a registered Workspace, UPCR-2026-060 |
+| `session/chat/create` | capability-gated create of a chat with its own server-made folder, UPCR-2026-R1EFC56A3 |
+| `im/status/get` | capability-gated authenticated redacted read-only IM status snapshot, UPCR-2026-R0181A057 |
 | `workspace/list` | capability-gated durable Workspace catalog, UPCR-2026-060 |
 | `workspace/register` | capability-gated Workspace registration with approved-root checks, UPCR-2026-060 |
 | `workspace/get` | capability-gated Workspace summary lookup, UPCR-2026-060 |
-| `session/list` | shipped REST-to-WS method; negotiated SessionRef catalog UPCR-2026-060 |
+| `catalog/bootstrap` | capability-gated authenticated bounded Workspace/SessionRef page, UPCR-2026-R9631FCFB |
+| `session/list` | shipped REST-to-WS method; negotiated SessionRef catalog UPCR-2026-060; negotiated per-profile chat listing `{work_mode: "chat"}` UPCR-2026-R1EFC56A3 |
+| `session/history/search` | raw AppUI method; visible text in one authorized catalog |
 | `session/history/list` | raw AppUI method; authorized profiles and known project stores |
 | `session/snapshot` | shipped REST-to-WS method |
 | `session/messages_page` | shipped REST-to-WS method |
@@ -49,16 +53,17 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/workspace.get` | shipped REST-to-WS method |
 | `session/title.set` | shipped REST-to-WS method |
 | `session/delete` | shipped REST-to-WS method |
-| `session/status/read` | shipped AppUI extra, UPCR-2026-017 |
-| `session/hydrate` | shipped, UPCR-2026-009 |
+| `session/status/read` | shipped AppUI extra, UPCR-2026-017; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
+| `session/hydrate` | shipped, UPCR-2026-009; bounded message bodies and optional `message_cursor` reads, UPCR-2026-R69DCBC9B |
 | `thread/graph/get` | shipped, UPCR-2026-010 |
 | `turn/state/get` | shipped, UPCR-2026-011; `running` field UPCR-2026-031 |
 | `turn/start` | shipped base method; optional `origin` on a host-owned app peer's session or sharing request context (UPCR-2026-034, shared peer conversation; parallel person context) |
 | `turn/interrupt` | shipped base method, UPCR-2026-008 typed fields |
 | `approval/respond` | shipped base method, UPCR-2026-001 optional fields |
 | `approval/scopes/list` | shipped, UPCR-2026-001 |
-| `permission/profile/list` | shipped, UPCR-2026-018 |
-| `permission/profile/set` | shipped, UPCR-2026-018 |
+| `approval/scopes/revoke` | shipped, UPCR-2026-R3F8ED0A0 |
+| `permission/profile/list` | shipped, UPCR-2026-018; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
+| `permission/profile/set` | shipped, UPCR-2026-018; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
 | `diff/preview/get` | shipped base method |
 | `task/output/read` | shipped, UPCR-2026-006 |
 | `task/list` | shipped, UPCR-2026-005 |
@@ -114,7 +119,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `mcp/oauth/revoke` | profile-scoped token deletion and reconnect, gate `mcp.oauth.v1`, UPCR-2026-062 |
 | `tool/status/list` | shipped AppUI extra, UPCR-2026-017 / UPCR-2026-020 |
 | `profile/skills/list` | shipped AppUI extra when profile store is configured |
-| `profile/skills/registry/search` | shipped AppUI extra when profile store is configured |
+| `profile/skills/registry/search` | shipped AppUI extra when profile store is configured; result adds `server_platform` (Core host platform, UPCR-2026-R79767D0C) |
 | `profile/skills/install` | shipped AppUI extra when profile store is configured |
 | `profile/skills/install_reviewed` | shipped AppUI extra when profile store is configured, gate `profile.skills.reviewed_install.v1`, UPCR-2026-R48CB467B |
 | `profile/skills/remove` | shipped AppUI extra when profile store is configured |
@@ -142,10 +147,13 @@ spec and UPCR documents. The authoritative source remains code:
 | `memory/search` | shipped; Recall/Knowledge index search (docs/adr/personal-memory-tiers.md, 2026-09-16) |
 | `memory/load` | shipped; Recall/Knowledge record load + bank page (docs/adr/personal-memory-tiers.md, 2026-09-16) |
 | `memory/ingest` | shipped; app records into the Recall index (docs/adr/personal-memory-tiers.md, 2026-09-16) |
-| `memory/request` | explicit authenticated remember/correct/forget admission; accepted is not completion |
+| `memory/request` | explicit authenticated remember/correct/forget admission; accepted is not completion; a resent id reports `failed` with a reason once consolidation parked it, UPCR-2026-RDC3DC04D |
 | `memory/promote` | authenticated source-filtered Document nomination into existing consolidation |
 | `memory/entries` | structured `{id, text, version}` list of the profile's MEMORY.md entries, honestly truncated, UPCR-2026-RD1002E7E |
 | `memory/edit` | synchronous verbatim entry edit preconditioned on `version`; no model call, UPCR-2026-RD1002E7E |
+| `memory/records` | profile-scoped keyset pages of Recall documents and episodes, with content versions, UPCR-2026-RB971189D |
+| `memory/record_sources` | keyset pages of distinct sources for those records, UPCR-2026-RB971189D |
+| `memory/record_delete` | durable version-conditional removal from the profile Recall index, UPCR-2026-RB971189D |
 | `memory/delete` | synchronous entry delete with id-bound-forget scrub semantics, preconditioned on `version`, UPCR-2026-RD1002E7E |
 | `cron/create` | capability-gated create with server id and exact session/profile origin, UPCR-2026-058 |
 | `cron/delete` | idempotent delete with profile authorization, UPCR-2026-058 |
@@ -162,7 +170,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `profile/sub_providers/remove` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `snapshot/list` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `snapshot/restore` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
-| `peer/prepare` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
+| `peer/prepare` | shipped; optional ordinary-peer `inputs` advertised by `peer.prepare.inputs.v1` (UPCR-2026-R6D93A209) |
 | `peer/gather` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `peer/model/set` | shipped; UPCR-2026-034 host-owned app peers |
 | `peer/context/open` | shipped; UPCR-2026-034 host-owned app peers; optional `share_history` (parallel person context with shared history, amended 2026-09-29) |

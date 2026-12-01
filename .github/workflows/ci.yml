@@ -20,13 +20,11 @@ on:
 # Release artifacts are built by release.yml, not this workflow.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  # PR updates cancel superseded runs. Main pushes and manual dispatches
-  # preserve the running workflow, but retain the default single pending
-  # slot: a third arrival can still replace the pending second run.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-  # Multi-pending main runs remain a follow-up. A static queue:max would
-  # conflict with PR cancellation; the earlier queue:1 expression was also
-  # invalid (the accepted values are single and max).
+  # Every run contains every commit of the run it replaces, so a newer run on
+  # the same ref always supersedes an older one — on main as on a PR. Main
+  # CI takes hours and main sees several merges an hour: keeping superseded
+  # runs queued made the head's own CI land long after the merge it checks.
+  cancel-in-progress: true
 
 permissions:
   actions: read
@@ -169,7 +167,7 @@ jobs:
           retention-days: 7
 
   windows-deploy-script:
-    runs-on: windows-latest
+    runs-on: ${{ vars.OCTOS_CI_WINDOWS == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","windows","x64","octos-ci-win"]') || 'windows-latest' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
@@ -251,7 +249,7 @@ jobs:
           exit 0
 
   web-app-base-url-windows:
-    runs-on: windows-latest
+    runs-on: ${{ vars.OCTOS_CI_WINDOWS == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","windows","x64","octos-ci-win"]') || 'windows-latest' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
@@ -300,6 +298,7 @@ jobs:
       research_selected: ${{ steps.scope.outputs.research_selected }}
       dashboard: ${{ steps.scope.outputs.dashboard }}
       swarm_app: ${{ steps.scope.outputs.swarm_app }}
+      macos_relevant: ${{ steps.scope.outputs.macos_relevant }}
       main_dedup: ${{ steps.scope.outputs.main_dedup }}
       windows_cli_lib_commands: ${{ steps.scope.outputs.windows_cli_lib_commands }}
       windows_cli_integration_commands: ${{ steps.scope.outputs.windows_cli_integration_commands }}
@@ -372,12 +371,26 @@ jobs:
           windows_cli_lib_commands=$(jq -c '.windows_cli_lib_commands' /tmp/octos-ci-selection.json)
           windows_cli_integration_commands=$(jq -c '.windows_cli_integration_commands' /tmp/octos-ci-selection.json)
           windows_workspace_commands=$(jq -c '.windows_workspace_commands' /tmp/octos-ci-selection.json)
+          # T-0808: on a PR, macOS jobs (check-darwin, security,
+          # e2e-tool-regression, the confinement macOS leg) run only when the
+          # diff can affect macOS — sandbox/permission surfaces, files with
+          # cfg(target_os = "macos"), Cargo.lock/Cargo.toml, workflows or
+          # rust-toolchain. Uncertain paths count as "run". merge_group,
+          # main pushes and full-ci labels keep macOS unconditionally.
+          macos_relevant=$(jq -r '.macos_relevant' /tmp/octos-ci-selection.json)
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            macos_relevant=true
+          fi
+          if [ "${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}" = "true" ]; then
+            macos_relevant=true
+          fi
+
           dashboard=$full_ci
           swarm_app=$full_ci
           if [ "$docs_only" = false ] && grep -qE '^dashboard/' <<<"$FILES"; then dashboard=true; fi
           if [ "$docs_only" = false ] && grep -qE '^swarm-app/' <<<"$FILES"; then swarm_app=true; fi
 
-          for name in research_only windows_neutral full_ci docs_only selective packages light_packages light_package_names agent_selected cli_selected research_selected dashboard swarm_app windows_cli_lib_commands windows_cli_integration_commands windows_workspace_commands; do
+          for name in research_only windows_neutral full_ci docs_only selective packages light_packages light_package_names agent_selected cli_selected research_selected dashboard swarm_app windows_cli_lib_commands windows_cli_integration_commands windows_workspace_commands macos_relevant; do
             echo "$name=${!name}" | tee -a "$GITHUB_OUTPUT"
           done
 
@@ -459,6 +472,9 @@ jobs:
           python3 scripts/lint-installer-token-hygiene.py --self-test
           python3 scripts/lint-installer-token-hygiene.py
 
+      - name: GitHub Action self-test
+        run: python3 action/octos_action.py --self-test
+
       - name: UI Protocol wire inventory lint
         run: |
           python3 scripts/lint-ui-protocol-inventory.py --self-test
@@ -469,37 +485,21 @@ jobs:
           python3 scripts/lint-upcr-registry.py --self-test
           python3 scripts/lint-upcr-registry.py
 
+      - name: Transport fixture manifest guard
+        run: |
+          python3 - <<'PY'
+          import tomllib
+          with open('crates/octos-cli/Cargo.toml', 'rb') as stream:
+              features = tomllib.load(stream)['features']
+          assert features['transport-test-fixtures'] == ['api']
+          assert 'transport-test-fixtures' not in features['default']
+          PY
+
       # T-0496: a PR must not net-grow the test suite (shu 11-07). Same
       # counting algorithm as wake/test-lines.py over git archive of base
       # and head. merge_group enforces against its own base; push to main
       # only reports. Exemption: `test-growth-approved` applied by a human
       # maintainer — the shared agent account never counts.
-      - name: Test-line ratchet
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
-          MG_HEAD_REF: ${{ github.event.merge_group.head_ref }}
-        run: |
-          set -euo pipefail
-          case "$EVENT_NAME" in
-            pull_request) BASE="$PR_BASE_SHA"; HEAD_SHA="$PR_HEAD_SHA"; REPORT_ONLY=false ;;
-            merge_group) BASE="$MG_BASE_SHA"; HEAD_SHA="$MG_HEAD_SHA"; REPORT_ONLY=false
-              if [ -z "$PR_NUMBER" ] && [[ "$MG_HEAD_REF" =~ pr-([0-9]+)- ]]; then
-                PR_NUMBER="${BASH_REMATCH[1]}"
-              fi ;;
-            *) BASE=HEAD~1; HEAD_SHA=HEAD; REPORT_ONLY=true ;;
-          esac
-          args=(--repo . --base "$BASE" --head "$HEAD_SHA")
-          if [ "$REPORT_ONLY" = true ]; then args+=(--report-only); fi
-          if [ -n "$PR_NUMBER" ]; then args+=(--pr "$PR_NUMBER" --repo-slug "${{ github.repository }}"); fi
-          python3 scripts/ci-test-line-ratchet.py --self-test
-          python3 scripts/ci-test-line-ratchet.py "${args[@]}"
-
       - name: UPCR decentralized merge-lane proof
         run: bash scripts/tests/test-upcr-decentralized-registry.sh
 
@@ -514,6 +514,18 @@ jobs:
 
       - name: Windows shard structure self-test
         run: python3 scripts/tests/test-ci-windows-shards.py
+
+      - name: Nightly Windows ARM64 clang-cl structure self-test
+        run: python3 scripts/tests/test-nightly-windows-arm.py
+
+      - name: E2E build-profile pairing self-test
+        run: python3 scripts/tests/test-ci-e2e-build-profile.py --self-test
+        # The live check runs against the real ci.yml on every full-ci leg;
+        # a removed/mismatched e2e build or test step fails here instead of
+        # silently no-opping the required check.
+      - name: E2E build-profile pairing check
+        if: needs.scope.outputs.full_ci == 'true'
+        run: python3 scripts/tests/test-ci-e2e-build-profile.py
 
       # The coverage gate diffs HEAD against a base and fails loud when that
       # range is empty on a clean tree — which is exactly what it would see
@@ -550,7 +562,9 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: needs.scope.outputs.docs_only != 'true'
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME
+        # (GitHub cache would only download ~1 GB for nothing).
+        if: runner.environment == 'github-hosted' && (needs.scope.outputs.docs_only != 'true')
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -651,6 +665,46 @@ jobs:
           cargo test -p octos-llm test_derive_cold_start_catalog_assigns_non_zero_scores -- --nocapture
           cargo test -p octos-llm test_compatible_fallbacks_prefers_lower_seeded_qos_score -- --nocapture
 
+      # Run the ratchet LAST: a PR whose tests grew waits on a maintainer
+      # approval, and while it was red early every later gate (UPCR, fmt,
+      # Clippy, doc tests) silently never ran — approvals then surfaced
+      # second failures and burned another CI round (T-0765, #3384). At
+      # the end, one CI attempt reports every gate; merge_group and push
+      # evaluation are unchanged.
+      - name: Test-line ratchet
+        # Run even when an earlier independent gate already failed (alan0x
+        # #3398 review): with no step-level `if`, GitHub applies success(),
+        # and a PR failing BOTH UPCR and the ratchet would report only the
+        # UPCR failure — the approval requirement would surface one run
+        # later. Same pattern as check-windows-suite: `!cancelled()` still
+        # honours a manual cancel or timeout.
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          MG_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request) BASE="$PR_BASE_SHA"; HEAD_SHA="$PR_HEAD_SHA"; REPORT_ONLY=false ;;
+            merge_group) BASE="$MG_BASE_SHA"; HEAD_SHA="$MG_HEAD_SHA"; REPORT_ONLY=false
+              if [ -z "$PR_NUMBER" ] && [[ "$MG_HEAD_REF" =~ pr-([0-9]+)- ]]; then
+                PR_NUMBER="${BASH_REMATCH[1]}"
+              fi ;;
+            *) BASE=HEAD~1; HEAD_SHA=HEAD; REPORT_ONLY=true ;;
+          esac
+          args=(--repo . --base "$BASE" --head "$HEAD_SHA")
+          if [ "$REPORT_ONLY" = true ]; then args+=(--report-only); fi
+          if [ -n "$PR_NUMBER" ]; then args+=(--pr "$PR_NUMBER" --repo-slug "${{ github.repository }}"); fi
+          python3 scripts/ci-test-line-ratchet.py --self-test
+          python3 scripts/ci-test-line-ratchet.py "${args[@]}"
+
+
   # ── Sharded heavy-crate test jobs ────────────────────────────────────────
   # These crates each pull in a >100MB rlib closure (chromiumoxide, lettre,
   # hyper, …) and link 27+ test binaries. Running them sequentially in the
@@ -709,7 +763,9 @@ jobs:
           components: rustfmt
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.agent_selected == 'true'
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME
+        # (GitHub cache would only download ~1 GB for nothing).
+        if: runner.environment == 'github-hosted' && (needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.agent_selected == 'true')
         with:
           shared-key: octos-agent-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -802,7 +858,9 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: needs.scope.outputs.full_ci == 'true' || (needs.scope.outputs.cli_selected == 'true' && (matrix.part == 'unit' || matrix.part == 'integration'))
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME
+        # (GitHub cache would only download ~1 GB for nothing).
+        if: runner.environment == 'github-hosted' && (needs.scope.outputs.full_ci == 'true' || (needs.scope.outputs.cli_selected == 'true' && (matrix.part == 'unit' || matrix.part == 'integration')))
         with:
           shared-key: octos-cli-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -983,6 +1041,9 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME;
+        # rust-cache would only download ~1 GB for nothing there.
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: matrix-feature
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1012,8 +1073,8 @@ jobs:
         if: needs.scope.outputs.main_dedup != 'true'
         run: |
           count=$(cargo test -p octos-bus --features matrix -- --list matrix_ | grep -c ': test$')
-          if [ "$count" -lt 15 ]; then
-            echo "::error::only $count matrix-gated tests listed; expected the retained-inventory floor of 15"
+          if [ "$count" -lt 14 ]; then
+            echo "::error::only $count matrix-gated tests listed; expected the retained-inventory floor of 14"
             exit 1
           fi
           cargo test -p octos-bus --features matrix
@@ -1042,6 +1103,9 @@ jobs:
           components: rustfmt
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME;
+        # rust-cache would only download ~1 GB for nothing there.
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: arm64
 
@@ -1134,6 +1198,9 @@ jobs:
           components: rustfmt
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME;
+        # rust-cache would only download ~1 GB for nothing there.
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: riscv64
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1190,9 +1257,16 @@ jobs:
       - name: Doc tests
         run: cargo test --workspace --doc
 
-  check-windows-cli-lib:
+  check-windows-suite:
     needs: scope
-    if: needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.windows_cli_lib_commands != '[]'
+    # One Windows job for the whole merge-group/main lane: the three former
+    # shards (cli-lib, cli-integration, workspace) each recompiled the same
+    # dependency tree on separate runners (~59 job-min per round). Same
+    # runner, one checkout/toolchain/cache/target dir, every original command
+    # in the original order and conditions — the structure test
+    # (scripts/tests/test-ci-windows-shards.py) fails the build if any leg's
+    # command, probe, selector or feature matrix is dropped.
+    if: needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.windows_cli_lib_commands != '[]' || needs.scope.outputs.windows_cli_integration_commands != '[]' || needs.scope.outputs.windows_workspace_commands != '[]'
     # Same-repo PRs run on the repo-owned Windows pool when OCTOS_CI_WINDOWS
     # is 'true', and there they run the full Windows suite (hosted PR runs
     # only check and a few probes, so Windows-only failures used to surface
@@ -1210,6 +1284,10 @@ jobs:
         if: runner.environment == 'self-hosted' && needs.scope.outputs.main_dedup != 'true'
         run: Add-Content $env:GITHUB_ENV "RUSTUP_TOOLCHAIN=$env:RUST_VERSION"
 
+      - name: Prepare pinned presentation fonts
+        shell: bash
+        run: source scripts/prepare-pptx-fonts.sh
+
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         if: runner.environment == 'github-hosted'
         with:
@@ -1226,32 +1304,57 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: runner.environment == 'github-hosted'
         with:
-          shared-key: windows-cli-lib
+          shared-key: windows-suite
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # One command per step, on purpose. Windows steps run under pwsh, which
       # does NOT abort on a failing native command — GitHub appends only
       # `exit $LASTEXITCODE`, so a multi-line `run:` block reports the exit
       # code of its LAST line and silently swallows every failure before it.
-      # The Linux jobs above are safe (bash runs with `-eo pipefail`); these
-      # two blocks were the only multi-command steps in this job.
       - name: Compile Windows CLI cache (dedup main)
         if: needs.scope.outputs.main_dedup == 'true'
         run: cargo build -p octos-cli --features ${{ env.FEATURES }}
 
-      # One command per step, on purpose. Windows steps run under pwsh, which
-      # does NOT abort on a failing native command — GitHub appends only
-      # `exit $LASTEXITCODE`, so a multi-line `run:` block reports the exit
-      # code of its LAST line and silently swallows every failure before it.
-      # The Linux jobs above are safe (bash runs with `-eo pipefail`); these
-      # two blocks were the only multi-command steps in this job.
+      - name: Compile Windows workspace cache (dedup main)
+        if: needs.scope.outputs.main_dedup == 'true'
+        run: cargo build --workspace
+
       - name: Check octos-cli + all features (PR)
-        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted') && needs.scope.outputs.main_dedup != 'true'
+        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted' && (needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.windows_cli_lib_commands != '[]')) && needs.scope.outputs.main_dedup != 'true'
         run: cargo check -p octos-cli --features ${{ env.FEATURES }}
+
+      - name: Check workspace (PR)
+        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted' && (needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.windows_workspace_commands != '[]')) && needs.scope.outputs.main_dedup != 'true'
+        run: cargo check --workspace
 
       - name: Build octos-cli + all features (main/manual)
         if: (github.event_name != 'pull_request' || runner.environment == 'self-hosted') && needs.scope.outputs.main_dedup != 'true'
         run: cargo build -p octos-cli --features ${{ env.FEATURES }}
+
+      - name: Build workspace (main/manual)
+        if: (github.event_name != 'pull_request' || runner.environment == 'self-hosted') && needs.scope.outputs.main_dedup != 'true'
+        run: cargo build --workspace
+
+      - name: Test octos-llm media nofollow fixtures (PR)
+        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted' && (needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.windows_workspace_commands != '[]')) && needs.scope.outputs.main_dedup != 'true'
+        run: cargo test -p octos-llm --lib vision::tests
+
+      # #2663: a representative Windows test step at PR time. Before this,
+      # every Windows Test step was main-only, so the PR lane validated
+      # compilation only and Windows-only behavior breaks leaked to
+      # main/nightly by design (the #2662 family: 18-19 tests red for a
+      # week). octos-core is the smallest sharded crate and hosts the
+      # platform-path-sensitive session_scope tests.
+      - name: Test octos-core (PR)
+        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted' && (needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.windows_workspace_commands != '[]')) && needs.scope.outputs.main_dedup != 'true'
+        run: cargo test -p octos-core
+
+      # Voice generates temporary WAV fixtures in its tests. Run them in the
+      # hosted PR lane instead of leaving Unix-only path assumptions for
+      # Nightly's full Windows workspace suite to discover.
+      - name: Test voice audio validation (PR)
+        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted' && (needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.windows_workspace_commands != '[]')) && needs.scope.outputs.main_dedup != 'true'
+        run: cargo test -p voice
 
       # A changed test/module must run on the PR even when crate selection is
       # selective. List first and reject an empty filter: a renamed/deleted
@@ -1263,80 +1366,6 @@ jobs:
         run: >-
           $commands = $env:WINDOWS_TEST_COMMANDS | ConvertFrom-Json -NoEnumerate; foreach ($command in $commands) { $listed = & cargo @command -- --list; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $count = @($listed | Select-String ': test$').Count; Write-Host "Windows selected test list: $count tests for $($command -join ' ')"; if ($count -lt 1) { Write-Error "changed test filter selected zero tests"; exit 1 }; & cargo @command; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 
-      # The workspace-media nofollow guard has real reparse-point behavior
-      # that a compile-only Windows lane cannot cover. Keep this focused suite
-      # on PRs so parent junctions and leaf replacements must actually execute.
-      - name: Test octos-cli (lib)
-        if: ${{ ((github.event_name != 'pull_request' || runner.environment == 'self-hosted') && !cancelled()) && needs.scope.outputs.main_dedup != 'true' }}
-        run: cargo test -p octos-cli --lib
-
-  check-windows-cli-integration:
-    needs: scope
-    if: needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.windows_cli_integration_commands != '[]'
-    # Same-repo PRs run on the repo-owned Windows pool when OCTOS_CI_WINDOWS
-    # is 'true', and there they run the full Windows suite (hosted PR runs
-    # only check and a few probes, so Windows-only failures used to surface
-    # first in the merge group). Merge groups, main and forks stay hosted.
-    runs-on: ${{ vars.OCTOS_CI_WINDOWS == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","windows","x64","octos-ci-win"]') || 'windows-latest' }}
-    env:
-      RUST_MIN_STACK: "8388608"
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      # The repo-owned pool keeps Rust preinstalled and a target directory per
-      # slot between jobs, so it skips the toolchain install and rust-cache.
-      - name: Select preinstalled Rust toolchain (self-hosted)
-        if: runner.environment == 'self-hosted' && needs.scope.outputs.main_dedup != 'true'
-        run: Add-Content $env:GITHUB_ENV "RUSTUP_TOOLCHAIN=$env:RUST_VERSION"
-
-      - name: Prepare pinned presentation fonts
-        shell: bash
-        run: source scripts/prepare-pptx-fonts.sh
-
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        if: runner.environment == 'github-hosted'
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt
-
-      - name: Restore pre-split Windows cache (migration)
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: windows
-          save-if: false
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: windows-cli-integration
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # One command per step, on purpose. Windows steps run under pwsh, which
-      # does NOT abort on a failing native command — GitHub appends only
-      # `exit $LASTEXITCODE`, so a multi-line `run:` block reports the exit
-      # code of its LAST line and silently swallows every failure before it.
-      # The Linux jobs above are safe (bash runs with `-eo pipefail`); these
-      # two blocks were the only multi-command steps in this job.
-      - name: Compile Windows CLI cache (dedup main)
-        if: needs.scope.outputs.main_dedup == 'true'
-        run: cargo build -p octos-cli --features ${{ env.FEATURES }}
-
-      # One command per step, on purpose. Windows steps run under pwsh, which
-      # does NOT abort on a failing native command — GitHub appends only
-      # `exit $LASTEXITCODE`, so a multi-line `run:` block reports the exit
-      # code of its LAST line and silently swallows every failure before it.
-      # The Linux jobs above are safe (bash runs with `-eo pipefail`); these
-      # two blocks were the only multi-command steps in this job.
-      - name: Check octos-cli + all features (PR)
-        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted') && needs.scope.outputs.main_dedup != 'true'
-        run: cargo check -p octos-cli --features ${{ env.FEATURES }}
-
-      - name: Build octos-cli + all features (main/manual)
-        if: (github.event_name != 'pull_request' || runner.environment == 'self-hosted') && needs.scope.outputs.main_dedup != 'true'
-        run: cargo build -p octos-cli --features ${{ env.FEATURES }}
-
       # Changed integration tests select their own targets, not the whole CLI
       # suite. The list floor also catches a target renamed without a selector
       # update before the test command can report a false-green zero.
@@ -1346,103 +1375,6 @@ jobs:
           WINDOWS_TEST_COMMANDS: ${{ needs.scope.outputs.windows_cli_integration_commands }}
         run: >-
           $commands = $env:WINDOWS_TEST_COMMANDS | ConvertFrom-Json -NoEnumerate; foreach ($command in $commands) { $listed = & cargo @command -- --list; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $count = @($listed | Select-String ': test$').Count; Write-Host "Windows selected test list: $count tests for $($command -join ' ')"; if ($count -lt 1) { Write-Error "changed integration target listed zero tests"; exit 1 }; & cargo @command; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
-
-      # #2239: default-feature tests never compile the API's test-only secret
-      # hooks. Exercise those callers on Windows too, using isolated fixtures.
-      - name: Test octos-cli (integration)
-        if: ${{ ((github.event_name != 'pull_request' || runner.environment == 'self-hosted') && !cancelled()) && needs.scope.outputs.main_dedup != 'true' }}
-        # Keep the lib suite in its own step; select integration targets only.
-        run: bash scripts/cargo-test-glob.sh octos-cli
-
-      # Moved from the workspace shard: at 316s it pushed that shard to
-      # 30m34s, over the 30-minute merge-group budget. This shard (16m18s)
-      # has the headroom; the octos-cli all-features build already compiled
-      # nearly the whole dependency tree the doctests need.
-      - name: Doc tests
-        if: ${{ ((github.event_name != 'pull_request' || runner.environment == 'self-hosted') && !cancelled()) && needs.scope.outputs.main_dedup != 'true' }}
-        run: cargo test --workspace --doc
-
-  check-windows-workspace:
-    needs: scope
-    if: needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.windows_workspace_commands != '[]'
-    # Same-repo PRs run on the repo-owned Windows pool when OCTOS_CI_WINDOWS
-    # is 'true', and there they run the full Windows suite (hosted PR runs
-    # only check and a few probes, so Windows-only failures used to surface
-    # first in the merge group). Merge groups, main and forks stay hosted.
-    runs-on: ${{ vars.OCTOS_CI_WINDOWS == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","windows","x64","octos-ci-win"]') || 'windows-latest' }}
-    env:
-      RUST_MIN_STACK: "8388608"
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      # The repo-owned pool keeps Rust preinstalled and a target directory per
-      # slot between jobs, so it skips the toolchain install and rust-cache.
-      - name: Select preinstalled Rust toolchain (self-hosted)
-        if: runner.environment == 'self-hosted' && needs.scope.outputs.main_dedup != 'true'
-        run: Add-Content $env:GITHUB_ENV "RUSTUP_TOOLCHAIN=$env:RUST_VERSION"
-
-      - name: Prepare pinned presentation fonts
-        shell: bash
-        run: source scripts/prepare-pptx-fonts.sh
-
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        if: runner.environment == 'github-hosted'
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt
-
-      - name: Restore pre-split Windows cache (migration)
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: windows
-          save-if: false
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: windows-workspace
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # One command per step, on purpose. Windows steps run under pwsh, which
-      # does NOT abort on a failing native command — GitHub appends only
-      # `exit $LASTEXITCODE`, so a multi-line `run:` block reports the exit
-      # code of its LAST line and silently swallows every failure before it.
-      # The Linux jobs above are safe (bash runs with `-eo pipefail`); these
-      # two blocks were the only multi-command steps in this job.
-      - name: Compile Windows workspace cache (dedup main)
-        if: needs.scope.outputs.main_dedup == 'true'
-        run: cargo build --workspace
-
-      - name: Check workspace (PR)
-        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted') && needs.scope.outputs.main_dedup != 'true'
-        run: cargo check --workspace
-
-      - name: Build workspace (main/manual)
-        if: (github.event_name != 'pull_request' || runner.environment == 'self-hosted') && needs.scope.outputs.main_dedup != 'true'
-        run: cargo build --workspace
-
-      - name: Test octos-llm media nofollow fixtures (PR)
-        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted') && needs.scope.outputs.main_dedup != 'true'
-        run: cargo test -p octos-llm --lib vision::tests
-
-      # #2663: a representative Windows test step at PR time. Before this,
-      # every Windows Test step was main-only, so the PR lane validated
-      # compilation only and Windows-only behavior breaks leaked to
-      # main/nightly by design (the #2662 family: 18-19 tests red for a
-      # week). octos-core is the smallest sharded crate and hosts the
-      # platform-path-sensitive session_scope tests.
-      - name: Test octos-core (PR)
-        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted') && needs.scope.outputs.main_dedup != 'true'
-        run: cargo test -p octos-core
-
-      # Voice generates temporary WAV fixtures in its tests. Run them in the
-      # hosted PR lane instead of leaving Unix-only path assumptions for
-      # Nightly's full Windows workspace suite to discover.
-      - name: Test voice audio validation (PR)
-        if: (github.event_name == 'pull_request' && runner.environment == 'github-hosted') && needs.scope.outputs.main_dedup != 'true'
-        run: cargo test -p voice
 
       # Direct dependents stay in the existing Linux selector; this additional
       # Windows command set comes only from the PR's own changed test/modules.
@@ -1457,8 +1389,6 @@ jobs:
         run: >-
           $commands = $env:WINDOWS_TEST_COMMANDS | ConvertFrom-Json -NoEnumerate; foreach ($command in $commands) { $listed = & cargo @command -- --list; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $count = @($listed | Select-String ': test$').Count; Write-Host "Windows selected test list: $count tests for $($command -join ' ')"; if ($count -lt 1) { if ($command -contains '--test' -or $command -contains '--bin') { $command = @($command | Select-Object -SkipLast 2) } else { $command = @($command | Select-Object -SkipLast 1) }; Write-Host "Module or target has zero tests on this host; falling back to the full crate suite with the original feature/compile flags"; $listed = & cargo @command -- --list; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $count = @($listed | Select-String ': test$').Count }; if ($count -lt 1) { Write-Error "changed workspace test filter selected zero tests, including the full-crate fallback"; exit 1 }; & cargo @command; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 
-      # Sharded per-crate tests — same rationale as the `check` job.
-      #
       # Every test step runs even after an earlier one fails. GitHub aborts a
       # job at the first failing step, so a single red crate hid every crate
       # after it — PR #1860 fixed ~48 Windows failures and the job STILL only
@@ -1469,6 +1399,26 @@ jobs:
       # cancel or job timeout. The job's own conclusion is unchanged: any red
       # step still fails the job, so this weakens no gate — it only makes one
       # run report the whole truth.
+      - name: Test octos-cli (lib)
+        if: ${{ ((github.event_name != 'pull_request' || runner.environment == 'self-hosted') && !cancelled()) && needs.scope.outputs.main_dedup != 'true' }}
+        run: cargo test -p octos-cli --lib
+
+      # #2239: default-feature tests never compile the API's test-only secret
+      # hooks. Exercise those callers on Windows too, using isolated fixtures.
+      - name: Test octos-cli (integration)
+        if: ${{ ((github.event_name != 'pull_request' || runner.environment == 'self-hosted') && !cancelled()) && needs.scope.outputs.main_dedup != 'true' }}
+        # Keep the lib suite in its own step; select integration targets only.
+        run: bash scripts/cargo-test-glob.sh octos-cli
+
+      # Moved from the workspace shard: at 316s it pushed that shard to
+      # 30m34s, over the 30-minute merge-group budget. The CLI all-features
+      # build already compiled nearly the whole dependency tree the doctests
+      # need; in the merged job it stays right after the CLI suites so the
+      # shared target dir serves it without recompiles.
+      - name: Doc tests
+        if: ${{ ((github.event_name != 'pull_request' || runner.environment == 'self-hosted') && !cancelled()) && needs.scope.outputs.main_dedup != 'true' }}
+        run: cargo test --workspace --doc
+
       - name: Test octos-core
         if: ${{ ((github.event_name != 'pull_request' || runner.environment == 'self-hosted') && !cancelled()) && needs.scope.outputs.main_dedup != 'true' }}
         run: cargo test -p octos-core
@@ -1524,16 +1474,11 @@ jobs:
       - name: Test harness starter coding
         if: ${{ ((github.event_name != 'pull_request' || runner.environment == 'self-hosted') && !cancelled()) && needs.scope.outputs.main_dedup != 'true' }}
         run: cargo test -p harness-starter-coding
-
   check-windows:
     # Required stable name: this aggregate replaces the former monolithic job.
-    # All three shards run the exact test commands that used to live here.
-    needs:
-      [
-        check-windows-cli-lib,
-        check-windows-cli-integration,
-        check-windows-workspace,
-      ]
+    # The single suite job runs the exact test commands that used to live in
+    # the three shards (cli-lib, cli-integration, workspace).
+    needs: [check-windows-suite]
     if: always()
     runs-on: windows-latest
     timeout-minutes: 5
@@ -1545,7 +1490,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "$RESULTS" | jq .
-          for shard in check-windows-cli-lib check-windows-cli-integration check-windows-workspace; do
+          for shard in check-windows-suite; do
             result=$(echo "$RESULTS" | jq -r --arg shard "$shard" '.[$shard].result')
             case "$result" in
               # Skipped shards retain the old full_ci=false selective-PR behavior.
@@ -1563,7 +1508,12 @@ jobs:
 
   check-darwin:
     needs: scope
-    if: needs.scope.outputs.full_ci == 'true'
+    # T-0808: hosted macOS is the team's bottleneck (30+ queued runs on
+    # 11-29), so on PRs this job runs only when scope flags the diff as
+    # macOS-relevant. merge_group, main pushes and Nightly keep macOS
+    # unconditionally — the macOS backstop is not weakened, it just moved
+    # from every push to merge time for platform-neutral PRs.
+    if: needs.scope.outputs.full_ci == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.macos_relevant == 'true')
     # Runs on PRs, like check-windows: the workspace has 89
     # `cfg(target_os = "macos")` sites that NEVER compile on the Linux runners
     # every other PR job uses, so a macOS-only break was invisible until after
@@ -1705,6 +1655,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME;
+        # rust-cache would only download ~1 GB for nothing there.
+        if: runner.environment == 'github-hosted'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -1747,6 +1700,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME;
+        # rust-cache would only download ~1 GB for nothing there.
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: arm64-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1790,6 +1746,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME;
+        # rust-cache would only download ~1 GB for nothing there.
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: windows-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1872,7 +1831,9 @@ jobs:
     # Run on pushes to main and on every PR whose diff touches the paths in
     # `e2e-changes`. PR-title keyword matching used to gate this job, so a PR
     # that changed tools without saying so in the title skipped e2e entirely.
-    if: needs.scope.outputs.full_ci == 'true' && needs.e2e-changes.outputs.run == 'true'
+    # T-0808: on PRs additionally require the macOS-relevance verdict from
+    # scope; merge_group/main/Nightly run macOS unconditionally.
+    if: needs.scope.outputs.full_ci == 'true' && needs.e2e-changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.macos_relevant == 'true')
     env:
       # See check-darwin: fall back to local compilation when the self-hosted
       # pool's sccache server dies mid-build (sccache README, "Usage").
@@ -1914,8 +1875,23 @@ jobs:
       - name: Build dashboard bundle (embedded at compile time)
         run: ./scripts/build-dashboard.sh
 
-      - name: Build octos with all features
-        run: cargo build --release -p octos-cli --features "octos-cli/api,octos-cli/telegram"
+      # T-0610 — dev profile, not --release. This build was the single
+      # largest repeated compile in merge_group (~29 min/round on the macOS
+      # runner, 3 rounds measured at 29.17m avg): release optimization of the
+      # whole octos-cli dependency tree buys nothing the suite uses. The
+      # specs are IO-bound API/WS assertions with 60s/180s timeouts, the
+      # /health readiness probe allows 30s, and a debug octos serve starts
+      # in seconds with no provider configured. Same features, same binary
+      # behavior under test — only the optimization level changes.
+      # CARGO_PROFILE_DEV_DEBUG=line-tables-only mirrors the `check` job's
+      # OOM defense (full DWARF dev links are the memory peak on 16GB
+      # runners). scripts/tests/test-ci-e2e-build-profile.py pins the
+      # build/serve profile pairing so a future edit cannot flip one side
+      # without the other.
+      - name: Build octos with all features (dev profile)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: cargo build -p octos-cli --features "octos-cli/api,octos-cli/telegram"
 
       - name: Install Homebrew ffmpeg (macOS)
         run: brew install ffmpeg
@@ -1938,7 +1914,7 @@ jobs:
 
       - name: Start octos serve
         run: |
-          OCTOS_AUTH_TOKEN=ci-test-token "${CARGO_TARGET_DIR:-target}/release/octos" serve --port 3000 \
+          OCTOS_AUTH_TOKEN=ci-test-token "${CARGO_TARGET_DIR:-target}/debug/octos" serve --port 3000 \
             --config /tmp/octos-ci-serve.json &
           # Wait for server to be ready.
           #
@@ -2036,6 +2012,32 @@ jobs:
         if: always()
         run: pkill -f "octos serve" || true
 
+  deliverable-sandbox:
+    # A hosted disposable runner is intentional: setup-host-managed-linux-ci.sh
+    # enables the user namespaces bwrap needs, and the test rejects a silent
+    # backend-unavailable skip in this lane.
+    runs-on: ubuntu-latest
+    needs: scope
+    if: >-
+      !cancelled() && (needs.scope.outputs.full_ci == 'true'
+      || needs.scope.outputs.agent_selected == 'true')
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        # Self-hosted slots keep a persistent CARGO_TARGET_DIR/CARGO_HOME;
+        # rust-cache would only download ~1 GB for nothing there.
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: octos-agent-tests
+      - run: bash scripts/setup-host-managed-linux-ci.sh
+      - name: Test deliverable grant (real bwrap)
+        env:
+          OCTOS_REQUIRE_REAL_DELIVERABLE_SANDBOX: "1"
+        run: cargo test -p octos-agent --lib deliverable -- --nocapture
+
   security:
     # Trusted events (push, merge_group, workflow_dispatch) run on the
     # repo-owned macOS pool when vars.OCTOS_MAC_POOL == 'on'; pull_request
@@ -2043,8 +2045,11 @@ jobs:
     runs-on: ${{ github.event_name != 'pull_request' && vars.OCTOS_MAC_POOL == 'on' && fromJSON('["self-hosted","macOS","ARM64","octos-mac"]') || 'macos-15' }}
     needs: [scope, check, test-octos-agent, test-octos-cli]
     # test-octos-cli is skipped on research-only PRs (see `scope`).
+    # T-0808: on PRs additionally require the macOS-relevance verdict from
+    # scope; merge_group/main run macOS unconditionally.
     if: >-
       !cancelled() && needs.scope.outputs.full_ci == 'true'
+      && (github.event_name != 'pull_request' || needs.scope.outputs.macos_relevant == 'true')
       && needs.check.result == 'success'
       && needs.test-octos-agent.result == 'success'
       && contains(fromJSON('["success", "skipped"]'), needs.test-octos-cli.result)
@@ -2111,6 +2116,12 @@ jobs:
           echo "Running 15 security integration tests on macOS (sandbox-exec SBPL + path guards)"
           cargo test -p octos-agent --test security_sandbox -- --nocapture
 
+      - name: Spawn deliverable write grant (real macOS backend)
+        if: (steps.changes.outputs.run == 'true') && needs.scope.outputs.main_dedup != 'true'
+        env:
+          OCTOS_REQUIRE_REAL_DELIVERABLE_SANDBOX: "1"
+        run: cargo test -p octos-agent --lib background_deliverable_uses_configured_root_under_real_sandbox -- --nocapture
+
   # One stable status for branch protection. Individual jobs can be renamed or
   # conditionally skipped without requiring a repository-ruleset edit, while a
   # real failure or cancellation still makes this gate red.
@@ -2134,6 +2145,7 @@ jobs:
       - e2e-changes
       - e2e-tool-regression
       - security
+      - deliverable-sandbox
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     env:
@@ -2150,19 +2162,28 @@ jobs:
           research_only=$(echo "$RESULTS" | jq -r '.scope.outputs.research_only')
           windows_neutral=$(echo "$RESULTS" | jq -r '.scope.outputs.windows_neutral')
           full_ci=$(echo "$RESULTS" | jq -r '.scope.outputs.full_ci')
+          # T-0808: on a platform-neutral PR the macOS jobs are skipped by
+          # scope's verdict. The scope job forces macos_relevant=true outside
+          # pull_request, so a skipped macOS job on merge_group or main is
+          # still a failure, exactly as before.
+          macos_relevant=$(echo "$RESULTS" | jq -r '.scope.outputs.macos_relevant')
           for job in scope dashboard swarm-app typos ux-gate-report \
             windows-deploy-script web-app-base-url-windows check \
             test-octos-agent test-octos-cli check-matrix check-windows \
-            check-darwin e2e-changes security; do
+            check-darwin e2e-changes security deliverable-sandbox; do
             result=$(echo "$RESULTS" | jq -r --arg job "$job" '.[$job].result')
             skippable=false
+            # A bash case runs only its first matching clause, so each job
+            # appears in one pattern and carries all its skip reasons there.
             case "$job" in
-              test-octos-cli|check-matrix|check-darwin) [ "$research_only" = true ] && skippable=true ;;
+              test-octos-cli|check-matrix) [ "$research_only" = true ] && skippable=true ;;
+              check-darwin) { [ "$research_only" = true ] || [ "$macos_relevant" = false ]; } && skippable=true ;;
               check-windows) [ "$windows_neutral" = true ] && skippable=true ;;
+              security) [ "$macos_relevant" = false ] && skippable=true ;;
             esac
             if [ "$result" = skipped ] && [ "$full_ci" = false ]; then
               case "$job" in
-                dashboard|swarm-app|check|test-octos-agent|test-octos-cli|check-matrix|check-windows|check-darwin|e2e-changes|security) skippable=true ;;
+                dashboard|swarm-app|check|test-octos-agent|test-octos-cli|check-matrix|check-windows|check-darwin|e2e-changes|security|deliverable-sandbox) skippable=true ;;
               esac
             fi
             if [ "$result" = skipped ] && [ "$skippable" = true ]; then

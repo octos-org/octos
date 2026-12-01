@@ -540,9 +540,9 @@ pub struct Agent {
 }
 
 pub struct AgentConfig {
-    pub max_iterations: u32,          // default: 0 (interactive = unlimited)
-    pub max_tokens: Option<u32>,      // None = unlimited
-    pub max_timeout: Option<Duration>,// default: 1800s inactivity-aware timeout
+    pub max_iterations: u32,          // default: 0; positive = soft cap, max two mutation extensions
+    pub max_tokens: Option<u32>,      // None = unlimited; otherwise an absolute cap
+    pub max_timeout: Option<Duration>,// default: 1800s inactivity; bounded runs add 3x wall backstop
     pub save_episodes: bool,          // default: true
 }
 ```
@@ -551,8 +551,10 @@ pub struct AgentConfig {
 
 ```
 1. Build messages: system prompt + profile prompt + history + memory + input
-2. Loop (unlimited by default; explicit caps for unattended workers):
-   a. Check shutdown flag and token budget; emit activity heartbeat
+2. Loop (unlimited by default; explicit soft caps for unattended workers):
+   a. Check shutdown, absolute token/wall/iteration budgets and the soft cap;
+      only changed, previously unseen successful file-mutation fingerprints buy
+      up to two soft-cap extensions, then force tools-disabled final synthesis
    b. trim_to_context_window() — three-tier compaction if needed (M8.5)
    c. Call LLM via chat_stream() (llm_call.rs)
    d. Consume stream → accumulate text, tool_calls, tokens (streaming.rs)
@@ -675,7 +677,7 @@ pub struct ToolResult {
 | **save_memory** | name, content | Save / update an entity page in the memory bank. `name` is slugified (lowercase, spaces → hyphens); `content` is full markdown. `Exclusive` concurrency to avoid mid-write reads. |
 | **recall_memory** | name | Load the full markdown content of a memory bank entity by name. Names are listed in the Memory Bank section of the system prompt. |
 | **deep_search** | query | Multi-step research (built-in entrypoint into the deep-search app-skill) |
-| **deep_crawl** | url, max_depth, max_pages, path_prefix? | Recursively crawl a website via headless Chrome (CDP), extract text, save to disk. **All three of `url`, `max_depth` (1-10), `max_pages` (1-100) are required** — the description prompts the LLM to ask the user before calling. Source: `tools/site_crawl.rs` — the file name is historical; `Tool::name()` returns `"deep_crawl"`. |
+| **deep_crawl** | url, max_depth, max_pages, path_prefix? | Recursively crawl a website via headless Chrome (CDP), extract text, save to disk. **All three of `url`, `max_depth` (1-10), `max_pages` (1-100) are required** — the description prompts the LLM to ask the user before calling. Source: `crates/app-skills/deep-crawl` (bundled app-skill); the unregistered agent-local duplicate has been removed. |
 | **synthesize_research** | … | Synthesis pass paired with `deep_search` / `deep_crawl` (plugin protocol v2 wiring). |
 | **code_structure** | path? | Extract code structure (AST-based) |
 | **manage_skills** | action, name? | List/install/remove skills programmatically |
@@ -1535,7 +1537,7 @@ crates/
 │                        spawn, delegate, browser, ssrf,
 │                        check_background_tasks, tool_config,
 │                        check_workspace_contract,
-│                        deep_search, site_crawl  (registers as deep_crawl),
+│                        deep_search,
 │                        recall_memory, save_memory, send_file,
 │                        code_structure, git, synthesize_research,
 │                        research_utils, manage_skills, mcp_agent,

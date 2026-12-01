@@ -281,6 +281,9 @@ pub struct ToolContext {
     pub agent_definitions: Arc<AgentDefinitions>,
     /// Per-tool permission facts. M8.3 will populate this.
     pub permissions: ToolPermissions,
+    /// Effective grants of the registry handling this call. A snapshot shares
+    /// its binding with the parent, a newly rebound sandbox gets a fresh one.
+    pub effective_permissions: Option<Arc<crate::EffectivePermissions>>,
     /// File-state cache shared across tools in a turn (M8.4).
     ///
     /// File tools consult this cache on read and invalidate it on write. When
@@ -386,9 +389,44 @@ pub struct ToolContext {
     /// unknown" result rather than claiming success. `None` means the call
     /// is not attached to a cancellable turn (tests, detached workers).
     pub turn_cancel: Option<tokio_util::sync::CancellationToken>,
+    /// The session's sandbox: the one the shell, exec and bash tools of this
+    /// session run their commands in ([`ToolRegistry::sandbox`]). A tool
+    /// that starts a process for code the model wrote runs it through this
+    /// sandbox, and refuses when there is none. `None` means the call is not
+    /// attached to a session's tool registry (tests, detached workers).
+    pub sandbox: Option<Arc<dyn crate::sandbox::Sandbox>>,
 }
 
 impl ToolContext {
+    /// The direct SDK entry point has no parent registry. Honor an ambient
+    /// model invocation first. Only standalone calls use the configured
+    /// workspace access of the tool that the host constructed.
+    fn standalone_worker(workspace_write: bool) -> Self {
+        TOOL_CTX.try_with(Clone::clone).unwrap_or_else(|_| Self {
+            effective_permissions: Some(Arc::new(if workspace_write {
+                crate::EffectivePermissions::workspace_write()
+            } else {
+                crate::EffectivePermissions::read_only()
+                    .with_approval_policy(crate::ApprovalPolicy::Never)
+            })),
+            ..Self::zero()
+        })
+    }
+
+    fn native_worker_permissions(&self) -> eyre::Result<crate::EffectivePermissions> {
+        let mut permissions = **self
+            .effective_permissions
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("native worker requires a parent permission binding"))?;
+        // Native workers historically used workspace-scoped file tools and the
+        // safe command policy, even when the parent had full host access.
+        if permissions.is_dangerous() {
+            permissions.permission_profile = crate::PermissionProfile::WorkspaceWrite;
+        }
+        permissions.filesystem_scope = crate::FilesystemScope::Workspace;
+        Ok(permissions)
+    }
+
     /// Zero-value context suitable for unit tests and tools that do not need
     /// live executor wiring. Uses a [`crate::progress::SilentReporter`] and
     /// leaves every M8.x placeholder at its default.
@@ -423,6 +461,7 @@ impl ToolContext {
             file_attachment_paths: Vec::new(),
             agent_definitions: Arc::new(AgentDefinitions::new()),
             permissions: ToolPermissions::default(),
+            effective_permissions: None,
             file_state_cache: None,
             notifications: Arc::new(Notifications::new()),
             app_state: AppStateHandle::new(),
@@ -441,6 +480,7 @@ impl ToolContext {
             build_cache_usage: None,
             format_after_edit: false,
             turn_cancel: None,
+            sandbox: None,
         }
     }
 }
@@ -831,6 +871,8 @@ pub mod dora_bridge;
 pub mod edit_file;
 pub mod glob_tool;
 pub mod grep_tool;
+#[cfg(unix)]
+pub mod host_confined_search;
 pub mod http;
 pub mod list_dir;
 pub mod manage_skills;
@@ -840,10 +882,12 @@ pub mod memory_note;
 pub mod memory_search;
 pub mod message;
 pub mod peer_close;
+pub mod peer_fork;
 pub mod peer_gather;
 pub mod peer_handoff;
 pub mod peer_host_tool;
 pub mod peer_list;
+pub mod peer_reopen;
 pub mod peer_respond;
 pub mod peer_send_input;
 pub mod read_file;
@@ -857,8 +901,6 @@ pub mod save_memory;
 pub mod send_app_card;
 pub mod send_file;
 pub mod shell;
-#[allow(dead_code)]
-pub(crate) mod site_crawl;
 pub mod spawn;
 pub mod synthesize_research;
 pub(crate) mod terminal;
@@ -914,6 +956,7 @@ pub use memory_note::MemoryNoteTool;
 pub use memory_search::MemorySearchTool;
 pub use message::MessageTool;
 pub use peer_close::{PeerCloseCallback, PeerCloseTool};
+pub use peer_fork::{PeerForkCallback, PeerForkTool};
 pub use peer_gather::{PeerGatherCallback, PeerGatherTool};
 mod peer_publish;
 pub use peer_handoff::{
@@ -925,6 +968,7 @@ pub use peer_host_tool::{
 };
 pub use peer_list::{PeerListCallback, PeerListTool};
 pub use peer_publish::{PeerPublishCallback, PeerPublishTool};
+pub use peer_reopen::{PeerReopenCallback, PeerReopenTool};
 pub use peer_respond::{
     PeerRespondAnswer, PeerRespondCallback, PeerRespondRequest, PeerRespondTool,
 };
@@ -1555,10 +1599,38 @@ pub(crate) struct ReadMeta {
 /// windowed-read ledger needs. Kept as a distinct entry point so the many
 /// non-armed `read_no_follow` callers pay nothing for the extra `fstat`.
 pub(crate) async fn read_no_follow_with_meta(path: &Path) -> std::io::Result<(String, ReadMeta)> {
+    read_with_meta(path, None).await
+}
+
+/// Open every component relative to the already bound workspace. A sibling
+/// shell may replace directories concurrently, so checking a canonical path
+/// before a leaf-only O_NOFOLLOW open is insufficient.
+pub(crate) async fn read_confined_with_meta(
+    root: &Path,
+    path: &Path,
+) -> std::io::Result<(String, ReadMeta)> {
+    read_with_meta(path, Some(root)).await
+}
+
+async fn read_with_meta(path: &Path, root: Option<&Path>) -> std::io::Result<(String, ReadMeta)> {
     let path = path.to_owned();
+    let root = root.map(Path::to_owned);
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = open_no_follow_ro(&path)?;
+        let mut file = if let Some(root) = &root {
+            let relative = path.strip_prefix(root).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside workspace")
+            })?;
+            write_grant::open_confined(root, relative, write_grant::ConfinedLeaf::OpenExistingRead)?
+        } else {
+            open_no_follow_ro(&path)?
+        };
+        if root.is_some() && file.metadata()?.len() > 10_000_000 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "file exceeds read limit",
+            ));
+        }
         // fstat the DESCRIPTOR (not a re-resolution of the path): binds the
         // epoch to the exact inode these bytes are read from.
         let epoch = file

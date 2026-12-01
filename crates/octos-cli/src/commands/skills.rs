@@ -1,13 +1,15 @@
-//! Skills command: list, install, and remove skills.
+//! Skills command: list, install, and remove skills, and develop one from
+//! its Rust source (`dev`, `run`, `check`).
 
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use colored::Colorize;
 use eyre::{Result, WrapErr};
+use octos_agent::plugins::source_runtime;
 use serde::{Deserialize, Serialize};
 
-use super::Executable;
+use super::{Executable, skills_dev};
 
 /// RFC-2 (issue #1291): validate a skill directory's `manifest.json`
 /// against the strict octos JSON schema validator before we commit
@@ -23,7 +25,7 @@ use super::Executable;
 /// - Operators who need to install a known-bad manifest can set
 ///   `OCTOS_MANIFEST_VALIDATION=lenient` (Draft 07 sanity only) or
 ///   `=off` (skip entirely). Default is `strict`.
-fn validate_skill_manifest(skill_dir: &Path) -> Result<()> {
+pub(super) fn validate_skill_manifest(skill_dir: &Path) -> Result<()> {
     let manifest_path = skill_dir.join("manifest.json");
     if !manifest_path.exists() {
         return Ok(());
@@ -74,6 +76,17 @@ pub struct InstallResult {
 
 const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/octos-org/octos-hub/main/registry.json";
+
+/// Resolve the registry URL: an explicit argument wins, then the
+/// `OCTOS_SKILLS_REGISTRY_URL` override (private-registry operators and
+/// isolated tests), then the public default. Kept in one place so the
+/// search projection and the reviewed-install re-fetch can never drift.
+fn resolve_registry_url(override_url: Option<&str>) -> String {
+    override_url
+        .map(str::to_owned)
+        .or_else(|| std::env::var("OCTOS_SKILLS_REGISTRY_URL").ok())
+        .unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned())
+}
 
 /// Pre-built binary info for a specific platform.
 #[derive(Debug, Clone, Deserialize)]
@@ -273,6 +286,63 @@ pub enum SkillsSubcommand {
         #[arg(long)]
         branch: Option<String>,
     },
+    /// Register a skill crate to run from its Rust source through the Relax
+    /// JIT (experimental): a source edit is live on the next tool call.
+    Dev {
+        /// Skill crate folder (Cargo.toml, manifest.json, SKILL.md).
+        path: PathBuf,
+        /// Environment for the skill, written into its launcher: NAME=VALUE,
+        /// or NAME to take the current value. Repeatable.
+        #[arg(long = "env", value_name = "NAME[=VALUE]")]
+        env: Vec<String>,
+        /// Skip the first run, which compiles and caches the skill.
+        #[arg(long)]
+        no_warm: bool,
+        /// Replace an installed skill of the same name.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Call one tool of a skill from its Rust source through the Relax JIT
+    /// (experimental). The call runs in the current folder.
+    Run {
+        /// A skill crate folder, or the name of a skill registered with `dev`.
+        skill: String,
+        /// Tool name.
+        tool: String,
+        /// JSON input. Default: stdin, or {} when stdin is a terminal.
+        input: Option<String>,
+    },
+    /// Type- and borrow-check a skill's Rust source through the Relax JIT
+    /// (experimental). The skill is not run; build scripts and procedural
+    /// macros are.
+    Check {
+        /// A skill crate folder, or the name of a skill registered with `dev`.
+        skill: String,
+    },
+    /// Create a starter skill crate: Cargo.toml, src/main.rs, manifest.json
+    /// and SKILL.md.
+    New {
+        /// Skill name: lower-case letters, digits and hyphens.
+        name: String,
+        /// Folder to create the crate in (default: the current folder).
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Set up or inspect the Relax JIT that runs skills from source
+    /// (experimental).
+    Jit {
+        #[command(subcommand)]
+        command: JitSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JitSubcommand {
+    /// Fetch the pinned Relax, apply the fixes this binary carries and build
+    /// it under ~/.octos-jit/relax (or OCTOS_RELAX_DIR). Needs git and cargo.
+    Setup,
+    /// Show which Relax and cargo the source runtime would use.
+    Status,
 }
 
 impl Executable for SkillsCommand {
@@ -317,6 +387,21 @@ impl Executable for SkillsCommand {
             SkillsSubcommand::Update { name, branch } => {
                 cmd_update(&skills_dir, &name, branch.as_deref())
             }
+            SkillsSubcommand::Dev {
+                path,
+                env,
+                no_warm,
+                force,
+            } => skills_dev::cmd_dev(&skills_dir, &path, &env, !no_warm, force),
+            SkillsSubcommand::Run { skill, tool, input } => {
+                skills_dev::cmd_run(&skills_dir, &skill, &tool, input.as_deref())
+            }
+            SkillsSubcommand::Check { skill } => skills_dev::cmd_check(&skills_dir, &skill),
+            SkillsSubcommand::New { name, path } => skills_dev::cmd_new(&name, &path),
+            SkillsSubcommand::Jit { command } => match command {
+                JitSubcommand::Setup => skills_dev::cmd_jit_setup(),
+                JitSubcommand::Status => skills_dev::cmd_jit_status(),
+            },
         }
     }
 }
@@ -470,9 +555,7 @@ fn install_from_local(skills_dir: &Path, src: &Path, force: bool) -> Result<Inst
     }
 
     validate_skill_manifest(src)?;
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
-    }
+    source_runtime::clear_for_installed_tree(&dest)?;
     copy_dir_recursive(src, &dest)?;
 
     // Build binary if needed
@@ -482,7 +565,7 @@ fn install_from_local(skills_dir: &Path, src: &Path, force: bool) -> Result<Inst
     // skill has a manifest.json. Best-effort: only skills with manifest.json
     // and a `hardware_lifecycle` section are affected. Failure is fatal here so
     // the user gets a clear error and re-install starts from a clean state.
-    run_activate_lifecycle(&dest, &name)?;
+    run_activate_lifecycle(&dest, &name, true)?;
 
     println!("  {} Installed '{}' from local path", "OK".green(), name);
     Ok(InstallResult {
@@ -524,7 +607,9 @@ pub fn remove_skill(skills_dir: &Path, name: &str) -> Result<()> {
             .build()
         {
             Ok(rt) => {
-                rt.block_on(run_shutdown_phase(&dest));
+                let lifecycle_allowed =
+                    std::env::var("OCTOS_SKILLS_LIFECYCLE").as_deref() == Ok("1");
+                rt.block_on(run_shutdown_phase(&dest, lifecycle_allowed));
             }
             Err(e) => {
                 tracing::warn!(
@@ -535,8 +620,7 @@ pub fn remove_skill(skills_dir: &Path, name: &str) -> Result<()> {
         }
     }
 
-    std::fs::remove_dir_all(&dest)?;
-    Ok(())
+    source_runtime::clear_for_installed_tree(&dest)
 }
 
 // ── CLI command handlers (print to stdout) ───────────────────────────
@@ -594,6 +678,12 @@ fn cmd_list(skills_dir: &Path) -> Result<()> {
                     extras.push(format!("from {}", source.repo));
                 }
             }
+        }
+        if let Ok(Some(dev)) = source_runtime::read_dev_marker(&entry.path()) {
+            extras.push(match &dev.pinned_from {
+                Some(origin) => format!("dev, pinned copy of {}", origin.display()),
+                None => format!("dev, runs from {}", dev.source.display()),
+            });
         }
 
         let extras_str = if extras.is_empty() {
@@ -686,7 +776,7 @@ enum InstallSource {
     Repo(RepoSpec),
 }
 
-fn looks_like_local_path(input: &str) -> bool {
+pub(super) fn looks_like_local_path(input: &str) -> bool {
     input.starts_with('/')
         || input.starts_with("./")
         || input.starts_with("../")
@@ -885,12 +975,12 @@ fn fetch_registry() -> Result<Vec<RegistryEntry>> {
 }
 
 fn fetch_registry_from(registry_url: Option<&str>) -> Result<Vec<RegistryEntry>> {
-    let url = registry_url.unwrap_or(DEFAULT_REGISTRY_URL);
+    let url = resolve_registry_url(registry_url);
     reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .wrap_err("failed to create HTTP client")?
-        .get(url)
+        .get(&url)
         .send()
         .wrap_err_with(|| format!("failed to fetch registry from {url}"))?
         .error_for_status()
@@ -1103,9 +1193,7 @@ fn install_via_git_result(
             // Remote proof/build happens in the temp clone before touching
             // any existing live install.
             maybe_install_binary(&src, false)?;
-            if dest.exists() {
-                std::fs::remove_dir_all(&dest)?;
-            }
+            source_runtime::clear_for_installed_tree(&dest)?;
             copy_dir_recursive(&src, &dest)?;
             if src.join("SKILL.md").exists() {
                 installed.push(name.clone());
@@ -1126,9 +1214,7 @@ fn install_via_git_result(
                 );
             } else {
                 maybe_install_binary(&dep_src, false)?;
-                if dep_dest.exists() {
-                    std::fs::remove_dir_all(&dep_dest)?;
-                }
+                source_runtime::clear_for_installed_tree(&dep_dest)?;
                 copy_dir_recursive(&dep_src, &dep_dest)?;
                 deps_installed.push(dep);
             }
@@ -1153,9 +1239,7 @@ fn install_via_git_result(
                 skipped.push(spec.repo_name.clone());
             } else {
                 maybe_install_binary(&clone_dir, false)?;
-                if dest.exists() {
-                    std::fs::remove_dir_all(&dest)?;
-                }
+                source_runtime::clear_for_installed_tree(&dest)?;
                 copy_dir_recursive(&clone_dir, &dest)?;
                 installed.push(spec.repo_name.clone());
             }
@@ -1193,9 +1277,7 @@ fn install_via_git_result(
             for (src_path, name) in multi_copies {
                 maybe_install_binary(&src_path, false)?;
                 let dest = skills_dir.join(&name);
-                if dest.exists() {
-                    std::fs::remove_dir_all(&dest)?;
-                }
+                source_runtime::clear_for_installed_tree(&dest)?;
                 copy_dir_recursive(&src_path, &dest)?;
 
                 if src_path.join("SKILL.md").exists() {
@@ -1207,11 +1289,12 @@ fn install_via_git_result(
         }
     }
 
-    // Run npm install in any installed dirs that have package.json
-    // and run cargo build for Rust crate tools
+    // Run npm install only after the existing explicit environment opt-in;
+    // package postinstall scripts are arbitrary third-party code.
     for name in installed.iter().chain(deps_installed.iter()) {
         let dir = skills_dir.join(name);
-        maybe_npm_install(&dir)?;
+        let opted_in = std::env::var("OCTOS_SKILLS_NPM_INSTALL").as_deref() == Ok("1");
+        maybe_npm_install(&dir, opted_in)?;
     }
 
     // Write .source tracking file for each installed skill
@@ -1225,7 +1308,7 @@ fn install_via_git_result(
     // dirs) are silently skipped inside `run_activate_lifecycle`.
     for name in installed.iter().chain(deps_installed.iter()) {
         let dest = skills_dir.join(name);
-        run_activate_lifecycle(&dest, name)?;
+        run_activate_lifecycle(&dest, name, false)?;
     }
 
     Ok(InstallResult {
@@ -1273,9 +1356,7 @@ fn install_via_http(skills_dir: &Path, spec: &RepoSpec, force: bool, branch: &st
 
     let content = body.text().wrap_err("failed to read response body")?;
 
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
-    }
+    source_runtime::clear_for_installed_tree(&dest)?;
     std::fs::create_dir_all(&dest)?;
     std::fs::write(dest.join("SKILL.md"), &content)?;
     write_source_info(&dest, spec, branch)?;
@@ -1412,6 +1493,19 @@ fn cmd_info(skills_dir: &Path, name: &str) -> Result<()> {
         }
     }
 
+    if let Ok(Some(dev)) = source_runtime::read_dev_marker(&skill_dir) {
+        println!();
+        println!(
+            "  {} dev skill, runs from source through the Relax JIT",
+            "Runtime:".dimmed()
+        );
+        println!("  {}  {}", "Source:".dimmed(), dev.source.display());
+        if let Some(origin) = &dev.pinned_from {
+            println!("  {}  copy of {}", "Pinned:".dimmed(), origin.display());
+        }
+        println!("  {} {}", "Package:".dimmed(), dev.package);
+    }
+
     // Node.js deps
     if skill_dir.join("package.json").exists() {
         println!();
@@ -1520,7 +1614,7 @@ fn update_single(skills_dir: &Path, name: &str, branch_override: Option<&str>) -
 }
 
 /// Get the current platform key for binary downloads (e.g. "darwin-aarch64").
-fn platform_key() -> String {
+pub(crate) fn platform_key() -> String {
     // Rust's std::env::consts::OS returns "macos" but the convention
     // in manifest.json and the registry is "darwin".
     let os = match std::env::consts::OS {
@@ -1542,7 +1636,7 @@ fn lookup_registry_binaries(
     package_name: &str,
     registry_url: Option<&str>,
 ) -> Result<Option<RegistryBinarySet>> {
-    let url = registry_url.unwrap_or(DEFAULT_REGISTRY_URL);
+    let url = resolve_registry_url(registry_url);
     // Transport absence keeps the existing local/source-development path;
     // a registry response that did arrive but is corrupt/stale must fail.
     let response = match reqwest::blocking::Client::builder()
@@ -1903,8 +1997,23 @@ fn maybe_install_binary(dir: &Path, trusted_local: bool) -> Result<()> {
         }
     }
 
-    // Try 3: cargo build if Cargo.toml exists
+    // Try 3: cargo build if Cargo.toml exists. Local development keeps its
+    // explicit opt-in; remote source builds additionally require the existing
+    // OCTOS_SKILLS_CARGO_BUILD=1 environment gate (build.rs is arbitrary code).
     if !has_cargo {
+        return Ok(());
+    }
+    let opted_in = trusted_local || std::env::var("OCTOS_SKILLS_CARGO_BUILD").as_deref() == Ok("1");
+    maybe_cargo_build_with(dir, opted_in)
+}
+
+/// Run the source-build fallback only after the source/trust gate. Keeping
+/// this separate from registry/binary download makes denial directly testable.
+fn maybe_cargo_build_with(dir: &Path, opted_in: bool) -> Result<()> {
+    if !opted_in {
+        tracing::info!(
+            "skill ships Cargo.toml but OCTOS_SKILLS_CARGO_BUILD != 1; skipping cargo build"
+        );
         return Ok(());
     }
 
@@ -1920,10 +2029,14 @@ fn maybe_install_binary(dir: &Path, trusted_local: bool) -> Result<()> {
     println!(
         "  Running {} in {}...",
         "cargo build --release".cyan(),
-        dir_name
+        dir.file_name().unwrap().to_string_lossy()
     );
     let status = std::process::Command::new("cargo")
         .args(["build", "--release"])
+        // Skill builds are self-contained even when the operator's shell
+        // exports a shared CARGO_TARGET_DIR; the copy step below reads this
+        // exact per-skill target directory.
+        .env("CARGO_TARGET_DIR", dir.join("target"))
         .current_dir(dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -1946,9 +2059,17 @@ fn maybe_install_binary(dir: &Path, trusted_local: bool) -> Result<()> {
             if line.starts_with("name") {
                 if let Some(name) = line.split('=').nth(1) {
                     let name = name.trim().trim_matches('"');
-                    let bin_path = target_dir.join(name);
+                    let bin_name = if cfg!(windows) {
+                        format!("{name}.exe")
+                    } else {
+                        name.to_string()
+                    };
+                    let bin_path = target_dir.join(&bin_name);
                     if bin_path.exists() {
-                        std::fs::copy(&bin_path, dir.join("main"))?;
+                        std::fs::copy(
+                            &bin_path,
+                            dir.join(if cfg!(windows) { "main.exe" } else { "main" }),
+                        )?;
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
@@ -2051,11 +2172,17 @@ fn find_shared_deps(skill_md: &str, clone_dir: &Path, self_name: &str) -> Vec<St
 }
 
 /// Run `npm install` if `package.json` exists but `node_modules/` does not.
-fn maybe_npm_install(dir: &Path) -> Result<()> {
+fn maybe_npm_install(dir: &Path, opted_in: bool) -> Result<()> {
     if !dir.join("package.json").exists() {
         return Ok(());
     }
     if dir.join("node_modules").exists() {
+        return Ok(());
+    }
+    if !opted_in {
+        tracing::info!(
+            "skill ships package.json but OCTOS_SKILLS_NPM_INSTALL != 1; skipping npm install"
+        );
         return Ok(());
     }
     println!(
@@ -2099,7 +2226,7 @@ fn install_main_to_cargo_bin(dir: &Path, name: &str) {
 /// Only fires when `manifest.json` is present (i.e. skills installed via git or
 /// local path, not the HTTP-only SKILL.md-only fallback). On failure the skill
 /// directory is removed so re-install starts clean.
-fn run_activate_lifecycle(skill_dir: &Path, name: &str) -> Result<()> {
+fn run_activate_lifecycle(skill_dir: &Path, name: &str, trusted_local: bool) -> Result<()> {
     // Skip if no manifest.json — HTTP-only installs have only SKILL.md.
     if !skill_dir.join("manifest.json").exists() {
         return Ok(());
@@ -2115,7 +2242,14 @@ fn run_activate_lifecycle(skill_dir: &Path, name: &str) -> Result<()> {
         .map_err(|e| eyre!("failed to build runtime for skill activation: {e}"))?;
 
     let mut registry = ToolRegistry::new();
-    let activation = runtime.block_on(activate_skill(&mut registry, skill_dir, &[]));
+    let lifecycle_allowed =
+        trusted_local || std::env::var("OCTOS_SKILLS_LIFECYCLE").as_deref() == Ok("1");
+    let activation = runtime.block_on(activate_skill(
+        &mut registry,
+        skill_dir,
+        &[],
+        lifecycle_allowed,
+    ));
 
     if let Err(e) = activation {
         // Best-effort cleanup: remove the partially-installed skill dir so
@@ -2152,7 +2286,7 @@ fn cmd_remove(skills_dir: &Path, name: &str) -> Result<()> {
 /// Name of the receipt file written into a reviewed install's skill
 /// directory; `list_skills` re-reads it so post-install list/read report the
 /// actual source commit and artifact digest.
-pub const REVIEWED_INSTALL_RECEIPT_FILE: &str = ".reviewed-install.json";
+pub const REVIEWED_INSTALL_RECEIPT_FILE: &str = source_runtime::REVIEWED_INSTALL_RECEIPT_FILE;
 #[cfg(feature = "api")]
 const REVIEWED_INSTALL_RECEIPT_SCHEMA: &str = "octos.reviewed_skill_install.v1";
 
@@ -2827,17 +2961,34 @@ pub(crate) fn install_reviewed_skill_with_registry(
                 format!("failed to preserve the existing install: {error}"),
             )
         })?;
+        // A dev registration of the old folder stays with that folder. The
+        // reviewed tree must not inherit it, and a rollback restores both.
+        // A registration that cannot be moved stops the install: the old
+        // folder goes back to the name its registration still has.
+        if let Err(error) = source_runtime::move_dev_registration(&dest, &backup) {
+            let _ = std::fs::rename(&backup, &dest);
+            return Err(reviewed_err(
+                "reviewed_install_publish_failed",
+                format!("failed to set the existing dev skill aside: {error:#}"),
+            ));
+        }
         Some(backup)
     } else {
         None
     };
-    if let Err(error) = std::fs::rename(&staged_skill, &dest) {
-        if let Some(backup) = &backup_dir {
-            let _ = std::fs::rename(backup, &dest);
+    // No earlier record of this name may speak for the reviewed tree.
+    let published = source_runtime::forget_dev_skill(&dest)
+        .and_then(|()| Ok(std::fs::rename(&staged_skill, &dest)?));
+    if let Err(error) = published {
+        if let Some(backup) = &backup_dir
+            && std::fs::rename(backup, &dest).is_ok()
+            && let Err(error) = source_runtime::move_dev_registration(backup, &dest)
+        {
+            tracing::warn!(%error, "the restored skill lost its dev registration");
         }
         return Err(reviewed_err(
             "reviewed_install_publish_failed",
-            format!("failed to publish the reviewed skill: {error}"),
+            format!("failed to publish the reviewed skill: {error:#}"),
         ));
     }
     Ok(ReviewedInstallOutcome {
@@ -2895,6 +3046,7 @@ pub fn rollback_reviewed_install(
                 backup.display()
             )
         })?;
+        source_runtime::move_dev_registration(backup, &dest)?;
     }
     Ok(())
 }
@@ -2909,6 +3061,7 @@ pub fn commit_reviewed_install_backup(backup_dir: Option<&Path>) -> Result<()> {
                 backup.display()
             )
         })?;
+        source_runtime::forget_dev_skill(backup)?;
     }
     Ok(())
 }
@@ -3145,88 +3298,130 @@ mod reviewed_install_tests {
     #[test]
     fn should_fail_closed_when_the_registry_entry_is_swapped() {
         let fixture = source_fixture("v1");
-        let other_commit = "b".repeat(40);
-        let other_review = "2026-11-09T00:00:00Z";
-        let cases: Vec<RegistryEntry> = vec![
-            registry_entry(
-                "demo",
-                "https://example.com/other/repo.git",
-                "demo",
-                &fixture.commit,
-                &fixture.reviewed_at,
-                serde_json::json!({}),
+        let mut swapped_repo = fixture.entry();
+        swapped_repo.repo = "https://example.com/other/repo.git".to_string();
+        let mut swapped_commit = fixture.entry();
+        swapped_commit.source_commit = Some("b".repeat(40));
+        let mut swapped_review = fixture.entry();
+        swapped_review.reviewed_at = Some("2026-11-09T00:00:00Z".to_string());
+        let mut uncovered = fixture.entry();
+        uncovered.binaries.insert(
+            platform_key(),
+            BinaryInfo {
+                url: "file:///x".to_string(),
+                sha256: Some("a".repeat(64)),
+                signature: Some("sig".to_string()),
+            },
+        );
+        let stale = "2026-09-01T00:00:00Z";
+        let mut stale_entry = fixture.entry();
+        stale_entry.reviewed_at = Some(stale.to_string());
+        let mut stale_req = fixture.request();
+        stale_req.reviewed_at = stale.to_string();
+        let mut foreign_req = fixture.request();
+        foreign_req.platform = "plan9-mips".to_string();
+
+        let cases = vec![
+            (
+                "swapped repo",
+                swapped_repo,
+                fixture.request(),
+                "reviewed_install_registry_mismatch",
             ),
-            registry_entry(
-                "demo",
-                &fixture.repo_url,
-                "demo",
-                &other_commit,
-                &fixture.reviewed_at,
-                serde_json::json!({}),
+            (
+                "swapped commit",
+                swapped_commit,
+                fixture.request(),
+                "reviewed_install_registry_mismatch",
             ),
-            registry_entry(
-                "demo",
-                &fixture.repo_url,
-                "demo",
-                &fixture.commit,
-                other_review,
-                serde_json::json!({}),
+            (
+                "swapped review",
+                swapped_review,
+                fixture.request(),
+                "reviewed_install_registry_mismatch",
+            ),
+            (
+                "uncovered artifact",
+                uncovered,
+                fixture.request(),
+                "reviewed_install_registry_mismatch",
+            ),
+            (
+                "stale review",
+                stale_entry,
+                stale_req,
+                "reviewed_install_verification_failed",
+            ),
+            (
+                "foreign platform",
+                fixture.entry(),
+                foreign_req,
+                "reviewed_install_platform_unavailable",
             ),
         ];
-        for swapped in cases {
+        for (label, entry, req, expected_kind) in cases {
             let skills = tempfile::tempdir().unwrap();
-            let err = install_reviewed_skill_with_registry(
-                skills.path(),
-                &fixture.request(),
-                vec![swapped],
-                None,
-            )
-            .expect_err("a swapped registry entry must fail closed");
-            assert_eq!(install_err_kind(&err), "reviewed_install_registry_mismatch");
-            assert!(!skills.path().join("demo").exists());
+            let err = install_reviewed_skill_with_registry(skills.path(), &req, vec![entry], None)
+                .expect_err(label);
+            assert_eq!(install_err_kind(&err), expected_kind, "{label}");
+            assert!(!skills.path().join("demo").exists(), "{label}");
         }
     }
 
     #[test]
-    fn should_install_the_signed_binary_and_record_its_actual_digest() {
+    fn should_install_signed_raw_and_archived_binaries_with_actual_digests() {
         let fixture = source_fixture("v1");
         let (key, public) = signing_key();
-        let bytes = b"binary-bytes";
-        let (sha256, signature) = sign_artifact(
-            &key,
-            "demo",
-            &platform_key(),
-            bytes,
-            &fixture.commit,
-            &fixture.reviewed_at,
-        );
-        let served = fixture._tmp.path().join("artifact.bin");
-        std::fs::write(&served, bytes).unwrap();
-        let entry = registry_entry(
-            "demo",
-            &fixture.repo_url,
-            "demo",
-            &fixture.commit,
-            &fixture.reviewed_at,
-            serde_json::json!({ platform_key(): { "url": file_url(&served), "sha256": sha256, "signature": signature } }),
-        );
-        let skills = tempfile::tempdir().unwrap();
-        let req = request(
-            "demo",
-            &fixture.repo_url,
-            &fixture.commit,
-            &fixture.reviewed_at,
-            Some((sha256.clone(), signature)),
-        );
-        let outcome =
-            install_reviewed_skill_with_registry(skills.path(), &req, vec![entry], Some(&public))
-                .unwrap();
-        assert_eq!(
-            outcome.receipt.artifact_sha256.as_deref(),
-            Some(sha256.as_str())
-        );
+        let install = |served_name: &str, served_bytes: &[u8]| {
+            let (sha256, signature) = sign_artifact(
+                &key,
+                "demo",
+                &platform_key(),
+                served_bytes,
+                &fixture.commit,
+                &fixture.reviewed_at,
+            );
+            let served = fixture._tmp.path().join(served_name);
+            std::fs::write(&served, served_bytes).unwrap();
+            let entry = registry_entry(
+                "demo",
+                &fixture.repo_url,
+                "demo",
+                &fixture.commit,
+                &fixture.reviewed_at,
+                serde_json::json!({ platform_key(): { "url": file_url(&served), "sha256": sha256, "signature": signature } }),
+            );
+            let req = request(
+                "demo",
+                &fixture.repo_url,
+                &fixture.commit,
+                &fixture.reviewed_at,
+                Some((sha256.clone(), signature)),
+            );
+            let skills = tempfile::tempdir().unwrap();
+            let outcome = install_reviewed_skill_with_registry(
+                skills.path(),
+                &req,
+                vec![entry],
+                Some(&public),
+            )
+            .unwrap();
+            assert_eq!(
+                outcome.receipt.artifact_sha256.as_deref(),
+                Some(sha256.as_str())
+            );
+            let listed = list_skills(skills.path()).unwrap();
+            assert_eq!(listed[0].artifact_sha256.as_deref(), Some(sha256.as_str()));
+            assert_eq!(
+                listed[0].source_commit.as_deref(),
+                Some(fixture.commit.as_str())
+            );
+            skills
+        };
+
+        let skills = install("artifact.bin", b"binary-bytes");
         let main = skills.path().join("demo/main");
-        assert_eq!(std::fs::read(&main).unwrap(), bytes);
+        assert_eq!(std::fs::read(&main).unwrap(), b"binary-bytes");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3235,12 +3430,29 @@ mod reviewed_install_tests {
                 0o755
             );
         }
-        let listed = list_skills(skills.path()).unwrap();
-        assert_eq!(listed[0].artifact_sha256.as_deref(), Some(sha256.as_str()));
+
+        // Nested archive member names never become install paths: only the
+        // reviewed payload is extracted to `main`, with its own actual digest.
+        let payload = b"archived-binary";
+        let archive_bytes = {
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "deeply/nested/evil", &payload[..])
+                .unwrap();
+            let encoder = builder.into_inner().unwrap();
+            encoder.finish().unwrap()
+        };
+        let archive_skills = install("artifact.tar.gz", &archive_bytes);
         assert_eq!(
-            listed[0].source_commit.as_deref(),
-            Some(fixture.commit.as_str())
+            std::fs::read(archive_skills.path().join("demo/main")).unwrap(),
+            payload
         );
+        assert!(!archive_skills.path().join("demo/deeply").exists());
     }
 
     #[test]
@@ -3310,58 +3522,6 @@ mod reviewed_install_tests {
             "reviewed_install_verification_failed"
         );
         assert!(!skills.path().join("demo").exists());
-    }
-
-    #[test]
-    fn should_reject_an_uncovered_or_mismatched_artifact_and_review_metadata() {
-        // A binary-bearing entry whose artifact the review did not cover.
-        let fixture = source_fixture("v1");
-        let entry = registry_entry(
-            "demo",
-            &fixture.repo_url,
-            "demo",
-            &fixture.commit,
-            &fixture.reviewed_at,
-            serde_json::json!({ platform_key(): { "url": "file:///x", "sha256": "a".repeat(64), "signature": "sig" } }),
-        );
-        let skills = tempfile::tempdir().unwrap();
-        let err = install_reviewed_skill_with_registry(
-            skills.path(),
-            &fixture.request(),
-            vec![entry],
-            None,
-        )
-        .expect_err("dropping the reviewed artifact expectation must fail closed");
-        assert_eq!(install_err_kind(&err), "reviewed_install_registry_mismatch");
-        assert!(!skills.path().join("demo").exists());
-        // A stale review, and a platform that is not this host.
-        let stale = "2026-09-01T00:00:00Z";
-        let entry = registry_entry(
-            "demo",
-            &fixture.repo_url,
-            "demo",
-            &fixture.commit,
-            stale,
-            serde_json::json!({}),
-        );
-        let req = request("demo", &fixture.repo_url, &fixture.commit, stale, None);
-        let skills = tempfile::tempdir().unwrap();
-        let err = install_reviewed_skill_with_registry(skills.path(), &req, vec![entry], None)
-            .expect_err("a stale review must fail closed");
-        assert_eq!(
-            install_err_kind(&err),
-            "reviewed_install_verification_failed"
-        );
-        let skills = tempfile::tempdir().unwrap();
-        let mut req = fixture.request();
-        req.platform = "plan9-mips".to_string();
-        let err = fixture
-            .install(skills.path(), &req)
-            .expect_err("a foreign platform must be rejected before any fetch");
-        assert_eq!(
-            install_err_kind(&err),
-            "reviewed_install_platform_unavailable"
-        );
     }
 
     #[cfg(unix)]
@@ -3460,6 +3620,94 @@ mod reviewed_install_tests {
         let backup = outcome.backup_dir.unwrap();
         commit_reviewed_install_backup(Some(&backup)).unwrap();
         assert!(!backup.exists());
+
+        remove_skill(skills.path(), "demo").unwrap();
+        assert!(!skills.path().join("demo").exists());
+        // Reinstall is a new review-bound request, never replay of the forced one.
+        let fresh = fixture.request();
+        assert!(!fresh.force);
+        fixture.install(skills.path(), &fresh).unwrap();
+        assert!(skills.path().join("demo/SKILL.md").exists());
+    }
+
+    /// A dev registration belongs to the folder it was made for. A tree that
+    /// an install puts in that place is an installed skill, even when it
+    /// brings the dev skill's own marker along. A rollback brings the dev
+    /// skill back together with its registration.
+    #[test]
+    fn should_not_let_a_dev_registration_outlive_the_skill_it_was_made_for() {
+        let fixture = source_fixture("v1");
+        let root = tempfile::tempdir().unwrap();
+        let (skills, source) = (root.path().join("skills"), root.path().join("src/demo"));
+        std::fs::create_dir_all(&source).unwrap();
+        let manifest = r#"{"name":"demo","version":"1.0.0","tools":[]}"#;
+        std::fs::write(source.join("manifest.json"), manifest).unwrap();
+        std::fs::write(source.join("SKILL.md"), "live source").unwrap();
+        let dev: source_runtime::DevSkill = serde_json::from_value(serde_json::json!({
+            "source": source, "package": "demo", "workspace": source,
+            "relax": root.path().join("relax"), "cargo_bin_dir": null, "env": {},
+        }))
+        .unwrap();
+        let dest = source_runtime::register_dev_skill(&skills, &dev, false).unwrap();
+        let marker_file = dest.join(source_runtime::DEV_MARKER_FILE);
+        let marker = std::fs::read(&marker_file).unwrap();
+        let record = skills.join(".octos-dev/demo");
+        let is_dev = || source_runtime::is_dev_skill(&dest);
+        assert!(is_dev() && record.exists());
+
+        // A reviewed replacement: the record leaves with the old folder.
+        let mut forced = fixture.request();
+        forced.force = true;
+        let backup = fixture.install(&skills, &forced).unwrap().backup_dir;
+        let backup = backup.expect("replacing keeps a backup");
+        std::fs::write(&marker_file, &marker).unwrap();
+        assert!(!record.exists() && !is_dev());
+        // A record that is still there does not speak for a reviewed tree.
+        let kept = skills.join(".octos-dev").join(backup.file_name().unwrap());
+        std::fs::copy(&kept, &record).unwrap();
+        assert!(!is_dev());
+        // A rollback restores the dev skill with its registration.
+        rollback_reviewed_install(&skills, "demo", Some(&backup)).unwrap();
+        assert!(is_dev() && !kept.exists());
+        // A commit ends it: no record is left for either name.
+        let backup = fixture.install(&skills, &forced).unwrap().backup_dir;
+        commit_reviewed_install_backup(backup.as_deref()).unwrap();
+        let records = std::fs::read_dir(skills.join(".octos-dev")).unwrap();
+        assert_eq!(records.count(), 0);
+
+        // A plain install, over a dev skill and over the record of one whose
+        // folder was deleted by hand.
+        let tree = root.path().join("pkg/demo");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("SKILL.md"), "installed").unwrap();
+        std::fs::write(tree.join(source_runtime::DEV_MARKER_FILE), &marker).unwrap();
+        for folder_deleted in [false, true] {
+            source_runtime::register_dev_skill(&skills, &dev, true).unwrap();
+            assert!(is_dev());
+            if folder_deleted {
+                std::fs::remove_dir_all(&dest).unwrap();
+            }
+            install_from_local(&skills, &tree, true).unwrap();
+            assert!(marker_file.exists() && !is_dev(), "{folder_deleted}");
+        }
+
+        // A registration that cannot be removed or moved stops an install
+        // before it publishes anything, and the dev skill stays what it was.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            source_runtime::register_dev_skill(&skills, &dev, true).unwrap();
+            let registry = skills.join(".octos-dev");
+            let mode = |mode| std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&registry, mode(0o555)).unwrap();
+            // Root writes there all the same, and has nothing to show.
+            if std::fs::write(registry.join("probe"), "").is_err() {
+                assert!(install_from_local(&skills, &tree, true).is_err());
+                assert!(fixture.install(&skills, &forced).is_err());
+                assert!(is_dev(), "a refused install took the dev skill down");
+            }
+            std::fs::set_permissions(&registry, mode(0o755)).unwrap();
+        }
     }
 
     #[test]
@@ -3492,81 +3740,6 @@ mod reviewed_install_tests {
     }
 
     #[test]
-    fn should_extract_the_binary_from_an_archive_without_using_member_paths() {
-        let fixture = source_fixture("v1");
-        let (key, public) = signing_key();
-        // A tar.gz whose member sits under a nested path; extraction must
-        // never honour member names — the payload always lands at `main`.
-        let payload = b"archived-binary";
-        let archive_bytes = {
-            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            let mut builder = tar::Builder::new(encoder);
-            let mut header = tar::Header::new_gnu();
-            header.set_size(payload.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, "deeply/nested/evil", &payload[..])
-                .unwrap();
-            let encoder = builder.into_inner().unwrap();
-            encoder.finish().unwrap()
-        };
-        let (sha256, signature) = sign_artifact(
-            &key,
-            "demo",
-            &platform_key(),
-            &archive_bytes,
-            &fixture.commit,
-            &fixture.reviewed_at,
-        );
-        let served = fixture._tmp.path().join("artifact.tar.gz");
-        std::fs::write(&served, &archive_bytes).unwrap();
-        let entry = registry_entry(
-            "demo",
-            &fixture.repo_url,
-            "demo",
-            &fixture.commit,
-            &fixture.reviewed_at,
-            serde_json::json!({ platform_key(): { "url": file_url(&served), "sha256": sha256, "signature": signature } }),
-        );
-        let skills = tempfile::tempdir().unwrap();
-        let req = request(
-            "demo",
-            &fixture.repo_url,
-            &fixture.commit,
-            &fixture.reviewed_at,
-            Some((sha256.clone(), signature)),
-        );
-        let outcome =
-            install_reviewed_skill_with_registry(skills.path(), &req, vec![entry], Some(&public))
-                .unwrap();
-        assert_eq!(
-            std::fs::read(skills.path().join("demo/main")).unwrap(),
-            b"archived-binary"
-        );
-        assert!(
-            !skills.path().join("demo/deeply").exists(),
-            "archive member paths must never become installed paths"
-        );
-        assert_eq!(
-            outcome.receipt.artifact_sha256.as_deref(),
-            Some(sha256.as_str())
-        );
-    }
-
-    #[test]
-    fn should_remove_and_reinstall_without_replaying_a_stale_review() {
-        let fixture = source_fixture("v1");
-        let skills = tempfile::tempdir().unwrap();
-        fixture.install(skills.path(), &fixture.request()).unwrap();
-        remove_skill(skills.path(), "demo").unwrap();
-        assert!(!skills.path().join("demo").exists());
-        // Reinstall is an explicit fresh call with the same reviewed identity.
-        fixture.install(skills.path(), &fixture.request()).unwrap();
-        assert!(skills.path().join("demo/SKILL.md").exists());
-    }
-
-    #[test]
     fn should_project_review_provenance_into_the_search_result() {
         let commit = "a".repeat(40);
         let reviewed_at = reviewed_now();
@@ -3589,5 +3762,77 @@ mod reviewed_install_tests {
             value["binaries"][platform_key()]["signature"],
             serde_json::json!("c2ln")
         );
+    }
+}
+
+#[cfg(test)]
+mod execution_gate_tests {
+    use super::*;
+
+    #[test]
+    fn npm_source_scripts_do_not_run_without_the_operator_opt_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Invalid JSON makes an accidental npm spawn fail loudly; denial must
+        // return before npm can inspect it or create any install artifacts.
+        std::fs::write(tmp.path().join("package.json"), "not json").unwrap();
+        maybe_npm_install(tmp.path(), false).expect("denied npm is a deliberate skip");
+        assert!(!tmp.path().join("node_modules").exists());
+        assert!(!tmp.path().join("package-lock.json").exists());
+    }
+
+    #[test]
+    fn cargo_source_build_is_denied_without_spawning_or_mutating_the_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("Cargo.toml");
+        std::fs::write(&manifest, "not a valid cargo manifest").unwrap();
+        maybe_cargo_build_with(tmp.path(), false).expect("denied cargo is a deliberate skip");
+        assert_eq!(
+            std::fs::read_to_string(manifest).unwrap(),
+            "not a valid cargo manifest"
+        );
+        assert!(!tmp.path().join("target").exists());
+        assert!(!tmp.path().join("main").exists());
+    }
+
+    #[test]
+    fn explicitly_allowed_cargo_source_build_still_produces_the_local_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"gate_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        maybe_cargo_build_with(tmp.path(), true).expect("explicit local source build works");
+        assert!(
+            tmp.path()
+                .join(if cfg!(windows) { "main.exe" } else { "main" })
+                .exists()
+        );
+    }
+
+    #[test]
+    fn allowed_lifecycle_failure_rolls_back_the_partial_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("skill");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::json!({
+                "name": "rollback-probe",
+                "version": "0.1.0",
+                "tools": [],
+                "hardware_lifecycle": {
+                    "init": [{"label": "fail", "command": "exit 7"}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error = run_activate_lifecycle(&dir, "rollback-probe", true)
+            .expect_err("failed allowed lifecycle must fail activation");
+        assert!(error.to_string().contains("activation failed"));
+        assert!(!dir.exists(), "partial install was not rolled back");
     }
 }

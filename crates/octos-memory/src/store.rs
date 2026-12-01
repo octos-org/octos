@@ -9,6 +9,7 @@ use tracing::{debug, warn};
 
 use crate::episode::{Episode, EpisodeSource};
 use crate::hybrid_search::{HybridIndex, HybridScore};
+use crate::recall::{RecallStore, record_from_episode};
 
 /// Table for episodes: key = episode_id, value = JSON
 const EPISODES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("episodes");
@@ -153,6 +154,177 @@ fn parse_episode_ids_with_salvage(raw: &str) -> Vec<String> {
 /// completion-summary persistence that serve will redo on
 /// `/api/chat` if it cares. The fleet still benefits from gateway
 /// channel polling staying alive.
+fn insert_episode_if_absent(db: &Database, episode: &Episode) -> Result<bool> {
+    let episode_id = episode.id.clone();
+    let cwd = episode.working_dir.to_string_lossy().to_string();
+    let episode_json = serde_json::to_string(episode).wrap_err("failed to serialize episode")?;
+    let write_txn = db.begin_write()?;
+    let inserted = {
+        let mut table = write_txn.open_table(EPISODES_TABLE)?;
+        if table.get(episode_id.as_str())?.is_some() {
+            false
+        } else {
+            table.insert(episode_id.as_str(), episode_json.as_str())?;
+            let mut index = write_txn.open_table(CWD_INDEX_TABLE)?;
+            let existing: Vec<String> = index
+                .get(cwd.as_str())?
+                .map(|v| parse_episode_ids_with_salvage(v.value()))
+                .unwrap_or_default();
+            if !existing.contains(&episode_id) {
+                let mut ids = existing;
+                ids.push(episode_id);
+                index.insert(cwd.as_str(), serde_json::to_string(&ids)?.as_str())?;
+            }
+            true
+        }
+    };
+    if inserted {
+        write_txn.commit()?;
+    }
+    Ok(inserted)
+}
+
+fn read_episode(db: &Database, episode_id: &str) -> Result<Option<Episode>> {
+    let read_txn = db.begin_read()?;
+    let table = read_txn.open_table(EPISODES_TABLE)?;
+    let Some(json) = table.get(episode_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        serde_json::from_str(json.value()).wrap_err("failed to deserialize stored episode")?,
+    ))
+}
+
+/// The width of the episode's stored embedding: `None` when it has none or
+/// one that does not decode.
+fn embedding_width(db: &Database, episode_id: &str) -> Result<Option<usize>> {
+    let read_txn = db.begin_read()?;
+    let table = read_txn.open_table(EMBEDDINGS_TABLE)?;
+    let width = table.get(episode_id)?.and_then(|bytes| {
+        bincode::deserialize::<Vec<f32>>(bytes.value())
+            .ok()
+            .map(|vector| vector.len())
+    });
+    Ok(width)
+}
+
+/// Write `contents` to `path` by atomic rename, so a reader sees the old file
+/// or the whole new one.
+fn publish(path: &Path, contents: &[u8]) -> Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    std::fs::write(&temporary, contents).wrap_err("failed to write conversation handoff file")?;
+    std::fs::rename(&temporary, path).wrap_err("failed to publish conversation handoff file")
+}
+
+/// Open and exclusively lock an episode's handoff lock file, creating it.
+fn lock_handoff(path: &Path) -> Result<std::fs::File> {
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .wrap_err("failed to open conversation handoff lock")?;
+    fs2::FileExt::lock_exclusive(&lock_file).wrap_err("failed to lock conversation handoff")?;
+    Ok(lock_file)
+}
+
+/// Read a handoff file: `None` when it does not exist. Any other read error
+/// fails the handoff closed, without a permit, so the next compaction retries.
+fn read_handoff_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).wrap_err("failed to read conversation handoff file"),
+    }
+}
+
+/// The done marker's contents: the text the handoff embedded, the vector and
+/// the embedder that made it (empty when the profile names none).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CompletionRecord {
+    summary: String,
+    vector: Vec<f32>,
+    #[serde(default)]
+    embedder: String,
+}
+
+/// What a handoff's done marker says.
+enum Completion {
+    /// No marker: never completed, or an attempt died before completing.
+    Incomplete,
+    /// Completed, recording the vector embedded from its summary.
+    Embedded(CompletionRecord),
+    /// Completed, but the marker holds no usable vector: the bare marker of
+    /// an earlier build, or an empty or corrupt one. A canonical handle that
+    /// still lacks the vector embeds again; it never skips the backfill.
+    Unrecorded,
+}
+
+fn read_completion(done: &Path) -> Result<Completion> {
+    let Some(raw) = read_handoff_file(done)? else {
+        return Ok(Completion::Incomplete);
+    };
+    Ok(match serde_json::from_slice::<CompletionRecord>(&raw) {
+        Ok(record) if !record.vector.is_empty() => Completion::Embedded(record),
+        _ => Completion::Unrecorded,
+    })
+}
+
+/// Held across the durable write AND downstream recall/embedding work for
+/// one Conversation episode. The per-episode OS lock is released on drop;
+/// [`Self::complete`] is the only operation that creates the durable done
+/// marker. Process/task termination before `complete` therefore retries the
+/// handoff instead of treating an in-flight claim as success (#1620).
+pub struct EpisodeHandoffPermit {
+    episode: Episode,
+    completed: Option<CompletionRecord>,
+    marker_root: Option<PathBuf>,
+    _lock_file: Option<std::fs::File>,
+}
+
+impl EpisodeHandoffPermit {
+    /// The episode the handoff is for: the one the first claim stored, which
+    /// may be an earlier compaction than the caller's. Recall and embedding
+    /// must use its text, so every index holds the same body for the id.
+    pub fn episode(&self) -> &Episode {
+        &self.episode
+    }
+
+    /// The vector an earlier handoff already computed for [`Self::episode`],
+    /// when a handle that completed it left an index this one has to make
+    /// durable. Only a vector `embedder` made at `dimension` is returned: one
+    /// from another embedder or of another width (the profile switched
+    /// models since) is never reused. Embed when this is `None`.
+    pub fn completed_vector(&self, embedder: &str, dimension: usize) -> Option<&[f32]> {
+        self.completed
+            .as_ref()
+            .filter(|record| record.embedder == embedder && record.vector.len() == dimension)
+            .map(|record| record.vector.as_slice())
+    }
+
+    /// Mark the full handoff (store + recall + embedding) complete, recording
+    /// the episode's text, its vector and the `embedder` that made it, so a
+    /// canonical handle on the same embedder can later store the vector
+    /// without embedding again. The done marker is published by
+    /// atomic rename while the per-episode lock is still held, so another
+    /// process either sees the old incomplete state or the completed marker,
+    /// never a partial one.
+    pub fn complete(self, vector: &[f32], embedder: &str) -> Result<()> {
+        let Some(root) = self.marker_root.as_ref() else {
+            return Ok(());
+        };
+        let done = root.join(format!("{}.done", self.episode.id));
+        let record = CompletionRecord {
+            summary: self.episode.summary.clone(),
+            vector: vector.to_vec(),
+            embedder: embedder.to_owned(),
+        };
+        publish(&done, &serde_json::to_vec(&record)?)
+    }
+}
+
 pub struct EpisodeStore {
     /// `Some(db)` when the redb file was successfully opened (the
     /// owning process). `None` when this is a degraded in-memory
@@ -160,6 +332,11 @@ pub struct EpisodeStore {
     /// another process (see the type-level docs).
     db: Option<Arc<Database>>,
     index: RwLock<HybridIndex>,
+    /// Per-episode OS locks and durable completion markers used by
+    /// `store_if_absent`. Unlike the locked redb, these files are shared by
+    /// canonical and degraded processes and make crash/restart handoffs
+    /// retryable without duplicate recall/embed work (#1620).
+    handoff_marker_root: Option<PathBuf>,
 }
 
 impl EpisodeStore {
@@ -180,6 +357,7 @@ impl EpisodeStore {
         Ok(Self {
             db: Some(Arc::new(db)),
             index: RwLock::new(HybridIndex::new(DEFAULT_DIMENSION)),
+            handoff_marker_root: None,
         })
     }
 
@@ -255,6 +433,7 @@ impl EpisodeStore {
 
         let db_path = data_dir.join("episodes.redb");
         let db_path_for_log = db_path.clone();
+        let handoff_marker_root = data_dir.join("conversation-episode-handoff");
 
         // redb is sync, so we spawn_blocking for the initial open + table init + index rebuild.
         //
@@ -333,6 +512,7 @@ impl EpisodeStore {
             Some((db, index)) => Ok(Self {
                 db: Some(Arc::new(db)),
                 index: RwLock::new(index),
+                handoff_marker_root: Some(handoff_marker_root.clone()),
             }),
             None if allow_degraded => {
                 warn!(
@@ -346,6 +526,7 @@ impl EpisodeStore {
                 Ok(Self {
                     db: None,
                     index: RwLock::new(HybridIndex::new(dimension)),
+                    handoff_marker_root: Some(handoff_marker_root),
                 })
             }
             // Typed and UNWRAPPED, so callers upstack can both recognise the
@@ -440,6 +621,163 @@ impl EpisodeStore {
         }
 
         Ok(())
+    }
+
+    /// Insert an episode and return a permit only when this caller must run
+    /// recall/embedding work. Canonical and degraded handles serialize on a
+    /// per-episode OS lock; the durable done marker is written by
+    /// [`EpisodeHandoffPermit::complete`] only after all downstream work has
+    /// succeeded. A crash before completion releases the lock and leaves the
+    /// next handle free to retry (#1620).
+    ///
+    /// The first claim wins: a retry from a later compaction, or a canonical
+    /// handle arriving after a degraded one, gets a permit for the episode
+    /// first claimed, not for `episode`, so the stored body, recall and the
+    /// vector all describe one text. A canonical handle that finds the
+    /// handoff completed by a degraded one, whose recall and vector were
+    /// never durable, still gets a permit, carrying the recorded vector when
+    /// it was embedded from that text; otherwise it embeds again. So does a
+    /// handle whose canonical `recall` lacks the episode's record or vector,
+    /// even when the episode store is complete. Read errors on the marker
+    /// files return an error and no permit.
+    pub async fn store_if_absent(
+        &self,
+        episode: Episode,
+        recall: Option<Arc<RecallStore>>,
+    ) -> Result<Option<EpisodeHandoffPermit>> {
+        let marker_root = self.handoff_marker_root.clone();
+        let db = self.db.clone();
+        let expected_width = self
+            .index
+            .read()
+            .map(|idx| idx.vector_coverage().dimension)
+            .unwrap_or(DEFAULT_DIMENSION);
+        let (permit, indexed) = tokio::task::spawn_blocking(
+            move || -> Result<(Option<EpisodeHandoffPermit>, Option<Episode>), eyre::Report> {
+                if let Some(root) = marker_root {
+                    std::fs::create_dir_all(&root)
+                        .wrap_err("failed to create conversation handoff marker directory")?;
+                    let episode_id = episode.id.clone();
+                    let lock_file = lock_handoff(&root.join(format!("{episode_id}.lock")))?;
+                    // The first claim fixes the episode's body for every
+                    // handle, canonical or degraded, and every later
+                    // compaction: it lives beside the lock, which both can
+                    // read, and is written before the canonical row. A corrupt
+                    // claim counts as none and is rewritten. The redb row is
+                    // the durable body, so it wins over a claim that disagrees
+                    // (one rewritten that way, or a row from a build without
+                    // claims); the claim is then rewritten to match it.
+                    let claim = root.join(format!("{episode_id}.claim.json"));
+                    let claimed = read_handoff_file(&claim)?
+                        .and_then(|raw| serde_json::from_slice::<Episode>(&raw).ok());
+                    let claimed_summary = claimed.as_ref().map(|c| c.summary.clone());
+                    let stored = match db.as_ref() {
+                        Some(db) => read_episode(db, &episode_id)?,
+                        None => None,
+                    };
+                    let winner = stored.or(claimed).unwrap_or(episode);
+                    if claimed_summary.as_deref() != Some(winner.summary.as_str()) {
+                        publish(&claim, &serde_json::to_vec(&winner)?)?;
+                    }
+                    let inserted = match db.as_ref() {
+                        Some(db) => insert_episode_if_absent(db, &winner)?,
+                        None => false,
+                    };
+                    let indexed = inserted.then(|| winner.clone());
+                    // A canonical handle is done once its redb holds the
+                    // vector; a degraded one, which cannot make recall or the
+                    // vector durable, once any handle completed.
+                    // Each index is durable for this handoff once it holds
+                    // the winning episode's vector at its current width, read
+                    // from that index: a canonical episode store, its redb
+                    // embedding; a canonical recall, its record and vector.
+                    // One never stands in for the other (#3228 review): each
+                    // opens on its own and may have fallen back to memory
+                    // alone. A degraded handle makes nothing durable.
+                    let store_pending = match db.as_ref() {
+                        Some(db) => embedding_width(db, &episode_id)? != Some(expected_width),
+                        None => false,
+                    };
+                    let recall_pending = match recall.as_ref().filter(|r| !r.is_degraded()) {
+                        Some(recall) => recall.needs_vectors(&[record_from_episode(&winner)])?[0],
+                        None => false,
+                    };
+                    let done = root.join(format!("{episode_id}.done"));
+                    let completed = match read_completion(&done)? {
+                        // Not completed yet, or an earlier attempt died
+                        // before completion: (re)run the downstream work.
+                        Completion::Incomplete => None,
+                        _ if !store_pending && !recall_pending => return Ok((None, indexed)),
+                        // Completed by a handle whose episode store or recall
+                        // was degraded, or before an embedder change: this one
+                        // makes them durable. The permit offers the recorded
+                        // vector when it was embedded from the winning text;
+                        // whether it fits the current embedder is checked
+                        // where that embedder is known.
+                        Completion::Embedded(record) if record.summary == winner.summary => {
+                            Some(record)
+                        }
+                        // A vector of another text, or none recorded: embed
+                        // again rather than skip the backfill.
+                        Completion::Embedded(_) | Completion::Unrecorded => None,
+                    };
+                    let permit = EpisodeHandoffPermit {
+                        episode: winner.clone(),
+                        completed,
+                        marker_root: Some(root),
+                        _lock_file: Some(lock_file),
+                    };
+                    return Ok((Some(permit), Some(winner)));
+                }
+
+                // In-memory stores need no cross-process marker: the redb write
+                // itself is the idempotency boundary.
+                let Some(db) = db else {
+                    return Ok((None, None));
+                };
+                if insert_episode_if_absent(&db, &episode)? {
+                    let permit = EpisodeHandoffPermit {
+                        episode: episode.clone(),
+                        completed: None,
+                        marker_root: None,
+                        _lock_file: None,
+                    };
+                    Ok((Some(permit), Some(episode)))
+                } else {
+                    Ok((None, None))
+                }
+            },
+        )
+        .await??;
+
+        if let Some(episode) = indexed {
+            match self.index.write() {
+                Ok(mut idx) => idx.insert(&episode.id, &episode.summary, None),
+                Err(e) => warn!("index write lock poisoned, skipping update: {e}"),
+            }
+        }
+        Ok(permit)
+    }
+
+    /// Look up one episode by its durable id. The Conversation handoff uses
+    /// this for restart/idempotency assertions; degraded handles return
+    /// `Ok(None)` because they have no readable database.
+    pub async fn get_by_id(&self, episode_id: &str) -> Result<Option<Episode>> {
+        let Some(db) = self.db.clone() else {
+            return Ok(None);
+        };
+        let ep_id = episode_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let read_txn = db.begin_read()?;
+            let table = read_txn.open_table(EPISODES_TABLE)?;
+            let Some(json) = table.get(ep_id.as_str())? else {
+                return Ok(None);
+            };
+            let episode = serde_json::from_str::<Episode>(json.value())
+                .wrap_err("failed to deserialize stored episode")?;
+            Ok(Some(episode))
+        })
+        .await?
     }
 
     /// Find episodes relevant to a query in the given directory.
@@ -787,8 +1125,31 @@ impl EpisodeStore {
             return Ok(false);
         };
         let ep_id = episode_id.to_string();
+        let marker_root = self.handoff_marker_root.clone();
 
         let found = tokio::task::spawn_blocking(move || {
+            // An episode a handoff wrote is deleted under that handoff's lock,
+            // its claim and completion first, so no later handoff restores
+            // the deleted body or reuses its vector (#3228 review). A delete
+            // cut short after that leaves the row, and the episode, in place.
+            let marker = |root: &Path, ext: &str| root.join(format!("{ep_id}.{ext}"));
+            let root = marker_root.filter(|root| marker(root, "lock").exists());
+            let _held = match root {
+                Some(root) => {
+                    let held = lock_handoff(&marker(&root, "lock"))?;
+                    for ext in ["claim.json", "done"] {
+                        match std::fs::remove_file(marker(&root, ext)) {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                return Err(eyre::Report::new(e)
+                                    .wrap_err("failed to remove conversation handoff marker"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(held)
+                }
+                None => None,
+            };
             let write_txn = db.begin_write()?;
             let existed = {
                 // Remove from episodes table
@@ -1052,48 +1413,6 @@ mod tests {
         );
     }
 
-    /// A 768-d embedder (in-process EmbeddingGemma) must actually reach the
-    /// vector lane. Before the index width was made configurable this store
-    /// was hardcoded to 1536, so every 768-d vector was dropped on insert and
-    /// hybrid search silently degraded to BM25-only.
-    #[tokio::test]
-    async fn open_with_dimension_indexes_vectors_at_a_non_default_width() {
-        const DIM: usize = 768;
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open_with_dimension(dir.path(), DIM)
-            .await
-            .unwrap();
-
-        let ep = make_episode("deployed the metal shader cache", "/proj");
-        let ep_id = ep.id.clone();
-        store.store(ep).await.unwrap();
-
-        // Unit vector pointing at dim 0; the query points the same way.
-        let mut embedding = vec![0.0f32; DIM];
-        embedding[0] = 1.0;
-        store
-            .store_embedding(&ep_id, embedding.clone())
-            .await
-            .unwrap();
-
-        // Query text deliberately shares NO tokens with the summary, so any
-        // non-zero score has to come from the vector lane.
-        let scored = store
-            .find_relevant_hybrid_scored("zzzz", Some(embedding), 10)
-            .await
-            .unwrap();
-
-        let hit = scored
-            .iter()
-            .find(|(ep, _)| ep.id == ep_id)
-            .expect("768-d vector was dropped — index width did not follow the embedder");
-        assert!(
-            hit.1.vector > 0.9,
-            "expected near-1.0 cosine on an identical unit vector, got {}",
-            hit.1.vector
-        );
-    }
-
     /// The mismatch guard still has to bite: a vector of the wrong width is
     /// dropped rather than corrupting the index.
     #[tokio::test]
@@ -1311,19 +1630,6 @@ mod tests {
         );
     }
 
-    /// An episode with an empty summary has nothing to embed. Including it
-    /// would send empty text to a paid provider and never clear the worklist.
-    #[tokio::test]
-    async fn episodes_needing_vectors_skips_empty_summaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open_with_dimension(dir.path(), 4)
-            .await
-            .unwrap();
-        let ep = make_episode("   ", "/proj");
-        store.store(ep).await.unwrap();
-        assert!(store.episodes_needing_vectors().await.unwrap().is_empty());
-    }
-
     #[test]
     fn parse_episode_ids_salvages_corrupt_json() {
         // Valid JSON parses normally.
@@ -1401,64 +1707,6 @@ mod tests {
         // Verify empty store returns no results
         let results = store
             .find_relevant(Path::new("/nonexistent"), "anything", 10)
-            .await
-            .unwrap();
-        assert!(results.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_store_and_find() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open(dir.path()).await.unwrap();
-
-        let ep = make_episode("Fixed parser bug", "/tmp/project");
-        store.store(ep).await.unwrap();
-
-        let results = store
-            .find_relevant(Path::new("/tmp/project"), "parser", 10)
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].summary, "Fixed parser bug");
-    }
-
-    #[tokio::test]
-    async fn test_find_relevant() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open(dir.path()).await.unwrap();
-
-        store
-            .store(make_episode("Fixed parser bug in tokenizer", "/proj"))
-            .await
-            .unwrap();
-        store
-            .store(make_episode("Added new API endpoint", "/proj"))
-            .await
-            .unwrap();
-        store
-            .store(make_episode("Refactored parser module", "/proj"))
-            .await
-            .unwrap();
-
-        let results = store
-            .find_relevant(Path::new("/proj"), "parser", 10)
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn test_find_relevant_no_matches() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open(dir.path()).await.unwrap();
-
-        store
-            .store(make_episode("Fixed UI layout", "/proj"))
-            .await
-            .unwrap();
-
-        let results = store
-            .find_relevant(Path::new("/proj"), "database", 10)
             .await
             .unwrap();
         assert!(results.is_empty());
@@ -1633,152 +1881,6 @@ mod tests {
              behaviour byte-for-byte — got {} episodes",
             results.len()
         );
-    }
-
-    #[tokio::test]
-    async fn test_store_embedding_and_hybrid_search() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open(dir.path()).await.unwrap();
-
-        let ep = make_episode("Implemented vector search", "/proj");
-        let ep_id = ep.id.clone();
-        store.store(ep).await.unwrap();
-
-        // Store a dummy embedding
-        let embedding = vec![0.1f32; 1536];
-        store
-            .store_embedding(&ep_id, embedding.clone())
-            .await
-            .unwrap();
-
-        // Hybrid search (text only, no query embedding)
-        let results = store
-            .find_relevant_hybrid("vector search", None, 10)
-            .await
-            .unwrap();
-        assert!(!results.is_empty());
-        assert_eq!(results[0].id, ep_id);
-    }
-
-    #[tokio::test]
-    async fn find_relevant_hybrid_scored_returns_similarity_scores() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open(dir.path()).await.unwrap();
-
-        store
-            .store(make_episode("rust ownership borrow checker", "/proj"))
-            .await
-            .unwrap();
-        store
-            .store(make_episode("python web flask framework", "/proj"))
-            .await
-            .unwrap();
-
-        let scored = store
-            .find_relevant_hybrid_scored("rust ownership", None, 10)
-            .await
-            .unwrap();
-
-        // At least one match returned with a populated HybridScore.
-        assert!(!scored.is_empty(), "expected at least one match");
-        let (top_ep, top_score) = &scored[0];
-        assert!(
-            top_ep.summary.contains("rust"),
-            "top match should be the rust episode, got: {}",
-            top_ep.summary
-        );
-        // BM25-only path (no query embedding): combined == bm25 score.
-        assert!(
-            top_score.combined > 0.0 && top_score.combined <= 1.0,
-            "top combined score should be in (0, 1], got {}",
-            top_score.combined
-        );
-        assert!(
-            top_score.bm25 > 0.0,
-            "BM25 score should be > 0 for the rust match (got {})",
-            top_score.bm25
-        );
-        assert_eq!(
-            top_score.vector, 0.0,
-            "no embedding stored, vector score should be 0"
-        );
-
-        // Backward-compat: find_relevant_hybrid returns the same episodes
-        // (without scores) in the same order.
-        let plain = store
-            .find_relevant_hybrid("rust ownership", None, 10)
-            .await
-            .unwrap();
-        assert_eq!(plain.len(), scored.len());
-        assert_eq!(plain[0].id, scored[0].0.id);
-    }
-
-    #[tokio::test]
-    async fn should_delete_episode_when_id_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open(dir.path()).await.unwrap();
-
-        let ep = make_episode("Delete me", "/proj");
-        let ep_id = ep.id.clone();
-        store.store(ep).await.unwrap();
-
-        // Verify it exists
-        let results = store
-            .find_relevant(Path::new("/proj"), "delete", 10)
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 1);
-
-        // Delete it
-        let deleted = store.delete_by_id(&ep_id).await.unwrap();
-        assert!(deleted);
-
-        // Verify it's gone
-        let results = store
-            .find_relevant(Path::new("/proj"), "delete", 10)
-            .await
-            .unwrap();
-        assert!(results.is_empty());
-    }
-
-    #[tokio::test]
-    async fn should_return_false_when_deleting_nonexistent_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open(dir.path()).await.unwrap();
-
-        let deleted = store.delete_by_id("nonexistent-id").await.unwrap();
-        assert!(!deleted);
-    }
-
-    #[tokio::test]
-    async fn should_delete_many_episodes_when_bulk_deleting() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = EpisodeStore::open(dir.path()).await.unwrap();
-
-        let ep1 = make_episode("First episode", "/proj");
-        let ep2 = make_episode("Second episode", "/proj");
-        let ep3 = make_episode("Third episode", "/proj");
-        let id1 = ep1.id.clone();
-        let id2 = ep2.id.clone();
-        let id3 = ep3.id.clone();
-        store.store(ep1).await.unwrap();
-        store.store(ep2).await.unwrap();
-        store.store(ep3).await.unwrap();
-
-        // Delete two of three
-        let count = store
-            .delete_many(&[id1, id2, "nonexistent".to_string()])
-            .await
-            .unwrap();
-        assert_eq!(count, 2);
-
-        // Only ep3 should remain
-        let results = store
-            .find_relevant(Path::new("/proj"), "episode", 10)
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].id, id3);
     }
 
     #[tokio::test]

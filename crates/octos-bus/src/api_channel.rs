@@ -1263,7 +1263,19 @@ impl Channel for ApiChannel {
                 }
                 let payload = self.ui_event_sink().encode(ctx, done)?;
                 let _ = tx.send(payload);
-                pending.remove(ctx);
+                if msg
+                    .metadata
+                    .get("error_code")
+                    .and_then(|value| value.as_str())
+                    == Some("session_actor_starting")
+                {
+                    // Same-topic /chat requests share one SSE sender. A request
+                    // rejected before its actor started must end only that thread,
+                    // not all earlier admitted requests on the shared stream.
+                    pending.remove_thread(&msg.chat_id, ctx.thread_id_str());
+                } else {
+                    pending.remove(ctx);
+                }
                 drop(pending);
                 // Drop both the per-thread and the legacy chat-only entries
                 // for this turn so subsequent turns start fresh. The
@@ -2433,7 +2445,7 @@ async fn handle_list_sessions(State(state): State<ApiState>, headers: HeaderMap)
     let list: Vec<SessionInfo> = sess
         .list_top_level_sessions_with_meta()
         .into_iter()
-        .filter_map(|(id, count, title, updated_at, last_prompt)| {
+        .filter_map(|(id, count, title, updated_at, last_prompt, _)| {
             let chat_id = api_chat_id_from_session_key(&id)?.to_string();
             if !seen.insert(chat_id.clone()) {
                 return None;
@@ -2879,13 +2891,19 @@ pub fn resolve_api_token_with_env(
         })
 }
 
-/// Constant-time `Authorization: Bearer` check against the resolved token —
-/// the same max-len compare the admin shell uses (#2705, #2736).
-fn bearer_token_matches(headers: &HeaderMap, expected: &str) -> bool {
+/// Bearer credential from `Authorization: Bearer …` (verbatim extraction used
+/// across the channel HTTP surface and admin shell — #2739, #2736).
+fn bearer_token_from_authorization(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+/// Constant-time `Authorization: Bearer` check against the resolved token —
+/// the same max-len compare the admin shell uses (#2705, #2736).
+fn bearer_token_matches(headers: &HeaderMap, expected: &str) -> bool {
+    bearer_token_from_authorization(headers)
         .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
 }
 
@@ -2916,10 +2934,7 @@ async fn handle_admin_shell(
     Json(req): Json<ShellRequest>,
 ) -> Response {
     // Verify admin token
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
+    let token = bearer_token_from_authorization(&headers)
         .or_else(|| headers.get("x-auth-token").and_then(|v| v.to_str().ok()))
         .unwrap_or("");
 

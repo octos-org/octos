@@ -16,6 +16,10 @@ pub mod api;
 pub mod embedded;
 pub use octos_store::approvals_audit;
 pub mod auth;
+// One consumer per IM bot account: `serve.im` (api) or a gateway's Telegram
+// channel.
+#[cfg(any(feature = "api", feature = "telegram", feature = "feishu"))]
+pub(crate) mod bot_owner;
 // Build-cache pool (outer-loop #3, design docs/build-cache-pool.md):
 // per-repository reusable cargo target-dir slots with flock exclusivity,
 // holder metadata for crash recovery, and a fail-closed space gate.
@@ -57,6 +61,8 @@ pub mod config_watcher;
 pub mod content_catalog;
 #[path = "api/context_manager.rs"]
 pub(crate) mod context_manager;
+#[path = "api/conversation_episode.rs"]
+pub(crate) mod conversation_episode;
 pub(crate) mod conversation_outcome;
 pub mod embed_model;
 // Interactive-contract stores (pending approvals / user questions / diff
@@ -96,8 +102,10 @@ pub mod profile_qr;
 pub mod profiles;
 pub mod project_templates;
 mod qos_catalog;
+pub mod qos_history;
 pub mod runtime;
 pub mod session_actor;
+pub mod skill_dev_tool;
 pub use octos_store::setup_state_store;
 pub mod skills_scope;
 pub use octos_services::soul_service;

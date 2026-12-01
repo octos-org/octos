@@ -35,10 +35,11 @@ mod serve_process;
 #[allow(unsafe_code)]
 mod serve_sigterm {
     use super::serve_process::{
-        Cleanup, find_free_port, gateway_pids as gateway_orphan_pids, read_dir_logs_concat,
-        serial_guard, serve_command as base_serve_command, wait_for_port,
+        find_free_port, gateway_pids as gateway_orphan_pids, no_model_payload,
+        read_dir_logs_concat, serial_guard, serve_command as base_serve_command,
+        spawn_with_cleanup, wait_for_port,
     };
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     /// Add the environment needed by the SIGTERM scenarios to the base serve
     /// command (whose `setsid` makes `child.id()` the real octos PID).
@@ -55,7 +56,10 @@ mod serve_sigterm {
             .env("DEEPSEEK_API_KEY", "sigterm-e2e-dummy")
             // Bearer token for the SSE endpoint the third test subscribes to.
             // Harmless to the other scenarios (they never authenticate).
-            .env("OCTOS_AUTH_TOKEN", "sigterm-e2e-token");
+            .env("OCTOS_AUTH_TOKEN", "sigterm-e2e-token")
+            .env("OCTOS_HOME", data_dir)
+            .env("RUST_LOG", "info")
+            .env("OCTOS_NO_MODEL_DOWNLOAD", "1");
         cmd
     }
 
@@ -98,7 +102,7 @@ mod serve_sigterm {
             std::fs::write(
                 data_dir.join("profiles").join(format!("{profile_id}.json")),
                 format!(
-                    r#"{{"id":"{profile_id}","name":"sigterm probe {i}","enabled":true,"config":{{"llm":{{"primary":{{"family_id":"deepseek","model_id":"deepseek-chat"}}}}}},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}"#
+                    r#"{{"id":"{profile_id}","name":"sigterm probe {i}","enabled":true,"config":{{"llm":{{"primary":{{"family_id":"deepseek","model_id":"deepseek-chat"}}}},"plugins":{{"require_signed":true}}}},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}"#
                 ),
             )
             .unwrap();
@@ -151,10 +155,32 @@ mod serve_sigterm {
             tracing_log = read_dir_logs_concat(&log_dir);
         }
         assert!(
-            tracing_log.contains("stopping all gateway child processes")
-                || tracing_log.contains("gateways stopped"),
-            "stop_all cleanup marker missing from tracing log (data_dir/logs), log:\n{tracing_log}"
+            (tracing_log.contains("stopping all gateway child processes")
+                || tracing_log.contains("gateways stopped"))
+                && no_model_payload(data_dir),
+            "stop_all cleanup marker missing or model payload appeared; tracing:\n{tracing_log}"
         );
+    }
+
+    /// Wait for an actual HTTP response byte, proving axum is polling rather
+    /// than merely having bound the listener. Reads and writes are bounded.
+    fn wait_for_http_ready(port: u16) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline && !ready {
+            if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                use std::io::{Read, Write};
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.write_all(b"GET /admin/ HTTP/1.0\r\nHost: localhost\r\n\r\n");
+                let mut byte = [0u8; 1];
+                ready = matches!(stream.read(&mut byte), Ok(1));
+            }
+            if !ready {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+        assert!(ready, "serve never answered an HTTP request on {port}");
     }
 
     /// Open an SSE subscription on `/api/events/harness` and return the
@@ -212,18 +238,7 @@ mod serve_sigterm {
         let profile_prefix = format!("sigterm-probe-{}", std::process::id());
         write_enabled_profiles(&data_dir, &profile_prefix, 1);
 
-        let err_path = data_dir.join("stderr.log");
-        let err_file = std::fs::File::create(&err_path).unwrap();
-        let mut cmd = serve_command(port, &data_dir);
-        cmd.stdout(Stdio::null()).stderr(Stdio::from(err_file));
-        let child = cmd.spawn().expect("failed to start octos serve");
-
-        let marker = data_dir.to_str().unwrap().to_string();
-        let mut cleanup = Cleanup {
-            marker: marker.clone(),
-            data_dir: data_dir.clone(),
-            child: Some(child),
-        };
+        let (marker, mut cleanup) = spawn_with_cleanup(serve_command(port, &data_dir), &data_dir);
         run_sigterm_scenario(port, &data_dir, &marker, cleanup.child.as_mut().unwrap());
         // Happy path: serve already exited and was waited inside the scenario,
         // so detach it from the guard (killing a reaped pid is not just a
@@ -274,25 +289,7 @@ mod serve_sigterm {
         // the auto-start loop — that ordering has its own test below); this
         // barrier pins the classic steady-state kill a supervisor performs on
         // a long-running serve.
-        let http_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut http_ready = false;
-        while std::time::Instant::now() < http_deadline && !http_ready {
-            if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-                use std::io::{Read, Write};
-                // Bound the probe: if serve ever accepted a connection but
-                // hung mid-response, a blocking read would stall this test
-                // until the CI job timeout instead of failing fast.
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-                let _ = stream.write_all(b"GET /admin/ HTTP/1.0\r\nHost: localhost\r\n\r\n");
-                let mut byte = [0u8; 1];
-                http_ready = matches!(stream.read(&mut byte), Ok(1));
-            }
-            if !http_ready {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-            }
-        }
-        assert!(http_ready, "serve never answered an HTTP request on {port}");
+        wait_for_http_ready(port);
         // Handler-registration floor (same observed-value reasoning as
         // serve_broken_pipe #37): the response byte proves the future is
         // being polled; this floor absorbs scheduling jitter after it.
@@ -336,22 +333,12 @@ mod serve_sigterm {
         let profile_prefix = format!("sigterm-startup-{}", std::process::id());
         write_enabled_profiles(&data_dir, &profile_prefix, 4);
 
-        let err_path = data_dir.join("stderr.log");
-        let err_file = std::fs::File::create(&err_path).unwrap();
         let mut cmd = serve_command(port, &data_dir);
         cmd.env(
             "OCTOS_TEST_GATEWAY_AUTO_START_GATE",
             format!("{profile_prefix}-1"),
         );
-        cmd.stdout(Stdio::null()).stderr(Stdio::from(err_file));
-        let child = cmd.spawn().expect("failed to start octos serve");
-
-        let marker = data_dir.to_str().unwrap().to_string();
-        let mut cleanup = Cleanup {
-            marker: marker.clone(),
-            data_dir: data_dir.clone(),
-            child: Some(child),
-        };
+        let (marker, mut cleanup) = spawn_with_cleanup(cmd, &data_dir);
         run_startup_window_scenario(&marker, cleanup.child.as_mut().unwrap(), &data_dir);
         // Happy path: serve already exited and was waited inside the scenario.
         let _ = cleanup.child.take();
@@ -448,18 +435,7 @@ mod serve_sigterm {
         let profile_prefix = format!("sigterm-sse-{}", std::process::id());
         write_enabled_profiles(&data_dir, &profile_prefix, 1);
 
-        let err_path = data_dir.join("stderr.log");
-        let err_file = std::fs::File::create(&err_path).unwrap();
-        let mut cmd = serve_command(port, &data_dir);
-        cmd.stdout(Stdio::null()).stderr(Stdio::from(err_file));
-        let child = cmd.spawn().expect("failed to start octos serve");
-
-        let marker = data_dir.to_str().unwrap().to_string();
-        let mut cleanup = Cleanup {
-            marker: marker.clone(),
-            data_dir: data_dir.clone(),
-            child: Some(child),
-        };
+        let (marker, mut cleanup) = spawn_with_cleanup(serve_command(port, &data_dir), &data_dir);
         run_sse_scenario(port, &marker, cleanup.child.as_mut().unwrap(), &data_dir);
         // Happy path: serve already exited and was waited inside the scenario.
         let _ = cleanup.child.take();
@@ -479,22 +455,7 @@ mod serve_sigterm {
         if !wait_for_port(port, std::time::Duration::from_secs(45)) {
             panic!("serve did not listen on {port} within 45s");
         }
-        let http_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut http_ready = false;
-        while std::time::Instant::now() < http_deadline && !http_ready {
-            if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-                use std::io::{Read, Write};
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-                let _ = stream.write_all(b"GET /admin/ HTTP/1.0\r\nHost: localhost\r\n\r\n");
-                let mut byte = [0u8; 1];
-                http_ready = matches!(stream.read(&mut byte), Ok(1));
-            }
-            if !http_ready {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-            }
-        }
-        assert!(http_ready, "serve never answered an HTTP request on {port}");
+        wait_for_http_ready(port);
 
         // Outlive the drain cap (10s) with NO signal sent: a serve whose
         // deadline started at boot would exit on its own inside this window.

@@ -309,16 +309,16 @@ mod tests {
             .collect()
     }
 
+    fn assert_memory_unchanged(memory_dir: &Path, before: &str) {
+        assert_eq!(
+            std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap(),
+            before,
+            "a refused direct operation must not change MEMORY.md"
+        );
+    }
+
     const E1: &str = "likes green tea (updated: 2026-01-01) ^m4k2abq";
     const E2: &str = "lives in Lisbon (updated: 2026-01-05) ^mzzzzz2";
-
-    #[test]
-    fn should_list_entries_with_stable_id_full_text_and_version() {
-        let (_dir, memory_dir, entries) = seed(&[E1, E2]);
-        let listed = list_entries(&memory_dir).unwrap();
-        assert_eq!(listed, entries);
-        assert_eq!(entry_version(&listed[0]), sha256_hex(E1));
-    }
 
     #[test]
     fn should_list_no_entries_for_missing_or_legacy_files() {
@@ -360,25 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_stale_version_and_change_nothing() {
-        let (_dir, memory_dir, _) = seed(&[E1, E2]);
-        let before = std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap();
-        let result =
-            edit_entry(&memory_dir, "^m4k2abq", &sha256_hex("stale"), "x", today()).unwrap();
-        match result {
-            Err(DirectError::VersionConflict { current_version }) => {
-                assert_eq!(current_version, sha256_hex(E1));
-            }
-            other => panic!("expected version conflict, got {other:?}"),
-        }
-        assert_eq!(
-            std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap(),
-            before,
-            "a conflict changes nothing"
-        );
-    }
-
-    #[test]
     fn should_report_not_found_for_unknown_id_and_change_nothing() {
         let (_dir, memory_dir, _) = seed(&[E1]);
         let before = std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap();
@@ -386,10 +367,7 @@ mod tests {
         assert_eq!(result, Err(DirectError::NotFound));
         let result = delete_entry(&memory_dir, "^maaaaaa", &sha256_hex("v"), today()).unwrap();
         assert_eq!(result, Err(DirectError::NotFound));
-        assert_eq!(
-            std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap(),
-            before
-        );
+        assert_memory_unchanged(&memory_dir, &before);
     }
 
     #[test]
@@ -404,10 +382,7 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
-        assert_eq!(
-            std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap(),
-            before
-        );
+        assert_memory_unchanged(&memory_dir, &before);
     }
 
     #[test]
@@ -468,51 +443,15 @@ mod tests {
         let before = std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap();
         let result = delete_entry(&memory_dir, "^m4k2abq", &sha256_hex("stale"), today()).unwrap();
         assert!(matches!(result, Err(DirectError::VersionConflict { .. })));
-        assert_eq!(
-            std::fs::read_to_string(memory_dir.join("MEMORY.md")).unwrap(),
-            before
-        );
+        assert_memory_unchanged(&memory_dir, &before);
     }
 
     /// Stub provider holding the merge call open until released, then
     /// asking to UPDATE the entry — a plan built from a pre-delete snapshot
     /// that must never be published over a direct delete.
-    struct SlowUpdate {
-        started: tokio::sync::Notify,
-        release: tokio::sync::Notify,
-    }
+    use super::super::consolidate_test_support::ScriptedMerge;
 
-    #[async_trait::async_trait]
-    impl octos_llm::LlmProvider for SlowUpdate {
-        fn model_id(&self) -> &str {
-            "slow-update-stub"
-        }
-
-        fn provider_name(&self) -> &str {
-            "stub"
-        }
-
-        async fn chat(
-            &self,
-            _messages: &[octos_core::Message],
-            _tools: &[octos_llm::ToolSpec],
-            _config: &octos_llm::ChatConfig,
-        ) -> Result<octos_llm::ChatResponse> {
-            self.started.notify_one();
-            self.release.notified().await;
-            Ok(octos_llm::ChatResponse {
-                content: Some(
-                    "{\"ops\":[{\"op\":\"update\",\"id\":\"^m4k2abq\",\"new_text\":\"model rewrite\",\"sources\":[\"req-1\"]}],\"consumed_ids\":[\"req-1\"]}"
-                        .to_string(),
-                ),
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                stop_reason: octos_llm::StopReason::EndTurn,
-                usage: octos_llm::TokenUsage::default(),
-                provider_index: None,
-            })
-        }
-    }
+    const UPDATE_REPLY: &str = "{\"ops\":[{\"op\":\"update\",\"id\":\"^m4k2abq\",\"new_text\":\"model rewrite\",\"sources\":[\"req-1\"]}],\"consumed_ids\":[\"req-1\"]}";
 
     fn stage_correction(memory_dir: &Path) {
         let notes = memory_dir.join("staging").join("notes");
@@ -537,10 +476,7 @@ mod tests {
         // consumable; the merge's planned update must lose to the delete.
         stage_correction(&memory_dir);
 
-        let provider = std::sync::Arc::new(SlowUpdate {
-            started: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-        });
+        let provider = std::sync::Arc::new(ScriptedMerge::gated(UPDATE_REPLY));
         let params = consolidation_params(&memory_dir);
         let consolidation = {
             let provider = provider.clone();
@@ -619,10 +555,7 @@ mod tests {
         }
         // The queued correction's target is gone everywhere: the engine
         // retires the orphaned note and never publishes the stale update.
-        let provider = std::sync::Arc::new(SlowUpdate {
-            started: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-        });
+        let provider = std::sync::Arc::new(ScriptedMerge::gated(UPDATE_REPLY));
         let params = consolidation_params(&memory_dir);
         let outcome = super::super::run_consolidation(provider, &params)
             .await

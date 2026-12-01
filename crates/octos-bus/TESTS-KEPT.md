@@ -18,7 +18,7 @@ Categories: **1** cross-system; **2** cross-feature; **3** authorization/securit
 | 1 | `deletion_barrier_survives_reopen_and_scopes_store_and_topic` | Cold writers observe the tombstone while sibling topics and independent roots remain writable. |
 | 1 | `feishu_channel::tests::should_use_reply_endpoint_when_reply_to_present` | Replies use Feishu's parent-message endpoint instead of losing threading. |
 | 1 | `fresh_user_can_reopen_without_admitting_old_deliveries` | A fresh user incarnation can reopen while old handles and deliveries remain revoked. |
-| 1 | `matrix_channel::tests::should_fan_out_allbots_to_bound_child_bots` | `/allbots` fans out distinct inbound messages with each room-bound child's correct profile binding. |
+| 1 | `matrix_channel::tests::should_fan_out_allbots_to_bound_child_bots` | `/allbots` fans out distinct inbound messages with each room-bound child's correct profile binding and filters a globally registered target bound only to another room. |
 | 1 | `matrix_channel::tests::test_handle_transaction_drops_ignored_senders_even_as_text` | The real transaction-to-inbound path drops ignored bot senders and prevents bot reply loops. |
 | 1 | `matrix_user_channel::tests::should_stay_silent_when_group_message_mentions_another_user` | Sync parsing and membership probing suppress group messages addressed only to another user. |
 | 1 | `refused_seal_preserves_sealed_history_on_the_handle_write_path` | Handle writes refuse to overwrite an occupied segment and preserve its bytes and new rows. |
@@ -66,7 +66,6 @@ These five review pointers make the security boundaries explicit before category
 | 3 | `feishu_channel::tests::feishu_webhook_replayed_capture_is_refused_on_the_wire` | A validly signed but stale capture is rejected without inbound delivery. |
 | 3 | `matrix_channel::tests::media_download_redirect_does_not_leak_as_token` | Media redirects cannot disclose the appservice token to another origin. |
 | 3 | `matrix_channel::tests::should_enforce_target_cap_when_allbots_invoked` | Broadcast target caps bound amplification and dispatcher load. |
-| 3 | `matrix_channel::tests::should_reject_allbots_targets_not_bound_to_this_room` | Forged broadcast metadata cannot dispatch to a bot bound only to another room. |
 | 3 | `matrix_channel::tests::test_matrix_registration_file_mode_is_owner_only` | Registration material containing connection secrets is owner-only on disk. |
 | 3 | `matrix_channel::tests::test_matrix_send_rejects_unregistered_sender` | Outbound metadata cannot impersonate an unregistered Matrix sender. |
 | 3 | `matrix_channel::tests::test_private_bot_message_blocked_for_non_owner` | A non-owner cannot dispatch work to a private bot through room routing. |
@@ -79,6 +78,8 @@ These five review pointers make the security boundaries explicit before category
 | 3 | `the_wire_refuses_a_rebound_host_and_a_cross_site_origin` | Raw HTTP rejects DNS-rebinding Host and cross-site Origin attacks. |
 | 3 | `workspace_relative_symlink_resolution_is_lexical_not_canonical` | Lexical symlink paths are preserved for downstream `O_NOFOLLOW` checks. |
 
+| 3 | `session::tests::broken_flat_sessions_branch_keeps_store_users_without_redirect_or_mkdir` | A plain-file/file-link/dangling/loop flat `sessions` branch must not redirect users discovery to the link target parent; legal own users survive and no mkdir replaces the broken branch. |
+| 3 | `cron_types::tests::every_interval_overflow_is_unschedulable_without_panicking` | every_ms=i64::MAX/0/negative and 2099-overflow intervals are unschedulable (checked_add, no debug panic/release wrap, no disk write); normal interval and 2099 boundary still schedule. |
 ## 4. Recovery, data, concurrency, and protocol framing
 
 | Cat. | Exact test | Guard |
@@ -95,6 +96,7 @@ These five review pointers make the security boundaries explicit before category
 | 4 | `coalesce::tests::test_truncation_on_massive_input` | Massive output is capped at 50 chunks plus an explicit truncation marker. |
 | 4 | `cron_service::tests::concurrent_adds_and_reconciling_toggles_lose_nothing` | Racing additions and reload-based toggles lose no jobs and remain consistent with disk. |
 | 4 | `cron_service::tests::corrupt_cron_store_is_quarantined_not_silently_discarded` | Corrupt cron bytes are quarantined rather than silently destroyed. |
+| 4 | `cron_service::tests::creation_rejects_unschedulable_cron_without_writing` | Invalid, impossible, expired and out-of-horizon Cron creation leaves both memory and empty/existing stores unchanged. |
 | 4 | `cron_service::tests::serve_delivery_failure_retains_then_disables_after_five_attempts` | Failed delivery retains retry state and disables only after five attempts. |
 | 4 | `cron_service::tests::should_deliver_reserved_fire_when_rearm_aborts_timer_mid_tick` | A committed firing is delivered even when schedule mutation aborts the timer mid-tick. |
 | 4 | `cron_service::tests::should_fire_due_job_exactly_once_when_rearm_races_mid_fire` | Re-arming during delivery cannot duplicate a due job. |
@@ -129,8 +131,35 @@ These five review pointers make the security boundaries explicit before category
 | Cat. | Exact test | Guard |
 |---|---|---|
 | 5 | `cron_types::tests::cron_expression_upcoming_check_uses_requested_timezone` | Schedulability uses the requested timezone across DST gaps and the intentional [2099 product boundary](src/cron_types.rs#L195-L223). |
+| 3 | `cron_types::tests::first_cron_occurrence_honors_creation_clock_at_horizon` | The same creation timestamp drives the accepted deadline; expired final occurrences and unrepresentable clocks are rejected. |
 | 5 | `matrix_user_channel::tests::should_fail_open_when_membership_probe_hangs` | A hung membership probe intentionally [fails open after `DM_PROBE_TIMEOUT`](src/matrix_user_channel.rs#L2254-L2256) instead of indefinitely stalling delivery. |
 
+## Explicit chat → profile routing (#1506)
+
+| Test | Category | Property guarded |
+|---|---:|---|
+| `profile_map::tests::should_route_explicitly_and_refuse_malformed_maps` | 3 | Chat hit beats guild, no hit is no route (never a default profile), per-instance maps are independent, and malformed maps are loud config errors instead of silent defaults. |
+| `telegram_channel::tests::should_stamp_explicit_profile_route_on_telegram_messages` | 3 | The shared stamp point ordinary messages and callback queries use stamps target + operator-pinned marker on a mapped chat and leaves unmapped metadata untouched. |
+| `discord_channel::tests::should_stamp_explicit_profile_route_on_discord_messages` | 3 | Channel hit wins over guild fallback; unmapped messages keep legacy metadata; the same channel id on another instance routes elsewhere. |
+| `discord_channel::tests::should_skip_the_parent_lookup_and_the_stamp_for_an_empty_map` | 3 | An empty routing map never invokes the parent channel lookup (no per-message HTTP round-trip) and stamps nothing (#1506 follow-up / T-0648). |
+| `discord_channel::tests::should_stamp_the_guild_fallback_without_a_parent_lookup_for_a_guild_only_map` | 3 | A guild-only map stamps the guild fallback without ever consulting the parent lookup (T-0648). |
+| `discord_channel::tests::should_refuse_the_message_when_the_parent_lookup_fails_with_a_chat_map` | 4 | With a chat/channel entry present, a parent-lookup failure refuses the message before any InboundMessage is built or sent — never a silent wrong-profile fallback (T-0648). |
+| `discord_channel::tests::should_still_map_a_dm_channel_by_its_own_id_when_there_is_no_parent` | 3 | A DM channel (no parent concept) is not refused and still maps by its own id (T-0648). |
+| `discord_channel::tests::should_route_a_thread_via_its_parent_channel_through_the_lookup_seam` | 3 | A thread under a mapped parent channel follows the parent's mapping through the replaceable lookup seam (T-0648). |
+
+## Standard cron weekdays (T-0263 / UPCR-058)
+
+| Cat. | Exact test | Guard |
+|---|---|---|
+| 1 | `cron_expression::tests::standard_weekdays_schedule_in_local_time` | User weekday normalization feeds real timezone scheduling, including spring DST; field-internal spaces and optional years preserve execution dates and malformed non-weekday input stays invalid. |
+| 4 | `cron_expression::tests::legacy_weekdays_survive_reload_toggle_and_copy` | Persisted v1 numeric weekdays, internally spaced fields and explicit years retain execution dates after reload, toggle, display and copy. |
+
+## Invalid cron timestamps (T-0302)
+
+| Cat. | Exact test | Guard |
+|---|---|---|
+| 5 | `cron_service::tests::should_isolate_invalid_timestamps_and_recover_repaired_jobs` | Persisted At extrema and wrapped deadlines cannot starve a healthy job; quarantine persists and repaired work resumes after restart. |
+| 5 | `cron_service::tests::should_reject_invalid_at_before_persisting` | Direct service creation refuses invalid At instants without disk or memory writes. |
 
 ## Workspace peer message record (UPCR-2026-RF506E103)
 

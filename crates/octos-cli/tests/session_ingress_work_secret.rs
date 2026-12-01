@@ -20,6 +20,9 @@ fn state_with_work_secret_store(dir: &TempDir) -> (Arc<AppState>, Arc<WorkSecret
     let store = Arc::new(WorkSecretGrantStore::new(dir.path()));
     let state = Arc::new(AppState {
         work_secret_store: store.clone(),
+        sessions: Some(Arc::new(tokio::sync::Mutex::new(
+            octos_bus::SessionManager::open(dir.path()).unwrap(),
+        ))),
         ..AppState::empty_for_tests()
     });
     (state, store)
@@ -93,6 +96,22 @@ async fn work_secret_ws_round_trip_and_revocation_close() {
     issue_work_secret(&store, session_id, token);
     let (server, mut ws) = connect_work_secret(state, session_id, token).await;
 
+    // Raw autonomy/profile methods are refused even when they name the granted
+    // session; the typed, scope-checked surface remains usable on this socket.
+    let body = json_rpc(
+        &mut ws,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "raw-goal-set",
+            "method": "session/goal/set",
+            "params": { "session_id": session_id, "goal": { "text": "escalate" } }
+        }),
+        "raw-method rejection",
+    )
+    .await;
+    assert_eq!(body["id"], "raw-goal-set");
+    assert_eq!(body["error"]["code"], -32600);
+
     let body = json_rpc(
         &mut ws,
         json!({
@@ -132,60 +151,6 @@ async fn work_secret_ws_round_trip_and_revocation_close() {
     };
     assert_eq!(frame.code, CloseCode::Policy);
     assert_eq!(frame.reason, "session_ingress_revoked");
-
-    server.abort();
-    let _ = server.await;
-}
-
-/// #1594: raw RPCs are dispatched before `route_rpc_command`, so they never
-/// reach the typed session-scope gate. A work-secret must NOT be able to reach
-/// the raw autonomy/profile surface (which resolves profile/session targets
-/// from request params independently of the credential). The typed surface —
-/// which IS scope-checked — must keep working over the same socket.
-#[tokio::test]
-async fn work_secret_ws_denies_raw_surface_but_allows_typed() {
-    let dir = TempDir::new().unwrap();
-    let session_id = "local:work-secret";
-    let token = "guest-token";
-    let (state, store) = state_with_work_secret_store(&dir);
-    issue_work_secret(&store, session_id, token);
-    let (server, mut ws) = connect_work_secret(state, session_id, token).await;
-
-    // A raw autonomy method — even naming the granted session_id — is refused.
-    let body = json_rpc(
-        &mut ws,
-        json!({
-            "jsonrpc": "2.0",
-            "id": "raw-goal-set",
-            "method": "session/goal/set",
-            "params": { "session_id": session_id, "goal": { "text": "escalate" } }
-        }),
-        "raw-method rejection",
-    )
-    .await;
-    assert_eq!(body["id"], "raw-goal-set");
-    assert_eq!(
-        body["error"]["code"], -32600,
-        "raw method must be rejected with INVALID_REQUEST, got {body}"
-    );
-
-    // The typed, scope-checked surface still works on the same socket.
-    let body = json_rpc(
-        &mut ws,
-        json!({
-            "jsonrpc": "2.0",
-            "id": "typed-status",
-            "method": "session/status.get",
-            "params": { "session_id": session_id }
-        }),
-        "typed response",
-    )
-    .await;
-    assert_eq!(body["id"], "typed-status");
-    assert!(
-        body["result"].is_object(),
-        "typed session/status.get must still succeed, got {body}"
-    );
 
     server.abort();
     let _ = server.await;
@@ -294,4 +259,52 @@ async fn work_secret_ws_rejects_malformed_wrong_session_and_expiry() {
     }
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn work_secret_permission_methods_require_an_existing_exact_session() {
+    let dir = TempDir::new().unwrap();
+    let (state, store) = state_with_work_secret_store(&dir);
+    let session = octos_core::SessionKey("local:work-secret".into());
+    state
+        .sessions
+        .as_ref()
+        .unwrap()
+        .lock()
+        .await
+        .get_or_create(&session)
+        .await;
+    {
+        let mut sessions = state.sessions.as_ref().unwrap().lock().await;
+        assert!(!sessions.session_was_deleted(&session).await.unwrap());
+        assert!(sessions.session_known(&session));
+    }
+    issue_work_secret(&store, &session.0, "guest-token");
+    let (server, mut ws) = connect_work_secret(state.clone(), &session.0, "guest-token").await;
+    let listed = json_rpc(
+        &mut ws,
+        json!({"jsonrpc":"2.0","id":"list","method":"permission/profile/list","params":{"session_id":session}}),
+        "own permission list",
+    )
+    .await;
+    assert!(listed.get("error").is_none(), "{listed}");
+    let updated = json_rpc(
+        &mut ws,
+        json!({"jsonrpc":"2.0","id":"set","method":"permission/profile/set","params":{"session_id":session,"update":{"mode":"read_only","network":"deny"}}}),
+        "own permission set",
+    )
+    .await;
+    assert_eq!(updated["result"]["applied"], true, "{updated}");
+    server.abort();
+
+    issue_work_secret(&store, "local:missing", "missing-token");
+    let (server, mut missing) = connect_work_secret(state, "local:missing", "missing-token").await;
+    let unknown = json_rpc(
+        &mut missing,
+        json!({"jsonrpc":"2.0","id":"missing","method":"permission/profile/list","params":{"session_id":"local:missing"}}),
+        "unknown permission list",
+    )
+    .await;
+    assert_eq!(unknown["error"]["data"]["kind"], "unknown_session");
+    server.abort();
 }

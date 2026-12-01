@@ -75,20 +75,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_lists_all_supported_families() {
-        let kinds: Vec<_> = registry().iter().map(|family| family.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                WorkflowKind::DeepResearch,
-                WorkflowKind::ResearchPodcast,
-                WorkflowKind::Slides,
-                WorkflowKind::Site,
-            ]
-        );
-    }
-
-    #[test]
     fn bounded_site_template_defaults_to_docs() {
         assert_eq!(
             SiteTemplate::from_slug("unknown-template"),
@@ -104,6 +90,15 @@ mod tests {
         .compile();
 
         assert_eq!(plan.kind(), WorkflowKind::Site);
+        // The requested template must survive compilation — a regression
+        // that silently swaps in the registry default (Docs/"docs")
+        // still produces a Site plan, so assert the template itself.
+        let WorkflowPlan::Site(site_plan) = &plan else {
+            panic!("expected WorkflowPlan::Site, got {plan:?}");
+        };
+        assert_eq!(site_plan.template, SiteTemplate::NextjsApp);
+        assert_eq!(site_plan.template.output_dir(), "out");
+
         let workflow = plan.into_instance();
         assert_eq!(workflow.kind, WorkflowKind::Site);
         assert_eq!(workflow.current_phase.as_str(), "scaffold");

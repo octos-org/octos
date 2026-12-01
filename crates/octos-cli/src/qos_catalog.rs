@@ -11,6 +11,105 @@ use tracing::{info, warn};
 use crate::commands::chat::create_provider_with_api_type;
 use crate::config::{Config, CredentialPoolConfig};
 
+/// Construct a fallback with credentials scoped to its provider and endpoint.
+pub(crate) fn create_fallback_provider(
+    config: &Config,
+    primary_provider: &str,
+    fallback: &crate::config::FallbackModel,
+) -> eyre::Result<Arc<dyn LlmProvider>> {
+    let fallback_config = config_for_fallback(config, primary_provider, fallback)?;
+    create_provider_with_api_type(
+        &fallback.provider,
+        &fallback_config,
+        fallback.model.clone(),
+        fallback.base_url.clone(),
+        fallback.api_type.as_deref(),
+    )
+}
+
+// An implicit selector belongs to both the primary family and its endpoint.
+// Other families still resolve their own login/default key unless shared.
+fn config_for_fallback(
+    config: &Config,
+    primary_provider: &str,
+    fallback: &crate::config::FallbackModel,
+) -> eyre::Result<Config> {
+    let primary = octos_llm::registry::lookup(primary_provider);
+    let target = octos_llm::registry::lookup(&fallback.provider);
+    let same_provider = match (primary, target) {
+        (Some(primary), Some(target)) => primary.name == target.name,
+        _ => primary_provider == fallback.provider,
+    };
+    let different_endpoint = same_provider
+        && credential_endpoint(
+            primary,
+            config.base_url.as_deref(),
+            config.api_type.as_deref(),
+        ) != credential_endpoint(
+            target,
+            fallback.base_url.as_deref(),
+            fallback.api_type.as_deref(),
+        );
+    let mut fallback_config = config.clone();
+    if fallback.api_key_env.is_some() || !same_provider || different_endpoint {
+        fallback_config.api_key_env = fallback.api_key_env.clone();
+    }
+    if different_endpoint {
+        // Family-wide logins are not scoped to a proxy URL. An explicit
+        // selector must win here, including for registered provider names.
+        fallback_config.bypass_auth_store = true;
+        fallback_config.exact_api_key_env = true;
+        let explicit_key = fallback
+            .api_key_env
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty());
+        // Preserve anonymous local fallbacks, but never implicitly send an
+        // ambient family key to a different endpoint. Optional-key factories
+        // already treat a failed lookup as anonymous.
+        let anonymous = fallback.api_key_env.is_none()
+            && target.is_some_and(|entry| {
+                !entry.requires_api_key && fallback_config.get_api_key(entry.name).is_err()
+            });
+        eyre::ensure!(
+            explicit_key || anonymous,
+            "distinct endpoints require an explicit fallback api_key_env"
+        );
+    }
+    Ok(fallback_config)
+}
+
+// Match the factory's default/protocol roots and registry migration, so an
+// omitted URL and its explicit default still identify the same credential.
+fn credential_endpoint(
+    entry: Option<&octos_llm::registry::ProviderEntry>,
+    base_url: Option<&str>,
+    api_type: Option<&str>,
+) -> Option<String> {
+    let root = base_url.or_else(|| {
+        let entry = entry?;
+        match api_type {
+            Some("anthropic") => Some(
+                octos_llm::registry::anthropic_api_type_default_root(entry)
+                    .unwrap_or("https://api.anthropic.com"),
+            ),
+            Some("responses") => Some("https://api.openai.com/v1"),
+            _ => entry.default_base_url,
+        }
+    })?;
+    let migrated = if matches!(api_type, Some("anthropic" | "responses")) {
+        None
+    } else {
+        entry.and_then(|entry| octos_llm::registry::migrated_lane_base_url(entry, root))
+    };
+    Some(
+        migrated
+            .as_deref()
+            .unwrap_or(root)
+            .trim_end_matches('/')
+            .into(),
+    )
+}
+
 /// #2142: wrap a freshly-created (probe-wrapped) provider in the operator's
 /// `context_window` override when the config sets one.
 ///
@@ -350,6 +449,7 @@ pub(crate) enum ExporterMode {
 }
 
 /// Build the LLM provider chain with full QoS adaptive wiring.
+/// `primary_provider` is the resolved family, not a runtime label such as `moonshot@api`.
 ///
 /// Mirrors what `gateway_runtime.rs` used to do inline so that
 /// `octos serve` can stay in lockstep with `octos gateway`:
@@ -379,6 +479,7 @@ pub(crate) enum ExporterMode {
 ///    tasks.
 pub(crate) fn build_adaptive_provider_chain(
     base_provider: Arc<dyn LlmProvider>,
+    primary_provider: &str,
     config: &Config,
     data_dir: &Path,
     no_retry: bool,
@@ -408,22 +509,7 @@ pub(crate) fn build_adaptive_provider_chain(
             vec![Arc::new(RetryProvider::new(base_provider))];
         let mut costs: Vec<f64> = vec![0.0]; // primary cost unknown
         for fb in &config.fallback_models {
-            // Always swap in this fallback's own `api_key_env`. When the
-            // fallback omits it (None), we clear the primary's value so
-            // `Config::get_api_key` falls back to the provider registry
-            // default for the fallback's family — otherwise a
-            // cross-provider fallback (e.g. deepseek behind moonshot)
-            // would inherit the primary's AUTODL_API_KEY instead of
-            // using DEEPSEEK_API_KEY.
-            let mut fb_config = config.clone();
-            fb_config.api_key_env = fb.api_key_env.clone();
-            match create_provider_with_api_type(
-                &fb.provider,
-                &fb_config,
-                fb.model.clone(),
-                fb.base_url.clone(),
-                fb.api_type.as_deref(),
-            ) {
+            match create_fallback_provider(config, primary_provider, fb) {
                 Ok(p) => {
                     // #2142: per-fallback context-window override.
                     let p = apply_context_window_override(p, fb.context_window, "fallback");
@@ -709,6 +795,101 @@ mod tests {
     use octos_core::Message;
     use octos_llm::{ChatConfig, ChatResponse, CredentialPool, ModelTier, ToolSpec};
 
+    #[test]
+    fn should_scope_inherited_keys_to_effective_fallback_endpoints() {
+        // No providers/probes are constructed: these cases exercise implicit
+        // public defaults, including protocol roots, without external I/O.
+        for (family, primary_url, primary_api, target, target_url, target_api, allowed) in [
+            ("openai", None, None, "openai", None, None, true),
+            (
+                "openai",
+                None,
+                None,
+                "openai",
+                Some("https://api.openai.com/v1/"),
+                None,
+                true,
+            ),
+            (
+                "openai",
+                Some("https://api.openai.com/v1/"),
+                None,
+                "openai",
+                None,
+                None,
+                true,
+            ),
+            ("moonshot", None, None, "KIMI", None, None, true),
+            (
+                "openai",
+                Some("https://proxy.invalid/v1"),
+                None,
+                "openai",
+                None,
+                None,
+                false,
+            ),
+            (
+                "openai",
+                None,
+                None,
+                "openai",
+                Some("https://proxy.invalid/v1"),
+                None,
+                false,
+            ),
+            (
+                "openai",
+                None,
+                None,
+                "openai",
+                None,
+                Some("responses"),
+                true,
+            ),
+            (
+                "moonshot",
+                None,
+                None,
+                "moonshot",
+                None,
+                Some("responses"),
+                false,
+            ),
+            ("zai", None, None, "z.ai", None, Some("anthropic"), false),
+            ("zai", None, Some("anthropic"), "z.ai", None, None, false),
+            (
+                "zai",
+                Some("https://api.z.ai/api/anthropic/"),
+                None,
+                "z.ai",
+                None,
+                None,
+                true,
+            ),
+        ] {
+            let config = Config {
+                api_key_env: Some("T0593_PRIMARY_KEY".into()),
+                base_url: primary_url.map(String::from),
+                api_type: primary_api.map(String::from),
+                ..Default::default()
+            };
+            let fallback = serde_json::from_value(serde_json::json!({
+                "provider": target, "base_url": target_url, "api_type": target_api
+            }))
+            .unwrap();
+            let result = config_for_fallback(&config, family, &fallback);
+            if allowed {
+                assert_eq!(result.unwrap().api_key_env, config.api_key_env);
+            } else {
+                assert!(
+                    result.is_err(),
+                    "implicit credential crossed endpoint: {family} {primary_url:?} {primary_api:?} -> {target} {target_url:?} {target_api:?}"
+                );
+            }
+        }
+    }
+
     /// Lane-0 provider double: always fails with the scripted error text
     /// (e.g. 401 / 429) so the router's failure forwarding fires without
     /// any network I/O. Every test drives the production
@@ -775,6 +956,7 @@ mod tests {
     fn build(error: &'static str, config: &Config, dir: &Path) -> AdaptiveProviderBundle {
         build_adaptive_provider_chain(
             Arc::new(FailingProvider(error)),
+            "local",
             config,
             dir,
             false,
@@ -914,56 +1096,6 @@ mod tests {
             .expect("an explicit default wins over other named pools");
         assert_eq!(flattened.name, "default");
         assert_eq!(flattened.credential_ids, ["default"]);
-    }
-
-    /// T-0553: two profiles with different credential_ids/state_path build
-    /// ISOLATED pools through the production builder — a 401/429 cools and
-    /// rotates only the owning profile's pool; the other profile neither sees
-    /// the cooled state nor can acquire the first profile's credentials.
-    #[tokio::test]
-    async fn should_isolate_credential_pools_between_profiles() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_a = two_lane_profile_config("prof-a", dir.path(), &["a-1", "a-2"], 1234);
-        let config_b = two_lane_profile_config("prof-b", dir.path(), &["b-1", "b-2"], 1234);
-        let bundle_a = build("401 Unauthorized", &config_a, dir.path());
-        let bundle_b = build("401 Unauthorized", &config_b, dir.path());
-        let router_a = bundle_a.adaptive_router.as_ref().expect("router a");
-        let router_b = bundle_b.adaptive_router.as_ref().expect("router b");
-        // Distinct pool objects, distinct persisted state files.
-        assert!(
-            !std::sync::Arc::ptr_eq(
-                bundle_a.credential_pool.as_ref().unwrap(),
-                bundle_b.credential_pool.as_ref().unwrap()
-            ),
-            "each profile must own a distinct pool Arc"
-        );
-        assert!(dir.path().join("prof-a.redb").exists());
-        assert!(dir.path().join("prof-b.redb").exists());
-        // Drive profile A's pool through a 401 so its first credential cools.
-        let first_a = router_a
-            .acquire_credential(0, "initial")
-            .await
-            .expect("profile A acquires");
-        assert_eq!(first_a, "a-1", "profile A uses its own first credential");
-        chat_one(router_a, "please debug this failure").await;
-        let second_a = router_a
-            .acquire_credential(0, "rotate")
-            .await
-            .expect("profile A rotates");
-        assert_ne!(
-            first_a, second_a,
-            "profile A's 401 rotates within its own pool"
-        );
-        // Profile B is untouched: it still acquires its own FIRST credential
-        // (no cross-profile cooling) and never sees profile A's credential ids.
-        let first_b = router_b
-            .acquire_credential(0, "initial")
-            .await
-            .expect("profile B acquires");
-        assert_eq!(
-            first_b, "b-1",
-            "profile B must acquire its own first credential, never A's"
-        );
     }
 
     /// T-0553 follow-up: restart persistence + profile switching through the

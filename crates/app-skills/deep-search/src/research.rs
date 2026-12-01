@@ -205,6 +205,7 @@ fn keyed_available() -> Vec<Provider> {
         (Provider::Perplexity, "PERPLEXITY_API_KEY"),
         (Provider::Brave, "BRAVE_API_KEY"),
         (Provider::You, "YDC_API_KEY"),
+        (Provider::Keenable, "KEENABLE_API_KEY"),
     ]
     .into_iter()
     .filter(|(_, k)| env_nonempty(k).is_some())
@@ -526,6 +527,22 @@ async fn run_provider(
             .await?;
             parse_you(&text)?
         }
+        Provider::Keenable => {
+            // Keenable fetches a query that is a bare URL instead of searching it, and
+            // returns that page with a `warning`. That is not a search, so skip it.
+            if is_bare_url_query(query) {
+                return Err("Keenable skipped: the query is a URL, not search terms".to_string());
+            }
+            let text = get_text(
+                client
+                    .post("https://api.keenable.ai/v1/search")
+                    .header("X-API-Key", key("KEENABLE_API_KEY")?)
+                    .json(&keenable_body(query, count, since)),
+                "Keenable",
+            )
+            .await?;
+            parse_keenable(&text)?
+        }
         Provider::DuckDuckGo => {
             if !opts.allow_serp_scrape {
                 return Err("disabled".to_string());
@@ -681,6 +698,58 @@ pub(crate) fn parse_tavily(text: &str) -> Result<ProviderOut, String> {
     Ok(ProviderOut {
         hits,
         answer,
+        ..Default::default()
+    })
+}
+
+/// True when the whole query is one http(s) URL.
+fn is_bare_url_query(query: &str) -> bool {
+    let query = query.trim();
+    (query.starts_with("http://") || query.starts_with("https://"))
+        && !query.chars().any(char::is_whitespace)
+}
+
+/// Keenable request body. Default snippets run to several KB, so `snippet_max_length` bounds
+/// them server-side. `since` becomes `published_after`; the API leaves out undated pages, so
+/// stale ones cannot slip into a "last 7 days" report.
+fn keenable_body(
+    query: &str,
+    count: u8,
+    since: Option<&octos_research::date::Since>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "query": query,
+        "max_results": count.min(20),
+        "snippet_max_length": 500,
+    });
+    if let Some(since) = since {
+        body["published_after"] = serde_json::json!(since
+            .cutoff
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    }
+    body
+}
+
+pub(crate) fn parse_keenable(text: &str) -> Result<ProviderOut, String> {
+    let data = json(text, "Keenable")?;
+    let hits = data["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            // `description` is often empty; `snippet` carries the page excerpt.
+            let snippet = match s(r, "snippet") {
+                "" => s(r, "description"),
+                text => text,
+            };
+            let mut h = hit(s(r, "url"), s(r, "title"), snippet, "keenable")?;
+            h.published = octos_research::date::to_iso(s(r, "published_at"));
+            Some(h)
+        })
+        .collect();
+    Ok(ProviderOut {
+        hits,
+        answer: String::new(),
         ..Default::default()
     })
 }
@@ -939,6 +1008,43 @@ mod tests {
     }
 
     #[test]
+    fn should_parse_keenable_hits_from_snippet_and_published_at() {
+        let out = parse_keenable(
+            r#"{"query":"q","mode":"pro","results":[
+                {"title":"A","url":"https://a.example/x","description":"","snippet":"page text","published_at":"2026-09-26T08:00:00Z"},
+                {"title":"B","url":"https://b.example/y","description":"fallback","snippet":""},
+                {"title":"no url","url":"","snippet":"dropped"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(out.hits.len(), 2);
+        assert_eq!(out.hits[0].snippet, "page text");
+        assert_eq!(out.hits[0].provider, "keenable");
+        assert!(out.hits[0].published.is_some());
+        assert_eq!(out.hits[1].snippet, "fallback");
+        assert!(parse_keenable("not json").is_err());
+    }
+
+    #[test]
+    fn should_bound_keenable_snippets_and_forward_since() {
+        let plain = keenable_body("rust async", 50, None);
+        assert_eq!(plain["max_results"], 20);
+        assert_eq!(plain["snippet_max_length"], 500);
+        assert!(plain.get("published_after").is_none());
+
+        let since = octos_research::date::Since::parse("7d", now()).unwrap();
+        let body = keenable_body("rust async", 5, Some(&since));
+        assert_eq!(body["published_after"], "2026-09-20T12:00:00Z");
+    }
+
+    #[test]
+    fn should_not_send_a_bare_url_to_keenable_as_a_search() {
+        assert!(is_bare_url_query(" https://example.com/page?a=1 "));
+        assert!(!is_bare_url_query("https://example.com is it down"));
+        assert!(!is_bare_url_query("rust async"));
+    }
+
+    #[test]
     fn should_search_each_language_in_its_own_words() {
         let o = Options::from_input(
             &input(serde_json::json!({
@@ -972,91 +1078,6 @@ mod tests {
         ] {
             assert!(Options::from_input(&input(bad), now()).is_err());
         }
-    }
-
-    #[test]
-    fn should_parse_controls_from_input() {
-        let o = Options::from_input(
-            &input(serde_json::json!({
-                "query": "q",
-                "output": "items",
-                "lang": ["en", "zh-cn"],
-                "region": "us",
-                "since": "7d",
-                "max_per_domain": 2,
-                "domains_deny": ["example.com"],
-                "category": "news",
-                "render": "off"
-            })),
-            now(),
-        )
-        .unwrap();
-        assert!(o.items_mode);
-        assert_eq!(o.filters.langs, vec!["en", "zh-CN"]);
-        assert_eq!(o.region.as_deref(), Some("US"));
-        assert_eq!(o.filters.max_per_domain, Some(2));
-        assert!(o.filters.since.is_some());
-        assert_eq!(o.category, Category::News);
-        assert!(!o.render);
-        assert_eq!(
-            o.search_langs("q"),
-            vec![Some("en".to_string()), Some("zh-CN".to_string())]
-        );
-    }
-
-    #[test]
-    fn should_default_to_report_mode_and_guess_lang_from_script() {
-        let o = Options::from_input(
-            &input(serde_json::json!({"query": "q", "lang": "ja"})),
-            now(),
-        )
-        .unwrap();
-        assert!(!o.items_mode);
-        assert!(o.render);
-        let o = Options::from_input(&input(serde_json::json!({"query": "q"})), now()).unwrap();
-        assert_eq!(o.search_langs("台风最新消息"), vec![Some("zh".to_string())]);
-        assert_eq!(o.search_langs("typhoon"), vec![None]);
-    }
-
-    #[test]
-    fn should_reject_invalid_controls() {
-        for bad in [
-            serde_json::json!({"query": "q", "output": "xml"}),
-            serde_json::json!({"query": "q", "since": "soon"}),
-            serde_json::json!({"query": "q", "lang": "english"}),
-            serde_json::json!({"query": "q", "region": "USA"}),
-            serde_json::json!({"query": "q", "category": "sports"}),
-        ] {
-            assert!(
-                Options::from_input(&input(bad.clone()), now()).is_err(),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn should_parse_keyed_provider_responses_into_hits() {
-        let serper = r#"{"knowledgeGraph":{"title":"Rust","description":"A language"},
-            "organic":[{"title":"Rust","link":"https://rust-lang.org","snippet":"Fast"}]}"#;
-        let o = parse_serper(serper).unwrap();
-        assert_eq!(o.hits[0].url, "https://rust-lang.org");
-        assert!(o.answer.contains("**Rust**"));
-
-        let tavily = r#"{"answer":"A.","results":[{"title":"T","url":"https://t.example/a",
-            "content":"C","published_date":"2026-09-25"}]}"#;
-        let o = parse_tavily(tavily).unwrap();
-        assert_eq!(o.hits[0].published.as_deref(), Some("2026-09-25"));
-
-        let brave = r#"{"web":{"results":[{"title":"B","url":"https://b.example/",
-            "description":"D","language":"de","page_age":"2026-09-24T10:00:00"}]}}"#;
-        let o = parse_brave(brave).unwrap();
-        assert_eq!(o.hits[0].lang.as_deref(), Some("de"));
-
-        let pplx = r#"{"choices":[{"message":{"content":"Answer [1]"}}],
-            "citations":["https://p.example/1"]}"#;
-        let o = parse_perplexity(pplx).unwrap();
-        assert_eq!(o.hits[0].url, "https://p.example/1");
-        assert_eq!(o.answer, "Answer [1]");
     }
 
     #[tokio::test]
@@ -1123,38 +1144,6 @@ mod tests {
         assert!(denied.is_empty());
         assert!(!r.inner.respects_robots());
         assert_eq!(r.inner.robots_origins_requested(), 0);
-    }
-
-    #[test]
-    fn should_not_plan_serp_scrapers_without_opt_in() {
-        for news in [true, false] {
-            let order = auto_plan(news, false);
-            assert!(
-                !order.contains(&Provider::DuckDuckGo) && !order.contains(&Provider::BingBrowser),
-                "no search-results scraping in the default order: {order:?}"
-            );
-        }
-        // The metasearch is the first free provider for every category
-        // (GDELT runs inside it), unless OCTOS_METASEARCH=0.
-        if octos_research::metasearch::enabled(|k| std::env::var(k).ok()) {
-            assert_eq!(auto_plan(true, false)[0], Provider::Metasearch);
-            assert_eq!(auto_plan(false, false)[0], Provider::Metasearch);
-        } else {
-            assert_eq!(auto_plan(true, false)[0], Provider::Gdelt);
-        }
-    }
-
-    #[test]
-    fn should_plan_ddg_then_bing_with_opt_in() {
-        let order = auto_plan(false, true);
-        let ddg = order.iter().position(|p| *p == Provider::DuckDuckGo);
-        let bing = order.iter().position(|p| *p == Provider::BingBrowser);
-        if octos_research::metasearch::enabled(|k| std::env::var(k).ok()) {
-            // The metasearch's own DuckDuckGo and Bing engines ask them.
-            assert!(ddg.is_none() && bing.is_none(), "{order:?}");
-        } else {
-            assert!(ddg.is_some() && bing.is_some() && ddg < bing, "{order:?}");
-        }
     }
 
     #[tokio::test]

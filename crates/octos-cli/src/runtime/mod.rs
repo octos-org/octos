@@ -54,13 +54,18 @@
 //! credentials/skills/plugin/registry assembly the runtime owns.
 
 pub mod cache;
+mod chat_office;
+pub(crate) mod chat_workspace;
 pub mod execution_environment;
+pub(crate) mod host_scope;
 pub mod launch;
 #[cfg(feature = "api")]
 pub(crate) mod local_oup;
 pub mod memory_namespace;
 pub mod profile;
 pub mod session;
+pub mod session_ownership;
+pub mod session_permissions;
 pub(crate) mod turn_policy;
 pub(crate) mod workspace_history;
 

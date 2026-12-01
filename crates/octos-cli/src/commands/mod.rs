@@ -15,6 +15,7 @@ mod docs;
 mod doctor;
 pub mod gateway;
 mod goal;
+mod host_patch;
 
 mod inbox;
 
@@ -40,6 +41,7 @@ mod profile;
 mod serve;
 pub mod serve_console;
 pub mod skills;
+pub(crate) mod skills_dev;
 mod status;
 mod steer;
 mod update;
@@ -71,6 +73,7 @@ pub use docs::DocsCommand;
 pub use doctor::DoctorCommand;
 pub use gateway::GatewayCommand;
 pub use goal::GoalCommand;
+pub use host_patch::HostPatchCommand;
 
 pub use inbox::InboxCommand;
 
@@ -125,6 +128,9 @@ fn version_string() -> &'static str {
 /// Available commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Internal patch helper for a host-provided workspace sandbox.
+    #[command(hide = true, name = "__host-patch")]
+    HostPatch(HostPatchCommand),
     /// Manage sub-accounts under profiles.
     Account(AccountCommand),
     /// Run as an Agent Client Protocol (ACP) agent over stdio (Zed, etc.).
@@ -162,7 +168,7 @@ pub enum Command {
     /// Start the REST API server (requires --features api).
     #[cfg(feature = "api")]
     Serve(ServeCommand),
-    /// Manage agent skills (list, install, remove).
+    /// Manage agent skills (list, install, remove, develop from source).
     Skills(SkillsCommand),
     /// Show system status.
     Status(StatusCommand),
@@ -333,6 +339,7 @@ pub(crate) fn load_profile_prompt_template(
 impl Executable for Command {
     fn execute(self) -> Result<()> {
         match self {
+            Self::HostPatch(cmd) => cmd.execute(),
             Self::Account(cmd) => cmd.execute(),
             Self::Acp(cmd) => cmd.execute(),
             Self::Admin(cmd) => cmd.execute(),

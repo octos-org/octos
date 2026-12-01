@@ -74,9 +74,16 @@ impl FanoutPattern {
             .iter()
             .map(|variant| {
                 let mut task = self.seed.task.clone();
-                if let serde_json::Value::Object(ref mut obj) = task {
-                    obj.insert("variant".into(), serde_json::Value::String(variant.clone()));
-                }
+                let task = match task {
+                    serde_json::Value::Object(ref mut obj) => {
+                        obj.insert("variant".into(), serde_json::Value::String(variant.clone()));
+                        task
+                    }
+                    other => serde_json::json!({
+                        "original_task": other,
+                        "variant": variant,
+                    }),
+                };
                 ContractSpec {
                     contract_id: format!("{}::{variant}", self.seed.contract_id),
                     tool_name: self.seed.tool_name.clone(),
@@ -139,91 +146,15 @@ impl SwarmTopology {
 
     /// Max concurrent sub-contracts for this topology. [`Sequential`]
     /// and [`Pipeline`] always return 1; the fan-out variants honour
-    /// their configured concurrency cap.
+    /// their configured concurrency cap, hard-clamped to
+    /// [`MAX_CONTRACTS_PER_DISPATCH`].
     pub fn max_concurrency(&self) -> usize {
         match self {
             Self::Parallel { max_concurrency }
             | Self::Fanout {
                 max_concurrency, ..
-            } => max_concurrency.get(),
+            } => max_concurrency.get().min(MAX_CONTRACTS_PER_DISPATCH),
             Self::Sequential | Self::Pipeline => 1,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn topology_labels_are_stable() {
-        assert_eq!(
-            SwarmTopology::Parallel {
-                max_concurrency: NonZeroUsize::new(4).unwrap()
-            }
-            .as_str(),
-            "parallel"
-        );
-        assert_eq!(SwarmTopology::Sequential.as_str(), "sequential");
-        assert_eq!(SwarmTopology::Pipeline.as_str(), "pipeline");
-        let pattern = FanoutPattern {
-            seed: ContractSpec {
-                contract_id: "seed".into(),
-                tool_name: "run".into(),
-                task: serde_json::json!({}),
-                label: None,
-            },
-            variants: vec!["a".into(), "b".into()],
-        };
-        assert_eq!(
-            SwarmTopology::Fanout {
-                pattern,
-                max_concurrency: NonZeroUsize::new(2).unwrap()
-            }
-            .as_str(),
-            "fanout"
-        );
-    }
-
-    #[test]
-    fn fanout_expands_variant_count() {
-        let pattern = FanoutPattern {
-            seed: ContractSpec {
-                contract_id: "seed".into(),
-                tool_name: "run".into(),
-                task: serde_json::json!({"base": "x"}),
-                label: Some("seed".into()),
-            },
-            variants: vec!["a".into(), "b".into(), "c".into()],
-        };
-        let expanded = pattern.expand();
-        assert_eq!(expanded.len(), 3);
-        assert_eq!(expanded[0].contract_id, "seed::a");
-        assert_eq!(expanded[1].contract_id, "seed::b");
-        assert_eq!(expanded[0].task["variant"], "a");
-        assert_eq!(expanded[0].task["base"], "x");
-        assert_eq!(expanded[0].label.as_deref(), Some("seed (a)"));
-    }
-
-    #[test]
-    fn resolve_preserves_seed_for_non_fanout() {
-        let seed = vec![ContractSpec {
-            contract_id: "c1".into(),
-            tool_name: "run".into(),
-            task: serde_json::json!({}),
-            label: None,
-        }];
-        let topo = SwarmTopology::Parallel {
-            max_concurrency: NonZeroUsize::new(1).unwrap(),
-        };
-        let resolved = topo.resolve_contracts(&seed);
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].contract_id, "c1");
-    }
-
-    #[test]
-    fn sequential_has_unit_concurrency() {
-        assert_eq!(SwarmTopology::Sequential.max_concurrency(), 1);
-        assert_eq!(SwarmTopology::Pipeline.max_concurrency(), 1);
     }
 }

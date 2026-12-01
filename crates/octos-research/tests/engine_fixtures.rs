@@ -1,7 +1,7 @@
-//! Replays every recorded engine fixture (`engines/<id>/fixtures/*.json`):
-//! `build_request` must produce the recorded URL and headers, and
-//! `parse_response` must turn the recorded body into the recorded items.
-//! No network.
+//! Replays every recorded engine fixture (`engines/<id>/fixtures/*.json`), no
+//! network: `build_request` must produce the recorded URL and headers, and
+//! `parse_response` the recorded items. Windows ARM64 has no VM (#3411).
+#![cfg(not(all(windows, target_arch = "aarch64")))]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

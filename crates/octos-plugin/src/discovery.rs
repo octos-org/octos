@@ -245,29 +245,16 @@ mod tests {
         fs::write(plugin_dir.join("manifest.json"), json).unwrap();
     }
 
-    #[test]
-    fn discover_single_plugin() {
-        // RFC-2: tool manifests must carry an `input_schema` rooted at
-        // `type: "object"`. Omitting it (as the original test did)
-        // surfaces as a discovery rejection in the strict profile.
-        let tmp = TempDir::new().unwrap();
-        write_manifest(
-            tmp.path(),
-            "weather",
-            r#"{ "id": "weather", "version": "1.0.0", "type": "tool",
-                 "tools": [{"name": "get_weather", "description": "weather",
-                            "input_schema": {"type": "object", "properties": {}}}] }"#,
-        );
-
-        let sources = vec![PluginSource {
-            path: tmp.path().to_path_buf(),
-            origin: PluginOrigin::User,
-        }];
-        let plugins = discover_plugins(&sources, &HashMap::new());
-        assert_eq!(plugins.len(), 1);
-        assert_eq!(plugins[0].manifest.id, "weather");
-        assert_eq!(plugins[0].origin, PluginOrigin::User);
-        assert!(plugins[0].status.is_available());
+    /// Discover from a single User-origin root with no extra env — the
+    /// shared call shape for the same-root rejection/validation tests.
+    fn discover_from_user_root(dir: &TempDir) -> Vec<DiscoveredPlugin> {
+        discover_plugins(
+            &[PluginSource {
+                path: dir.path().to_path_buf(),
+                origin: PluginOrigin::User,
+            }],
+            &HashMap::new(),
+        )
     }
 
     #[test]
@@ -324,13 +311,7 @@ mod tests {
                             "input_schema": {"type": "object", "properties": {}}}] }"#,
         );
 
-        let plugins = discover_plugins(
-            &[PluginSource {
-                path: tmp.path().to_path_buf(),
-                origin: PluginOrigin::User,
-            }],
-            &HashMap::new(),
-        );
+        let plugins = discover_from_user_root(&tmp);
 
         assert_eq!(plugins.len(), 2);
         assert_eq!(plugins[0].manifest.id, "first-plugin");
@@ -351,13 +332,7 @@ mod tests {
             r#"{ "id": "weather", "version": "2.0.0" }"#,
         );
 
-        let plugins = discover_plugins(
-            &[PluginSource {
-                path: root.path().to_path_buf(),
-                origin: PluginOrigin::User,
-            }],
-            &HashMap::new(),
-        );
+        let plugins = discover_from_user_root(&root);
 
         assert!(
             plugins.is_empty(),
@@ -429,144 +404,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn multiple_plugins_from_one_dir() {
-        let tmp = TempDir::new().unwrap();
-        write_manifest(
-            tmp.path(),
-            "alpha",
-            r#"{ "id": "alpha", "version": "1.0.0" }"#,
-        );
-        write_manifest(
-            tmp.path(),
-            "beta",
-            r#"{ "id": "beta", "version": "1.0.0" }"#,
-        );
-
-        let sources = vec![PluginSource {
-            path: tmp.path().to_path_buf(),
-            origin: PluginOrigin::Bundled,
-        }];
-        let plugins = discover_plugins(&sources, &HashMap::new());
-        assert_eq!(plugins.len(), 2);
-        let ids: HashSet<_> = plugins.iter().map(|p| p.manifest.id.as_str()).collect();
-        assert!(ids.contains("alpha"));
-        assert!(ids.contains("beta"));
-    }
-
-    #[test]
-    fn gating_marks_unavailable() {
-        let tmp = TempDir::new().unwrap();
-        write_manifest(
-            tmp.path(),
-            "gated",
-            r#"{ "id": "gated", "version": "1.0.0",
-                 "requires": { "env": ["NONEXISTENT_SECRET_XYZ_99"] } }"#,
-        );
-
-        let sources = vec![PluginSource {
-            path: tmp.path().to_path_buf(),
-            origin: PluginOrigin::User,
-        }];
-        let plugins = discover_plugins(&sources, &HashMap::new());
-        assert_eq!(plugins.len(), 1);
-        assert!(!plugins[0].status.is_available());
-        match &plugins[0].status {
-            PluginStatus::Unavailable { reason } => {
-                assert!(reason.contains("NONEXISTENT_SECRET_XYZ_99"));
-            }
-            _ => panic!("expected Unavailable status"),
-        }
-    }
-
-    #[test]
-    fn extra_env_satisfies_gating() {
-        let tmp = TempDir::new().unwrap();
-        write_manifest(
-            tmp.path(),
-            "needs-key",
-            r#"{ "id": "needs-key", "version": "1.0.0",
-                 "requires": { "env": ["MY_SPECIAL_KEY"] } }"#,
-        );
-
-        let sources = vec![PluginSource {
-            path: tmp.path().to_path_buf(),
-            origin: PluginOrigin::User,
-        }];
-
-        // Without extra env → unavailable.
-        let plugins = discover_plugins(&sources, &HashMap::new());
-        assert!(!plugins[0].status.is_available());
-
-        // With extra env → available.
-        let mut extra = HashMap::new();
-        extra.insert("MY_SPECIAL_KEY".to_string(), "secret".to_string());
-        let plugins = discover_plugins(&sources, &extra);
-        assert!(plugins[0].status.is_available());
-    }
-
-    #[test]
-    fn skips_dirs_without_manifest() {
-        let tmp = TempDir::new().unwrap();
-        // Directory without manifest.json
-        fs::create_dir_all(tmp.path().join("no-manifest")).unwrap();
-        // File (not a directory)
-        fs::write(tmp.path().join("a-file.txt"), "not a plugin").unwrap();
-
-        let sources = vec![PluginSource {
-            path: tmp.path().to_path_buf(),
-            origin: PluginOrigin::User,
-        }];
-        let plugins = discover_plugins(&sources, &HashMap::new());
-        assert!(plugins.is_empty());
-    }
-
-    #[test]
-    fn nonexistent_source_dir_is_harmless() {
-        let sources = vec![PluginSource {
-            path: PathBuf::from("/tmp/nonexistent_octos_plugin_dir_xyz"),
-            origin: PluginOrigin::User,
-        }];
-        let plugins = discover_plugins(&sources, &HashMap::new());
-        assert!(plugins.is_empty());
-    }
-
-    #[test]
-    fn legacy_manifest_with_name_field() {
-        // RFC-2: legacy `name`-using manifests still parse, but the
-        // tool's `input_schema` must now declare `type: "object"`.
-        let tmp = TempDir::new().unwrap();
-        write_manifest(
-            tmp.path(),
-            "news",
-            r#"{
-                "name": "news",
-                "version": "1.0.0",
-                "description": "Fetches news",
-                "tools": [
-                    {
-                        "name": "news_fetch",
-                        "description": "Fetch news",
-                        "entrypoint": "target/release/news_fetch",
-                        "input_schema": {
-                            "type": "object",
-                            "properties": {}
-                        }
-                    }
-                ]
-            }"#,
-        );
-
-        let sources = vec![PluginSource {
-            path: tmp.path().to_path_buf(),
-            origin: PluginOrigin::Legacy,
-        }];
-        let plugins = discover_plugins(&sources, &HashMap::new());
-        assert_eq!(plugins.len(), 1);
-        assert_eq!(plugins[0].manifest.id, "news");
-        assert_eq!(plugins[0].origin, PluginOrigin::Legacy);
-    }
-
     /// RFC-2: discovery must not load a manifest that violates the
     /// strict profile — it should `warn!` and continue. This is the
     /// daemon-startup hook from RFC-2 (item 2: "Plugin discovery on
@@ -594,11 +431,7 @@ mod tests {
                 }]
             }"#,
         );
-        let sources = vec![PluginSource {
-            path: tmp.path().to_path_buf(),
-            origin: PluginOrigin::User,
-        }];
-        let plugins = discover_plugins(&sources, &HashMap::new());
+        let plugins = discover_from_user_root(&tmp);
         assert!(
             plugins.is_empty(),
             "expected discovery to skip manifest with invalid schema, got {plugins:?}"

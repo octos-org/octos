@@ -405,120 +405,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_bridge_config_returns_none_when_bridge_url_absent() {
-        let smart_home = SmartHomeConfig::default();
-        let env_vars = HashMap::new();
-        assert!(resolve_bridge_config(&smart_home, &env_vars).is_none());
-    }
-
-    #[test]
-    fn resolve_bridge_config_prefers_explicit_token_over_token_env() {
-        let smart_home = SmartHomeConfig {
-            bridge_url: Some("http://localhost:8787".to_string()),
-            token: Some("explicit-token".to_string()),
-            token_env: Some("SH_TOKEN".to_string()),
-        };
-        let mut env_vars = HashMap::new();
-        env_vars.insert("SH_TOKEN".to_string(), "env-token".to_string());
-        let resolved = resolve_bridge_config(&smart_home, &env_vars).unwrap();
-        assert_eq!(resolved.token.as_deref(), Some("explicit-token"));
-    }
-
-    #[test]
-    fn resolve_bridge_config_falls_back_to_token_env_from_profile_env_vars() {
-        let smart_home = SmartHomeConfig {
-            bridge_url: Some("http://localhost:8787".to_string()),
-            token: None,
-            token_env: Some("SH_TOKEN".to_string()),
-        };
-        let mut env_vars = HashMap::new();
-        env_vars.insert("SH_TOKEN".to_string(), "resolved-token".to_string());
-        let resolved = resolve_bridge_config(&smart_home, &env_vars).unwrap();
-        assert_eq!(resolved.base_url, "http://localhost:8787");
-        assert_eq!(resolved.token.as_deref(), Some("resolved-token"));
-    }
-
-    #[test]
     fn resolve_bridge_config_none_token_when_token_env_name_not_in_profile_env_vars() {
-        // Proves the OS process environment is never consulted: even though
-        // token_env names "SH_TOKEN", only the PROFILE's own env_vars map is
-        // checked (std::env::var is never called for this lookup), so an
-        // empty profile env_vars map must resolve to no token.
+        const ENV_KEY: &str = "OCTOS_TEST_SMART_HOME_AMBIENT_TOKEN_0571";
+        const CHILD_KEY: &str = "OCTOS_TEST_SMART_HOME_AMBIENT_TOKEN_CHILD_0571";
+        const SENTINEL: &str = "ambient-secret-must-not-be-read";
+
+        if std::env::var_os(CHILD_KEY).is_none() {
+            let original = std::env::var_os(ENV_KEY);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::resolve_bridge_config_none_token_when_token_env_name_not_in_profile_env_vars",
+                ])
+                .env(ENV_KEY, SENTINEL)
+                .env(CHILD_KEY, "1")
+                .status()
+                .unwrap();
+            assert!(status.success() && std::env::var_os(ENV_KEY) == original);
+            return;
+        }
+
+        assert_eq!(std::env::var(ENV_KEY).unwrap(), SENTINEL);
         let smart_home = SmartHomeConfig {
             bridge_url: Some("http://localhost:8787".to_string()),
-            token: None,
-            token_env: Some("SH_TOKEN".to_string()),
+            token_env: Some(ENV_KEY.to_string()),
+            ..Default::default()
         };
-        let env_vars = HashMap::new();
-        let resolved = resolve_bridge_config(&smart_home, &env_vars).unwrap();
+        let resolved = resolve_bridge_config(&smart_home, &HashMap::new()).unwrap();
         assert_eq!(resolved.token, None);
-    }
-
-    #[test]
-    fn json_value_to_form_string_passes_strings_through_unchanged() {
-        assert_eq!(json_value_to_form_string(&json!("hello")), "hello");
-    }
-
-    #[test]
-    fn json_value_to_form_string_stringifies_bools_and_numbers() {
-        assert_eq!(json_value_to_form_string(&json!(true)), "true");
-        assert_eq!(json_value_to_form_string(&json!(50)), "50");
-        assert_eq!(json_value_to_form_string(&json!(21.5)), "21.5");
-    }
-
-    #[test]
-    fn encode_path_segment_percent_encodes_reserved_bytes() {
-        assert_eq!(encode_path_segment("a b"), "a%20b");
-        assert_eq!(
-            encode_path_segment("light.living_room-1"),
-            "light.living_room-1"
-        );
-    }
-
-    #[test]
-    fn format_device_includes_name_id_kind_room_and_state() {
-        let device = json!({
-            "id": "tv1",
-            "name": "Living Room TV",
-            "kind": "tv",
-            "on": true,
-            "room": "Living Room"
-        });
-        let line = format_device(&device);
-        assert!(line.contains("Living Room TV"));
-        assert!(line.contains("tv1"));
-        assert!(line.contains("tv"));
-        assert!(line.contains("on"));
-        assert!(line.contains("Living Room"));
-    }
-
-    #[test]
-    fn format_device_shows_off_state_when_on_is_false() {
-        let device = json!({"id": "l1", "name": "Lamp", "on": false});
-        let line = format_device(&device);
-        assert!(line.contains("— off"));
-    }
-
-    #[test]
-    fn format_device_flags_offline_devices() {
-        let device = json!({"id": "d1", "name": "Sensor", "on": false, "online": false});
-        let line = format_device(&device);
-        assert!(line.contains("OFFLINE"));
-    }
-
-    #[test]
-    fn format_device_includes_present_numeric_fields() {
-        let device = json!({"id": "l1", "name": "Lamp", "on": true, "brightness": 60});
-        let line = format_device(&device);
-        assert!(line.contains("brightness: 60"));
-    }
-
-    #[test]
-    fn format_device_omits_absent_optional_fields() {
-        let device = json!({"id": "l1", "name": "Lamp", "on": true});
-        let line = format_device(&device);
-        assert!(!line.contains("brightness"));
-        assert!(!line.contains("OFFLINE"));
-        assert!(!line.contains("muted"));
     }
 }

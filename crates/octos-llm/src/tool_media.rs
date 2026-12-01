@@ -6,9 +6,15 @@
 //! transcript. Each provider then renders that media in its own correct
 //! shape — Anthropic inside the `tool_result` block, Gemini as a multimodal
 //! function response, the OpenAI-compatible and Responses protocols as a
-//! user turn built at wire time after the batch's tool outputs. Recent images
-//! remain visible through intervening text tools. Eviction is explicit; a note
-//! saying an image used to be shown is not a replacement for its pixels.
+//! user turn built at wire time after the batch's tool outputs.
+//!
+//! An image stays on the row that first showed it. Every later request renders
+//! earlier rows byte for byte as before, so the provider's cached prefix keeps
+//! matching: a repeat of the same bytes points at the earlier copy instead of
+//! attaching it again, and a changed image is new bytes attached as new.
+//! Pixels leave only in bulk — when the images kept since the last drop would
+//! pass [`MAX_RETAINED_IMAGES`], or when compaction summarizes the rows — so a
+//! long task rebuilds its prefix once per drop, not once per image read.
 //!
 //! This module is the one place that decides which rows render and what the
 //! notes say, so the four builders agree.
@@ -17,51 +23,64 @@ use octos_core::{Message, MessageRole};
 use crate::vision;
 use std::collections::HashSet;
 
-/// Preserve the last complete image-returning tool batch through text-only
-/// work. Selecting arbitrary last-N files can split a reference/current pair
-/// and carry unrelated full-page images into many subsequent requests.
-/// The caller selects the whole visual group with a multi-file read or packet.
-struct ImageGroup {
-    start: usize,
-    images: HashSet<String>,
-}
+/// Most distinct images one request keeps. When a new tool batch would pass
+/// it, every image before that batch is dropped together and the count starts
+/// again from the batch: one cache rebuild instead of one per image group.
+/// Pixels are sent unresized, and Anthropic refuses images over 2000 px a
+/// side once a request carries more than 20, so a request stays at 20 unless
+/// one batch alone returns more.
+pub const MAX_RETAINED_IMAGES: usize = 20;
 
-fn retained_images(messages: &[Message]) -> ImageGroup {
-    let mut active = ImageGroup {
-        start: 0,
-        images: HashSet::new(),
-    };
-    let mut batch_start = 0;
-    let mut batch = HashSet::new();
-    fn finish(active: &mut ImageGroup, start: usize, images: &mut HashSet<String>) {
-        if !images.is_empty() && *images != active.images {
-            *active = ImageGroup {
-                start,
-                images: std::mem::take(images),
-            };
+/// Start of the rows whose images may still render: the first row of the
+/// batch that last pushed the kept count past [`MAX_RETAINED_IMAGES`]. It
+/// moves only forward and only when a batch crosses the cap, so between drops
+/// every earlier row renders the same bytes.
+fn image_floor(messages: &[Message]) -> usize {
+    fn close(
+        start: usize,
+        batch: &mut HashSet<String>,
+        floor: &mut usize,
+        kept: &mut HashSet<String>,
+    ) {
+        let new = batch.iter().filter(|id| !kept.contains(*id)).count();
+        if new > 0 && kept.len() + new > MAX_RETAINED_IMAGES {
+            *floor = start;
+            *kept = std::mem::take(batch);
         } else {
-            images.clear();
+            kept.extend(batch.drain());
         }
     }
+    let (mut floor, mut batch_start) = (0, 0);
+    let (mut kept, mut batch) = (HashSet::new(), HashSet::new());
     for (i, message) in messages.iter().enumerate() {
         if message.role == MessageRole::Assistant
             && message.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
         {
-            finish(&mut active, batch_start, &mut batch);
+            close(batch_start, &mut batch, &mut floor, &mut kept);
             batch_start = i + 1;
         }
         if message.role == MessageRole::Tool {
-            batch.extend(
-                message
-                    .media
-                    .iter()
-                    .filter(|p| vision::is_image(p))
-                    .map(|p| vision::image_identity(p)),
-            );
+            batch.extend(image_ids(message));
         }
     }
-    finish(&mut active, batch_start, &mut batch);
-    active
+    close(batch_start, &mut batch, &mut floor, &mut kept);
+    floor
+}
+
+fn image_ids(message: &Message) -> impl Iterator<Item = String> + '_ {
+    message
+        .media
+        .iter()
+        .filter(|p| vision::is_image(p))
+        .map(|p| vision::image_identity(p))
+}
+
+fn names(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| file_name(p))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What a tool row shows the model on this request.
@@ -114,8 +133,9 @@ pub fn for_tool_row(
     for_tool_row_with_image_history(messages, idx, lacks_vision, lacks_video, true)
 }
 
-/// Complete-group image history for providers that retain visual evidence across tool
-/// batches. The normal modality guards still apply; old videos stay omitted.
+/// Image history for providers that keep visual evidence across tool batches.
+/// A row renders the same way on every request until a bulk drop (see the
+/// module docs). The modality guards still apply; old videos stay omitted.
 pub fn for_tool_row_with_image_history(
     messages: &[Message],
     idx: usize,
@@ -144,93 +164,76 @@ pub fn for_tool_row_with_image_history(
     if images.is_empty() && videos.is_empty() {
         return ToolMedia::default();
     }
-    let mut retention_notes = Vec::new();
-    if retain_images && !lacks_vision {
-        let kept = retained_images(messages);
-        // Retain the first occurrence in the current continuous image-group epoch. Re-reading
-        // identical bytes must not append a second image or move the first one,
-        // both of which unnecessarily invalidate the provider's cached prefix.
-        // After switching away and back, attach at the NEW group, never revive
-        // an ancient row and invalidate all intervening text history.
-        let mut seen: HashSet<String> = messages[kept.start.min(idx)..idx]
-            .iter()
-            .filter(|m| m.role == MessageRole::Tool)
-            .flat_map(|m| m.media.iter().map(|p| vision::image_identity(p)))
-            .collect();
-        images.retain(|p| {
-            if idx < kept.start || !kept.images.contains(&vision::image_identity(p)) {
-                retention_notes.push(format!("[image outside the active visual working set: {}. Pixels are NOT in this request; read it again for a fresh visual judgment.]", file_name(p)));
-                false
-            } else if !seen.insert(vision::image_identity(p)) {
-                retention_notes.push(format!("[same immutable image already attached earlier in this request: {}]", file_name(p)));
-                false
-            } else { true }
-        });
-    }
-    if !is_current(messages, idx) {
-        if retain_images {
-            let mut notes = retention_notes;
-            if lacks_vision && !images.is_empty() {
-                notes.push(format!(
-                    "[image returned by this call cannot be shown to this model: {}. Say so; do not guess its contents. It can still be delivered as an attachment.]",
-                    images.iter().map(|p| file_name(p)).collect::<Vec<_>>().join(", ")
-                ));
-            }
-            if !videos.is_empty() {
-                notes.push(format!(
-                    "[media this call returned was shown to you when it ran: {}]",
-                    videos
-                        .iter()
-                        .map(|p| file_name(p))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            return ToolMedia {
-                images: if lacks_vision { Vec::new() } else { images },
-                note: (!notes.is_empty()).then(|| notes.join("\n")),
-                ..ToolMedia::default()
-            };
-        }
-        let names: Vec<String> = images
-            .iter()
-            .chain(videos.iter())
-            .map(|p| file_name(p))
-            .collect();
+    let current = is_current(messages, idx);
+    if !retain_images && !current {
+        let all: Vec<String> = images.into_iter().chain(videos).collect();
         return ToolMedia {
             note: Some(format!(
                 "[media this call returned was shown to you when it ran: {}]",
-                names.join(", ")
+                names(&all)
             )),
             ..ToolMedia::default()
         };
     }
-    let mut out = ToolMedia::default();
-    let mut notes = retention_notes;
+    let mut notes = Vec::new();
     if lacks_vision {
         if !images.is_empty() {
             notes.push(format!(
                 "[image returned by this call cannot be shown to this model: {}. Say so; do not guess its contents. It can still be delivered as an attachment.]",
-                images.iter().map(|p| file_name(p)).collect::<Vec<_>>().join(", ")
+                names(&images)
             ));
+            images.clear();
         }
-    } else {
-        out.images = images;
+    } else if retain_images {
+        let floor = image_floor(messages);
+        if idx < floor {
+            notes.push(format!(
+                "[image no longer attached; older images were dropped together to keep the request small: {}. Read it again only if you still need it.]",
+                names(&images)
+            ));
+            images.clear();
+        } else {
+            // The first copy since the floor stays where it is. Attaching the
+            // same bytes again, or moving them, would change the prefix.
+            let mut seen: HashSet<String> = messages[floor..idx]
+                .iter()
+                .filter(|m| m.role == MessageRole::Tool)
+                .flat_map(image_ids)
+                .collect();
+            images.retain(|p| {
+                let first = seen.insert(vision::image_identity(p));
+                if !first {
+                    notes.push(format!(
+                        "[same image already attached earlier in this request: {}]",
+                        file_name(p)
+                    ));
+                }
+                first
+            });
+        }
     }
-    if lacks_vision || lacks_video {
-        if !videos.is_empty() {
+    let mut shown_videos = Vec::new();
+    if !videos.is_empty() {
+        if lacks_vision || lacks_video {
+            // Same words on every request, so the row never changes.
             notes.push(format!(
                 "[video returned by this call cannot be viewed by this model: {}. Say so; do not guess its contents.]",
-                videos.iter().map(|p| file_name(p)).collect::<Vec<_>>().join(", ")
+                names(&videos)
+            ));
+        } else if current {
+            shown_videos = videos;
+        } else {
+            notes.push(format!(
+                "[media this call returned was shown to you when it ran: {}]",
+                names(&videos)
             ));
         }
-    } else {
-        out.videos = videos;
     }
-    if !notes.is_empty() {
-        out.note = Some(notes.join("\n"));
+    ToolMedia {
+        images,
+        videos: shown_videos,
+        note: (!notes.is_empty()).then(|| notes.join("\n")),
     }
-    out
 }
 
 /// The text that accompanies media rendered as a separate user turn (the
@@ -309,56 +312,69 @@ mod working_set_tests {
         messages.push(tool);
     }
     fn images(messages: &[Message]) -> Vec<String> {
+        render(messages)
+            .into_iter()
+            .flat_map(|r| r.images)
+            .collect()
+    }
+    fn render(messages: &[Message]) -> Vec<ToolMedia> {
         (0..messages.len())
-            .flat_map(|i| for_tool_row(messages, i, false, true).images)
+            .map(|i| for_tool_row(messages, i, false, true))
             .collect()
     }
     #[test]
-    fn default_keeps_pixels_after_text_and_reread_deduplicates_without_moving_prefix() {
+    fn later_batches_never_change_how_earlier_rows_render() {
         let mut m = vec![];
-        batch(&mut m, &["sha-a.png"]);
-        let initial = for_tool_row(&m, 1, false, true);
-        batch(&mut m, &[]);
-        assert_eq!(for_tool_row(&m, 1, false, true), initial);
-        batch(&mut m, &["sha-a.png"]);
-        assert_eq!(images(&m), ["sha-a.png"]);
-        assert_eq!(for_tool_row(&m, 1, false, true), initial);
-        assert!(
-            for_tool_row(&m, 5, false, true)
-                .note
-                .unwrap()
-                .contains("already attached earlier")
+        let mut before = render(&m);
+        let steps: [&[&str]; 7] = [
+            &["sha-a.png"],
+            &[],
+            &["sha-a.png"],
+            &["sha-b.png"],
+            &["sha-c.png", "sha-ref.png"],
+            &[],
+            &["sha-a.png", "sha-ref.png"],
+        ];
+        for paths in steps {
+            batch(&mut m, paths);
+            let now = render(&m);
+            assert_eq!(now[..before.len()], before[..], "rewritten by {paths:?}");
+            before = now;
+        }
+        // A re-read points at the first copy; a changed snapshot is new evidence.
+        assert_eq!(
+            images(&m),
+            ["sha-a.png", "sha-b.png", "sha-c.png", "sha-ref.png"]
         );
-        // A changed snapshot is different evidence, even for the same source filename.
-        batch(&mut m, &["sha-b.png"]);
-        assert_eq!(images(&m), ["sha-b.png"]);
+        let reread = for_tool_row(&m, 5, false, true);
+        assert!(reread.images.is_empty());
+        assert!(reread.note.unwrap().contains("already attached earlier"));
     }
     #[test]
-    fn group_switch_is_explicit_and_text_steps_preserve_the_whole_group() {
+    fn passing_the_cap_drops_older_images_together_once() {
+        let names: Vec<String> = (0..=MAX_RETAINED_IMAGES)
+            .map(|i| format!("sha-{i}.png"))
+            .collect();
         let mut m = vec![];
-        for i in 0..12 {
-            batch(&mut m, &[&format!("sha-{i}.png")]);
+        for name in &names[..MAX_RETAINED_IMAGES] {
+            batch(&mut m, &[name]);
         }
-        assert_eq!(images(&m), ["sha-11.png"]);
+        assert_eq!(images(&m), names[..MAX_RETAINED_IMAGES].to_vec());
+        batch(&mut m, &[&names[MAX_RETAINED_IMAGES]]);
+        assert_eq!(images(&m), names[MAX_RETAINED_IMAGES..].to_vec());
         assert!(
             for_tool_row(&m, 1, false, true)
                 .note
                 .unwrap()
-                .contains("Pixels are NOT")
+                .contains("dropped together")
         );
-        batch(&mut m, &["sha-0.png"]);
-        assert!(images(&m).contains(&"sha-0.png".into()));
-        let names: Vec<_> = (20..32).map(|i| format!("sha-{i}.png")).collect();
-        batch(
-            &mut m,
-            &names.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
-        assert_eq!(images(&m), names);
-        batch(&mut m, &[]);
+        // After the drop, a re-read attaches fresh pixels and nothing earlier moves.
+        let settled = render(&m);
+        batch(&mut m, &[&names[0]]);
+        assert_eq!(render(&m)[..settled.len()], settled[..]);
         assert_eq!(
             images(&m),
-            names,
-            "text tools must not split a large comparison group"
+            [names[MAX_RETAINED_IMAGES].clone(), names[0].clone()]
         );
     }
     #[test]
@@ -372,27 +388,16 @@ mod working_set_tests {
         assert_eq!(images(&m), vec![a.to_string_lossy().into_owned()]);
     }
     #[test]
-    fn revisiting_an_evicted_image_does_not_rewrite_ancient_history() {
-        let mut m = vec![];
-        batch(&mut m, &["a.png", "reference.png"]);
-        batch(&mut m, &["b.png"]);
-        let archived = for_tool_row(&m, 1, false, true);
-        assert!(archived.images.is_empty());
-        batch(&mut m, &[]);
-        batch(&mut m, &["a.png", "reference.png"]);
-        assert_eq!(for_tool_row(&m, 1, false, true), archived);
-        let fresh = for_tool_row(&m, 7, false, true);
-        assert_eq!(fresh.images, ["a.png", "reference.png"]);
-        batch(&mut m, &[]);
-        batch(&mut m, &["a.png", "reference.png"]);
-        assert_eq!(for_tool_row(&m, 7, false, true), fresh);
-        assert!(for_tool_row(&m, 11, false, true).images.is_empty());
-    }
-    #[test]
     fn modality_guards_and_explicit_opt_out_still_apply() {
         let mut m = vec![];
         batch(&mut m, &["a.png", "v.mp4"]);
+        let current = for_tool_row(&m, 1, false, true);
         batch(&mut m, &[]);
+        assert_eq!(
+            for_tool_row(&m, 1, false, true),
+            current,
+            "no-video row moved"
+        );
         assert!(for_tool_row(&m, 1, true, true).images.is_empty());
         assert!(for_tool_row(&m, 1, false, false).videos.is_empty());
         assert!(

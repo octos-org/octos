@@ -266,6 +266,7 @@ impl GoalLedger {
                         let mut conn = ledger.conn.lock().unwrap();
                         Self::migrate_tasks_authority_column(&mut conn, path)?;
                         Self::migrate_goals_time_column(&mut conn)?;
+                        Self::migrate_reconcile_candidate_index(&conn)?;
                     }
                     Ok(ledger)
                 });
@@ -443,6 +444,20 @@ impl GoalLedger {
         // `ensure_goals_time_column` inside the write transaction it already
         // holds — see that function for why the DDL is safe there and why
         // the reader (`get_goal`) is deliberately excluded.
+        Ok(())
+    }
+
+    /// #2091 — install the restore candidate index only AFTER the authority
+    /// column migration. Keeping this out of the common schema batch is
+    /// load-bearing for pre-#2055 files: their `tasks` table has no authority
+    /// column yet, and every reader of that column already uses the blocking
+    /// retry profile. SQLite narrows to `(goal_id, authority < 1)` candidates;
+    /// the range still requires a candidate-only ORDER BY sort.
+    fn migrate_reconcile_candidate_index(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_open_to_correction
+             ON tasks(goal_id, authority, created_at_ms, task_id);",
+        )?;
         Ok(())
     }
 
@@ -831,6 +846,95 @@ impl GoalLedger {
         )?;
         tx.commit()?;
         Ok(admitted > 0)
+    }
+
+    /// Upsert a goal snapshot whose token/time values are a STABLE counter
+    /// base, excluding every delta owned by [`Self::charge_goal_counters`].
+    /// Unlike [`Self::upsert_goal`], this writer MAX-merges both cost columns
+    /// and does not use the incoming token value as a whole-row admission
+    /// gate: a base may legitimately lag charges that already landed, while
+    /// the snapshot's status/objective/budget still need to sync.
+    ///
+    /// The caller must use the SAME base for every snapshot and charge that
+    /// can be in flight together. With base `B`, stored value `L`, and delta
+    /// `D`, snapshot and charge then commute by arithmetic:
+    /// `charge(snapshot(L)) = MAX(L, B) + D = snapshot(charge(L))`.
+    fn upsert_goal_counter_base_in_tx(tx: &rusqlite::Transaction<'_>, goal: &Goal) -> Result<bool> {
+        const TAIL: &str = "
+             ON CONFLICT(goal_id) DO UPDATE SET
+                 objective = excluded.objective,
+                 status = excluded.status,
+                 tokens_used = MAX(goals.tokens_used, excluded.tokens_used),
+                 token_budget = excluded.token_budget,
+                 continuations_used = excluded.continuations_used,
+                 time_used_seconds = MAX(goals.time_used_seconds, excluded.time_used_seconds),
+                 updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= goals.updated_at_ms
+               AND NOT (goals.status = 'complete' AND excluded.status <> 'complete')
+               AND NOT (goals.status = 'cleared' AND excluded.status <> 'cleared')";
+        let admitted = tx.execute(
+            &format!("{}{TAIL}", Self::GOALS_INSERT_HEAD),
+            Self::goals_insert_params(goal).as_slice(),
+        )?;
+        Ok(admitted > 0)
+    }
+
+    /// Public transaction wrapper for counter-base snapshots. See
+    /// [`Self::upsert_goal_counter_base_in_tx`] for the ownership contract.
+    pub fn upsert_goal_counter_base(&self, goal: &Goal) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::ensure_goals_time_column(&tx)?;
+        let admitted = Self::upsert_goal_counter_base_in_tx(&tx, goal)?;
+        tx.commit()?;
+        Ok(admitted)
+    }
+
+    /// Settle one charge against the same stable counter base used by
+    /// [`Self::upsert_goal_counter_base`], in ONE Immediate transaction.
+    /// MAX-folding the base before adding the delta is required for both
+    /// orders: plain `row + delta` lets a later `MAX(row, base)` erase the
+    /// charge whenever the row lags that base, while an absolute post-charge
+    /// snapshot followed by `row + delta` counts the same charge twice.
+    ///
+    /// The base also lets the charge create a previously absent row, including
+    /// its initial metadata timestamp. For an EXISTING row, `updated_at_ms`
+    /// belongs exclusively to the metadata snapshot writer: a later charge
+    /// must never make an earlier queued snapshot fail the admission guard.
+    /// Returns whether the charge update matched the row established above.
+    pub fn charge_goal_counters(
+        &self,
+        base: &Goal,
+        tokens_delta: u64,
+        time_delta_seconds: u64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::ensure_goals_time_column(&tx)?;
+        // Metadata updates (including updated_at_ms) belong to the snapshot
+        // writer. The charge only seeds a missing row, then leaves every
+        // existing non-counter field untouched, even out of order.
+        tx.execute(
+            &format!(
+                "{}\nON CONFLICT(goal_id) DO NOTHING",
+                Self::GOALS_INSERT_HEAD
+            ),
+            Self::goals_insert_params(base).as_slice(),
+        )?;
+        let changed = tx.execute(
+            "UPDATE goals SET tokens_used = MAX(tokens_used, ?1) + ?2,
+                 time_used_seconds = MAX(time_used_seconds, ?3) + ?4
+             WHERE goal_id = ?5",
+            params![
+                base.tokens_used,
+                tokens_delta,
+                base.time_used_seconds,
+                time_delta_seconds,
+                base.goal_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     /// #2055 review round 2 — create a goals row only when none exists yet
@@ -1329,11 +1433,14 @@ impl GoalLedger {
     /// [`Self::settle_task_status`]'s strictly-greater rule remains the
     /// correctness guarantee underneath.
     ///
-    /// Scoped to one goal, and each goal owns its own ledger file. Note the
-    /// available index is `(goal_id, status)`, so `goal_id` is served by the
-    /// index prefix and the `authority` predicate is applied as a filter over
-    /// that goal's rows — the scan is bounded by the goal's TOTAL task count,
-    /// not by the candidate count.
+    /// Scoped to one goal, and each goal owns its own ledger file.
+    /// `idx_tasks_open_to_correction(goal_id, authority, created_at_ms,
+    /// task_id)` serves the candidate predicate and carries the ordering keys.
+    /// Because `authority` is a range, SQLite still sorts the result, but only
+    /// after narrowing it to candidates rather than the goal's total history.
+    /// Each task-row insert/update also maintains
+    /// this additional four-key index; that write amplification is confined
+    /// to the small per-goal file and avoids a full-goal scan on every boot.
     ///
     /// Requires the migrated schema (the `authority` column), i.e. a
     /// connection from [`Self::open_with_busy_retry`].
@@ -2232,7 +2339,70 @@ impl GoalLedger {
 }
 
 #[cfg(test)]
+mod test_support {
+    use super::{Finding, Goal, GoalLedger, Task};
+    use tempfile::TempDir;
+
+    pub fn open_ledger() -> (TempDir, GoalLedger) {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = GoalLedger::open(dir.path().join("ledger.db")).unwrap();
+        (dir, ledger)
+    }
+
+    pub fn goal(id: &str) -> Goal {
+        Goal {
+            goal_id: id.into(),
+            objective: "test".into(),
+            status: "active".into(),
+            tokens_used: 0,
+            token_budget: 10_000,
+            time_used_seconds: 0,
+            continuations_used: 0,
+            revision: 0,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    pub fn task(id: &str, goal_id: &str) -> Task {
+        Task {
+            task_id: id.into(),
+            goal_id: goal_id.into(),
+            title: "test task".into(),
+            detail: "test".into(),
+            status: "pending".into(),
+            assigned_peer: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    pub fn finding(id: &str, goal_id: &str) -> Finding {
+        Finding {
+            rowid: None,
+            finding_id: id.into(),
+            seq: 1,
+            task_id: None,
+            goal_id: goal_id.into(),
+            kind: "observation".into(),
+            lifecycle: "verified".into(),
+            confidence: "high".into(),
+            review_state: "peer_reviewed".into(),
+            assertion: "test".into(),
+            evidence: None,
+            config_version: None,
+            derived_from: None,
+            supersedes: Vec::new(),
+            cost_tokens: 0,
+            created_at_ms: 2_000,
+            created_by: "peer-a".into(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::{finding, goal, open_ledger, task};
     use super::*;
 
     #[test]
@@ -2243,16 +2413,8 @@ mod tests {
         // Process 1: create and write
         let ledger1 = GoalLedger::open(&path).unwrap();
         let goal = Goal {
-            goal_id: "g1".to_string(),
-            objective: "test goal".to_string(),
-            status: "active".to_string(),
-            tokens_used: 0,
-            token_budget: 10000,
-            time_used_seconds: 0,
-            continuations_used: 0,
-            revision: 0,
-            created_at_ms: 1000,
-            updated_at_ms: 1000,
+            objective: "test goal".into(),
+            ..goal("g1")
         };
         ledger1.create_goal(&goal).unwrap();
 
@@ -2268,23 +2430,9 @@ mod tests {
     /// assert an eager fleet terminal appended exactly one audit decision.
     #[test]
     fn list_decisions_round_trips_per_goal_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = GoalLedger::open(dir.path().join("ledger.db")).unwrap();
+        let (_dir, ledger) = open_ledger();
         for gid in ["g1", "g2"] {
-            ledger
-                .create_goal(&Goal {
-                    goal_id: gid.to_string(),
-                    objective: "test".to_string(),
-                    status: "active".to_string(),
-                    tokens_used: 0,
-                    token_budget: 10_000,
-                    time_used_seconds: 0,
-                    continuations_used: 0,
-                    revision: 0,
-                    created_at_ms: 1_000,
-                    updated_at_ms: 1_000,
-                })
-                .unwrap();
+            ledger.create_goal(&goal(gid)).unwrap();
         }
         let decision = |id: &str, goal: &str, at: u64| Decision {
             decision_id: id.to_string(),
@@ -2347,61 +2495,177 @@ mod tests {
         assert_eq!(goal.revision, 3);
     }
 
+    /// #2083 — a lagging in-memory base still settles additively, and a
+    /// row-less first charge uses that same base to create the goals row.
+    #[test]
+    fn should_settle_charge_deltas_additively_when_the_writers_base_lags_the_row() {
+        {
+            let (_dir, ledger) = open_ledger();
+            ledger
+                .create_goal(&Goal {
+                    tokens_used: 20,
+                    time_used_seconds: 20,
+                    ..goal("g1")
+                })
+                .unwrap();
+            let base = Goal {
+                tokens_used: 10,
+                time_used_seconds: 10,
+                updated_at_ms: 2_000,
+                ..goal("g1")
+            };
+            assert!(ledger.charge_goal_counters(&base, 5, 5).unwrap());
+            let row = ledger.get_goal("g1").unwrap().unwrap();
+            assert_eq!(row.tokens_used, 25);
+            assert_eq!(row.time_used_seconds, 25);
+            assert_eq!(row.updated_at_ms, 1_000);
+            assert_eq!(row.status, "active");
+            assert_eq!(row.objective, "test");
+            // The stable base stays 10/10 across charges; neither a newer nor
+            // an older charge timestamp advances the existing row's metadata clock.
+            let older = Goal {
+                updated_at_ms: 1_500,
+                ..base
+            };
+            assert!(ledger.charge_goal_counters(&older, 1, 1).unwrap());
+            let row = ledger.get_goal("g1").unwrap().unwrap();
+            assert_eq!(row.tokens_used, 26);
+            assert_eq!(row.updated_at_ms, 1_000);
+            // A later base-only snapshot can sync metadata without rejecting
+            // the write or replaying either additive charge.
+            assert!(
+                ledger
+                    .upsert_goal_counter_base(&Goal {
+                        tokens_used: 10,
+                        time_used_seconds: 10,
+                        updated_at_ms: 3_000,
+                        ..goal("g1")
+                    })
+                    .unwrap()
+            );
+            let row = ledger.get_goal("g1").unwrap().unwrap();
+            assert_eq!(row.tokens_used, 26);
+            assert_eq!(row.time_used_seconds, 26);
+            assert_eq!(
+                row.updated_at_ms, 3_000,
+                "only the metadata snapshot advances the existing row's clock"
+            );
+        }
+        {
+            let (_dir, ledger) = open_ledger();
+            let base = Goal {
+                updated_at_ms: 2_000,
+                ..goal("ghost")
+            };
+            assert!(ledger.charge_goal_counters(&base, 5, 5).unwrap());
+            let row = ledger.get_goal("ghost").unwrap().unwrap();
+            assert_eq!((row.tokens_used, row.time_used_seconds), (5, 5));
+            assert_eq!(
+                row.updated_at_ms, 2_000,
+                "insert-if-absent still initializes the metadata timestamp from the base"
+            );
+        }
+    }
+
+    /// The snapshot and charge writers converge in either commit order, even
+    /// when the durable row starts behind their shared counter base.
+    #[test]
+    fn should_commute_counter_base_snapshots_with_additive_charges() {
+        for snapshot_first in [true, false] {
+            let (_dir, ledger) = open_ledger();
+            ledger
+                .create_goal(&Goal {
+                    tokens_used: 10,
+                    time_used_seconds: 10,
+                    ..goal("g1")
+                })
+                .unwrap();
+            let base = Goal {
+                tokens_used: 20,
+                time_used_seconds: 20,
+                updated_at_ms: 2_000,
+                ..goal("g1")
+            };
+            if snapshot_first {
+                ledger.upsert_goal_counter_base(&base).unwrap();
+                ledger.charge_goal_counters(&base, 5, 5).unwrap();
+            } else {
+                ledger.charge_goal_counters(&base, 5, 5).unwrap();
+                ledger.upsert_goal_counter_base(&base).unwrap();
+            }
+            let row = ledger.get_goal("g1").unwrap().unwrap();
+            assert_eq!(
+                (row.tokens_used, row.time_used_seconds),
+                (25, 25),
+                "snapshot_first={snapshot_first}"
+            );
+        }
+    }
+
+    /// A charge's timestamp must not outrun a queued metadata snapshot and
+    /// defeat its admission, regardless of which writer commits first.
+    #[test]
+    fn should_keep_charge_timestamps_out_of_snapshot_metadata_ordering() {
+        for snapshot_first in [false, true] {
+            let (_dir, ledger) = open_ledger();
+            ledger
+                .create_goal(&Goal {
+                    tokens_used: 20,
+                    time_used_seconds: 20,
+                    token_budget: 100,
+                    updated_at_ms: 100,
+                    ..goal("g1")
+                })
+                .unwrap();
+            let budget_snapshot = Goal {
+                tokens_used: 20,
+                time_used_seconds: 20,
+                token_budget: 200,
+                updated_at_ms: 101,
+                ..goal("g1")
+            };
+            let charge_base = Goal {
+                tokens_used: 20,
+                time_used_seconds: 20,
+                token_budget: 200,
+                updated_at_ms: 102,
+                ..goal("g1")
+            };
+            if snapshot_first {
+                ledger.upsert_goal_counter_base(&budget_snapshot).unwrap();
+                ledger.charge_goal_counters(&charge_base, 5, 5).unwrap();
+            } else {
+                ledger.charge_goal_counters(&charge_base, 5, 5).unwrap();
+                ledger.upsert_goal_counter_base(&budget_snapshot).unwrap();
+            }
+            let row = ledger.get_goal("g1").unwrap().unwrap();
+            assert_eq!(
+                (
+                    row.token_budget,
+                    row.updated_at_ms,
+                    row.tokens_used,
+                    row.time_used_seconds,
+                ),
+                (200, 101, 25, 25),
+                "snapshot_first={snapshot_first}: charge must not reject or outdate the budget snapshot"
+            );
+        }
+    }
+
     #[test]
     fn append_finding_rejects_cross_goal_task() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ledger.db");
-        let ledger = GoalLedger::open(&path).unwrap();
+        let (_dir, ledger) = open_ledger();
 
         // Create two goals
-        for gid in &["g1", "g2"] {
-            let goal = Goal {
-                goal_id: gid.to_string(),
-                objective: "test".to_string(),
-                status: "active".to_string(),
-                tokens_used: 0,
-                token_budget: 10000,
-                time_used_seconds: 0,
-                continuations_used: 0,
-                revision: 0,
-                created_at_ms: 1000,
-                updated_at_ms: 1000,
-            };
-            ledger.create_goal(&goal).unwrap();
+        for gid in ["g1", "g2"] {
+            ledger.create_goal(&goal(gid)).unwrap();
         }
-
-        // Create a task for g1
-        let task = Task {
-            task_id: "t1".to_string(),
-            goal_id: "g1".to_string(),
-            title: "test task".to_string(),
-            detail: "test".to_string(),
-            status: "pending".to_string(),
-            assigned_peer: None,
-            created_at_ms: 1000,
-            updated_at_ms: 1000,
-        };
-        ledger.create_task(&task).unwrap();
+        ledger.create_task(&task("t1", "g1")).unwrap();
 
         // Try to append a finding for g2 that references g1's task
         let finding = Finding {
-            rowid: None,
-            finding_id: "f1".to_string(),
-            seq: 1,
-            task_id: Some("t1".to_string()), // t1 belongs to g1, not g2
-            goal_id: "g2".to_string(),
-            kind: "observation".to_string(),
-            lifecycle: "verified".to_string(),
-            confidence: "high".to_string(),
-            review_state: "peer_reviewed".to_string(),
-            assertion: "test".to_string(),
-            evidence: None,
-            config_version: None,
-            derived_from: None,
-            supersedes: Vec::new(),
-            cost_tokens: 0,
-            created_at_ms: 2000,
-            created_by: "peer-a".to_string(),
+            task_id: Some("t1".into()), // t1 belongs to g1, not g2
+            ..finding("f1", "g2")
         };
         let result = ledger.append_finding(&finding);
         assert!(result.is_err());
@@ -2414,119 +2678,44 @@ mod tests {
     }
 
     #[test]
-    fn commit_state_with_audit_is_atomic() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ledger.db");
-        let ledger = GoalLedger::open(&path).unwrap();
-
-        let goal = Goal {
-            goal_id: "g1".to_string(),
-            objective: "test".to_string(),
-            status: "active".to_string(),
-            tokens_used: 0,
-            token_budget: 10000,
-            time_used_seconds: 0,
-            continuations_used: 0,
-            revision: 0,
-            created_at_ms: 1000,
-            updated_at_ms: 1000,
-        };
-        ledger.create_goal(&goal).unwrap();
-
-        let finding = Finding {
-            rowid: None,
-            finding_id: "f1".to_string(),
-            seq: 1,
-            task_id: None,
-            goal_id: "g1".to_string(),
-            kind: "observation".to_string(),
-            lifecycle: "verified".to_string(),
-            confidence: "high".to_string(),
-            review_state: "peer_reviewed".to_string(),
-            assertion: "all tests pass".to_string(),
-            evidence: None,
-            config_version: None,
-            derived_from: None,
-            supersedes: Vec::new(),
-            cost_tokens: 0,
-            created_at_ms: 2000,
-            created_by: "peer-a".to_string(),
-        };
-
-        // Atomically: complete goal + append finding
-        ledger
-            .commit_state_with_audit("g1", "complete", 0, 3000, Some(&finding), None)
-            .unwrap();
-
-        // Verify goal is complete
-        let goal = ledger.get_goal("g1").unwrap().unwrap();
-        assert_eq!(goal.status, "complete");
-        assert_eq!(goal.revision, 1);
-
-        // Verify finding was committed
-        let findings = ledger.list_findings_since("g1", 0).unwrap();
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].assertion, "all tests pass");
-    }
-
-    #[test]
-    fn commit_state_with_audit_rolls_back_on_cas_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ledger.db");
-        let ledger = GoalLedger::open(&path).unwrap();
-
-        let goal = Goal {
-            goal_id: "g1".to_string(),
-            objective: "test".to_string(),
-            status: "active".to_string(),
-            tokens_used: 0,
-            token_budget: 10000,
-            time_used_seconds: 0,
-            continuations_used: 0,
-            revision: 5, // Start at revision 5
-            created_at_ms: 1000,
-            updated_at_ms: 1000,
-        };
-        ledger.create_goal(&goal).unwrap();
-
-        let finding = Finding {
-            rowid: None,
-            finding_id: "f1".to_string(),
-            seq: 1,
-            task_id: None,
-            goal_id: "g1".to_string(),
-            kind: "observation".to_string(),
-            lifecycle: "verified".to_string(),
-            confidence: "high".to_string(),
-            review_state: "peer_reviewed".to_string(),
-            assertion: "test".to_string(),
-            evidence: None,
-            config_version: None,
-            derived_from: None,
-            supersedes: Vec::new(),
-            cost_tokens: 0,
-            created_at_ms: 2000,
-            created_by: "peer-a".to_string(),
-        };
-
-        // CAS failure: expected revision 0 but actual is 5
-        let result = ledger.commit_state_with_audit(
-            "g1",
-            "complete",
-            0, // Wrong revision
-            3000,
-            Some(&finding),
-            None,
-        );
-        assert!(result.is_err());
-
-        // Verify NOTHING was committed (atomic rollback)
-        let goal = ledger.get_goal("g1").unwrap().unwrap();
-        assert_eq!(goal.status, "active"); // Not changed
-        assert_eq!(goal.revision, 5); // Not incremented
-
-        let findings = ledger.list_findings_since("g1", 0).unwrap();
-        assert_eq!(findings.len(), 0); // Finding not committed
+    fn commit_state_with_audit_atomicity() {
+        // Success and rollback need independent stores: reusing the completed
+        // goal would make terminal status, not the intended CAS revision
+        // mismatch, responsible for the second outcome.
+        {
+            let (_dir, ledger) = open_ledger();
+            ledger.create_goal(&goal("g1")).unwrap();
+            let finding = Finding {
+                assertion: "all tests pass".into(),
+                ..finding("f1", "g1")
+            };
+            ledger
+                .commit_state_with_audit("g1", "complete", 0, 3000, Some(&finding), None)
+                .unwrap();
+            let goal = ledger.get_goal("g1").unwrap().unwrap();
+            assert_eq!(goal.status, "complete");
+            assert_eq!(goal.revision, 1);
+            let findings = ledger.list_findings_since("g1", 0).unwrap();
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].assertion, "all tests pass");
+        }
+        {
+            let (_dir, ledger) = open_ledger();
+            ledger
+                .create_goal(&Goal {
+                    revision: 5,
+                    ..goal("g1")
+                })
+                .unwrap();
+            let finding = finding("f1", "g1");
+            let result =
+                ledger.commit_state_with_audit("g1", "complete", 0, 3000, Some(&finding), None);
+            assert!(result.is_err(), "expected revision 0, actual revision 5");
+            let goal = ledger.get_goal("g1").unwrap().unwrap();
+            assert_eq!(goal.status, "active");
+            assert_eq!(goal.revision, 5);
+            assert!(ledger.list_findings_since("g1", 0).unwrap().is_empty());
+        }
     }
 }
 
@@ -2618,62 +2807,35 @@ impl From<&Finding> for crate::records::Finding {
 
 #[cfg(test)]
 mod digest_integration_tests {
+    use super::test_support::{finding, goal, open_ledger, task};
     use super::*;
 
     #[test]
     fn digest_from_ledger_end_to_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ledger.db");
-        let ledger = GoalLedger::open(&path).unwrap();
-
-        // Create goal
-        let goal = Goal {
-            goal_id: "g1".to_string(),
-            objective: "test digest".to_string(),
-            status: "active".to_string(),
-            tokens_used: 0,
-            token_budget: 10000,
-            time_used_seconds: 0,
-            continuations_used: 0,
-            revision: 0,
-            created_at_ms: 1000,
-            updated_at_ms: 1000,
-        };
-        ledger.create_goal(&goal).unwrap();
+        let (_dir, ledger) = open_ledger();
+        ledger
+            .create_goal(&Goal {
+                objective: "test digest".into(),
+                ..goal("g1")
+            })
+            .unwrap();
 
         // Add findings
         for i in 1..=5 {
             // Create task first (required by FK validation)
-            let task = Task {
-                task_id: format!("task-{i}"),
-                goal_id: "g1".to_string(),
-                title: format!("task {i}"),
-                detail: "test".to_string(),
-                status: "pending".to_string(),
-                assigned_peer: None,
-                created_at_ms: 1000,
-                updated_at_ms: 1000,
-            };
-            ledger.create_task(&task).unwrap();
-
+            ledger
+                .create_task(&Task {
+                    title: format!("task {i}"),
+                    ..task(&format!("task-{i}"), "g1")
+                })
+                .unwrap();
             let finding = Finding {
-                rowid: None,
-                finding_id: format!("f{i}"),
                 seq: i,
                 task_id: Some(format!("task-{i}")),
-                goal_id: "g1".to_string(),
-                kind: "observation".to_string(),
-                lifecycle: "verified".to_string(),
-                confidence: "high".to_string(),
-                review_state: "peer_reviewed".to_string(),
                 assertion: format!("claim {i}"),
-                evidence: None,
-                config_version: None,
-                derived_from: None,
-                supersedes: Vec::new(),
                 cost_tokens: 100 * i,
                 created_at_ms: 1000 + i * 100,
-                created_by: "peer-a".to_string(),
+                ..finding(&format!("f{i}"), "g1")
             };
             ledger.append_finding(&finding).unwrap();
         }
@@ -2710,33 +2872,19 @@ mod digest_integration_tests {
     // refuted/superseded/retracted → RuledOut.
     #[test]
     fn digest_from_ledger_counts_mixed_lifecycles_and_supersession() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = GoalLedger::open(dir.path().join("ledger.db")).unwrap();
+        let (_dir, ledger) = open_ledger();
         ledger
             .create_goal(&Goal {
-                goal_id: "g1".to_string(),
-                objective: "count me".to_string(),
-                status: "active".to_string(),
-                tokens_used: 0,
-                token_budget: 10000,
-                time_used_seconds: 0,
-                continuations_used: 0,
-                revision: 0,
-                created_at_ms: 1000,
-                updated_at_ms: 1000,
+                objective: "count me".into(),
+                ..goal("g1")
             })
             .unwrap();
         for (task_id, status) in [("t-run", "running"), ("t-done", "complete")] {
             ledger
                 .create_task(&Task {
-                    task_id: task_id.to_string(),
-                    goal_id: "g1".to_string(),
-                    title: task_id.to_string(),
-                    detail: "test".to_string(),
-                    status: status.to_string(),
-                    assigned_peer: None,
-                    created_at_ms: 1000,
-                    updated_at_ms: 1000,
+                    title: task_id.into(),
+                    status: status.into(),
+                    ..task(task_id, "g1")
                 })
                 .unwrap();
         }
@@ -2759,23 +2907,16 @@ mod digest_integration_tests {
         for (finding_id, task_id, kind, lifecycle, cost, supersedes) in rows {
             ledger
                 .append_finding(&Finding {
-                    rowid: None,
-                    finding_id: finding_id.to_string(),
                     seq: 0, // assigned by store
-                    task_id: Some(task_id.to_string()),
-                    goal_id: "g1".to_string(),
-                    kind: kind.to_string(),
-                    lifecycle: lifecycle.to_string(),
-                    confidence: "medium".to_string(),
-                    review_state: "unreviewed".to_string(),
+                    task_id: Some(task_id.into()),
+                    kind: kind.into(),
+                    lifecycle: lifecycle.into(),
+                    confidence: "medium".into(),
+                    review_state: "unreviewed".into(),
                     assertion: format!("claim {finding_id}"),
-                    evidence: None,
-                    config_version: None,
-                    derived_from: None,
                     supersedes: supersedes.into_iter().map(str::to_string).collect(),
                     cost_tokens: cost,
-                    created_at_ms: 2000,
-                    created_by: "peer-a".to_string(),
+                    ..finding(finding_id, "g1")
                 })
                 .unwrap();
         }
@@ -2849,16 +2990,11 @@ mod digest_integration_tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = GoalLedger::open(dir.path().join("l.db")).unwrap();
         let seed = |tokens_used: u64, updated_at_ms: u64| Goal {
-            goal_id: "g1".to_string(),
-            objective: "obj".to_string(),
-            status: "active".to_string(),
+            objective: "obj".into(),
             tokens_used,
             token_budget: 2000,
-            time_used_seconds: 0,
-            continuations_used: 0,
-            revision: 0,
-            created_at_ms: 1000,
             updated_at_ms,
+            ..goal("g1")
         };
         ledger.upsert_goal(&seed(300, 1000)).unwrap();
         // The caller reads (active, 1000)…
@@ -2891,30 +3027,13 @@ mod digest_integration_tests {
 
     /// Seed a goal + one task, both at `1_000`.
     fn seed_goal_with_task(ledger: &GoalLedger, goal_id: &str, task_id: &str, status: &str) {
-        ledger
-            .create_goal(&Goal {
-                goal_id: goal_id.to_string(),
-                objective: "test".to_string(),
-                status: "active".to_string(),
-                tokens_used: 0,
-                token_budget: 10_000,
-                time_used_seconds: 0,
-                continuations_used: 0,
-                revision: 0,
-                created_at_ms: 1_000,
-                updated_at_ms: 1_000,
-            })
-            .unwrap();
+        ledger.create_goal(&goal(goal_id)).unwrap();
         ledger
             .create_task(&Task {
-                task_id: task_id.to_string(),
-                goal_id: goal_id.to_string(),
                 title: String::new(),
                 detail: String::new(),
-                status: status.to_string(),
-                assigned_peer: None,
-                created_at_ms: 1_000,
-                updated_at_ms: 1_000,
+                status: status.into(),
+                ..task(task_id, goal_id)
             })
             .unwrap();
     }
@@ -3263,6 +3382,90 @@ mod digest_integration_tests {
             assert_eq!(task.status, "failed");
             assert_eq!(task.updated_at_ms, 4_000);
         }
+    }
+
+    /// #2091 — opening a pre-index ledger installs the candidate index, and
+    /// the restore query uses its goal/authority prefix instead of filtering
+    /// and sorting the goal's whole history. The authority range still leaves
+    /// a candidate-only sort, asserted explicitly below.
+    #[test]
+    fn should_migrate_and_use_the_reconcile_candidate_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-index.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE goals (
+                     goal_id TEXT PRIMARY KEY, objective TEXT NOT NULL,
+                     status TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+                     token_budget INTEGER NOT NULL, time_used_seconds INTEGER NOT NULL DEFAULT 0,
+                     continuations_used INTEGER NOT NULL DEFAULT 0,
+                     revision INTEGER NOT NULL DEFAULT 0,
+                     created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE tasks (
+                     task_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL,
+                     title TEXT NOT NULL, detail TEXT NOT NULL,
+                     status TEXT NOT NULL, assigned_peer TEXT,
+                     created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                     authority INTEGER NOT NULL DEFAULT -1,
+                     FOREIGN KEY (goal_id) REFERENCES goals(goal_id));
+                 CREATE INDEX idx_tasks_goal ON tasks(goal_id, status);",
+            )
+            .unwrap();
+        }
+
+        // This is the real migration/open path, not a fresh-schema shortcut.
+        let ledger = GoalLedger::open_with_busy_retry(&path).unwrap();
+        ledger.create_goal(&goal("g1")).unwrap();
+        for id in ["t2", "t1"] {
+            ledger.create_task(&task(id, "g1")).unwrap();
+        }
+        let conn = ledger.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT task_id, goal_id, title, detail, status, assigned_peer,
+                        created_at_ms, updated_at_ms, authority
+                 FROM tasks WHERE goal_id = ?1 AND authority < ?2
+                 ORDER BY created_at_ms, task_id",
+            )
+            .unwrap();
+        let plan = stmt
+            .query_map(
+                params!["g1", TaskSettleAuthority::Completion.rank()],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("idx_tasks_open_to_correction"),
+            "candidate filter must use the migrated index: {plan}"
+        );
+        assert!(
+            plan.contains("goal_id=? AND authority<?"),
+            "the authority range must be an index constraint: {plan}"
+        );
+        // SQLite still reports a TEMP B-TREE: an `authority` range precedes
+        // the ordering keys, so the index cannot guarantee created_at order
+        // across ranks. The remaining sort now receives only candidates, not
+        // the goal's complete history — the cost reduction this issue needs.
+        assert!(
+            plan.contains("USE TEMP B-TREE"),
+            "document the residual candidate-only sort honestly: {plan}"
+        );
+        drop(stmt);
+        drop(conn);
+        let candidates = ledger.tasks_open_to_correction("g1").unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|(task, _)| task.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t1", "t2"],
+            "the migrated query must preserve its oldest-first tie-break"
+        );
     }
 
     // ---------------------------------------------------------------------
