@@ -1639,11 +1639,15 @@ pub(super) async fn snapshot_command_paths(
     sandbox: &dyn Sandbox,
     cwd: &Path,
 ) -> Option<Vec<String>> {
-    if ctx.reporter.turn_write_sink().is_some() && let Some(mut probe) =
-        sandbox.wrap_read_only_command("git --no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=all", cwd)
-    {
-        sanitize_command_env(&mut probe, &EnvAllowlist::empty());
-        return dirty_paths(probe.output().await.ok()?);
+    if let Some(sink) = ctx.reporter.turn_write_sink() {
+        if let Some(mut probe) = sandbox.wrap_read_only_command(
+            "git --no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=all",
+            cwd,
+        ) {
+            sanitize_command_env(&mut probe, &EnvAllowlist::empty());
+            return dirty_paths(probe.output().await.ok()?);
+        }
+        sink.invalidate();
     }
     snapshot_dirty_paths(cwd)
 }
