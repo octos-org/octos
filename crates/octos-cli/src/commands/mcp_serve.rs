@@ -242,7 +242,7 @@ fn mcp_http_router(
 
     use axum::extract::{Request, State};
     use axum::http::StatusCode;
-    use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH};
+    use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH};
     use axum::middleware::{self, Next};
     use axum::response::{IntoResponse, Response};
     use axum::{Router, body::Body};
@@ -269,7 +269,13 @@ fn mcp_http_router(
                 octos_core::constant_time_eq(candidate.as_bytes(), token.as_bytes())
             });
         if !authorized {
-            return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+            // Close, so an unauthenticated client cannot keep the slot alive.
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(CONNECTION, "close")],
+                "authentication required",
+            )
+                .into_response();
         }
         // Fast-reject a *declared* oversized body before reading any of it, so a
         // bearer holder cannot pin a connection open by announcing a huge
@@ -323,7 +329,10 @@ async fn serve_mcp_connections(
 
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
     let graceful = GracefulShutdown::new();
-    let mut builder = Builder::new(TokioExecutor::new());
+    // HTTP/1 only: the auto builder's HTTP/2-preface sniff runs before any
+    // hyper timer, so a client that connects and sends nothing would hold a
+    // slot forever. rmcp's Streamable HTTP clients speak HTTP/1.1.
+    let mut builder = Builder::new(TokioExecutor::new()).http1_only();
     builder
         .http1()
         .timer(TokioTimer::new())
@@ -332,6 +341,12 @@ async fn serve_mcp_connections(
     loop {
         // Take a slot BEFORE accepting, so excess clients queue in the kernel
         // backlog instead of each costing a task and buffers.
+        if slots.available_permits() == 0 {
+            tracing::warn!(
+                max_connections = limits.max_connections,
+                "mcp-serve http connection limit reached; new clients wait in the accept backlog"
+            );
+        }
         let slot = tokio::select! {
             slot = slots.clone().acquire_owned() => slot.expect("semaphore is never closed"),
             () = &mut shutdown => break,
@@ -1078,13 +1093,14 @@ mod http_limit_tests {
             Some(String::from_utf8_lossy(&buf[..n.unwrap_or(0)]).into_owned())
         }
         let head = "POST / HTTP/1.1\r\nHost: localhost\r\n";
-        // An unfinished header holds the only slot, so a complete request queues.
-        let mut stalled = send(addr, head).await;
-        let mut queued = send(addr, &format!("{head}Connection: close\r\n\r\n")).await;
+        // A silent connection holds the only slot, so a complete request queues;
+        // its 401 closes the connection, freeing the slot for the next client.
+        let mut stalled = send(addr, "").await;
+        let mut queued = send(addr, &format!("{head}\r\n")).await;
         let early = reply(&mut queued, Duration::from_millis(300)).await;
         assert_eq!(early, None, "second connection served past the cap");
         let closed = reply(&mut stalled, Duration::from_secs(5)).await;
-        assert!(closed.is_some(), "unfinished header was never timed out");
+        assert!(closed.is_some(), "silent connection was never timed out");
         let queued = reply(&mut queued, Duration::from_secs(5)).await.unwrap();
         assert!(queued.starts_with("HTTP/1.1 401"), "{queued}");
         // A trickled body is answered 408 instead of holding the slot.
