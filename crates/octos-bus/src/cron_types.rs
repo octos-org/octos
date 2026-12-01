@@ -313,6 +313,9 @@ impl CronJob {
 
     /// Compute the next run time based on schedule and current state.
     pub fn compute_next_run(&mut self, now_ms: i64) {
+        // A newly scheduled occurrence starts its own delivery and retry budget.
+        self.state.delivery_fire_at_ms = None;
+        self.state.delivery_attempts = 0;
         match &self.schedule {
             CronSchedule::At { at_ms } => {
                 if self.state.last_run_at_ms.is_some() {

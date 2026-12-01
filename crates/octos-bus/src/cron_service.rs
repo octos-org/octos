@@ -647,10 +647,11 @@ impl CronService {
                         continue;
                     }
                     if reserve.delivery.is_some() {
-                        let occurrence = (
-                            stored_job.id.clone(),
-                            stored_job.state.next_run_at_ms.unwrap_or(0),
-                        );
+                        let Some(deadline) = stored_job.state.next_run_at_ms else {
+                            continue;
+                        };
+                        let fire_at = *stored_job.state.delivery_fire_at_ms.get_or_insert(deadline);
+                        let occurrence = (stored_job.id.clone(), fire_at);
                         if !reserve
                             .delivery_in_flight
                             .lock()
@@ -659,7 +660,6 @@ impl CronService {
                         {
                             continue;
                         }
-                        stored_job.state.delivery_fire_at_ms = stored_job.state.next_run_at_ms;
                     }
                     due.push(stored_job.clone());
 
@@ -829,8 +829,6 @@ impl CronService {
                 stored.state.last_run_at_ms = Some(now_ms);
                 stored.state.last_status = Some("ok".into());
                 stored.state.last_error = None;
-                stored.state.delivery_attempts = 0;
-                stored.state.delivery_fire_at_ms = None;
                 stored.compute_next_run(now_ms);
             }
             if let Err(error) = persist_store_locked(&this.store_path, &store) {
@@ -1704,7 +1702,8 @@ mod tests {
         for attempt in 2..=5 {
             {
                 let mut store = service.store.lock().unwrap();
-                store.jobs[0].state.next_run_at_ms = Some(0);
+                // Make the retry due without making its deadline equal to the original fire.
+                store.jobs[0].state.next_run_at_ms = Some(i64::from(attempt));
             }
             service.on_timer().await;
             wait_for_store(&dir.path().join("cron.json"), |store| {
@@ -1724,6 +1723,7 @@ mod tests {
             last.jobs[0].state.last_error.as_deref(),
             Some("session_not_found")
         );
+        assert_eq!(last.jobs[0].state.delivery_fire_at_ms, Some(0));
         assert!(!last.jobs[0].enabled);
         assert!(last.jobs[0].state.next_run_at_ms.is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 5);
