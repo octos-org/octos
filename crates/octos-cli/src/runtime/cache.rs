@@ -957,6 +957,7 @@ impl SessionRuntimeCache {
 
     /// Subscribe before resolving permissions. A queued caller keeps the
     /// generation alive across idle sweeps until its last job leaves the queue.
+    #[cfg(feature = "api")]
     pub(crate) fn watch_session_generation(&self, key: &SessionKey) -> watch::Receiver<u64> {
         self.session_generations
             .lock()
