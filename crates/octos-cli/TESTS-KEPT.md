@@ -530,4 +530,4 @@ Creation admission also retains these persistence regressions (T-0323):
 
 | Cat. | Exact test | Guard |
 |---|---|---|
-| 3 | `api::ui_protocol_transport::file_mutation_diff_toctou_tests::untracked_preview_never_follows_a_parent_swapped_after_validation` | After the canonical containment check, swapping a repo directory for an outside symlink cannot put outside bytes into the untracked-file preview; the in-repo file still renders as an added file. |
+| 3 | `api::ui_protocol_transport::file_mutation_diff_toctou_tests::untracked_preview_never_follows_a_parent_swapped_after_validation` | After the canonical containment check, swapping a repo directory for an outside symlink cannot put outside bytes into the untracked-file preview; the in-repo file still renders as an added file, and an untracked FIFO is refused without blocking in `open()`. |
