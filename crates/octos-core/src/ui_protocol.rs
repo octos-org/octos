@@ -1988,15 +1988,6 @@ impl UiProtocolCapabilities {
         capabilities
             .supported_methods
             .retain(|method| method != methods::CATALOG_BOOTSTRAP);
-        capabilities.unsupported = UI_PROTOCOL_FIRST_SERVER_UNSUPPORTED_METHODS
-            .iter()
-            .map(|method| {
-                UnsupportedCapabilityReport::method(
-                    *method,
-                    "not implemented by the first server runtime slice",
-                )
-            })
-            .collect();
         capabilities
     }
 
@@ -2048,24 +2039,14 @@ impl UiProtocolCapabilities {
             })
             .map(|method| (*method).to_owned())
             .collect();
-        let mut capabilities = Self {
+        Self {
             version: UiProtocolVersion::current(),
             capabilities_schema_version: UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION,
             supported_methods,
             supported_notifications: string_list(UI_PROTOCOL_NOTIFICATION_METHODS),
             supported_features,
             unsupported: Vec::new(),
-        };
-        capabilities.unsupported = UI_PROTOCOL_FIRST_SERVER_UNSUPPORTED_METHODS
-            .iter()
-            .map(|method| {
-                UnsupportedCapabilityReport::method(
-                    *method,
-                    "not implemented by the first server runtime slice",
-                )
-            })
-            .collect();
-        capabilities
+        }
     }
 
     pub fn with_supported_features<I, S>(mut self, features: I) -> Self

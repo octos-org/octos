@@ -1846,17 +1846,6 @@ impl UiProtocolLedger {
         )
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn append_notification_from(
-        &self,
-        notification: UiNotification,
-        from_connection: ConnectionId,
-    ) -> LedgeredUiProtocolEvent {
-        self.try_append_notification_from(notification, from_connection)
-            .expect("test ledger append must succeed")
-    }
-
     /// Progress counterpart of [`try_append_notification_from`].
     pub(crate) fn try_append_progress_from(
         &self,
@@ -1867,17 +1856,6 @@ impl UiProtocolLedger {
             UiProtocolLedgerEvent::Progress(event),
             Some(from_connection),
         )
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn append_progress_from(
-        &self,
-        event: UiProgressEvent,
-        from_connection: ConnectionId,
-    ) -> LedgeredUiProtocolEvent {
-        self.try_append_progress_from(event, from_connection)
-            .expect("test ledger progress append must succeed")
     }
 
     /// Emit one canonical v2 projection envelope under the same per-thread
@@ -2687,7 +2665,7 @@ impl UiProtocolLedger {
     /// `from_connection` tag is set on the wrapper [`LedgeredUiProtocolEvent`]
     /// AFTER the lock is released. We accept it on the signature so the
     /// call site can document intent (the new envelope path always
-    /// passes `None`; legacy `append_notification_from` paths still wrap
+    /// passes `None`; legacy `try_append_notification_from` paths still wrap
     /// the wire-tagged ledgered event manually).
     fn append_locked(
         &self,
