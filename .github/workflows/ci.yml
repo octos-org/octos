@@ -162,7 +162,7 @@ jobs:
         with:
           shared-key: kept-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run the 12 kept tests
+      - name: Run the kept tests
         run: |
           set -euo pipefail
           run() {
