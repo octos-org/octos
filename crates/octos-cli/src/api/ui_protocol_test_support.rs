@@ -1631,6 +1631,7 @@ pub(crate) async fn hydrate_now(
         },
         "h".into(),
         SessionHydrateParams {
+            message_cursor: None,
             session_id: session_id.clone(),
             after: after_seq.map(|seq| UiCursor {
                 stream: session_id.0.clone(),

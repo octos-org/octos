@@ -993,7 +993,7 @@ impl UiProtocolLedger {
     /// (codex v2 P2). A NUL pushes that collision outside anything a
     /// legitimate client id contains; the byte is opaque to the stable dir
     /// encoding, the HashMap keys, and JSON cursor `stream` strings.
-    fn storage_session_id(&self, session_id: &SessionKey) -> SessionKey {
+    pub(super) fn storage_session_id(&self, session_id: &SessionKey) -> SessionKey {
         let scopes = self.scopes.lock().unwrap_or_else(|p| p.into_inner());
         match scopes.get(session_id.0.as_str()) {
             Some(scope) => SessionKey(format!("{}\u{0}~cwd-{scope}", session_id.0)),

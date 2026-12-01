@@ -3292,6 +3292,9 @@ pub const SESSION_HYDRATE_INCLUDE_MAX: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHydrateParams {
     pub session_id: SessionKey,
+    /// Read the next complete UTF-8 slice of a bounded transcript range advertised by hydrate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_cursor: Option<HydrateMessageCursor>,
     /// Hydrate only items strictly greater than this cursor. Absent = full
     /// hydrate from the beginning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3300,6 +3303,31 @@ pub struct SessionHydrateParams {
     /// Unknown tokens are dropped server-side.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
+}
+
+/// UPCR-2026-R69DCBC9B. Row sequence numbers address the transcript; offset counts UTF-8 bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydrateMessageCursor {
+    pub snapshot: UiCursor,
+    pub seq: usize,
+    pub offset: usize,
+    pub through_seq: usize,
+    pub through_persisted_at: DateTime<Utc>,
+}
+
+/// One lossless slice of a durable message body, with its original row identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydrateMessageChunk {
+    pub seq: usize,
+    pub offset: usize,
+    pub role: String,
+    pub persisted_at: DateTime<Utc>,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    pub next: Option<HydrateMessageCursor>,
 }
 
 /// Single hydrated chat row in `SessionHydrateResult.messages`.
@@ -3433,6 +3461,9 @@ pub struct HydratedTurn {
 pub struct SessionHydrateResult {
     pub session_id: SessionKey,
     pub cursor: UiCursor,
+    /// Present exclusively on a scoped transcript continuation read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_chunk: Option<HydrateMessageChunk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

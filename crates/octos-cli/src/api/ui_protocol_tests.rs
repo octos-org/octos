@@ -1085,24 +1085,20 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     }
     let (ws, mut rx) = ws_connection_for_test(8);
     let params = SessionHydrateParams {
+        message_cursor: None,
         session_id: SessionKey("local:chat".into()),
         after: None,
         include: vec![],
     };
     let stores = UiProtocolContractStores::default();
-    let (approvals, questions, turns) = (
-        &stores.approvals,
-        &stores.user_questions,
-        active_turns_registry(),
-    );
     let ledger = event_ledger(&state).await;
     handle_session_hydrate(
         &ws,
         &state,
         &ledger,
-        approvals,
-        questions,
-        &turns,
+        &stores.approvals,
+        &stores.user_questions,
+        &active_turns_registry(),
         None,
         None,
         on,
@@ -1209,30 +1205,18 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         .unwrap();
     let b8 = tool_completed(&session_id, &new_turn(), "call-8", "exec", Some(true));
     ledger.append_notification(b8);
-    let (ws, mut rx) = ws_connection_for_test(8);
-    let params = SessionHydrateParams {
-        session_id: session_id.clone(),
-        after: None,
-        include: vec![],
-    };
-    let stores = UiProtocolContractStores::default();
-    let turns = active_turns_registry();
-    handle_session_hydrate(
-        &ws,
+    let result = hydrate_now(
         &state,
         &ledger,
-        &stores.approvals,
-        &stores.user_questions,
-        &turns,
+        &UiProtocolContractStores::default(),
+        &active_turns_registry(),
+        &session_id,
         None,
-        None,
-        ConnectionUiFeatures::default(),
-        "h".into(),
-        params,
+        vec![],
+        false,
     )
     .await;
-    let result = recv_rpc_json(&mut rx).await;
-    let messages = result["result"]["messages"].as_array().unwrap();
+    let messages = result["messages"].as_array().unwrap();
     let row = |id: &str| {
         messages
             .iter()
@@ -2252,20 +2236,6 @@ async fn bc9_sf1_disconnect_releases_build_cache_slot() {
 // (docs/adr/personal-memory-tiers.md). Pure helpers; the handlers add only
 // the identity → runtime resolution shared with `memory/overview`.
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------
-// Oversized hydrate: shrink low-value fields first, never blank a reply.
-// A long coding session's `session/hydrate` reply is several MiB, spread
-// over hundreds of reasoning / tool-output / reply strings. Truncating
-// largest-first with a leftover budget blanked the biggest fields outright
-// — often the assistant's own replies — with `[oversized field omitted]`.
-// ---------------------------------------------------------------------
-
-// --- server/shutdown: stop a local --solo `octos serve` from a UI client ---
-
-// --- session keep-alive: an open Session must not age out of the runtime
-// cache under a client that is simply reading (see
-// APPUI_SESSION_KEEPALIVE_INTERVAL).
 
 // ── UPCR-2026-036: `octos serve --host-managed` ─────────────────────────────
 

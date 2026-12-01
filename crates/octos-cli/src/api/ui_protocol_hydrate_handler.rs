@@ -47,14 +47,44 @@ async fn handle_session_hydrate(
     // Atomic snapshot of (events ≥ after, head cursor) — closes the
     // codex-flagged gap where reading events and head separately could
     // miss any event committed in between.
-    let (mut replayed, head_cursor) =
-        match ledger.snapshot_with_cursor(&params.session_id, params.after.as_ref()) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                let _ = send_rpc_error(ws, Some(id), error);
-                return;
-            }
-        };
+    let snapshot = if let Some(cursor) = &params.message_cursor {
+        if params.after.is_some() || !params.include.is_empty() {
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::invalid_params("message_cursor requires an unfiltered read"),
+            );
+            return;
+        }
+        if cursor.snapshot.stream != ledger.storage_session_id(&params.session_id).0 {
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::cursor_invalid("Message cursor belongs to another session or workspace"),
+            );
+            return;
+        }
+        // Body-only pages retain the original resume point and need no event replay.
+        ledger
+            .replay_after_with_head(&params.session_id, None)
+            .and_then(|(events, head)| {
+                if cursor.snapshot.seq > head {
+                    return Err(RpcError::cursor_invalid(
+                        "Message cursor is ahead of the session",
+                    ));
+                }
+                Ok((events, cursor.snapshot.clone()))
+            })
+    } else {
+        ledger.snapshot_with_cursor(&params.session_id, params.after.as_ref())
+    };
+    let (mut replayed, head_cursor) = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let _ = send_rpc_error(ws, Some(id), error);
+            return;
+        }
+    };
     replayed.retain(|event| {
         replayed_event_visible_to_connection(event, ws.connection_id, approvals, questions)
     });
@@ -101,6 +131,17 @@ async fn handle_session_hydrate(
                 Some(id),
                 RpcError::unknown_session(params.session_id.0.clone()),
             );
+            return;
+        }
+        if let Some(cursor) = params.message_cursor {
+            let session = sessions_guard.get_or_create(&params.session_id).await;
+            let chunk = hydrate_message_chunk(&session.messages, cursor);
+            drop(sessions_guard);
+            let response = chunk.and_then(|chunk| {
+                let result = json!({"session_id":params.session_id, "cursor":head_cursor, "message_chunk":chunk});
+                bounded_hydrate_json(&RpcResponse::success(&id, result))?.ok_or_else(hydrate_budget_error)
+            });
+            deliver_hydrate_frame(ws, id, response);
             return;
         }
     }
@@ -596,6 +637,7 @@ async fn handle_session_hydrate(
         });
 
     let result = SessionHydrateResult {
+        message_chunk: None,
         file_mutations,
         session_id: params.session_id,
         cursor: head_cursor,
@@ -612,5 +654,5 @@ async fn handle_session_hydrate(
         projection_thread_sequences,
         work_mode,
     };
-    send_hydrate_result(ws, id, result);
+    send_hydrate_result(ws, id, result).await;
 }

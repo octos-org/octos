@@ -1277,6 +1277,21 @@ Minimum params:
 - `session_id`
 - optional `include`
 - optional `after`
+- optional `message_cursor` returned by Core for a bounded body read (UPCR-2026-R69DCBC9B)
+
+On frame overflow the latest selected turn is returned as complete message rows.
+Older whole rows may be omitted. The existing message omission marker carries
+a `message_cursor` for the missing range. If the latest turn itself cannot fit,
+error `-32005` has `data.kind = "hydrate_message_content_required"`,
+`truncated: true`, `method: "session/hydrate"` and a `message_cursor` for that turn.
+
+To read those bodies, send `{session_id, message_cursor}` with no filters.
+Each result has `session_id`, the original ledger `cursor`, and `message_chunk`
+with row `seq`, UTF-8 byte `offset`, `persisted_at`, `role`, optional `thread_id`
+and `tool_call_id`, exact `content` (up to 64 KiB), and `next`. Follow `next`
+until null. Treat the cursor as opaque and verify the returned typed chunk.
+A changed transcript range returns `stale_message_cursor`; restart hydration.
+Chunk reads do not advance live replay or reconstruct other hydrate sections.
 
 Optional result fields from the M16 `context.lifecycle.v1` contract:
 
@@ -1341,15 +1356,15 @@ and budget exhaustion fail the whole hydrate RPC, with no partial result.
 Retained-reference scans are limited to 32 files / 64 MiB read and 8 MiB selected
 reference JSON; mutations are limited to 1,024 notices / 256 KiB serialized JSON.
 Identity and mutation references share one scan on the blocking pool. Conversation
-records retain the existing preview truncation behavior, with the actual JSON-encoded
-mutation snapshot reserved in the complete 1 MiB response envelope. Mutations are
+previews omit whole records and may withdraw canonical replay together with its
+checkpoints. The complete response, including mutations, fits the 1 MiB limit. Mutations are
 never truncated; if the combined result still cannot fit, the whole RPC fails. `INTERNAL_ERROR` includes
 `data.kind = "hydrate_references_unavailable"`, `reason`, `limit`, and `retryable`
 as specified in UPCR-2026-069. Clients should retain their prior view and surface
 the error, but this server behavior does not establish that clients implement
 error-state preservation. A limit failure does not promise success on identical
 retry; the mutation count and byte limits alone do not guarantee frame fit.
-No pagination or retention change is introduced. Lazy recovery repairs only the
+Mutation references remain unpaginated. Lazy recovery repairs only the
 latest unterminated tail. Malformed records remain errors, and a confirmed
 malformed-history latch cannot be bypassed by same-process tail repair. Read-only
 I/O failures, including directory/index and dangling-log errors, are explicitly

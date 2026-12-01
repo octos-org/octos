@@ -31309,6 +31309,7 @@ async fn handle_session_rollback(
         .collect::<Vec<_>>();
 
     let thread = SessionHydrateResult {
+        message_chunk: None,
         file_mutations: None,
         session_id: params.session_id.clone(),
         cursor: head_cursor,
@@ -46692,10 +46693,9 @@ fn frame_text_within_cap(text: String) -> Option<String> {
 /// NO session/owner scoping (that whole class of complexity is intentionally
 /// avoided — it is the entire point of this approach).
 ///
-/// Because EVERY outbound frame flows through [`frame_for`], this covers
-/// every oversized frame type: `assistant_persisted` / `message_delta`
-/// notifications, `tool_end` errors, the retired persisted-message /
-/// `ToolCompleted` notifications, and `session/hydrate` RPC results.
+/// This is the generic preview used by [`frame_for`], including message and
+/// tool notifications. Session hydration uses [`hydrate_frame`] to preserve
+/// complete transcript rows and authoritative snapshot fields.
 ///
 /// Algorithm (serialized frame `> MAX_TEXT_FRAME_BYTES`):
 ///   1. Parse the frame JSON. Parse failure -> return the original unchanged;
