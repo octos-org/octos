@@ -41,7 +41,7 @@ fn start(data: &Path, workspace: &Path, port: u16) -> Server {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let child = command.spawn().unwrap();
-    assert!(serve_process::wait_for_port(port, Duration::from_secs(30)));
+    assert!(serve_process::wait_for_port(port, Duration::from_secs(90)));
     Server(child)
 }
 

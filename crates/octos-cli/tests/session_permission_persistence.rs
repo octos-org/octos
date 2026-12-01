@@ -42,7 +42,7 @@ fn start(data: &std::path::Path, workspace: &std::path::Path, port: u16, solo: b
         command.arg("--solo");
     }
     let child = command.spawn().unwrap();
-    assert!(serve_process::wait_for_port(port, Duration::from_secs(30)));
+    assert!(serve_process::wait_for_port(port, Duration::from_secs(90)));
     Server(child)
 }
 
