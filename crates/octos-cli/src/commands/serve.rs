@@ -2039,6 +2039,7 @@ impl ServeCommand {
             profile_skill_mutation_locks: Arc::new(crate::api::ProfileSkillMutationLocks::new()),
             sessions,
             broadcaster,
+            im_status: crate::api::ui_protocol_transport::im_status::ImStatusRegistry::default(),
             started_at: chrono::Utc::now(),
             auth_token,
             admin_token_store: Arc::new(crate::admin_token_store::AdminTokenStore::new(&data_dir)),
