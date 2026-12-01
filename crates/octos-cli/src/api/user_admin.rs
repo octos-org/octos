@@ -102,6 +102,16 @@ pub async fn update_user(
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<Json<User>, StatusCode> {
     if !matches!(identity, AuthIdentity::Admin) {
+        // T-0937: refused role changes are audited too — the actor who
+        // tried stays attributable.
+        let _ = super::admin_audit::record_admin_action(
+            &state,
+            Some(&identity),
+            "user.role.update",
+            id.clone(),
+            None,
+            Some(serde_json::json!({ "refused": true, "reason": "not_admin" })),
+        );
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -121,6 +131,16 @@ pub async fn update_user(
     user.role = req.role;
     us.save(&user)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // T-0937: role changes are high-risk — audit with before/after roles.
+    super::admin_audit::record_admin_action(
+        &state,
+        Some(&identity),
+        "user.role.update",
+        id.clone(),
+        Some(serde_json::json!({ "role": old_role })),
+        Some(serde_json::json!({ "role": user.role })),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     tracing::info!(
         user_id = %id,
         old_role = ?old_role,
@@ -440,4 +460,61 @@ async fn delete_profile_record(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::admin_audit::audit_support::{audit_test_state as state, audited_rows};
+    use super::*;
+    use crate::user_store::UserRole;
+
+    /// T-0937: role changes audit before/after; a non-admin attempt is
+    /// audited as refused with the acting user attached.
+    #[tokio::test]
+    async fn role_update_audits_change_and_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = state(temp.path());
+        let us = state.user_store.as_ref().unwrap();
+        us.save(&crate::user_store::User {
+            id: "alice".into(),
+            email: "alice@x.io".into(),
+            name: "Alice".into(),
+            role: UserRole::User,
+            created_at: chrono::Utc::now(),
+            last_login_at: None,
+        })
+        .unwrap();
+        let call = |identity, role| {
+            update_user(
+                State(state.clone()),
+                axum::Extension(identity),
+                Path("alice".into()),
+                Json(UpdateUserRequest { role }),
+            )
+        };
+        let _applied = call(AuthIdentity::Admin, UserRole::Admin).await.unwrap();
+        let refused = call(
+            AuthIdentity::User {
+                id: "mallory".into(),
+                role: UserRole::User,
+            },
+            UserRole::User,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused, StatusCode::FORBIDDEN);
+
+        // Newest first: the refused attempt, then the applied change.
+        let mut rows = audited_rows(&state);
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("action");
+        }
+        assert_eq!(
+            serde_json::Value::Array(rows),
+            serde_json::json!([
+                {"actor": "user:mallory:user", "before": null, "after": {"refused": true, "reason": "not_admin"}},
+                {"actor": "admin-token", "before": {"role": "user"}, "after": {"role": "admin"}},
+            ])
+        );
+    }
 }
