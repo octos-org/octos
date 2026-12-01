@@ -1783,8 +1783,9 @@ async fn host_scope_denies_an_already_loaded_foreign_profile() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         return;
     }
@@ -1813,12 +1814,10 @@ async fn host_scope_denies_an_already_loaded_foreign_profile() {
         );
     };
     let queue = InProcessAgentOrchestrator::default();
-    let invalid_root = tempfile::NamedTempFile::new().unwrap();
-    assert!(
-        queue
-            .configure_supervisor_store(invalid_root.path())
-            .is_err()
-    );
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(store.path().join("supervisor-snapshot.json"), b"{").unwrap();
+    let error = queue.configure_supervisor_store(store.path()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     check_timer(queue);
     crate::runtime::host_scope::enable("allowed").unwrap();
     check_timer(InProcessAgentOrchestrator::default());
