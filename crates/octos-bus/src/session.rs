@@ -3305,6 +3305,7 @@ impl SessionManager {
                 && let Err(error) = delivery::record(
                     &lifecycle,
                     &SessionKey(key_str),
+                    &root,
                     workspace,
                     &message,
                     next_seq,

@@ -169,6 +169,7 @@ fn editable_delivery_media(
     let Ok(binding) = chat else { return false };
     let hidden = crate::runtime::chat_workspace::hidden_from(profile_dir, session);
     let uploads = octos_core::file_handle::temp_upload_root();
+    let retained = octos_bus::session_artifacts::session_artifact_dir(profile_dir, session);
     !media.is_empty()
         && media.iter().all(|reference| {
             let path = Path::new(reference);
@@ -178,6 +179,7 @@ fn editable_delivery_media(
                     .iter()
                     .any(|supported| ext.eq_ignore_ascii_case(supported))
             }) && !path.starts_with(&uploads)
+                && !path.starts_with(&retained)
                 && !hidden.iter().any(|root| path.starts_with(root))
                 && match binding {
                     Some(chat) => path.starts_with(&chat.root),

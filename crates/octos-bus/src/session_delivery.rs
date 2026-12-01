@@ -25,8 +25,7 @@ impl From<&std::fs::Metadata> for DeliveryIdentity {
     }
 }
 
-/// Pinned before the per-turn delivery consumer starts. All lookups are
-/// descriptor-relative, including the initial walk of the absolute root.
+/// All lookups are descriptor-relative, including the initial walk of the absolute root.
 pub struct DeliveryWorkspace {
     root: PathBuf,
     directory: std::fs::File,
@@ -99,12 +98,6 @@ impl DeliveryWorkspace {
         let Ok(relative) = Path::new(reference).strip_prefix(&self.root) else {
             return Ok(None);
         };
-        if relative
-            .components()
-            .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
-        {
-            return Ok(None);
-        }
         let original = self.open_file(relative)?;
         let root = self.directory.metadata()?;
         let file = original.metadata()?;
@@ -223,12 +216,17 @@ fn receipt_path(dir: &Path, reference: &str) -> PathBuf {
 pub(super) fn record(
     guard: &lifecycle::Guard,
     key: &SessionKey,
+    data_dir: &Path,
     binding: DeliveryWorkspaceHandle,
     message: &Message,
     seq: usize,
 ) -> Result<()> {
     use std::io::Write;
     let (root, stamp) = binding;
+    if data_dir.canonicalize()?.starts_with(&root) {
+        // A checkout-local session store is writable by its own workspace tools.
+        return Ok(());
+    }
     let workspace = DeliveryWorkspace::open(&root)?;
     let dir = guard.delivery_dir();
     for reference in &message.media {
@@ -269,35 +267,62 @@ pub(super) fn record(
     Ok(())
 }
 
-/// The lookup must match the currently committed row, including after a
-/// rewind or reuse of a reference. Callers resolve the owning session first.
-pub fn committed_origin(
-    data_dir: &Path,
-    key: &SessionKey,
-    reference: &str,
-    seq: usize,
-    row: &Message,
-) -> Result<Option<WorkspaceDelivery>> {
-    if row.role != MessageRole::Assistant
-        || row.source.is_some()
-        || !row.media.iter().any(|media| media == reference)
-    {
-        return Ok(None);
+impl SessionManager {
+    /// Resolve a delivery in the current, rollback-aware transcript. The caller
+    /// supplies the authorized workspace, never a row or a source path.
+    pub async fn committed_delivery(
+        &self,
+        key: &SessionKey,
+        workspace: &DeliveryWorkspace,
+        reference: &str,
+    ) -> Result<Option<WorkspaceDelivery>> {
+        let data_dir = self.data_dir();
+        let root = workspace.root.clone();
+        let reference = reference.to_owned();
+        let lookup_key = key.clone();
+        let Some((_guard, receipt)) = tokio::task::spawn_blocking(move || -> Result<_> {
+            if data_dir.canonicalize()?.starts_with(&root) {
+                return Ok(None);
+            }
+            let guard = lifecycle::Guard::acquire(&data_dir, &lookup_key)?;
+            let bytes = match std::fs::read(receipt_path(&guard.delivery_dir(), &reference)) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            let receipt: Receipt = serde_json::from_slice(&bytes)?;
+            Ok((guard.is_live_delivery(receipt.generation)
+                && receipt.session == lookup_key
+                && receipt.reference == reference
+                && receipt.origin.workspace == root)
+                .then_some((guard, receipt)))
+        })
+        .await??
+        else {
+            return Ok(None);
+        };
+        let Some(mut session) = self.load(key).await else {
+            return Ok(None);
+        };
+        if receipt.seq < session.base_seq {
+            let Some(full) = self.load_full(key).await else {
+                return Ok(None);
+            };
+            session = full;
+        }
+        let row = receipt
+            .seq
+            .checked_sub(session.base_seq)
+            .and_then(|index| session.messages.get(index));
+        Ok(row
+            .is_some_and(|row| {
+                row.role == MessageRole::Assistant
+                    && row.source.is_none()
+                    && row.timestamp == receipt.timestamp
+                    && row.media.contains(&receipt.reference)
+            })
+            .then_some(receipt.origin))
     }
-    let guard = lifecycle::Guard::acquire(data_dir, key)?;
-    let path = receipt_path(&guard.delivery_dir(), reference);
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    let receipt: Receipt = serde_json::from_slice(&bytes)?;
-    Ok((guard.is_live_delivery(receipt.generation)
-        && receipt.session == *key
-        && receipt.reference == reference
-        && receipt.seq == seq
-        && receipt.timestamp == row.timestamp)
-        .then_some(receipt.origin))
 }
 
 #[cfg(test)]
@@ -321,17 +346,17 @@ mod tests {
             &root.metadata().unwrap(),
             &path.metadata().unwrap(),
         );
-        let seq = manager
+        manager
             .add_workspace_delivery(&key, row.clone(), root.clone(), stamp)
             .await
             .unwrap();
         drop(manager);
         let mut reopened = SessionManager::open(state.path()).unwrap();
-        let committed = &reopened.load(&key).await.unwrap().messages[seq];
-        let lookup = |session: &SessionKey, row: &Message| {
-            committed_origin(state.path(), session, reference, seq, row).unwrap()
-        };
-        let origin = lookup(&key, committed).unwrap();
+        let origin = reopened
+            .committed_delivery(&key, &workspace, reference)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(origin.relative, Path::new("notes.md"));
         let snapshot = || origin.snapshot(&workspace, &key, reference, 256);
         let first = snapshot().unwrap();
@@ -341,11 +366,22 @@ mod tests {
         std::fs::rename(&path, root.join("previous")).unwrap();
         std::fs::write(&path, b"changed notes").unwrap();
         assert!(snapshot().is_err());
-        assert!(lookup(&SessionKey("p:api:other".into()), committed).is_none());
-        let mut appended = committed.clone();
-        appended.source = Some("import".into());
-        assert!(lookup(&key, &appended).is_none());
+        let other = SessionKey("p:api:other".into());
+        reopened.add_message_with_seq(&other, row).await.unwrap();
+        assert!(
+            reopened
+                .committed_delivery(&other, &workspace, reference)
+                .await
+                .unwrap()
+                .is_none()
+        );
         reopened.clear_existing(&key).await.unwrap();
-        assert!(lookup(&key, committed).is_none());
+        assert!(
+            reopened
+                .committed_delivery(&key, &workspace, reference)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
