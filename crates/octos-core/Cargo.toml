@@ -22,4 +22,3 @@ test-tracing = ["dep:tracing-subscriber"]
 
 [lints]
 workspace = true
-

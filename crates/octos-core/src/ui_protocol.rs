@@ -410,6 +410,51 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
 ];
 
+/// The features an `octos serve --stdio` connection has without negotiating.
+///
+/// A host that moves a native client from the stdio pipe to the WebSocket of
+/// `octos serve --host-managed` sends exactly these in `X-Octos-Ui-Features`
+/// to keep that client's contract. `voice.asr_admission.v1`,
+/// `skill.actions.v1` and `skill.action_jobs.v1` are server-local AppUI
+/// features without an entry in [`UI_PROTOCOL_KNOWN_FEATURES`]. octos-cli
+/// tests that this list and its stdio defaults stay equal.
+pub const UI_PROTOCOL_STDIO_DEFAULT_FEATURES: &[&str] = &[
+    UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
+    UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1,
+    UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
+    UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1,
+    UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1,
+    UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
+    UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1,
+    UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1,
+    UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1,
+    UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
+    UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1,
+    UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1,
+    "voice.asr_admission.v1",
+    UI_PROTOCOL_FEATURE_PLAN_TODOS_V1,
+    UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1,
+    UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
+    UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
+    UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
+    UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
+    UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1,
+    UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1,
+    UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
+    UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
+    UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
+    UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
+    UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
+    UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
+    UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1,
+    UI_PROTOCOL_FEATURE_REVIEW_START_V1,
+    UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
+    UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
+    "skill.actions.v1",
+    "skill.action_jobs.v1",
+    UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1,
+];
+
 /// Returns the feature flag that gates `method` per spec § 7 capability
 /// negotiation, or `None` if the method is unconditionally available.
 ///
@@ -575,6 +620,14 @@ pub fn tool_approval_risk(tool_name: &str) -> String {
 fn tool_approval_risk_registry() -> &'static RwLock<HashMap<String, String>> {
     static REGISTRY: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[doc(hidden)]
+pub fn clear_tool_approval_risks_for_test() {
+    tool_approval_risk_registry()
+        .write()
+        .expect("tool approval risk registry poisoned")
+        .clear();
 }
 
 /// JSON-RPC and Octos-application error codes (spec §10 "Error Model").
@@ -929,6 +982,32 @@ impl RpcError {
         }))
     }
 
+    /// Spec §10 `unknown_approval`.
+    pub fn unknown_approval_id(approval_id: &ApprovalId) -> Self {
+        let approval_id_str = approval_id.0.to_string();
+        Self::new(
+            rpc_error_codes::UNKNOWN_APPROVAL_ID,
+            format!("unknown approval id: {approval_id_str}"),
+        )
+        .with_data(serde_json::json!({
+            "kind": "unknown_approval",
+            "approval_id": approval_id_str,
+        }))
+    }
+
+    /// Spec §10 `unknown_preview`.
+    pub fn unknown_preview_id(preview_id: &PreviewId) -> Self {
+        let preview_id_str = preview_id.0.to_string();
+        Self::new(
+            rpc_error_codes::UNKNOWN_PREVIEW_ID,
+            format!("unknown preview id: {preview_id_str}"),
+        )
+        .with_data(serde_json::json!({
+            "kind": "unknown_preview",
+            "preview_id": preview_id_str,
+        }))
+    }
+
     /// Spec §10 `unknown_task`.
     pub fn unknown_task_id(task_id: &TaskId) -> Self {
         let task_id_str = task_id.to_string();
@@ -990,6 +1069,17 @@ impl RpcError {
         let data = self.data.as_ref()?;
         let recorded = data.get("recorded_decision")?.clone();
         serde_json::from_value(recorded).ok()
+    }
+
+    /// Spec §10 capability-mismatch error. Carries a typed
+    /// `UnsupportedCapabilityReport` in `data` for uniform client handling.
+    pub fn unsupported_capability(method: impl Into<String>, reason: impl Into<String>) -> Self {
+        let report = UnsupportedCapabilityReport::method(method, reason);
+        Self::new(
+            rpc_error_codes::UNSUPPORTED_CAPABILITY,
+            format!("unsupported capability: {}", report.method),
+        )
+        .with_data(report.to_error_data())
     }
 
     /// Spec §10 `runtime_unavailable` / `runtime_not_ready`.
@@ -1080,6 +1170,10 @@ impl RpcErrorResponse {
         }
     }
 
+    pub fn for_request<T>(request: &RpcRequest<T>, error: RpcError) -> Self {
+        Self::new(Some(request.id.clone()), error)
+    }
+
     pub fn is_jsonrpc_v2(&self) -> bool {
         self.jsonrpc == JSON_RPC_VERSION
     }
@@ -1101,6 +1195,17 @@ where
 {
     serde_json::from_value(params)
         .map_err(|err| RpcError::invalid_params(format!("invalid params for {method}: {err}")))
+}
+
+fn decode_result<T>(method: &str, result: Value) -> Result<T, RpcError>
+where
+    T: DeserializeOwned,
+{
+    // Spec §10: `INVALID_PARAMS` (-32602) is the JSON-RPC code for malformed
+    // *params*. A malformed *result* is a server-side schema violation and
+    // gets `MALFORMED_RESULT` (-32150) so clients can distinguish the two.
+    serde_json::from_value(result)
+        .map_err(|err| RpcError::malformed_result(format!("invalid result for {method}: {err}")))
 }
 
 pub mod methods {
@@ -1791,6 +1896,12 @@ impl UiProtocolVersion {
             jsonrpc: JSON_RPC_VERSION.to_owned(),
         }
     }
+
+    pub fn is_supported_by_current_runtime(&self) -> bool {
+        self.protocol == UI_PROTOCOL_V1
+            && self.schema_version <= UI_PROTOCOL_SCHEMA_VERSION
+            && self.jsonrpc == JSON_RPC_VERSION
+    }
 }
 
 /// Capability payload suitable for a client/server handshake.
@@ -2019,7 +2130,12 @@ pub enum ProtocolCompat {
     SchemaIncompatible { server: u32, client: u32 },
 }
 
-impl ProtocolCompat {}
+impl ProtocolCompat {
+    /// Whether the comparison found no problems at all.
+    pub fn is_compatible(&self) -> bool {
+        matches!(self, ProtocolCompat::Compatible)
+    }
+}
 
 /// Pure protocol-compatibility comparator (no new deps; reasons only over the
 /// existing protocol consts + the advertised capability payload).
@@ -3850,9 +3966,22 @@ pub struct CatalogBootstrapResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartHomeStatusGetParams {}
 
+/// Result for `smart_home/status.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartHomeStatusGetResult {
+    pub configured: bool,
+}
+
 /// Params for `smart_home/device.list`. Empty request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartHomeDeviceListParams {}
+
+/// Result for `smart_home/device.list`. `devices` is the bridge's
+/// `DeviceListResponse` JSON body, forwarded byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmartHomeDeviceListResult {
+    pub devices: Value,
+}
 
 /// Params for `smart_home/device.command`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3863,6 +3992,11 @@ pub struct SmartHomeDeviceCommandParams {
     pub params: Value,
 }
 
+/// Result for `smart_home/device.command`. Empty on success — bridge/request
+/// failures surface as a JSON-RPC error response instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartHomeDeviceCommandResult {}
+
 /// Params for `smart_home/camera.stream_start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartHomeCameraStreamStartParams {
@@ -3871,11 +4005,22 @@ pub struct SmartHomeCameraStreamStartParams {
     pub quality: Option<u32>,
 }
 
+/// Result for `smart_home/camera.stream_start`. `stream` is the bridge's
+/// `CameraStreamInfo` JSON body, forwarded byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmartHomeCameraStreamStartResult {
+    pub stream: Value,
+}
+
 /// Params for `smart_home/camera.stream_stop`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartHomeCameraStreamStopParams {
     pub device_id: String,
 }
+
+/// Result for `smart_home/camera.stream_stop`. Empty on success.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartHomeCameraStreamStopResult {}
 
 /// Params for `launch/resolve` — the pre-session launch probe. Given the
 /// project `cwd` and the optionally requested profile, the server decides
@@ -3932,6 +4077,15 @@ pub struct SessionSnapshotParams {
     pub topic: Option<String>,
 }
 
+/// Result for `session/snapshot`. Each field is the JSON body the
+/// corresponding REST endpoint returns today (status / files / tasks).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSnapshotResult {
+    pub status: Value,
+    pub files: Value,
+    pub tasks: Value,
+}
+
 /// Params for `session/messages_page` — paginated history fetch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMessagesPageParams {
@@ -3956,12 +4110,32 @@ pub const SESSION_MESSAGES_PAGE_MAX_LIMIT: usize = 500;
 /// existing REST handler's `.min(10_000)` clamp.
 pub const SESSION_MESSAGES_PAGE_MAX_OFFSET: usize = 10_000;
 
+/// Result for `session/messages_page`. `messages` mirrors the REST shape
+/// (`Vec<MessageInfo>`). `has_more` / `next_offset` are set by the
+/// dispatcher based on `messages.len() == limit`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMessagesPageResult {
+    pub messages: Value,
+    pub has_more: bool,
+    pub next_offset: usize,
+}
+
 /// Params for `session/status.get` — status-pill poller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStatusGetParams {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
+}
+
+/// Result for `session/status.get`. Mirrors the JSON body of
+/// `GET /api/sessions/{id}/status` (`{ active, has_deferred_files,
+/// has_bg_tasks }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionStatusGetResult {
+    pub status: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_state: Option<UiContextState>,
 }
 
 /// Params for `session/files.list`. UPCR-2026-RDA916EB5: the optional tree
@@ -3985,6 +4159,16 @@ pub struct SessionFilesListParams {
     /// workspace-relative path of that page).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+}
+
+/// Result for `session/files.list`. `files` matches
+/// `Vec<SessionFileInfo>` as emitted by `GET /api/sessions/{id}/files`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionFilesListResult {
+    pub files: Value,
+    /// Present when more entries follow this page (UPCR-2026-RDA916EB5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Params for `session/files/read`.
@@ -4072,15 +4256,41 @@ pub struct SessionTasksListParams {
     pub topic: Option<String>,
 }
 
+/// Result for `session/tasks.list`. `tasks` matches the JSON body of
+/// `GET /api/sessions/{id}/tasks` (a `BackgroundTaskInfo` array proxied
+/// from the gateway; empty in standalone mode).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionTasksListResult {
+    pub tasks: Value,
+}
+
 /// Params for `session/workspace.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionWorkspaceGetParams {
     pub session_id: String,
 }
 
+/// Result for `session/workspace.get`. `contracts` matches
+/// `Vec<WorkspaceContractStatus>` as emitted by
+/// `GET /api/sessions/{id}/workspace-contract`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionWorkspaceGetResult {
+    pub contracts: Value,
+}
+
 /// Params for `session/title.set`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTitleSetParams {
+    pub session_id: String,
+    pub title: String,
+}
+
+/// Result for `session/title.set`. Echoes the resolved `session_id` and
+/// title so the SPA can roundtrip the rename in a single response (the
+/// REST `PATCH /api/sessions/{id}/title` returned `204 No Content`; the
+/// WS shape lifts the title into the response body for echo-correctness).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTitleSetResult {
     pub session_id: String,
     pub title: String,
 }
@@ -4096,9 +4306,23 @@ pub struct SessionDeleteParams {
     pub session_id: String,
 }
 
+/// Result for `session/delete`. Empty (the REST `DELETE` returns
+/// `204 No Content`; on WS we send an empty object for consistency with
+/// other void RPCs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDeleteResult {}
+
 /// Params for `system/status.get`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemStatusGetParams {}
+
+/// Result for `system/status.get`. `status` is the JSON body of the
+/// existing `GET /api/status` handler (`StatusResponse` —
+/// `crates/octos-cli/src/api/handlers.rs:2592`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SystemStatusGetResult {
+    pub status: Value,
+}
 
 /// Params for `im/status/get` (UPCR-2026-R0181A057). Empty: the caller's own
 /// scope. `scope: "global"` asks for the whole serve and requires admin.
@@ -4106,6 +4330,16 @@ pub struct SystemStatusGetParams {}
 pub struct ImStatusGetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+}
+
+/// Result for `im/status/get`: the redacted point-in-time snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImStatusGetResult {
+    pub observed_at: DateTime<Utc>,
+    /// Display-safe config location (basename or `~` form), `null` when
+    /// the server recorded none.
+    pub config_display_path: Option<String>,
+    pub bots: Vec<ImBotStatus>,
 }
 
 /// One bot's redacted status. Unknowns are `null`, never stand-ins.
@@ -4157,10 +4391,26 @@ pub struct ContentListParams {
     pub filters: Value,
 }
 
+/// Result for `content/list`. Mirrors the JSON body of
+/// `GET /api/my/content` (`{ entries: ContentEntry[], total: number }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentListResult {
+    pub entries: Value,
+    pub total: usize,
+}
+
 /// Params for `content/delete`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentDeleteParams {
     pub id: String,
+}
+
+/// Result for `content/delete`. `deleted` is `true` when the row was
+/// removed, `false` when the id was not in the catalog (the REST handler
+/// returns the same boolean inside its `ActionResponse.ok`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentDeleteResult {
+    pub deleted: bool,
 }
 
 /// Params for `content/bulk_delete`. The `ids` vector is capped at
@@ -4181,6 +4431,14 @@ pub struct ContentBulkDeleteParams {
 /// coarser secondary check.
 pub const CONTENT_BULK_DELETE_MAX_IDS: usize = 256;
 
+/// Result for `content/bulk_delete`. `deleted` is the number of catalog
+/// rows successfully removed — mirrors the count surfaced by the REST
+/// handler's `ActionResponse.message` ("N item(s) deleted.").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentBulkDeleteResult {
+    pub deleted: usize,
+}
+
 /// Params for `memory/overview`. Optional session selection; the struct exists so
 /// `{}` / `null` params decode uniformly (mirrors
 /// [`SystemStatusGetParams`]; the wire `params` MEMBER must still be
@@ -4190,6 +4448,23 @@ pub struct MemoryOverviewParams {
     /// Resolve memory from this session's authorized profile; omit for the legacy auth profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+}
+
+/// Result for `memory/overview`. `overview` is the JSON body of the
+/// existing `GET /api/my/memory` handler (`MemoryOverviewResponse` —
+/// `crates/octos-cli/src/api/memory_panel.rs`), forwarded whole so the
+/// wire shape and the REST shape cannot drift apart — PLUS RPC-layer
+/// truncation metadata: the panel serves files up to 2 MiB but an RPC
+/// result must fit one ~1 MiB WS text frame, so the dispatcher caps
+/// each document field to a per-field byte budget and records the
+/// truth beside it (`long_term_truncated` + `long_term_total_bytes`,
+/// `today_truncated` + `today_total_bytes`, and per `recent[]` note
+/// `content_truncated` + `content_total_bytes`; always present on the
+/// WS wire). Capped fields are clean UTF-8 prefixes — no in-band
+/// marker is ever spliced into the markdown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryOverviewResult {
+    pub overview: Value,
 }
 
 /// Params for `memory/entity`. `name` is the entity page stem — the
@@ -4202,6 +4477,24 @@ pub struct MemoryEntityParams {
     pub session_id: Option<String>,
 
     pub name: String,
+}
+
+/// Result for `memory/entity`. Mirrors the JSON body of
+/// `GET /api/my/memory/entities/{name}` minus the redundant `ok` flag
+/// (RPC success is carried by the envelope), plus RPC-layer truncation
+/// metadata (the panel serves files up to 2 MiB; an RPC result must
+/// fit one ~1 MiB WS text frame).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntityResult {
+    pub name: String,
+    /// Page markdown. When `content_truncated` is true this is a clean
+    /// UTF-8 PREFIX of the page capped at the RPC-layer byte budget —
+    /// no in-band marker is spliced into it.
+    pub content: String,
+    /// True when `content` was capped to fit the WS frame.
+    pub content_truncated: bool,
+    /// Raw byte length of the FULL page before any RPC-layer cap.
+    pub content_total_bytes: usize,
 }
 
 /// Default `limit` for `memory/search` when the caller omits it.
@@ -4238,6 +4531,15 @@ pub struct MemorySearchParams {
     pub limit: Option<usize>,
 }
 
+/// Result for `memory/search`. Each hit is the JSON of
+/// `octos_memory::Hit` — `{ id, kind, source, title, abstract, score,
+/// timestamp, trust }` — ranked best first. App-sourced hits carry
+/// `trust: "untrusted"`; callers must treat their text as data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemorySearchResult {
+    pub hits: Vec<Value>,
+}
+
 /// Params for `memory/load` — second stage: fetch one record by the
 /// `id` a `memory/search` hit returned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4247,6 +4549,22 @@ pub struct MemoryLoadParams {
     pub session_id: Option<String>,
 
     pub id: String,
+}
+
+/// Result for `memory/load`. `record` is the JSON of
+/// `octos_memory::Record`. For Knowledge records (`id` starts with
+/// `bank:`) `page` carries the bank page markdown, capped at the same
+/// RPC-layer byte budget as `memory/entity` (`page_truncated` reports
+/// the cap; capped text is a clean UTF-8 prefix). For Recall records
+/// `page` is `null` — the app owning the record is the record of
+/// truth for its body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryLoadResult {
+    pub record: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    #[serde(default)]
+    pub page_truncated: bool,
 }
 
 /// Params for `memory/ingest` — write app records into the Recall
@@ -4269,6 +4587,19 @@ pub struct MemoryIngestParams {
     pub vectors: Option<Vec<Option<Vec<f32>>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed: Option<bool>,
+}
+
+/// Result for `memory/ingest` — the `octos_memory::UpsertReport`
+/// counts: how many records were new, changed, or already identical
+/// (by fingerprint), how many vectors were stored, and how many of
+/// those the server embedded itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryIngestResult {
+    pub inserted: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub vectors_stored: usize,
+    pub embedded: usize,
 }
 
 /// Explicit user memory requests are bounded and never silently truncated.
@@ -4513,6 +4844,25 @@ pub struct CronListParams {
     pub session_id: Option<SessionKey>,
 }
 
+/// Result for `cron/list`. Mirrors the JSON body of `GET /api/my/cron`:
+/// `jobs` is the rendered job array, `count` its length, and
+/// `gateway_running` reports whether a spawned gateway child owns
+/// `cron.json` (toggles are refused while it does).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CronListResult {
+    #[serde(default)]
+    pub folder_trigger_supported: bool,
+    pub jobs: Value,
+    pub count: usize,
+    pub gateway_running: bool,
+    /// True when `jobs` was capped (row count or serialized byte budget) so the
+    /// result fits a single WS frame. `count` still reports the true total, so a
+    /// client can surface "showing N of `count`". Defaults to `false` for
+    /// backward compatibility with pre-truncation payloads.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// UPCR-2026-058: one schedule accepted by `cron/create`.
 /// Cron weekday numbers use 0/7=Sunday, 1=Monday, through 6=Saturday;
 /// results render weekday names so legacy stored schedules remain unambiguous.
@@ -4553,11 +4903,21 @@ pub struct CronCreateParams {
     pub timezone: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CronCreateResult {
+    pub job: Value,
+}
+
 /// Params for idempotent `cron/delete`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CronDeleteParams {
     pub session_id: SessionKey,
     pub job_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronDeleteResult {
+    pub deleted: bool,
 }
 
 /// Params for `cron/toggle`.
@@ -4567,6 +4927,15 @@ pub struct CronToggleParams {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionKey>,
+}
+
+/// Result for `cron/toggle`. `job` is the updated job rendered exactly
+/// as a `cron/list` entry. Refusals (spawned gateway owns the store)
+/// surface as an RPC error whose `data.detail` is `"gateway_running"`
+/// with `data.rest_status = 409`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CronToggleResult {
+    pub job: Value,
 }
 
 // ----- Wave4-A `router/*` + `queue/state` -----
@@ -5789,6 +6158,88 @@ impl UiRpcResult {
             Self::UnsupportedCapability(result) => serde_json::to_value(result),
         }
     }
+
+    pub fn into_rpc_response(
+        self,
+        id: impl Into<String>,
+    ) -> Result<RpcResponse<Value>, serde_json::Error> {
+        let result = self.into_result_value()?;
+        Ok(RpcResponse::success(id, result))
+    }
+
+    pub fn from_method_and_result(method: &str, result: Value) -> Result<Self, RpcError> {
+        // A server may answer any command method with an
+        // `UnsupportedCapabilityResult` payload (per spec §3 capability
+        // negotiation). The wire shape — an object with a single
+        // `"unsupported"` key — is unambiguous, so peek at it before
+        // committing to the method-specific decode path.
+        if is_unsupported_capability_result(&result) {
+            let parsed: UnsupportedCapabilityResult = decode_result(method, result)?;
+            return Ok(Self::UnsupportedCapability(parsed));
+        }
+        match method {
+            methods::PROFILE_LOCAL_CREATE => {
+                Ok(Self::ProfileLocalCreate(decode_result(method, result)?))
+            }
+            methods::SESSION_OPEN => Ok(Self::SessionOpen(decode_result(method, result)?)),
+            methods::TURN_START => Ok(Self::TurnStart(decode_result(method, result)?)),
+            methods::TURN_INTERRUPT => Ok(Self::TurnInterrupt(decode_result(method, result)?)),
+            methods::APPROVAL_RESPOND => Ok(Self::ApprovalRespond(decode_result(method, result)?)),
+            methods::APPROVAL_SCOPES_LIST => {
+                Ok(Self::ApprovalScopesList(decode_result(method, result)?))
+            }
+            methods::APPROVAL_SCOPES_REVOKE => {
+                Ok(Self::ApprovalScopesRevoke(decode_result(method, result)?))
+            }
+            methods::PERMISSION_PROFILE_LIST => {
+                Ok(Self::PermissionProfileList(decode_result(method, result)?))
+            }
+            methods::PERMISSION_PROFILE_SET => {
+                Ok(Self::PermissionProfileSet(decode_result(method, result)?))
+            }
+            methods::DIFF_PREVIEW_GET => Ok(Self::DiffPreviewGet(decode_result(method, result)?)),
+            methods::TASK_LIST => Ok(Self::TaskList(decode_result(method, result)?)),
+            methods::TASK_CANCEL => Ok(Self::TaskCancel(decode_result(method, result)?)),
+            methods::TASK_RESTART_FROM_NODE => {
+                Ok(Self::TaskRestartFromNode(decode_result(method, result)?))
+            }
+            methods::TASK_OUTPUT_READ => Ok(Self::TaskOutputRead(decode_result(method, result)?)),
+            methods::TASK_ARTIFACT_LIST => {
+                Ok(Self::TaskArtifactList(decode_result(method, result)?))
+            }
+            methods::TASK_ARTIFACT_READ => {
+                Ok(Self::TaskArtifactRead(decode_result(method, result)?))
+            }
+            methods::SESSION_HYDRATE => Ok(Self::SessionHydrate(decode_result(method, result)?)),
+            methods::SESSION_ROLLBACK => Ok(Self::SessionRollback(decode_result(method, result)?)),
+            methods::SESSION_FORK => Ok(Self::SessionFork(decode_result(method, result)?)),
+            methods::THREAD_GRAPH_GET => Ok(Self::ThreadGraphGet(decode_result(method, result)?)),
+            methods::TURN_STATE_GET => Ok(Self::TurnStateGet(decode_result(method, result)?)),
+            methods::SESSION_BTW => Ok(Self::SessionBtw(decode_result(method, result)?)),
+            methods::SESSION_FILES_READ => {
+                Ok(Self::SessionFilesRead(decode_result(method, result)?))
+            }
+            methods::SESSION_EXECUTION_ENVIRONMENT_READ => Ok(
+                Self::SessionExecutionEnvironmentRead(decode_result(method, result)?),
+            ),
+            _ => Err(RpcError::method_not_found(method)),
+        }
+    }
+}
+
+/// Heuristic gate for `UiRpcResult::UnsupportedCapability` decoding: returns
+/// `true` only when the result looks like `{"unsupported": {...}}`, which is
+/// the unique shape of [`UnsupportedCapabilityResult`].
+fn is_unsupported_capability_result(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.len() != 1 {
+        return false;
+    }
+    obj.get("unsupported")
+        .map(|v| v.is_object())
+        .unwrap_or(false)
 }
 
 pub mod progress_kinds {
@@ -6021,6 +6472,11 @@ impl UiProgressMetadata {
 
     pub fn with_message(mut self, message: impl Into<String>) -> Self {
         self.message = Some(message.into());
+        self
+    }
+
+    pub fn with_iteration(mut self, iteration: u32) -> Self {
+        self.iteration = Some(iteration);
         self
     }
 }

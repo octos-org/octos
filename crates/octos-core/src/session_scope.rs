@@ -514,6 +514,14 @@ impl HiddenFolders {
             .unwrap_or_else(|e| e.into_inner()) = Some(handler);
     }
 
+    /// Remove the missing-folder owner, returning to strict fail-closed.
+    pub fn clear_missing_folder_handler(&self) {
+        *self
+            .missing_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Resolve an existing hidden folder through the registered owner, if any.
     pub fn resolve_existing_folder(&self, folder: &Path, canonical: &Path) -> Result<(), String> {
         let handler = self
@@ -612,6 +620,14 @@ impl ReadOnlyView {
                 .iter()
                 .any(|excluded| canon.starts_with(canonical_root_lossy(excluded)))
     }
+
+    fn contains_lexical(&self, normalised: &Path) -> bool {
+        normalised.starts_with(&self.root)
+            && !self
+                .excluded
+                .iter()
+                .any(|excluded| normalised.starts_with(excluded))
+    }
 }
 
 /// Canonical names of shared zones under `<root>` for the dspfac /
@@ -693,6 +709,22 @@ impl SessionScope {
             pinned_workspace: None,
             hidden: HiddenFolders::default(),
         })
+    }
+
+    /// Convenience constructor that derives shared zones from
+    /// [`DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES`]. Use this for the
+    /// stock dspfac / mofa layout; use [`Self::multi_tenant`] when
+    /// the tenant needs a different set.
+    pub fn multi_tenant_with_default_zones(
+        profile_data_dir: PathBuf,
+        tenant_id: String,
+        session_id: String,
+    ) -> Result<Self, SessionScopeError> {
+        let shared_zones = DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES
+            .iter()
+            .map(|name| profile_data_dir.join(name))
+            .collect();
+        Self::multi_tenant(profile_data_dir, tenant_id, session_id, shared_zones)
     }
 
     /// Construct a multi-tenant scope bound to an EXPLICIT `workspace`
@@ -1038,6 +1070,85 @@ impl SessionScope {
         }
     }
 
+    /// Classify `path` against this scope using pure-lexical rules.
+    /// The single validator that every component must use; bespoke
+    /// equivalents in the codebase should migrate to this and be
+    /// deleted.
+    ///
+    /// `lexical` = collapses `.` components, refuses `..`, does NOT
+    /// resolve symlinks or canonicalise. Callers needing symlink-safe
+    /// checks must additionally use `symlink_metadata().is_file()`
+    /// per the #1189 round-2 codex finding (or a future
+    /// `classify_resolved_path` variant when it lands).
+    ///
+    /// Renamed from `classify_path` per codex round-1: the explicit
+    /// `_lexical_` prefix prevents callers from over-trusting this
+    /// as the filesystem boundary. Sandboxes still apply for defence
+    /// in depth.
+    pub fn classify_lexical_path(&self, path: &Path) -> PathClassification {
+        // Lexical normalisation: collapse `.` components and refuse
+        // any `..` we encounter. Real `..` handling belongs in the
+        // caller's input validator (see #1186); by the time a path
+        // reaches `classify_lexical_path`, callers are expected to
+        // have already refused traversal sequences.
+        let normalised = match lexical_normalise(path) {
+            Some(p) => p,
+            None => return PathClassification::OutOfScope,
+        };
+        if self.hidden.any(|folder| normalised.starts_with(folder)) {
+            return PathClassification::OutOfScope;
+        }
+        // Workspace is most specific — check first.
+        if normalised.starts_with(&self.workspace) {
+            return PathClassification::InWorkspace;
+        }
+        // Per-mode high-trust zones come next. For solo this is
+        // `granted_dirs` (user-approved); for multi-tenant we
+        // intentionally defer `shared_zones` until AFTER
+        // `skill_read_zones` per the PR-A classification order
+        // (workspace > granted_dirs > skill_read_zones > shared_zones).
+        if let ScopeMode::Solo { granted_dirs } = &self.mode {
+            for granted in granted_dirs {
+                if normalised.starts_with(granted) {
+                    return PathClassification::InGrantedDir {
+                        granted_dir: granted.clone(),
+                    };
+                }
+            }
+        }
+        // Read-only plugin skill directories. Consulted AFTER
+        // workspace and granted_dirs so the higher-priority zones
+        // still classify a path inside both (degenerate case where a
+        // skill_dir is nested inside the workspace) as `InWorkspace`,
+        // not `InSkillDir`. Consulted BEFORE shared_zones because
+        // skill dirs are plugin-installed read material, not the
+        // declared cross-session "research/skills" zones; treating
+        // them the same would let plugin paths inherit
+        // `InSharedZone` semantics by accident.
+        for skill_dir in &self.skill_read_zones {
+            if normalised.starts_with(skill_dir) {
+                return PathClassification::InSkillDir {
+                    skill_dir: skill_dir.clone(),
+                };
+            }
+        }
+        if let Some(view) = &self.read_only_view {
+            if view.contains_lexical(&normalised) {
+                return PathClassification::InReadOnlyView {
+                    root: view.root.clone(),
+                };
+            }
+        }
+        if let ScopeMode::MultiTenant { shared_zones, .. } = &self.mode {
+            for zone in shared_zones {
+                if normalised.starts_with(zone) {
+                    return PathClassification::InSharedZone { zone: zone.clone() };
+                }
+            }
+        }
+        PathClassification::OutOfScope
+    }
+
     /// Whether `path`, resolved, lies in a folder this scope hides
     /// ([`Self::with_hidden_folders`]): for a tool that resolves its paths
     /// itself rather than through the scope.
@@ -1220,4 +1331,24 @@ pub fn is_safe_session_id(session_id: &str) -> bool {
     session_id
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'#')
+}
+
+/// Lexically normalise a path: collapse `.` components, refuse any
+/// `..` component. Returns `None` if a `..` is present (caller
+/// should treat as `OutOfScope`).
+///
+/// Intentionally pure-lexical — no symlink resolution, no
+/// filesystem queries.
+fn lexical_normalise(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    Some(out)
 }

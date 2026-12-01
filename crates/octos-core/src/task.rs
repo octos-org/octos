@@ -297,6 +297,11 @@ impl SessionSummary {
             Ok(())
         }
     }
+
+    /// Return true if this decision line is an explicit stale marker.
+    pub fn is_stale_line(line: &str) -> bool {
+        line.trim_start().starts_with(STALE_DECISION_PREFIX)
+    }
 }
 
 /// A single decision recorded in a [`SessionSummary`].

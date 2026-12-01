@@ -455,6 +455,15 @@ impl Message {
         self
     }
 
+    /// Attach a typed [`ClientMessageId`]. Convenience for paths that already
+    /// hold the typed identity (e.g. PR A migrations) so they don't need to
+    /// stringify before calling [`Message::with_client_message_id`].
+    #[must_use]
+    pub fn with_typed_client_message_id(mut self, cmid: ClientMessageId) -> Self {
+        self.client_message_id = Some(cmid.0);
+        self
+    }
+
     /// Attach a typed [`ThreadId`].
     #[must_use]
     pub fn with_thread_id(mut self, thread_id: ThreadId) -> Self {
