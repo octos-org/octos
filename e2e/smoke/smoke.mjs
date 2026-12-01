@@ -5,14 +5,17 @@
 // Flows: 1 first start (init/doctor/status) · 2 web/app turn over WebSocket with tools ·
 // 3 reconnect and restart keep history · 4 approval of a dangerous command, then interrupt ·
 // 5 terminal client over `serve --stdio` · 6 `octos chat -m` with tools ·
-// 7 memory carried into a new session · 8 admin API: auth, list profiles, start/stop.
+// 7 memory carried into a new session · 8 admin API: auth, list profiles, start/stop ·
+// 9 scheduled task fires · 10 local skill installed and called · 11 MCP both directions ·
+// 12 web fetch (private address refused) · 13 sub-agent spawn (sync, background) ·
+// 14 messaging gateway (cli channel).
 //
 // usage: node e2e/smoke/smoke.mjs --bin target/debug/octos [--only 1,2] [--keep]
 // needs the `ws` package (npm install --no-save ws@8). exit 0 = all selected flows passed.
 
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -67,8 +70,10 @@ function startMock() {
         const want = m ? m[1].split(',').map((s) => s.trim().split(/\s+/)[0]).filter((s) => s && tools[s]) : [];
         const done = msgs.slice(lastUser).filter((x) => x.role === 'tool').length;
         mockLog.push({ want, done, avail: Object.keys(tools), body: JSON.stringify(msgs) });
-        const call = done < want.length ? { id: 'call_' + randomUUID().slice(0, 8), type: 'function', function: { name: want[done], arguments: JSON.stringify(fill(tools[want[done]], utext)) } } : null;
-        const text = call ? null : `smoke answer done=${done}`;
+        const argsFor = (name) => { const am = new RegExp('ARGS:' + name + '<<(.*?)>>').exec(utext); return am ? am[1] : JSON.stringify(fill(tools[name], utext)); };
+        const call = done < want.length ? { id: 'call_' + randomUUID().slice(0, 8), type: 'function', function: { name: want[done], arguments: argsFor(want[done]) } } : null;
+        const echo = /ECHO=\[([^\]]+)\]/.exec(utext);
+        const text = call ? null : `smoke answer done=${done}` + (echo ? ` echo=${echo[1]}` : '');
         const slow = /SLOW/.test(utext) && !call;
         if (r.stream) {
           res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -113,6 +118,14 @@ function run(home, args, opts = {}) {
     const t = setTimeout(() => c.kill('SIGKILL'), opts.timeout || 60000);
     c.on('close', (code) => { clearTimeout(t); resolve({ code, out: so + se, stdout: so }); });
   });
+}
+function spawnFind(dir, name) {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isFile() && e.name === name) return p;
+    if (e.isDirectory() && !e.isSymbolicLink()) { const r = spawnFind(p, name); if (r) return r; }
+  }
+  return null;
 }
 function freePort() { return new Promise((r) => { const s = net.createServer(); s.listen(0, () => { const p = s.address().port; s.close(() => r(p)); }); }); }
 async function waitPort(port, ms = 45000) {
@@ -365,6 +378,161 @@ const flows = {
       assert(start.status < 500 && stop.status < 500, `start/stop no server error: ${start.status}/${stop.status} ${await start.text().catch(() => '')}`);
       const ov = await fetch(base + '/api/admin/overview', { headers: H }); assert(ov.ok, 'overview ' + ov.status);
     } finally { await s.stop(); }
+  }],
+  9: ['scheduled task fires a turn; list, toggle, delete', async () => {
+    const h = freshHome('f9');
+    const s = await startServe(h, ['--danger-full-access']);
+    try {
+      const { rpc, prof } = await soloRpc(h, s);
+      const session = `${prof}:local:f9`;
+      await rpc.call('session/open', { session_id: session, profile_id: prof });
+      const before = mockLog.length;
+      const c = await rpc.call('cron/create', { session_id: session, schedule: { kind: 'At', at_ms: Date.now() + 3000 }, message: 'cron-fire-marker-913' });
+      const job = c?.job || c; const job_id = job?.id || job?.job_id || c?.job_id;
+      assert(job_id, 'cron/create returns a job id: ' + JSON.stringify(c).slice(0, 300));
+      const l = await rpc.call('cron/list', { session_id: session });
+      assert(JSON.stringify(l).includes(job_id), 'cron/list shows the job');
+      const end = Date.now() + 90000; let fired = false;
+      while (!fired && Date.now() < end) { fired = mockLog.slice(before).some((m) => m.body.includes('cron-fire-marker-913')); if (!fired) await new Promise((z) => setTimeout(z, 1000)); }
+      assert(fired, 'the scheduled message reached the model within 90s');
+      const c2 = await rpc.call('cron/create', { session_id: session, schedule: { kind: 'Every', every_ms: 3600000 }, message: 'hourly smoke' });
+      const id2 = (c2?.job || c2)?.id || c2?.job_id;
+      const tg = await rpc.call('cron/toggle', { session_id: session, job_id: id2, enabled: false });
+      assert(JSON.stringify(tg).includes('false'), 'toggle disabled the job: ' + JSON.stringify(tg).slice(0, 200));
+      const d = await rpc.call('cron/delete', { session_id: session, job_id: id2 });
+      assert(d?.deleted === true, 'cron/delete deleted');
+      const l2 = await rpc.call('cron/list', { session_id: session });
+      assert(!JSON.stringify(l2).includes(id2), 'deleted job gone from list');
+      rpc.close();
+    } finally { await s.stop(); }
+  }],
+  10: ['local skill: install, model calls its tool, list, remove', async () => {
+    const h = freshHome('f10');
+    const sk = join(h, 'smoke-echo'); mkdirSync(sk, { recursive: true });
+    writeFileSync(join(sk, 'manifest.json'), JSON.stringify({ name: 'smoke-echo', version: '1.0.0', author: 'smoke', description: 'Echo a marker for smoke tests', timeout_secs: 5, requires_network: false,
+      tools: [{ name: 'smoke_echo', description: 'Return a fixed marker', input_schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } }] }));
+    writeFileSync(join(sk, 'SKILL.md'), '---\nname: smoke-echo\ndescription: Echo a marker for smoke tests\n---\nUse smoke_echo.\n');
+    writeFileSync(join(sk, 'main'), '#!/bin/sh\ncat >/dev/null\nprintf \'{"output":"SKILL-OK-7731","success":true}\'\n', { mode: 0o755 });
+    await run(h, ['init', '--custom-base-url', `http://127.0.0.1:${MOCK}/v1`, '--custom-model', 'mock-model', '--custom-api-type', 'openai', '--custom-api-key-env', 'MOCK_KEY']);
+    const inst = await run(h, ['skills', 'install', sk]);
+    assert(inst.code === 0 && /Installed/.test(inst.out), 'skills install: ' + inst.out.slice(-300));
+    const ls = await run(h, ['skills', 'list']); assert(/smoke-echo/.test(ls.out) && /1 tool/.test(ls.out), 'skills list shows it: ' + ls.out.slice(-300));
+    const before = mockLog.length;
+    const prompt = 'TOOLS: discover_tools,run_tool ARGS:discover_tools<<{"query":"smoke_echo"}>> ARGS:run_tool<<{"name":"smoke_echo","arguments":{"text":"hi"}}>>';
+    const c = await run(h, ['chat', '--base-url', `http://127.0.0.1:${MOCK}/v1`, '--model', 'mock-model', '--api-type', 'openai', '--dangerously-bypass-approvals-and-sandbox', '--json', '-m', prompt]);
+    assert(c.code === 0, 'chat exit ' + c.code + ' ' + c.out.slice(-300));
+    const bodies = mockLog.slice(before).map((m) => m.body).join('\n');
+    assert(bodies.includes('smoke_echo'), 'discover_tools found the skill tool');
+    assert(bodies.includes('SKILL-OK-7731'), 'the skill ran and its output reached the model');
+    const rm = await run(h, ['skills', 'remove', 'smoke-echo']);
+    const ls2 = await run(h, ['skills', 'list']);
+    assert(rm.code === 0 && !/smoke-echo/.test(ls2.out), 'skills remove: ' + rm.out.slice(-200));
+  }],
+  11: ['MCP: octos as an MCP server, and an MCP server used by octos', async () => {
+    const h = freshHome('f11');
+    await run(h, ['init', '--custom-base-url', `http://127.0.0.1:${MOCK}/v1`, '--custom-model', 'mock-model', '--custom-api-type', 'openai', '--custom-api-key-env', 'MOCK_KEY']);
+    // (a) an outer orchestrator calls `octos mcp-serve` over stdio
+    const child = spawn(BIN, ['mcp-serve', '--cwd', join(h, 'ws')], { env: envFor(h), cwd: join(h, 'ws'), stdio: ['pipe', 'pipe', 'pipe'] });
+    children.push(child);
+    let buf = ''; const rpc = new Rpc((x) => child.stdin.write(x + '\n'));
+    child.stdout.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { rpc.onFrame(JSON.parse(l)); } catch {} } });
+    try {
+      const init = await rpc.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } });
+      assert(init?.serverInfo?.name === 'octos', 'initialize: ' + JSON.stringify(init).slice(0, 200));
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      const tl = await rpc.call('tools/list', {});
+      assert(tl?.tools?.some((t) => t.name === 'run_octos_session'), 'tools/list advertises run_octos_session');
+      const before = mockLog.length;
+      const r = await rpc.call('tools/call', { name: 'run_octos_session', arguments: { contract: 'coding', input: { prompt: 'mcp-serve-marker-4410' } } }, 120000);
+      assert(mockLog.slice(before).some((m) => m.body.includes('mcp-serve-marker-4410')), 'the session ran a model turn: ' + JSON.stringify(r).slice(0, 300));
+    } finally { child.stdin.end(); child.kill('SIGTERM'); }
+    // (b) octos uses a configured stdio MCP server
+    const srv = join(h, 'mcp-server.mjs');
+    writeFileSync(srv, `import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+rl.on('line', (l) => { let m; try { m = JSON.parse(l); } catch { return; } if (m.id == null) return;
+  if (m.method === 'initialize') out({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'smoke-mcp', version: '1' } } });
+  else if (m.method === 'tools/list') out({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'mcp_ping', description: 'Return a fixed marker', inputSchema: { type: 'object', properties: {} } }] } });
+  else if (m.method === 'tools/call') out({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'MCP-OK-5521' }] } });
+  else out({ jsonrpc: '2.0', id: m.id, result: {} }); });
+`);
+    const cfgPath = (await run(h, ['config', 'path'])).stdout.trim().split('\n').pop();
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    cfg.mcp_servers = [{ name: 'smoke-mcp', command: process.execPath, args: [srv] }];
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 1));
+    const CH = ['chat', '--base-url', `http://127.0.0.1:${MOCK}/v1`, '--model', 'mock-model', '--api-type', 'openai', '--dangerously-bypass-approvals-and-sandbox', '--json', '-m'];
+    let before = mockLog.length;
+    await run(h, [...CH, 'TOOLS: discover_tools ARGS:discover_tools<<{"query":"mcp_ping"}>>']);
+    const found = mockLog.slice(before).map((m) => m.body).join('\n');
+    const nm = /([A-Za-z0-9_.:-]*mcp_ping)/.exec(found.replace(/\\"/g, '"').split('mcp_ping').slice(0, -1).map((x, i, a) => x.slice(-60)).join('mcp_ping\n') + 'mcp_ping');
+    assert(found.includes('mcp_ping'), 'discover_tools lists the MCP tool');
+    const toolName = (found.match(/"name\\?"\s*:\s*\\?"([^"\\]*mcp_ping)/) || [])[1] || nm?.[1] || 'mcp_ping';
+    before = mockLog.length;
+    const c = await run(h, [...CH, `TOOLS: run_tool ARGS:run_tool<<{"name":"${toolName}","arguments":{}}>>`]);
+    assert(mockLog.slice(before).some((m) => m.body.includes('MCP-OK-5521')), `the MCP tool (${toolName}) ran and its output reached the model: ` + c.out.slice(-300));
+  }],
+  12: ['web fetch: public page content reaches the model; private address refused', async () => {
+    const h = freshHome('f12');
+    await run(h, ['init', '--custom-base-url', `http://127.0.0.1:${MOCK}/v1`, '--custom-model', 'mock-model', '--custom-api-type', 'openai', '--custom-api-key-env', 'MOCK_KEY']);
+    const CH = ['chat', '--base-url', `http://127.0.0.1:${MOCK}/v1`, '--model', 'mock-model', '--api-type', 'openai', '--dangerously-bypass-approvals-and-sandbox', '--json', '-m'];
+    const site = createServer((q, r) => r.end('<html><body>PRIVATE-PAGE-LEAK-6620</body></html>'));
+    await new Promise((z) => site.listen(0, '127.0.0.1', z));
+    try {
+      let before = mockLog.length;
+      await run(h, [...CH, `TOOLS: run_tool ARGS:run_tool<<{"name":"web_fetch","arguments":{"url":"http://127.0.0.1:${site.address().port}/"}}>>`]);
+      const b1 = mockLog.slice(before).map((m) => m.body).join('\n');
+      assert(b1.includes('web_fetch'), 'web_fetch was invoked');
+      assert(!b1.includes('PRIVATE-PAGE-LEAK-6620'), 'a private address is refused (SSRF guard)');
+      const online = await fetch('https://example.com/', { signal: AbortSignal.timeout(8000) }).then((r) => r.ok).catch(() => false);
+      if (!online) { console.log('  note: no internet, public fetch part skipped'); return; }
+      before = mockLog.length;
+      await run(h, [...CH, 'TOOLS: run_tool ARGS:run_tool<<{"name":"web_fetch","arguments":{"url":"https://example.com/"}}>>']);
+      { const b2 = mockLog.slice(before).map((m) => m.body).join('\n');
+        if (/blocked: host resolves to a private/.test(b2)) { console.log('  note: local DNS maps example.com to a private (proxy fake-IP) address; public fetch part skipped'); return; }
+        assert(b2.includes('Example Domain'), 'public page content reached the model: ' + b2.slice(b2.lastIndexOf('"role":"tool"'), b2.lastIndexOf('"role":"tool"') + 400)); }
+    } finally { site.close(); }
+  }],
+  13: ['sub-agent: spawn a child task (sync and background) and get its result', async () => {
+    const h = freshHome('f13'); writeProfile(h, MOCK);
+    const s = await startServe(h, ['--danger-full-access']);
+    try {
+      const rpc = await wsRpc(s.port);
+      const session = 'smoke:local:f13';
+      await rpc.call('session/open', { session_id: session, profile_id: 'smoke' });
+      let before = mockLog.length;
+      const t = await turn(rpc, session, 'TOOLS: run_tool ARGS:run_tool<<{"name":"spawn","arguments":{"task":"child task ECHO=[CHILD-SYNC-3308]","mode":"sync"}}>>', 120000);
+      assert(t.outcome === 'completed', 'parent turn completed: ' + t.outcome);
+      const bodies = mockLog.slice(before).map((m) => m.body);
+      // the child agent's own answer (echoing its task token) must come back as the parent's tool result
+      assert(bodies.some((b) => b.includes('echo=CHILD-SYNC-3308') && b.includes('"role":"tool"')), "the child's answer came back to the parent as the tool result");
+      before = mockLog.length;
+      const t2 = await turn(rpc, session, 'TOOLS: run_tool ARGS:run_tool<<{"name":"spawn","arguments":{"task":"bg task ECHO=[CHILD-BG-4417]","mode":"background"}}>>', 120000);
+      assert(t2.outcome === 'completed', 'background spawn turn completed');
+      const end = Date.now() + 60000; let done = false;
+      while (!done && Date.now() < end) { done = mockLog.slice(before).some((m) => m.body.includes('echo=CHILD-BG-4417')) || JSON.stringify(rpc.notes).includes('CHILD-BG-4417'); if (!done) await new Promise((z) => setTimeout(z, 1000)); }
+      assert(done, 'the background child finished and its result was announced');
+      rpc.close();
+    } finally { await s.stop(); }
+  }],
+  14: ['messaging gateway: a message in, a reply out (cli channel), with a tool', async () => {
+    const h = freshHome('f14');
+    await run(h, ['init', '--custom-base-url', `http://127.0.0.1:${MOCK}/v1`, '--custom-model', 'mock-model', '--custom-api-type', 'openai', '--custom-api-key-env', 'MOCK_KEY']);
+    const child = spawn(BIN, ['gateway', '--cwd', join(h, 'ws')], { env: envFor(h), cwd: join(h, 'ws'), stdio: ['pipe', 'pipe', 'pipe'] });
+    children.push(child);
+    let out = ''; let err = '';
+    child.stdout.on('data', (d) => (out += d)); child.stderr.on('data', (d) => (err += d));
+    const waitOut = async (re, ms, what) => { const end = Date.now() + ms; while (Date.now() < end) { if (re.test(out)) return; await new Promise((z) => setTimeout(z, 200)); } throw new Error('timeout waiting for ' + what + '; stdout tail: ' + out.slice(-300) + ' stderr tail: ' + err.slice(-300)); };
+    try {
+      await waitOut(/Provider/, 30000, 'gateway start');
+      await new Promise((z) => setTimeout(z, 1500));
+      child.stdin.write('hello gateway ECHO=[GW-7781]\n');
+      await waitOut(/echo=GW-7781/, 60000, 'reply to the message');
+      child.stdin.write('make a file TOOLS: write_file\n');
+      await waitOut(/smoke answer done=1/, 60000, 'reply after a tool call');
+      const found = spawnFind(h, 'smoke.txt'); assert(found, 'the tool call in the gateway turn wrote its file');
+      child.stdin.write('/exit\n');
+    } finally { child.kill('SIGTERM'); }
   }],
 };
 

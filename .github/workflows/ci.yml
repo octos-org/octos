@@ -132,7 +132,7 @@ jobs:
           fi
 
   smoke:
-    # Eight user flows against the real binary and a local mock model (e2e/smoke/smoke.mjs).
+    # Fourteen user flows against the real binary and a local mock model (e2e/smoke/smoke.mjs).
     name: smoke (user flows)
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 30
