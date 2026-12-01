@@ -32,10 +32,6 @@ fn generic_interrupt_fixture() -> GenericInterruptFixture {
     // A later turn restores a read-only projection of the still-live task.
     let replica = Arc::new(octos_agent::TaskSupervisor::new());
     replica.enable_persistence(&ledger).unwrap();
-    assert_eq!(
-        replica.get_task(&task_id).unwrap().status,
-        octos_agent::TaskStatus::Running
-    );
     let store = crate::session_actor::SessionTaskQueryStore::default();
     store.register(&session_id, &owner, dir.path());
     store.register(&session_id, &replica, dir.path());
@@ -51,89 +47,95 @@ fn generic_interrupt_fixture() -> GenericInterruptFixture {
 }
 
 #[tokio::test]
-async fn generic_interrupt_routes_to_owner_and_terminates_real_producer() {
-    let fixture = generic_interrupt_fixture();
-    let owner_token = fixture.owner.cancel_token(&fixture.task_id);
-    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
-    let producer_owner = Arc::clone(&fixture.owner);
-    let producer_task_id = fixture.task_id.clone();
-    let producer = tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            _ = owner_token.cancelled() => "interrupted",
-            _ = finish_rx => {
-                producer_owner.mark_completed(&producer_task_id, Vec::new());
-                "completed"
+async fn generic_interrupt_preserves_the_execution_owners_terminal_state() {
+    use octos_agent::TaskStatus::{Cancelled, Completed, Running};
+    for terminal in [Cancelled, Completed] {
+        let fixture = generic_interrupt_fixture();
+        let status = |supervisor: &octos_agent::TaskSupervisor| {
+            supervisor.get_task(&fixture.task_id).unwrap().status
+        };
+        assert_eq!(status(&fixture.replica), Running);
+        let owner_token = fixture.owner.cancel_token(&fixture.task_id);
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let owner = Arc::clone(&fixture.owner);
+        let task_id = fixture.task_id.clone();
+        let producer = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = owner_token.cancelled() => Cancelled,
+                _ = finish_rx => {
+                    owner.mark_completed(&task_id, Vec::new());
+                    Completed
+                }
             }
+        });
+        tokio::task::yield_now().await;
+        let interrupt = || {
+            cancel_session_spawn_only_tasks(
+                Some(&fixture.store),
+                &fixture.replica,
+                &fixture.session_id,
+            )
+        };
+        if terminal == Cancelled {
+            interrupt();
+            interrupt();
         }
-    });
-    tokio::task::yield_now().await;
-
-    // The generic turn path must use the same execution-owner bridge as
-    // explicit task/cancel, not cancel only this turn's restored projection.
-    cancel_session_spawn_only_tasks(
-        Some(&fixture.store),
-        fixture.replica.as_ref(),
-        &fixture.session_id,
-    );
-    cancel_session_spawn_only_tasks(
-        Some(&fixture.store),
-        fixture.replica.as_ref(),
-        &fixture.session_id,
-    );
-    finish_tx.send(()).unwrap();
-    assert_eq!(producer.await.unwrap(), "interrupted");
-    assert_eq!(
-        fixture.owner.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Cancelled
-    );
-    assert_eq!(
-        fixture.replica.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Running,
-        "the restored replica must stay a read-only projection"
-    );
-    fixture.replica.refresh_from_persistence().unwrap();
-    assert_eq!(
-        fixture.replica.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Cancelled
-    );
+        finish_tx.send(()).unwrap();
+        assert_eq!(producer.await.unwrap(), terminal);
+        if terminal == Completed {
+            interrupt();
+        }
+        assert_eq!(status(&fixture.owner), terminal);
+        assert_eq!(status(&fixture.replica), Running);
+        fixture.replica.refresh_from_persistence().unwrap();
+        assert_eq!(status(&fixture.replica), terminal);
+    }
 }
 
 #[tokio::test]
-async fn generic_interrupt_after_real_completion_leaves_owner_completed() {
-    let fixture = generic_interrupt_fixture();
-    let owner_token = fixture.owner.cancel_token(&fixture.task_id);
-    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
-    let producer_owner = Arc::clone(&fixture.owner);
-    let producer_task_id = fixture.task_id.clone();
-    let producer = tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            _ = owner_token.cancelled() => "interrupted",
-            _ = finish_rx => {
-                producer_owner.mark_completed(&producer_task_id, Vec::new());
-                "completed"
-            }
+async fn queued_skill_action_starts_only_under_its_admitted_permissions() {
+    use octos_agent::TaskStatus::{Cancelled, Completed};
+    let directory = tempfile::tempdir().unwrap();
+    let cache = crate::runtime::SessionRuntimeCache::new(2, Duration::from_secs(60));
+    let session = SessionKey::new("api", "queued");
+    let mut registry = octos_agent::ToolRegistry::new();
+    registry.register(octos_agent::tools::UpdatePlanTool);
+    let registry = Arc::new(registry);
+    let action = serde_json::from_value(json!({
+        "id": "plan", "label": "Plan", "binding": {"type": "tool", "tool": "update_plan"}
+    }))
+    .unwrap();
+    let context = SkillActionExecutionContext {
+        tool_context: octos_agent::tools::ToolContext::zero(),
+        approval_requester: None,
+    };
+    for changed in [false, true] {
+        let generation = cache.watch_session_generation(&session);
+        let (_, jobs) = enqueue_background_skill_action_jobs(
+            &action,
+            "test",
+            &registry,
+            directory.path(),
+            None,
+            "main",
+            &session,
+            json!({}),
+            &context,
+        )
+        .unwrap();
+        let job = jobs.into_iter().next().unwrap();
+        let supervisor = registry.supervisor();
+        let id = job.task_id.clone();
+        if changed {
+            cache.invalidate_session(&session).await;
         }
-    });
-    tokio::task::yield_now().await;
-    finish_tx.send(()).unwrap();
-    assert_eq!(producer.await.unwrap(), "completed");
-
-    cancel_session_spawn_only_tasks(
-        Some(&fixture.store),
-        fixture.replica.as_ref(),
-        &fixture.session_id,
-    );
-    assert_eq!(
-        fixture.owner.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Completed
-    );
-    fixture.replica.refresh_from_persistence().unwrap();
-    assert_eq!(
-        fixture.replica.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Completed
-    );
+        cache.invalidate_idle().await;
+        run_background_skill_action_job(registry.clone(), job, &generation).await;
+        let expected = if changed { Cancelled } else { Completed };
+        assert_eq!(supervisor.get_task(&id).unwrap().status, expected);
+        assert_eq!(supervisor.cancel_token(&id).is_cancelled(), changed);
+    }
 }
 
 #[test]
