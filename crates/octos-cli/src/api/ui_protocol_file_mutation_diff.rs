@@ -176,7 +176,8 @@ fn find_git_root_for_path(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod file_mutation_diff_toctou_tests {
     // #1646: validate, THEN swap `app/` for an outside symlink, THEN read.
     #[test]
