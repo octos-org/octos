@@ -381,3 +381,40 @@ fn should_not_split_a_live_persist_lock_while_pruning() {
     assert!(same.try_lock().is_err());
     drop(guard);
 }
+
+/// BH3GEI r7: nested forks keep the grandparent's binding (never rebind).
+#[tokio::test]
+async fn nested_fork_keeps_the_grandparent_binding_for_shared_paths() {
+    let temp = TempDir::new().unwrap();
+    let mut manager = SessionManager::open(temp.path()).unwrap();
+    let authored = |media: &str| Message {
+        media: vec![media.to_owned()],
+        ..make_message(MessageRole::User, "with attachment")
+    };
+    let g = SessionKey("local:g".into());
+    for _ in 0..2 {
+        manager
+            .add_message(&g, authored("shared.txt"))
+            .await
+            .unwrap();
+    }
+    let p = manager.fork(&g, "p", 100).await.unwrap();
+    manager.add_message(&p, authored("pown.txt")).await.unwrap();
+    manager
+        .add_message(&p, authored("shared.txt"))
+        .await
+        .unwrap();
+    let c = manager.fork(&p, "c", 100).await.unwrap();
+
+    let mut grants: Vec<(String, String)> =
+        SessionManager::session_media_references(temp.path(), &c)
+            .into_iter()
+            .map(|g| (g.path, g.source_session))
+            .collect();
+    grants.sort();
+    let expect = [
+        ("pown.txt".to_string(), p.0),
+        ("shared.txt".to_string(), g.0),
+    ];
+    assert_eq!(grants, expect);
+}

@@ -709,8 +709,7 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
     record_session(&state, child.clone()).await;
     let download = download_file(&state, &owner, Some(&child), &path).await;
     assert_eq!(download.as_deref(), Ok(b"ALPHA".as_ref()));
-    // Unreferenced parent files stay closed to the child; the parent still
-    // reads its own.
+    // Unreferenced parent files stay closed; the parent still reads its own.
     let unrelated_path = "parent-only.txt".to_string();
     assert_eq!(
         download_file(&state, &owner, Some(&child), &unrelated_path).await,
@@ -722,8 +721,7 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
             .as_deref(),
         Ok(b"not inherited".as_ref())
     );
-    // alan0x r3: identity, not basename — sub/att.png serves, root att.png
-    // does not.
+    // alan0x r3: identity, not basename.
     let sub = "sub/att.png".to_string();
     assert_eq!(
         download_file(&state, &owner, Some(&child), &sub)
@@ -736,36 +734,27 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
         download_file(&state, &owner, Some(&child), &root_att).await,
         Err(axum::http::StatusCode::FORBIDDEN)
     );
-    // alan0x r6: grants are bound to their source chat — the grandparent's
-    // same-named file must not be served through the child's parent-bound
-    // grant, and deleting the bound file must not fall back to it.
+    // alan0x r6: the parent-bound grant must never resolve the grandparent's
+    // same-named file, nor fall back to it when the bound file is deleted.
     let grandparent = chat_key("grandparent");
     let g_root = create_chat(&state, grandparent.clone()).await.unwrap();
     std::fs::write(g_root.join("dup.txt"), "grandparent's").unwrap();
-    // P's own record names G as its parent, making the child nested.
     super::test_support::write_session_meta(&profile.data_dir, &parent, &grandparent).unwrap();
     std::fs::write(root.join("dup.txt"), "parent's").unwrap();
     let dup = "dup.txt".to_string();
     assert_eq!(
-        download_file(&state, &owner, Some(&child), &dup)
-            .await
-            .as_deref(),
-        Ok(b"parent's".as_ref()),
-        "the grant must serve the BOUND source's file"
+        download_file(&state, &owner, Some(&child), &dup).await,
+        Ok(b"parent's".to_vec())
     );
     std::fs::remove_file(root.join("dup.txt")).unwrap();
     assert_eq!(
         download_file(&state, &owner, Some(&child), &dup).await,
-        Err(axum::http::StatusCode::FORBIDDEN),
-        "the grandparent's same-named file must not be substituted"
+        Err(axum::http::StatusCode::FORBIDDEN)
     );
-    // alan0x r5: the grant is the server-owned fork_inherited_media list —
-    // rows appended after the fork never expand it.
     std::fs::write(root.join("late.txt"), "post-fork only").unwrap();
     let late = "late.txt".to_string();
     assert_eq!(
         download_file(&state, &owner, Some(&child), &late).await,
-        Err(axum::http::StatusCode::FORBIDDEN),
-        "a post-fork reference widened the grant"
+        Err(axum::http::StatusCode::FORBIDDEN)
     );
 }

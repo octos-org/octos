@@ -1315,6 +1315,36 @@ pub struct InheritedMediaRef {
     pub path: String,
 }
 
+/// Compute a fork child's inherited-media grants (BH3GEI r7): the parent's
+/// own inherited bindings propagate — keep-first, NEVER rebind — so a
+/// grandparent-origin path stays bound to the grandparent even when the
+/// parent also has a same-named file (rebinding would substitute it). Rows
+/// authored by the parent bind to the parent. Bounded to the newest 256.
+fn inherited_media_grants(
+    parent_key: &SessionKey,
+    parent_grants: &[InheritedMediaRef],
+    copied: &[Message],
+) -> Vec<InheritedMediaRef> {
+    let mut grants: Vec<InheritedMediaRef> = parent_grants
+        .iter()
+        .filter(|grant| copied.iter().any(|m| m.media.contains(&grant.path)))
+        .cloned()
+        .collect();
+    for media in copied.iter().flat_map(|m| m.media.iter()) {
+        if !grants.iter().any(|g| g.path == *media) {
+            grants.push(InheritedMediaRef {
+                source_session: parent_key.0.clone(),
+                path: media.clone(),
+            });
+        }
+    }
+    let overflow = grants.len().saturating_sub(256);
+    if overflow > 0 {
+        grants.drain(..overflow);
+    }
+    grants
+}
+
 /// Metadata stored as the first line of each JSONL session file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionMeta {
@@ -3493,32 +3523,11 @@ impl SessionManager {
             // snapshotted server-side at fork time — positional counting
             // cannot be confused by a later rollback that drops inherited
             // rows. Bounded: an over-cap history narrows to the newest refs.
-            // r6 (alan0x P2): each reference is bound to its SOURCE session
-            // — the parent's inherited grants propagate with their sources,
-            // and this parent's own copied rows bind to the parent. A path
-            // bound to two different sources is ambiguous and dropped.
-            fork_inherited_media: {
-                let mut grants: Vec<InheritedMediaRef> = parent
-                    .fork_inherited_media
-                    .iter()
-                    .filter(|grant| messages.iter().any(|m| m.media.contains(&grant.path)))
-                    .cloned()
-                    .collect();
-                for media in messages.iter().flat_map(|m| m.media.iter()) {
-                    if let Some(existing) = grants.iter().position(|g| g.path == *media) {
-                        if grants[existing].source_session != parent_key.0 {
-                            grants.remove(existing);
-                        }
-                    } else {
-                        grants.push(InheritedMediaRef {
-                            source_session: parent_key.0.clone(),
-                            path: media.clone(),
-                        });
-                    }
-                }
-                grants.truncate(256);
-                grants
-            },
+            fork_inherited_media: inherited_media_grants(
+                parent_key,
+                &parent.fork_inherited_media,
+                &messages,
+            ),
             messages,
             base_seq: 0,
             sealed_segments: 0,
@@ -4577,11 +4586,14 @@ impl SessionHandle {
         child_key: &SessionKey,
         copy_messages: usize,
     ) -> Result<()> {
-        let parent_history = {
+        let (parent_history, parent_grants) = {
             let parent_lock = persist_lock_for(parent_key);
             let _parent_guard = parent_lock.lock().await;
             let parent = Self::try_open(data_dir, parent_key)?;
-            parent.get_history(copy_messages).to_vec()
+            (
+                parent.get_history(copy_messages).to_vec(),
+                parent.session.fork_inherited_media.clone(),
+            )
         };
 
         let child_lock = persist_lock_for(child_key);
@@ -4605,15 +4617,8 @@ impl SessionHandle {
             changed = true;
         }
         if child.session.messages.is_empty() {
-            child.session.fork_inherited_media = parent_history
-                .iter()
-                .flat_map(|m| m.media.iter())
-                .map(|media| InheritedMediaRef {
-                    source_session: parent_key.0.clone(),
-                    path: media.clone(),
-                })
-                .take(256)
-                .collect();
+            child.session.fork_inherited_media =
+                inherited_media_grants(parent_key, &parent_grants, &parent_history);
             child.session.messages = parent_history;
             changed = true;
             seeded_history = true;
