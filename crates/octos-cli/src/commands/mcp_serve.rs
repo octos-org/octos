@@ -1022,7 +1022,8 @@ fn read_small_text_artifact(path: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-#[cfg(all(test, feature = "api"))]
+#[cfg(test)]
+#[cfg(feature = "api")]
 mod http_limit_tests {
     use std::time::Duration;
 
