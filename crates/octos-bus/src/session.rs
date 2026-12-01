@@ -12,10 +12,18 @@ use octos_core::{Message, MessageRole, SessionKey};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+#[cfg(unix)]
+#[path = "session_delivery.rs"]
+pub mod delivery;
 #[path = "session_lifecycle.rs"]
 mod lifecycle;
 #[path = "session_mutations.rs"]
 mod mutations;
+
+#[cfg(unix)]
+type DeliveryWorkspaceHandle = (PathBuf, octos_core::gateway::DeliveryFileStamp);
+#[cfg(not(unix))]
+type DeliveryWorkspaceHandle = std::convert::Infallible;
 
 /// Current schema version for session JSONL files. Version 2 is the sealed
 /// segments era: every reader refuses a newer version, so a build from
@@ -2517,7 +2525,22 @@ impl SessionManager {
     ) -> Result<usize> {
         let lock = persist_lock_for(key);
         let _guard = lock.lock().await;
-        self.add_message_with_seq_unlocked(key, message).await
+        self.add_message_with_seq_unlocked(key, message, None).await
+    }
+
+    /// Commit a delivery and remember which workspace owned its original.
+    #[cfg(unix)]
+    pub async fn add_workspace_delivery(
+        &mut self,
+        key: &SessionKey,
+        message: Message,
+        workspace: PathBuf,
+        stamp: octos_core::gateway::DeliveryFileStamp,
+    ) -> Result<usize> {
+        let lock = persist_lock_for(key);
+        let _guard = lock.lock().await;
+        self.add_message_with_seq_unlocked(key, message, Some((workspace, stamp)))
+            .await
     }
 
     /// Append a message once and return its original sequence on a retry.
@@ -2602,7 +2625,9 @@ impl SessionManager {
                 }
             }
         }
-        let seq = self.add_message_with_seq_unlocked(key, message).await?;
+        let seq = self
+            .add_message_with_seq_unlocked(key, message, None)
+            .await?;
         let session = self.get_or_create(key).await;
         let thread_id = seq
             .checked_sub(session.base_seq)
@@ -2625,6 +2650,7 @@ impl SessionManager {
         &mut self,
         key: &SessionKey,
         mut message: Message,
+        delivery_workspace: Option<DeliveryWorkspaceHandle>,
     ) -> Result<usize> {
         // Canonical per-user records also accept independent SessionHandle
         // writers. Refresh a resident mirror under the SAME per-key lock
@@ -2689,7 +2715,10 @@ impl SessionManager {
         }
 
         let next_seq = self.get_or_create(key).await.next_seq();
-        let rolled = match self.append_to_disk(key, &message, next_seq).await {
+        let rolled = match self
+            .append_to_disk(key, &message, next_seq, delivery_workspace)
+            .await
+        {
             Ok(rolled) => rolled,
             Err(error) => {
                 record_session_persist("failed");
@@ -3226,6 +3255,7 @@ impl SessionManager {
         key: &SessionKey,
         message: &Message,
         next_seq: usize,
+        _delivery_workspace: Option<DeliveryWorkspaceHandle>,
     ) -> Result<bool> {
         let path = self.session_write_path(key);
 
@@ -3270,6 +3300,18 @@ impl SessionManager {
             };
             let rolled = append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)?;
             lifecycle.committed(&message)?;
+            #[cfg(unix)]
+            if let Some(workspace) = _delivery_workspace
+                && let Err(error) = delivery::record(
+                    &lifecycle,
+                    &SessionKey(key_str),
+                    workspace,
+                    &message,
+                    next_seq,
+                )
+            {
+                warn!(%error, "file delivery committed without an editable source receipt");
+            }
             Ok(rolled)
         })
         .await

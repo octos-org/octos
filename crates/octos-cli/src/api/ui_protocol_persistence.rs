@@ -84,6 +84,7 @@ pub(super) async fn persist_send_file_delivery(
     session_id: &SessionKey,
     default_thread_id: &str,
     retention: octos_bus::session_artifacts::ArtifactRetentionPolicy,
+    #[cfg(unix)] workspace: Option<&Path>,
     msg: octos_core::OutboundMessage,
 ) -> Option<(Message, usize)> {
     let thread_id = msg
@@ -116,11 +117,31 @@ pub(super) async fn persist_send_file_delivery(
             Message::assistant_with_thread(msg.content, octos_core::ThreadId::new(thread_id));
         message.media = msg.media;
         let committed_message = message.clone();
-        let committed_seq = sessions
-            .lock()
-            .await
-            .add_message_with_seq(session_id, message)
-            .await
+        let mut sessions = sessions.lock().await;
+        #[cfg(unix)]
+        let append = if let Some(root) = workspace
+            && let Some(stamp) = msg
+                .metadata
+                .get(octos_core::gateway::DeliveryFileStamp::METADATA_KEY)
+            && editable_delivery_media(download_root, session_id, &chat, &message.media)
+        {
+            match serde_json::from_value(stamp.clone()) {
+                Ok(stamp) => {
+                    sessions
+                        .add_workspace_delivery(session_id, message, root.to_owned(), stamp)
+                        .await
+                }
+                Err(error) => {
+                    warn!(%error, "invalid internal delivery stamp; recording download only");
+                    sessions.add_message_with_seq(session_id, message).await
+                }
+            }
+        } else {
+            sessions.add_message_with_seq(session_id, message).await
+        };
+        #[cfg(not(unix))]
+        let append = sessions.add_message_with_seq(session_id, message).await;
+        let committed_seq = append
             .inspect_err(|error| {
                 tracing::warn!(session = %session_id.0, error = %error, "send_file persist failed");
             })
@@ -134,4 +155,33 @@ pub(super) async fn persist_send_file_delivery(
     } else {
         persist.await
     }
+}
+
+/// Downloadable files may also come from profile resources, uploads or
+/// managed artifact storage. Those paths have no workspace edit provenance.
+#[cfg(unix)]
+fn editable_delivery_media(
+    profile_dir: &Path,
+    session: &SessionKey,
+    chat: &std::io::Result<Option<crate::runtime::chat_workspace::ChatWorkspace>>,
+    media: &[String],
+) -> bool {
+    let Ok(binding) = chat else { return false };
+    let hidden = crate::runtime::chat_workspace::hidden_from(profile_dir, session);
+    let uploads = octos_core::file_handle::temp_upload_root();
+    !media.is_empty()
+        && media.iter().all(|reference| {
+            let path = Path::new(reference);
+            let format = path.extension().and_then(|ext| ext.to_str());
+            format.is_some_and(|ext| {
+                ["md", "markdown", "csv"]
+                    .iter()
+                    .any(|supported| ext.eq_ignore_ascii_case(supported))
+            }) && !path.starts_with(&uploads)
+                && !hidden.iter().any(|root| path.starts_with(root))
+                && match binding {
+                    Some(chat) => path.starts_with(&chat.root),
+                    None => !path.starts_with(profile_dir),
+                }
+        })
 }

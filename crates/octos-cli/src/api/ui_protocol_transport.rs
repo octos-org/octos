@@ -41466,6 +41466,8 @@ async fn run_standalone_turn(
                     &consumer_session_id,
                     &consumer_thread_id,
                     consumer_retention,
+                    #[cfg(unix)]
+                    Some(&send_file_base),
                     msg,
                 )
                 .await;

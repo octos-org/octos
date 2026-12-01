@@ -594,7 +594,16 @@ async fn chat_tools_cannot_leave_the_chat_folder() {
         let delivery = queued.try_recv().expect("the queued note.txt delivery");
         let reference = delivery.media[0].clone();
         let (sessions, retention) = (&runtime.sessions, profile.artifact_retention);
-        persist_send_file_delivery(sessions, &profile.data_dir, &a, "t", retention, delivery).await;
+        persist_send_file_delivery(
+            sessions,
+            &profile.data_dir,
+            &a,
+            "t",
+            retention,
+            None,
+            delivery,
+        )
+        .await;
         let copy =
             octos_bus::session_artifacts::delivered_copy_path(&profile.data_dir, &a, &reference);
         assert!(!copy.exists(), "a download copy of {reference}");
