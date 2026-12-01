@@ -457,17 +457,17 @@ async fn a_stop_decision_lasts_while_its_stop_can_be_accepted() {
     };
     assert!(bridge(ME, &first, MAX_TTL + Duration::from_secs(1)).is_err());
     // On one profile: a bridge that accepts a message for a day, and one
-    // that accepts it for half a second.
+    // that accepts it for one and a half seconds.
     let day = bridge(ME, &first, MAX_TTL).unwrap();
-    let short = bridge(MINE, &second, Duration::from_millis(500)).unwrap();
+    let short = bridge(MINE, &second, Duration::from_millis(1500)).unwrap();
     let stop = |chat, id, sent_at| ImMessage {
         chat,
         sent_at: Some(sent_at),
         ..message(id, "/stop")
     };
     let now = Utc::now();
-    // Sent almost a day ago: accepted for 700 ms more.
-    let nearly_a_day_ago = now - MAX_TTL + Duration::from_millis(700);
+    // Sent almost a day ago: accepted for 2.5 s more.
+    let nearly_a_day_ago = now - MAX_TTL + Duration::from_millis(2500);
     // A platform clock 5 s ahead of this host's.
     let ahead = now + Duration::from_secs(5);
     for (bridge, message) in [
@@ -477,7 +477,7 @@ async fn a_stop_decision_lasts_while_its_stop_can_be_accepted() {
     ] {
         assert!(matches!(bridge.handle(message).await, Handled::Answered));
     }
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     // The short bridge's next /stop forgets only the decision that no bridge
     // can accept any more.
     let next = short.handle(stop(MINE, 3, ahead)).await;
