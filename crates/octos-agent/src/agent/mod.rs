@@ -431,6 +431,7 @@ pub struct Agent {
     /// re-engagement before the turn ends), the duplicate warning is replaced
     /// by a terminal error so the loop cannot keep emitting identical noise.
     pub(super) loop_detected_recently: Arc<AtomicBool>,
+    interactive_failure_budget: bool,
     /// Optional per-session runtime limits for tool rounds and per-tool calls.
     pub(super) session_limits: Option<SessionLimits>,
     /// Mutable usage tracked against `session_limits`.
@@ -678,6 +679,7 @@ impl Agent {
             realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
+            interactive_failure_budget: false,
             persistent_retry_state: None,
             agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
             file_state_cache: None,
@@ -768,6 +770,7 @@ impl Agent {
             realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
+            interactive_failure_budget: false,
             persistent_retry_state: None,
             agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
             file_state_cache: None,
@@ -1358,6 +1361,12 @@ impl Agent {
     /// Access the attached workspace policy used for compaction gating.
     pub fn compaction_workspace(&self) -> Option<&crate::workspace_policy::WorkspacePolicy> {
         self.compaction_workspace.as_ref()
+    }
+
+    /// Limit repeated tool failures on interactive turns that need a prompt user decision.
+    pub fn with_interactive_failure_budget(mut self, enabled: bool) -> Self {
+        self.interactive_failure_budget = enabled;
+        self
     }
 
     /// Attach a cross-turn persistent [`LoopRetryState`]. When set, the

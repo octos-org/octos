@@ -41490,6 +41490,7 @@ async fn run_standalone_turn(
         tool_registry.clone(),
         memory_store.clone(),
     )
+    .with_interactive_failure_budget(!internal_master_continuation)
     .with_config(agent_config.clone())
     .with_system_prompt(stable_system_prompt)
     .with_prompt_cache_epoch_id(prompt_cache_epoch_id)

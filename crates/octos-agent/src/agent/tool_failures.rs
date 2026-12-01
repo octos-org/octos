@@ -86,6 +86,7 @@ impl ToolFailures {
         let mut any_success = false;
         let mut delivered = false;
         let mut command_succeeded = false;
+        let mut workspace_edited = false;
 
         for call in calls {
             let Some(row) = rows.iter().find(|m| {
@@ -100,6 +101,10 @@ impl ToolFailures {
             let (name, args) = crate::tools::dispatcher::logical_call(&call.name, &call.arguments);
             if success {
                 any_success = true;
+                workspace_edited |= matches!(
+                    name,
+                    "write_file" | "edit_file" | "diff_edit" | "apply_patch"
+                );
                 delivered |= name == "send_file";
                 command_succeeded |= foreground_exec(name, args);
             } else {
@@ -112,7 +117,10 @@ impl ToolFailures {
                 }
             }
         }
-        if command_succeeded || command_error.is_some() {
+        // A test run against an edited workspace starts a new attempt.
+        if workspace_edited {
+            self.command_errors.clear();
+        } else if command_succeeded || command_error.is_some() {
             if self.command_errors.len() == COMMAND_WINDOW {
                 self.command_errors.pop_front();
             }
@@ -184,16 +192,21 @@ fn error_excerpt(result: &str) -> String {
     reason.chars().take(240).collect()
 }
 
-#[test]
-fn idle_time_after_command_failures_does_not_exhaust_the_retry_budget() {
-    let mut failures = ToolFailures::new(8, 60);
-    let first = Instant::now() - Duration::from_secs(120);
-    for delay in [0, 0, 1] {
-        failures.command_errors.push_back(Some(CommandFailure {
-            at: first + Duration::from_secs(delay),
-            reason: String::from("command failed"),
-        }));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_time_after_command_failures_does_not_exhaust_the_retry_budget() {
+        let mut failures = ToolFailures::new(8, 60);
+        let first = Instant::now() - Duration::from_secs(120);
+        for delay in [0, 0, 1] {
+            failures.command_errors.push_back(Some(CommandFailure {
+                at: first + Duration::from_secs(delay),
+                reason: String::from("command failed"),
+            }));
+        }
+        assert!(failures.command_stop_reason(Some(5)).is_none());
+        assert!(failures.command_stop_reason(Some(120)).is_some());
     }
-    assert!(failures.command_stop_reason(Some(5)).is_none());
-    assert!(failures.command_stop_reason(Some(120)).is_some());
 }
