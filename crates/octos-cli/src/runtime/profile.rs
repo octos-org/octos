@@ -1588,7 +1588,7 @@ impl ProfileRuntime {
                 // delayed retry beyond the grace window is marked late.
                 let late = chrono::Utc::now().timestamp_millis()
                     > scheduled_fire_at_ms.saturating_add(60_000);
-                crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                match crate::autonomy::agent_orchestrator::default_agent_orchestrator()
                     .enqueue_cron_fire_continuation(
                         &session,
                         &self.profile_id,
@@ -1597,7 +1597,10 @@ impl ProfileRuntime {
                         &job.payload.message,
                         late,
                     )
-                    .map_err(|error| error.to_string())
+                {
+                    crate::autonomy::master_continuation_scheduler::MasterContinuationEnqueueOutcome::Queued(_)
+                    | crate::autonomy::master_continuation_scheduler::MasterContinuationEnqueueOutcome::Duplicate { .. } => Ok(()),
+                }
             }
 
             #[cfg(not(feature = "api"))]

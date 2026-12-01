@@ -9,7 +9,7 @@ A user who receives invoices can dedicate an existing inbox folder to a fixed pr
 
 ## Admission and compatibility
 
-A session-scoped `cron/list` adds an optional boolean `folder_trigger_supported`. True means the current profile's serve scheduler is active and the session has an open workspace. An absent field means unavailable. `cron/create` accepts `schedule: {"kind":"Folder","path":"inbox"}` in agent mode. The path is an explicit relative subdirectory of the bound session workspace. Timezone, notify mode and external delivery destinations are invalid for this trigger. A watch stores the session, profile, initial workspace and prompt. Folder rows use the existing list shape, with no predicted next run. Session-scoped list, toggle and delete control these jobs. Older clients keep their time controls. A separate profile store leaves timed jobs readable on downgrade.
+A session-scoped `cron/list` adds an optional boolean `folder_trigger_supported`. True means the current profile's serve scheduler is active, the supervisor store is configured and the session has an open workspace. An absent field means unavailable. `cron/create` accepts `schedule: {"kind":"Folder","path":"inbox"}` in agent mode. The path is an explicit relative subdirectory of the bound session workspace. Timezone, notify mode and external delivery destinations are invalid for this trigger. A watch stores the session, profile, initial workspace and prompt. Folder rows use the existing list shape, with no predicted next run. Session-scoped list, toggle and delete control these jobs. Older clients keep their time controls. A separate profile store leaves timed jobs readable on downgrade.
 
 ## Observation and delivery
 

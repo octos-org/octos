@@ -4684,9 +4684,7 @@ impl InProcessAgentOrchestrator {
         enqueue_and_persist_continuation(&mut state, request)
     }
 
-    /// T-0014 PR1 — accept one scheduled occurrence into the exact session's
-    /// durable queue. Duplicate retries of the same occurrence collapse;
-    /// subsequent occurrences have distinct scheduled-fire timestamps.
+    /// Timer fires stay queued in-process when the supervisor store is unavailable.
     pub(crate) fn enqueue_cron_fire_continuation(
         &self,
         target_session: &SessionKey,
@@ -4695,20 +4693,35 @@ impl InProcessAgentOrchestrator {
         scheduled_fire_at_ms: i64,
         message: &str,
         late: bool,
+    ) -> MasterContinuationEnqueueOutcome {
+        let request = cron_fire_request(
+            target_session,
+            profile_id,
+            job_id,
+            scheduled_fire_at_ms,
+            message,
+            late,
+        );
+        enqueue_and_persist_continuation(&mut self.state(), request)
+    }
+
+    /// A folder batch records success only once the queue handoff is durable.
+    pub(crate) fn enqueue_folder_fire_continuation(
+        &self,
+        target_session: &SessionKey,
+        profile_id: &str,
+        job_id: &str,
+        scheduled_fire_at_ms: i64,
+        message: &str,
     ) -> std::io::Result<()> {
-        let request = MasterContinuationRequest::new(
-            CRON_FIRE_GROUP,
-            target_session.to_string(),
-            profile_id.to_owned(),
-            MasterContinuationReason::External(CRON_FIRE_EXTERNAL_KIND.to_owned()),
-            SystemTime::now(),
-        )
-        .with_metadata(CRON_FIRE_META_JOB_ID, job_id.to_owned())
-        .with_metadata(CRON_FIRE_META_MESSAGE, message.to_owned())
-        .with_metadata(CRON_FIRE_META_LATE, late.to_string())
-        .with_dedupe_key(format!(
-            "external/{CRON_FIRE_EXTERNAL_KIND}/{target_session}/{job_id}/{scheduled_fire_at_ms}"
-        ));
+        let request = cron_fire_request(
+            target_session,
+            profile_id,
+            job_id,
+            scheduled_fire_at_ms,
+            message,
+            false,
+        );
         let mut state = self.state();
         if state.supervisor_store.is_none() {
             return Err(std::io::Error::other("cron continuation store unavailable"));
@@ -13286,6 +13299,29 @@ fn ensure_agent_control_scope(
         }
     }
     Ok(())
+}
+
+fn cron_fire_request(
+    target_session: &SessionKey,
+    profile_id: &str,
+    job_id: &str,
+    scheduled_fire_at_ms: i64,
+    message: &str,
+    late: bool,
+) -> MasterContinuationRequest {
+    MasterContinuationRequest::new(
+        CRON_FIRE_GROUP,
+        target_session.to_string(),
+        profile_id.to_owned(),
+        MasterContinuationReason::External(CRON_FIRE_EXTERNAL_KIND.to_owned()),
+        SystemTime::now(),
+    )
+    .with_metadata(CRON_FIRE_META_JOB_ID, job_id.to_owned())
+    .with_metadata(CRON_FIRE_META_MESSAGE, message.to_owned())
+    .with_metadata(CRON_FIRE_META_LATE, late.to_string())
+    .with_dedupe_key(format!(
+        "external/{CRON_FIRE_EXTERNAL_KIND}/{target_session}/{job_id}/{scheduled_fire_at_ms}"
+    ))
 }
 
 fn enqueue_and_persist_continuation(

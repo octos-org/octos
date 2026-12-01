@@ -1803,7 +1803,25 @@ async fn host_scope_denies_an_already_loaded_foreign_profile() {
         .profiles
         .insert("foreign".into(), foreign);
     assert!(resolve_session_profile_runtime(&state, Some("foreign")).is_some());
+    use crate::autonomy::agent_orchestrator::InProcessAgentOrchestrator;
+    let check_timer = |queue: InProcessAgentOrchestrator| {
+        let target = SessionKey::new("web", "timer");
+        let _ = queue.enqueue_cron_fire_continuation(&target, "allowed", "tick", 1, "tick", false);
+        assert_eq!(
+            queue.pending_continuation_count_for_session_for_test(&target, "allowed"),
+            1
+        );
+    };
+    let queue = InProcessAgentOrchestrator::default();
+    let invalid_root = tempfile::NamedTempFile::new().unwrap();
+    assert!(
+        queue
+            .configure_supervisor_store(invalid_root.path())
+            .is_err()
+    );
+    check_timer(queue);
     crate::runtime::host_scope::enable("allowed").unwrap();
+    check_timer(InProcessAgentOrchestrator::default());
     assert!(resolve_session_profile_runtime(&state, Some("allowed")).is_some());
     assert!(resolve_session_profile_runtime(&state, Some("foreign")).is_none());
     assert!(resolve_session_profile_runtime(&state, None).is_none());

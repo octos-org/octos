@@ -91,14 +91,8 @@ impl FolderJob {
         at: i64,
         message: &str,
     ) {
-        match queue.enqueue_cron_fire_continuation(
-            &self.session,
-            profile,
-            &self.id,
-            at,
-            message,
-            false,
-        ) {
+        match queue.enqueue_folder_fire_continuation(&self.session, profile, &self.id, at, message)
+        {
             Ok(()) => {
                 self.last_status = Some("ok".into());
                 self.last_error = None;
@@ -322,6 +316,9 @@ pub(crate) fn start(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
+            if !default_agent_orchestrator().has_supervisor_store() {
+                continue;
+            }
             let result = match exists(&data).await {
                 Ok(false) => continue,
                 Ok(true) => {
@@ -350,13 +347,9 @@ mod tests {
         fs::create_dir(&inbox).unwrap();
         fs::write(inbox.join("existing"), "").unwrap();
         let root = data.clone();
+        let session = SessionKey("web:files".into());
         access(data.clone(), move |store| {
-            store.add(
-                SessionKey("web:files".into()),
-                root,
-                "inbox".into(),
-                "Sort".into(),
-            )
+            store.add(session, root, "inbox".into(), "Sort".into())
         })
         .await
         .unwrap();

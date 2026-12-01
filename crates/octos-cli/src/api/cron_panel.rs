@@ -266,7 +266,9 @@ fn folder_workspace(
     profile: &str,
     session: &octos_core::SessionKey,
 ) -> Option<PathBuf> {
-    if !live_cron_service(state, profile)?.is_running() {
+    if !live_cron_service(state, profile)?.is_running()
+        || !crate::autonomy::agent_orchestrator::default_agent_orchestrator().has_supervisor_store()
+    {
         return None;
     }
     super::ui_protocol_transport::session_workspace_root_for_profile(Some(profile), session)
@@ -632,6 +634,9 @@ impl CronApplicationService {
             let session = session_id
                 .cloned()
                 .ok_or(CronApplicationError::JobNotFound)?;
+            if enabled && folder_workspace(&self.state, &profile_id, &session).is_none() {
+                return Err(CronApplicationError::FolderUnavailable);
+            }
             let id = job_id.to_owned();
             let job = super::folder_jobs::access(data_dir, move |s| {
                 s.toggle(&session, &profile_id, &id, enabled)
