@@ -3510,7 +3510,13 @@ fn persist_appui_context_transition(
 }
 
 fn appui_context_status_value(manager: &ContextManager) -> Value {
-    let state = manager.state();
+    appui_context_status_with_state(manager, &manager.state())
+}
+
+fn appui_context_status_with_state(
+    manager: &ContextManager,
+    state: &crate::context_manager::ContextState,
+) -> Value {
     let last_compaction = manager.compactions().last().map(|record| {
         json!({
             "compaction_id": record.compaction_id.as_str(),
@@ -3627,7 +3633,13 @@ fn context_recovery_state_string(state: &impl Serialize) -> String {
 }
 
 fn ui_context_state_for(session_id: &SessionKey, manager: &ContextManager) -> UiContextState {
-    let state = manager.state();
+    ui_context_state_from_snapshot(session_id, manager.state())
+}
+
+fn ui_context_state_from_snapshot(
+    session_id: &SessionKey,
+    state: crate::context_manager::ContextState,
+) -> UiContextState {
     UiContextState {
         session_id: session_id.clone(),
         thread_id: state.thread_id,
@@ -3749,15 +3761,7 @@ fn appui_context_inspection_snapshot(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        publish_appui_context_status(session_id, &manager);
-        let status = if session_id.profile_id().is_some() {
-            session_context_statuses()
-                .get(session_id)
-                .unwrap_or_else(|| appui_context_status_value(&manager))
-        } else {
-            appui_context_status_value(&manager)
-        };
-        return (status, ui_context_state_for(session_id, &manager));
+        return appui_context_reports(session_id, &manager, true);
     }
     let _persist_guard = persist_guard;
     let (manager, ledger_status) =
@@ -3767,28 +3771,38 @@ fn appui_context_inspection_snapshot(
         ledger_status = ?ledger_status,
         "appui context manager loaded for inspection"
     );
-    if session_id.profile_id().is_some() {
-        publish_appui_context_status(session_id, &manager);
-        if let Err(error) =
+    // A read may migrate or repair a ledger. A verified, unchanged checkpoint
+    // already contains this exact state, just as it does on session/open.
+    if session_id.profile_id().is_some()
+        && (ledger_status != crate::context_manager::ContextLedgerLoadStatus::Loaded
+            || manager.snapshot_repaired())
+        && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
-        {
-            warn!(
-                session = %session_id.0,
-                error = %error,
-                "failed to persist appui context manager inspection snapshot"
-            );
+    {
+        warn!(
+            session = %session_id.0,
+            error = %error,
+            "failed to persist appui context manager inspection snapshot"
+        );
+    }
+    appui_context_reports(session_id, &manager, session_id.profile_id().is_some())
+}
+
+/// Produce legacy status and the typed view from the same semantic projection.
+fn appui_context_reports(
+    session_id: &SessionKey,
+    manager: &ContextManager,
+    publish: bool,
+) -> (Value, UiContextState) {
+    let state = manager.state();
+    let mut status = appui_context_status_with_state(manager, &state);
+    if publish {
+        update_session_context_status(session_id, status.clone());
+        if let Some(published) = session_context_statuses().get(session_id) {
+            status = published;
         }
     }
-    (
-        if session_id.profile_id().is_some() {
-            session_context_statuses()
-                .get(session_id)
-                .unwrap_or_else(|| appui_context_status_value(&manager))
-        } else {
-            appui_context_status_value(&manager)
-        },
-        ui_context_state_for(session_id, &manager),
-    )
+    (status, ui_context_state_from_snapshot(session_id, state))
 }
 
 fn appui_context_status_snapshot_for_session(
@@ -4309,19 +4323,12 @@ fn appui_context_open_snapshot(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        publish_appui_context_status(session_id, &manager);
-        let status = if session_id.profile_id().is_some() {
-            session_context_statuses()
-                .get(session_id)
-                .unwrap_or_else(|| appui_context_status_value(&manager))
-        } else {
-            appui_context_status_value(&manager)
-        };
-        return (
-            status,
-            ui_context_state_for(session_id, &manager),
-            Vec::new(),
-        );
+        let scoped = session_id.profile_id().is_some();
+        let (status, state) = appui_context_reports(session_id, &manager, scoped);
+        if !scoped {
+            update_session_context_status(session_id, status.clone());
+        }
+        return (status, state, Vec::new());
     }
     let _persist_guard = persist_guard;
     let (mut manager, ledger_status) =
@@ -4341,7 +4348,7 @@ fn appui_context_open_snapshot(
         ),
         None => Vec::new(),
     };
-    publish_appui_context_status(session_id, &manager);
+    let (mut status, mut state) = appui_context_reports(session_id, &manager, true);
     // Rewriting the snapshot costs a full serialize + fsync of a ledger that
     // reaches tens of MB on a long session. A ledger that loaded clean, took
     // no compaction and learned nothing new is byte-identical to what is
@@ -4349,10 +4356,7 @@ fn appui_context_open_snapshot(
     let snapshot_is_worth_writing = ledger_status
         != crate::context_manager::ContextLedgerLoadStatus::Loaded
         || !lifecycle_notifications.is_empty()
-        || manager.source_history_adopted();
-    let mut status = session_context_statuses()
-        .get(session_id)
-        .unwrap_or_else(|| appui_context_status_value(&manager));
+        || manager.snapshot_repaired();
     if snapshot_is_worth_writing
         && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
@@ -4371,6 +4375,7 @@ fn appui_context_open_snapshot(
                 "open_snapshot",
                 &error,
             );
+            state = ui_context_state_for(session_id, &manager);
         }
     }
     if let Some(handoff) = episode_handoff {
@@ -4386,11 +4391,7 @@ fn appui_context_open_snapshot(
             true,
         );
     }
-    (
-        status,
-        ui_context_state_for(session_id, &manager),
-        lifecycle_notifications,
-    )
+    (status, state, lifecycle_notifications)
 }
 
 fn appui_context_history_for_agent(

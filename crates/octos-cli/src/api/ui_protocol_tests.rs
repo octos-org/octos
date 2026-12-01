@@ -1411,41 +1411,40 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     assert!(mutated.exists(), "the file survives the rollback");
 }
 
-// ---- UPCR-2026-023 pending-question reconnect + capability gating ----
-
-// ----- UPCR-2026-007: capability advertisement on `SessionOpened` -----
-
-// ===== M12 Phase D-1 auxiliary REST → WS negotiation =====
-
-// ----- M9-γ-1: projection.envelope.v1 capability negotiation -----
-//
-// γ-1 wires capability negotiation only — no emit site references the
-// new field yet, and legacy notifications continue to flow on the wire.
-// The tests below mirror the `event.spawn_complete.v1` recipe and
-// capture each of the six wiring sites (struct field, header parse,
-// stdio defaults, requested-token rebuild, negotiated advertisement,
-// notification methods list) so γ-2 emit-site wiring can land
-// additively without touching the negotiation surface.
-
-// ────────────────────────────────────────────────────────────────────
-// Codex #1336 round-2 BLOCKER 1: direct-send capability filter
-// ────────────────────────────────────────────────────────────────────
-
-// ────────────────────────────────────────────────────────────────────
-// Codex #1336 round-3 BLOCKER 1: M15 live-subagent fixture path
-// ────────────────────────────────────────────────────────────────────
-//
-// Round-2 fix landed the per-connection capability filter on the
-// direct-send helpers (`send_notification_ephemeral` /
-// `send_notification_durable` / `send_notification_lifecycle`).
-// Codex round-2 then flagged that the M15 fixture
-// (`run_m15_live_subagent_process`) still emitted a raw
-// `message/delta` via `send_raw_notification_ephemeral`, which
-// jumps straight to `ws.send_ephemeral` and bypasses the gate.
-// The fix routes the delta through
-// `emit_envelope_for_legacy_notification` (canonical envelope
-// dual-emit) + `send_notification_ephemeral` (filtered legacy
-// ephemeral). The next three tests pin that contract.
+#[test]
+fn context_inspection_reuses_an_unchanged_checkpoint_and_persists_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = SessionKey("coding:api:history-inspection".into());
+    assert!(session.profile_id().is_some());
+    let mut history = vec![octos_core::Message::user("first")];
+    let inspect = |messages: &[octos_core::Message]| {
+        let (status, state) = appui_context_inspection_snapshot(dir.path(), &session, messages);
+        assert_eq!(status["state"]["transcript_hash"], state.transcript_hash);
+        state.transcript_hash
+    };
+    let path = crate::context_manager::context_ledger_path(dir.path(), &session.0);
+    let first = inspect(&history);
+    let checkpoint = std::fs::read(&path).unwrap();
+    assert_eq!(inspect(&history), first);
+    assert_eq!(std::fs::read(&path).unwrap(), checkpoint);
+    // A valid canonical ledger with a broken active projection is repairable.
+    let mut broken: Value = serde_json::from_slice(&checkpoint).unwrap();
+    let head = broken["semantic_blocks"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(broken["state"]["semantic_head_id"], head["id"]);
+    assert_eq!(broken["state"]["semantic_head_kind"], head["kind"]);
+    broken["active_item_ids"] = json!([]);
+    std::fs::write(&path, serde_json::to_vec(&broken).unwrap()).unwrap();
+    assert_eq!(inspect(&history), first);
+    let repaired: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(repaired["active_item_ids"].as_array().unwrap().len(), 1);
+    history[0] = octos_core::Message::user("edited");
+    assert_ne!(inspect(&history), first);
+    assert_ne!(std::fs::read(&path).unwrap(), checkpoint);
+}
 
 // M11-E: `session_filesystem_profile_for_workspace` was deleted
 // alongside `session_tool_registry`. Its server-wide containment
