@@ -70,6 +70,37 @@ pub fn parse_sse_response(response: reqwest::Response) -> impl Stream<Item = Sse
     )
 }
 
+/// Parse SSE events from raw string chunks (for testing and non-reqwest streams).
+pub fn parse_sse_strings(
+    chunks: impl Stream<Item = String> + Send + 'static,
+) -> impl Stream<Item = SseEvent> + Send {
+    stream::unfold(
+        (Box::pin(chunks), String::new()),
+        |(mut stream, mut buffer)| async move {
+            loop {
+                if let Some(event) = try_extract_event(&mut buffer) {
+                    return Some((event, (stream, buffer)));
+                }
+
+                match stream.next().await {
+                    Some(chunk) => {
+                        buffer.push_str(&chunk);
+                    }
+                    None => {
+                        if !buffer.trim().is_empty() {
+                            let block = std::mem::take(&mut buffer);
+                            if let Some(event) = parse_event_block(&block) {
+                                return Some((event, (stream, buffer)));
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+        },
+    )
+}
+
 /// Try to extract one complete SSE event from a byte buffer.
 ///
 /// Searches for event delimiters (`\n\n` or `\r\n\r\n`) in raw bytes, then
@@ -102,6 +133,28 @@ fn try_extract_event_bytes(buffer: &mut Vec<u8>) -> Option<SseEvent> {
 /// Find the position of a byte subsequence in a buffer.
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Try to extract one complete SSE event from a string buffer.
+fn try_extract_event(buffer: &mut String) -> Option<SseEvent> {
+    loop {
+        let mut found = false;
+        for sep in ["\n\n", "\r\n\r\n"] {
+            if let Some(pos) = buffer.find(sep) {
+                let event_block = buffer[..pos].to_string();
+                *buffer = buffer[pos + sep.len()..].to_string();
+
+                if let Some(event) = parse_event_block(&event_block) {
+                    return Some(event);
+                }
+                found = true;
+                break; // Restart outer loop to check for more events
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
 }
 
 /// Parse a single SSE event block into an SseEvent.

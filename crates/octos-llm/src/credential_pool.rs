@@ -248,6 +248,9 @@ impl CredentialRotationEvent {
 /// Standard rotation reason labels (used as stable strings in events/metrics).
 pub mod rotation_reason {
     pub const INITIAL_ACQUIRE: &str = "initial_acquire";
+    pub const RATE_LIMIT_COOLDOWN: &str = "rate_limit_cooldown";
+    pub const AUTH_FAILURE: &str = "auth_failure";
+    pub const MANUAL_RELEASE: &str = "manual_release";
 }
 
 /// Sink that consumes rotation events. Implementations typically forward
@@ -425,6 +428,11 @@ impl PersistentCredentialPoolOptions {
 
     pub fn with_event_sink(mut self, sink: Arc<dyn RotationEventSink>) -> Self {
         self.event_sink = sink;
+        self
+    }
+
+    pub fn with_refresher(mut self, refresher: Arc<dyn OAuthRefresher>) -> Self {
+        self.refresher = refresher;
         self
     }
 }
@@ -835,6 +843,42 @@ impl PersistentCredentialPool {
                 best.map(|(idx, _, _)| inner.credentials[idx].id.clone())
             }
         }
+    }
+
+    /// Explicitly replace one corrupted credential row with fresh state.
+    pub async fn repair_credential_state(&self, credential_id: &str) -> Result<()> {
+        self.repair_credential_state_with_persist(credential_id, Self::persist_state)
+    }
+
+    fn repair_credential_state_with_persist<F>(&self, credential_id: &str, persist: F) -> Result<()>
+    where
+        F: FnOnce(&PoolInner, &CredentialState) -> Result<()>,
+    {
+        let mut inner = self.lock();
+        if !inner.credentials.iter().any(|c| c.id == credential_id) {
+            bail!(
+                "credential `{credential_id}` not in pool `{}` (operation=repair)",
+                self.name
+            );
+        }
+        if !inner.corrupt_state.contains(credential_id) {
+            bail!(
+                "credential `{credential_id}` state is not corrupt (operation=repair); refusing to reset healthy state"
+            );
+        }
+        let fresh = CredentialState::new(credential_id);
+        persist(&inner, &fresh).wrap_err_with(|| {
+            format!("credential `{credential_id}` state repair failed (operation=repair)")
+        })?;
+        inner.state.insert(credential_id.to_string(), fresh);
+        inner.corrupt_state.remove(credential_id);
+        info!(
+            pool = %self.name,
+            credential_id,
+            operation = "repair",
+            "corrupt credential state explicitly repaired"
+        );
+        Ok(())
     }
 }
 

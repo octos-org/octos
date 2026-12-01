@@ -150,6 +150,12 @@ impl DiscoveryOutcome {
             | DiscoveryOutcome::RateLimited(message) => Some(message),
         }
     }
+
+    /// Whether this outcome means "discovery could not help, but inference
+    /// and manual model-id entry are unaffected" (advisory failure).
+    pub fn is_advisory(&self) -> bool {
+        matches!(self, DiscoveryOutcome::Unsupported(_))
+    }
 }
 
 /// Resolve the discovery route for a selected route + model.

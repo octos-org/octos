@@ -10,7 +10,7 @@ use octos_core::Message;
 
 use crate::config::{ChatConfig, ResponseFormat};
 use crate::provider::LlmProvider;
-use crate::types::ChatStream;
+use crate::types::{ChatResponse, ChatStream, ToolSpec};
 
 /// High-level API wrapper around an `LlmProvider`.
 pub struct LlmClient {
@@ -41,6 +41,16 @@ impl LlmClient {
         Ok(response.content.unwrap_or_default())
     }
 
+    /// Generate with full message history and tools.
+    pub async fn generate_with(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        config: &ChatConfig,
+    ) -> Result<ChatResponse> {
+        self.provider.chat(messages, tools, config).await
+    }
+
     /// Generate a JSON object matching a schema.
     /// Returns the parsed `serde_json::Value`.
     pub async fn generate_object(
@@ -65,12 +75,34 @@ impl LlmClient {
         Ok(value)
     }
 
+    /// Generate a JSON object and deserialize to a typed struct.
+    pub async fn generate_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        prompt: &str,
+        schema_name: &str,
+        schema: serde_json::Value,
+    ) -> Result<T> {
+        let value = self.generate_object(prompt, schema_name, schema).await?;
+        let typed: T = serde_json::from_value(value)?;
+        Ok(typed)
+    }
+
     /// Stream a response from a prompt string.
     pub async fn stream(&self, prompt: &str) -> Result<ChatStream> {
         let messages = vec![Message::user(prompt)];
         self.provider
             .chat_stream(&messages, &[], &self.default_config)
             .await
+    }
+
+    /// Stream with full message history and tools.
+    pub async fn stream_with(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        config: &ChatConfig,
+    ) -> Result<ChatStream> {
+        self.provider.chat_stream(messages, tools, config).await
     }
 
     /// Get the underlying provider's model ID.

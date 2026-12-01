@@ -290,6 +290,15 @@ tokio::task_local! {
     static ROUTE_RESIZER: std::sync::Arc<dyn RouteResizer>;
 }
 
+/// Run `fut` with `resizer` available to the router's per-route re-fit
+/// (#2143 part 2). Nest inside a turn scope alongside `with_router_context`.
+pub async fn with_route_resizer<F, T>(resizer: std::sync::Arc<dyn RouteResizer>, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    ROUTE_RESIZER.scope(resizer, fut).await
+}
+
 fn current_route_resizer() -> Option<std::sync::Arc<dyn RouteResizer>> {
     ROUTE_RESIZER.try_with(std::sync::Arc::clone).ok()
 }

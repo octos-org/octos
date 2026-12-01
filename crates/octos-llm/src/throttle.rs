@@ -30,6 +30,15 @@ impl SemaphoreThrottledProvider {
         Self { inner, semaphore }
     }
 
+    pub fn with_limit(inner: Arc<dyn LlmProvider>, max_concurrent_calls: usize) -> Self {
+        Self::new(inner, Arc::new(Semaphore::new(max_concurrent_calls.max(1))))
+    }
+
+    #[doc(hidden)]
+    pub fn available_permits_for_test(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
     async fn acquire(&self) -> Result<OwnedSemaphorePermit> {
         self.semaphore
             .clone()

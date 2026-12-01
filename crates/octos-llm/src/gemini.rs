@@ -130,6 +130,12 @@ impl GeminiProvider {
         }
     }
 
+    /// Create a Vertex-mode provider from a service account. The GCP project is
+    /// taken from the service account's `project_id`.
+    pub fn vertex_from_service_account(sa: ServiceAccount, model: impl Into<String>) -> Self {
+        Self::vertex_from_service_account_with_timeout(sa, model, None)
+    }
+
     /// Like [`vertex_from_service_account`], but threads the provider's HTTP
     /// timeout into the OAuth token-exchange client as well. Without this the
     /// token fetcher uses an unbounded `reqwest::Client`, so a stalled token

@@ -19,6 +19,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::adaptive::ModelType;
+
 /// Abstract routing tier used by the content classifier.
 ///
 /// `Cheap` maps to the fast/cheap lane; `Strong` maps to the large model
@@ -38,6 +40,14 @@ impl ModelTier {
         match self {
             ModelTier::Cheap => "cheap",
             ModelTier::Strong => "strong",
+        }
+    }
+
+    /// Map the tier to the adaptive router's [`ModelType`] capability label.
+    pub fn to_model_type(self) -> ModelType {
+        match self {
+            ModelTier::Cheap => ModelType::Fast,
+            ModelTier::Strong => ModelType::Strong,
         }
     }
 }
@@ -106,7 +116,17 @@ pub struct ClassificationDecision {
     pub input_chars: usize,
 }
 
-impl ClassificationDecision {}
+impl ClassificationDecision {
+    /// Build the stable `routing.decision` harness event payload.
+    pub fn harness_event_payload(&self) -> HarnessRoutingDecisionPayload {
+        HarnessRoutingDecisionPayload {
+            kind: "routing.decision",
+            tier: self.tier.as_str(),
+            reasons: self.reasons.clone(),
+            input_chars: self.input_chars,
+        }
+    }
+}
 
 /// Stable serialization shape for the harness `routing.decision` event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

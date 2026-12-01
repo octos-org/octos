@@ -179,6 +179,12 @@ impl LlmError {
             || body_lower.contains("credit")
     }
 
+    /// Classify an HTTP status code into an error kind (legacy 2-arg form
+    /// kept for tests and downstream callers without a provider label).
+    pub fn from_status(status: u16, body: &str) -> Self {
+        Self::from_status_with_label(status, body, "")
+    }
+
     /// Classify an HTTP status code into an error kind, capturing the
     /// operator-visible provider/model label for user-facing messages.
     /// Primary entry point for provider HTTP error handlers — replaces the

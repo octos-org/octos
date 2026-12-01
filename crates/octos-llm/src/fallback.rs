@@ -42,6 +42,32 @@ impl FallbackProvider {
         self
     }
 
+    /// Create a FallbackProvider only if there are fallbacks available.
+    /// Returns the primary provider directly if no fallbacks.
+    pub fn wrap_if_needed(
+        primary: Arc<dyn LlmProvider>,
+        fallbacks: Vec<Arc<dyn LlmProvider>>,
+    ) -> Arc<dyn LlmProvider> {
+        if fallbacks.is_empty() {
+            primary
+        } else {
+            Arc::new(Self::new(primary, fallbacks))
+        }
+    }
+
+    /// Create with router for cooldown tracking.
+    pub fn wrap_with_router(
+        primary: Arc<dyn LlmProvider>,
+        fallbacks: Vec<Arc<dyn LlmProvider>>,
+        router: Arc<ProviderRouter>,
+    ) -> Arc<dyn LlmProvider> {
+        if fallbacks.is_empty() {
+            primary
+        } else {
+            Arc::new(Self::new(primary, fallbacks).with_router(router))
+        }
+    }
+
     /// Record a failure for cooldown tracking.
     fn record_failure(&self, model_id: &str) {
         if let Some(ref router) = self.router {
