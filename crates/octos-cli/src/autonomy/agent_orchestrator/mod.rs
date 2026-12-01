@@ -4695,7 +4695,7 @@ impl InProcessAgentOrchestrator {
         scheduled_fire_at_ms: i64,
         message: &str,
         late: bool,
-    ) -> MasterContinuationEnqueueOutcome {
+    ) -> std::io::Result<()> {
         let request = MasterContinuationRequest::new(
             CRON_FIRE_GROUP,
             target_session.to_string(),
@@ -4710,7 +4710,17 @@ impl InProcessAgentOrchestrator {
             "external/{CRON_FIRE_EXTERNAL_KIND}/{target_session}/{job_id}/{scheduled_fire_at_ms}"
         ));
         let mut state = self.state();
-        enqueue_and_persist_continuation(&mut state, request)
+        if state.supervisor_store.is_none() {
+            return Err(std::io::Error::other("cron continuation store unavailable"));
+        }
+        if let MasterContinuationEnqueueOutcome::Queued(continuation) =
+            state.continuations.enqueue(request)
+            && let Err(error) = persist_continuation_queued_checked(&mut state, &continuation)
+        {
+            cancel_pending_continuation(&mut state, &continuation.dedupe_key);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// #436 — enqueue a `peer_send_input` injection as a master continuation

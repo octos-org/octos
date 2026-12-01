@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::cron_panel::CronApplicationError as Error;
 use super::ui_protocol_transport::session_workspace_root_for_profile;
+use crate::autonomy::agent_orchestrator::{InProcessAgentOrchestrator, default_agent_orchestrator};
 
 const STORE: &str = "folder-jobs.json";
 const MAX_ENTRIES: usize = 512;
@@ -81,6 +82,33 @@ impl FolderJob {
             }
         }
         Ok(names)
+    }
+
+    fn deliver(
+        &mut self,
+        queue: &InProcessAgentOrchestrator,
+        profile: &str,
+        at: i64,
+        message: &str,
+    ) {
+        match queue.enqueue_cron_fire_continuation(
+            &self.session,
+            profile,
+            &self.id,
+            at,
+            message,
+            false,
+        ) {
+            Ok(()) => {
+                self.last_status = Some("ok".into());
+                self.last_error = None;
+            }
+            Err(error) => {
+                tracing::warn!(%error, job_id = %self.id, "folder batch handoff failed");
+                self.last_status = Some("error".into());
+                self.last_error = Some("cron_queue_store_io".into());
+            }
+        }
     }
 
     fn observe(&mut self, names: &BTreeSet<String>) -> Vec<String> {
@@ -247,17 +275,7 @@ impl Store {
                 if !service.is_running() {
                     break;
                 }
-                let job = &mut self.jobs[i];
-                crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                    .enqueue_cron_fire_continuation(
-                        &job.session,
-                        profile,
-                        &job.id,
-                        now,
-                        &message,
-                        false,
-                    );
-                job.last_status = Some("ok".into());
+                self.jobs[i].deliver(default_agent_orchestrator(), profile, now, &message);
             }
             self.save()?;
         }
@@ -345,18 +363,41 @@ mod tests {
         for i in 0..12 {
             fs::write(inbox.join(format!("{i:02}")), "").unwrap();
         }
+        let mut queue = InProcessAgentOrchestrator::default();
+        let supervisor = data.join("supervisor");
+        queue.configure_supervisor_store(&supervisor).unwrap();
+        fs::create_dir_all(supervisor.join("supervisor-events.jsonl")).unwrap();
         for expected in [0, 10, 2, 0] {
+            let current = queue.clone();
             let root = data.clone();
             access(data.clone(), move |store| {
                 let job = &mut store.jobs[0];
                 let names = job.scan(&store.data, &root)?;
                 let batch = job.observe(&names);
                 assert_eq!(batch.len(), expected);
+                if expected == 10 {
+                    job.deliver(&current, "default", 1, "Sort new files");
+                    assert_eq!(
+                        current.pending_continuation_count_for_session_for_test(
+                            &job.session,
+                            "default"
+                        ),
+                        0
+                    );
+                } else if expected == 2 {
+                    assert_eq!(job.row()["last_status"], "error");
+                    assert_eq!(job.row()["last_error"], "cron_queue_store_io");
+                }
                 assert!(!batch.iter().any(|n| n == "existing"));
                 store.save()
             })
             .await
             .unwrap();
+            if expected == 10 {
+                fs::remove_dir(supervisor.join("supervisor-events.jsonl")).unwrap();
+                queue = InProcessAgentOrchestrator::default();
+                queue.configure_supervisor_store(&supervisor).unwrap();
+            }
         }
     }
 }
