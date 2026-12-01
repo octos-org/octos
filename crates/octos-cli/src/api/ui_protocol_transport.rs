@@ -684,6 +684,7 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_SKILL_ACTION_JOB_LIST,
     APPUI_METHOD_SKILL_ACTION_JOB_READ,
     APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE,
+    super::local_model_inventory::METHOD,
     APPUI_METHOD_ONBOARDING_WORKSPACE_LIST,
     APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE,
     octos_core::ui_protocol::methods::SESSION_BTW,
@@ -2190,6 +2191,8 @@ pub(crate) struct ConnectionUiFeatures {
     /// but WebSocket-routed methods must be removed from advertised
     /// capabilities and rejected with typed transport reasons if called.
     stdio_transport: bool,
+    /// Set from the authenticated server-side connection only, never from feature tokens.
+    local_model_operator: bool,
 }
 
 impl ConnectionUiFeatures {
@@ -2360,6 +2363,7 @@ impl ConnectionUiFeatures {
             ),
             header_present: has_any_ui_feature_token(headers, query),
             stdio_transport: false,
+            local_model_operator: false,
         }
     }
 
@@ -2418,6 +2422,7 @@ impl ConnectionUiFeatures {
             mcp_oauth_v1: true,
             header_present: true,
             stdio_transport: true,
+            local_model_operator: false,
         }
     }
 
@@ -2494,6 +2499,7 @@ impl ConnectionUiFeatures {
             mcp_oauth_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
             header_present: true,
             stdio_transport,
+            local_model_operator: false,
         }
     }
 
@@ -2700,6 +2706,12 @@ impl ConnectionUiFeatures {
         !self.header_present || self.skill_action_jobs_v1
     }
 
+    fn can_list_local_models(self, state: &AppState) -> bool {
+        self.local_model_operator
+            && state.host_managed.is_none()
+            && supports_local_solo_profile_create(state)
+    }
+
     fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
         if crate::runtime::host_scope::active() {
@@ -2739,6 +2751,10 @@ impl ConnectionUiFeatures {
             APPUI_FEATURE_PEER_PREPARE_INPUTS,
         );
         for method in APPUI_EXTRA_METHODS {
+            if *method == super::local_model_inventory::METHOD && !self.can_list_local_models(state)
+            {
+                continue;
+            }
             if *method == APPUI_METHOD_PROFILE_LOCAL_CREATE
                 && !supports_local_solo_profile_create(state)
             {
@@ -7859,6 +7875,10 @@ async fn ui_protocol_connection(
         ..WsConnection::new(writer_tx)
     };
     ws.set_external(connection_is_external);
+    features.local_model_operator = matches!(connection_identity, Some(AuthIdentity::Admin))
+        && connection_profile_id.is_none()
+        && routed_profile_id.is_none()
+        && session_ingress_scope.is_none();
     if connection_is_external {
         features.session_workspace_cwd = false;
     }
@@ -22553,6 +22573,23 @@ async fn handle_raw_appui_rpc_with_identity(
                 }
             }
         }
+        super::local_model_inventory::METHOD => {
+            if !features.can_list_local_models(state) {
+                Err(RpcError::method_not_supported(
+                    super::local_model_inventory::METHOD,
+                ))
+            } else if !request
+                .params
+                .as_object()
+                .is_some_and(|params| params.is_empty())
+            {
+                Err(RpcError::invalid_params(
+                    "onboarding/local_models requires an empty object",
+                ))
+            } else {
+                Ok(super::local_model_inventory::list().await)
+            }
+        }
         APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE => {
             let params: OnboardingWorkspaceProbeParams = match parse_raw_params(request) {
                 Ok(params) => params,
@@ -22679,10 +22716,12 @@ fn handle_client_hello_rpc(
         }
     };
     if !params.supported_features.is_empty() {
+        let local_model_operator = features.local_model_operator;
         *features = ConnectionUiFeatures::from_requested_feature_tokens(
             params.supported_features.iter().map(String::as_str),
             features.stdio_transport,
         );
+        features.local_model_operator = local_model_operator;
     }
     // Codex #1336 round-2 BLOCKER 1: keep the per-connection feature
     // snapshot on WsConnection in lockstep with the local `features`
@@ -22952,6 +22991,7 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_MCP_OAUTH_CANCEL
             | APPUI_METHOD_MCP_OAUTH_REVOKE
             | APPUI_METHOD_TOOL_STATUS_LIST
+            | super::local_model_inventory::METHOD
             | APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE
             | APPUI_METHOD_ONBOARDING_WORKSPACE_LIST
             | APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE

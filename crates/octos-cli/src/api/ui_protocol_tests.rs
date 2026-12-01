@@ -299,6 +299,39 @@ fn local_profile_params(
 }
 
 #[test]
+fn local_model_inventory_requires_the_authenticated_solo_operator() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = local_profile_state(dir.path());
+    let method = crate::api::local_model_inventory::METHOD;
+    let requested = ConnectionUiFeatures::from_requested_feature_tokens([method], false);
+    let operator = ConnectionUiFeatures {
+        local_model_operator: true,
+        ..requested
+    };
+    assert!(
+        operator
+            .advertised_capabilities(&state)
+            .supports_method(method)
+    );
+    assert!(
+        !requested
+            .advertised_capabilities(&state)
+            .supports_method(method)
+    );
+    assert!(
+        !ConnectionUiFeatures::stdio_defaults()
+            .advertised_capabilities(&state)
+            .supports_method(method)
+    );
+    state.solo_login_enabled = false;
+    assert!(
+        !operator
+            .advertised_capabilities(&state)
+            .supports_method(method)
+    );
+}
+
+#[test]
 fn stdio_capabilities_omit_auth_bound_methods_and_report_unsupported() {
     // M18 conformance (e2e/fixtures/appui-conformance/README.md): stdio must
     // not advertise auth-bound methods it will refuse; each is explicitly

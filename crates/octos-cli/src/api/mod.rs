@@ -21,6 +21,7 @@ mod file_mutations;
 mod frps_plugin;
 pub(crate) mod handlers;
 pub(crate) mod host_managed;
+mod local_model_inventory;
 pub(crate) mod mcp_connectors;
 mod memory_panel;
 pub mod metrics;
