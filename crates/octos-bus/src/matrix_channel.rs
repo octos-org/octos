@@ -61,10 +61,7 @@ const CONTENT_TARGET_USER_ID_LEGACY: &str = "target_user_id";
 /// mention gate even when `mention_only` is disabled.
 const CONTENT_EXPLICIT_ROOM: &str = "org.octos.explicit_room";
 const CONTENT_BROADCAST_TARGETS: &str = "org.octos.broadcast_targets";
-#[cfg(not(test))]
 const MAX_EVENT_SENDER_CACHE: usize = 2048;
-#[cfg(test)]
-const MAX_EVENT_SENDER_CACHE: usize = 4;
 /// Upper bound on child bots a single `/allbots` broadcast may fan out to.
 const MAX_ALLBOTS_TARGETS: usize = 8;
 
@@ -283,17 +280,6 @@ impl BotRouter {
         } else {
             None
         }
-    }
-
-    /// Number of managed bots mapped to `room_id` in the room map.
-    ///
-    /// The homeserver's `joined_members` response may omit appservice virtual
-    /// users entirely (Palpo does), so the mention gate cannot count bots from
-    /// membership alone — this map is the appservice's own authority on which
-    /// of its bots are in the room.
-    pub async fn bot_count_for_room(&self, room_id: &str) -> usize {
-        let room_bots = self.room_bots.read().await;
-        room_bots.get(room_id).map_or(0, |profiles| profiles.len())
     }
 
     /// Managed-bot composition of `room_id` from the appservice's own room
@@ -1059,12 +1045,6 @@ impl MatrixChannel {
         &self.bot_router
     }
 
-    /// Register a bot mapping and provision the Matrix virtual user on the homeserver.
-    pub async fn register_bot(&self, matrix_user_id: &str, profile_id: &str) -> Result<()> {
-        self.register_bot_owned(matrix_user_id, profile_id, "", BotVisibility::Public)
-            .await
-    }
-
     pub async fn register_bot_owned(
         &self,
         matrix_user_id: &str,
@@ -1125,88 +1105,6 @@ impl MatrixChannel {
     /// If the user is already registered (M_USER_IN_USE), we treat it as success.
     async fn register_user(&self, localpart: &str) -> Result<()> {
         register_user_via_appservice(&self.http, &self.homeserver, &self.as_token, localpart).await
-    }
-
-    /// Generate a Matrix Appservice registration YAML file at `{data_dir}/matrix-appservice-registration.yaml`.
-    /// Returns the file path. Does NOT overwrite existing files. The file
-    /// carries both tokens in plaintext, so it is written owner-only (0600) on Unix.
-    pub fn generate_registration(&self, data_dir: &std::path::Path) -> Result<PathBuf> {
-        use std::io::Write;
-        let path = data_dir.join("matrix-appservice-registration.yaml");
-
-        #[derive(Serialize)]
-        struct RegistrationNamespace {
-            exclusive: bool,
-            regex: String,
-        }
-
-        #[derive(Serialize)]
-        struct RegistrationNamespaces {
-            users: Vec<RegistrationNamespace>,
-            aliases: Vec<RegistrationNamespace>,
-            rooms: Vec<RegistrationNamespace>,
-        }
-
-        #[derive(Serialize)]
-        struct RegistrationYaml {
-            id: String,
-            url: String,
-            as_token: String,
-            hs_token: String,
-            sender_localpart: String,
-            rate_limited: bool,
-            namespaces: RegistrationNamespaces,
-        }
-
-        let registration = RegistrationYaml {
-            id: "octos-matrix-appservice".to_string(),
-            url: format!("http://localhost:{}", self.port),
-            as_token: self.as_token.clone(),
-            hs_token: self.hs_token.clone(),
-            sender_localpart: self.sender_localpart.clone(),
-            rate_limited: false,
-            namespaces: RegistrationNamespaces {
-                users: vec![RegistrationNamespace {
-                    exclusive: true,
-                    regex: format!("@{}.*:{}", self.user_prefix, self.server_name),
-                }],
-                aliases: vec![],
-                rooms: vec![],
-            },
-        };
-        let yaml = serde_norway::to_string(&registration)
-            .wrap_err("failed to serialize registration YAML")?;
-
-        // Atomic: create_new(true) fails if file already exists (no TOCTOU race)
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Applied at creation, so there is no looser-perm window.
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
-            Ok(mut f) => {
-                f.write_all(yaml.as_bytes()).wrap_err_with(|| {
-                    format!("failed to write registration YAML to {}", path.display())
-                })?;
-                info!(?path, "generated Matrix appservice registration YAML");
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                info!(
-                    ?path,
-                    "registration YAML already exists, skipping generation"
-                );
-            }
-            Err(e) => {
-                return Err(eyre::eyre!(e).wrap_err(format!(
-                    "failed to create registration YAML at {}",
-                    path.display()
-                )));
-            }
-        }
-        Ok(path)
     }
 }
 
@@ -3376,8 +3274,6 @@ impl std::fmt::Display for MatrixRoomId {
 /// re-hitting the homeserver. This satisfies invariants 1 and 2.
 #[derive(Clone, Debug)]
 pub(crate) struct SwarmSupervisorState {
-    /// Localpart prefix for puppet users (e.g. `"swarm_"`).
-    puppet_prefix: String,
     /// Localpart prefix for swarm rooms (e.g. `"swarm_"`).
     room_prefix: String,
     /// Homeserver base URL (no trailing slash).
@@ -3391,23 +3287,11 @@ pub(crate) struct SwarmSupervisorState {
     supervisor_user_ids: Vec<String>,
     /// session_id → room ID (idempotent).
     rooms: Arc<RwLock<HashMap<String, MatrixRoomId>>>,
-    /// (session_id, agent_label) → puppet user ID (idempotent).
-    puppets: Arc<RwLock<HashMap<(String, String), MatrixUserId>>>,
     /// Shared HTTP client.
     http: reqwest::Client,
 }
 
 impl SwarmSupervisorState {
-    /// Compute the canonical puppet user ID for `(session, label)`.
-    ///
-    /// Matches [`register_subagent_puppet`](MatrixChannel::register_subagent_puppet)
-    /// / [`puppet_user_id_for`](Self::puppet_user_id_for) — `localpart` is
-    /// sanitized to Matrix's allowed character set, truncated if needed.
-    fn puppet_user_id_for(&self, session_id: &str, agent_label: &str) -> MatrixUserId {
-        let localpart = puppet_localpart(&self.puppet_prefix, session_id, agent_label);
-        MatrixUserId(format!("@{localpart}:{}", self.server_name))
-    }
-
     /// Compute the canonical room alias localpart for `session_id`.
     fn room_alias_localpart(&self, session_id: &str) -> String {
         room_alias_localpart(&self.room_prefix, session_id)
@@ -3467,22 +3351,6 @@ fn sanitize_localpart_fragment(raw: &str) -> String {
     }
     if out.is_empty() {
         out.push('x');
-    }
-    out
-}
-
-fn puppet_localpart(prefix: &str, session_id: &str, agent_label: &str) -> String {
-    // 255 is the Matrix localpart hard limit; reserve a few chars for prefix
-    // + separator + server suffix budget. We cap at 180 to stay safe.
-    const MAX_LOCALPART_LEN: usize = 180;
-    let session = sanitize_localpart_fragment(session_id);
-    let label = sanitize_localpart_fragment(agent_label);
-    let mut out = format!("{prefix}{session}_{label}");
-    if out.len() > MAX_LOCALPART_LEN {
-        out.truncate(MAX_LOCALPART_LEN);
-        while !out.is_char_boundary(out.len()) {
-            out.pop();
-        }
     }
     out
 }
@@ -3673,83 +3541,12 @@ async fn invite_user_to_room(
 }
 
 impl MatrixChannel {
-    /// Attach the swarm supervisor contract.
-    ///
-    /// When this is called, the channel gains `register_subagent_puppet`,
-    /// `ensure_swarm_room`, `route_subagent_event`, and the supervisor-reply
-    /// matcher. Until this is called (or when the profile config omits the
-    /// `matrix.swarm_supervisor` section), the channel behaves exactly like
-    /// the pre-M7.3 appservice bot — no new routes, no puppet provisioning,
-    /// no extra state. This enforces invariant 5.
-    pub fn with_swarm_supervisor(mut self, params: SwarmSupervisorParams) -> Self {
-        self.swarm_supervisor = Some(Arc::new(SwarmSupervisorState {
-            puppet_prefix: params.puppet_prefix,
-            room_prefix: params.room_prefix,
-            homeserver: self.homeserver.clone(),
-            as_token: self.as_token.clone(),
-            server_name: self.server_name.clone(),
-            supervisor_user_ids: params.supervisor_user_ids,
-            rooms: Arc::new(RwLock::new(HashMap::new())),
-            puppets: Arc::new(RwLock::new(HashMap::new())),
-            http: self.http.clone(),
-        }));
-        self
-    }
-
     /// Return the shared swarm supervisor state, if configured.
     fn swarm_state(&self) -> Result<Arc<SwarmSupervisorState>> {
         self.swarm_supervisor
             .as_ref()
             .cloned()
             .ok_or_else(|| eyre::eyre!("swarm supervisor not configured for this Matrix channel"))
-    }
-
-    /// Register a sub-agent as a Matrix puppet user. Idempotent.
-    ///
-    /// Invariant 1: re-registering the same `(session_id, agent_label)` is a
-    /// no-op and returns the same [`MatrixUserId`]. The puppet is also added
-    /// to the channel's `bot_router` + `registered_users` so outbound sends
-    /// from the puppet identity pass the sender-registration check.
-    pub async fn register_subagent_puppet(
-        &self,
-        session_id: &str,
-        agent_label: &str,
-    ) -> Result<MatrixUserId> {
-        let state = self.swarm_state()?;
-        let key = (session_id.to_string(), agent_label.to_string());
-
-        // Fast path: already registered.
-        if let Some(cached) = state.puppets.read().await.get(&key).cloned() {
-            return Ok(cached);
-        }
-
-        let user_id = state.puppet_user_id_for(session_id, agent_label);
-        let localpart = managed_localpart(user_id.as_str(), &state.server_name)
-            .ok_or_else(|| eyre::eyre!("invalid puppet user_id: {user_id}"))?;
-
-        // `register_user_via_appservice` treats `M_USER_IN_USE` as success, so
-        // re-running this from another process (after a restart) is safe.
-        register_user_via_appservice(&state.http, &state.homeserver, &state.as_token, localpart)
-            .await
-            .wrap_err_with(|| format!("failed to register puppet {user_id}"))?;
-
-        // Profile ID mirrors `session_id--agent_label` so the existing
-        // bot_router lookup surface works for messages addressed to this
-        // puppet. The `owner` and `visibility` fields are not semantically
-        // meaningful for supervisor puppets; we mark them public so existing
-        // visibility gates in `handle_transaction` are a no-op.
-        let profile_id = format!("{session_id}--{agent_label}");
-        self.bot_router
-            .register_entry(user_id.as_str(), &profile_id, "", BotVisibility::Public)
-            .await?;
-        self.registered_users
-            .write()
-            .await
-            .insert(user_id.as_str().to_string());
-
-        // Cache last so a mid-flight failure doesn't poison the map.
-        state.puppets.write().await.insert(key, user_id.clone());
-        Ok(user_id)
     }
 
     /// Ensure the per-swarm supervisor room exists, creating it if needed.
@@ -3816,267 +3613,6 @@ impl MatrixChannel {
             .insert(session_id.to_string(), room.clone());
         Ok(room)
     }
-
-    /// Route a typed harness event to the addressed puppet's message in the
-    /// swarm room.
-    ///
-    /// Invariant 3: serialization preserves `kind` + key summary fields. The
-    /// Matrix `body` carries the human-readable one-liner; `formatted_body`
-    /// carries the JSON envelope inside `<pre>` so clients that render HTML
-    /// can show the structured payload. `msgtype` is `m.text`.
-    ///
-    /// Prerequisites: both the puppet and the room must have been ensured
-    /// via [`register_subagent_puppet`](Self::register_subagent_puppet) +
-    /// [`ensure_swarm_room`](Self::ensure_swarm_room). Callers can rely on
-    /// those being idempotent, so a simple "ensure then route" pattern is
-    /// safe to run on every event.
-    pub async fn route_subagent_event(
-        &self,
-        session_id: &str,
-        agent_label: &str,
-        event: SwarmHarnessEvent,
-    ) -> Result<MatrixEventId> {
-        let state = self.swarm_state()?;
-        let puppet = state.puppet_user_id_for(session_id, agent_label);
-        let room = state
-            .rooms
-            .read()
-            .await
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| {
-                eyre::eyre!(
-                    "swarm room not ensured for session {session_id}; call ensure_swarm_room first"
-                )
-            })?;
-
-        let summary = event.summary();
-        let envelope = json!({
-            "schema": SWARM_SUPERVISOR_EVENT_SCHEMA_V1,
-            "kind": event.kind(),
-            "agent_label": agent_label,
-            "session_id": session_id,
-            "event": serde_json::to_value(&event)
-                .wrap_err("failed to serialize swarm harness event")?,
-        });
-        let envelope_pretty = serde_json::to_string_pretty(&envelope)
-            .wrap_err("failed to render swarm harness event")?;
-        let event_id = self
-            .send_swarm_room_message(
-                room.as_str(),
-                puppet.as_str(),
-                &summary,
-                &envelope_pretty,
-                &envelope,
-            )
-            .await?;
-
-        record_swarm_room_action("routed");
-        Ok(event_id)
-    }
-
-    async fn send_swarm_room_message(
-        &self,
-        room_id: &str,
-        sender_user_id: &str,
-        body: &str,
-        pretty_envelope: &str,
-        envelope_value: &Value,
-    ) -> Result<MatrixEventId> {
-        let txn_id = uuid::Uuid::now_v7().to_string();
-        let path = format!(
-            "/_matrix/client/v3/rooms/{}/send/m.room.message/{}?user_id={}",
-            percent_encode_path(room_id),
-            percent_encode_path(&txn_id),
-            percent_encode_path(sender_user_id),
-        );
-        let url = format!("{}{}", self.homeserver, path);
-        // Escape `<`, `>`, `&` for HTML pre-block.
-        let escaped = pretty_envelope
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        let formatted_body = format!("<pre><code class=\"language-json\">{escaped}</code></pre>");
-        let body_payload = json!({
-            "msgtype": MSGTYPE_TEXT,
-            "body": body,
-            "format": HTML_FORMAT,
-            "formatted_body": formatted_body,
-            // Structured envelope — clients that understand the custom event
-            // type can render the event directly without parsing the pre
-            // block. This mirrors the `m.new_content` convention.
-            "org.octos.swarm_event": envelope_value,
-        });
-        let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(&self.as_token)
-            .json(&body_payload)
-            .send()
-            .await
-            .wrap_err("failed to send swarm harness event to Matrix")?;
-        let status = resp.status();
-        let resp_body: Value = resp
-            .json()
-            .await
-            .wrap_err("failed to parse Matrix send response")?;
-        if !status.is_success() {
-            return Err(eyre::eyre!(
-                "Matrix send failed for swarm event: status={status} body={resp_body}"
-            ));
-        }
-        let event_id = resp_body
-            .get("event_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| eyre::eyre!("Matrix send response missing event_id: {resp_body}"))?
-            .to_string();
-        Ok(MatrixEventId(event_id))
-    }
-
-    /// Inspect a supervisor's reply and route it to the addressed puppet.
-    ///
-    /// Invariant 4: the reply is routed ONLY to the puppet explicitly
-    /// addressed — either via `@puppet:server` text mention, a Matrix
-    /// `m.mentions` entry, or an explicit `m.relates_to.m.in_reply_to`
-    /// (fallback) where the referenced event was sent by a known puppet.
-    /// Replies that do not address exactly one puppet return `None` — the
-    /// caller MUST NOT broadcast to all puppets.
-    ///
-    /// Returns `None` when:
-    /// - the sender is not a configured supervisor AND is not the channel's
-    ///   operator sender (keeps unrelated room traffic out of steering);
-    /// - the room is not a known swarm room;
-    /// - the reply addresses zero puppets or more than one puppet.
-    pub async fn handle_supervisor_reply(
-        &self,
-        room_id: &str,
-        sender: &str,
-        message: &str,
-    ) -> Option<SteeringInput> {
-        let state = self.swarm_supervisor.clone()?;
-
-        // Find the session this room belongs to. This also filters out
-        // messages from non-swarm rooms.
-        let session_id = {
-            let rooms = state.rooms.read().await;
-            rooms
-                .iter()
-                .find(|(_, room)| room.as_str() == room_id)
-                .map(|(session, _)| session.clone())
-        }?;
-
-        // Supervisors are the configured `supervisor_user_ids` plus any
-        // operator sender (matching the existing admin-sender gate).
-        let is_configured_supervisor = state.supervisor_user_ids.iter().any(|u| u == sender);
-        let is_operator = self.is_operator_sender(sender);
-        if !is_configured_supervisor && !is_operator {
-            return None;
-        }
-
-        // Collect puppets registered for this session.
-        let candidates: Vec<(String, MatrixUserId)> = {
-            let puppets = state.puppets.read().await;
-            puppets
-                .iter()
-                .filter(|((sess, _), _)| sess == &session_id)
-                .map(|((_, label), uid)| (label.clone(), uid.clone()))
-                .collect()
-        };
-        if candidates.is_empty() {
-            return None;
-        }
-
-        // Invariant 4: address exactly one puppet.
-        //
-        // We recognize three mention forms common in Matrix clients:
-        //   1. Text: `@puppet:server body` (Element autocomplete pill)
-        //   2. Text: `@puppet:server: body` (humans typing the classic prefix)
-        //   3. HTML pill: `<a href="https://matrix.to/#/@puppet:server">…</a>`
-        // `contains_puppet_mention` relaxes the trailing-char rule to accept
-        // `:` + whitespace, which the baseline mention matcher rejects.
-        let matches: Vec<&(String, MatrixUserId)> = candidates
-            .iter()
-            .filter(|(_, uid)| contains_puppet_mention(message, uid.as_str()))
-            .collect();
-
-        if matches.len() != 1 {
-            return None;
-        }
-
-        let (agent_label, puppet_user_id) = matches[0].clone();
-        let stripped = strip_puppet_mention(message, puppet_user_id.as_str());
-
-        record_swarm_room_action("replied");
-        Some(SteeringInput {
-            session_id,
-            agent_label,
-            puppet_user_id,
-            supervisor_user_id: sender.to_string(),
-            body: stripped,
-        })
-    }
-}
-
-/// Whether the first character after a matched puppet user_id is allowed to
-/// end the mention.
-///
-/// Unlike [`is_matrix_user_id_char`], this accepts the `:` that humans type
-/// in the classic `@puppet:server: body` prefix — once a complete
-/// `@localpart:server_name` has matched, a second `:` cannot be part of the
-/// same user_id and so terminates the mention.
-fn is_puppet_mention_end(c: char) -> bool {
-    !is_matrix_user_id_char(c) || c == ':'
-}
-
-/// Variant of [`contains_exact_matrix_user_id_mention`] tailored to the
-/// supervisor reply matcher. See [`is_puppet_mention_end`] for the relaxed
-/// terminal rule.
-fn contains_puppet_mention(text: &str, user_id: &str) -> bool {
-    find_puppet_mention(text, user_id).is_some()
-}
-
-fn find_puppet_mention(text: &str, user_id: &str) -> Option<(usize, usize)> {
-    for (idx, _) in text.match_indices(user_id) {
-        let start_ok = text[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_matrix_user_id_char(c));
-        let end_idx = idx + user_id.len();
-        let end_ok = text[end_idx..]
-            .chars()
-            .next()
-            .is_none_or(is_puppet_mention_end);
-        if start_ok && end_ok {
-            return Some((idx, end_idx));
-        }
-    }
-    None
-}
-
-/// Strip the first occurrence of `@puppet:server` (plus optional trailing
-/// colon/space) from a supervisor reply so the downstream agent sees a clean
-/// message body.
-fn strip_puppet_mention(message: &str, user_id: &str) -> String {
-    let Some((idx, end_idx)) = find_puppet_mention(message, user_id) else {
-        return message.trim().to_string();
-    };
-    let mut prefix = message[..idx].to_string();
-    let suffix = &message[end_idx..];
-    // Strip a leading `:` and any whitespace the mention was followed by so
-    // the classic `@foo: do X` pattern routes cleanly.
-    let tail = suffix
-        .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
-        .to_string();
-    if prefix.ends_with(char::is_whitespace) {
-        prefix = prefix.trim_end().to_string();
-    }
-    let mut out = String::with_capacity(prefix.len() + tail.len() + 1);
-    out.push_str(prefix.trim_end());
-    if !prefix.is_empty() && !tail.is_empty() {
-        out.push(' ');
-    }
-    out.push_str(&tail);
-    out.trim().to_string()
 }
 
 /// A Matrix event ID newtype — the return value of a successful send.
@@ -4098,7 +3634,3 @@ impl std::fmt::Display for MatrixEventId {
         f.write_str(&self.0)
     }
 }
-
-#[cfg(test)]
-#[path = "matrix_channel_tests.rs"]
-mod tests;

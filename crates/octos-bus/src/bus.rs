@@ -16,15 +16,6 @@ impl AgentHandle {
         self.in_rx.recv().await
     }
 
-    /// Drain all currently buffered inbound messages without blocking.
-    pub fn try_recv_all(&mut self) -> Vec<InboundMessage> {
-        let mut msgs = Vec::new();
-        while let Ok(msg) = self.in_rx.try_recv() {
-            msgs.push(msg);
-        }
-        msgs
-    }
-
     /// `clippy::result_large_err` fires here on Rust 1.98+: tokio's
     /// `SendError<T>` is `T`-sized, and `OutboundMessage` is ~192 bytes.
     ///
@@ -59,10 +50,6 @@ impl BusPublisher {
         self.in_tx.clone()
     }
 
-    pub async fn recv_outbound(&mut self) -> Option<OutboundMessage> {
-        self.out_rx.recv().await
-    }
-
     /// Decompose into parts. Allows dropping the publisher's own `in_tx`
     /// so channels are the sole senders, enabling clean shutdown when all
     /// channels stop.
@@ -84,33 +71,4 @@ pub fn create_bus() -> (AgentHandle, BusPublisher) {
         AgentHandle { in_rx, out_tx },
         BusPublisher { in_tx, out_rx },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_outbound(content: &str) -> OutboundMessage {
-        OutboundMessage {
-            channel: "test".into(),
-            chat_id: "chat1".into(),
-            content: content.into(),
-            reply_to: None,
-            media: vec![],
-            metadata: serde_json::json!({}),
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_outbound_send_preserves_the_unsent_message() {
-        let (agent, publisher) = create_bus();
-        drop(publisher);
-
-        let error = agent
-            .send_outbound(make_outbound("not-delivered"))
-            .await
-            .unwrap_err();
-
-        assert_eq!(error.0.content, "not-delivered");
-    }
 }

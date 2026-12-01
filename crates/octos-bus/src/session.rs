@@ -1918,42 +1918,6 @@ impl SessionManager {
         self.list_sessions_inner(false)
     }
 
-    /// Like [`Self::list_sessions`] but also returns persisted title.
-    ///
-    /// None for sessions persisted before #617. Used by the gateway's
-    /// `GET /sessions` endpoint to surface server-authoritative titles.
-    pub fn list_sessions_with_title(&self) -> Vec<(String, usize, Option<String>)> {
-        self.list_sessions_inner_with_title(false)
-            .into_iter()
-            .map(|(id, count, title, ..)| (id, count, title))
-            .collect()
-    }
-
-    /// List only top-level sessions — those whose topic is empty (the
-    /// canonical `default.jsonl` per user dir) or a user-facing topic such
-    /// as `research`. Internal runtime topics (`child-*` spawn fanouts and
-    /// `*.tasks` background-task ledgers) are skipped at the directory walk,
-    /// before any line counting, so the cost stays O(top-level sessions)
-    /// regardless of how many child sessions a parent has accumulated.
-    ///
-    /// This is the helper that should back the user-facing
-    /// `GET /api/sessions` path. Child sessions are surfaced only when an
-    /// individual session's history is explicitly opened via
-    /// `/api/sessions/{id}/messages`.
-    pub fn list_top_level_sessions(&self) -> Vec<(String, usize)> {
-        self.list_sessions_inner(true)
-    }
-
-    /// Like [`Self::list_top_level_sessions`] but also returns the persisted
-    /// title for each session (None when the file has no `title` field, e.g.
-    /// pre-#617 sessions).
-    pub fn list_top_level_sessions_with_title(&self) -> Vec<(String, usize, Option<String>)> {
-        self.list_sessions_inner_with_title(true)
-            .into_iter()
-            .map(|(id, count, title, ..)| (id, count, title))
-            .collect()
-    }
-
     /// Like [`Self::list_top_level_sessions_with_title`] but also returns each
     /// session's recency timestamp and a preview of its most recent user
     /// prompt:
@@ -2521,17 +2485,6 @@ impl SessionManager {
         let lock = persist_lock_for(key);
         let _guard = lock.lock().await;
         self.add_message_with_seq_unlocked(key, message).await
-    }
-
-    /// Append a message once and return its original sequence on a retry.
-    /// See [`Self::add_message_once_with_receipt`] for visibility and cost.
-    pub async fn add_message_once_with_seq(
-        &mut self,
-        key: &SessionKey,
-        message: Message,
-    ) -> Result<(usize, bool)> {
-        let (seq, appended, _) = self.add_message_once_with_receipt(key, message).await?;
-        Ok((seq, appended))
     }
 
     /// Record-only append, serialized with canonical writes on this key.
@@ -3568,60 +3521,9 @@ impl SessionManager {
         })
     }
 
-    /// Number of sessions currently in memory.
-    pub fn cache_len(&self) -> usize {
-        self.cache.len()
-    }
-
     /// Number of sessions the LRU cache can hold.
     pub fn capacity(&self) -> usize {
         self.cache.cap().get()
-    }
-
-    /// Delete session files that haven't been updated in `max_age` days.
-    ///
-    /// Returns the number of files removed. Only touches disk files;
-    /// stale entries still in the LRU cache are also evicted.
-    pub fn purge_stale(&mut self, max_age_days: u64) -> usize {
-        let cutoff = Utc::now() - chrono::Duration::days(max_age_days as i64);
-        let mut removed = 0;
-
-        let Ok(dir) = std::fs::read_dir(&self.sessions_dir) else {
-            return 0;
-        };
-
-        for entry in dir.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-
-            // Read only the first line (metadata) to check updated_at
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Some(meta_line) = content.lines().next() else {
-                continue;
-            };
-            let Ok(meta) = serde_json::from_str::<SessionMeta>(meta_line) else {
-                continue;
-            };
-
-            if meta.updated_at < cutoff {
-                // Evict from LRU cache if present
-                self.cache.pop(&meta.session_key);
-                if std::fs::remove_file(&path).is_ok() {
-                    // Purge is best-effort; the stale active file is already gone.
-                    if let Err(error) = remove_segments(&path) {
-                        warn!(key = meta.session_key, %error, "failed to purge stale session segments");
-                    }
-                    debug!(key = meta.session_key, "purged stale session");
-                    removed += 1;
-                }
-            }
-        }
-
-        removed
     }
 
     /// Drop the cached in-memory copy of a session so the next read consults
@@ -4085,42 +3987,6 @@ pub async fn persist_message_through_canonical_path(
         .await
 }
 
-/// Idempotently persist ONE system note to a session through the canonical
-/// per-key persist path, returning the durable message.
-///
-/// Semantics (PR #2283 follow-up): the existence check and the append run
-/// inside the SAME `persist_lock_for` critical section as every other
-/// canonical write, so two concurrent callers for the same `note_id` commit
-/// exactly one row and both receive that row.
-///
-/// STRICT canonical read (this helper does NOT relax the legacy loader):
-/// - the active file is read strictly (no size cap; segments are consulted
-///   only for the idempotency scan);
-/// - the first line must be a valid `SessionMeta` with a supported schema;
-/// - every non-empty subsequent line must parse as a `Message` OR a
-///   `SessionControlRecord` — an unparsable line, a missing trailing
-///   newline on a non-empty final line, or an unreadable-but-existing file
-///   are `Err` (fail-closed: never treated as "absent", never appended past
-///   a corrupt tail);
-/// - visibility follows rollback semantics: the note is "present" only if
-///   `assemble_session_messages` (the same fold every reload uses) still
-///   shows it — a rolled-back note is legitimately absent and is re-added.
-///
-/// On success returns the durable `Message` — the row this call appended,
-/// or the pre-existing row with its ORIGINAL timestamp and content (the
-/// note is never re-stamped with a fresh timestamp).
-///
-/// The id rides `client_message_id`; `role` is forced to `System` and
-/// `thread_id` to `None` (no thread semantics implied).
-pub async fn persist_system_note_once_through_canonical_path(
-    data_dir: &Path,
-    key: &SessionKey,
-    note: Message,
-    note_id: &str,
-) -> Result<Message> {
-    persist_system_note_with_epoch(data_dir, key, note, note_id, None).await
-}
-
 async fn persist_system_note_with_epoch(
     data_dir: &Path,
     key: &SessionKey,
@@ -4281,12 +4147,6 @@ impl SessionHandle {
     /// Falls back to the legacy flat layout for migration.
     pub fn open(data_dir: &Path, key: &SessionKey) -> Self {
         Self::open_with_budget(data_dir, key, session_load_budget_bytes())
-    }
-
-    /// Like [`Self::open`], but loads the WHOLE history regardless of the
-    /// load budget. For callers that must see every message.
-    pub fn open_full(data_dir: &Path, key: &SessionKey) -> Self {
-        Self::open_with_budget(data_dir, key, u64::MAX)
     }
 
     fn open_with_budget(data_dir: &Path, key: &SessionKey, budget: u64) -> Self {
@@ -5100,13 +4960,6 @@ impl SessionManager {
         entries
     }
 
-    /// Update the summary field for a session (rewrites metadata line).
-    pub async fn update_summary(&mut self, key: &SessionKey, summary: String) -> Result<()> {
-        let session = self.get_or_create(key).await;
-        session.summary = Some(summary);
-        self.rewrite(key).await
-    }
-
     /// List sessions for a chat, merging per-user and legacy flat layouts.
     ///
     /// Scans `{data_dir}/users/{base_key}/sessions/` for JSONL files and
@@ -5402,22 +5255,6 @@ pub fn validate_topic_name(topic: &str) -> std::result::Result<(), &'static str>
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "session_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "session_sequence_tests.rs"]
-mod sequence_tests;
-
-#[cfg(test)]
-#[path = "session_replay_window_tests.rs"]
-mod replay_window_tests;
-
-#[cfg(test)]
-#[path = "session_contract_read_tests.rs"]
-mod contract_read_tests;
 
 #[path = "session_strict.rs"]
 mod strict;

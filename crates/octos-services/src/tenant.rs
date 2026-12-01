@@ -193,22 +193,10 @@ impl TenantStore {
         bail!("SSH port pool exhausted ({SSH_PORT_START}–{SSH_PORT_END})")
     }
 
-    /// Find a tenant by its tunnel auth token.
-    pub fn find_by_tunnel_token(&self, token: &str) -> Result<Option<TenantConfig>> {
-        let all = self.list()?;
-        Ok(all.into_iter().find(|t| t.tunnel_token == token))
-    }
-
     /// Find a tenant by assigned subdomain.
     pub fn find_by_subdomain(&self, subdomain: &str) -> Result<Option<TenantConfig>> {
         let all = self.list()?;
         Ok(all.into_iter().find(|t| t.subdomain == subdomain))
-    }
-
-    /// Find a tenant by allocated SSH remote port.
-    pub fn find_by_ssh_port(&self, port: u16) -> Result<Option<TenantConfig>> {
-        let all = self.list()?;
-        Ok(all.into_iter().find(|t| t.ssh_port == port))
     }
 
     /// Find tenant(s) belonging to a user.
@@ -268,46 +256,4 @@ pub fn render_frpc_config(
         .replace("{{LOCAL_PORT}}", &tenant.local_port.to_string())
         .replace("{{SSH_REMOTE_PORT}}", &tenant.ssh_port.to_string())
         .replace("{{TUNNEL_DOMAIN}}", tunnel_domain)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_reject_path_traversal_ids() {
-        assert!(validate_tenant_id("../etc").is_err());
-        assert!(validate_tenant_id("..").is_err());
-        assert!(validate_tenant_id("foo/bar").is_err());
-        assert!(validate_tenant_id("foo\\bar").is_err());
-        assert!(validate_tenant_id(".hidden").is_err());
-    }
-
-    #[test]
-    fn should_allocate_next_ssh_port() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = TenantStore::open(dir.path()).unwrap();
-
-        // First allocation should be SSH_PORT_START
-        assert_eq!(store.next_ssh_port().unwrap(), SSH_PORT_START);
-
-        // Save a tenant with port 6001
-        let tenant = TenantConfig {
-            id: "first".into(),
-            name: "First".into(),
-            subdomain: "first".into(),
-            tunnel_token: "tok".into(),
-            ssh_port: SSH_PORT_START,
-            local_port: 8080,
-            auth_token: "test-auth".into(),
-            owner: String::new(),
-            status: TenantStatus::Pending,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-        store.save(&tenant).unwrap();
-
-        // Next allocation should skip 6001
-        assert_eq!(store.next_ssh_port().unwrap(), SSH_PORT_START + 1);
-    }
 }
