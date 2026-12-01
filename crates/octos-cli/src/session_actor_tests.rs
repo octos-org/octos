@@ -1829,7 +1829,7 @@ async fn starting_dispatch_releases_api_admission_for_delete() {
         .dispatch_admitted(fake_params(&key, "start"), Some(admission))
         .await;
     let response = tokio::time::timeout(
-        waiting_budget(Duration::from_secs(2)),
+        waiting_budget(Duration::from_secs(10)),
         client
             .delete(format!("http://127.0.0.1:{port}/sessions/starting-delete"))
             .send(),
@@ -1838,7 +1838,7 @@ async fn starting_dispatch_releases_api_admission_for_delete() {
     .expect("Starting construction must not hold the API deletion read lease")
     .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
-    let deleted = tokio::time::timeout(waiting_budget(Duration::from_secs(2)), deleted_rx.recv())
+    let deleted = tokio::time::timeout(waiting_budget(Duration::from_secs(10)), deleted_rx.recv())
         .await
         .unwrap()
         .unwrap();

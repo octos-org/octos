@@ -1469,13 +1469,6 @@ pub struct PaginationParams {
     pub topic: Option<String>,
 }
 
-#[allow(dead_code)]
-#[derive(Deserialize)]
-pub struct TopicQueryParams {
-    #[serde(default)]
-    pub topic: Option<String>,
-}
-
 // `SessionEventStreamQueryParams` and the `/api/sessions/{id}/events/stream`
 // route it served were deleted in M9-α-5/α-6 (ADR PR #830 / audit issue
 // #845). Every session-event subscriber now consumes the
@@ -1728,30 +1721,6 @@ pub struct MessageInfo {
     pub source: Option<String>,
 }
 
-// Helper for `ui_protocol_transport::handle_session_status_get` (M12 Phase D-5).
-// The REST route `GET /api/sessions/{id}/status` was retired; this
-// function survives as the implementation backing the WS
-// `session/status.get` RPC method.
-/// Backing impl for the WS `session/status.get` RPC method.
-#[allow(dead_code)]
-pub async fn session_status(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    identity: Option<Extension<AuthIdentity>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Query(params): axum::extract::Query<TopicQueryParams>,
-) -> Response {
-    let result = SessionQueryService::new(state)
-        .status(
-            &headers,
-            identity.as_ref().map(|ext| &ext.0),
-            &id,
-            params.topic,
-        )
-        .await;
-    session_query_json_response(result)
-}
-
 async fn session_status_response(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -1780,30 +1749,6 @@ async fn session_status_response(
         "active": false,
     }))
     .into_response()
-}
-
-// Helper for `ui_protocol_transport::handle_session_tasks_list` (M12 Phase D-5).
-// The REST route `GET /api/sessions/{id}/tasks` was retired; this
-// function survives as the implementation backing the WS
-// `session/tasks.list` RPC method.
-/// Backing impl for the WS `session/tasks.list` RPC method.
-#[allow(dead_code)]
-pub async fn session_tasks(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    identity: Option<Extension<AuthIdentity>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Query(params): axum::extract::Query<TopicQueryParams>,
-) -> Response {
-    let result = SessionQueryService::new(state)
-        .tasks(
-            &headers,
-            identity.as_ref().map(|ext| &ext.0),
-            &id,
-            params.topic,
-        )
-        .await;
-    session_query_json_response(result)
 }
 
 async fn session_tasks_response(

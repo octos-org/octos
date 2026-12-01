@@ -24,8 +24,8 @@ pub use memory_store::{
     is_valid_entry_id,
 };
 pub use recall::{
-    AgeReport, DEFAULT_RECALL_DIMENSION, Hit, RecallConfig, RecallStats, RecallStore, SearchFilter,
-    UpsertReport, record_from_bank_page, record_from_episode,
+    AgeReport, DEFAULT_RECALL_DIMENSION, Hit, RecallConfig, RecallStats, RecallStore,
+    RecordDeleteOutcome, SearchFilter, UpsertReport, record_from_bank_page, record_from_episode,
 };
 pub use record::{MAX_ABSTRACT_BYTES, MAX_BODY_BYTES, MAX_TITLE_BYTES, Record, RecordKind, Trust};
 pub use store::{

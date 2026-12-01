@@ -214,10 +214,25 @@ pub(crate) fn im_callback(query: &CallbackQuery) -> Option<ImCallback> {
     })
 }
 
+/// The stable `im/status/get` code for a poll failure (UPCR-2026-R0181A057):
+/// never the raw API text.
+fn im_poll_error_code(error: &ApiError) -> &'static str {
+    match error {
+        ApiError::Refused { code, .. } if *code == 401 || *code == 403 => "auth_failed",
+        ApiError::Refused { code, .. } if *code == 429 => "rate_limited",
+        _ => "poll_unreachable",
+    }
+}
+
 /// Give `bot`'s messages to `bridge` until aborted.
-pub(crate) async fn poll(bridge: Arc<ServeImBridge>, bot: Arc<TelegramBot>) {
+pub(crate) async fn poll(
+    bridge: Arc<ServeImBridge>,
+    bot: Arc<TelegramBot>,
+    status: super::im_status::ImStatusRegistry,
+) {
     poll_with(
         &bot,
+        &status,
         {
             let bridge = bridge.clone();
             move |message| {
@@ -236,8 +251,12 @@ pub(crate) async fn poll(bridge: Arc<ServeImBridge>, bot: Arc<TelegramBot>) {
 
 /// Give `bot`'s messages to `handle` and its button presses to
 /// `handle_callback` until aborted.
-pub(crate) async fn poll_with<F, Fut, G, Gut>(bot: &TelegramBot, handle: F, handle_callback: G)
-where
+pub(crate) async fn poll_with<F, Fut, G, Gut>(
+    bot: &TelegramBot,
+    status: &super::im_status::ImStatusRegistry,
+    handle: F,
+    handle_callback: G,
+) where
     F: Fn(ImMessage) -> Fut,
     Fut: Future<Output = ()>,
     G: Fn(ImCallback) -> Gut,
@@ -249,8 +268,12 @@ where
     loop {
         let asked = std::mem::take(&mut offset);
         let updates = match bot.api.get_updates(asked, WAIT).await {
-            Ok(updates) => updates,
+            Ok(updates) => {
+                status.poll_ok(&bot.id);
+                updates
+            }
             Err(error) => {
+                status.transport_error(&bot.id, im_poll_error_code(&error));
                 warn!(bot = bot.id.bot, %error, "serve.im: Telegram getUpdates failed; asking again");
                 let wait = match &error {
                     ApiError::Refused {

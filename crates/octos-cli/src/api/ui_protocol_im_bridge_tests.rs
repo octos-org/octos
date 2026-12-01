@@ -119,7 +119,15 @@ fn bridge(fx: &Fixture, chats: &[&BoundChat]) -> (Arc<ServeImBridge>, Arc<FakeCh
         .zip(chats)
         .map(|(id, chat)| binding(id, ME, chat))
         .collect();
-    let bridge = ServeImBridge::new(turns, channel.clone(), vec![ME], bindings, TTL).unwrap();
+    let bridge = ServeImBridge::new(
+        turns,
+        channel.clone(),
+        vec![ME],
+        bindings,
+        TTL,
+        fx.state.im_status.clone(),
+    )
+    .unwrap();
     (bridge, channel)
 }
 
@@ -128,6 +136,10 @@ async fn delivered(handled: Handled) -> Delivery {
         Handled::Started(delivery) => delivery.await.unwrap(),
         other => panic!("no turn started: {other:?}"),
     }
+}
+
+async fn assert_answered(bridge: &Arc<ServeImBridge>, command: ImMessage) {
+    assert!(matches!(bridge.handle(command).await, Handled::Answered));
 }
 
 fn prompts(llm: &ScriptedLlm) -> Vec<String> {
@@ -157,14 +169,8 @@ async fn a_bound_message_runs_once_and_its_result_goes_back_to_its_chat() {
     assert!(fx.entry.reconcile(&fx.profile).await.is_empty());
 
     let held = bridge.handle(message(2, "hold")).await;
-    assert!(matches!(
-        bridge.handle(message(3, "/status")).await,
-        Handled::Answered
-    ));
-    assert!(matches!(
-        bridge.handle(message(6, "/stop")).await,
-        Handled::Answered
-    ));
+    assert_answered(&bridge, message(3, "/status")).await;
+    assert_answered(&bridge, message(6, "/stop")).await;
     assert_eq!(delivered(held).await, Delivery::Sent);
     // A message sent before the /stop arrives after it, then the /stop
     // again: its decision stands.
@@ -174,10 +180,7 @@ async fn a_bound_message_runs_once_and_its_result_goes_back_to_its_chat() {
         Handled::Repeated
     ));
     // A /stop sent before that message, arriving late: it does not reach it.
-    assert!(matches!(
-        bridge.handle(message(4, "/stop")).await,
-        Handled::Answered
-    ));
+    assert_answered(&bridge, message(4, "/stop")).await;
     llm.release.add_permits(1);
     assert_eq!(delivered(late).await, Delivery::Sent);
     assert_eq!(
@@ -229,7 +232,8 @@ async fn the_bridge_refuses_in_the_chat_what_it_cannot_tie_to_its_one_person() {
     ];
     for (allowed, bindings, why) in refused {
         let channel = Arc::new(FakeChannel::default());
-        let error = ServeImBridge::new(turns(), channel, allowed, bindings, TTL).err();
+        let error =
+            ServeImBridge::new(turns(), channel, allowed, bindings, TTL, Default::default()).err();
         assert!(
             error.as_deref().unwrap_or_default().contains(why),
             "{error:?}"
@@ -325,16 +329,10 @@ async fn after_a_restart_a_redelivered_message_runs_nothing_again() {
         );
         channel.fail.store(false, Ordering::SeqCst);
         let stopped = bridge.handle(message(4, "hold")).await;
-        assert!(matches!(
-            bridge.handle(message(5, "/stop")).await,
-            Handled::Answered
-        ));
+        assert_answered(&bridge, message(5, "/stop")).await;
         assert_eq!(delivered(stopped).await, Delivery::Sent);
         // Nothing is running: this /stop decides to stop nothing.
-        assert!(matches!(
-            bridge.handle(message(8, "/stop")).await,
-            Handled::Answered
-        ));
+        assert_answered(&bridge, message(8, "/stop")).await;
         // Message 3's turn started, then the server stopped.
         let cut_off = turn_id_for(&binding(ME, ME, &chat), 3);
         let started = octos_core::ui_protocol::TurnStartedEvent {
@@ -453,7 +451,7 @@ async fn a_stop_decision_lasts_while_its_stop_can_be_accepted() {
         let turns = ExternalTurns::new(fx.state.clone(), fx.ledger.clone(), fx.contracts.clone());
         let channel = Arc::new(FakeChannel::default());
         let bindings = vec![binding(chat, ME, target)];
-        ServeImBridge::new(turns, channel, vec![ME], bindings, ttl)
+        ServeImBridge::new(turns, channel, vec![ME], bindings, ttl, Default::default())
     };
     assert!(bridge(ME, &first, MAX_TTL + Duration::from_secs(1)).is_err());
     // On one profile: a bridge that accepts a message for a day, and one

@@ -294,20 +294,11 @@ async fn stdio_server_oversized_frame_fails_the_connection() {
     let mut perms = std::fs::metadata(&script).unwrap().permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&script, perms).unwrap();
-    let config = McpServerConfig {
-        command: Some(script.to_str().unwrap().to_string()),
-        args: vec![MCP_MAX_FRAME_BYTES.to_string()],
-        env: HashMap::new(),
-        url: None,
-        headers: HashMap::new(),
-        oauth: false,
-        scopes: vec![],
-        concurrency_class: None,
-        id: None,
-        name: None,
-        enabled: true,
-        allowlist_entry_id: None,
-    };
+    let config: McpServerConfig = serde_json::from_value(json!({
+        "command": script,
+        "args": [MCP_MAX_FRAME_BYTES.to_string()]
+    }))
+    .unwrap();
 
     // No test timeout decides success: with a broken cap, the production
     // handshake timeout produces a different error and this test fails.

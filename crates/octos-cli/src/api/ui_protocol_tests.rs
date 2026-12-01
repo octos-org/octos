@@ -1083,34 +1083,9 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     ] {
         assert_eq!(open(&state, id, request, on).await, expected, "{id}");
     }
-    let (ws, mut rx) = ws_connection_for_test(8);
-    let params = SessionHydrateParams {
-        session_id: SessionKey("local:chat".into()),
-        after: None,
-        include: vec![],
-    };
-    let stores = UiProtocolContractStores::default();
-    let (approvals, questions, turns) = (
-        &stores.approvals,
-        &stores.user_questions,
-        active_turns_registry(),
-    );
     let ledger = event_ledger(&state).await;
-    handle_session_hydrate(
-        &ws,
-        &state,
-        &ledger,
-        approvals,
-        questions,
-        &turns,
-        None,
-        None,
-        on,
-        "h".into(),
-        params,
-    )
-    .await;
-    assert_eq!(recv_rpc_json(&mut rx).await["result"]["work_mode"], "chat");
+    let chat = hydrate_now(&state, &ledger, json!({"session_id":"local:chat"}), on).await;
+    assert_eq!(chat["work_mode"], "chat");
     let mut rows = json!(crate::api::handlers::list_profile_sessions(
         temp.path(),
         &HashSet::new(),
@@ -1136,6 +1111,148 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     stamp_session_work_modes(&mut rows, false);
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
+// T-0751 (N13 P1): a fork inherits the parent's explicit permission selection
+// — never silently widens read_only/deny into the defaults. The table covers
+// all three explicit modes, the no-record default, and the execution gate.
+#[tokio::test]
+async fn fork_inherits_the_parents_explicit_permission_profile() {
+    use octos_core::ui_protocol::{
+        PermissionNetworkPolicy as Net, PermissionProfileMode as Mode, PermissionProfileSelection,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = state_with_sessions(temp.path());
+    let sessions = state.sessions.as_ref().unwrap().clone();
+    let data_dir = temp.path().to_path_buf();
+    let stored = |mode, network| StoredSessionPermissionProfile {
+        selection: PermissionProfileSelection { mode, network },
+        approval_policy: None,
+    };
+    let cases = [
+        (
+            "ro",
+            Some((Mode::ReadOnly, Net::Deny)),
+            Mode::ReadOnly,
+            octos_agent::FileAccessMode::ReadOnly,
+            false,
+        ),
+        (
+            "ww",
+            Some((Mode::WorkspaceWrite, Net::Deny)),
+            Mode::WorkspaceWrite,
+            octos_agent::FileAccessMode::ReadWrite,
+            false,
+        ),
+        (
+            "full",
+            Some((Mode::DangerFullAccess, Net::Allow)),
+            Mode::DangerFullAccess,
+            octos_agent::FileAccessMode::ReadWrite,
+            true,
+        ),
+        (
+            "plain",
+            None,
+            Mode::WorkspaceWrite,
+            octos_agent::FileAccessMode::ReadWrite,
+            true,
+        ),
+    ];
+    for (name, selection, expect_mode, expect_access, expect_net) in cases {
+        let parent = SessionKey(format!("local:{name}"));
+        sessions
+            .lock()
+            .await
+            .add_message(&parent, octos_core::Message::user("root"))
+            .await
+            .unwrap();
+        if let Some((mode, network)) = selection {
+            let stored = stored(mode, network);
+            crate::runtime::session_permissions::persist_session_permission(
+                &data_dir, None, &parent, stored,
+            )
+            .unwrap();
+            session_permission_profiles().set(parent.clone(), None, stored.selection, None);
+            // alan0x r3: the ro row simulates a restart — cold cache, the
+            // selection survives only on disk and must still be inherited.
+            if name == "ro" {
+                session_permission_profiles().remove(&parent, None);
+            }
+        }
+        // alan0x r5: the plain case plants an ORPHAN record at the child
+        // key — first a DIRECTORY so the clear fails and the fork is refused
+        // (fail closed), then a clearable record that must be cleared.
+        let params = |suffix: &str| octos_core::ui_protocol::SessionForkParams {
+            session_id: parent.clone(),
+            new_chat_id: format!("{name}-{suffix}"),
+            copy_messages: None,
+        };
+        if selection.is_none() {
+            let orphan = parent.fork_child(&format!("{name}-child"));
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, true).unwrap();
+            let (ws, mut rx) = ws_connection_for_test(8);
+            handle_session_fork(&ws, &state, None, None, "f0".into(), params("child")).await;
+            let refused = recv_rpc_json(&mut rx).await;
+            assert_eq!(
+                refused["error"]["data"]["kind"],
+                "fork_permission_inherit_failed"
+            );
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, false).unwrap();
+        }
+        let (ws, _rx) = ws_connection_for_test(8);
+        handle_session_fork(&ws, &state, None, None, "f".into(), params("child")).await;
+        let child = parent.fork_child(&format!("{name}-child"));
+        let stored = effective_session_permission_state(&state, &child, None).unwrap();
+        assert_eq!(stored.selection.mode, expect_mode, "{name}: mode");
+        // alan0x P1: the child's record is DURABLE by the time fork returns
+        // (persisted before the transcript was published).
+        if selection.is_some() {
+            let disk = crate::runtime::session_permissions::load_session_permission(
+                &data_dir, None, &child,
+            );
+            assert!(
+                matches!(disk, Ok(Some(_))),
+                "{name}: no durable record for the child"
+            );
+        }
+        // The execution gate rejects danger_full_access in Local (non-solo)
+        // runtime mode by design — the inherited selection is what matters
+        // there; the executable gate is exercised for the safe modes below.
+        if expect_mode == Mode::DangerFullAccess {
+            continue;
+        }
+        let perms = effective_permissions_for_session(&state, &child, None)
+            .await
+            .unwrap();
+        assert_eq!(perms.file_access, expect_access, "{name}: file access");
+        assert_eq!(
+            perms.network == octos_agent::NetworkPolicy::Allowed,
+            expect_net,
+            "{name}: network"
+        );
+    }
+
+    // Execution-level deny regression (T-0746's write proof): the forked
+    // read_only child's real effective permissions feed the write tool — the
+    // write is refused and no file is created.
+    let child = SessionKey("local:ro".into()).fork_child("ro-child");
+    let perms = effective_permissions_for_session(&state, &child, None)
+        .await
+        .unwrap();
+    let target = temp.path().join("fork-probe-746.md");
+    let result = octos_agent::Tool::execute(
+        &octos_agent::WriteFileTool::new(temp.path()).with_file_access(perms.file_access),
+        &serde_json::json!({"path": target.display().to_string(), "content": "FORK_ONLY_746"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !result.success,
+        "a read_only fork child must not write: {}",
+        result.output
+    );
+    assert!(!target.exists(), "the refused write must leave no file");
+}
 
 // UPCR-2026-086: hydrate tool rows carry the ledger's recorded outcome, so
 // a reloaded client no longer guesses success/failure from the output text —
@@ -1152,6 +1269,8 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
     {
         let mut sessions = state.sessions.as_ref().unwrap().lock().await;
         let mut assistant = Message::assistant_with_thread("running tools", ThreadId("t".into()));
+        assistant.media.push("report.csv".into());
+        assistant.reasoning_content = Some("trace".into());
         assistant.tool_calls = Some(vec![
             call("call-1", "exec"),
             call("call-2", "exec"),
@@ -1209,57 +1328,51 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         .unwrap();
     let b8 = tool_completed(&session_id, &new_turn(), "call-8", "exec", Some(true));
     ledger.append_notification(b8);
-    let (ws, mut rx) = ws_connection_for_test(8);
-    let params = SessionHydrateParams {
-        session_id: session_id.clone(),
-        after: None,
-        include: vec![],
-    };
-    let stores = UiProtocolContractStores::default();
-    let turns = active_turns_registry();
-    handle_session_hydrate(
-        &ws,
-        &state,
-        &ledger,
-        &stores.approvals,
-        &stores.user_questions,
-        &turns,
-        None,
-        None,
-        ConnectionUiFeatures::default(),
-        "h".into(),
-        params,
-    )
-    .await;
-    let result = recv_rpc_json(&mut rx).await;
-    let messages = result["result"]["messages"].as_array().unwrap();
-    let row = |id: &str| {
-        messages
-            .iter()
-            .find(|row| row["tool_call_id"] == id)
-            .unwrap_or_else(|| panic!("no hydrated row for {id}"))
-    };
-    assert_eq!(row("call-1")["is_error"], true);
-    assert_eq!(row("call-2")["is_error"], false);
-    assert_eq!(row("call-3")["is_error"], true);
-    assert!(row("call-4").get("is_error").is_none());
-    // Reused id with opposite outcomes: both rows omit is_error.
-    let call5: Vec<_> = messages
-        .iter()
-        .filter(|row| row["tool_call_id"] == "call-5")
-        .collect();
-    assert_eq!(call5.len(), 2);
-    for row in call5 {
-        assert!(row.get("is_error").is_none(), "{row}");
+    for projection_envelope_v2 in [false, true] {
+        let features = ConnectionUiFeatures {
+            projection_envelope_v2,
+            ..Default::default()
+        };
+        let read = |params| hydrate_now(&state, &ledger, params, features);
+        let result = read(json!({"session_id":session_id})).await;
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["media"], json!(["report.csv"]));
+        assert_eq!(
+            messages[0].get("reasoning_content").is_some(),
+            projection_envelope_v2
+        );
+        let mut cursor = json!({"snapshot":result["cursor"], "seq":0, "offset":0,
+        "through_seq":1, "through_persisted_at":messages[1]["persisted_at"]});
+        for expected in &messages[..2] {
+            let mut page = read(json!({"session_id":session_id, "message_cursor":cursor})).await;
+            let row = page["message_chunk"].as_object_mut().unwrap();
+            cursor = row.remove("next").unwrap();
+            assert_eq!(row.remove("offset"), Some(json!(0)));
+            assert_eq!(row, expected.as_object().unwrap());
+        }
+        assert!(cursor.is_null());
+        let row = |id: &str| {
+            messages
+                .iter()
+                .find(|row| row["tool_call_id"] == id)
+                .unwrap_or_else(|| panic!("no hydrated row for {id}"))
+        };
+        assert_eq!(row("call-1")["is_error"], true);
+        assert_eq!(row("call-2")["is_error"], false);
+        assert_eq!(row("call-3")["is_error"], true);
+        assert!(row("call-4").get("is_error").is_none());
+        // Reused id with opposite outcomes: both rows omit is_error.
+        for ambiguous in ["call-5", "call-6"] {
+            let rows: Vec<_> = messages
+                .iter()
+                .filter(|row| row["tool_call_id"] == ambiguous)
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row.get("is_error").is_none()));
+        }
+        assert!(row("call-7").get("is_error").is_none());
+        assert!(row("call-8").get("is_error").is_none());
     }
-    let call6: Vec<_> = messages
-        .iter()
-        .filter(|row| row["tool_call_id"] == "call-6")
-        .collect();
-    assert_eq!(call6.len(), 2);
-    assert!(call6.iter().all(|row| row.get("is_error").is_none()));
-    assert!(row("call-7").get("is_error").is_none());
-    assert!(row("call-8").get("is_error").is_none());
 }
 
 // T-0752 (T-0746 F-02): hydrate must not replay the trimmed turns' sections.
@@ -1341,20 +1454,16 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         .await
         .unwrap();
 
-    let stores = UiProtocolContractStores::default();
-    let turns = active_turns_registry();
     let hydrated = hydrate_now(
         &state,
         &ledger,
-        &stores,
-        &turns,
-        &session_id,
-        None,
-        vec![],
-        true,
+        json!({"session_id":session_id}),
+        ConnectionUiFeatures {
+            projection_envelope_v2: true,
+            ..Default::default()
+        },
     )
     .await;
-    let hydrated = &hydrated;
     assert_eq!(hydrated["messages"].as_array().unwrap().len(), 1);
     let turns_json = hydrated["turns"].as_array().unwrap();
     assert_eq!(turns_json.len(), 1);
@@ -1388,12 +1497,9 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     let incremental = hydrate_now(
         &state,
         &ledger,
-        &stores,
-        &turns,
-        &session_id,
-        Some(head_seq - 1),
-        vec!["turns".into()],
-        false,
+        json!({"session_id":session_id,
+        "after":{"stream":session_id, "seq":head_seq-1}, "include":["turns"]}),
+        Default::default(),
     )
     .await;
     assert!(
@@ -2057,8 +2163,9 @@ async fn host_scope_denies_an_already_loaded_foreign_profile() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         return;
     }
@@ -2077,7 +2184,23 @@ async fn host_scope_denies_an_already_loaded_foreign_profile() {
         .profiles
         .insert("foreign".into(), foreign);
     assert!(resolve_session_profile_runtime(&state, Some("foreign")).is_some());
+    use crate::autonomy::agent_orchestrator::InProcessAgentOrchestrator;
+    let check_timer = |queue: InProcessAgentOrchestrator| {
+        let target = SessionKey::new("web", "timer");
+        let _ = queue.enqueue_cron_fire_continuation(&target, "allowed", "tick", 1, "tick", false);
+        assert_eq!(
+            queue.pending_continuation_count_for_session_for_test(&target, "allowed"),
+            1
+        );
+    };
+    let queue = InProcessAgentOrchestrator::default();
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(store.path().join("supervisor-snapshot.json"), b"{").unwrap();
+    let error = queue.configure_supervisor_store(store.path()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    check_timer(queue);
     crate::runtime::host_scope::enable("allowed").unwrap();
+    check_timer(InProcessAgentOrchestrator::default());
     assert!(resolve_session_profile_runtime(&state, Some("allowed")).is_some());
     assert!(resolve_session_profile_runtime(&state, Some("foreign")).is_none());
     assert!(resolve_session_profile_runtime(&state, None).is_none());
@@ -2251,20 +2374,6 @@ async fn bc9_sf1_disconnect_releases_build_cache_slot() {
 // (docs/adr/personal-memory-tiers.md). Pure helpers; the handlers add only
 // the identity → runtime resolution shared with `memory/overview`.
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------
-// Oversized hydrate: shrink low-value fields first, never blank a reply.
-// A long coding session's `session/hydrate` reply is several MiB, spread
-// over hundreds of reasoning / tool-output / reply strings. Truncating
-// largest-first with a leftover budget blanked the biggest fields outright
-// — often the assistant's own replies — with `[oversized field omitted]`.
-// ---------------------------------------------------------------------
-
-// --- server/shutdown: stop a local --solo `octos serve` from a UI client ---
-
-// --- session keep-alive: an open Session must not age out of the runtime
-// cache under a client that is simply reading (see
-// APPUI_SESSION_KEEPALIVE_INTERVAL).
 
 // ── UPCR-2026-036: `octos serve --host-managed` ─────────────────────────────
 
@@ -2518,6 +2627,82 @@ async fn memory_delete(
     )
     .await;
     recv_rpc_json(&mut rx).await
+}
+
+#[tokio::test]
+async fn recall_records_page_and_delete_only_the_authorized_persisted_version() {
+    use octos_memory::{RecallStore, Record, RecordKind};
+    let (dir, state, _) = memory_state(&[]);
+    let open = || RecallStore::open(dir.path(), Default::default()).unwrap();
+    let store = open();
+    let doc = Record::new(
+        "doc:mail:1",
+        RecordKind::Document,
+        "mail",
+        chrono::Utc::now(),
+        "first",
+        "",
+    );
+    let mut changed = doc.clone();
+    changed.body = Some("edited".into());
+    let peer = Record::new(
+        "episode:2",
+        RecordKind::Episode,
+        "episodes",
+        doc.timestamp,
+        "",
+        "",
+    );
+    let bank = Record::new(
+        "bank:saved",
+        RecordKind::Knowledge,
+        "bank",
+        doc.timestamp,
+        "",
+        "",
+    );
+    store.upsert(vec![doc, peer, bank], vec![]).unwrap();
+    let cmd = |m, p| UiCommand::from_method_and_params(m, p).unwrap();
+    let call = |m, p| memory_records::execute(&store, cmd(m, p));
+    let page = call("memory/records", json!({"limit":1})).unwrap();
+    let old = &page["records"][0]["version"];
+    assert_eq!(page["next_cursor"], "doc:mail:1");
+    let tail = call("memory/records", json!({"cursor":page["next_cursor"]})).unwrap();
+    assert_eq!(tail["records"][0]["id"], "episode:2");
+    assert!(tail["next_cursor"].is_null());
+    assert_eq!(
+        call("memory/record_sources", json!({})).unwrap()["sources"],
+        json!(["episodes", "mail"])
+    );
+    store.upsert(vec![changed], vec![]).unwrap();
+    let del =
+        |id, version: &Value| call("memory/record_delete", json!({"id":id,"version":version}));
+    let stale = del("doc:mail:1", old).unwrap_err();
+    assert_eq!(stale.code, -32171);
+    let version = &stale.data.unwrap()["current_version"];
+    let (ws, mut rx) = ws_connection_for_test(8);
+    let foreign = SessionKey::with_profile("grace", "local", "web");
+    let params = json!({"id":"doc:mail:1","version":version,"session_id":foreign});
+    memory_records::handle(
+        &ws,
+        &state,
+        &HeaderMap::new(),
+        Some(&memory_user("ada")),
+        "deny".into(),
+        cmd("memory/record_delete", params),
+    )
+    .await;
+    let denied = recv_rpc_json(&mut rx).await;
+    assert_eq!(denied["error"]["code"], -32602);
+    assert_eq!(denied["error"]["data"]["auth_scope_violation"], true);
+    assert_eq!(del("bank:saved", version).unwrap_err().code, -32170);
+    store.touch("doc:mail:1").unwrap();
+    assert_eq!(del("doc:mail:1", version).unwrap()["version"], *version);
+    assert_eq!(del("doc:mail:1", version).unwrap_err().code, -32170);
+    drop(store);
+    let persisted = open();
+    assert!(persisted.get("doc:mail:1").unwrap().is_none());
+    assert!(persisted.get("bank:saved").unwrap().is_some());
 }
 
 const MEM_E1: &str = "likes green tea (updated: 2026-01-01) ^m4k2abq";
@@ -3318,6 +3503,36 @@ fn reviewed_install_keeps_the_existing_profile_isolation_scope() {
             .expect("the connection's own profile is in scope"),
         "alice"
     );
+}
+
+#[test]
+fn catalog_reports_only_declared_model_capabilities() {
+    let catalog = raw_catalog_result(&AppState::empty_for_tests(), None).unwrap();
+    let families = &catalog["families"];
+    let vertex = families["vertex"].as_object().unwrap();
+    assert!(!vertex.contains_key("default_base_url"));
+    assert_eq!(
+        families["openrouter"]["default_base_url"],
+        "https://openrouter.ai/api/v1"
+    );
+    for (family, model, vision, tools) in [
+        ("moonshot", "kimi-k3", Some(true), Some(true)),
+        (
+            "openrouter",
+            "deepseek/deepseek-v4-flash",
+            Some(false),
+            Some(true),
+        ),
+        ("ollama", "llama3.2", None, None),
+    ] {
+        let rows = families[family]["models"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == model).unwrap();
+        assert_eq!(
+            row.get("supports_vision"),
+            vision.map(|v| json!(v)).as_ref()
+        );
+        assert_eq!(row.get("supports_tools"), tools.map(|v| json!(v)).as_ref());
+    }
 }
 
 #[test]

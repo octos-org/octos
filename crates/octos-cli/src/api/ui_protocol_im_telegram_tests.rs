@@ -420,7 +420,7 @@ async fn neither_an_unreadable_update_nor_a_panic_holds_up_the_bot_and_it_is_pol
                 assert_ne!(message.text, "panic", "a bug that panics on one message");
             }
         };
-        poll_with(&bot, handle, |_| async {}).await
+        poll_with(&bot, &Default::default(), handle, |_| async {}).await
     });
     until("asking from 64", || fake.asked_from(64).then_some(())).await;
     assert_eq!(*seen.lock().unwrap(), ["one", "panic", "two"]);
