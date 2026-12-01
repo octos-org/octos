@@ -64,7 +64,7 @@ main() {
     bash "$BUNDLE" test-bundle-aarch64-apple-darwin.tar.gz \
         || fail "bundle-release.sh failed for the tar.gz case"
     assert_checksum_sidecar test-bundle-aarch64-apple-darwin.tar.gz
-    tar tzf test-bundle-aarch64-apple-darwin.tar.gz | grep -qx 'skill-evolve' \
+    tar tzf test-bundle-aarch64-apple-darwin.tar.gz | grep -x 'skill-evolve' >/dev/null \
         || fail 'registered skill-evolve executable is absent from the release'
 
     # An incomplete build must fail rather than silently omit a registered skill.

@@ -214,6 +214,11 @@ octos completions bash --dynamic skills     # ./.octos/skills 中的技能
 
 ## `octos cron`
 
+新建 Cron 表达式必须语法合法，并在所选时区（CLI 使用 UTC）中至少有一次
+不晚于 2099-12-31 的未来执行。无效日期、已过期年份和永不执行的表达式会在
+写入 `cron.json` 前失败；agent cron 工具使用同一校验，已有存量调度语义不变。
+CLI/工具仍允许可选年份和字段内部空格；OUP `cron/create` 仍只接受严格六字段。
+
 管理定时任务。
 
 ```bash
@@ -233,6 +238,11 @@ octos cron add --name "once" --message "Run migration" --at "2025-03-01T09:00:00
 ```
 
 Cron 表达式使用标准语法。任务支持可选的 `timezone` 字段，使用 IANA 时区名称（如 `"America/New_York"`、`"Asia/Shanghai"`）。未指定时默认使用 UTC。
+
+CLI 创建任务时选择存储中尚未占用的随机 ID。添加和删除保留其他任务的原始 JSON
+及调度。若待删除 ID 匹配多个历史任务，操作会报错且不写盘；请先解决
+`.octos/cron.json` 中的重复 ID 再重试。CLI 不会自动改名旧任务，也不负责与运行中
+gateway 的同时写入协调。
 
 ---
 

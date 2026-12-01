@@ -19,22 +19,40 @@
 //!
 //! Each method has a call budget and bounded JSON input and output. There is
 //! no `mod.tool`, filesystem, process, clock or network module.
+//!
+//! Windows ARM64 has no OctoScript VM (#3411: makepad-stitch needs the
+//! `sysv64` ABI). There the request/response checks still compile, but
+//! [`build_request`], [`parse_response`] and [`check_engine_source`] return
+//! an error, and [`super::enabled`] is false, so no engine is ever run.
 
+// Without the VM the host-module handlers below have no caller.
+#![cfg_attr(all(windows, target_arch = "aarch64"), allow(dead_code))]
+
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 use std::cell::Cell;
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 use std::rc::Rc;
 use std::time::Duration;
 
 // The native-method macros expand to these names unqualified.
 #[allow(unused_imports)]
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 use makepad_script::{
     LiveId, NIL, ScriptIp, ScriptValue, id, id_lut, script_args_def, script_err_not_allowed,
     script_value,
 };
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 use octoscript_core::{
     ExecutionLimits, Runtime, decode_bounded_script_json, encode_bounded_script_json, vm,
 };
 use serde_json::{Value, json};
 use url::Url;
+
+/// Whether this target has the OctoScript VM that runs engine scripts.
+pub const SCRIPTS_SUPPORTED: bool = cfg!(not(all(windows, target_arch = "aarch64")));
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+const NO_VM: &str = "OctoScript engines are not supported on Windows ARM64 (#3411)";
 
 /// Largest response body handed to `parse_response`.
 pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
@@ -112,6 +130,7 @@ pub fn check_url(raw: &str, allowed: &[String], allow_http: bool) -> Result<Url,
     Ok(u)
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn limits() -> ExecutionLimits {
     ExecutionLimits {
         max_string_bytes: MAX_BODY_BYTES + 64 * 1024,
@@ -380,10 +399,12 @@ fn matches_tool(input: &Value) -> Result<Value, String> {
     Ok(json!({ "matched": super::topic::matches_query(query, text) }))
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 type Handler = Box<dyn Fn(&Value) -> Result<Value, String>>;
 
 /// Install a frozen host module whose methods take and return one bounded
 /// JSON record, each with a call budget.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn install_module(rt: &mut Runtime, name: &str, methods: Vec<(&'static str, usize, Handler)>) {
     rt.configure(|vm: &mut vm::ScriptVm| {
         let module = vm.new_module(LiveId::from_str(name));
@@ -457,6 +478,7 @@ fn install_module(rt: &mut Runtime, name: &str, methods: Vec<(&'static str, usiz
     });
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn runtime(engine: &SandboxEngine<'_>, body: Option<&str>) -> Result<Runtime, String> {
     let mut rt = Runtime::with_limits((), (), limits()).map_err(|e| e.to_string())?;
     let body: Option<String> = body.map(String::from);
@@ -500,6 +522,7 @@ fn runtime(engine: &SandboxEngine<'_>, body: Option<&str>) -> Result<Runtime, St
 
 /// Evaluate `call` (an expression over the engine's functions and the
 /// `input` global) and return its value as JSON.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn run(
     engine: &SandboxEngine<'_>,
     input: &Value,
@@ -524,6 +547,11 @@ fn run(
     }
     rt.script_value_as_json(ev.value, MAX_JSON_BYTES, MAX_JSON_DEPTH)
         .map_err(|e| format!("{}: result is not bounded JSON: {e}", engine.id))
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn run(engine: &SandboxEngine<'_>, _: &Value, _: Option<&str>, _: &str) -> Result<Value, String> {
+    Err(format!("{}: {NO_VM}", engine.id))
 }
 
 /// Diagnostics carry the VM's Rust source location in parentheses; keep
@@ -668,6 +696,7 @@ pub fn parse_response(
 }
 
 /// Syntax check plus the two required functions.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 pub fn check_engine_source(source: &str) -> Result<(), String> {
     let report = octoscript_core::check_syntax(source).map_err(|e| e.to_string())?;
     if !report.valid {
@@ -688,7 +717,12 @@ pub fn check_engine_source(source: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub fn check_engine_source(_: &str) -> Result<(), String> {
+    Err(NO_VM.to_string())
+}
+
+#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
 mod tests {
     use super::*;
 

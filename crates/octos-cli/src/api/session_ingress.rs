@@ -28,7 +28,11 @@ pub(crate) async fn ws_handler(
     };
 
     let session_id = SessionKey(session_id);
-    let grant = match state.work_secret_store.validate(&session_id.0, &token) {
+    let grant = match state
+        .work_secret_store
+        .validate_async(&session_id.0, &token)
+        .await
+    {
         Ok(grant) => grant,
         Err(error) => {
             let (status, message) = match error {
@@ -59,13 +63,7 @@ pub(crate) async fn ws_handler(
     }
 
     super::ui_protocol_transport::ws_handler_for_session_ingress(
-        state,
-        session_id,
-        grant.profile_id,
-        token,
-        headers,
-        uri,
-        ws,
+        state, session_id, grant, token, headers, uri, ws,
     )
     .await
 }

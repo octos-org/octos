@@ -96,8 +96,8 @@ fn fleet_sandbox_is_isolating(sandbox_cfg: &octos_agent::sandbox::SandboxConfig)
 /// reads git needs, AND run the POSIX sh strings the flow feeds the worker.
 /// Computed at serve boot (mirrors [`fleet_sandbox_is_isolating`]) from the
 /// base sandbox's `supports_repo_git_write()` AND `runs_posix_sh()`: the write
-/// capability is `true` for bwrap and unrestricted-read macOS, `false` for
-/// docker, restricted-read macOS, Landlock, AppContainer, and no sandbox; the
+/// capability is `true` for bwrap and macOS, `false` for docker, Landlock,
+/// AppContainer, and no sandbox; the
 /// sh capability keeps a future full-FS backend that wraps `cmd /C` from
 /// degrading every worktree attempt into empty-branch rejections (#2707 — the
 /// populate/commit commands are POSIX sh, see `octos-core`'s `git_worktree`).
@@ -932,6 +932,20 @@ impl Executable for ServeCommand {
 }
 
 impl ServeCommand {
+    fn workspace_allowed_roots(cwd: &std::path::Path) -> Vec<PathBuf> {
+        let mut roots = vec![cwd.to_path_buf()];
+        if let Ok(configured) = std::env::var("OCTOS_WORKSPACE_ALLOWED_ROOTS") {
+            roots.extend(
+                configured
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|root| !root.is_empty())
+                    .map(PathBuf::from),
+            );
+        }
+        roots
+    }
+
     async fn run_async(self) -> Result<()> {
         if self.shared && self.host != "127.0.0.1" {
             eyre::bail!("--shared requires --host 127.0.0.1");
@@ -1291,6 +1305,54 @@ impl ServeCommand {
             crate::profiles::ProfileStore::open(&state_home, &data_dir)
                 .wrap_err("failed to open profile store")?,
         );
+        // UPCR-2026-R1EFC56A3/T-0652: the server-level chats root is fixed
+        // before the first sandbox is built. Profiles present now keep their
+        // legacy root; profiles created while this process runs use the
+        // stable root below. Overlap with a profile or a workspace a Code
+        // session may use is a startup error, never a later fallback.
+        let all_profiles = profile_store
+            .list()
+            .wrap_err("failed to list profiles while validating the server chats root")?;
+        let profile_data_dirs = all_profiles
+            .iter()
+            .map(|profile| {
+                let mut profile = profile.clone();
+                if crate::runtime::host_scope::active() {
+                    profile.data_dir = None;
+                }
+                profile_store.resolve_data_dir(&profile)
+            })
+            .collect::<Vec<_>>();
+        let workspace_allowed_roots = Self::workspace_allowed_roots(&cwd);
+        let mut chats_root_workspace_roots = workspace_allowed_roots.clone();
+        if let Some(default_cwd) = &config.appui.default_session_cwd {
+            chats_root_workspace_roots.push(default_cwd.clone());
+        }
+        for profile_data_dir in &profile_data_dirs {
+            chats_root_workspace_roots.extend(
+                crate::runtime::workspace_history::load(profile_data_dir)
+                    .wrap_err("failed to load workspace history while validating chats root")?,
+            );
+            chats_root_workspace_roots.extend(
+                crate::api::workspace_registry::registered_workspace_roots(profile_data_dir)
+                    .wrap_err("failed to load workspace catalog while validating chats root")?,
+            );
+        }
+        let server_chats_root = crate::runtime::chat_workspace::configure_server_root(
+            &state_home,
+            &profile_data_dirs,
+            &chats_root_workspace_roots,
+        )
+        .wrap_err("server chats root is unsafe")?;
+        crate::runtime::chat_workspace::install_missing_root_healer();
+        tracing::info!(
+            server_chats_root = %server_chats_root.display(),
+            "reserved server chats root"
+        );
+        for profile_data_dir in &profile_data_dirs {
+            crate::runtime::chat_workspace::register_existing_profile(profile_data_dir)
+                .wrap_err("failed to reserve an existing profile's legacy chats root")?;
+        }
         // Operator goal transitions must serialize with the live
         // orchestrator. The data-dir serve lock tells the CLI whether this
         // endpoint is mandatory; a missing endpoint while the lock is held is
@@ -1353,7 +1415,6 @@ impl ServeCommand {
         // contention.
         let mut profile_runtimes: HashMap<String, Arc<crate::runtime::ProfileRuntime>> =
             HashMap::new();
-        let all_profiles = profile_store.list().unwrap_or_default();
         for profile in &all_profiles {
             if crate::runtime::host_scope::profile().is_some_and(|id| id != profile.id) {
                 continue;
@@ -1574,7 +1635,7 @@ impl ServeCommand {
                             keeper_profile_id: rt.profile_id.clone(),
                             // §5 gate condition 3: only take the worktree flow when
                             // the resolved backend supports full-FS write (bwrap /
-                            // full-read macOS) AND runs the POSIX sh the worker-side
+                            // macOS) AND runs the POSIX sh the worker-side
                             // commands are written in (#2707). Otherwise every task
                             // falls back to a scratch workspace so a non-supporting
                             // backend never loses a deliverable.
@@ -1978,6 +2039,7 @@ impl ServeCommand {
             profile_skill_mutation_locks: Arc::new(crate::api::ProfileSkillMutationLocks::new()),
             sessions,
             broadcaster,
+            im_status: crate::api::ui_protocol_transport::im_status::ImStatusRegistry::default(),
             started_at: chrono::Utc::now(),
             auth_token,
             admin_token_store: Arc::new(crate::admin_token_store::AdminTokenStore::new(&data_dir)),
@@ -2064,19 +2126,7 @@ impl ServeCommand {
             appui_default_session_cwd: config.appui.default_session_cwd.clone(),
             // UPCR-2026-060: registration is limited to the actual serve cwd
             // plus explicitly configured roots, never the whole home or `/`.
-            workspace_allowed_roots: {
-                let mut roots = vec![cwd.clone()];
-                if let Ok(configured) = std::env::var("OCTOS_WORKSPACE_ALLOWED_ROOTS") {
-                    roots.extend(
-                        configured
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|root| !root.is_empty())
-                            .map(PathBuf::from),
-                    );
-                }
-                roots
-            },
+            workspace_allowed_roots,
             // Issue #1001 follow-up: in-memory signed-preview token
             // cache backs `POST /api/my/preview/sign` /
             // `GET /api/preview-signed/...` so the SPA iframe can drop
@@ -2147,6 +2197,17 @@ impl ServeCommand {
             // only). Keep this install ahead of any future eager boot reconcile.
             crate::api::ui_protocol_transport::spawn_monitor_expired_sink(state.clone());
         }
+
+        // T-0654: `serve.im` bots are this serve's alone. Take them and check
+        // every binding before a gateway starts or a request arrives; held
+        // until serve exits. Without `serve.im` nothing here runs.
+        let _serve_im = match config.serve.as_ref().filter(|serve| !serve.im.is_empty()) {
+            Some(serve) => Some(
+                crate::api::ui_protocol_transport::start_serve_im(&state, &serve.im, &data_dir)
+                    .await?,
+            ),
+            None => None,
+        };
 
         if self.stdio {
             crate::api::ui_protocol_transport::stdio_connection(state).await?;

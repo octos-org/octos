@@ -6,7 +6,7 @@
 
 ## T-0581 第二轮：同链路合并与共享 setup
 
-当前静态清单 **114 = 92 lib + 22 integration**；Linux 实际 113，唯一缺席仍为 Windows validator。只处理上述第一轮保留项，不恢复已删测试。三项同链路合并均先迁入全部探针和断言，再删除重复测试名：
+当前静态清单 **122 = 100 lib + 22 integration**（含 #1796 新增的 5 个 lib 与 #3326 新增的 3 个隐藏目录 fail-closed 回归）；Linux 实际 121（唯一缺席为 Windows validator），macOS 实际 121（缺席 Linux real-bwrap），Windows 实际 117（另缺席 real-bwrap、两个 Unix spawn 及 Unix backend 构造）。只处理上述第一轮保留项，不恢复已删测试。三项同链路合并均先迁入全部探针和断言，再删除重复测试名：
 
 | 合并前 | 合并后 | 保留的完整性质 |
 |---|---|---|
@@ -46,6 +46,7 @@
 | tools::spawn::tests::should_reject_cross_session_and_cancelled_native_feedback | 1 | 拒绝跨会话/已取消的原生反馈 |
 | tools::spawn::tests::should_continue_feedback_queued_during_native_terminal_delivery | 1 | 终态投递期间排队的反馈继续处理 |
 | tools::spawn::tests::should_allow_nested_native_worker_to_send_feedback_to_its_child | 1 | 嵌套原生 worker 可向其子发反馈 |
+| tools::spawn::tests::background_deliverable_uses_configured_root_under_real_sandbox | 1 | 真实 bwrap/macOS 只读后端中 configured-root child 写交付、读只读输入并登记 output，workspace/其它目录越界写拒绝且无 workspace state |
 | native_subagent::tests::should_not_lose_feedback_admitted_across_native_completion | 1 | 原生完成边界不丢失已准入反馈 |
 | native_subagent::failed_handoff_tests::should_report_failed_native_handoff_instead_of_completed_predecessor | 1 | 原生移交失败不误报为前任完成 |
 | agent::loop_runner::tests::continuation_tool_identity_matches_conversation_and_native_observers | 1 | conversation/native 两入口的 continuation owner 与会话身份一致 |
@@ -84,10 +85,19 @@
 | 测试名 | 类别 | 守护性质 |
 |---|---|---|
 | sandbox::tests::confining_backends_never_report_noop_or_refusal | 3 | 隔离后端绝不报告 noop 或拒绝 |
+| sandbox::tests::deliverable_root_is_the_only_bwrap_and_macos_write_exception | 3 | bwrap 后置 rw bind 与 macOS SBPL 只授权 deliverable root，sibling 无写 grant |
+| sandbox::tests::real_bwrap_deliverable_grant_keeps_failure_and_cancellation_boundaries | 3 | 真实 bwrap 下只读父目录中的 root 可写、只读输入可读、越界写红、timeout kill 后无迟到写入；后端不可用显式 skip |
+| sandbox::tests::unsafe_macos_deliverable_root_fails_closed_without_running_the_command | 3 | SBPL metacharacter deliverable root 不执行原命令且 fail-closed |
+| tools::spawn::tests::nested_deliverable_root_cannot_be_redirected_by_child_symlink | 3 | nested root 位于可写 child dir 外，预置旧 children symlink 不能重定向 host clean/seed 或新 grant |
 | sandbox::tests::should_degrade_loudly_not_refuse_when_auto_finds_no_backend | 3 | 无后端时响亮降级而非拒绝 |
 | sandbox::tests::should_never_refuse_a_default_config_on_any_host | 3 | 默认配置在任何主机上不拒绝 |
 | sandbox::tests::refusing_sandbox_command_refuses_and_never_runs_the_original | 3 | 拒绝沙箱命令绝不执行原命令 |
+| sandbox::tests::should_refuse_when_a_non_hiding_backend_cannot_resolve_hidden_folder | 3 | 非隐藏后端遇到不可解析的隐藏目录时拒绝命令，不把缺失当安全 |
+| sandbox::tests::should_refuse_when_an_existing_hidden_folder_fails_owner_validation | 3 | 已解析的隐藏目录也要通过 owner 校验，身份不符时命令不执行 |
+| sandbox::tests::should_heal_when_a_non_hiding_backend_owner_unregisters_missing_folder | 3 | 非隐藏后端在 owner 证明缺失 root 可注销后执行命令，不自作主张放行 |
 | sandbox::bwrap::tests::test_bwrap_sandbox_env_sanitization | 3 | bwrap 环境变量脱敏 |
+| sandbox::bwrap::tests::should_refuse_when_hidden_folder_was_renamed | 3 | bwrap 隐藏目录启动前被改名时 fail closed，不静默跳过遮蔽 |
+| sandbox::macos::tests::should_refuse_rules_when_hidden_folder_was_deleted | 3 | macOS 隐藏目录规则生成失败时拒绝命令，不发只针对旧路径的策略 |
 | tools::shell::tests::bash_file_writes_deny_refuses_write_command | 3 | bash 文件写 deny 拒绝写命令 |
 | tools::shell::tests::shell_safe_policy_still_denies_with_scope_present | 3 | 有 scope 时安全策略仍拒绝 |
 | tools::ssrf::tests::test_check_ssrf_blocks_ipv4_mapped_ipv6_private | 3 | SSRF 拦截 IPv4 映射 IPv6 私网 |
@@ -171,7 +181,6 @@
 |---|---|---|
 | tests/security_sandbox.rs::should_allow_write_inside_workspace | 3 | macOS sandbox-exec 内核 write/tmp/Python/cross-user/read/network 隔离，非 decision/profile 等价物 |
 | tests/security_sandbox.rs::should_block_write_outside_workspace | 3 | macOS sandbox-exec 内核 write/tmp/Python/cross-user/read/network 隔离，非 decision/profile 等价物 |
-| tests/security_sandbox.rs::should_block_write_to_etc | 3 | macOS sandbox-exec 内核 write/tmp/Python/cross-user/read/network 隔离，非 decision/profile 等价物 |
 | tests/security_sandbox.rs::should_block_write_to_home | 3 | macOS sandbox-exec 内核 write/tmp/Python/cross-user/read/network 隔离，非 decision/profile 等价物 |
 | tests/security_sandbox.rs::should_block_tmp_write_without_tmp_allowance | 3 | macOS sandbox-exec 内核 write/tmp/Python/cross-user/read/network 隔离，非 decision/profile 等价物 |
 | tests/security_sandbox.rs::should_allow_tmp_write_with_explicit_tmp_allowance | 3 | macOS sandbox-exec 内核 write/tmp/Python/cross-user/read/network 隔离，非 decision/profile 等价物 |
@@ -188,3 +197,36 @@
 | tests/spawn_only_interrupt_cancellation.rs::supervisor_cancel_aborts_running_spawn_only_task | 4 | detached future 真 drop 与 router.mark_terminal 真实取消收尾 |
 | tests/spawn_only_interrupt_cancellation.rs::cancel_runs_terminal_teardown_for_routed_spawn_only_task | 4 | detached future 真 drop 与 router.mark_terminal 真实取消收尾 |
 | tests/validator_runner.rs::windows_command_validator_fails_closed_when_appcontainer_helper_vanished | 4 | Windows AppContainer helper 缺失时 fail-closed，marker 证明不 raw host spawn |
+
+## Declared task inputs (UPCR-2026-RBC0874AA)
+
+| Test | Category | Property guarded |
+|---|---:|---|
+| `task_inputs::tests::should_deliver_text_data_and_an_image_whole_when_they_fit` | 5 | Text, data and an image are each delivered whole, with a digest and a manifest line; the image as frozen media. |
+| `task_inputs::tests::should_deny_a_path_the_worker_may_not_read` | 3 | A path outside the worker's filesystem authority is left out as denied and never read. |
+| `task_inputs::tests::should_hold_a_session_worker_to_its_session_scope` | 3 | A session worker's inputs are held to that session's scope, as its file tools are. |
+| `task_inputs::tests::should_hold_a_confined_session_to_what_its_read_file_reads` | 3 | A session whose `read_file` is confined to its workspace is given no declared input outside it and no image, where the same scope unconfined is given both. |
+| `task_inputs::tests::should_look_only_in_a_future_workers_directory_and_only_where_the_asker_may_read` | 3 | A check made for a peer that will work in its own checkout reports what that checkout holds, not what the asking session's directory holds, and looks at no path the asker may not read. |
+| `task_inputs::tests::should_decide_by_size_what_size_decides_without_reading_the_file` | 5 | An image over the per-image limit, a file over 10 MB and a text file that cannot fit the budget are left out from their size, unread; the bytes-per-token bound that rule rests on holds for ASCII, CJK and emoji. |
+| `task_inputs::tests::should_report_a_checked_file_as_resolving_it_would_while_keeping_none_of_it` | 4 | A check reports a file's size, digest and cost exactly as resolving it does, though it keeps none of its bytes; a file that cannot fit even alone is left out before the budget is shared. |
+| `task_inputs::tests::should_send_an_image_the_sender_also_attached_once_as_the_frozen_input` | 4 | An attached copy of a declared image gives way to the frozen snapshot, which carries the required marker; a different image is left in place. |
+| `task_inputs::tests::should_not_leak_the_actual_digest_when_a_pin_mismatches` | 3 | A sha256 mismatch reports only the mismatch, never the file's actual digest prefix. |
+| `task_inputs::tests::should_leave_out_whole_optional_inputs_when_the_budget_runs_out` | 5 | Over budget, an optional input is left out whole with the reason; nothing is cut to fit. |
+| `task_inputs::tests::should_say_an_image_is_unsupported_when_the_model_takes_no_images` | 5 | An image for a model that takes none is reported unsupported, not attached. |
+| `task_inputs::tests::should_deliver_a_file_once_when_it_is_declared_twice` | 4 | A file declared twice is delivered once; the repeat is reported as a duplicate. |
+| `task_inputs::tests::should_require_a_file_when_any_of_its_declarations_does` | 5 | A file is required when any declaration of it is. |
+| `task_inputs::tests::should_refuse_what_it_cannot_deliver_in_the_declared_form` | 5 | A file that cannot be delivered as the declared kind is refused with the reason, not coerced. |
+| `task_inputs::tests::should_fence_a_file_so_its_own_fences_cannot_end_it` | 3 | A delivered file's own code fences cannot close its block and pass as instructions. |
+| `task_inputs::tests::should_append_inputs_to_the_brief_when_attaching` | 4 | Attaching leaves the brief intact and adds the inputs and their media after it. |
+| `task_inputs::tests::should_report_an_image_no_model_request_can_carry_instead_of_attaching_it` | 5 | An image over the request limit, or in a format models cannot view, is reported unsupported and never called delivered. |
+| `tools::peer_handoff::tests::should_hand_declared_inputs_to_the_host_when_the_handoff_names_them` | 2 | `peer_handoff` offers `inputs` in its schema and passes the parsed declaration to the host. |
+| `tools::peer_handoff::tests::should_stage_nothing_when_the_declared_inputs_are_malformed` | 5 | A malformed declaration fails the handoff before the host stages anything. |
+| `tools::peer_send_input::tests::should_hand_a_messages_declared_inputs_to_the_host_and_send_nothing_malformed` | 2 | `peer_send_input` passes a message's declared inputs to the host and says in its result that they go with the message; a malformed declaration sends nothing. |
+
+## T-0400 真实 mutation 有限续期与绝对预算
+
+| 测试名 | 类别 | 守护性质 |
+|---|---|---|
+| `agent::loop_runner::tests::should_extend_real_mutations_only_to_absolute_cap_then_synthesize` | 1 | 连续真实写入可延长软 cap，但绝对 iteration cap 后第四个模型请求必须 tools-disabled 并产出最终 synthesis |
+| `agent::progress_budget::tests::should_extend_only_new_mutations_and_stop_at_absolute_budgets` | 5 | read/no-op/失败 mutation 不续期，重复与回滚指纹不重复计进展，fresh mutation 最多两次续期，absolute iteration/wall 不可延长 |
+| `agent::progress_budget::tests::should_grant_absolute_final_synthesis_once_without_tool_history` | 4 | 无工具历史时 absolute token/wall/iteration 仍仅获得一次最终 synthesis，shutdown/普通 activity timeout 不混入该通道 |

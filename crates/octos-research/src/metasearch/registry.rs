@@ -229,7 +229,7 @@ impl Registry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
 mod tests {
     use super::*;
 

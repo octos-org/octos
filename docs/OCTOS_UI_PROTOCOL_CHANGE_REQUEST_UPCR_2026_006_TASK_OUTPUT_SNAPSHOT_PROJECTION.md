@@ -22,6 +22,8 @@ currently supports) or sourced from a live disk-routed stdout/stderr stream
 additive: no existing field, method, notification, enum variant, capability
 flag, or protocol identifier is modified.
 
+A supervised shell snapshot can include text decoded from the first 4096 bytes of combined stdout and stderr. Invalid UTF-8 is replaced during decoding, so the text can occupy more than 4096 bytes. Reads resolve the owning session’s transcript store, including workspace-scoped and ephemeral stores. A projection with no output files emits `output_files: []`.
+
 ## Motivation
 
 The M6-M9 harness audit (`docs/OCTOS_HARNESS_AUDIT_M6_M9_2026-04-30.md` § M9
@@ -152,6 +154,12 @@ existing pattern for `live_tail_supported`, `truncated`, `complete`, and
 other wire-visible truth booleans on this result.
 
 ## Compatibility
+
+Earlier servers omitted `output_files` from a `task/output/read` result when
+the task had no output files. The server now sends `"output_files": []` in
+that case. Existing clients must treat both forms as an empty file list.
+The M9 task-output regression in `crates/octos-cli/src/api/ui_protocol_tests.rs`
+asserts that the server sends the explicit empty array.
 
 - Old clients that deserialize unknown fields permissively (i.e. follow spec
   § 4 "unknown fields MUST be ignored") continue to work. The added field is

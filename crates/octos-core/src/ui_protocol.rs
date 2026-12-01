@@ -355,6 +355,10 @@ pub const UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1: &str =
 /// `SessionOpened`, `session/hydrate` and `session/list` rows.
 pub const UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1: &str = "session.work_mode.v1";
 
+/// UPCR-2026-R1EFC56A3: one server-created workspace per chat. Gates
+/// `session/chat/create` and `session/list { work_mode: "chat" }`.
+pub const UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1: &str = "session.chat_workspace.v1";
+
 /// Server-known feature registry. Used by
 /// [`UiProtocolCapabilities::for_negotiated_features`] (UPCR-2026-007) to
 /// intersect a client's `X-Octos-Ui-Features` request with the names the
@@ -403,6 +407,7 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
     UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
     UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
+    UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
 ];
 
 /// The features an `octos serve --stdio` connection has without negotiating.
@@ -480,6 +485,7 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         | methods::WORKSPACE_REGISTER
         | methods::WORKSPACE_GET
         | methods::SESSION_CREATE => Some(UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1),
+        methods::SESSION_CHAT_CREATE => Some(UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1),
         methods::CATALOG_BOOTSTRAP => Some(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
         methods::SESSION_LIST
         | methods::SESSION_SNAPSHOT
@@ -504,6 +510,9 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         | methods::MEMORY_ENTRIES
         | methods::MEMORY_EDIT
         | methods::MEMORY_DELETE
+        | methods::MEMORY_RECORDS
+        | methods::MEMORY_RECORD_SOURCES
+        | methods::MEMORY_RECORD_DELETE
         | methods::CRON_CREATE
         | methods::CRON_DELETE
         | methods::CRON_LIST
@@ -1213,6 +1222,8 @@ pub mod methods {
     pub const SESSION_OPEN: &str = "session/open";
     /// UPCR-2026-060 create a new session inside a registered Workspace.
     pub const SESSION_CREATE: &str = "session/create";
+    /// UPCR-2026-R1EFC56A3: create a chat in a workspace of its own.
+    pub const SESSION_CHAT_CREATE: &str = "session/chat/create";
     /// UPCR-2026-060 Workspace catalog operations.
     pub const WORKSPACE_LIST: &str = "workspace/list";
     pub const WORKSPACE_REGISTER: &str = "workspace/register";
@@ -1223,6 +1234,9 @@ pub mod methods {
     pub const TURN_INTERRUPT: &str = "turn/interrupt";
     pub const APPROVAL_RESPOND: &str = "approval/respond";
     pub const APPROVAL_SCOPES_LIST: &str = "approval/scopes/list";
+    /// UPCR-2026-R3F8ED0A0: revoke one remembered approval scope entry for
+    /// the current session by `(scope, scope_match)`.
+    pub const APPROVAL_SCOPES_REVOKE: &str = "approval/scopes/revoke";
     /// UPCR-2026-023 `user_question/respond` — answer a structured
     /// `user_question/requested` event. Gated by `user_question.v1`.
     pub const USER_QUESTION_RESPOND: &str = "user_question/respond";
@@ -1433,6 +1447,8 @@ pub mod methods {
     /// Replaces `GET /api/status` — agent/server status (distinct from
     /// `/api/auth/status` which stays REST).
     pub const SYSTEM_STATUS_GET: &str = "system/status.get";
+    /// UPCR-2026-R0181A057: authenticated, redacted, read-only IM status.
+    pub const IM_STATUS_GET: &str = "im/status/get";
     /// Replaces `GET /api/my/content` — content gallery listing.
     pub const CONTENT_LIST: &str = "content/list";
     /// Replaces `DELETE /api/my/content/{id}` — single-content deletion.
@@ -1475,6 +1491,9 @@ pub mod methods {
     /// a completed id-bound forget (archived copies naming the id are
     /// removed too — nothing is left).
     pub const MEMORY_DELETE: &str = "memory/delete";
+    pub const MEMORY_RECORDS: &str = "memory/records";
+    pub const MEMORY_RECORD_SOURCES: &str = "memory/record_sources";
+    pub const MEMORY_RECORD_DELETE: &str = "memory/record_delete";
     /// Replaces `GET /api/my/cron` — cron panel job listing.
     pub const CRON_CREATE: &str = "cron/create";
     pub const CRON_DELETE: &str = "cron/delete";
@@ -1608,6 +1627,7 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::PROFILE_LOCAL_CREATE,
     methods::SESSION_OPEN,
     methods::SESSION_CREATE,
+    methods::SESSION_CHAT_CREATE,
     methods::WORKSPACE_LIST,
     methods::WORKSPACE_REGISTER,
     methods::WORKSPACE_GET,
@@ -1616,6 +1636,7 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::TURN_INTERRUPT,
     methods::APPROVAL_RESPOND,
     methods::APPROVAL_SCOPES_LIST,
+    methods::APPROVAL_SCOPES_REVOKE,
     methods::SESSION_BTW,
     methods::SESSION_APPEND_MESSAGE,
     methods::USER_QUESTION_RESPOND,
@@ -1668,6 +1689,7 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::SESSION_TITLE_SET,
     methods::SESSION_DELETE,
     methods::SYSTEM_STATUS_GET,
+    methods::IM_STATUS_GET,
     methods::CONTENT_LIST,
     methods::CONTENT_DELETE,
     methods::CONTENT_BULK_DELETE,
@@ -1681,6 +1703,9 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::MEMORY_ENTRIES,
     methods::MEMORY_EDIT,
     methods::MEMORY_DELETE,
+    methods::MEMORY_RECORDS,
+    methods::MEMORY_RECORD_SOURCES,
+    methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
     methods::CRON_DELETE,
     methods::CRON_LIST,
@@ -1759,6 +1784,7 @@ pub const UI_PROTOCOL_NOTIFICATION_METHODS: &[&str] = &[
 pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::SESSION_OPEN,
     methods::SESSION_CREATE,
+    methods::SESSION_CHAT_CREATE,
     methods::WORKSPACE_LIST,
     methods::WORKSPACE_REGISTER,
     methods::WORKSPACE_GET,
@@ -1767,6 +1793,7 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::TURN_INTERRUPT,
     methods::APPROVAL_RESPOND,
     methods::APPROVAL_SCOPES_LIST,
+    methods::APPROVAL_SCOPES_REVOKE,
     methods::SESSION_BTW,
     methods::SESSION_APPEND_MESSAGE,
     methods::USER_QUESTION_RESPOND,
@@ -1819,6 +1846,7 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::SESSION_TITLE_SET,
     methods::SESSION_DELETE,
     methods::SYSTEM_STATUS_GET,
+    methods::IM_STATUS_GET,
     methods::CONTENT_LIST,
     methods::CONTENT_DELETE,
     methods::CONTENT_BULK_DELETE,
@@ -1832,6 +1860,9 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::MEMORY_ENTRIES,
     methods::MEMORY_EDIT,
     methods::MEMORY_DELETE,
+    methods::MEMORY_RECORDS,
+    methods::MEMORY_RECORD_SOURCES,
+    methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
     methods::CRON_DELETE,
     methods::CRON_LIST,
@@ -1967,20 +1998,12 @@ impl UiProtocolCapabilities {
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1)
                 // Adds `work_mode` to open/hydrate/list replies; opt-in only.
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1)
+                .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1)
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
         );
         capabilities
             .supported_methods
             .retain(|method| method != methods::CATALOG_BOOTSTRAP);
-        capabilities.unsupported = UI_PROTOCOL_FIRST_SERVER_UNSUPPORTED_METHODS
-            .iter()
-            .map(|method| {
-                UnsupportedCapabilityReport::method(
-                    *method,
-                    "not implemented by the first server runtime slice",
-                )
-            })
-            .collect();
         capabilities
     }
 
@@ -2032,24 +2055,14 @@ impl UiProtocolCapabilities {
             })
             .map(|method| (*method).to_owned())
             .collect();
-        let mut capabilities = Self {
+        Self {
             version: UiProtocolVersion::current(),
             capabilities_schema_version: UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION,
             supported_methods,
             supported_notifications: string_list(UI_PROTOCOL_NOTIFICATION_METHODS),
             supported_features,
             unsupported: Vec::new(),
-        };
-        capabilities.unsupported = UI_PROTOCOL_FIRST_SERVER_UNSUPPORTED_METHODS
-            .iter()
-            .map(|method| {
-                UnsupportedCapabilityReport::method(
-                    *method,
-                    "not implemented by the first server runtime slice",
-                )
-            })
-            .collect();
-        capabilities
+        }
     }
 
     pub fn with_supported_features<I, S>(mut self, features: I) -> Self
@@ -2232,6 +2245,7 @@ pub enum UiResultKind {
     TurnInterrupt,
     ApprovalRespond,
     ApprovalScopesList,
+    ApprovalScopesRevoke,
     PermissionProfileList,
     PermissionProfileSet,
     DiffPreviewGet,
@@ -2261,6 +2275,7 @@ pub fn first_server_result_kind_for_method(method: &str) -> Option<UiResultKind>
         methods::TURN_INTERRUPT => Some(UiResultKind::TurnInterrupt),
         methods::APPROVAL_RESPOND => Some(UiResultKind::ApprovalRespond),
         methods::APPROVAL_SCOPES_LIST => Some(UiResultKind::ApprovalScopesList),
+        methods::APPROVAL_SCOPES_REVOKE => Some(UiResultKind::ApprovalScopesRevoke),
         methods::PERMISSION_PROFILE_LIST => Some(UiResultKind::PermissionProfileList),
         methods::PERMISSION_PROFILE_SET => Some(UiResultKind::PermissionProfileSet),
         methods::DIFF_PREVIEW_GET => Some(UiResultKind::DiffPreviewGet),
@@ -2711,6 +2726,25 @@ pub struct ApprovalScopeEntry {
     /// Bound `turn_id` for `turn`-scoped entries; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
+}
+
+/// `approval/scopes/revoke` params (UPCR-2026-R3F8ED0A0): the session and
+/// the exact `(scope, scope_match)` pair `approval/scopes/list` returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalScopesRevokeParams {
+    pub session_id: SessionKey,
+    /// The entry's scope (`turn` / `session` / `tool` or an accepted alias).
+    pub scope: String,
+    /// The entry's match key as listed (`*`, a turn id, or a tool name).
+    pub scope_match: String,
+}
+
+/// `approval/scopes/revoke` result: `revoked` is `false` when no matching
+/// entry existed (already revoked or never recorded) — a receipt, not an
+/// error, so retries are safe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalScopesRevokeResult {
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3231,7 +3265,7 @@ pub struct TaskOutputReadResult {
     pub lifecycle_state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_detail: Option<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub output_files: Vec<String>,
     pub limitations: Vec<TaskOutputReadLimitation>,
 }
@@ -3255,6 +3289,9 @@ pub const SESSION_HYDRATE_INCLUDE_MAX: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHydrateParams {
     pub session_id: SessionKey,
+    /// Read the next complete UTF-8 slice of a bounded transcript range advertised by hydrate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_cursor: Option<HydrateMessageCursor>,
     /// Hydrate only items strictly greater than this cursor. Absent = full
     /// hydrate from the beginning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3265,8 +3302,29 @@ pub struct SessionHydrateParams {
     pub include: Vec<String>,
 }
 
-/// Single hydrated chat row in `SessionHydrateResult.messages`.
+/// UPCR-2026-R69DCBC9B. Row sequence numbers address the transcript; offset counts UTF-8 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydrateMessageCursor {
+    pub snapshot: UiCursor,
+    pub seq: usize,
+    pub offset: usize,
+    pub through_seq: usize,
+    pub through_persisted_at: DateTime<Utc>,
+}
+
+/// One lossless slice of a durable message body, with its original row identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydrateMessageChunk {
+    /// At byte zero this carries the inline projection. Later pieces carry
+    /// only the identity needed to append their content to that row.
+    #[serde(flatten)]
+    pub row: HydratedMessage,
+    pub offset: usize,
+    pub next: Option<HydrateMessageCursor>,
+}
+
+/// Single hydrated chat row in `SessionHydrateResult.messages`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HydratedMessage {
     pub seq: u64,
     pub role: String,
@@ -3325,6 +3383,14 @@ pub struct HydratedMessage {
     /// when the row made no tool call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<HydratedToolCall>,
+    /// UPCR-2026-086: on a tool-result row, the outcome of its
+    /// `tool_call_id` from the retained `tool/completed` notification —
+    /// `true` for `success: false`, `false` otherwise. Derived server-side
+    /// from the canonical ledger, never from the row's text. Absent when
+    /// the transcript holds no completion for the call ("unknown"), and on
+    /// every non-tool row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
 }
 
 /// One tool call made by an assistant row, in `HydratedMessage.tool_calls`
@@ -3388,6 +3454,9 @@ pub struct HydratedTurn {
 pub struct SessionHydrateResult {
     pub session_id: SessionKey,
     pub cursor: UiCursor,
+    /// Present exclusively on a scoped transcript continuation read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_chunk: Option<HydrateMessageChunk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3726,6 +3795,25 @@ pub struct SessionCreateParams {
     pub work_mode: Option<WorkMode>,
 }
 
+/// UPCR-2026-R1EFC56A3: `session/chat/create`. The client names the session
+/// (a full `<profile_id>:api:<chat>` key of `profile_id`); the server makes
+/// the chat's own folder and binds the session to it for good.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatCreateParams {
+    pub session_id: SessionKey,
+    pub profile_id: String,
+}
+
+/// Result of `session/chat/create`: the folder the chat opens in, through an
+/// ordinary `session/open` with `cwd = workspace_root`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatCreateResult {
+    pub session_id: SessionKey,
+    pub profile_id: String,
+    pub workspace_root: String,
+    pub work_mode: WorkMode,
+}
+
 /// UPCR-2026-060: one globally unambiguous session catalog row. `session_ref`
 /// is opaque and server-minted; `session_id` is retained only for diagnostics
 /// and compatibility, never as a substitute for resolving a Workspace binding.
@@ -3786,6 +3874,10 @@ pub struct SessionListParams {
     /// Maximum rows returned; the server clamps this to its catalog limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// UPCR-2026-R1EFC56A3: `chat` lists `profile_id`'s chats, each with its
+    /// own `workspace_root`. Requires `session.chat_workspace.v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_mode: Option<WorkMode>,
 }
 
 /// Result for `session/list`. `sessions` is the JSON array the existing
@@ -3812,6 +3904,9 @@ pub struct SessionListResult {
     /// Authoritative scope: `workspace`, `profile_global`, or `mixed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// `chat` exactly when the rows are `profile_id`'s chats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_mode: Option<WorkMode>,
 }
 
 /// UPCR-2026-R9631FCFB: explicit post-auth catalog bootstrap request.
@@ -4229,6 +4324,61 @@ pub struct SystemStatusGetResult {
     pub status: Value,
 }
 
+/// Params for `im/status/get` (UPCR-2026-R0181A057). Empty: the caller's own
+/// scope. `scope: "global"` asks for the whole serve and requires admin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImStatusGetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// Result for `im/status/get`: the redacted point-in-time snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImStatusGetResult {
+    pub observed_at: DateTime<Utc>,
+    /// Display-safe config location (basename or `~` form), `null` when
+    /// the server recorded none.
+    pub config_display_path: Option<String>,
+    pub bots: Vec<ImBotStatus>,
+}
+
+/// One bot's redacted status. Unknowns are `null`, never stand-ins.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImBotStatus {
+    pub platform: String,
+    /// Display alias or masked id; never a token or env var.
+    pub account_label: String,
+    pub state: ImBotState,
+    pub bindings: Vec<ImStatusBinding>,
+    pub last_received_at: Option<DateTime<Utc>>,
+    pub last_sent_at: Option<DateTime<Utc>>,
+    pub unconfirmed_outbound_count: u64,
+    pub last_error: Option<ImStatusError>,
+}
+
+/// `im/status/get` reachability states (UPCR-2026-R0181A057).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImBotState {
+    Connecting,
+    Ok,
+    Error,
+    Unreachable,
+}
+
+/// A bound chat as a display label (authorized title or masked id).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImStatusBinding {
+    pub target_label: String,
+}
+
+/// A stable, translatable error: never a raw API body or credentialed URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImStatusError {
+    pub at: DateTime<Utc>,
+    pub code: String,
+}
+
 /// Params for `content/list`. `filters` is a free-form JSON object that
 /// mirrors the REST `ContentQuery` shape (category, search, from, to,
 /// sort, limit, offset, session_id) — see
@@ -4629,6 +4779,62 @@ pub struct MemoryDeleteResult {
     pub version: String,
 }
 
+/// Browse mutable Recall records in id order (UPCR-2026-RB971189D).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordsParams {
+    #[serde(flatten)]
+    pub page: MemoryRecordSourcesParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordSourcesParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordDeleteParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordItem {
+    pub id: String,
+    pub kind: String,
+    pub source: String,
+    pub title: String,
+    #[serde(rename = "abstract")]
+    pub abstract_: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordsResult {
+    pub records: Vec<MemoryRecordItem>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordSourcesResult {
+    pub sources: Vec<String>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordDeleteResult {
+    pub id: String,
+    pub version: String,
+}
+
 /// Params for `cron/list`. Omitting `session_id` preserves the original
 /// identity/tenant profile list; supplying it selects the same session-derived
 /// effective profile as create/delete/toggle.
@@ -4644,6 +4850,8 @@ pub struct CronListParams {
 /// `cron.json` (toggles are refused while it does).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CronListResult {
+    #[serde(default)]
+    pub folder_trigger_supported: bool,
     pub jobs: Value,
     pub count: usize,
     pub gateway_running: bool,
@@ -4656,9 +4864,12 @@ pub struct CronListResult {
 }
 
 /// UPCR-2026-058: one schedule accepted by `cron/create`.
+/// Cron weekday numbers use 0/7=Sunday, 1=Monday, through 6=Saturday;
+/// results render weekday names so legacy stored schedules remain unambiguous.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum CronCreateSchedule {
+    Folder { path: String },
     At { at_ms: i64 },
     Every { every_ms: i64 },
     Cron { expr: String },
@@ -5119,6 +5330,7 @@ pub enum UiCommand {
     ProfileLocalCreate(ProfileLocalCreateParams),
     SessionOpen(SessionOpenParams),
     SessionCreate(SessionCreateParams),
+    SessionChatCreate(ChatCreateParams),
     WorkspaceList(WorkspaceListParams),
     WorkspaceRegister(WorkspaceRegisterParams),
     WorkspaceGet(WorkspaceGetParams),
@@ -5127,6 +5339,7 @@ pub enum UiCommand {
     TurnInterrupt(TurnInterruptParams),
     ApprovalRespond(ApprovalRespondParams),
     ApprovalScopesList(ApprovalScopesListParams),
+    ApprovalScopesRevoke(ApprovalScopesRevokeParams),
     UserQuestionRespond(UserQuestionRespondParams),
     PermissionProfileList(PermissionProfileListParams),
     PermissionProfileSet(PermissionProfileSetParams),
@@ -5157,6 +5370,7 @@ pub enum UiCommand {
     SessionTitleSet(SessionTitleSetParams),
     SessionDelete(SessionDeleteParams),
     SystemStatusGet(SystemStatusGetParams),
+    ImStatusGet(ImStatusGetParams),
     ContentList(ContentListParams),
     ContentDelete(ContentDeleteParams),
     ContentBulkDelete(ContentBulkDeleteParams),
@@ -5170,6 +5384,9 @@ pub enum UiCommand {
     MemoryEntries(MemoryEntriesParams),
     MemoryEdit(MemoryEditParams),
     MemoryDelete(MemoryDeleteParams),
+    MemoryRecords(MemoryRecordsParams),
+    MemoryRecordSources(MemoryRecordSourcesParams),
+    MemoryRecordDelete(MemoryRecordDeleteParams),
     CronCreate(CronCreateParams),
     CronDelete(CronDeleteParams),
     CronList(CronListParams),
@@ -5193,6 +5410,7 @@ impl UiCommand {
             Self::ProfileLocalCreate(_) => methods::PROFILE_LOCAL_CREATE,
             Self::SessionOpen(_) => methods::SESSION_OPEN,
             Self::SessionCreate(_) => methods::SESSION_CREATE,
+            Self::SessionChatCreate(_) => methods::SESSION_CHAT_CREATE,
             Self::WorkspaceList(_) => methods::WORKSPACE_LIST,
             Self::WorkspaceRegister(_) => methods::WORKSPACE_REGISTER,
             Self::WorkspaceGet(_) => methods::WORKSPACE_GET,
@@ -5201,6 +5419,7 @@ impl UiCommand {
             Self::TurnInterrupt(_) => methods::TURN_INTERRUPT,
             Self::ApprovalRespond(_) => methods::APPROVAL_RESPOND,
             Self::ApprovalScopesList(_) => methods::APPROVAL_SCOPES_LIST,
+            Self::ApprovalScopesRevoke(_) => methods::APPROVAL_SCOPES_REVOKE,
             Self::UserQuestionRespond(_) => methods::USER_QUESTION_RESPOND,
             Self::PermissionProfileList(_) => methods::PERMISSION_PROFILE_LIST,
             Self::PermissionProfileSet(_) => methods::PERMISSION_PROFILE_SET,
@@ -5230,6 +5449,7 @@ impl UiCommand {
             Self::SessionTitleSet(_) => methods::SESSION_TITLE_SET,
             Self::SessionDelete(_) => methods::SESSION_DELETE,
             Self::SystemStatusGet(_) => methods::SYSTEM_STATUS_GET,
+            Self::ImStatusGet(_) => methods::IM_STATUS_GET,
             Self::ContentList(_) => methods::CONTENT_LIST,
             Self::ContentDelete(_) => methods::CONTENT_DELETE,
             Self::ContentBulkDelete(_) => methods::CONTENT_BULK_DELETE,
@@ -5243,6 +5463,9 @@ impl UiCommand {
             Self::MemoryEntries(_) => methods::MEMORY_ENTRIES,
             Self::MemoryEdit(_) => methods::MEMORY_EDIT,
             Self::MemoryDelete(_) => methods::MEMORY_DELETE,
+            Self::MemoryRecords(_) => methods::MEMORY_RECORDS,
+            Self::MemoryRecordSources(_) => methods::MEMORY_RECORD_SOURCES,
+            Self::MemoryRecordDelete(_) => methods::MEMORY_RECORD_DELETE,
             Self::CronCreate(_) => methods::CRON_CREATE,
             Self::CronDelete(_) => methods::CRON_DELETE,
             Self::CronList(_) => methods::CRON_LIST,
@@ -5267,6 +5490,7 @@ impl UiCommand {
             Self::ProfileLocalCreate(params) => serde_json::to_value(params),
             Self::SessionOpen(params) => serde_json::to_value(params),
             Self::SessionCreate(params) => serde_json::to_value(params),
+            Self::SessionChatCreate(params) => serde_json::to_value(params),
             Self::WorkspaceList(params) => serde_json::to_value(params),
             Self::WorkspaceRegister(params) => serde_json::to_value(params),
             Self::WorkspaceGet(params) => serde_json::to_value(params),
@@ -5275,6 +5499,7 @@ impl UiCommand {
             Self::TurnInterrupt(params) => serde_json::to_value(params),
             Self::ApprovalRespond(params) => serde_json::to_value(params),
             Self::ApprovalScopesList(params) => serde_json::to_value(params),
+            Self::ApprovalScopesRevoke(params) => serde_json::to_value(params),
             Self::UserQuestionRespond(params) => serde_json::to_value(params),
             Self::PermissionProfileList(params) => serde_json::to_value(params),
             Self::PermissionProfileSet(params) => serde_json::to_value(params),
@@ -5304,6 +5529,7 @@ impl UiCommand {
             Self::SessionTitleSet(params) => serde_json::to_value(params),
             Self::SessionDelete(params) => serde_json::to_value(params),
             Self::SystemStatusGet(params) => serde_json::to_value(params),
+            Self::ImStatusGet(params) => serde_json::to_value(params),
             Self::ContentList(params) => serde_json::to_value(params),
             Self::ContentDelete(params) => serde_json::to_value(params),
             Self::ContentBulkDelete(params) => serde_json::to_value(params),
@@ -5317,6 +5543,9 @@ impl UiCommand {
             Self::MemoryEntries(params) => serde_json::to_value(params),
             Self::MemoryEdit(params) => serde_json::to_value(params),
             Self::MemoryDelete(params) => serde_json::to_value(params),
+            Self::MemoryRecords(params) => serde_json::to_value(params),
+            Self::MemoryRecordSources(params) => serde_json::to_value(params),
+            Self::MemoryRecordDelete(params) => serde_json::to_value(params),
             Self::CronCreate(params) => serde_json::to_value(params),
             Self::CronDelete(params) => serde_json::to_value(params),
             Self::CronList(params) => serde_json::to_value(params),
@@ -5353,6 +5582,9 @@ impl UiCommand {
             }
             methods::SESSION_OPEN => Ok(Self::SessionOpen(decode_params(method, params)?)),
             methods::SESSION_CREATE => Ok(Self::SessionCreate(decode_params(method, params)?)),
+            methods::SESSION_CHAT_CREATE => {
+                Ok(Self::SessionChatCreate(decode_params(method, params)?))
+            }
             methods::WORKSPACE_LIST => {
                 Ok(Self::WorkspaceList(decode_optional_params(method, params)?))
             }
@@ -5368,6 +5600,9 @@ impl UiCommand {
             methods::APPROVAL_RESPOND => Ok(Self::ApprovalRespond(decode_params(method, params)?)),
             methods::APPROVAL_SCOPES_LIST => {
                 Ok(Self::ApprovalScopesList(decode_params(method, params)?))
+            }
+            methods::APPROVAL_SCOPES_REVOKE => {
+                Ok(Self::ApprovalScopesRevoke(decode_params(method, params)?))
             }
             methods::USER_QUESTION_RESPOND => {
                 Ok(Self::UserQuestionRespond(decode_params(method, params)?))
@@ -5429,6 +5664,9 @@ impl UiCommand {
             methods::SYSTEM_STATUS_GET => Ok(Self::SystemStatusGet(decode_optional_params(
                 method, params,
             )?)),
+            methods::IM_STATUS_GET => {
+                Ok(Self::ImStatusGet(decode_optional_params(method, params)?))
+            }
             methods::CONTENT_LIST => Ok(Self::ContentList(decode_optional_params(method, params)?)),
             methods::CONTENT_DELETE => Ok(Self::ContentDelete(decode_params(method, params)?)),
             methods::CONTENT_BULK_DELETE => {
@@ -5448,6 +5686,15 @@ impl UiCommand {
             }
             methods::MEMORY_EDIT => Ok(Self::MemoryEdit(decode_params(method, params)?)),
             methods::MEMORY_DELETE => Ok(Self::MemoryDelete(decode_params(method, params)?)),
+            methods::MEMORY_RECORDS => {
+                Ok(Self::MemoryRecords(decode_optional_params(method, params)?))
+            }
+            methods::MEMORY_RECORD_SOURCES => Ok(Self::MemoryRecordSources(
+                decode_optional_params(method, params)?,
+            )),
+            methods::MEMORY_RECORD_DELETE => {
+                Ok(Self::MemoryRecordDelete(decode_params(method, params)?))
+            }
             methods::CRON_CREATE => Ok(Self::CronCreate(decode_params(method, params)?)),
             methods::CRON_DELETE => Ok(Self::CronDelete(decode_params(method, params)?)),
             methods::CRON_LIST => Ok(Self::CronList(decode_optional_params(method, params)?)),
@@ -5796,6 +6043,7 @@ pub enum UiRpcResult {
     TurnInterrupt(TurnInterruptResult),
     ApprovalRespond(ApprovalRespondResult),
     ApprovalScopesList(ApprovalScopesListResult),
+    ApprovalScopesRevoke(ApprovalScopesRevokeResult),
     PermissionProfileList(PermissionProfileListResult),
     PermissionProfileSet(PermissionProfileSetResult),
     DiffPreviewGet(DiffPreviewGetResult),
@@ -5825,6 +6073,7 @@ impl UiRpcResult {
             Self::TurnInterrupt(_) => UiResultKind::TurnInterrupt,
             Self::ApprovalRespond(_) => UiResultKind::ApprovalRespond,
             Self::ApprovalScopesList(_) => UiResultKind::ApprovalScopesList,
+            Self::ApprovalScopesRevoke(_) => UiResultKind::ApprovalScopesRevoke,
             Self::PermissionProfileList(_) => UiResultKind::PermissionProfileList,
             Self::PermissionProfileSet(_) => UiResultKind::PermissionProfileSet,
             Self::DiffPreviewGet(_) => UiResultKind::DiffPreviewGet,
@@ -5856,6 +6105,7 @@ impl UiRpcResult {
             Self::TurnInterrupt(_) => Some(methods::TURN_INTERRUPT),
             Self::ApprovalRespond(_) => Some(methods::APPROVAL_RESPOND),
             Self::ApprovalScopesList(_) => Some(methods::APPROVAL_SCOPES_LIST),
+            Self::ApprovalScopesRevoke(_) => Some(methods::APPROVAL_SCOPES_REVOKE),
             Self::PermissionProfileList(_) => Some(methods::PERMISSION_PROFILE_LIST),
             Self::PermissionProfileSet(_) => Some(methods::PERMISSION_PROFILE_SET),
             Self::DiffPreviewGet(_) => Some(methods::DIFF_PREVIEW_GET),
@@ -5887,6 +6137,7 @@ impl UiRpcResult {
             Self::TurnInterrupt(result) => serde_json::to_value(result),
             Self::ApprovalRespond(result) => serde_json::to_value(result),
             Self::ApprovalScopesList(result) => serde_json::to_value(result),
+            Self::ApprovalScopesRevoke(result) => serde_json::to_value(result),
             Self::PermissionProfileList(result) => serde_json::to_value(result),
             Self::PermissionProfileSet(result) => serde_json::to_value(result),
             Self::DiffPreviewGet(result) => serde_json::to_value(result),
@@ -5936,6 +6187,9 @@ impl UiRpcResult {
             methods::APPROVAL_RESPOND => Ok(Self::ApprovalRespond(decode_result(method, result)?)),
             methods::APPROVAL_SCOPES_LIST => {
                 Ok(Self::ApprovalScopesList(decode_result(method, result)?))
+            }
+            methods::APPROVAL_SCOPES_REVOKE => {
+                Ok(Self::ApprovalScopesRevoke(decode_result(method, result)?))
             }
             methods::PERMISSION_PROFILE_LIST => {
                 Ok(Self::PermissionProfileList(decode_result(method, result)?))

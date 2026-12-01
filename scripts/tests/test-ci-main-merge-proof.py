@@ -7,6 +7,8 @@ import re
 import unittest
 from pathlib import Path
 
+import yaml
+
 REPO = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
     "ci_main_merge_proof", REPO / "scripts" / "ci-main-merge-proof.py"
@@ -204,8 +206,17 @@ class MainMergeProofTests(unittest.TestCase):
                 self.assertLess(section.index("uses: Swatinem/rust-cache@"), section.index("(dedup main)"))
                 light_prefix = section.split("      - uses: dtolnay/rust-toolchain@", 1)[0] if name == "check" else ""
                 if name == "check":
-                    for required_light in ("Tool description exclusivity lint", "UPCR filename registry lint", "Test-line ratchet", "Main merge-proof and dedup structure self-test"):
+                    for required_light in ("Tool description exclusivity lint", "UPCR filename registry lint", "Main merge-proof and dedup structure self-test"):
                         self.assertIn(required_light, light_prefix)
+                    # T-0765: the ratchet waits on maintainer approval, so it
+                    # must run LAST — one CI attempt reports every gate
+                    # instead of hiding UPCR/fmt/Clippy/doc-test results
+                    # behind an early ratchet red.
+                    self.assertIn("Test-line ratchet", section)
+                    self.assertLess(
+                        section.index("QoS adaptive/runtime catalog regressions (octos-llm)"),
+                        section.index("Test-line ratchet"),
+                    )
                 for step in re.split(r"(?=      - )", section):
                     if "uses: Swatinem/rust-cache@" in step:
                         self.assertNotIn("main_dedup", step)
@@ -242,6 +253,19 @@ class MainMergeProofTests(unittest.TestCase):
                             # still pay the per-job download after a same-SHA
                             # merge proof.
                             self.assertNotIn("main_dedup", step)
+                        elif step_name == "- name: Test-line ratchet":
+                            # T-0765: a pure-Python lint, not a compile/test
+                            # step, now deliberately last in `check`. No dedup
+                            # guard: push to main only reports the numbers, and
+                            # on merge_group a same-SHA merge proof already
+                            # evaluated the identical refs, so skipping would
+                            # only hide a conclusion the proof already paid for.
+                            self.assertNotIn("main_dedup", step)
+                            # alan0x #3398: a step without `if` inherits
+                            # success() and would be skipped when an earlier
+                            # independent gate failed, hiding the ratchet's own
+                            # conclusion in a combined failure.
+                            self.assertIn("if: ${{ !cancelled() }}", step)
                         elif name == "check" and step in light_prefix:
                             self.assertNotIn("main_dedup", step)
                         else:
@@ -267,6 +291,56 @@ class MainMergeProofTests(unittest.TestCase):
         self.assertNotIn("main_dedup", workflow_job("ci-required"))
         self.assertNotIn("main_dedup", workflow_job("check-arm"))
 
+
+    def test_pr_macos_jobs_follow_scope_verdict(self):
+        # T-0808: hosted macOS is the team's bottleneck, so on pull_request
+        # the macOS jobs honour scope's macos_relevant verdict while
+        # merge_group/main/Nightly keep running them. Assert the gate on
+        # every macOS job and in the required aggregator.
+        scope = workflow_job("scope")
+        self.assertIn("macos_relevant: ${{ steps.scope.outputs.macos_relevant }}", scope)
+        self.assertIn("macos_relevant=$(jq -r '.macos_relevant'", scope)
+        # Outside pull_request the verdict is forced true, so merge_group
+        # and main runs keep macOS unconditionally.
+        self.assertIn('if [ "${{ github.event_name }}" != "pull_request" ]; then', scope)
+        for name in ("check-darwin", "security", "e2e-tool-regression"):
+            with self.subTest(job=name):
+                section = workflow_job(name)
+                self.assertIn("needs.scope.outputs.macos_relevant == 'true'", section)
+                self.assertIn("github.event_name != 'pull_request'", section)
+        required = workflow_job("ci-required")
+        self.assertIn("macos_relevant=$(echo \"$RESULTS\" | jq -r '.scope.outputs.macos_relevant')", required)
+        # bash runs only the first matching case clause: a job listed twice
+        # silently loses its second skip reason.
+        clauses = re.findall(r"^\s+([a-z0-9|-]+)\) (.+;;)$", required.split('case "$job" in', 1)[1].split("esac", 1)[0], re.MULTILINE)
+        owners = [job for pattern, _ in clauses for job in pattern.split("|")]
+        self.assertEqual(len(owners), len(set(owners)), owners)
+        rules = {job: rule for pattern, rule in clauses for job in pattern.split("|")}
+        self.assertIn('[ "$research_only" = true ]', rules["check-darwin"])
+        self.assertIn('[ "$macos_relevant" = false ]', rules["check-darwin"])
+        self.assertIn('[ "$macos_relevant" = false ]', rules["security"])
+
+    def test_confinement_macos_leg_follows_same_verdict(self):
+        workflow = yaml.safe_load((REPO / ".github" / "workflows" / "host-managed-sandbox.yml").read_text())
+        changes, confinement = workflow["jobs"]["changes"], workflow["jobs"]["confinement"]
+        # The gate runs on every event, so push and workflow_dispatch never
+        # inherit a skipped dependency, and only shapes the matrix.
+        self.assertNotIn("if", changes)
+        gate = "\n".join(step.get("run", "") for step in changes["steps"])
+        self.assertIn("--macos-relevance-only", gate)
+        self.assertIn('if [ "$relevant" = false ]', gate)
+        self.assertIn('os=["ubuntu-24.04","macos-15"]', gate)
+        self.assertEqual(confinement["needs"], "changes")
+        self.assertNotIn("if", confinement)
+        self.assertEqual(confinement["strategy"]["matrix"]["os"], "${{ fromJSON(needs.changes.outputs.os) }}")
+
+    def test_no_job_level_if_reads_matrix(self):
+        # `matrix` is not available in jobs.<id>.if; GitHub rejects the whole
+        # file and the run shows up only as a "workflow file issue".
+        for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+            for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertNotIn("matrix.", str(job.get("if", "")))
 
     def test_agent_targets_fail_closed_without_hashfile_guards(self):
         security = workflow_job("security")

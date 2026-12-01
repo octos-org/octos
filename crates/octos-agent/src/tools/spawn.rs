@@ -877,6 +877,10 @@ struct SpawnChildTranscriptReporter {
     router: Arc<SubAgentOutputRouter>,
     router_session_id: String,
     task_id: String,
+    /// Parent supervisor whose task this child represents. Kept strong only
+    /// while the worker owns the reporter; the heartbeat loop itself holds a
+    /// Weak reporter reference and therefore cannot pin either object.
+    supervisor: Option<Arc<TaskSupervisor>>,
     /// Cumulative byte count of streamed text so far. Incremented per
     /// `StreamChunk`; the callback receives the value from BEFORE the
     /// increment, i.e. the START offset of the delta's window — the same
@@ -902,9 +906,56 @@ struct SpawnChildTranscriptReporter {
     on_stream_chunk: Option<ChildStreamCallback>,
 }
 
+impl SpawnChildTranscriptReporter {
+    fn new(
+        router: Arc<SubAgentOutputRouter>,
+        router_session_id: String,
+        task_id: String,
+        on_stream_chunk: Option<ChildStreamCallback>,
+        supervisor: Option<Arc<TaskSupervisor>>,
+    ) -> Arc<Self> {
+        let reporter = Arc::new(Self {
+            router,
+            router_session_id,
+            task_id,
+            supervisor,
+            stream_offset: AtomicU64::new(0),
+            on_stream_chunk,
+        });
+        if let Some(supervisor) = reporter.supervisor.as_ref() {
+            supervisor.heartbeat(&reporter.task_id);
+            let interval = supervisor.spawn_heartbeat_interval();
+            let weak = Arc::downgrade(&reporter);
+            // A long tool call may produce no transcript events. Beat on a
+            // monotonic cadence while the worker owns its reporter, but hold
+            // only a Weak reference across sleep so exit stops the heartbeat.
+            // This is liveness, not proof of model/tool progress: a wedged
+            // child whose reporter remains owned is intentionally kept alive,
+            // while dropping the worker/reporter always ends the beats. The
+            // cadence is sampled at construction; later stuck-timeout changes
+            // affect the reaper threshold, not this existing reporter's timer.
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    let Some(reporter) = weak.upgrade() else {
+                        break;
+                    };
+                    if let Some(supervisor) = reporter.supervisor.as_ref() {
+                        supervisor.heartbeat(&reporter.task_id);
+                    }
+                }
+            });
+        }
+        reporter
+    }
+}
+
 impl crate::progress::ProgressReporter for SpawnChildTranscriptReporter {
     fn report(&self, event: crate::progress::ProgressEvent) {
         use crate::progress::ProgressEvent;
+        if let Some(supervisor) = self.supervisor.as_ref() {
+            supervisor.heartbeat(&self.task_id);
+        }
         let line = match event {
             ProgressEvent::Response { content, .. } => {
                 if content.trim().is_empty() {
@@ -1425,12 +1476,14 @@ impl SpawnTool {
             // `ctx.task_supervisor` a nested `spawn_agent` reads. See the two
             // registration sites in `execute_with_context`.
             sandbox: self.sandbox.clone(),
-            // A child starts its direct worker numbering at `subagent-0`, so
-            // give nested spawns a distinct descendant root.
+            // Keep descendants OUTSIDE the child's own writable deliverable
+            // directory. Otherwise the child could plant a `children` symlink
+            // and redirect the host-side clean/seed plus the next sandbox
+            // grant into an arbitrary read-only directory (#1796 review).
             deliverable_root: self
                 .deliverable_root
                 .as_ref()
-                .map(|root| root.join(child_id.to_string()).join("children")),
+                .map(|root| root.join(format!("{child_id}.children"))),
             workspace_write_access: self.workspace_write_access,
             require_shared_write_claims: self.require_shared_write_claims.clone(),
         }
@@ -1508,11 +1561,12 @@ impl SpawnTool {
     fn deliverable_output_dir(
         &self,
         worker_id: &AgentId,
+        workspace_write: bool,
     ) -> std::result::Result<PathBuf, &'static str> {
         if let Some(root) = &self.deliverable_root {
             return Ok(root.join(worker_id.to_string()));
         }
-        if !self.workspace_write_access {
+        if !workspace_write {
             return Err("read-only spawn requires an external deliverable root");
         }
         Ok(self
@@ -3330,14 +3384,15 @@ impl Tool for SpawnTool {
     }
 
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        // Legacy entry point: route through the typed path with a zero-value
-        // context so out-of-band callers behave identically. Manifest-driven
+        // Legacy entry point for standalone hosts. Manifest-driven
         // spawns require a populated `ctx.agent_definitions`, so legacy
         // callers see a "no such manifest" error if they pass
         // `agent_definition_id` without context — matching the existing
         // guard behaviour for other ctx-dependent fields.
-        self.execute_with_context(&super::ToolContext::zero(), args)
-            .await
+        let ctx = super::ToolContext::standalone_worker(
+            self.sandbox.workspace_write && self.workspace_write_access,
+        );
+        self.execute_with_context(&ctx, args).await
     }
 
     async fn execute_with_context(
@@ -4020,6 +4075,10 @@ impl Tool for SpawnTool {
             });
         }
 
+        let child_permissions = ctx.native_worker_permissions()?;
+        let workspace_write =
+            self.workspace_write_access && child_permissions.file_access.allows_write();
+
         // PR #1250 review, findings 1+2: `allocate_worker_worktree` validates
         // the planned path — canonical `.octos/work` containment under the
         // repo root, plus `SessionScope::with_workspace` when a scope is
@@ -4043,7 +4102,7 @@ impl Tool for SpawnTool {
             match input.isolation {
                 WorkerIsolation::Shared => (None, ctx.session_scope.clone()),
                 WorkerIsolation::Worktree => {
-                    if !self.workspace_write_access {
+                    if !workspace_write {
                         return Ok(ToolResult {
                         output: "Status: FAILED\nworktree isolation is unavailable in a read-only workspace; use shared isolation for a review-only worker".to_string(),
                         success: false,
@@ -4091,7 +4150,7 @@ impl Tool for SpawnTool {
         } else {
             match deliverable_glob.as_deref() {
                 Some(glob) => {
-                    let out = match self.deliverable_output_dir(&worker_id) {
+                    let out = match self.deliverable_output_dir(&worker_id, workspace_write) {
                         Ok(out) => out,
                         Err(error) => {
                             return Ok(ToolResult {
@@ -4123,6 +4182,19 @@ impl Tool for SpawnTool {
                     .unwrap_or_else(|| self.working_dir.clone()),
             }
         };
+
+        // #1796: only an explicitly host-configured deliverable child gets a
+        // write exception, and only for its own freshly seeded output
+        // directory. The legacy workspace-local deliverable location must not
+        // bypass a read-only profile or write fence. The exception is per
+        // attempt, not the shared configured parent root (which would expose
+        // sibling deliverables).
+        let mut parent_sandbox = self.sandbox.clone();
+        child_permissions.constrain_workspace_writes(&mut parent_sandbox);
+        let mut child_sandbox_config = parent_sandbox.clone();
+        child_sandbox_config.deliverable_root = (deliverable_glob.is_some()
+            && self.deliverable_root.is_some())
+        .then(|| child_working_dir.clone());
 
         let sub_llm = self.resolve_sub_provider(input.model.as_deref(), input.context_window)?;
 
@@ -4158,9 +4230,10 @@ impl Tool for SpawnTool {
             // execute directly on the host from a sandboxed session. On hosts
             // without a real backend `create_sandbox` yields `NoSandbox` and
             // the validator runs the argv directly (unchanged).
-            let mut tools = ToolRegistry::with_builtins_and_sandbox(
+            let mut tools = ToolRegistry::with_builtins_and_permissions(
                 &child_working_dir,
-                create_sandbox(&self.sandbox),
+                create_sandbox(&child_sandbox_config),
+                child_permissions,
             );
             // Load plugin tools so subagents can use fm_tts, etc.
             // Section B (codex review P1.1): honour the parent's
@@ -4217,7 +4290,7 @@ impl Tool for SpawnTool {
             // still flows back via the inherited result sender / inline
             // output; only its task-tracking row stays subtree-local.
             // #2055 review round 2 — the child registry above was built from
-            // scratch (`with_builtins_and_sandbox`), so its private
+            // scratch with the worker permissions, so its private
             // supervisor has NO observers: nested subagent registrations
             // were invisible to the goal-ledger recorder. Inherit the
             // REGISTRATION observer pair (`on_register` + named
@@ -4260,6 +4333,7 @@ impl Tool for SpawnTool {
                 manifest_disallowed_tools,
                 workflow.as_ref(),
             );
+            tools.apply_permissions_to_plugin_tools(child_permissions);
             tools.apply_policy(&policy);
             if let Some(ref pp) = self.provider_policy {
                 tools.set_provider_policy(pp.clone());
@@ -4407,7 +4481,7 @@ impl Tool for SpawnTool {
                                     "spawn",
                                     crate::validators::ValidatorPhase::Completion,
                                     None,
-                                    std::sync::Arc::from(create_sandbox(&self.sandbox)),
+                                    std::sync::Arc::from(create_sandbox(&parent_sandbox)),
                                 )
                                 .await
                                 {
@@ -4443,7 +4517,7 @@ impl Tool for SpawnTool {
                             &child_working_dir,
                             expected_kind,
                             &r.files_to_send,
-                            std::sync::Arc::from(create_sandbox(&self.sandbox)),
+                            std::sync::Arc::from(create_sandbox(&parent_sandbox)),
                         )
                         .await;
                         if let Some(reason) = report.first_failure_reason() {
@@ -4620,10 +4694,10 @@ impl Tool for SpawnTool {
             let provider_policy = self.provider_policy.clone();
             // #1607 (codex-review follow-up): capture the session sandbox so the
             // detached background child registry can be built with it (see the
-            // `with_builtins_and_sandbox` call inside the closure). Without this
+            // worker registry constructor inside the closure). Without this
             // the background child's validator registry stored `NoSandbox`, so a
             // workspace-declared command validator could escape to the host.
-            let child_sandbox = self.sandbox.clone();
+            let child_sandbox = child_sandbox_config.clone();
             let additional_instructions = input.additional_instructions;
             let default_worker_prompt = self.worker_prompt.clone();
             let bg_sender = self.background_result_sender.clone();
@@ -4943,9 +5017,10 @@ impl Tool for SpawnTool {
                 // below, and `build_validator_runner` confines command
                 // validators to `tools.sandbox()`. On hosts without a real
                 // backend `create_sandbox` yields `NoSandbox` (unchanged).
-                let mut tools = ToolRegistry::with_builtins_and_sandbox(
+                let mut tools = ToolRegistry::with_builtins_and_permissions(
                     &working_dir,
                     create_sandbox(&child_sandbox),
+                    child_permissions,
                 );
                 // Load plugin tools so subagents can use fm_tts, etc.
                 // Section B (codex review P1.1): inherit the parent's
@@ -5032,6 +5107,7 @@ impl Tool for SpawnTool {
                     manifest_disallowed_tools,
                     workflow_metadata.as_ref(),
                 );
+                tools.apply_permissions_to_plugin_tools(child_permissions);
                 tools.apply_policy(&policy);
                 if let Some(pp) = provider_policy {
                     tools.set_provider_policy(pp);
@@ -5047,15 +5123,13 @@ impl Tool for SpawnTool {
                 // the agent view could only ever show status.
                 let child_transcript_reporter: Option<Arc<dyn crate::progress::ProgressReporter>> =
                     match (parent_output_router.as_ref(), tracked_task_id.as_ref()) {
-                        (Some(router), Some(task_id)) => {
-                            Some(Arc::new(SpawnChildTranscriptReporter {
-                                router: router.clone(),
-                                router_session_id: child_router_session_id.clone(),
-                                task_id: task_id.clone(),
-                                stream_offset: AtomicU64::new(0),
-                                on_stream_chunk: child_stream_callback.clone(),
-                            }))
-                        }
+                        (Some(router), Some(task_id)) => Some(SpawnChildTranscriptReporter::new(
+                            router.clone(),
+                            child_router_session_id.clone(),
+                            task_id.clone(),
+                            child_stream_callback.clone(),
+                            task_supervisor.clone(),
+                        )),
                         _ => None,
                     };
                 let mut worker = Agent::new(wid.clone(), llm, tools, memory)
@@ -5228,7 +5302,7 @@ impl Tool for SpawnTool {
                             "spawn",
                             crate::validators::ValidatorPhase::Completion,
                             None,
-                            std::sync::Arc::from(create_sandbox(&child_sandbox)),
+                            child_tools_handle.sandbox(),
                         )
                         .await
                         {
@@ -5262,7 +5336,7 @@ impl Tool for SpawnTool {
                         &working_dir,
                         expected_kind,
                         bg_files_to_send,
-                        std::sync::Arc::from(create_sandbox(&child_sandbox)),
+                        child_tools_handle.sandbox(),
                     )
                     .await;
                     if let Some(reason) = report.first_failure_reason() {

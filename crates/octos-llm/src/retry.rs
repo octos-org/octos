@@ -52,6 +52,16 @@ impl RetryProvider {
         }
     }
 
+    fn finish_attempt(&self, mut error: eyre::Report, attempt: u32) -> eyre::Report {
+        if attempt == self.config.max_retries {
+            if let Some(llm) = error.downcast_mut::<LlmError>() {
+                llm.rate_limit_retries_exhausted =
+                    matches!(llm.kind, LlmErrorKind::RateLimited { .. });
+            }
+        }
+        error
+    }
+
     /// Set custom retry configuration.
     pub fn with_config(mut self, config: RetryConfig) -> Self {
         self.config = config;
@@ -350,6 +360,7 @@ impl LlmProvider for RetryProvider {
                     let fail_fast =
                         crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
                     if !fail_fast
+                        && !LlmError::rate_limit_retries_exhausted(&e)
                         && attempt < self.config.max_retries
                         && Self::is_retryable_error(&e)
                     {
@@ -365,7 +376,7 @@ impl LlmProvider for RetryProvider {
                         );
                         tokio::time::sleep(delay).await;
                     } else {
-                        return Err(e);
+                        return Err(self.finish_attempt(e, attempt));
                     }
                 }
             }
@@ -394,6 +405,7 @@ impl LlmProvider for RetryProvider {
                     let fail_fast =
                         crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
                     if !fail_fast
+                        && !LlmError::rate_limit_retries_exhausted(&e)
                         && attempt < self.config.max_retries
                         && Self::is_retryable_error(&e)
                     {
@@ -409,7 +421,7 @@ impl LlmProvider for RetryProvider {
                         );
                         tokio::time::sleep(delay).await;
                     } else {
-                        return Err(e);
+                        return Err(self.finish_attempt(e, attempt));
                     }
                 }
             }
@@ -443,6 +455,10 @@ impl LlmProvider for RetryProvider {
 
     async fn ensure_ready(&self) {
         self.inner.ensure_ready().await;
+    }
+
+    fn accepts_image_input(&self) -> bool {
+        self.inner.accepts_image_input()
     }
 
     fn model_id(&self) -> &str {

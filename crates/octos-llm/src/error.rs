@@ -68,6 +68,7 @@ pub struct LlmError {
     /// status-code errors name the concrete lane the same way transport and
     /// operational errors do. `provider` itself is unchanged for consumers.
     pub api_style: Option<crate::provider::ApiStyle>,
+    pub(crate) rate_limit_retries_exhausted: bool,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
@@ -78,6 +79,7 @@ impl LlmError {
             message: message.into(),
             provider: String::new(),
             api_style: None,
+            rate_limit_retries_exhausted: false,
             source: None,
         }
     }
@@ -120,6 +122,13 @@ impl LlmError {
     /// Convenience: create a Network error.
     pub fn network(message: impl Into<String>) -> Self {
         Self::new(LlmErrorKind::Network, message)
+    }
+
+    /// A provider has spent its configured retry budget on this rate limit.
+    pub fn rate_limit_retries_exhausted(report: &eyre::Report) -> bool {
+        report
+            .downcast_ref::<Self>()
+            .is_some_and(|e| e.rate_limit_retries_exhausted)
     }
 
     /// Returns true if this error is retryable (rate limit, server error, network, timeout).
@@ -260,6 +269,7 @@ impl LlmError {
             message,
             provider,
             api_style: None,
+            rate_limit_retries_exhausted: false,
             source: None,
         }
     }

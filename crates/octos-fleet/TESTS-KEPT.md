@@ -6,7 +6,7 @@ Categories: **1** cross-system user-visible chain; **2** cross-feature interacti
 
 ## T-0584 second round: same-chain merges and shared setup
 
-Current retained inventory: **82 lib tests** (first round 91 → second round 82). Only the retained tests were audited; no first-round deletion is restored. Nine duplicate scenarios were merged only after moving all of their assertions into the surviving chain:
+Current retained inventory: **85 lib tests** (first round 91 → second round 82; #2083 added one charge-delta regression, and the snapshot/charge race fixes added commutation and metadata-ordering regressions). Only the retained tests were audited; no first-round deletion is restored. Nine duplicate scenarios were merged only after moving all of their assertions into the surviving chain:
 
 | Absorbed scenario(s) | Surviving test | Assertions retained |
 |---|---|---|
@@ -97,11 +97,15 @@ Wrong owner/attempt/generation, healthy vs stale lease, exact cap/overflow, gran
 | `sqlite_ledger::tests::commit_state_with_audit_atomicity` | 4 | Independent DB scopes prove rev0 commit and rev5/expected0 CAS rollback of state+audit. |
 | `sqlite_ledger::tests::sqlite_ledger_multi_process_access` | 4 | Real multi-process ledger access preserves committed data and locking behavior. |
 | `sqlite_ledger::digest_integration_tests::should_behave_identically_on_fresh_and_migrated_schemas` | 4 | Fresh and migrated ledgers expose identical task/finding behavior. |
+| `sqlite_ledger::digest_integration_tests::should_migrate_and_use_the_reconcile_candidate_index` | 4 | A pre-index ledger migrates on the real open path; the goal/authority candidate filter uses the new index while preserving oldest-first tie-breaks and the honest candidate-only sort. |
 | `sqlite_ledger::digest_integration_tests::should_roll_back_whole_migration_when_a_step_fails` | 4 | A failed schema step cannot leave a half-migrated ledger. |
 | `sqlite_ledger::digest_integration_tests::should_never_read_a_torn_goal_when_a_writer_migrates_concurrently` | 4 | Concurrent migration cannot expose a torn goal row. |
 | `sqlite_ledger::digest_integration_tests::should_never_leave_terminal_rows_unranked_when_creation_races_migration` | 4 | Creation/migration races cannot leave terminal work outside deterministic ranking. |
 | `sqlite_ledger::digest_integration_tests::cas_goal_status_is_defeated_by_an_intervening_same_status_write` | 4 | CAS detects intervening writes even when they use the same status value. |
 | `sqlite_ledger::tests::list_decisions_round_trips_per_goal_in_order` | 4 | Decision history round-trips in order and remains goal-scoped. |
+| `sqlite_ledger::tests::should_settle_charge_deltas_additively_when_the_writers_base_lags_the_row` | 4 | A turn charge settles against a stable counter base when the writer's in-memory base lags the row; later base snapshots do not replay deltas, and a row-less first charge creates the row from its base. |
+| `sqlite_ledger::tests::should_commute_counter_base_snapshots_with_additive_charges` | 4 | Counter-base snapshots and additive charges converge to one exact total in both commit orders, including a durable row that starts behind the shared base. |
+| `sqlite_ledger::tests::should_keep_charge_timestamps_out_of_snapshot_metadata_ordering` | 4 | A t102 charge cannot advance the existing row's metadata clock and reject a queued t101 budget 100→200 snapshot; both commit orders preserve budget 200, timestamp 101 and exact counters. |
 | `sqlite_ledger::tests::should_default_time_used_seconds_when_deserializing_a_pre_2068_goal` | 4 | Pre-#2068 rows retain safe time-accounting defaults after upgrade. |
 | `digest::tests::watermark_streams_all_findings_under_constant_budget` | 4 | Streaming a full finding log stays within bounded memory. |
 | `digest::tests::the_budget_is_enforced_and_every_cut_is_declared` | 3 | Digest cuts honor budget and declare every omission. |
@@ -123,3 +127,27 @@ Wrong owner/attempt/generation, healthy vs stale lease, exact cap/overflow, gran
 - `cargo +1.97.1 test -p octos-fleet --lib -- --list` — 181 lib tests listed; every exact name above is present in that output.
 - `python3 wake/test-lines.py` at `main@1d52f810` — octos **435,216 lines / 11,120 counted tests**, octos-fleet **8,978 / 181**.
 - This PR adds only this Markdown inventory; it neither deletes nor modifies tests or production code.
+
+## Declared task inputs (UPCR-2026-RBC0874AA)
+
+| Test | Category | Property guarded |
+|---|---:|---|
+| `fleet::tests::should_keep_a_tasks_declared_inputs_through_the_plan_to_its_view` | 2 | A task's declared inputs survive the plan, the store and the view a worker is handed. |
+| `fleet::tests::should_read_and_write_a_task_without_inputs_as_before_inputs_existed` | 4 | A task without inputs is written as before the field existed, and a record from before it reads back. |
+
+## Worktree-task recovery across a host death (coding pilot, #3337)
+
+| Test | Category | Property guarded |
+|---|---:|---|
+| `fleet::tests::should_persist_and_project_failing_test_when_spec_is_valid` | 2 | A task's failing test survives the plan and the store and reaches the view a worker is handed. |
+| `fleet::tests::should_reject_failing_test_and_write_nothing_when_admission_terms_are_invalid` | 5 | Table of five: a failing test that names a missing criterion, expects a non-zero exit, has an empty command, names a criterion that is not a command, or lacks the full-trust grant a worktree needs is refused, and nothing is written. |
+| `fleet::tests::should_reject_edit_when_added_task_names_an_invalid_failing_test` | 5 | The same check applies to a task added by a plan edit. |
+| `store::worktree::tests::should_keep_base_immutable_when_later_attempts_bind_again` | 4 | The base revision of a generation is recorded once: later attempts read it back and cannot move it, and the recorded directory changes only when an attempt marks its own as populated. |
+| `store::worktree::tests::should_bind_a_new_base_when_fleet_generation_changes` | 4 | A new plan generation binds a base of its own instead of inheriting the previous one. |
+| `store::worktree::tests::should_change_nothing_when_a_superseded_attempt_writes` | 3 | Binding, marking populated, beginning and committing a run from an attempt that lost the task change nothing, and the successor cannot commit the dead attempt's intent either. |
+| `store::worktree::tests::should_find_committed_result_when_same_run_is_looked_up_again` | 4 | A committed result is found again for the same phase, criterion, command, commit and tree. |
+| `store::worktree::tests::should_find_nothing_when_tree_commit_command_or_phase_differs` | 4 | A result is never reused for another tree, commit, command or phase. |
+| `store::worktree::tests::should_permit_a_rerun_when_the_prior_result_is_unknown` | 4 | An intent without a result is not a result: the run may be repeated, and the earlier unknown run is reported. |
+| `store::worktree::tests::should_not_reuse_result_when_process_was_ended_by_a_signal` | 4 | An outcome without an exit code is not a verdict to reuse. |
+| `store::worktree::tests::should_fail_when_marking_populated_without_a_binding` | 4 | A directory cannot be recorded as holding work before a base is bound. |
+| `store::worktree::tests::should_write_no_worktree_fields_when_child_never_ran_in_a_worktree` | 4 | A child that never ran in a worktree is written without the worktree and journal fields. |

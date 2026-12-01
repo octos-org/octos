@@ -65,6 +65,7 @@ pub use subprocess_env::{register_secret_env_names, sanitize_default_subprocess_
 pub(crate) mod private_git;
 pub mod summarizer;
 pub mod swarm;
+pub mod task_inputs;
 pub mod task_supervisor;
 pub mod tools;
 pub mod turn;
@@ -220,17 +221,17 @@ pub use tools::{
     ListDirTool, MAX_DEPTH, MakeTypeEntry, ManageSkillsTool, McpAgentBackend,
     McpAgentBackendConfig, MemoryLoadTool, MemoryNoteTool, MemorySearchTool, MessageTool,
     MofaDescribeContentTypeTool, MofaMakeTool, OccurrenceClaim, PeerCloseCallback, PeerCloseTool,
-    PeerGatherCallback, PeerGatherTool, PeerHandoffCallback, PeerHandoffRequest, PeerHandoffStaged,
-    PeerHandoffTool, PeerListCallback, PeerListTool, PeerPublishCallback, PeerPublishTool,
-    PeerRespondAnswer, PeerRespondCallback, PeerRespondRequest, PeerRespondTool,
-    PeerSendInputAnswerCallback, PeerSendInputCallback, PeerSendInputDelivery,
-    PeerSendInputRefusal, PeerSendInputRequest, PeerSendInputTool, PolicyDecision, ReadFileTool,
-    ReadTaskOutputTool, RecallMemoryTool, RecordMemoryUseTool, RobotToolRegistry, SaveMemoryTool,
-    SendAppCardTool, SendFileTool, SharedBackend, ShellTool, SpawnTool, StdioMcpAgent,
-    SynthesizeResearchTool, Tool, ToolApprovalDecision, ToolApprovalRequest, ToolApprovalRequester,
-    ToolConfigStore, ToolOrigin, ToolPolicy, ToolRegistry, ToolResult, TurnAttachmentContext,
-    UserQuestionOutcome, UserQuestionRequest, UserQuestionRequester, WebFetchTool, WebSearchTool,
-    WriteFileTool,
+    PeerForkCallback, PeerForkTool, PeerGatherCallback, PeerGatherTool, PeerHandoffCallback,
+    PeerHandoffRequest, PeerHandoffStaged, PeerHandoffTool, PeerListCallback, PeerListTool,
+    PeerPublishCallback, PeerPublishTool, PeerReopenCallback, PeerReopenTool, PeerRespondAnswer,
+    PeerRespondCallback, PeerRespondRequest, PeerRespondTool, PeerSendInputAnswerCallback,
+    PeerSendInputCallback, PeerSendInputDelivery, PeerSendInputRefusal, PeerSendInputRequest,
+    PeerSendInputTool, PolicyDecision, ReadFileTool, ReadTaskOutputTool, RecallMemoryTool,
+    RecordMemoryUseTool, RobotToolRegistry, SaveMemoryTool, SendAppCardTool, SendFileTool,
+    SharedBackend, ShellTool, SpawnTool, StdioMcpAgent, SynthesizeResearchTool, Tool,
+    ToolApprovalDecision, ToolApprovalRequest, ToolApprovalRequester, ToolConfigStore, ToolOrigin,
+    ToolPolicy, ToolRegistry, ToolResult, TurnAttachmentContext, UserQuestionOutcome,
+    UserQuestionRequest, UserQuestionRequester, WebFetchTool, WebSearchTool, WriteFileTool,
     admin::{AdminApiContext, register_admin_api_tools},
     build_backend_from_config, build_delegated_child_policy, build_dispatch_event_payload,
     dispatch_with_metrics, install_robot_registry, keep_tool_in_slides_session,

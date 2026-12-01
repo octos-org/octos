@@ -6,13 +6,16 @@ use octos_core::TokenUsage;
 
 use super::activity::LoopActivityState;
 use super::budget::BudgetStop;
-use super::{Agent, TokenTracker};
+use super::progress_budget::{MutationEvidence, ProgressBudget};
+use super::{Agent, AgentConfig, TokenTracker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoopBudgetStopKind {
     Shutdown,
     MaxIterations,
+    AbsoluteIterations,
     MaxTokens,
+    WallClockTimeout,
     ActivityTimeout,
     IdleProgressTimeout,
 }
@@ -22,7 +25,9 @@ impl From<&BudgetStop> for LoopBudgetStopKind {
         match value {
             BudgetStop::Shutdown => Self::Shutdown,
             BudgetStop::MaxIterations { .. } => Self::MaxIterations,
+            BudgetStop::AbsoluteIterations { .. } => Self::AbsoluteIterations,
             BudgetStop::MaxTokens { .. } => Self::MaxTokens,
+            BudgetStop::WallClockTimeout { .. } => Self::WallClockTimeout,
             BudgetStop::ActivityTimeout { .. } => Self::ActivityTimeout,
             BudgetStop::IdleProgressTimeout { .. } => Self::IdleProgressTimeout,
         }
@@ -60,6 +65,7 @@ pub(crate) struct LoopTurnState {
     started_at: Instant,
     iteration: u32,
     total_usage: TokenUsage,
+    progress_budget: ProgressBudget,
     /// Estimated spend for THIS turn: the sum of per-response costs,
     /// each priced at the model that actually produced the response.
     /// The old emission path instead re-priced the whole turn's token
@@ -82,11 +88,19 @@ impl LoopTurnState {
             started_at,
             iteration: 0,
             total_usage: TokenUsage::default(),
+            progress_budget: ProgressBudget::default(),
             turn_spend_usd: 0.0,
             priced_usage: false,
             retry_reasons: Vec::new(),
             repair_reasons: Vec::new(),
             terminal_reason: None,
+        }
+    }
+
+    pub(crate) fn new_with_budget(started_at: Instant, config: &AgentConfig) -> Self {
+        Self {
+            progress_budget: ProgressBudget::new(config),
+            ..Self::new(started_at)
         }
     }
 
@@ -196,12 +210,30 @@ impl LoopTurnState {
         self.repair_reasons.push(reason);
     }
 
+    pub(crate) fn mutation_progress_enabled(&self) -> bool {
+        self.progress_budget.mutation_progress_enabled()
+    }
+
+    pub(crate) fn observe_mutations(&mut self, evidence: Vec<MutationEvidence>) {
+        self.progress_budget.observe_mutations(evidence);
+    }
+
+    pub(crate) fn claim_absolute_synthesis(&mut self) -> bool {
+        self.progress_budget.claim_absolute_synthesis()
+    }
+
     pub(crate) fn check_budget(
-        &self,
+        &mut self,
         agent: &Agent,
         activity: &LoopActivityState,
     ) -> Option<BudgetStop> {
-        agent.check_budget(self.iteration, self.started_at, &self.total_usage, activity)
+        agent.check_budget(
+            self.iteration,
+            self.started_at,
+            &self.total_usage,
+            activity,
+            &mut self.progress_budget,
+        )
     }
 
     pub(crate) fn record_budget_stop(&mut self, stop: &BudgetStop) {

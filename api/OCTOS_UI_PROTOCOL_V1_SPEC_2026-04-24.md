@@ -146,8 +146,17 @@ Session-ingress transport rules:
   conservatively included; other sessions/profiles are unaffected.
 - Authenticated ingress binding and interactive turn admission also observe the
   grant revision. A replaced or invalidated generation is retired before fresh
-  work is admitted. A stale socket's later text frame or teardown cannot cancel
-  work admitted under a newer grant or by a browser after that retirement.
+  work is admitted. Authoritative bind/turn snapshots hold a shared lock on the
+  stable `work_secrets.lock` sidecar through observation, background-work
+  admission, and ActiveTurn insertion; CLI issue/revoke/reissue uses the
+  corresponding exclusive lock across load→modify→rename. Thus a completed
+  mutation either precedes the snapshot or follows admission, never lands between
+  them. Snapshot lock/read work stays off the global turn-registry lock. If that
+  snapshot cannot be read, a bound work-secret caller fails closed; the existing
+  non-mutating fallback is limited to callers without an ingress generation.
+  A stale
+  socket's later text frame or teardown cannot cancel work admitted under a newer
+  grant or by a browser after that retirement.
   Queue ticks do not poll grants. Revoking and then disconnecting without another
   text frame, disconnecting before revocation, or leaving a sibling socket idle
   does not by itself trigger background cleanup. Valid-grant disconnect also
@@ -397,6 +406,8 @@ Current M9 sandbox-parity decision:
   `session/hydrate` message rows (and on `session/rollback`'s trimmed thread),
   which name a tool row's call and tool, are governed by accepted
   [UPCR-2026-039](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_039_HYDRATED_TOOL_CALL_IDENTITY.md).
+- `UPCR-2026-086` — hydrated tool-result outcome (`is_error`), accepted, see
+  [UPCR-2026-086](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_086_HYDRATED_TOOL_RESULT_OUTCOME.md).
   The fields are ungated.
 
 ## 5. Identity Model
@@ -561,6 +572,7 @@ Session, turn, and approval core:
 - `thread/graph/get` (gate `state.thread_graph.v1`, accepted `UPCR-2026-010`)
 - `approval/respond`
 - `approval/scopes/list` (approval-scope discovery; first-server slice)
+- `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0: per-entry revocation of a remembered approval scope; first-server slice)
 - `user_question/respond` (gate `user_question.v1`, proposed `UPCR-2026-023`)
 - `permission/profile/list`, `permission/profile/set`
   (accepted `UPCR-2026-018`)
@@ -594,6 +606,7 @@ Router (Wave4-A):
 
 Cross-project history (raw AppUI, advertised in `supported_methods`):
 
+- `session/history/search` (scoped visible conversation text, UPCR-2026-R0181EB25)
 - `session/history/list` (UPCR-2026-040 — authorized profile and known project stores)
 
 M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
@@ -604,13 +617,16 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
 - `session/files/read` (gate `session.files.read.v1`, accepted `UPCR-2026-057`)
 - `workspace/list`, `workspace/register`, `workspace/get`, `session/create` (gate `workspace.session_refs.v1`, accepted `UPCR-2026-060`)
 - `catalog/bootstrap` (gate `catalog.bootstrap.v1`, UPCR-2026-R9631FCFB)
+- `session/chat/create` (gate `session.chat_workspace.v1`, UPCR-2026-R1EFC56A3)
 - `system/status.get`
+- `im/status/get` (UPCR-2026-R0181A057)
 - `content/list`, `content/delete`, `content/bulk_delete`
 - `memory/overview`, `memory/entity`, `cron/create`, `cron/delete`, `cron/list`, `cron/toggle`
 - `memory/search`, `memory/load`, `memory/ingest`, `memory/request`,
   `memory/promote` (Recall/Knowledge index —
   `docs/adr/personal-memory-tiers.md`; auth-bound like `memory/overview`,
   refused for session-ingress credentials)
+- `memory/records`, `memory/record_sources`, `memory/record_delete` (profile Recall index, UPCR-2026-RB971189D)
 - `memory/entries`, `memory/edit`, `memory/delete` (synchronous, model-free
   MEMORY.md entry list/edit/delete, UPCR-2026-RD1002E7E; auth-bound like
   `memory/request`, refused for session-ingress credentials)
@@ -692,6 +708,15 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   handle; display names and briefs retain their original text. Unnamed peers
   suffix collisions; explicitly named peers reject duplicates. Clients must
   use the returned slug/topic rather than derive them from display text.
+  Servers advertising `peer.prepare.inputs.v1` accept an optional `inputs`
+  array for ordinary peers of an open owning `session_id`. Use the workspace
+  of that session. Each entry is a relative path or a
+  `{path, kind?, required?, sha256?}` declaration, as in `peer_handoff`.
+  Every member of the staged group receives the same declarations. Each
+  peer resolves the files in its own checkout with its own read permissions
+  on its first turn. Host-owned/resumed app peers reject nonempty declarations.
+  Clients requiring delivery must check the feature before sending the field
+  because older servers can ignore it.
 - `peer/prepare` host-owned app peers (accepted `UPCR-2026-034`, additive
   fields; a server that lists `peer/context/open` honors them): optional
   `model` names a configured `sub_provider` lane exactly like
@@ -1011,6 +1036,12 @@ M15 agent/goal/loop autonomy (accepted `UPCR-2026-021`):
 - `loop/updated`, `loop/fired`
 - `monitor/updated`, `monitor/fired`, `monitor/expired`
 
+On a connection pinned to an authenticated profile scope, durable
+`agent/updated` frames are delivered (live and on reconnect replay) only
+when the stamped `agent.profile_id` equals that scope; unscoped (admin /
+routed-header) and stdio connections receive every profile's frames
+(`UPCR-2026-R8C3A1D2E`).
+
 M16 context lifecycle (gate `context.lifecycle.v1`):
 
 - `context/compaction_completed`, `context/compaction_started`, `context/normalization_reported`
@@ -1037,13 +1068,18 @@ Peer staging (#1801 v3, ungated):
   `session_id` plus `topic`, `slug`, `brief`, `brief_path`, `cwd`,
   `worktree_branch?`, and `profile_id` — the same facts a `peer/prepare`
   result entry carries. Durable: reconnect replay redelivers it, so clients
-  dedup by existing session for the topic.
+  dedup by existing session for the topic. On a connection pinned to an
+  authenticated profile scope the frame is delivered only when its
+  `profile_id` equals that scope; unscoped and stdio connections receive
+  every profile's frames (`UPCR-2026-R8C3A1D2E`).
 - `peer/closed` — agent-initiated peer teardown: the model's `peer_close`
   tool retired a staged peer (durable brief and optional fenced worktree
   evicted), so the client tears down the peer pane it opened (topic
   `peer-<slug>`). `params` carry the ORIGINATING `session_id` plus `topic`,
   `slug`, and `profile_id`. Durable: reconnect replay redelivers it, so
-  clients dedup by the already-closed peer for the topic.
+  clients dedup by the already-closed peer for the topic. The same
+  profile-scoped delivery rule as `peer/staged` applies
+  (`UPCR-2026-R8C3A1D2E`).
 
 Host-registered peer tools (UPCR-2026-035; sent only to the connection that
 registered a host-owned app peer's tools with `peer/tools/register`):
@@ -1120,6 +1156,16 @@ Minimum params:
   a different mode fails with `invalid_params`, `data.kind =
   "work_mode_mismatch"`: a session's mode never changes. `session/create`
   accepts the same field.
+- chat folders (`UPCR-2026-R1EFC56A3`, ungated): a chat made by
+  `session/chat/create` opens only in its own folder. Without `cwd` it opens
+  there; any other `cwd` fails with `invalid_params`, `data.kind =
+  "chat_workspace_mismatch"` and `data.workspace_root`. Any other session whose
+  `cwd` is a chat folder, is below one, or is the profile data directory or
+  its `chats` folder fails with
+  `permission_denied`,
+  `data.kind = "chat_workspace_reserved"`. A chat whose folder is missing or
+  is not a real directory fails with `permission_denied`, `data.kind =
+  "chat_workspace_unavailable"`.
 
 Expected result:
 
@@ -1217,6 +1263,34 @@ The catalog does not recursively scan the filesystem. Older projects can be
 included by adding their workspace once. Runtime startup does not register
 app-owned or ephemeral stores as project history.
 
+### `session/history/search`
+
+An optional raw AppUI read for one profile and one negotiated catalog.
+Send `{profile_id, scope, query, limit?, cursor?}`. Use
+`{work_mode:"code", cwd}` for a cwd-scoped Code store or `{work_mode:"chat"}`
+for the profile's Chat catalog. The trimmed literal query accepts 1–256 UTF-8
+bytes and matches case-insensitively. The limit defaults to 25 and clamps to 1–50.
+See the [request and result example](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R0181EB25_SCOPED_SESSION_TEXT_SEARCH.md).
+
+The first page fixes the candidate order by descending catalog update time,
+then ascending full session ID. Later additions are outside this search.
+Each page rechecks the profile, workspace and current candidate membership
+and searches the then-visible, rollback-folded history. A title match wins over
+the newest matching user or assistant message. Results include the full
+`(profile_id, workspace_root, id)`, `work_mode`, nullable title, `matched`
+and a plain-text excerpt of at most 240 UTF-8 bytes.
+
+Follow `next_cursor` even when `matches` is empty. Opaque, single-use
+continuations are bound to the connection, profile, canonical scope and query.
+The connection retains its eight newest unfinished searches. Invalid or
+expired cursors require a new search. A scope denial returns an error.
+When a storage or resource bound prevents complete coverage, `incomplete`
+stays true through the final page. Each page inspects at most 32 candidate
+transcripts, each up to 16 MiB across both layouts. Discovery inspects
+at most 8192 directory entries and retains up to 1 MiB of candidate identity text. Session-ingress and host-managed external
+connections cannot search. Clients without this method may filter catalog
+titles and last-prompt previews.
+
 ### `session/hydrate`
 
 Purpose:
@@ -1234,6 +1308,27 @@ Minimum params:
 - `session_id`
 - optional `include`
 - optional `after`
+- optional `message_cursor` returned by Core for a bounded body read (UPCR-2026-R69DCBC9B)
+
+On frame overflow the latest selected turn is returned as complete message rows.
+Older whole rows may be omitted. The existing message omission marker carries
+a `message_cursor` for the missing range. If the latest turn itself cannot fit,
+error `-32005` has `data.kind = "hydrate_message_content_required"`,
+`truncated: true`, `method: "session/hydrate"` and a `message_cursor` for that turn.
+
+To read those bodies, send `{session_id, message_cursor}` with no filters.
+Each result has `session_id`, the original ledger `cursor`, and `message_chunk`
+with row `seq`, UTF-8 byte `offset`, exact `content` (up to 64 KiB), and `next`.
+At offset zero, use all the chunk's row fields as the ordinary negotiated
+`HydratedMessage` projection. On later pieces append only the body. Follow
+`next` until null. If the row's metadata alone cannot fit with a first piece,
+Core returns `hydrate_references_unavailable` with reason `response_bytes_limit`.
+Treat the cursor as opaque. A missing or replaced range end returns
+`stale_message_cursor`; restart hydration. The anchor checks the ending row's
+position and persistence timestamp. Chunk reads do not advance live replay.
+On overflow the canonical, background, and tool replay arrays and the thread
+checkpoints are withdrawn together. Thread and turn omission markers report
+counts and positions without a continuation cursor.
 
 Optional result fields from the M16 `context.lifecycle.v1` contract:
 
@@ -1259,6 +1354,13 @@ rows of `session/rollback`'s `thread` carry them too):
 - `tool_calls`
   On an assistant row that called tools, `{tool_call_id, tool_name}` per call,
   in call order, without the arguments. Omitted when the row made no call.
+
+Optional `is_error` row field from accepted `UPCR-2026-086` (ungated; on the
+`messages` rows of `session/hydrate`): on a tool-result row, the outcome of
+its `tool_call_id` from the retained `tool/completed` notification — `true`
+for `success: false`, `false` otherwise. Derived server-side from the
+canonical ledger, never from the row text; absent when the transcript holds
+no completion for the call ("unknown") and on every non-tool row.
 
 Optional `file_mutations` (UPCR-2026-069, advertised as
 `state.session_file_mutations.v1`, additive and ungated): an oldest-first
@@ -1291,15 +1393,15 @@ and budget exhaustion fail the whole hydrate RPC, with no partial result.
 Retained-reference scans are limited to 32 files / 64 MiB read and 8 MiB selected
 reference JSON; mutations are limited to 1,024 notices / 256 KiB serialized JSON.
 Identity and mutation references share one scan on the blocking pool. Conversation
-records retain the existing preview truncation behavior, with the actual JSON-encoded
-mutation snapshot reserved in the complete 1 MiB response envelope. Mutations are
+previews omit whole records and may withdraw canonical replay together with its
+checkpoints. The complete response, including mutations, fits the 1 MiB limit. Mutations are
 never truncated; if the combined result still cannot fit, the whole RPC fails. `INTERNAL_ERROR` includes
 `data.kind = "hydrate_references_unavailable"`, `reason`, `limit`, and `retryable`
 as specified in UPCR-2026-069. Clients should retain their prior view and surface
 the error, but this server behavior does not establish that clients implement
 error-state preservation. A limit failure does not promise success on identical
 retry; the mutation count and byte limits alone do not guarantee frame fit.
-No pagination or retention change is introduced. Lazy recovery repairs only the
+Mutation references remain unpaginated. Lazy recovery repairs only the
 latest unterminated tail. Malformed records remain errors, and a confirmed
 malformed-history latch cannot be bypassed by same-process tail repair. Read-only
 I/O failures, including directory/index and dangling-log errors, are explicitly
@@ -1564,6 +1666,7 @@ Minimum params:
 Result fields (subset relevant to this spec; see `TaskOutputReadResult` for
 the full struct):
 
+- `output_files` — list of output paths, including an empty array for a task without files.
 - `source` — open snake_case enum identifying the read source. Today's
   runtime always emits `runtime_projection`; future sources (e.g. a
   disk-routed stdout/stderr stream) will introduce additional variants.
@@ -1846,6 +1949,10 @@ Clients must use that method list to enable or disable slash commands.
 
 - returns runtime status for the selected profile/session plus a runtime policy
   stamp containing provider/model/profile/tool/sandbox-visible state
+- requires an existing session in the authenticated canonical scope; empty,
+  unknown, and deleted IDs return `unknown_session`, and an authenticated
+  cross-profile call returns the `session/open` scope-mismatch error. See
+  UPCR-2026-RC81B9296.
 - when `context.lifecycle.v1` is advertised, also returns compact context
   inspection fields:
   - `context_state`: active model-visible context generation, transcript hash,
@@ -1940,13 +2047,48 @@ Clients must use that method list to enable or disable slash commands.
 `permission/profile/list`:
 
 - request includes `session_id`
+- requires an existing session in the authenticated canonical scope; it never
+  creates an implicit default for an empty, unknown, or deleted ID
+  (UPCR-2026-RC81B9296)
+- legacy no-runtime raw IDs use a durable owner marker only for genuinely new
+  canonical storage identities; existing unowned transcripts in any raw/default,
+  active, or segmented layout cannot be claimed in either bare-first or alias-first
+  order. Base/`#default` aliases share
+  the marker, long IDs use bounded hash-suffixed
+  filenames, and missing/corrupt/mismatched markers fail closed
 - returns `current` plus server-supported permission profiles
+- a successful explicit selection survives Core restart; only a missing durable
+  record inherits the configured server default (UPCR-2026-R2E4C10A7)
+- omitted and explicit `default` topics share the durable record, payload identity,
+  cache, generation key, existence preflight, and runtime invalidation; SET evicts
+  and bootstrap-generation-fences both exact runtime spellings. Over-limit sidecar
+  components use bounded hash-suffixed paths in a `~` namespace disjoint from
+  literal encodings, without relocating valid legacy paths or colliding with a
+  short raw ID named like the bounded stem.
+  Base deletion unlinks every sidecar in the verified authorized scope without
+  parsing doomed records, and clears matching cache/in-flight-read generations;
+  ordinary corrupt-record reads still fail closed
 - local solo servers MAY include `danger_full_access`; tenant/cloud servers
   must omit it or reject attempts to select it
 
 `permission/profile/set`:
 
 - request includes `session_id` and partial `update`
+- validates authenticated session ownership and real existence before changing
+  state; cross-scope calls make no mutation, while empty, unknown, and deleted
+  IDs return `unknown_session` (UPCR-2026-RC81B9296)
+- persists the complete mode/network/approval selection atomically before
+  updating memory or returning success; a durable write failure returns
+  `session_permission_io`, poisons the in-process selection, and invalidates the
+  cached runtime rather than continuing with wider cached permissions
+- once admitted, the complete write→session-anchor→runtime-invalidation operation
+  is owned by a bounded application task (64 slots), retains the session mutation
+  guard, and survives RPC cancellation/disconnection. Capacity is rejected before
+  the first write; a successful RPC response still follows invalidation
+- corrupt, partial, misplaced, unsupported-version, or unreadable durable records
+  fail closed (`session_permission_invalid` or `session_permission_io`), never as
+  a legacy default; recovered dangerous choices are revalidated against the
+  current runtime mode (UPCR-2026-R2E4C10A7)
 - accepted `mode` values are `read_only`, `workspace_write`, and
   `danger_full_access`
 - accepted `update.approval_policy` values are `on-request`, `on_request`,
@@ -1957,6 +2099,11 @@ Clients must use that method list to enable or disable slash commands.
   `network=allowed`
 - dangerous full-host access is rejected outside local solo mode using
   `permission_denied` and `data.kind = "permission_profile_disallowed"`
+- host-managed external connections do not advertise SET/LIST or
+  `permission.profile.v1` in hello, config capabilities, direct open results, or
+  recipient-side live/replayed SessionOpened projections; shared ledger records
+  keep the host view. Direct calls still return `external_method_denied`. Host/admin advertisements
+  are unchanged (UPCR-2026-R63A91C4E)
 
 `auth/status`, `auth/send_code`, `auth/verify`, `auth/me`, `auth/logout`:
 
@@ -1971,6 +2118,11 @@ Clients must use that method list to enable or disable slash commands.
 - returns the dashboard provider catalog, including model family, model name,
   official provider routes, alternate provider routes such as AutoDL or
   WiseModel, and custom OpenAI-compatible route support
+- A family's model row can include optional booleans `supports_vision` (image
+  input) and `supports_tools` (function calling) for its official route. A
+  missing field means unknown. An explicit false means unsupported. These
+  declarations describe model features. A family's optional `default_base_url`
+  identifies its registered endpoint when set. Session permissions govern tool use.
 
 `profile/llm/upsert`:
 
@@ -2274,6 +2426,14 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   rows under a workspace unless the result attests that scope.
 - With `session.work_mode.v1` negotiated, every row carries `work_mode`
   (`"chat" | "code"`, `UPCR-2026-R6982BEFC`); without it, no row does.
+- `{ work_mode: "chat", profile_id? }` lists a profile's chats
+  (`UPCR-2026-R1EFC56A3`). It requires `session.chat_workspace.v1`; without it
+  the request fails with `invalid_params`, `data.kind = "feature_required"`.
+  No `cwd`, `workspace_id` or `cursor` may accompany it, and `work_mode:
+  "code"` is refused. `profile_id` follows the same scope rules as above.
+  Rows are `SessionInfo` plus `work_mode: "chat"` and the chat's
+  `workspace_root`, newest first. The result attests `work_mode: "chat"` and
+  `profile_id`; it is not paginated.
 - Enumeration is read-only: a missing store returns an empty list without
   creating directories or changing the folder's active profile or global
   default. Existing flat and per-user history remains readable without
@@ -2281,6 +2441,46 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
 - Errors: collection endpoint; an unexpected 404 surfaces as
   `resource_not_found` with `data.resource_type = "session"` rather than
   `unknown_session`.
+
+#### `session/chat/create` (UPCR-2026-R1EFC56A3)
+
+- Gate: `session.chat_workspace.v1` (strict; `method_not_supported` without
+  it). Not available over stdio.
+- Params type: `ChatCreateParams` — `{ session_id, profile_id }`. The id must
+  be `<profile_id>:api:<chat>` with no topic, otherwise `invalid_params`,
+  `data.kind = "chat_session_id_invalid"`. Profile scope is checked as for
+  `session/open`.
+- Result type: `ChatCreateResult` — `{ session_id, profile_id,
+  workspace_root, work_mode: "chat" }`. The server creates the chat's private
+  folder and a binding record beside it (mode `0700`), and records the session
+  with `work_mode: "chat"`. Profiles that existed before the server started
+  keep the original `<profile data dir>/chats/<name>/` layout; a Profile
+  registered while the server runs uses the server-level root fixed at
+  startup, under `<shared server data root>/chats/` (the same root for split
+  registry/runtime roots), so every sandbox already knows the root before its
+  profile exists. A client must use the returned
+  `workspace_root` and must not derive the path. Creating the same chat again
+  returns the same folder. An existing session
+  that is not a chat fails with `invalid_params`, `data.kind =
+  "session_exists"`.
+- The chat's session is fenced to the folder whatever a client asks for:
+  scoped file tools with no shared zones, a fixed set of compiled-in tools (no
+  shell, network, delegation, plugin or MCP tools), `send_file` only from the
+  folder, and the transcript kept in the profile store. Its permission is
+  `read_only` with network `deny` until set otherwise, and
+  `permission/profile/set` refuses `danger_full_access` or network `allow`
+  (`permission_denied`, `data.kind = "chat_permission_bound"`).
+  `session/files/read` resolves its files in the folder.
+- A chat whose folder is missing or is not a real directory is still a chat:
+  it keeps the permission bound, refuses to run, serves no files, and
+  `session/open` and `session/chat/create` fail with `permission_denied`,
+  `data.kind = "chat_workspace_unavailable"`. This holds for a chat that is
+  already open: a cached runtime is re-checked on every reuse, and the
+  chat's tools and `send_file` stay pinned to the folder the session was
+  admitted with. Deleting the session still deletes a broken chat.
+- Deleting the session deletes the folder, the transcript and the record, in
+  that order. If one cannot be removed, the delete fails and the session stays
+  a chat, so deleting it again retries. `/clear` keeps them.
 
 #### Workspace and SessionRef catalog (UPCR-2026-060)
 
@@ -2377,6 +2577,9 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   non-UTF-8 names are skipped (the string protocol cannot address them
   without identity ambiguity). Authorization is unchanged (routed-profile
   gate plus the session-owner check mirrored from `session/files/read`).
+  A session that is not a chat never lists any profile's chat folders, even
+  when its workspace holds them (UPCR-2026-R1EFC56A3); a `prefix` inside
+  them fails with `data.kind = "chat_workspace_reserved"`.
 
 #### `session/files/read`
 
@@ -2387,7 +2590,7 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
 - Result type: `SessionFilesReadResult` — `{ session_id, path, size_bytes, offset, eof, mime_type, encoding, content_base64 }`. `encoding` is `"base64"`; only the requested chunk is returned. `size_bytes` is the full file size and `eof` marks whether this chunk reaches the current end. Clients may reassemble binary files in multiple requests.
 - Limits: files over 32 MiB return `workspace_file_too_large`. One base64 response stays below the 1 MiB WS frame limit.
 - Authorization and containment: the same session/profile workspace owner as #1377. The approved root is canonicalized once (allowing legitimate symlinked ancestors), then on Unix it and every user-controlled relative component are opened relative to a trusted directory descriptor with `O_NOFOLLOW` (non-Unix uses checked paths); type and size are validated on the opened descriptor. Absolute paths, traversal, directories, non-regular files and ancestor/leaf symlink escapes are refused. Host-managed external access is separately reviewable and, when enabled, requires that this connection has already opened the same session; another session returns `external_session_not_opened`.
-- Errors: `method_not_supported` without the feature, plus typed `data.kind` values `workspace_file_invalid_path`, `workspace_file_escape`, `workspace_file_not_found`, `workspace_file_not_regular`, `workspace_file_too_large`, `workspace_file_offset_out_of_range`, `workspace_file_invalid_length`, `session_workspace_not_found`, and `workspace_file_access_denied`. Absolute host paths are never included.
+- Errors: `method_not_supported` without the feature, plus typed `data.kind` values `workspace_file_invalid_path`, `workspace_file_escape`, `workspace_file_not_found`, `workspace_file_not_regular`, `workspace_file_too_large`, `workspace_file_offset_out_of_range`, `workspace_file_invalid_length`, `session_workspace_not_found`, and `workspace_file_access_denied`. A session that is not a chat cannot read a file in any profile's chat folders, even when its workspace holds them: `permission_denied` with `data.kind = "chat_workspace_reserved"` (UPCR-2026-R1EFC56A3). Absolute host paths are never included.
 
 #### `session/execution_environment/read`
 
@@ -2501,6 +2704,30 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   (`handlers.rs:2592`).
 - Errors: `internal_error` on JSON serialization failure (no addressable
   resource).
+
+#### `im/status/get`
+
+- Gate: none (WS-native; advertised through `supported_methods` so an older
+  server simply lacks it — UPCR-2026-R0181A057).
+- Params type: `ImStatusGetParams` — `{ scope?: "global" }`; empty means the
+  caller's own scope.
+- Result type: `ImStatusGetResult` — `{ observed_at, config_display_path,
+  bots: ImBotStatus[] }`. A point-in-time, redacted, read-only snapshot:
+  the query never triggers a poll, probe send, redelivery, config reload
+  or write. Unknowns are `null`; an unconfigured serve answers `bots: []`.
+  Per-bot `state` is `connecting | ok | error | unreachable` (unreachable:
+  no successful Telegram poll for three poll cycles). For Feishu webhooks,
+  `ok` describes the local callback listener and `unreachable` means it
+  stopped with `callback_stopped`. Idle time has no bearing on listener state.
+  `last_error` is a stable code
+  (`auth_failed`, `poll_unreachable`, `rate_limited`, `callback_stopped`,
+  `delivery_unconfirmed`, `internal`), never raw API text.
+- Authorization: an admin connection gets the global view; a profile-scoped
+  connection gets only bots with bindings targeting its profile, filtered
+  server-side. `scope: "global"` from a profile-scoped connection fails
+  with `im_status_scope_forbidden` — never disguised as an empty snapshot.
+- Privacy: no tokens, env names/values, allowed-sender lists, raw
+  sender/chat ids, message bodies or approval payloads leave the server.
 
 #### `content/list`
 
@@ -2787,6 +3014,41 @@ Change record: [UPCR-2026-052](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_202
 - Errors: auth/runtime errors as above; `invalid_params` for bounds or malformed
   labels; `internal_error` if nomination/staging persistence fails.
 
+#### `memory/records`, `memory/record_sources` and `memory/record_delete`
+
+[UPCR-2026-RB971189D](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RB971189D_RECALL_RECORD_MANAGEMENT.md).
+Negotiate each method in `supported_methods` under `auxiliary.rest_to_ws.v1`.
+All three use the authenticated profile or the authorized explicit `session_id`
+under `memory.session_scope.v1`, with the same scope and runtime resolution
+as `memory/ingest`. App-bound sessions, session-ingress and host-managed external
+credentials cannot access profile Recall. Stdio omits these methods. An
+unavailable durable Recall store returns `runtime_not_ready`.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `memory/records` | `{session_id?, source?, cursor?, limit?}` | `{records: [{id, kind, source, title, abstract, version}], next_cursor}` |
+| `memory/record_sources` | `{session_id?, cursor?, limit?}` | `{sources: string[], next_cursor}` |
+| `memory/record_delete` | `{session_id?, id, version}` | `{id, version}` of the deleted record |
+
+The two lists browse documents and episodes. Records are ordered by id and
+can be filtered by exact source. The sources list returns distinct source
+strings in lexical order. Both accept limits of 1–50 (default 25). Pass the
+returned exclusive cursor on the next call with the same profile and filter.
+A null cursor ends the scan. A bounded scan may return an empty page with a
+cursor. Pages are live reads. Restart from the beginning to see inserts
+before a cursor. Use `memory/load` for record bodies. If even one item cannot
+fit in a response frame, the server reports an explicit error.
+
+The version is an opaque lowercase SHA-256 digest of the producer content.
+Visits and promotion keep the version stable. The server compares it inside
+the same write transaction that removes the Recall record and vector. A
+malformed id (empty or whitespace) or version returns `invalid_params`.
+A missing id or knowledge record returns `resource_not_found` (-32170),
+resource type `memory_record`. A stale version returns `resource_conflict`
+(-32171) with `data.current_version`. Deletion affects the indexed copy only.
+The producer can ingest it again. Upstream episodes, bank pages, daily notes
+and MEMORY.md keep their own lifecycle.
+
 #### `memory/entries`
 
 Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RD1002E7E_MEMORY_ENTRY_EDIT_DELETE.md).
@@ -2887,8 +3149,12 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 
 - Gate: `auxiliary.rest_to_ws.v1`; host-managed external clients are denied.
 - `cron/create` accepts `{session_id,schedule,message,deliver?,channel?,chat_id?,mode?,timezone?}`. `schedule` is tagged `kind`: `At {at_ms}`, `Every {every_ms}`, or `Cron {expr}`. `mode` is `agent` or `notify`. `Cron.expr` has exactly six fields with seconds first (for example `0 0 9 * * *`), and each whitespace token must be exactly one lexical cron field rather than glued input reinterpreted as another field. It must have no explicit year and at least one upcoming occurrence on or before 2099-12-31 in the requested timezone (including DST-gap handling, not a UTC-only check); later or uncomputable results are rejected under this explicit product year limit, not a cron-library sentinel assumption. Malformed, five-field, seven-field, glued-field, explicit/past-year, and impossible-date input returns 400 before `cron.json` is created or rewritten. A supplied `timezone` must be a valid IANA name or create returns 400 instead of silently using UTC. The server generates the id and stamps the exact session/effective-profile origin. Result: `{job}` rendered as a list row.
+- New `Cron.expr` input uses weekday **0 or 7 = Sunday, 1 = Monday, …, 6 = Saturday**. `MON-FRI` and `1-5` select the same weekdays. Names are case-insensitive; ascending ranges, comma lists and positive steps are supported. Ranges/steps expand before Sunday aliases merge: `5-7` is Friday/Saturday/Sunday, `1-5/2` is Monday/Wednesday/Friday, and `*/2` is Sunday/Tuesday/Thursday/Saturday. A stepped point (`1/2`) runs from that point through 7; descending ranges (including `MON-SUN`) are rejected. The existing seconds-first expression format and other calendar fields remain unchanged; this does not adopt Unix cron's day-of-month OR day-of-week rule.
+- New expressions are stored and returned with weekday names (or `*` for all days). Existing persisted numeric expressions retain their historical cron-crate semantics (1 = Sunday, 7 = Saturday); list/create/toggle rows project those stored values to names without rewriting storage. Thus an old `1-5` is displayed as `SUN,MON,TUE,WED,THU`, and copying it into a new create preserves the old execution days. Clients should display/copy the returned expression, not reinterpret numbers from an older cached row; use names when targeting older servers. Legacy display is rebuilt from parsed fields, including lists/ranges with internal spaces; explicit year restrictions remain visible, but the six-field create contract is unchanged. CLI/tool input retains field-internal list/range/step whitespace and optional years; OUP checks the original six whitespace tokens before normalization and does not accept those extended forms.
 - `cron/delete` accepts `{session_id,job_id}` and is idempotent after successful scope resolution. A missing job in that profile returns `{deleted: true}`; a present job whose persistence fails is an error, not a success.
-- Effective profile is shared by create/delete/list/toggle. A tenant host wins and rejects a mismatched session prefix; a user remains confined to its own profile; an admin token with a profile-prefixed session uses that registered profile (`profile_not_found` if unknown), while an unprefixed session retains the admin default. Scoped list/toggle omit `session_id` to preserve legacy behavior. Stored invalid jobs are not migrated by this contract.
+- Effective profile is shared by create/delete/list/toggle. A tenant host wins and rejects a mismatched session prefix; a user remains confined to its own profile; an admin token with a profile-prefixed session uses that registered profile (`profile_not_found` if unknown), while an unprefixed session retains the admin default. Scoped list/toggle omit `session_id` to preserve legacy behavior. Stored schedules are not rewritten; unrepresentable timing is isolated as described below.
+- A session-scoped `cron/list` advertises workspace folder watches with `folder_trigger_supported: true`. On those sessions, `cron/create` accepts `{kind:"Folder", path:"inbox"}` for a fixed-prompt agent task. Folder rows use `next_run: null`. Details and limits are in [UPCR-2026-RF8FB89F1](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RF8FB89F1_CRON_FOLDER_ARRIVALS.md).
+- `At.at_ms` must be a representable UTC instant before 2100-01-01T00:00:00Z; unrepresentable values (including `i64::MIN`) return 400 before persistence. Representable past instants remain accepted. At runtime, an unrepresentable stored `At.at_ms` or `next_run_at_ms` disables only that job with `next_run: null`, `last_status: "error"`, and an explanatory `last_error`; healthy jobs continue. The schedule remains for repair and explicit re-enable. Quarantine is persisted; a failed write is warned and the job stays disabled in memory until startup retries. Listing an inactive store does not rewrite it and renders an invalid deadline as `next_in: "invalid timestamp"`. See [UPCR-058](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_058_CRON_CREATE_DELETE.md).
 - Acknowledged delivery remains unchanged: queue acceptance is the commit point. Delivery refusal retains `last_error` and disables after five 15-minute retries; startup catch-up is one late occurrence, not a replay of every missed interval.
 
 #### `cron/toggle`
@@ -3224,6 +3490,8 @@ Marks the abnormal terminal event for a turn.
 Required fields are `session_id`, `turn_id`, `code`, and `message`; `topic` is
 optional. Provider output-limit termination uses `code: "output_truncated"`
 and remains a failure even when a real answer fragment was persisted.
+A text turn whose provider exhausted its rate-limit retry budget uses the
+`rate_limited` error code (UPCR-2026-RC31B5B37).
 
 The additive optional fields from
 [UPCR-2026-030](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_030_INCOMPLETE_TURN_RESULTS.md)

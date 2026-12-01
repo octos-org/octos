@@ -1786,8 +1786,11 @@ impl ProfileStore {
             self.ensure_public_subdomain_available(slug, Some(&normalized.id))?;
         }
 
-        // Initialize data directory structure
+        // Initialize data directory structure, after proving a profile made
+        // while this server runs cannot overlap the fixed chats root.
         let data_dir = self.resolve_data_dir(&normalized);
+        crate::runtime::chat_workspace::ensure_profile_data_dir_safe(&data_dir)
+            .wrap_err("profile data directory overlaps the server chats root")?;
         for sub in ["memory", "sessions", "research", "skills", "history"] {
             std::fs::create_dir_all(data_dir.join(sub)).ok();
         }
@@ -2772,7 +2775,7 @@ fn validate_slug_shape(value: &str, what: &str) -> Result<()> {
 }
 
 /// Validate a profile ID (slug format).
-fn validate_profile_id(id: &str) -> Result<()> {
+pub(crate) fn validate_profile_id(id: &str) -> Result<()> {
     validate_slug_shape(id, "profile ID")?;
     // Reserve session-key channel names: a profile id equal to a
     // channel (`api`, `slack`, `line`, …) makes the profiled key
@@ -2927,6 +2930,7 @@ pub(crate) fn config_from_profile(
         // Internal-only flag (octos-ffi opt-out); profiles always use the
         // default auth-store resolution order.
         bypass_auth_store: false,
+        exact_api_key_env: false,
         api_type: primary.and_then(|selection| {
             selection
                 .route
@@ -3027,6 +3031,8 @@ pub(crate) fn config_from_profile(
         // Startup CLI-flag defaults are not sourced from profile JSON — a
         // flattened profile Config always starts with an empty `cli` block.
         cli: Default::default(),
+        // `serve.im` is the serve config's alone; a profile has no say in it.
+        serve: None,
     }
 }
 

@@ -30,6 +30,9 @@ use crate::hybrid_search::HybridIndex;
 use crate::quant::{QuantizedVector, mrl_truncate};
 use crate::record::{Record, RecordKind, Trust};
 
+mod management;
+pub use management::RecordDeleteOutcome;
+
 const RECORDS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("records");
 const VECTORS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("vectors");
 const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
@@ -247,6 +250,12 @@ impl RecallStore {
 
     pub fn dimension(&self) -> usize {
         self.config.dimension
+    }
+
+    /// The embedder this store's vectors come from (`provider/model`), empty
+    /// when none is configured.
+    pub fn embedder_id(&self) -> String {
+        self.effective_embedder_id()
     }
 
     fn effective_embedder_id(&self) -> String {
@@ -607,8 +616,8 @@ impl RecallStore {
     ) -> Result<UpsertReport> {
         let now = Utc::now();
         let mut report = UpsertReport::default();
+        let txn = self.db.begin_write()?;
         let existing: HashMap<String, Record> = {
-            let txn = self.db.begin_read()?;
             let rt = txn.open_table(RECORDS_TABLE)?;
             let mut m = HashMap::new();
             for r in &records {
@@ -620,7 +629,6 @@ impl RecallStore {
             }
             m
         };
-        let txn = self.db.begin_write()?;
         let mut vector_changes = false;
         {
             let mut rt = txn.open_table(RECORDS_TABLE)?;
@@ -727,31 +735,61 @@ impl RecallStore {
 
     /// Remove records (and their vectors). Returns how many existed.
     pub fn delete(&self, ids: &[String]) -> Result<usize> {
-        let txn = self.db.begin_write()?;
-        let mut removed = 0;
-        {
-            let mut rt = txn.open_table(RECORDS_TABLE)?;
-            let mut vt = txn.open_table(VECTORS_TABLE)?;
-            let mut index = self.index.write().unwrap();
-            let mut meta = self.meta.write().unwrap();
-            for id in ids {
-                if rt.remove(id.as_str())?.is_some() {
-                    removed += 1;
-                }
-                vt.remove(id.as_str())?;
-                index.remove(id);
-                meta.remove(id);
-            }
-            if removed > 0 {
-                let generation = self.next_generation();
-                self.write_meta(&txn, generation)?;
-            }
-        }
-        txn.commit()?;
+        let removed =
+            self.delete_in_transaction(self.db.begin_write()?, ids.iter().map(String::as_str))?;
         if removed > 0 {
             self.compact_if_needed()?;
         }
         Ok(removed)
+    }
+
+    fn delete_in_transaction<'a>(
+        &self,
+        txn: redb::WriteTransaction,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<usize> {
+        let mut removed = Vec::new();
+        {
+            let mut rt = txn.open_table(RECORDS_TABLE)?;
+            let mut vt = txn.open_table(VECTORS_TABLE)?;
+            for id in ids {
+                if rt.remove(id)?.is_some() {
+                    removed.push(id);
+                }
+                vt.remove(id)?;
+            }
+        }
+        if removed.is_empty() {
+            txn.commit()?;
+            return Ok(0);
+        }
+        // Publish index changes only after redb commits. Holding the index
+        // lock pairs the persisted generation with the exact graph contents.
+        let mut index = self
+            .index
+            .write()
+            .map_err(|_| eyre::eyre!("Recall index lock poisoned"))?;
+        let mut meta = self
+            .meta
+            .write()
+            .map_err(|_| eyre::eyre!("Recall metadata lock poisoned"))?;
+        let mut generation = self
+            .generation
+            .write()
+            .map_err(|_| eyre::eyre!("Recall generation lock poisoned"))?;
+        let mut persisted = self
+            .graph_persisted
+            .write()
+            .map_err(|_| eyre::eyre!("Recall graph state lock poisoned"))?;
+        self.write_meta(&txn, *generation + 1)?;
+        txn.commit()?;
+        for id in &removed {
+            index.remove(id);
+            meta.remove(*id);
+        }
+        *generation += 1;
+        *persisted = false;
+        Ok(removed.len())
     }
 
     /// Delete every record of a source (e.g. an account that was removed).
@@ -1234,8 +1272,8 @@ impl RecallStore {
     }
 
     pub fn mark_promoted(&self, ids: &[String]) -> Result<usize> {
-        let mut records = self.records_by_ids(ids)?;
         let txn = self.db.begin_write()?;
+        let mut records = self.records_by_ids(ids)?;
         let mut n = 0;
         {
             let mut rt = txn.open_table(RECORDS_TABLE)?;

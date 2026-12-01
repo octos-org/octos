@@ -52,9 +52,10 @@ pub mod vertex_auth;
 pub use adaptive::{
     AdaptiveConfig, AdaptiveMode, AdaptiveRouter, AdaptiveStatus, AutoEscalationCallback,
     AutoEscalationConfig, AutoEscalationDecision, AutoEscalationEvent, BaselineEntry,
-    FailoverEvent, MetricsSnapshot, ModelCatalogEntry, ModelType, QosCatalog, RouterContext,
-    SharedMetrics, SharedPolicy, SharedProviderMetrics, StatusCallback, current_router_context,
-    derive_cold_start_catalog, with_router_context,
+    FailoverEvent, MetricsSnapshot, ModelCatalogEntry, ModelType, QosAttemptEvent, QosAttemptKind,
+    QosCatalog, QosHistoryRecorder, RouterContext, SharedMetrics, SharedPolicy,
+    SharedProviderMetrics, StatusCallback, current_router_context, derive_cold_start_catalog,
+    with_router_context,
 };
 pub use cache_manifest::{
     PromptCacheInputComparison, PromptCacheInputManifest, PromptCacheInputSegment,

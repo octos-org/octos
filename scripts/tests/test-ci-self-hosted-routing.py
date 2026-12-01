@@ -22,8 +22,14 @@ ROUTED = {
     "e2e-changes",
     "ci-required",
 }
-# Main (#3008) routes non-PR macOS jobs to the octos-mac pool when enabled;
-# PRs stay on macos-15. This task must not alter that expression.
+# Fork PRs and an unset OCTOS_CI_WINDOWS stay on hosted Windows.
+WIN_RUNNER = "${{ vars.OCTOS_CI_WINDOWS == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"octos-ci-win\"]') || 'windows-latest' }}"
+WIN_ROUTED = {
+    "check-windows-suite",
+    "windows-deploy-script",
+    "web-app-base-url-windows",
+}
+# Main (#3008) routes non-PR macOS jobs to the octos-mac pool when enabled.
 MAC_RUNNER = "${{ github.event_name != 'pull_request' && vars.OCTOS_MAC_POOL == 'on' && fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\",\"octos-mac\"]') || 'macos-15' }}"
 UNCHANGED = {
     "check-arm": "ubuntu-24.04-arm",
@@ -50,13 +56,11 @@ def route(event, *, enabled=True, head_repo="octos-org/octos", ref="refs/heads/t
 def main() -> None:
     workflow = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text())
     jobs = workflow["jobs"]
-    for name in ROUTED:
-        assert jobs[name]["runs-on"] == RUNNER, f"{name} must share the opt-in Linux route"
+    for name, runner in [(n, RUNNER) for n in ROUTED] + [(n, WIN_RUNNER) for n in WIN_ROUTED]:
+        assert jobs[name]["runs-on"] == runner, f"{name} must share the opt-in self-hosted route"
     for name, runner in UNCHANGED.items():
         assert jobs[name]["runs-on"] == runner, f"{name} runner changed unexpectedly"
-    # T-0543: octos-mac pool jobs reuse an installed rustup (bounded-retry
-    # fallback) instead of re-downloading rustup-init per job. The step must
-    # run right before dtolnay/rust-toolchain and only on self-hosted.
+    # T-0543: reuse the octos-mac rustup instead of re-downloading it per job.
     mac_jobs = [name for name, job in jobs.items() if "octos-mac" in str(job.get("runs-on", ""))]
     assert len(mac_jobs) == 4
     for name in mac_jobs:
@@ -86,9 +90,8 @@ def main() -> None:
         "github.event_name == 'workflow_dispatch' && inputs.check_riscv"
     )
     # Job-level env cannot reference the `runner` context (evaluated before a
-    # runner is assigned — an expression there makes the workflow a startup
-    # failure). Hosted values stay literal; a first step raises to 16 via
-    # $GITHUB_ENV only on self-hosted runners.
+    # runner is assigned). Hosted values stay literal; a first step raises to
+    # 16 via $GITHUB_ENV only on self-hosted runners.
     for name, hosted in {
         "check": "1",
         "test-octos-agent": "1",
@@ -111,9 +114,8 @@ def main() -> None:
         assert "Raise build parallelism" not in str(jobs[name]["steps"])
 
     # The repo-owned macOS pool wraps rustc in sccache; a mid-build server
-    # exit must fall back to local compilation instead of failing the job
-    # (sccache README `SCCACHE_IGNORE_SERVER_IO_ERROR`; build-macos-arm job
-    # 126451389374, e2e-tool-regression job 126539518951).
+    # exit must fall back to local compilation (SCCACHE_IGNORE_SERVER_IO_ERROR,
+    # jobs 126451389374 and 126539518951).
     for name in ("check-darwin", "build-macos-arm", "e2e-tool-regression"):
         assert jobs[name]["env"]["SCCACHE_IGNORE_SERVER_IO_ERROR"] == "1", (
             f"{name}: sccache server-IO fallback must be enabled"
@@ -124,9 +126,7 @@ def main() -> None:
     workflow_text = (REPO / ".github/workflows/ci.yml").read_text()
     assert workflow_text.count("name: Install Linux sandbox prerequisites") == 3
     assert workflow_text.count("name: Verify Linux sandbox prerequisites (self-hosted)") == 3
-    # Every sandbox setup/verify step is split by runner class (other steps in
-    # the workflow may use runner.environment for unrelated purposes, so count
-    # per-name, not the raw string).
+    # Sandbox setup/verify steps are split by runner class; count per-name.
     install_if = [
         step.get("if", "")
         for name in ("check", "check-arm", "check-riscv")
@@ -158,7 +158,10 @@ def main() -> None:
     assert 'os.environ.get("CARGO_TARGET_DIR"' in bindings
     runtime = (REPO / "scripts/tests/test-oup-runtime.py").read_text()
     assert 'os.environ.get("CARGO_TARGET_DIR"' in runtime
-    assert '"${CARGO_TARGET_DIR:-target}/release/octos" serve' in workflow_text
+    # T-0610 — the e2e serve launch is a dev-profile binary now; the
+    # invariant here is honoring CARGO_TARGET_DIR, not the profile (the
+    # build/serve profile pairing is pinned by test-ci-e2e-build-profile.py).
+    assert '"${CARGO_TARGET_DIR:-target}/debug/octos" serve' in workflow_text
     print(f"self-hosted routing and external-target checks ok ({len(ROUTED)} jobs)")
 
 

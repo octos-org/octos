@@ -88,6 +88,25 @@ pub(crate) enum MatchKey {
 }
 
 impl MatchKey {
+    /// The match key for a `(scope, scope_match)` pair as
+    /// `approval/scopes/list` returned it (UPCR-2026-R3F8ED0A0). `None`:
+    /// the pair is malformed (e.g. a `turn` scope without a valid id, or
+    /// a `session` scope whose match is not `*`) — the caller answers
+    /// invalid params, never a silent miss.
+    pub(crate) fn from_wire_parts(kind: ApprovalScopeKind, scope_match: &str) -> Option<Self> {
+        match kind {
+            ApprovalScopeKind::ApproveOnce => None,
+            ApprovalScopeKind::ApproveForSession => (scope_match == "*").then_some(Self::Session),
+            ApprovalScopeKind::ApproveForTurn => {
+                let id = uuid::Uuid::parse_str(scope_match).ok()?;
+                Some(Self::Turn(TurnId(id)))
+            }
+            ApprovalScopeKind::ApproveForTool => {
+                (!scope_match.is_empty()).then(|| Self::Tool(scope_match.to_owned()))
+            }
+        }
+    }
+
     fn as_wire_str(&self) -> String {
         match self {
             Self::Session => "*".to_owned(),
@@ -251,6 +270,24 @@ impl ScopePolicy {
                 .as_ref()
                 .is_none_or(|recorded| recorded != turn_id)
         });
+    }
+
+    /// Removes one recorded entry for the session (UPCR-2026-R3F8ED0A0).
+    /// `true` when an entry existed; `false` is a receipt for an
+    /// already-revoked or never-recorded pair — retries stay safe. Other
+    /// entries, other sessions and completed approvals are untouched.
+    pub(crate) fn revoke(
+        &self,
+        session_id: &SessionKey,
+        kind: ApprovalScopeKind,
+        match_key: &MatchKey,
+    ) -> bool {
+        let sessions = self.sessions.read().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = sessions.get(session_id) else {
+            return false;
+        };
+        let mut session = session.lock().unwrap_or_else(|p| p.into_inner());
+        session.entries.remove(&(kind, match_key.clone())).is_some()
     }
 
     /// Snapshot of every recorded scope for a session — wire-shaped so the

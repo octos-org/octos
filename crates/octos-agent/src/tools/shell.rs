@@ -207,32 +207,6 @@ impl ShellTool {
             effective_cwd,
             slot.as_deref(),
         );
-        // We return immediately and never read the pipes, so piping stdout/
-        // stderr risks a full-buffer deadlock in a chatty child. Discard the
-        // std streams (in-command redirects like `> log 2>&1` still win).
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        apply_frontend_tool_env(&mut cmd, effective_cwd);
-        apply_quarto_tool_env(&mut cmd, &command, effective_cwd);
-        apply_git_tool_env(&mut cmd, &command);
-        sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
-        apply_build_cache_env(&mut cmd, slot.as_deref());
-        apply_harness_event_sink_env(&mut cmd, ctx);
-
-        let child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                return ToolResult {
-                    output: format!("Failed to start background command: {e}"),
-                    success: false,
-                    ..Default::default()
-                };
-            }
-        };
-        let child_pid = child.id();
-        let label = background_label(&command);
-
         // Resolve the supervisor + session key: an explicit builder handle
         // wins, else fall back to the per-turn ToolContext (the foreground
         // executor threads the SSOT supervisor here).
@@ -244,6 +218,34 @@ impl ShellTool {
             .session_key
             .clone()
             .or_else(|| ctx.parent_session_key.clone());
+
+        let stream = || {
+            if supervisor.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            }
+        };
+        cmd.stdin(Stdio::null()).stdout(stream()).stderr(stream());
+        apply_frontend_tool_env(&mut cmd, effective_cwd);
+        apply_quarto_tool_env(&mut cmd, &command, effective_cwd);
+        apply_git_tool_env(&mut cmd, &command);
+        sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
+        apply_build_cache_env(&mut cmd, slot.as_deref());
+        apply_harness_event_sink_env(&mut cmd, ctx);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return ToolResult {
+                    output: format!("Failed to start background command: {e}"),
+                    success: false,
+                    ..Default::default()
+                };
+            }
+        };
+        let child_pid = child.id();
+        let label = background_label(&command);
 
         // Register a tracked task (mirrors spawn's `register_with_lineage`).
         let task_id = supervisor.as_ref().map(|sup| {
@@ -265,6 +267,8 @@ impl ShellTool {
             )
         });
 
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         match (supervisor, task_id) {
             // Tracked: spawn a watcher that flips the task terminal on exit.
             (Some(sup), Some(id)) if !id.is_empty() => {
@@ -275,8 +279,28 @@ impl ShellTool {
                 let watch_label = label.clone();
                 tokio::spawn(async move {
                     let _usage_guard = usage_guard;
-                    let mut child = child;
-                    match child.wait().await {
+                    let status = if let (Some(mut stdout), Some(mut stderr)) = (stdout, stderr) {
+                        let (status, inherited_pipes) = {
+                            let capture =
+                                capture_shell_preview(&mut stdout, &mut stderr, &sup, &watch_id);
+                            tokio::pin!(capture);
+                            tokio::select! {
+                                () = &mut capture => (child.wait().await, false),
+                                status = child.wait() => {
+                                    // A descendant may retain either pipe after the task exits.
+                                    let open = timeout(Duration::from_millis(250), capture).await.is_err();
+                                    (status, open)
+                                }
+                            }
+                        };
+                        if inherited_pipes {
+                            drain_shell_pipes(stdout, stderr);
+                        }
+                        status
+                    } else {
+                        child.wait().await
+                    };
+                    match status {
                         Ok(status) if status.success() => sup.mark_completed(&watch_id, vec![]),
                         Ok(status) => sup.mark_failed(
                             &watch_id,
@@ -307,7 +331,9 @@ impl ShellTool {
             _ => {
                 tokio::spawn(async move {
                     let _usage_guard = usage_guard;
-                    let mut child = child;
+                    if let (Some(stdout), Some(stderr)) = (stdout, stderr) {
+                        drain_shell_pipes(stdout, stderr);
+                    }
                     let _ = child.wait().await;
                 });
                 ToolResult {
@@ -321,6 +347,61 @@ impl ShellTool {
                     ..Default::default()
                 }
             }
+        }
+    }
+}
+
+fn drain_shell_pipes(
+    mut stdout: tokio::process::ChildStdout,
+    mut stderr: tokio::process::ChildStderr,
+) {
+    tokio::spawn(async move {
+        let (mut out, mut err) = (tokio::io::sink(), tokio::io::sink());
+        let _ = tokio::join!(
+            tokio::io::copy(&mut stdout, &mut out),
+            tokio::io::copy(&mut stderr, &mut err)
+        );
+    });
+}
+
+// Persist a small prefix in the owning session's task snapshots. Continue draining
+// both pipes after the cap so verbose children can still finish normally.
+async fn capture_shell_preview(
+    stdout: &mut tokio::process::ChildStdout,
+    stderr: &mut tokio::process::ChildStderr,
+    supervisor: &TaskSupervisor,
+    id: &str,
+) {
+    use tokio::io::AsyncReadExt;
+    const CAP: usize = 4096;
+    let (mut out, mut err) = ([0u8; 4096], [0u8; 4096]);
+    let (mut out_open, mut err_open) = (true, true);
+    let mut preview = Vec::new();
+    let mut saved = 0;
+    let mut next_save = tokio::time::Instant::now();
+    while out_open || err_open {
+        let chunk = tokio::select! {
+            n = stdout.read(&mut out), if out_open => {
+                let n = n.unwrap_or(0);
+                out_open = n > 0;
+                &out[..n]
+            }
+            n = stderr.read(&mut err), if err_open => {
+                let n = n.unwrap_or(0);
+                err_open = n > 0;
+                &err[..n]
+            }
+            () = tokio::time::sleep_until(next_save), if preview.len() > saved => &[][..],
+        };
+        let len = chunk.len().min(CAP - preview.len());
+        preview.extend_from_slice(&chunk[..len]);
+        let now = tokio::time::Instant::now();
+        if preview.len() > saved
+            && (now >= next_save || !(out_open || err_open) || preview.len() == CAP)
+        {
+            supervisor.record_shell_output_preview(id, &preview);
+            saved = preview.len();
+            next_save = now + Duration::from_millis(100);
         }
     }
 }
