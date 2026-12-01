@@ -1644,6 +1644,108 @@ pub(crate) async fn hydrate_now(
     response["result"].clone()
 }
 
+/// A retained tool-completion notification with an explicit turn link.
+pub(crate) fn tool_completed(
+    session: &octos_core::SessionKey,
+    turn: &octos_core::ui_protocol::TurnId,
+    call_id: &str,
+    tool_name: &str,
+    success: Option<bool>,
+) -> octos_core::ui_protocol::UiNotification {
+    octos_core::ui_protocol::UiNotification::ToolCompleted(
+        octos_core::ui_protocol::ToolCompletedEvent {
+            session_id: session.clone(),
+            topic: None,
+            turn_id: turn.clone(),
+            tool_call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            success,
+            output_preview: None,
+            duration_ms: None,
+        },
+    )
+}
+
+/// Seed a user root and a tool row for one threaded turn, plus the
+/// turn's ToolStart envelope linking turn → thread; returns the turn.
+pub(crate) async fn seed_tool_turn(
+    sessions: &std::sync::Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
+    ledger: &std::sync::Arc<super::super::UiProtocolLedger>,
+    session: &octos_core::SessionKey,
+    thread: &str,
+    call_id: &str,
+    output: &str,
+) -> Result<octos_core::ui_protocol::TurnId, String> {
+    use octos_core::{ClientMessageId, Message, ThreadId};
+    let err = |e: eyre::Report| e.to_string();
+    let mut sessions = sessions.lock().await;
+    sessions
+        .add_message(
+            session,
+            Message::user_rooting_thread(format!("turn {thread}"), ClientMessageId(thread.into())),
+        )
+        .await
+        .map_err(err)?;
+    sessions
+        .add_message(
+            session,
+            Message::tool_with_thread(output.to_owned(), call_id, ThreadId(thread.into())),
+        )
+        .await
+        .map_err(err)?;
+    drop(sessions);
+    let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
+    ledger.append_notification(tool_start_envelope(session, thread, &turn, call_id));
+    Ok(turn)
+}
+
+/// Rows for a threaded tool turn WITHOUT the start envelope (its link aged
+/// out of retention, alan0x r5).
+pub(crate) async fn seed_tool_rows(
+    sessions: &std::sync::Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
+    session: &octos_core::SessionKey,
+    thread: &str,
+    call_id: &str,
+    output: &str,
+) -> Result<(), String> {
+    use octos_core::{ClientMessageId, Message, ThreadId};
+    let err = |e: eyre::Report| e.to_string();
+    let mut sessions = sessions.lock().await;
+    sessions
+        .add_message(
+            session,
+            Message::user_rooting_thread(format!("turn {thread}"), ClientMessageId(thread.into())),
+        )
+        .await
+        .map_err(err)?;
+    sessions
+        .add_message(
+            session,
+            Message::tool_with_thread(output.to_owned(), call_id, ThreadId(thread.into())),
+        )
+        .await
+        .map_err(err)
+}
+
+/// Seed the outcome table: per-id retained completions on unlinked turns
+/// (call-4 unrecorded; call-5 ambiguous; call-6 the retention boundary).
+pub(crate) fn seed_outcome_completions(
+    ledger: &std::sync::Arc<super::super::UiProtocolLedger>,
+    session: &octos_core::SessionKey,
+) {
+    for (id, name, success) in [
+        ("call-1", "exec", Some(false)),
+        ("call-2", "exec", Some(true)),
+        ("call-3", "edit_file", Some(false)),
+        ("call-5", "exec", Some(false)),
+        ("call-5", "exec", Some(true)),
+        ("call-6", "exec", Some(true)),
+    ] {
+        let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
+        ledger.append_notification(tool_completed(session, &turn, id, name, success));
+    }
+}
+
 /// Write a minimal session meta file (per-user layout) with an optional
 /// parent — the nested-fork fixture plumbing.
 pub(crate) fn write_session_meta(
