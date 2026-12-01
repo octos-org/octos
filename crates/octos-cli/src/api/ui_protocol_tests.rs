@@ -3544,6 +3544,43 @@ async fn should_reconcile_and_settle_goal_rows_in_m9_task_output_fixture() {
     );
 }
 
+#[test]
+fn cron_turn_uses_the_scheduled_day_in_the_job_timezone() {
+    use crate::autonomy::master_continuation_scheduler::MasterContinuationEnqueueOutcome;
+
+    let session = SessionKey::new("api", "calendar");
+    let job = serde_json::from_value(json!({
+        "id": "daily", "name": "report", "enabled": true,
+        "schedule": {"kind": "Cron", "expr": "0 30 21 * * *"},
+        "payload": {"message": "Write today's report"},
+        "state": {}, "created_at_ms": 0, "delete_after_run": false,
+        "timezone": "America/Los_Angeles"
+    }))
+    .unwrap();
+    // Monday in UTC, still Sunday at the scheduled location.
+    let scheduled = "2026-11-30T05:30:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let orchestrator = InProcessAgentOrchestrator::default();
+    let MasterContinuationEnqueueOutcome::Queued(occurrence) = orchestrator
+        .enqueue_cron_fire_continuation(
+            &session,
+            "coding",
+            &job,
+            scheduled.timestamp_millis(),
+            true,
+        )
+    else {
+        panic!("expected the scheduled occurrence to be queued");
+    };
+    let prompt = master_continuation_prompt(&occurrence);
+    assert!(
+        prompt.contains("2026-11-29 (Sunday) 21:30:00 -08:00"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("America/Los_Angeles"));
+}
+
 // ---------------------------------------------------------------------------
 // #2021 — the peer awaiting-input wake is ONE projection of the authoritative
 // continuation source. Its prompt must carry the uniform provenance stamp

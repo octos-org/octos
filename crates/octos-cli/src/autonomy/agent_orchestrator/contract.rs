@@ -176,6 +176,8 @@ pub(crate) const CRON_FIRE_EXTERNAL_KIND: &str = "cron_fire";
 pub(crate) const CRON_FIRE_GROUP: &str = "cron-fire";
 pub(crate) const CRON_FIRE_META_JOB_ID: &str = "cron_job_id";
 pub(crate) const CRON_FIRE_META_MESSAGE: &str = "message";
+pub(crate) const CRON_FIRE_META_SCHEDULED_MS: &str = "scheduled_fire_at_ms";
+pub(crate) const CRON_FIRE_META_TIMEZONE: &str = "cron_timezone";
 pub(crate) const CRON_FIRE_META_LATE: &str = "delivery_late";
 
 /// Peer-fleet auto-synthesis — kind label for the `External(_)` master

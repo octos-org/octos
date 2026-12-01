@@ -333,8 +333,9 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 .map(String::as_str)
                 .unwrap_or("false")
                 == "true";
+            let calendar = cron_fire_calendar(continuation, chrono::Utc::now()).unwrap_or_default();
             format!(
-                "[system-internal]\nA scheduled cron job {job_id} is due{}.\n\n{message}",
+                "[system-internal]\nA scheduled cron job {job_id} is due{}.{calendar}\n\n{message}",
                 if late { " (late delivery)" } else { "" }
             )
         }
@@ -343,6 +344,31 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
             group = continuation.group_id.as_str(),
         ),
     }
+}
+
+/// Old queued occurrences predate calendar metadata and retain their original prompt.
+fn cron_fire_calendar(
+    continuation: &QueuedMasterContinuation,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let scheduled_ms = continuation
+        .metadata
+        .get(CRON_FIRE_META_SCHEDULED_MS)?
+        .parse()
+        .ok()?;
+    let scheduled = chrono::DateTime::from_timestamp_millis(scheduled_ms)?;
+    let timezone: chrono_tz::Tz = continuation
+        .metadata
+        .get(CRON_FIRE_META_TIMEZONE)?
+        .parse()
+        .ok()?;
+    let format = "%Y-%m-%d (%A) %H:%M:%S %:z";
+    Some(format!(
+        "\nTask timezone: {timezone}. Scheduled occurrence: {}. Actual turn time: {}. \
+         Use the scheduled local date for this occurrence’s report and distinguish it from the actual time when catching up.",
+        scheduled.with_timezone(&timezone).format(format),
+        now.with_timezone(&timezone).format(format),
+    ))
 }
 
 /// #1857 PR 4a — render the fleet-keeper wake prompt from a queued

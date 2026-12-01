@@ -4691,11 +4691,11 @@ impl InProcessAgentOrchestrator {
         &self,
         target_session: &SessionKey,
         profile_id: &str,
-        job_id: &str,
+        job: &octos_bus::CronJob,
         scheduled_fire_at_ms: i64,
-        message: &str,
         late: bool,
     ) -> MasterContinuationEnqueueOutcome {
+        let job_id = &job.id;
         let request = MasterContinuationRequest::new(
             CRON_FIRE_GROUP,
             target_session.to_string(),
@@ -4704,7 +4704,15 @@ impl InProcessAgentOrchestrator {
             SystemTime::now(),
         )
         .with_metadata(CRON_FIRE_META_JOB_ID, job_id.to_owned())
-        .with_metadata(CRON_FIRE_META_MESSAGE, message.to_owned())
+        .with_metadata(CRON_FIRE_META_MESSAGE, job.payload.message.clone())
+        .with_metadata(
+            CRON_FIRE_META_SCHEDULED_MS,
+            scheduled_fire_at_ms.to_string(),
+        )
+        .with_metadata(
+            CRON_FIRE_META_TIMEZONE,
+            job.timezone.as_deref().unwrap_or("UTC"),
+        )
         .with_metadata(CRON_FIRE_META_LATE, late.to_string())
         .with_dedupe_key(format!(
             "external/{CRON_FIRE_EXTERNAL_KIND}/{target_session}/{job_id}/{scheduled_fire_at_ms}"

@@ -1698,9 +1698,8 @@ impl ProfileRuntime {
                     .enqueue_cron_fire_continuation(
                         &session,
                         &self.profile_id,
-                        &job.id,
+                        job,
                         scheduled_fire_at_ms,
-                        &job.payload.message,
                         late,
                     )
                 {
