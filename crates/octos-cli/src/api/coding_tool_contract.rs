@@ -60,18 +60,6 @@ pub(crate) const CODING_BASH_CAPABILITY_V1: &str = "coding.bash.v1";
 pub(crate) const CODING_DELEGATE_CAPABILITY_V1: &str = "coding.delegate.v1";
 pub(crate) const CODING_BROWSER_CAPABILITY_V1: &str = "coding.browser.v1";
 
-// UPCR-2026-020 §8 typed error kinds. Used in structured RpcError `data.kind`
-// fields when the corresponding failure mode is hit. Declared centrally so
-// callers and tests agree on the wire strings; not all are emitted yet, see
-// #970 for the wiring work.
-#[allow(dead_code)]
-pub(crate) const ERROR_KIND_TOOL_CONTRACT_UNAVAILABLE: &str = "tool_contract_unavailable";
-#[allow(dead_code)]
-pub(crate) const ERROR_KIND_CODING_TOOL_DENIED: &str = "coding_tool_denied";
-#[allow(dead_code)]
-pub(crate) const ERROR_KIND_CODING_TOOL_MISSING: &str = "coding_tool_missing";
-#[allow(dead_code)]
-pub(crate) const ERROR_KIND_EXEC_SESSION_UNKNOWN: &str = "exec_session_unknown";
 /// #1149 — typed error kind returned by `image_generation` when the tool
 /// is registered but no native or skill backend is bound for the active
 /// profile. Distinguishes "the contract advertises this name, but no
