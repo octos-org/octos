@@ -543,7 +543,7 @@ impl ApplyPatchTool {
                             partial: write_failure_partial(&failure, display, path),
                             error: failure.into_message(),
                         }),
-                    PlannedChange::Remove { path, display } => tokio::fs::remove_file(path)
+                    PlannedChange::Remove { path, display } => remove_file_with_write_lease(path)
                         .await
                         .map_err(|e| SectionFailure {
                             error: format!("failed to delete file: {e}"),
@@ -572,7 +572,7 @@ impl ApplyPatchTool {
                                     error: failure.into_message(),
                                 }
                             })?;
-                            tokio::fs::remove_file(from).await.map_err(|e| SectionFailure {
+                            remove_file_with_write_lease(from).await.map_err(|e| SectionFailure {
                             error: format!(
                                 "wrote {to_display} but failed to remove {from_display}: {e}"
                             ),
@@ -693,6 +693,13 @@ fn write_failure_partial(failure: &WriteFailure, display: &str, path: &Path) -> 
             note: PARTIAL_UNKNOWN,
         }],
     }
+}
+
+async fn remove_file_with_write_lease(path: &Path) -> std::io::Result<()> {
+    let path = path.to_owned();
+    super::spawn_file_write(move || std::fs::remove_file(path))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// Create parent directories and write `content` through the shared

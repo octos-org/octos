@@ -95,7 +95,7 @@ fn turn_send_file_tool(
 ) -> octos_agent::SendFileTool {
     let tool = octos_agent::SendFileTool::new(out_tx).with_base_dir(base);
     #[cfg(unix)]
-    let tool = tool.with_workspace_delivery_stamp();
+    let tool = if chat.is_some() { tool.with_workspace_delivery_stamp() } else { tool };
     let mut tool = tool;
     match chat {
         // Pinned to the admitted folder, not to where the path resolves now,

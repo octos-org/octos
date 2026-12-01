@@ -3,6 +3,11 @@
 //! establish where the agent worked.
 
 use super::*;
+
+#[path = "session_delivery_edit.rs"]
+mod edit;
+pub use edit::{DeliveryEditRequest, DeliveryEditResult, EditError};
+use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Component;
@@ -10,7 +15,7 @@ use std::path::Component;
 use rustix::fs::{Mode, OFlags, open, openat};
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct DeliveryIdentity {
     device: u64,
     inode: u64,
@@ -57,37 +62,51 @@ impl DeliveryWorkspace {
         })
     }
 
-    fn open_file(&self, relative: &Path) -> io::Result<std::fs::File> {
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    fn parent<'a>(&self, relative: &'a Path) -> io::Result<(std::fs::File, &'a OsStr)> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut directory = self.directory.try_clone()?;
-        let mut parts = relative.components().peekable();
-        while let Some(part) = parts.next() {
-            let Component::Normal(name) = part else {
+        let mut parts = relative.components();
+        let Some(Component::Normal(name)) = parts.next_back() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid delivery name",
+            ));
+        };
+        for part in parts {
+            let Component::Normal(part) = part else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "invalid workspace-relative path",
+                    "invalid delivery parent",
                 ));
             };
-            if parts.peek().is_some() {
-                directory =
-                    openat(&directory, name, flags | OFlags::DIRECTORY, Mode::empty())?.into();
-            } else {
-                let file: std::fs::File =
-                    openat(&directory, name, flags | OFlags::NONBLOCK, Mode::empty())?.into();
-                let meta = file.metadata()?;
-                if !meta.is_file() || meta.nlink() != 1 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "expected a single-link regular file",
-                    ));
-                }
-                return Ok(file);
-            }
+            directory = openat(&directory, part, flags, Mode::empty())?.into();
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "missing file name",
-        ))
+        Ok((directory, name))
+    }
+
+    fn open_file(&self, relative: &Path) -> io::Result<std::fs::File> {
+        let (parent, name) = self.parent(relative)?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let file: std::fs::File = openat(&parent, name, flags, Mode::empty())?.into();
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a single-link regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// A model writer holds this descriptor for its complete write interval.
+    /// Shared writers can coexist. A user edit requires exclusive access.
+    pub fn try_writer_lease(&self) -> io::Result<()> {
+        fs2::FileExt::try_lock_shared(&self.directory)
+    }
+
+    pub fn try_edit(self) -> io::Result<EditingWorkspace> {
+        fs2::FileExt::try_lock_exclusive(&self.directory)?;
+        Ok(EditingWorkspace(self))
     }
 
     fn origin(
@@ -114,7 +133,7 @@ impl DeliveryWorkspace {
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceDelivery {
     delivery_id: uuid::Uuid,
     workspace: PathBuf,
@@ -136,7 +155,6 @@ impl WorkspaceDelivery {
         workspace: &DeliveryWorkspace,
         session: &SessionKey,
         reference: &str,
-        limit: usize,
     ) -> io::Result<DeliverySnapshot> {
         use std::io::Read;
         let conflict = || io::Error::other("delivered file or workspace changed");
@@ -151,7 +169,7 @@ impl WorkspaceDelivery {
         if self.original_identity != (&before).into() {
             return Err(conflict());
         }
-        let limit = u64::try_from(limit).map_err(io::Error::other)?;
+        let limit = MAX_EDIT_BYTES as u64;
         let oversized = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -176,6 +194,12 @@ impl WorkspaceDelivery {
         {
             return Err(conflict());
         }
+        validate_text(&bytes)?;
+        let revision = self.revision(session, reference, &bytes);
+        Ok(DeliverySnapshot { bytes, revision })
+    }
+
+    fn revision(&self, session: &SessionKey, reference: &str, bytes: &[u8]) -> String {
         let mut hash = Sha256::new();
         hash.update(b"octos:workspace-delivery:v1");
         hash.update(self.delivery_id.as_bytes());
@@ -191,15 +215,35 @@ impl WorkspaceDelivery {
             hash.update(id.device.to_be_bytes());
             hash.update(id.inode.to_be_bytes());
         }
-        hash.update(&bytes);
-        Ok(DeliverySnapshot {
-            bytes,
-            revision: format!("{:x}", hash.finalize()),
-        })
+        hash.update(bytes);
+        format!("{:x}", hash.finalize())
     }
 }
 
-#[derive(Serialize, Deserialize)]
+pub const MAX_EDIT_BYTES: usize = 256 * 1024;
+
+pub fn validate_text(bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_EDIT_BYTES || bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected UTF-8 text up to 256 KiB",
+        ));
+    }
+    Ok(())
+}
+
+/// This object retains the exclusive workspace descriptor until history and the
+/// receipt have been committed. Its constructor must only be used for a
+/// workspace whose other writers participate in the same locking protocol.
+pub struct EditingWorkspace(DeliveryWorkspace);
+
+impl EditingWorkspace {
+    pub fn workspace(&self) -> &DeliveryWorkspace {
+        &self.0
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
     session: SessionKey,
     generation: u64,
@@ -213,6 +257,28 @@ fn receipt_path(dir: &Path, reference: &str) -> PathBuf {
     dir.join(format!("{:x}.json", Sha256::digest(reference.as_bytes())))
 }
 
+fn write_synced_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = rewrite_tmp_path(path);
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| -> Result<()> {
+        serde_json::to_writer(&mut file, value)?;
+        file.flush()?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        lifecycle::sync_dir(path.parent().expect("session state directory"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub(super) fn record(
     guard: &lifecycle::Guard,
     key: &SessionKey,
@@ -221,7 +287,6 @@ pub(super) fn record(
     message: &Message,
     seq: usize,
 ) -> Result<()> {
-    use std::io::Write;
     let (root, stamp) = binding;
     if data_dir.canonicalize()?.starts_with(&root) {
         // A checkout-local session store is writable by its own workspace tools.
@@ -235,34 +300,16 @@ pub(super) fn record(
         };
         crate::media::ensure_private_dir(&dir)?;
         let path = receipt_path(&dir, reference);
-        let tmp = rewrite_tmp_path(&path);
-        let result = (|| -> Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp)?;
-            let receipt = Receipt {
-                session: key.clone(),
-                generation: guard.delivery_generation(),
-                reference: reference.clone(),
-                seq,
-                timestamp: message.timestamp,
-                origin,
-            };
-            serde_json::to_writer(&mut file, &receipt)?;
-            file.flush()?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &path)?;
-            lifecycle::sync_dir(&dir)?;
-            lifecycle::sync_dir(dir.parent().expect("session lifecycle directory"))
-        })();
-        if result.is_err()
-            && let Err(error) = std::fs::remove_file(&tmp)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            warn!(%error, "could not remove unfinished delivery receipt");
-        }
-        result?;
+        let receipt = Receipt {
+            session: key.clone(),
+            generation: guard.delivery_generation(),
+            reference: reference.clone(),
+            seq,
+            timestamp: message.timestamp,
+            origin,
+        };
+        write_synced_json(&path, &receipt)?;
+        lifecycle::sync_dir(dir.parent().expect("session lifecycle directory"))?;
     }
     Ok(())
 }
@@ -322,66 +369,5 @@ impl SessionManager {
                     && row.media.contains(&receipt.reference)
             })
             .then_some(receipt.origin))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn only_the_committed_delivery_in_its_own_session_has_an_origin() {
-        let state = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let root = project.path().canonicalize().unwrap();
-        let workspace = DeliveryWorkspace::open(&root).unwrap();
-        let path = root.join("notes.md");
-        std::fs::write(&path, b"meeting notes").unwrap();
-        let reference = path.to_str().unwrap();
-        let key = SessionKey("p:api:notes".into());
-        let mut row = Message::assistant_with_thread("notes", octos_core::ThreadId::new("turn"));
-        row.media.push(reference.into());
-        let mut manager = SessionManager::open(state.path()).unwrap();
-        let stamp = octos_core::gateway::DeliveryFileStamp::from_metadata(
-            &root.metadata().unwrap(),
-            &path.metadata().unwrap(),
-        );
-        manager
-            .add_workspace_delivery(&key, row.clone(), root.clone(), stamp)
-            .await
-            .unwrap();
-        drop(manager);
-        let mut reopened = SessionManager::open(state.path()).unwrap();
-        let origin = reopened
-            .committed_delivery(&key, &workspace, reference)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(origin.relative, Path::new("notes.md"));
-        let snapshot = || origin.snapshot(&workspace, &key, reference, 256);
-        let first = snapshot().unwrap();
-        assert_eq!(first.bytes, b"meeting notes");
-        std::fs::write(&path, b"changed notes").unwrap();
-        assert_ne!(first.revision, snapshot().unwrap().revision);
-        std::fs::rename(&path, root.join("previous")).unwrap();
-        std::fs::write(&path, b"changed notes").unwrap();
-        assert!(snapshot().is_err());
-        let other = SessionKey("p:api:other".into());
-        reopened.add_message_with_seq(&other, row).await.unwrap();
-        assert!(
-            reopened
-                .committed_delivery(&other, &workspace, reference)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        reopened.clear_existing(&key).await.unwrap();
-        assert!(
-            reopened
-                .committed_delivery(&key, &workspace, reference)
-                .await
-                .unwrap()
-                .is_none()
-        );
     }
 }

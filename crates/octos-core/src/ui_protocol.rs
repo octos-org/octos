@@ -7,6 +7,9 @@
 //! task-control requests so clients can target a stable AppUI contract while
 //! backend support lands behind capabilities.
 
+/// Negotiated local WebSocket extension for server-bound editable deliveries.
+pub mod delivered_text;
+
 use crate::{SessionKey, TaskId, ThreadId};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;

@@ -1939,10 +1939,16 @@ impl ProfileRuntime {
         // check while a later edit (a new thinking step) still gets a fresh
         // one. Breaker + debounce state are per session (see HookExecutor).
         let hook_executor = (!all_hooks.is_empty()).then(|| {
-            Arc::new(
-                HookExecutor::new(all_hooks)
-                    .with_after_event_debounce(std::time::Duration::from_millis(2000)),
-            )
+            let hooks = HookExecutor::new(all_hooks)
+                .with_after_event_debounce(std::time::Duration::from_millis(2000));
+            #[cfg(all(unix, feature = "api"))]
+            let hooks = {
+                let data_dir = data_dir.to_owned();
+                hooks.with_launch_guard(move |payload| {
+                    super::chat_workspace::before_hook_launch(&data_dir, payload)
+                })
+            };
+            Arc::new(hooks)
         });
 
         info!(

@@ -26,10 +26,13 @@ pub(super) struct Guard {
 }
 
 impl Guard {
+    pub(super) fn directory(root: &Path, key: &SessionKey) -> PathBuf {
+        root.join(".session-lifecycle")
+            .join(format!("{:x}", Sha256::digest(key.0.as_bytes())))
+    }
+
     pub(super) fn acquire(root: &Path, key: &SessionKey) -> Result<Self> {
-        let dir = root
-            .join(".session-lifecycle")
-            .join(format!("{:x}", Sha256::digest(key.0.as_bytes())));
+        let dir = Self::directory(root, key);
         std::fs::create_dir_all(&dir).wrap_err("create session lifecycle directory")?;
         let lock = OpenOptions::new()
             .create(true)

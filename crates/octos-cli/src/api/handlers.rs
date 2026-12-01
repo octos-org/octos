@@ -3705,7 +3705,19 @@ pub async fn mutate_file(
         FileMutation::Delete => None,
         FileMutation::Rename { filename } => Some(filename),
     };
+    #[cfg(unix)]
+    let chat_root = session.chat;
     let result = tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let _writer = chat_root
+            .as_deref()
+            .filter(|chat| path.starts_with(chat))
+            .map(|root| {
+                let workspace = octos_bus::session::delivery::DeliveryWorkspace::open(root)?;
+                workspace.try_writer_lease()?;
+                Ok::<_, std::io::Error>(workspace)
+            })
+            .transpose()?;
         super::file_mutations::mutate(&root, &path, filename.as_deref())
     })
     .await;
