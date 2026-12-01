@@ -2202,8 +2202,13 @@ impl ServeCommand {
         // until serve exits. Without `serve.im` nothing here runs.
         let _serve_im = match config.serve.as_ref().filter(|serve| !serve.im.is_empty()) {
             Some(serve) => Some(
-                crate::api::ui_protocol_transport::start_serve_im(&state, &serve.im, &data_dir)
-                    .await?,
+                crate::api::ui_protocol_transport::start_serve_im(
+                    &state,
+                    &serve.im,
+                    &data_dir,
+                    self.web_url.as_deref(),
+                )
+                .await?,
             ),
             None => None,
         };

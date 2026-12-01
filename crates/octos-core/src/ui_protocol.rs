@@ -2567,6 +2567,9 @@ pub struct ApprovalRespondParams {
     pub approval_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_note: Option<String>,
+    /// An approval opened through a notification retains that notification's deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_event_id: Option<Uuid>,
 }
 
 impl ApprovalRespondParams {
@@ -2581,6 +2584,7 @@ impl ApprovalRespondParams {
             decision,
             approval_scope: None,
             client_note: None,
+            notification_event_id: None,
         }
     }
 }

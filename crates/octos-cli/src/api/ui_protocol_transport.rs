@@ -16,10 +16,14 @@ mod im_config;
 mod im_feishu;
 #[path = "ui_protocol_im_telegram.rs"]
 mod im_telegram;
+#[path = "ui_protocol_im_wecom.rs"]
+mod im_wecom;
 #[path = "ui_protocol_memory_entries.rs"]
 mod memory_entries;
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
+#[path = "ui_protocol_notifications.rs"]
+mod notification_rpc;
 #[path = "ui_protocol_session_turn_service.rs"]
 mod session_turn_service;
 #[path = "ui_protocol_turn_connection.rs"]
@@ -621,7 +625,13 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// does not see it keeps the typed-path form and hides every browsing
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
+const APPUI_METHOD_NOTIFICATION_GET: &str = "notification/get";
+const APPUI_METHOD_NOTIFICATION_SET: &str = "notification/set";
+const APPUI_METHOD_NOTIFICATION_RESOLVE: &str = "notification/resolve";
 const APPUI_EXTRA_METHODS: &[&str] = &[
+    APPUI_METHOD_NOTIFICATION_GET,
+    APPUI_METHOD_NOTIFICATION_SET,
+    APPUI_METHOD_NOTIFICATION_RESOLVE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
@@ -857,6 +867,7 @@ impl ConnectionFailureSignal {
 
 #[derive(Clone)]
 pub(crate) struct WsConnection {
+    notification_identity: Option<AuthIdentity>,
     writer: mpsc::Sender<WsMessage>,
     stdio_writer: Option<std::sync::mpsc::SyncSender<WsMessage>>,
     metrics: Arc<ConnectionMetrics>,
@@ -942,6 +953,7 @@ impl WsConnection {
             live_features: Arc::new(std::sync::RwLock::new(ConnectionUiFeatures::default())),
             external: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_ingress: false,
+            notification_identity: None,
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
@@ -974,6 +986,7 @@ impl WsConnection {
             )),
             external: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_ingress: false,
+            notification_identity: None,
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
@@ -2048,6 +2061,7 @@ struct ActiveTurn {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConnectionUiFeatures {
+    notification_access: bool,
     typed_approvals: bool,
     pane_snapshots: bool,
     session_workspace_cwd: bool,
@@ -2358,6 +2372,7 @@ impl ConnectionUiFeatures {
                 query,
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
             ),
+            notification_access: false,
             header_present: has_any_ui_feature_token(headers, query),
             stdio_transport: false,
         }
@@ -2416,6 +2431,7 @@ impl ConnectionUiFeatures {
             catalog_bootstrap_v1: false,
             mcp_connector_manage_v1: true,
             mcp_oauth_v1: true,
+            notification_access: false,
             header_present: true,
             stdio_transport: true,
         }
@@ -2492,6 +2508,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
             ),
             mcp_oauth_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
+            notification_access: false,
             header_present: true,
             stdio_transport,
         }
@@ -2739,6 +2756,9 @@ impl ConnectionUiFeatures {
             APPUI_FEATURE_PEER_PREPARE_INPUTS,
         );
         for method in APPUI_EXTRA_METHODS {
+            if notification_rpc::METHODS.contains(method) && !self.notification_access {
+                continue;
+            }
             if *method == APPUI_METHOD_PROFILE_LOCAL_CREATE
                 && !supports_local_solo_profile_create(state)
             {
@@ -7856,8 +7876,12 @@ async fn ui_protocol_connection(
     let mut writer_handle = tokio::spawn(WsConnection::writer_loop(ws_sink, writer_rx));
     let mut ws = WsConnection {
         session_ingress: session_ingress_scope.is_some(),
+        notification_identity: connection_identity
+            .clone()
+            .filter(|_| state.host_managed.is_none() && session_ingress_scope.is_none()),
         ..WsConnection::new(writer_tx)
     };
+    features.notification_access = ws.notification_identity.is_some();
     ws.set_external(connection_is_external);
     if connection_is_external {
         features.session_workspace_cwd = false;
@@ -12285,7 +12309,10 @@ struct AuthorizedExistingSession {
     _sessions_guard: tokio::sync::OwnedMutexGuard<octos_bus::SessionManager>,
 }
 
-fn preflight_session_record(data_dir: &Path, session_id: &SessionKey) -> Result<(), RpcError> {
+pub(super) fn preflight_session_record(
+    data_dir: &Path,
+    session_id: &SessionKey,
+) -> Result<(), RpcError> {
     match octos_bus::SessionManager::session_was_deleted_in_data_dir(data_dir, session_id) {
         Ok(true) => return Err(RpcError::unknown_session(session_id.0.clone())),
         Ok(false) => {}
@@ -22119,6 +22146,24 @@ async fn handle_raw_appui_rpc_with_identity(
     }
 
     let result = match request.method.as_str() {
+        method if notification_rpc::METHODS.contains(&method) => {
+            if !features.notification_access
+                || ws.is_external()
+                || ws.session_ingress
+                || state.host_managed.is_some()
+            {
+                Err(RpcError::method_not_supported(method))
+            } else {
+                notification_rpc::rpc(
+                    state,
+                    ledger,
+                    connection_identity,
+                    connection_profile_id,
+                    request,
+                )
+                .await
+            }
+        }
         method if is_autonomy_method(method) => {
             // #1973 fix B — profile data-dir resolver for the `goal_clear`
             // durable-ledger sync (honors per-profile `data_dir` overrides via
@@ -22706,6 +22751,7 @@ fn handle_client_hello_rpc(
     if ws.is_external() {
         features.session_workspace_cwd = false;
     }
+    features.notification_access = ws.notification_identity.is_some();
     ws.update_live_features(*features);
     let transport = if features.stdio_transport {
         "stdio"
@@ -22894,6 +22940,9 @@ fn string_session_with_optional_topic(session_id: &str, topic: Option<&str>) -> 
 /// adding it here without a matching arm panics the `unreachable!`. Both point
 /// back to this one function.
 fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
+    if notification_rpc::METHODS.contains(&method) {
+        return !stdio_transport;
+    }
     if method == APPUI_METHOD_REVIEW_START
         || method == APPUI_METHOD_TURN_STEER
         || is_autonomy_method(method)
@@ -28520,6 +28569,27 @@ async fn maybe_spawn_appui_master_continuation_runner(
         if start_rx.await.is_err() {
             return;
         }
+        let _notification_watch = if state_for_turn.host_managed.is_none()
+            && !ws_for_turn.is_external()
+            && !ws_for_turn.session_ingress
+            && params.session_id.topic().is_none()
+        {
+            match ledger_for_turn.notifications.prepare_continuation(
+                &state_for_turn,
+                &contracts_for_turn,
+                &params.session_id,
+                &params.turn_id,
+                &continuation,
+            ) {
+                Ok(prepared) => prepared.map(|watch| ledger_for_turn.notifications.activate(watch)),
+                Err(error) => {
+                    tracing::warn!(%error,"cannot identify continuation notification source");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         info!(
             session = %params.session_id,
             continuation_id = continuation.id.as_u64(),

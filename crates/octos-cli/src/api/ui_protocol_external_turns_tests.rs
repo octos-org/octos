@@ -405,6 +405,7 @@ async fn the_entry_answers_and_stops_only_its_own_turns_and_records_no_scope() {
         approval_id,
         decision: ApprovalDecision::Approve,
         approval_scope: Some("approve_for_session".into()),
+        notification_event_id: None,
         client_note: None,
     };
     assert!(

@@ -28,14 +28,48 @@ use super::*;
 
 /// What `serve.im` made, kept while serve runs.
 pub(crate) struct ServeIm {
+    wecom: Vec<super::im_wecom::Bot>,
     pub(crate) bridges: Vec<Arc<ServeImBridge>>,
     pub(super) callbacks: Vec<(tokio::net::TcpListener, axum::Router)>,
     pollers: Vec<tokio::task::JoinHandle<()>>,
     shutdown: tokio_util::sync::CancellationToken,
     _owners: Vec<BotOwner>,
+    notification_bindings: Vec<crate::api::notification_events::DestinationBinding>,
 }
 
 impl ServeIm {
+    pub(super) async fn activate_notifications(
+        &mut self,
+        state: &Arc<AppState>,
+        web_url: Option<&str>,
+    ) -> eyre::Result<()> {
+        if !self.notification_bindings.is_empty() {
+            let events = event_ledger(state).await.notifications.clone();
+            if let Some(url) = web_url {
+                events.set_web_url(url)?;
+            }
+            for target in self.notification_bindings.drain(..) {
+                events.register(target)?;
+            }
+            let state = state.clone();
+            let shutdown = self.shutdown.clone();
+            self.pollers.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tick.tick() => {
+                            if let Err(error) = events.deliver_queued(&state).await {
+                                tracing::error!(%error, "notification dispatch failed");
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        Ok(())
+    }
     pub(super) fn listen_feishu(&mut self) {
         for (listener, router) in self.callbacks.drain(..) {
             let shutdown = self.shutdown.clone();
@@ -65,12 +99,13 @@ pub(crate) async fn start_serve_im(
     state: &Arc<AppState>,
     entries: &[ServeImChannel],
     data_dir: &Path,
+    web_url: Option<&str>,
 ) -> eyre::Result<ServeIm> {
     let dir = bot_owner::default_dir()
         .ok_or_else(|| eyre::eyre!("serve.im: no home directory to keep bot locks in"))?;
     let holder = format!("octos serve, data dir {}", data_dir.display());
     let env = |name: &str| std::env::var(name).ok();
-    let im = start(
+    let mut im = start(
         state,
         entries,
         env,
@@ -81,6 +116,7 @@ pub(crate) async fn start_serve_im(
     )
     .await
     .map_err(|why| eyre::eyre!(why))?;
+    im.activate_notifications(state, web_url).await?;
     info!(bots = entries.len(), "serve.im: listening for bound chats");
     Ok(im)
 }
@@ -121,6 +157,9 @@ pub(crate) async fn start(
             }
         })
     }));
+    for bot in im.wecom.drain(..) {
+        pollers.extend(bot.start());
+    }
     im.pollers = pollers;
     im.listen_feishu();
     Ok(im)
@@ -140,11 +179,13 @@ pub(crate) async fn assemble(
 ) -> Result<ServeIm, String> {
     let ledger = event_ledger(state).await;
     let mut im = ServeIm {
+        wecom: Vec::new(),
         bridges: Vec::new(),
         callbacks: Vec::new(),
         pollers: Vec::new(),
         shutdown: Default::default(),
         _owners: Vec::new(),
+        notification_bindings: Vec::new(),
     };
     let mut bots = HashSet::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -178,6 +219,7 @@ pub(crate) async fn assemble(
                         .map_err(refuse)?,
                 );
                 let transport = channel(id, &token);
+                let configured = bindings;
                 let bindings = bound_chats(state, &transport.id(), bindings)
                     .await
                     .map_err(refuse)?;
@@ -189,7 +231,62 @@ pub(crate) async fn assemble(
                     Duration::from_secs(*ttl_secs),
                 )
                 .map_err(refuse)?;
+                register_notifications(
+                    state,
+                    &ledger,
+                    &bridge,
+                    configured,
+                    *ttl_secs,
+                    &mut im.notification_bindings,
+                )
+                .map_err(refuse)?;
                 im.bridges.push(bridge);
+            }
+            ServeImChannel::Wecom {
+                bot_id,
+                secret_env,
+                allowed_senders,
+                ttl_secs,
+                bindings,
+            } => {
+                if !bots.insert(("wecom".into(), bot_id.clone())) {
+                    return Err(refuse("duplicate WeCom bot".into()));
+                }
+                if allowed_senders.is_empty() || *ttl_secs == 0 || *ttl_secs > 86400 {
+                    return Err(refuse("WeCom notifications require allowed senders and a TTL from 1 to 86400 seconds".into()));
+                }
+                let credential = secret(secret_env)?;
+                im._owners
+                    .push(BotOwner::claim_wecom(owners_dir, bot_id, holder).map_err(refuse)?);
+                let id = ImChannelId {
+                    platform: "wecom".into(),
+                    bot: bot_id.clone(),
+                };
+                let bound = bound_chats(state, &id, bindings).await.map_err(refuse)?;
+                let bot = super::im_wecom::Bot::new(bot_id, &credential, allowed_senders);
+                let mut chats = HashSet::new();
+                for (binding, target) in bindings.iter().zip(bound) {
+                    if binding.notification_owner.is_none()
+                        || binding.chat.trim().is_empty()
+                        || binding.chat != binding.sender
+                        || !allowed_senders.contains(&binding.sender)
+                        || !chats.insert(&binding.chat)
+                    {
+                        return Err(refuse("WeCom requires a unique private user chat, an allowed sender and an explicit notification owner".into()));
+                    }
+                    let recipient = bot.recipient(&target);
+                    register_notification(
+                        state,
+                        &ledger,
+                        binding,
+                        &target,
+                        *ttl_secs,
+                        recipient,
+                        &mut im.notification_bindings,
+                    )
+                    .map_err(refuse)?;
+                }
+                im.wecom.push(bot);
             }
             ServeImChannel::Feishu {
                 app_id,
@@ -225,6 +322,7 @@ pub(crate) async fn assemble(
                     platform: "feishu".into(),
                     bot: app_id.clone(),
                 };
+                let configured = bindings;
                 let bindings = bound_chats(state, &id, bindings).await.map_err(refuse)?;
                 let bot = FeishuBot {
                     id,
@@ -239,6 +337,15 @@ pub(crate) async fn assemble(
                     Duration::from_secs(*ttl_secs),
                 )
                 .map_err(refuse)?;
+                register_notifications(
+                    state,
+                    &ledger,
+                    &bridge,
+                    configured,
+                    *ttl_secs,
+                    &mut im.notification_bindings,
+                )
+                .map_err(refuse)?;
                 let listener =
                     tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, *webhook_port))
                         .await
@@ -251,6 +358,92 @@ pub(crate) async fn assemble(
         }
     }
     Ok(im)
+}
+
+fn register_notifications<I: PlatformId>(
+    state: &AppState,
+    ledger: &UiProtocolLedger,
+    bridge: &Arc<ServeImBridge<I>>,
+    configured: &[ServeImBinding<I>],
+    ttl: u64,
+    targets: &mut Vec<crate::api::notification_events::DestinationBinding>,
+) -> Result<(), String> {
+    for binding in configured.iter().filter(|b| b.notification_owner.is_some()) {
+        let bound = bridge
+            .binding(binding.chat.clone())
+            .ok_or("notification chat has no active binding")?;
+        let recipient = Arc::new(super::im_bridge::BoundRecipient {
+            bridge: Arc::downgrade(bridge),
+            chat: binding.chat.clone(),
+        });
+        register_notification(state, ledger, binding, &bound, ttl, recipient, targets)?;
+    }
+    Ok(())
+}
+
+fn register_notification<I: PlatformId>(
+    state: &AppState,
+    ledger: &UiProtocolLedger,
+    binding: &ServeImBinding<I>,
+    bound: &ImBinding<I>,
+    ttl: u64,
+    recipient: Arc<dyn crate::api::notification_events::PrivateRecipient>,
+    targets: &mut Vec<crate::api::notification_events::DestinationBinding>,
+) -> Result<(), String> {
+    use crate::api::notification_events::{DestinationBinding, owner_key};
+    use crate::config::ServeNotificationOwner;
+    use sha2::{Digest, Sha256};
+    let owner = binding
+        .notification_owner
+        .as_ref()
+        .ok_or("missing notification owner")?;
+    let user = state
+        .user_store
+        .as_ref()
+        .map(|s| s.get(&binding.profile))
+        .transpose()
+        .map_err(|_| "cannot read binding owner")?
+        .flatten();
+    let matched = match owner {
+        ServeNotificationOwner::LocalAdmin => user.is_none(),
+        ServeNotificationOwner::User(id) => user.is_some_and(|u| u.id == *id),
+    };
+    if !matched {
+        return Err("notification owner does not own the bound profile".into());
+    }
+    let owner_key = owner_key(state, &binding.profile).map_err(|e| e.to_string())?;
+    let fingerprint = serde_json::to_vec(&(
+        &owner_key,
+        &bound.channel.platform,
+        bound.channel.bot.to_string(),
+        binding.chat.to_string(),
+        binding.sender.to_string(),
+        &binding.session,
+        ttl,
+    ))
+    .map_err(|e| e.to_string())?;
+    let hash = Sha256::digest(fingerprint);
+    let id = format!("dest_{hash:x}");
+    let platform = bound.channel.platform.clone();
+    let label = format!("{platform} …{}", &id[id.len() - 6..]);
+    let outbox = ledger
+        .notifications
+        .store(bound.target.profile().data_dir(), true)
+        .map_err(|e| e.to_string())?
+        .ok_or("notification store unavailable")?;
+    targets.push(DestinationBinding {
+        info: octos_core::notifications::Destination {
+            id,
+            platform,
+            label,
+        },
+        recipient,
+        profile: binding.profile.clone(),
+        owner_key,
+        ttl_secs: u32::try_from(ttl).map_err(|_| "invalid binding TTL")?,
+        outbox,
+    });
+    Ok(())
 }
 
 async fn bound_chats<I: PlatformId>(

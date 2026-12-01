@@ -226,6 +226,7 @@ impl WeComBotChannel {
                 "wecom_bot": {
                     "msg_id": msg_id,
                     "msg_type": msg_type,
+                    "private": self.subscribed.load(Ordering::Acquire) && body.get("chattype").and_then(Value::as_str) == Some("single"),
                 }
             }),
             message_id: Some(msg_id.to_string()),

@@ -609,6 +609,15 @@ Cross-project history (raw AppUI, advertised in `supported_methods`):
 - `session/history/search` (scoped visible conversation text, UPCR-2026-R0181EB25)
 - `session/history/list` (UPCR-2026-040 — authorized profile and known project stores)
 
+An authenticated interactive WebSocket advertises `notification/get`,
+`notification/set` and `notification/resolve` for private IM notifications.
+The source is a profile-owned session reference or cron job. Get returns the
+revision, setting, eligible destinations and recent receipts. Set compares the
+revision and accepts a subscription or explicit null. Resolve rechecks the
+source owner. An approval opened from a notification carries
+`notification_event_id` on `approval/respond`; the server enforces its
+deadline with the decision. See the [subscription and delivery contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R541523F1_NOTIFICATION_SUBSCRIPTIONS.md).
+
 M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
 
 - `session/list`, `session/snapshot`, `session/messages_page`,

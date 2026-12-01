@@ -581,6 +581,80 @@ fn with_workspace(
     record
 }
 
+/// Look up an existing reference without minting one or choosing another workspace.
+pub(super) fn admitted_session_ref(
+    data_dir: &Path,
+    profile: &str,
+    session: &SessionKey,
+    cwd: Option<&Path>,
+) -> eyre::Result<Option<String>> {
+    let file: SessionFile =
+        read_json(&session_path(data_dir)).map_err(|error| eyre::eyre!(error.message))?;
+    let workspace = match cwd {
+        Some(path)
+            if crate::runtime::chat_workspace::lookup(data_dir, session)?
+                .is_some_and(|chat| chat.profile_id == profile && chat.root == path) =>
+        {
+            None
+        }
+        other => other.map(workspace_id),
+    };
+    let mut candidates = file.sessions.into_iter().filter(|r| {
+        r.profile_id == profile && r.session_id == session.0 && r.workspace_id == workspace
+    });
+    let first = candidates.next();
+    Ok(first
+        .filter(|_| candidates.next().is_none())
+        .map(|r| r.session_ref))
+}
+
+/// Resolve an existing notification reference without importing workspace history or
+/// selecting the workspace currently open in another connection.
+pub(super) fn notification_session(
+    state: &AppState,
+    data_dir: &Path,
+    profile: &str,
+    reference: &str,
+) -> Option<(SessionKey, Option<PathBuf>)> {
+    let catalog: SessionFile = read_json(&session_path(data_dir)).ok()?;
+    let row = catalog
+        .sessions
+        .into_iter()
+        .find(|row| row.profile_id == profile && row.session_ref == reference)?;
+    let session = SessionKey(row.session_id);
+    if session.topic().is_some() || session.profile_id().is_some_and(|p| p != profile) {
+        return None;
+    }
+    let cwd = if let Some(id) = row.workspace_id {
+        let workspaces: WorkspaceFile = read_json(&workspace_path(data_dir)).ok()?;
+        let workspace = workspaces.workspaces.into_iter().find(|w| {
+            w.workspace_id == id && !w.archived && w.profile_ids.iter().any(|p| p == profile)
+        })?;
+        let path = PathBuf::from(workspace.canonical_path);
+        let canonical = dunce::canonicalize(&path).ok()?;
+        if canonical != path || !workspace_allowed(state, &canonical) {
+            return None;
+        }
+        Some(canonical)
+    } else {
+        let chat = crate::runtime::chat_workspace::lookup(data_dir, &session).ok()?;
+        if let Some(chat) = chat {
+            return (chat.profile_id == profile).then_some((session, Some(chat.root)));
+        }
+        None
+    };
+    let record_root = cwd
+        .as_deref()
+        .filter(|_| state.session_cache.sessions_in_cwd())
+        .map(|path| crate::runtime::session::project_sessions_root(path, profile))
+        .unwrap_or_else(|| data_dir.to_owned());
+    let storage = crate::runtime::session_ownership::raw_storage_identity(&session);
+    if super::ui_protocol_transport::preflight_session_record(&record_root, &storage).is_err() {
+        return None;
+    }
+    Some((session, cwd))
+}
+
 pub fn resolve_session_ref(
     state: &AppState,
     connection_profile_id: Option<&str>,

@@ -4,9 +4,9 @@
 //! never makes it eligible for a second write.
 use chrono::{DateTime, Utc};
 use eyre::Result;
+pub use octos_core::notifications::{DeliveryState, EventKind, Subscription};
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -17,38 +17,13 @@ const RECENT: TableDefinition<(&str, i64, u128), &str> =
     TableDefinition::new("notification_recent");
 const QUEUED: TableDefinition<&str, ()> = TableDefinition::new("notification_queued");
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialOrd, Ord, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum EventKind {
-    ApprovalRequested,
-    TurnCompleted,
-    TurnFailed,
-    CronCompleted,
-    CronFailed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Subscription {
-    pub destination_id: String,
-    pub events: BTreeSet<EventKind>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Setting {
     pub revision: u64,
     pub subscription: Option<Subscription>,
     since: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryState {
-    Queued,
-    Delivered,
-    Failed,
-    Unconfirmed,
-    Expired,
-    Revoked,
+    #[serde(default)]
+    approval_ttl_secs: Option<u32>,
 }
 
 /// Only stable reason codes cross the boundary to a delivery consumer.
@@ -70,6 +45,8 @@ pub struct Observation {
     pub occurred_at: DateTime<Utc>,
     pub session_ref: Option<String>,
     pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<Uuid>,
     pub expires_at: Option<DateTime<Utc>>,
 }
 
@@ -107,6 +84,10 @@ impl NotificationOutbox {
         Ok(Self(db))
     }
 
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        Ok(Self(Database::open(path)?))
+    }
+
     pub fn setting(&self, source: &str) -> Result<Setting> {
         let tx = self.0.begin_read()?;
         let table = tx.open_table(SETTINGS)?;
@@ -124,6 +105,17 @@ impl NotificationOutbox {
         subscription: Option<Subscription>,
         now: DateTime<Utc>,
     ) -> Result<SetResult> {
+        self.set_with_ttl(source, revision, subscription, now, None)
+    }
+
+    pub fn set_with_ttl(
+        &self,
+        source: &str,
+        revision: u64,
+        subscription: Option<Subscription>,
+        now: DateTime<Utc>,
+        approval_ttl_secs: Option<u32>,
+    ) -> Result<SetResult> {
         let tx = self.0.begin_write()?;
         let mut settings = tx.open_table(SETTINGS)?;
         let mut row: Setting = settings
@@ -131,7 +123,7 @@ impl NotificationOutbox {
             .map(|v| serde_json::from_str(v.value()))
             .transpose()?
             .unwrap_or_default();
-        if row.subscription == subscription {
+        if row.subscription == subscription && row.approval_ttl_secs == approval_ttl_secs {
             return Ok(SetResult::Applied(row));
         }
         if row.revision != revision {
@@ -143,6 +135,7 @@ impl NotificationOutbox {
             .ok_or_else(|| eyre::eyre!("notification revision exhausted"))?;
         row.since = Some(now);
         row.subscription = subscription;
+        row.approval_ttl_secs = approval_ttl_secs;
         settings.insert(source, serde_json::to_string(&row)?.as_str())?;
         drop(settings);
         tx.commit()?;
@@ -153,7 +146,7 @@ impl NotificationOutbox {
     pub fn enqueue(
         &self,
         source: &str,
-        event: Observation,
+        mut event: Observation,
         now: DateTime<Utc>,
     ) -> Result<Option<Uuid>> {
         let tx = self.0.begin_write()?;
@@ -168,6 +161,19 @@ impl NotificationOutbox {
         let Some(subscription) = setting.subscription else {
             return Ok(None);
         };
+        if event.kind == EventKind::ApprovalRequested {
+            if let Some(ttl) = setting.approval_ttl_secs {
+                let bound = event.occurred_at + chrono::TimeDelta::seconds(i64::from(ttl));
+                event.expires_at = Some(
+                    event
+                        .expires_at
+                        .map_or(bound, |deadline| deadline.min(bound)),
+                );
+            }
+            if event.expires_at.is_none() || event.approval_id.is_none() {
+                return Ok(None);
+            }
+        }
         if !subscription.events.contains(&event.kind)
             || setting.since.is_none_or(|since| event.occurred_at < since)
             || event.expires_at.is_some_and(|expiry| expiry <= now)

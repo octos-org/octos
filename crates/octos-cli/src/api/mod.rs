@@ -24,6 +24,7 @@ pub(crate) mod host_managed;
 pub(crate) mod mcp_connectors;
 mod memory_panel;
 pub mod metrics;
+pub(crate) mod notification_events;
 pub(crate) mod ominix_runtime;
 pub(crate) mod pairing;
 pub mod preview;

@@ -332,6 +332,13 @@ async fn read_cron_store(cron_path: &Path) -> Result<Option<octos_bus::CronStore
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+pub(super) async fn notification_job_exists(data_dir: &Path, id: &str) -> eyre::Result<bool> {
+    Ok(read_cron_store(&cron_path_for(data_dir))
+        .await
+        .map_err(|status| eyre::eyre!("cannot read profile cron store ({status})"))?
+        .is_some_and(|store| store.jobs.iter().any(|job| job.id == id)))
+}
+
 impl CronApplicationService {
     pub(crate) fn new(state: Arc<AppState>) -> Self {
         Self { state }

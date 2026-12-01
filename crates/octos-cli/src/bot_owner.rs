@@ -93,6 +93,22 @@ impl BotOwner {
         Ok(Self { file })
     }
 
+    #[cfg(any(feature = "api", feature = "wecom-bot"))]
+    pub(crate) fn claim_wecom(dir: &Path, id: &str, holder: &str) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        if id.trim().is_empty() {
+            return Err("missing WeCom bot id".into());
+        }
+        // Bot ids are opaque provider input, never file names.
+        Self::claim(
+            dir,
+            "wecom-bot",
+            format!("{:x}", Sha256::digest(id.as_bytes())),
+            holder,
+            HANDOFF,
+        )
+    }
+
     /// Feishu's app id is public and identifies the bot across token rotations.
     pub(crate) fn claim_feishu(dir: &Path, app_id: &str, holder: &str) -> Result<Self, String> {
         if !app_id

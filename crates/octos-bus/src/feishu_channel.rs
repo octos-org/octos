@@ -721,6 +721,15 @@ pub struct FeishuChannel {
     verification_token: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct MessageRefused;
+impl std::fmt::Display for MessageRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Feishu refused the notification")
+    }
+}
+impl std::error::Error for MessageRefused {}
+
 impl FeishuChannel {
     pub fn new(
         app_id: &str,
@@ -771,11 +780,18 @@ impl FeishuChannel {
     /// Send proactive plain text to a bound chat and require a platform receipt.
     pub async fn send_text_to_chat(&self, chat_id: &str, text: &str) -> Result<()> {
         let content = serde_json::json!({ "text": text }).to_string();
-        self.send_message_returning_id(chat_id, "text", &content)
-            .await?
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| eyre::eyre!("Feishu did not confirm the message"))?;
-        Ok(())
+        let response = self.post_message(chat_id, "text", &content).await?;
+        match response["code"].as_i64() {
+            Some(0)
+                if response["data"]["message_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()) =>
+            {
+                Ok(())
+            }
+            Some(code) if code != 0 => Err(MessageRefused.into()),
+            _ => eyre::bail!("Feishu did not confirm the message"),
+        }
     }
 
     /// A Feishu reply is confirmed only when the platform returns its new message id.
@@ -1052,20 +1068,12 @@ impl FeishuChannel {
             })
     }
 
-    /// Send a typed message via Feishu REST API.
-    async fn send_message(&self, chat_id: &str, msg_type: &str, content: &str) -> Result<()> {
-        self.send_message_returning_id(chat_id, msg_type, content)
-            .await?;
-        Ok(())
-    }
-
-    /// Send a message and return its message_id from the API response.
-    async fn send_message_returning_id(
+    async fn post_message(
         &self,
         chat_id: &str,
         msg_type: &str,
         content: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<serde_json::Value> {
         let token = self.get_token().await?;
         let id_type = Self::receive_id_type(chat_id);
 
@@ -1090,6 +1098,24 @@ impl FeishuChannel {
             .json()
             .await?;
 
+        Ok(resp)
+    }
+
+    /// Send a typed message via Feishu REST API.
+    async fn send_message(&self, chat_id: &str, msg_type: &str, content: &str) -> Result<()> {
+        self.send_message_returning_id(chat_id, msg_type, content)
+            .await?;
+        Ok(())
+    }
+
+    /// Send a message and return its message_id from the API response.
+    async fn send_message_returning_id(
+        &self,
+        chat_id: &str,
+        msg_type: &str,
+        content: &str,
+    ) -> Result<Option<String>> {
+        let resp = self.post_message(chat_id, msg_type, content).await?;
         let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         if code != 0 {
             let err_msg = resp

@@ -153,6 +153,9 @@ spec and UPCR documents. The authoritative source remains code:
 | `memory/delete` | synchronous entry delete with id-bound-forget scrub semantics, preconditioned on `version`, UPCR-2026-RD1002E7E |
 | `cron/create` | capability-gated create with server id and exact session/profile origin, UPCR-2026-058 |
 | `cron/delete` | idempotent delete with profile authorization, UPCR-2026-058 |
+| `notification/get` | authenticated interactive read of an owned subscription, eligible private destinations and delivery receipts |
+| `notification/set` | authenticated revision-checked set or revoke for a canonical session or cron job |
+| `notification/resolve` | authenticated, read-only resolution of a notification event with ownership and expiry checks |
 | `cron/list` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `cron/toggle` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `launch/resolve` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
