@@ -42,4 +42,10 @@ The right-side preview offers editing only on a confirmed writable session with 
 
 Verify a normal edit in both formats, the original on disk, the single user row after reload and the next turn's model input. Verify competing writes, revocation between open and save, a different session's delivery, lost replies, duplicate requests and recovery between file publication and history append. An older server continues to support preview and download with no edit control.
 
+## Initial implementation
+
+Unix WebSocket sessions advertise both methods when the client negotiates `session.delivered_text.edit.v1`. Opening an edit requires a committed delivery from a private Chat workspace with coordinated writers. An older delivery without recorded source identity remains available through the existing read and download paths. Launching an unmanaged workspace writer revokes edit eligibility.
+
+After a restart, a retry with the original operation ID can finish an already published edit by recording its user row and adopting it into context. This recovery does not write the file again. If Core cannot establish that publication occurred, normal write authority and revision checks still apply.
+
 Implementation references: [delivery persistence](../crates/octos-cli/src/api/ui_protocol_persistence.rs), [workspace and delivered readers](../crates/octos-cli/src/api/handlers.rs), [record-only append and context adoption](../crates/octos-cli/src/api/ui_protocol_transport.rs).
