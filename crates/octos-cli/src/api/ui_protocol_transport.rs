@@ -37085,6 +37085,41 @@ fn expected_review_agent_count_for_profile(
         + usize::from(state.swarm_state.is_some())
 }
 
+fn native_review_tools(
+    runtime: &crate::runtime::SessionRuntime,
+) -> (
+    Arc<octos_agent::ToolRegistry>,
+    Arc<octos_agent::tools::mcp_agent::SessionDispatchPermissions>,
+) {
+    let mut tools = runtime.tools.snapshot_excluding(&[]);
+    crate::peers::session_tool_list::retain_session_tool_list(
+        &mut tools,
+        &runtime.profile.data_dir,
+        &runtime.session_key,
+    );
+    // Even with host filesystem access, review delegates get exactly the
+    // model-visible roster after profile and durable host tool filtering.
+    let external_permissions =
+        Arc::new(octos_agent::tools::mcp_agent::SessionDispatchPermissions {
+            effective: runtime.permissions,
+            sandbox: runtime.sandbox.clone(),
+            active_sandbox: runtime.tools.sandbox(),
+            scope: runtime.agent.session_scope().cloned(),
+            workspace: runtime.workspace_root.clone(),
+            tools: Default::default(),
+            allowed_tools: Some(
+                tools
+                    .specs_shared()
+                    .as_slice()
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect(),
+            ),
+            disallowed_tools: Vec::new(),
+        });
+    (Arc::new(tools), external_permissions)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_native_code_review_turn(
     ws: WsConnection,
@@ -37265,17 +37300,7 @@ async fn run_native_code_review_turn(
         &profile_id,
         &session_runtime.profile.data_dir,
     );
-    let tools = {
-        let mut tools = session_runtime.tools.snapshot_excluding(&[]);
-        // #2605: the host session's durable kernel tool list binds review
-        // specialists too.
-        crate::peers::session_tool_list::retain_session_tool_list(
-            &mut tools,
-            &session_runtime.profile.data_dir,
-            &session_id,
-        );
-        Arc::new(tools)
-    };
+    let (tools, external_permissions) = native_review_tools(&session_runtime);
     let agent_config = session_runtime.agent.agent_config();
     // UPCR follow-up to #1561: refresh named prompt segments (memory) on
     // the cached session agent BEFORE snapshotting — WS turns build a
@@ -37406,24 +37431,6 @@ async fn run_native_code_review_turn(
     }
     drop(event_tx);
 
-    let external_permissions =
-        Arc::new(octos_agent::tools::mcp_agent::SessionDispatchPermissions {
-            effective: session_runtime.permissions,
-            sandbox: session_runtime.sandbox.clone(),
-            active_sandbox: session_runtime.tools.sandbox(),
-            scope: session_runtime.agent.session_scope().cloned(),
-            workspace: workspace_root.clone(),
-            tools: Default::default(),
-            allowed_tools: Some(
-                tools
-                    .specs_shared()
-                    .as_slice()
-                    .iter()
-                    .map(|tool| tool.name.clone())
-                    .collect(),
-            ),
-            disallowed_tools: Vec::new(),
-        });
     maybe_spawn_cli_review_specialist(
         &mut joins,
         &ws,

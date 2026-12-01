@@ -2939,6 +2939,33 @@ async fn registry_search_reports_the_core_host_platform_for_reviewed_install() {
 }
 
 #[tokio::test]
+async fn full_access_review_still_requires_a_backend_that_binds_its_tool_roster() {
+    use octos_agent::tools::mcp_agent::{SharedBackend, session_backend};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, profile, _cleanup) =
+        state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
+    let session = SessionKey::with_profile("alpha", "api", "review");
+    let full = octos_agent::EffectivePermissions::danger_full_access();
+    let runtime = state
+        .session_cache
+        .get_or_init_with_permissions(&profile, session, None, full, 0)
+        .await
+        .unwrap();
+    let (tools, grant) = native_review_tools(&runtime);
+    assert_eq!(grant.effective, full);
+    assert!(grant.scope.is_none());
+    let names: Vec<_> = tools
+        .specs_shared()
+        .as_slice()
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    assert_eq!(grant.allowed_tools.as_ref(), Some(&names));
+    let raw: SharedBackend = Arc::new(crate::api::swarm::TestStubBackend::default());
+    assert!(session_backend(&raw, &grant).is_err());
+}
+
+#[tokio::test]
 async fn permission_set_reloads_default_alias_runtime_policy() {
     let dir = tempfile::tempdir().unwrap();
     let (state, profile, _cleanup) =
@@ -3006,26 +3033,64 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     );
     assert!(!after.sandbox.workspace_write);
 
-    // A backend that can return text but cannot bind this session's grant
-    // must be refused before it receives the delegated task.
+    use crate::api::swarm::TestStubBackend;
+    use octos_agent::tools::mcp_agent::{
+        DispatchRequest, DispatchResponse, McpAgentBackend, SessionDispatchPermissions,
+        SharedBackend,
+    };
     use octos_agent::tools::{SpawnTool, Tool, ToolContext};
-    let (inbound, _receiver) = mpsc::channel(1);
-    let backend = Arc::new(crate::api::swarm::TestStubBackend::default());
-    let spawn = SpawnTool::new(
-        after.profile.llm.clone(),
-        after.memory.episodes.clone(),
-        after.workspace_root.clone(),
-        inbound,
-    )
-    .with_sandbox(after.sandbox.clone())
-    .with_mcp_agent_backend(backend, None);
+    struct BindingAdapter(Arc<crate::runtime::SessionRuntime>);
+    #[async_trait::async_trait]
+    impl McpAgentBackend for BindingAdapter {
+        fn backend_label(&self) -> &'static str {
+            "test"
+        }
+        fn endpoint_label(&self) -> String {
+            "memory".into()
+        }
+        fn bind_session_permissions(
+            &self,
+            grant: &SessionDispatchPermissions,
+        ) -> eyre::Result<SharedBackend> {
+            let scope = self.0.agent.session_scope().unwrap();
+            assert_eq!(grant.effective, self.0.permissions);
+            assert!(Arc::ptr_eq(grant.scope.as_ref().unwrap(), scope));
+            assert_eq!(grant.workspace, scope.workspace());
+            assert!(!grant.sandbox.workspace_write && !grant.sandbox.allow_network);
+            assert_eq!(grant.allowed_tools.as_ref().unwrap(), &["read_file"]);
+            assert!(grant.disallowed_tools.is_empty());
+            Ok(Arc::new(TestStubBackend {
+                output: "bound executor".into(),
+            }))
+        }
+        async fn dispatch(&self, _: DispatchRequest) -> DispatchResponse {
+            panic!("spawn dispatched to the unbound adapter")
+        }
+    }
     let ctx = ToolContext {
         effective_permissions: Some(Arc::new(after.permissions)),
+        session_scope: after.agent.session_scope().cloned(),
         ..ToolContext::zero()
     };
-    let args = json!({"task": "Return a greeting", "backend": "agent_mcp"});
-    let result = spawn.execute_with_context(&ctx, &args).await.unwrap();
-    assert!(!result.success);
+    let args = json!({"task": "Return a greeting", "backend": "agent_mcp", "allowed_tools": ["read_file"]});
+    let backends: [SharedBackend; 2] = [
+        Arc::new(TestStubBackend::default()),
+        Arc::new(BindingAdapter(after.clone())),
+    ];
+    for (backend, accepts) in backends.into_iter().zip([false, true]) {
+        let (inbound, _receiver) = mpsc::channel(1);
+        let spawn = SpawnTool::new(
+            after.profile.llm.clone(),
+            after.memory.episodes.clone(),
+            after.workspace_root.clone(),
+            inbound,
+        )
+        .with_sandbox(after.sandbox.clone())
+        .with_mcp_agent_backend(backend, None);
+        let result = spawn.execute_with_context(&ctx, &args).await.unwrap();
+        assert_eq!(result.success, accepts, "{}", result.output);
+        assert_eq!(result.output.contains("bound executor"), accepts);
+    }
 
     let base_before_reverse = state
         .session_cache

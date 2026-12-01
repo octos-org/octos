@@ -1446,7 +1446,10 @@ Purpose:
 - let the backend choose and supervise native/CLI/MCP specialist agents
 - the server binds external review workers to the session permissions and tool
   list before dispatch. An adapter that cannot enforce these limits produces a
-  failed specialist record before execution.
+  failed specialist record before execution. Every review has a tool list, even
+  for an unscoped full-access session. Raw CLI and built-in HTTP/stdio MCP
+  reviewers cannot bind it. Native reviewers and permission-aware adapters can
+  still participate.
 - expose progress through the existing `turn/*`, `task/*`, and `agent/*`
   notification surfaces
 

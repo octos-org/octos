@@ -10,8 +10,14 @@ adapter for an executor bound to those limits before it starts the specialist.
 An adapter can also decline a grant. The supervisor then records a failed
 specialist and reports the reason through the existing review workflow.
 
-Generic MCP transports and raw CLI processes cannot enforce a scoped session
-grant on their own. A host embedding a permission-aware MCP adapter can bind
-each dispatch locally. The same admission rule applies to external workers
-created through the spawn tool. Session authority stays in the host adapter;
-the remote tool's argument schema is unchanged.
+Every native code-review turn supplies an explicit list of its model-visible
+tools, including a full-access session with no filesystem scope. The list
+reflects the profile, runtime and any durable host tool selection. A raw CLI
+process or built-in HTTP/stdio MCP backend cannot bind that list, so these
+external specialists are unavailable for review until a permission-aware
+adapter is configured. In-process native reviewers remain available.
+
+Spawn workers also require a backend that can bind their caller's limits.
+Session authority stays in the host adapter. The remote tool's argument
+schema remains compatible. The administrative `/api/swarm/dispatch` endpoint
+has no calling session and uses its separate operator dispatch policy.
