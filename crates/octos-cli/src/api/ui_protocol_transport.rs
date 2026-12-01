@@ -37183,6 +37183,41 @@ fn expected_review_agent_count_for_profile(
         + usize::from(state.swarm_state.is_some())
 }
 
+fn native_review_tools(
+    runtime: &crate::runtime::SessionRuntime,
+) -> (
+    Arc<octos_agent::ToolRegistry>,
+    Arc<octos_agent::tools::mcp_agent::SessionDispatchPermissions>,
+) {
+    let mut tools = runtime.tools.snapshot_excluding(&[]);
+    crate::peers::session_tool_list::retain_session_tool_list(
+        &mut tools,
+        &runtime.profile.data_dir,
+        &runtime.session_key,
+    );
+    // Even with host filesystem access, review delegates get exactly the
+    // model-visible roster after profile and durable host tool filtering.
+    let external_permissions =
+        Arc::new(octos_agent::tools::mcp_agent::SessionDispatchPermissions {
+            effective: runtime.permissions,
+            sandbox: runtime.sandbox.clone(),
+            active_sandbox: runtime.tools.sandbox(),
+            scope: runtime.agent.session_scope().cloned(),
+            workspace: runtime.workspace_root.clone(),
+            tools: Default::default(),
+            allowed_tools: Some(
+                tools
+                    .specs_shared()
+                    .as_slice()
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect(),
+            ),
+            disallowed_tools: Vec::new(),
+        });
+    (Arc::new(tools), external_permissions)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_native_code_review_turn(
     ws: WsConnection,
@@ -37363,17 +37398,7 @@ async fn run_native_code_review_turn(
         &profile_id,
         &session_runtime.profile.data_dir,
     );
-    let tools = {
-        let mut tools = session_runtime.tools.snapshot_excluding(&[]);
-        // #2605: the host session's durable kernel tool list binds review
-        // specialists too.
-        crate::peers::session_tool_list::retain_session_tool_list(
-            &mut tools,
-            &session_runtime.profile.data_dir,
-            &session_id,
-        );
-        Arc::new(tools)
-    };
+    let (tools, external_permissions) = native_review_tools(&session_runtime);
     let agent_config = session_runtime.agent.agent_config();
     // UPCR follow-up to #1561: refresh named prompt segments (memory) on
     // the cached session agent BEFORE snapshotting — WS turns build a
@@ -37510,7 +37535,7 @@ async fn run_native_code_review_turn(
         &ledger,
         &session_id,
         &profile_id,
-        &workspace_root,
+        Arc::clone(&external_permissions),
         &objective,
         &target,
         &turn_id,
@@ -37523,7 +37548,7 @@ async fn run_native_code_review_turn(
         &ledger,
         &session_id,
         &profile_id,
-        &workspace_root,
+        external_permissions,
         &objective,
         &target,
         &turn_id,
@@ -37818,7 +37843,7 @@ fn maybe_spawn_cli_review_specialist(
     ledger: &Arc<UiProtocolLedger>,
     session_id: &SessionKey,
     profile_id: &str,
-    workspace_root: &Path,
+    permissions: Arc<octos_agent::tools::mcp_agent::SessionDispatchPermissions>,
     objective: &str,
     target: &str,
     turn_id: &TurnId,
@@ -37830,6 +37855,7 @@ fn maybe_spawn_cli_review_specialist(
     let Some((program, args)) = argv.split_first() else {
         return;
     };
+    let workspace_root = &permissions.workspace;
     let agent_id = format!("reviewer-cli-{}", short_turn_suffix(turn_id));
     let artifact_path = workspace_root.join(format!(".octos-review-{agent_id}.md"));
     let spec = SupervisedSpecialistSpec {
@@ -37871,9 +37897,13 @@ fn maybe_spawn_cli_review_specialist(
         match run_supervised_cli_specialist(
             default_agent_orchestrator(),
             &sink,
-            SupervisedCliSpecialist::new(spec, command)
-                .with_dispatch_policy(dispatch_policy)
-                .heartbeat_interval(std::time::Duration::from_secs(2)),
+            SupervisedCliSpecialist::new(
+                spec,
+                command,
+                crate::autonomy::specialist_runner::CliSpecialistAuthority::Session(permissions),
+            )
+            .with_dispatch_policy(dispatch_policy)
+            .heartbeat_interval(std::time::Duration::from_secs(2)),
         )
         .await
         {
@@ -37903,7 +37933,7 @@ fn maybe_spawn_mcp_review_specialist(
     ledger: &Arc<UiProtocolLedger>,
     session_id: &SessionKey,
     profile_id: &str,
-    workspace_root: &Path,
+    permissions: Arc<octos_agent::tools::mcp_agent::SessionDispatchPermissions>,
     objective: &str,
     target: &str,
     turn_id: &TurnId,
@@ -37911,6 +37941,7 @@ fn maybe_spawn_mcp_review_specialist(
     let Some(swarm_state) = state.swarm_state.as_ref() else {
         return;
     };
+    let workspace_root = &permissions.workspace;
     let agent_id = format!("reviewer-mcp-{}", short_turn_suffix(turn_id));
     let artifact_path = workspace_root.join(format!(".octos-review-{agent_id}.md"));
     let spec = SupervisedSpecialistSpec {
@@ -37952,7 +37983,7 @@ fn maybe_spawn_mcp_review_specialist(
         match run_supervised_mcp_specialist(
             default_agent_orchestrator(),
             &sink,
-            SupervisedMcpSpecialist::new(spec, backend, tool_name, task)
+            SupervisedMcpSpecialist::new(spec, backend, permissions, tool_name, task)
                 .with_dispatch_policy(dispatch_policy)
                 .timeout(timeout)
                 .heartbeat_interval(std::time::Duration::from_secs(2)),
@@ -38627,6 +38658,7 @@ print(f"{agent_id}: {finding}")
                 .cwd(workdir)
                 .timeout(std::time::Duration::from_secs(10))
                 .declared_artifact(&artifact_path),
+            crate::autonomy::specialist_runner::CliSpecialistAuthority::ProtocolFixture,
         )
         .heartbeat_interval(std::time::Duration::from_millis(150)),
     )

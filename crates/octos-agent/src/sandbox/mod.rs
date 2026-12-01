@@ -556,6 +556,13 @@ pub trait Sandbox: Send + Sync {
         false
     }
 
+    /// Whether an unmanaged process has exactly this sandbox's authority.
+    /// Wrappers may impose live restrictions even when their inner sandbox
+    /// reports `is_noop()`, so only the bare no-sandbox implementation opts in.
+    fn permits_unconfined_dispatch(&self) -> bool {
+        false
+    }
+
     /// Stable backend identifier for read-only execution-environment reports.
     /// Production backends override this; custom/third-party implementations
     /// remain source-compatible and report `unknown` until they identify themselves.
@@ -630,6 +637,10 @@ pub struct NoSandbox;
 impl Sandbox for NoSandbox {
     fn backend_name(&self) -> &'static str {
         "none"
+    }
+
+    fn permits_unconfined_dispatch(&self) -> bool {
+        true
     }
 
     fn is_noop(&self) -> bool {
