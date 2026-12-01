@@ -16,13 +16,16 @@
 //! folder lives as long as the session and is removed when the session is
 //! deleted.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::{DateTime, Utc};
 use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
+#[cfg(feature = "api")]
 pub(crate) mod connector_grants;
 pub(crate) mod connector_revisions;
 
@@ -95,10 +98,19 @@ pub(crate) const CHAT_TOOLS: &[&str] = &[
     "run_tool",
 ];
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConnectorGrant {
+    pub(crate) incarnation: Uuid,
+    pub(crate) binding: Uuid,
+    pub(crate) tools: BTreeSet<String>,
+}
+
+pub(crate) type ConnectorGrants = BTreeMap<String, ConnectorGrant>;
+
 #[derive(Serialize, Deserialize)]
 struct ChatRecord {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    connector_grants: connector_grants::Grants,
+    connector_grants: ConnectorGrants,
     session_id: String,
     profile_id: String,
     created_at: DateTime<Utc>,

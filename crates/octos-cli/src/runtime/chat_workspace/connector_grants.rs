@@ -1,21 +1,13 @@
 //! Durable consent belongs to the private Chat record, which is removed with the Chat.
-use super::{ChatRecord, folder_name, lookup, read_record, unusable};
+use super::{
+    ChatRecord, ConnectorGrant, ConnectorGrants, folder_name, lookup, read_record, unusable,
+};
 use octos_core::SessionKey;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use uuid::Uuid;
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ConnectorGrant {
-    pub(crate) incarnation: Uuid,
-    pub(crate) binding: Uuid,
-    pub(crate) tools: BTreeSet<String>,
-}
-
-pub(crate) type Grants = BTreeMap<String, ConnectorGrant>;
 
 /// The lock lives in the protected parent, outside every Chat workspace. Its
 /// identity survives atomic record replacement. Creation and deletion use it too.
@@ -56,7 +48,11 @@ fn check_profile(profile: &str, session: &SessionKey, record: &ChatRecord) -> io
     Ok(())
 }
 
-pub(crate) fn read(data_dir: &Path, profile: &str, session: &SessionKey) -> io::Result<Grants> {
+pub(crate) fn read(
+    data_dir: &Path,
+    profile: &str,
+    session: &SessionKey,
+) -> io::Result<ConnectorGrants> {
     let (record, _) = read_record(data_dir, session)?.ok_or_else(|| unusable("missing Chat"))?;
     check_profile(profile, session, &record)?;
     if lookup(data_dir, session)?.is_none() {
@@ -70,7 +66,7 @@ pub(crate) fn locked(
     data_dir: &Path,
     profile: &str,
     session: &SessionKey,
-) -> io::Result<(File, Grants)> {
+) -> io::Result<(File, ConnectorGrants)> {
     let (_, root) = read_record(data_dir, session)?.ok_or_else(|| unusable("missing Chat"))?;
     let guard = lock_records(&root)?;
     let (record, live) = read_record(data_dir, session)?.ok_or_else(|| unusable("Chat removed"))?;
@@ -85,7 +81,7 @@ pub(crate) fn update<T>(
     data_dir: &Path,
     profile: &str,
     session: &SessionKey,
-    operation: impl FnOnce(&mut Grants) -> io::Result<T>,
+    operation: impl FnOnce(&mut ConnectorGrants) -> io::Result<T>,
 ) -> io::Result<T> {
     let (before, root) = read_record(data_dir, session)?.ok_or_else(|| unusable("missing Chat"))?;
     check_profile(profile, session, &before)?;
@@ -176,15 +172,8 @@ pub(crate) fn remember_tool(
     })
 }
 
-// Only the API runtime can have a live MCP request; both CLI builds still
-// invalidate persisted consent when a profile changes.
-#[cfg(feature = "api")]
 pub(crate) use cancellation::{cancel, token};
 
-#[cfg(not(feature = "api"))]
-pub(crate) fn cancel(_: Uuid) {}
-
-#[cfg(feature = "api")]
 mod cancellation {
     use super::*;
     type Token = tokio_util::sync::CancellationToken;

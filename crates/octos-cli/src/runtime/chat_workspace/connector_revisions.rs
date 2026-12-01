@@ -67,10 +67,12 @@ impl ProfileLock {
         Ok(())
     }
 
+    #[cfg(feature = "api")]
     pub(crate) fn revision(&self, id: &str) -> io::Result<Option<Uuid>> {
         Ok(self.read()?.get(id).copied())
     }
 
+    #[cfg(feature = "api")]
     pub(crate) fn enable(&self, id: &str) -> io::Result<Uuid> {
         let mut revisions = self.read()?;
         if let Some(revision) = revisions.get(id) {
@@ -110,6 +112,7 @@ impl ProfileLock {
         });
         if !removed.is_empty() {
             self.write(&revisions)?;
+            #[cfg(feature = "api")]
             for revision in removed {
                 super::connector_grants::cancel(revision);
             }

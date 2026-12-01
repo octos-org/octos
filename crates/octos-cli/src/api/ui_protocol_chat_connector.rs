@@ -2,7 +2,7 @@
 use super::{AppState, ConnectionUiFeatures, raw_scoped_llm_profile_id, validate_session_scope};
 use crate::profiles::{ProfileStore, UserProfile};
 use crate::runtime::chat_workspace::{
-    connector_grants as grants, connector_revisions as revisions,
+    ConnectorGrant, ConnectorGrants, connector_grants as grants, connector_revisions as revisions,
 };
 use octos_core::{SessionKey, ui_protocol::RpcError};
 use serde_json::{Value, json};
@@ -54,7 +54,15 @@ impl ChatAccess {
 
     fn load(
         &self,
-    ) -> Result<(revisions::ProfileLock, UserProfile, PathBuf, grants::Grants), RpcError> {
+    ) -> Result<
+        (
+            revisions::ProfileLock,
+            UserProfile,
+            PathBuf,
+            ConnectorGrants,
+        ),
+        RpcError,
+    > {
         if !self.store.profile_path(&self.profile).is_file() {
             return Err(unavailable());
         }
@@ -71,7 +79,7 @@ impl ChatAccess {
     }
 }
 
-fn view(grant: Option<&grants::ConnectorGrant>) -> Value {
+fn view(grant: Option<&ConnectorGrant>) -> Value {
     json!({"enabled":grant.is_some(), "always_allowed_tools":grant.map(|g| &g.tools).into_iter().flatten().collect::<Vec<_>>()})
 }
 
