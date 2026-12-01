@@ -206,9 +206,9 @@ use crate::autonomy::specialist_runner::{
 use crate::context_manager::{
     CompactContextPolicy, ContextCompactionBudgetOutcome, ContextCompactionRecord,
     ContextCompactionStatus, ContextEventKind, ContextManager, ForkPolicy, PromptBuildPolicy,
-    PromptFrame, context_ledger_path, covered_prompt_message_indices,
-    load_context_manager_snapshot, load_or_rebuild_context_manager,
-    persist_context_manager_snapshot, prompt_message_matches,
+    PromptFrame, context_ledger_path, load_context_manager_snapshot,
+    load_or_rebuild_context_manager, persist_context_manager_snapshot, prompt_message_matches,
+    record_prompt_messages_not_covered_by_context,
 };
 use crate::peers::*;
 use crate::usage_ledger::{
@@ -4809,35 +4809,6 @@ async fn handle_session_compact(
     )?;
     emit_session_compact_notifications(ws, ledger, features, notifications)?;
     Ok(result)
-}
-
-fn record_prompt_messages_not_covered_by_context(
-    manager: &mut ContextManager,
-    policy: &PromptBuildPolicy,
-    messages: &[Message],
-) {
-    let known_messages = manager.for_prompt(policy).messages;
-    let covered = covered_prompt_message_indices(messages, &known_messages);
-    for (index, message) in messages.iter().enumerate() {
-        if covered[index] {
-            continue;
-        }
-        // Skip System messages: the agent freshly composes its runtime
-        // System prompt on every turn via `compose_system_prompt()` and
-        // prepends it to `messages[0]`. Recording that as a
-        // `SystemInstruction` item makes the manager accumulate one
-        // duplicate per turn — `for_prompt` then re-emits all of them
-        // into every LLM call, which `normalize_system_messages` later
-        // concatenates into a single 4×-bloated `messages[0]`. The
-        // runtime System is re-applied at the end of `prepare_prompt`,
-        // so dropping it here does not lose it. (Regression introduced
-        // by commit 28552bb9d which added the AppUI/gateway bridges
-        // without exempting the per-turn runtime System.)
-        if message.role == MessageRole::System {
-            continue;
-        }
-        manager.record_message(message);
-    }
 }
 
 #[derive(Clone)]

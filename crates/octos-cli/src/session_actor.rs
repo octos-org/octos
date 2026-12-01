@@ -59,8 +59,8 @@ use crate::autonomy::master_continuation_scheduler::{
 use crate::config::QueueMode;
 use crate::context_manager::{
     CompactContextPolicy, ContextManager, ForkPolicy, PromptBuildPolicy, context_ledger_path,
-    covered_prompt_message_indices, load_or_rebuild_context_manager,
-    persist_context_manager_snapshot, prompt_message_matches,
+    load_or_rebuild_context_manager, persist_context_manager_snapshot, prompt_message_matches,
+    record_prompt_messages_not_covered_by_context,
 };
 use crate::conversation_outcome::{
     ConversationOutcome, display_incomplete, mark_incomplete, mark_incomplete_usage,
@@ -638,33 +638,6 @@ fn reset_context_manager_from_history(
         item_count = state.item_count,
         "context manager shadow transcript rebuilt from session history"
     );
-}
-
-fn record_prompt_messages_not_covered_by_context(
-    manager: &mut ContextManager,
-    policy: &PromptBuildPolicy,
-    messages: &[Message],
-) {
-    let known_messages = manager.for_prompt(policy).messages;
-    let covered = covered_prompt_message_indices(messages, &known_messages);
-    for (index, message) in messages.iter().enumerate() {
-        if covered[index] {
-            continue;
-        }
-        // Mirror of the same exemption in
-        // `api::ui_protocol_transport::record_prompt_messages_not_covered_by_context`:
-        // skip System messages. The agent's runtime System prompt is
-        // re-composed on every turn and prepended fresh to
-        // `messages[0]`; recording it here makes the manager stack one
-        // `SystemInstruction` item per turn, which `for_prompt` then
-        // re-emits and `normalize_system_messages` concatenates into a
-        // multi-copy blob. The runtime System is re-applied at the end
-        // of `prepare_prompt`, so dropping it here does not lose it.
-        if message.role == MessageRole::System {
-            continue;
-        }
-        manager.record_message(message);
-    }
 }
 
 #[derive(Clone)]
@@ -1330,7 +1303,9 @@ fn finalize_assistant_content(
     user_workspace: &Path,
     content: &str,
 ) -> String {
-    let content = strip_invoke_tags(content).trim().to_string();
+    let content = crate::stream_reporter::strip_invoke_from_buffer(content)
+        .trim()
+        .to_string();
     let is_site = session_key
         .topic()
         .is_some_and(|topic| topic == "site" || topic.starts_with("site "));
@@ -11384,49 +11359,12 @@ fn strip_think_tags(s: &str) -> String {
             break;
         }
     }
-    result = strip_invoke_tags(&result);
+    result = crate::stream_reporter::strip_invoke_from_buffer(&result);
     // Collapse runs of 3+ newlines (left behind after stripping) to double newline
     while result.contains("\n\n\n") {
         result = result.replace("\n\n\n", "\n\n");
     }
     result.trim().to_string()
-}
-
-/// Strip inline XML-style tool invocation markup:
-/// `<invoke name="tool">...</invoke>` and self-closing `<invoke ... />`.
-fn strip_invoke_tags(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-
-    loop {
-        let Some(start) = rest.find("<invoke") else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..start]);
-        let from_tag = &rest[start..];
-
-        let Some(open_end) = from_tag.find('>') else {
-            out.push_str(from_tag);
-            break;
-        };
-        let open_tag = &from_tag[..=open_end];
-        let after_open = &from_tag[open_end + 1..];
-
-        if open_tag.trim_end().ends_with("/>") {
-            rest = after_open;
-            continue;
-        }
-
-        if let Some(close_rel) = after_open.find("</invoke>") {
-            rest = &after_open[close_rel + "</invoke>".len()..];
-        } else {
-            // Unclosed invoke tag: drop the remainder to avoid leaking tool markup.
-            break;
-        }
-    }
-
-    out
 }
 
 /// Format token count with K suffix for readability (e.g. 22173 → "22.2K").
