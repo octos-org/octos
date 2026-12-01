@@ -622,8 +622,8 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
 use octos_core::ui_protocol::delivered_text::FEATURE as EDIT_FEATURE;
-const EDIT_OPEN: &str = methods::SESSION_DELIVERED_TEXT_OPEN;
-const EDIT_SAVE: &str = methods::SESSION_DELIVERED_TEXT_SAVE;
+const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
+const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
 
 const APPUI_EXTRA_METHODS: &[&str] = &[
     EDIT_OPEN,
