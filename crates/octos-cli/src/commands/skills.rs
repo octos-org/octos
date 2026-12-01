@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Executable, skills_dev};
 
+mod installed;
+
 /// RFC-2 (issue #1291): validate a skill directory's `manifest.json`
 /// against the strict octos JSON schema validator before we commit
 /// the install to disk.
@@ -49,6 +51,9 @@ pub(super) fn validate_skill_manifest(skill_dir: &Path) -> Result<()> {
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillEntry {
     pub name: String,
+    /// Optional plain text from this installed package (UPCR-2026-R54FDFF12).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub version: Option<String>,
     pub tool_count: usize,
     pub source_repo: Option<String>,
@@ -422,59 +427,7 @@ pub fn list_skills(skills_dir: &Path) -> Result<Vec<SkillEntry>> {
         return Ok(Vec::new());
     }
 
-    // Dot-directories are never installed skills: they are the in-flight
-    // reviewed-install staging and rollback trees (UPCR-2026-R48CB467B) and
-    // platform metadata droppings.
-    let mut entries: Vec<_> = std::fs::read_dir(skills_dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .filter(|e| e.path().join("SKILL.md").exists())
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
-
-    let mut skills = Vec::new();
-    for entry in &entries {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let version = std::fs::read_to_string(entry.path().join("SKILL.md"))
-            .ok()
-            .and_then(|c| extract_fm_value(&c, "version"));
-
-        let tool_count = if entry.path().join("manifest.json").exists() {
-            std::fs::read_to_string(entry.path().join("manifest.json"))
-                .ok()
-                .and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok())
-                .and_then(|v| v.get("tools")?.as_array().map(|a| a.len()))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-
-        let source_repo = entry
-            .path()
-            .join(".source")
-            .exists()
-            .then(|| {
-                std::fs::read_to_string(entry.path().join(".source"))
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<SourceInfo>(&s).ok())
-                    .map(|s| s.repo)
-            })
-            .flatten();
-
-        let reviewed = read_reviewed_install_receipt(&entry.path());
-        skills.push(SkillEntry {
-            name,
-            version,
-            tool_count,
-            source_repo,
-            source_commit: reviewed
-                .as_ref()
-                .map(|receipt| receipt.source_commit.clone()),
-            reviewed_at: reviewed.as_ref().map(|receipt| receipt.reviewed_at.clone()),
-            artifact_sha256: reviewed.and_then(|receipt| receipt.artifact_sha256),
-        });
-    }
-    Ok(skills)
+    Ok(installed::list(skills_dir)?)
 }
 
 /// Install skills from GitHub shorthand, a full Git URL, or a local path (blocking).
@@ -3064,12 +3017,6 @@ pub fn commit_reviewed_install_backup(backup_dir: Option<&Path>) -> Result<()> {
         source_runtime::forget_dev_skill(backup)?;
     }
     Ok(())
-}
-
-/// Read the reviewed-install receipt recorded inside an installed skill.
-fn read_reviewed_install_receipt(skill_dir: &Path) -> Option<ReviewedInstallReceipt> {
-    let content = std::fs::read_to_string(skill_dir.join(REVIEWED_INSTALL_RECEIPT_FILE)).ok()?;
-    serde_json::from_str(&content).ok()
 }
 
 // ── Reviewed-install tests (T-0556, UPCR-2026-R48CB467B) ─────────────────

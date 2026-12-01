@@ -16,6 +16,8 @@ mod im_config;
 mod im_feishu;
 #[path = "ui_protocol_im_telegram.rs"]
 mod im_telegram;
+#[path = "ui_protocol_installed_skills.rs"]
+mod installed_skills;
 #[path = "ui_protocol_memory_entries.rs"]
 mod memory_entries;
 #[path = "ui_protocol_memory_requests.rs"]
@@ -13339,34 +13341,19 @@ fn raw_profile_skills_dir(
     })
 }
 
-fn skill_entry_with_status(skill: crate::commands::skills::SkillEntry) -> Result<Value, RpcError> {
-    let mut value = serde_json::to_value(skill)
-        .map_err(|err| RpcError::internal_error(format!("failed to encode skill: {err}")))?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert("installed".into(), Value::Bool(true));
-        object.insert("status".into(), Value::String("installed".into()));
-    }
-    Ok(value)
-}
-
-fn raw_profile_skills_list(
+async fn raw_profile_skills_list(
     state: &AppState,
     request: &RpcRequest<Value>,
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawProfileSkillsListParams = parse_raw_params(request)?;
     let profile_id = raw_profile_skill_profile_id(params.profile_id, connection_profile_id)?;
+    // Publish, runtime rebuild and rollback share this per-account guard.
+    let _guard = state.profile_skill_mutation_locks.lock(&profile_id).await;
     let skills_dir = raw_profile_skills_dir(state, &profile_id)?;
     let skills = crate::commands::skills::list_skills(&skills_dir)
-        .map_err(|err| RpcError::internal_error(format!("failed to list skills: {err}")))?
-        .into_iter()
-        .map(skill_entry_with_status)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({
-        "profile_id": profile_id,
-        "count": skills.len(),
-        "skills": skills,
-    }))
+        .map_err(|err| RpcError::internal_error(format!("failed to list skills: {err}")))?;
+    installed_skills::list_result(&request.id, &profile_id, skills)
 }
 
 #[derive(Debug, Clone)]
@@ -22291,7 +22278,7 @@ async fn handle_raw_appui_rpc_with_identity(
             session_history::list(state, request, connection_profile_id).await
         }
         APPUI_METHOD_PROFILE_SKILLS_LIST => {
-            raw_profile_skills_list(state, request, connection_profile_id)
+            raw_profile_skills_list(state, request, connection_profile_id).await
         }
         APPUI_METHOD_SKILL_ACTION_LIST => {
             raw_skill_action_list(state, request, connection_profile_id, features).await
