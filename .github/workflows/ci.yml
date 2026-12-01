@@ -2043,16 +2043,13 @@ jobs:
     # repo-owned macOS pool when vars.OCTOS_MAC_POOL == 'on'; pull_request
     # (incl. forks) always stays on hosted macos-15. See SELF_HOSTED_RUNNERS.txt.
     runs-on: ${{ github.event_name != 'pull_request' && vars.OCTOS_MAC_POOL == 'on' && fromJSON('["self-hosted","macOS","ARM64","octos-mac"]') || 'macos-15' }}
-    needs: [scope, check, test-octos-agent, test-octos-cli]
-    # test-octos-cli is skipped on research-only PRs (see `scope`).
-    # T-0808: on PRs additionally require the macOS-relevance verdict from
-    # scope; merge_group/main run macOS unconditionally.
+    needs: scope
+    # Runs in parallel with the Linux test jobs (it does not reuse their
+    # output). T-0808: on PRs additionally require the macOS-relevance
+    # verdict from scope; merge_group/main run macOS unconditionally.
     if: >-
       !cancelled() && needs.scope.outputs.full_ci == 'true'
       && (github.event_name != 'pull_request' || needs.scope.outputs.macos_relevant == 'true')
-      && needs.check.result == 'success'
-      && needs.test-octos-agent.result == 'success'
-      && contains(fromJSON('["success", "skipped"]'), needs.test-octos-cli.result)
     # Run on pushes and on every PR — the file-level detection below is the
     # only filter (title keyword matching used to let security-relevant PRs
     # slip through when the title didn't say "security"/"sandbox").
