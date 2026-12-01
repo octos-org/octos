@@ -75,7 +75,7 @@ pub struct WeComBotChannel {
     /// Shared write-half of the WebSocket, set once connected.
     ws_sink: Arc<Mutex<Option<WsSink>>>,
     subscribed: AtomicBool,
-    send_acks: broadcast::Sender<(String, i64)>,
+    send_acks: broadcast::Sender<Option<(String, i64)>>,
     /// Maps `chat_id` → `req_id` from the most recent inbound message.
     /// Used to route streaming replies back via `aibot_respond_msg`.
     req_id_map: Arc<std::sync::Mutex<HashMap<String, String>>>,
@@ -282,9 +282,8 @@ impl WeComBotChannel {
     pub async fn send_confirmed(&self, chat_id: &str, text: &str) -> WeComSendOutcome {
         let request_id = format!("send_{}", Uuid::now_v7());
         let frame = Self::send_msg_frame(&request_id, chat_id, text);
-        let mut replies = self.send_acks.subscribe();
         let attempt = async {
-            {
+            let mut replies = {
                 let mut ws = self.ws_sink.lock().await;
                 let Some(sink) = ws.as_mut() else {
                     return WeComSendOutcome::Disconnected;
@@ -292,11 +291,13 @@ impl WeComBotChannel {
                 if !self.subscribed.load(Ordering::Acquire) {
                     return WeComSendOutcome::Disconnected;
                 }
+                let replies = self.send_acks.subscribe();
                 if sink.send(WsMessage::Text(frame.into())).await.is_err() {
                     return WeComSendOutcome::Unconfirmed;
                 }
-            }
-            while let Ok((id, code)) = replies.recv().await {
+                replies
+            };
+            while let Ok(Some((id, code))) = replies.recv().await {
                 if id == request_id {
                     return if code == 0 {
                         WeComSendOutcome::Confirmed
@@ -412,6 +413,7 @@ impl WeComBotChannel {
             let mut ws = self.ws_sink.lock().await;
             self.subscribed.store(false, Ordering::Release);
             *ws = None;
+            let _ = self.send_acks.send(None);
         }
 
         result
@@ -527,8 +529,9 @@ impl WeComBotChannel {
                                                     bail!("subscribe failed: {errmsg} (code {errcode})");
                                                 }
                                             } else if id.starts_with("send_") {
-                                                let _ = self.send_acks.send((id.to_owned(), errcode));
-                                            } else if errcode != 0 {
+                                                let _ = self.send_acks.send(Some((id.to_owned(), errcode)));
+                                            }
+                                            if errcode != 0 {
                                                 let errmsg = frame.get("errmsg")
                                                     .and_then(|v| v.as_str())
                                                     .unwrap_or("unknown");
@@ -790,7 +793,8 @@ mod tests {
                         ws.send(WsMessage::text(unrelated.to_string()))
                             .await
                             .unwrap();
-                        json!({"headers":{"req_id":id},"errcode":results.next().unwrap()})
+                        let Some(code) = results.next() else { break };
+                        json!({"headers":{"req_id":id},"errcode":code})
                     }
                     other => panic!("unexpected {other}"),
                 };
@@ -801,14 +805,15 @@ mod tests {
                     }});
                     ws.send(WsMessage::text(ready.to_string())).await.unwrap();
                 }
-                if results.len() == 0 {
-                    break;
-                }
             }
         };
         let sending = async {
             received.recv().await.unwrap();
-            for expected in [WeComSendOutcome::Confirmed, WeComSendOutcome::Rejected(42)] {
+            for expected in [
+                WeComSendOutcome::Confirmed,
+                WeComSendOutcome::Rejected(42),
+                WeComSendOutcome::Unconfirmed,
+            ] {
                 assert_eq!(
                     bot.send_confirmed("private", "Turn completed").await,
                     expected

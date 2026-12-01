@@ -1882,26 +1882,14 @@ mod tests {
     }
 
     fn make_channel(allowed: Vec<&str>) -> FeishuChannel {
-        make_channel_with_region(allowed, "cn")
-    }
-
-    fn make_channel_with_region(allowed: Vec<&str>, region: &str) -> FeishuChannel {
-        FeishuChannel {
-            app_id: "test_id".into(),
-            app_secret: "test_secret".into(),
-            base_url: base_url_for_region(region),
-            domain: domain_for_region(region),
-            allowed_senders: allowed.into_iter().map(String::from).collect(),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            http: Client::new(),
-            media_dir: PathBuf::from("/tmp/test-feishu-media"),
-            token_cache: Arc::new(tokio::sync::Mutex::new(None)),
-            dedup: MessageDedup::new(),
-            mode: "ws".into(),
-            webhook_port: 9321,
-            encrypt_key: None,
-            verification_token: None,
-        }
+        FeishuChannel::new(
+            "test_id",
+            "test_secret",
+            allowed.into_iter().map(str::to_owned).collect(),
+            Arc::new(AtomicBool::new(false)),
+            "cn",
+            PathBuf::from("/tmp/test-feishu-media"),
+        )
     }
 
     /// R-14: the token-cache lock must not be held across the HTTP fetch, or a
