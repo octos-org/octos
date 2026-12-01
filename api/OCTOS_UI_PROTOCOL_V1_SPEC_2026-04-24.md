@@ -1444,6 +1444,9 @@ Purpose:
 
 - start the server-owned product code-review workflow for a session
 - let the backend choose and supervise native/CLI/MCP specialist agents
+- the server binds external review workers to the session permissions and tool
+  list before dispatch. An adapter that cannot enforce these limits produces a
+  failed specialist record before execution.
 - expose progress through the existing `turn/*`, `task/*`, and `agent/*`
   notification surfaces
 

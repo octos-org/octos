@@ -259,6 +259,38 @@ impl DispatchResponse {
     }
 }
 
+/// Host-owned ceiling for one external session dispatch. A trusted adapter
+/// may narrow it further. Runtime-only scope, hidden folders and the active
+/// sandbox stay local to the adapter; these are not remote tool arguments.
+#[derive(Clone)]
+pub struct SessionDispatchPermissions {
+    pub effective: crate::EffectivePermissions,
+    pub workspace: PathBuf,
+    pub scope: Option<Arc<octos_core::SessionScope>>,
+    pub sandbox: crate::SandboxConfig,
+    pub active_sandbox: Arc<dyn crate::Sandbox>,
+    pub tools: super::ToolPermissions,
+    /// An empty explicit list grants no tools.
+    pub allowed_tools: Option<Vec<String>>,
+    pub disallowed_tools: Vec<String>,
+}
+
+impl SessionDispatchPermissions {
+    /// A raw process can serve only a deliberately unconfined host call.
+    pub fn permits_unconfined_execution(&self) -> bool {
+        self.effective == crate::EffectivePermissions::danger_full_access()
+            && self.sandbox
+                == self
+                    .effective
+                    .apply_to_sandbox(&crate::SandboxConfig::default())
+            && self.active_sandbox.permits_unconfined_dispatch()
+            && self.scope.is_none()
+            && self.tools == super::ToolPermissions::allow_all()
+            && self.allowed_tools.is_none()
+            && self.disallowed_tools.is_empty()
+    }
+}
+
 /// A request dispatched to an MCP-backed sub-agent. The backend forwards
 /// this verbatim as the `arguments` payload of a `tools/call` request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +455,18 @@ pub trait McpAgentBackend: Send + Sync {
     /// (remote HTTP) keep the default empty set.
     fn configured_env_keys(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Return an executor bound to this single dispatch, or reject before
+    /// performing any external work. The returned executor must own its
+    /// grant independently of concurrent dispatches and enforce all the
+    /// limits they accept, including the session scope and tool filters.
+    /// Generic HTTP, stdio and CLI transports cannot establish that binding.
+    fn bind_session_permissions(
+        &self,
+        _permissions: &SessionDispatchPermissions,
+    ) -> Result<SharedBackend> {
+        eyre::bail!("external backend cannot enforce the session permissions")
     }
 
     /// Dispatch `request` to the remote agent and await the final
@@ -1668,6 +1712,18 @@ pub fn build_backend_from_config(
 /// trait object to downstream modules. The boxed form lets us tweak the
 /// transport in tests.
 pub type SharedBackend = Arc<dyn McpAgentBackend>;
+
+/// Apply the caller's ceiling before handing the task to any transport.
+pub fn session_backend(
+    backend: &SharedBackend,
+    permissions: &SessionDispatchPermissions,
+) -> Result<SharedBackend> {
+    if permissions.permits_unconfined_execution() {
+        Ok(Arc::clone(backend))
+    } else {
+        backend.bind_session_permissions(permissions)
+    }
+}
 
 /// Helper used by `SpawnTool` to perform a single dispatch, record the
 /// metric, and return a [`DispatchEventSummary`] for the caller to fold

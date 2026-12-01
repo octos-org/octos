@@ -2949,6 +2949,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     let mut sessions = octos_bus::SessionManager::open(&profile.data_dir).unwrap();
     sessions.ensure_session_record(&base).await.unwrap();
 
+    let generation = |key: &SessionKey| state.session_cache.session_generation(key);
     let before = state
         .session_cache
         .get_or_init_with_permissions(
@@ -2956,7 +2957,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
             alias.clone(),
             None,
             octos_agent::EffectivePermissions::default(),
-            state.session_cache.session_generation(&alias),
+            generation(&alias),
         )
         .await
         .unwrap();
@@ -2965,9 +2966,9 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
         octos_agent::PermissionProfile::WorkspaceWrite
     );
     assert!(before.sandbox.workspace_write);
-    let base_epoch = state.session_cache.session_generation(&base);
-    let alias_epoch = state.session_cache.session_generation(&alias);
-    let work_epoch = state.session_cache.session_generation(&other);
+    let base_epoch = generation(&base);
+    let alias_epoch = generation(&alias);
+    let work_epoch = generation(&other);
     permission_profile_set_result(
         &state,
         octos_core::ui_protocol::PermissionProfileSetParams {
@@ -2984,15 +2985,9 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        state.session_cache.session_generation(&base),
-        base_epoch + 1
-    );
-    assert_eq!(
-        state.session_cache.session_generation(&alias),
-        alias_epoch + 1
-    );
-    assert_eq!(state.session_cache.session_generation(&other), work_epoch);
+    assert_eq!(generation(&base), base_epoch + 1);
+    assert_eq!(generation(&alias), alias_epoch + 1);
+    assert_eq!(generation(&other), work_epoch);
     assert!(
         state
             .session_cache
@@ -3001,18 +2996,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
             .is_none(),
         "base SET must evict the writable alias runtime"
     );
-    let permissions = effective_permissions_for_session(&state, &alias, Some("alpha"))
-        .await
-        .unwrap();
-    let after = state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            alias.clone(),
-            None,
-            permissions,
-            state.session_cache.session_generation(&alias),
-        )
+    let after = session_runtime_with_effective_permissions(&state, &alias, Some("alpha"))
         .await
         .unwrap();
     assert!(!Arc::ptr_eq(&before, &after));
@@ -3022,6 +3006,27 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     );
     assert!(!after.sandbox.workspace_write);
 
+    // A backend that can return text but cannot bind this session's grant
+    // must be refused before it receives the delegated task.
+    use octos_agent::tools::{SpawnTool, Tool, ToolContext};
+    let (inbound, _receiver) = mpsc::channel(1);
+    let backend = Arc::new(crate::api::swarm::TestStubBackend::default());
+    let spawn = SpawnTool::new(
+        after.profile.llm.clone(),
+        after.memory.episodes.clone(),
+        after.workspace_root.clone(),
+        inbound,
+    )
+    .with_sandbox(after.sandbox.clone())
+    .with_mcp_agent_backend(backend, None);
+    let ctx = ToolContext {
+        effective_permissions: Some(Arc::new(after.permissions)),
+        ..ToolContext::zero()
+    };
+    let args = json!({"task": "Return a greeting", "backend": "agent_mcp"});
+    let result = spawn.execute_with_context(&ctx, &args).await.unwrap();
+    assert!(!result.success);
+
     let base_before_reverse = state
         .session_cache
         .get_or_init_with_permissions(
@@ -3029,7 +3034,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
             base.clone(),
             None,
             octos_agent::EffectivePermissions::default(),
-            state.session_cache.session_generation(&base),
+            generation(&base),
         )
         .await
         .unwrap();
@@ -3058,7 +3063,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
         "alias SET must evict the base runtime"
     );
     assert_eq!(
-        state.session_cache.session_generation(&other),
+        generation(&other),
         work_epoch,
         "an unrelated topic must retain its generation"
     );
@@ -3144,18 +3149,7 @@ async fn permission_set_cancellation_still_invalidates_writable_runtime() {
     })
     .await
     .expect("cancelled SET must still evict the writable runtime");
-    let permissions = effective_permissions_for_session(&state, &base, Some("alpha"))
-        .await
-        .unwrap();
-    let after = state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            base.clone(),
-            None,
-            permissions,
-            state.session_cache.session_generation(&base),
-        )
+    let after = session_runtime_with_effective_permissions(&state, &base, Some("alpha"))
         .await
         .unwrap();
     assert!(!Arc::ptr_eq(&before, &after));

@@ -16,8 +16,8 @@ use tracing::{info, warn};
 
 use super::mcp_agent::{
     DispatchContextContract, DispatchOutcome, DispatchRequest, DispatchResponse,
-    McpAgentBackendConfig, SharedBackend, build_backend_from_config, build_dispatch_event_payload,
-    dispatch_with_metrics,
+    McpAgentBackendConfig, SessionDispatchPermissions, SharedBackend, build_backend_from_config,
+    build_dispatch_event_payload, dispatch_with_metrics, session_backend,
 };
 use super::{Tool, ToolPolicy, ToolRegistry, ToolResult};
 use crate::file_state_cache::FileStateCache;
@@ -1269,12 +1269,8 @@ pub struct SpawnTool {
     /// starts, so child prompts are compacted and normalized by the same
     /// durable context path as top-level turns.
     child_prompt_context_manager_factory: Option<ChildPromptContextManagerFactory>,
-    /// #714: pre-dispatch policy gate for the `agent_mcp` spawn branch.
-    /// Without one, `dispatch_with_metrics` is reached unconditionally —
-    /// the same bypass the swarm side closed via
-    /// `octos_swarm::SwarmBuilder::with_dispatch_policy` in #710 / #713.
-    /// `None` keeps the pre-fix behaviour for callers that opted out
-    /// (e.g. legacy tests not exercising the gate).
+    /// Optional operator gates run before binding the caller's grant to
+    /// an external backend.
     dispatch_policy: Option<crate::dispatch_policy::DispatchPolicy>,
     /// #1607 (codex-review follow-up): the session's sandbox config, carried
     /// so the spawn/agent_mcp child completion path can confine `Command`
@@ -1712,9 +1708,7 @@ impl SpawnTool {
     /// [`octos_swarm::SwarmBuilder::with_dispatch_policy`] so both
     /// dispatch surfaces fail closed on the same shape of gates
     /// ([`ToolPolicy`], env denylist / allowlist, approval,
-    /// `require_sandboxed`). Without one, the agent_mcp branch reaches
-    /// [`crate::tools::mcp_agent::dispatch_with_metrics`] directly —
-    /// the bypass #714 closes.
+    /// `require_sandboxed`). Session permissions apply independently.
     pub fn with_dispatch_policy(mut self, policy: crate::dispatch_policy::DispatchPolicy) -> Self {
         self.dispatch_policy = Some(policy);
         self
@@ -1809,6 +1803,51 @@ impl SpawnTool {
         self.parent_subagent_summary_generator.as_ref()
     }
 
+    async fn session_backend_for_task(
+        &self,
+        backend: &SharedBackend,
+        target: crate::dispatch_policy::DispatchTarget<'_>,
+        ctx: &super::ToolContext,
+        allowed_tools: Option<Vec<String>>,
+        disallowed_tools: Vec<String>,
+    ) -> std::result::Result<SharedBackend, crate::dispatch_policy::GateDenial> {
+        use crate::dispatch_policy::GateDenial;
+        if let Some(policy) = &self.dispatch_policy {
+            crate::dispatch_policy::enforce_dispatch_gates(policy, backend.as_ref(), target)
+                .await?;
+        }
+        let deny = |reason| GateDenial {
+            last_dispatch_outcome: "policy_denied",
+            reason,
+        };
+        let effective = ctx
+            .effective_permissions
+            .as_deref()
+            .copied()
+            .ok_or_else(|| deny("external worker requires a parent permission binding".into()))?;
+        let mut sandbox = self.sandbox.clone();
+        effective.constrain_workspace_writes(&mut sandbox);
+        sandbox.workspace_write &= self.workspace_write_access;
+        let active_sandbox = ctx
+            .sandbox
+            .clone()
+            .unwrap_or_else(|| Arc::from(create_sandbox(&sandbox)));
+        let permissions = SessionDispatchPermissions {
+            effective,
+            workspace: ctx.session_scope.as_ref().map_or_else(
+                || self.working_dir.clone(),
+                |scope| scope.workspace().to_path_buf(),
+            ),
+            scope: ctx.session_scope.clone(),
+            sandbox,
+            active_sandbox,
+            tools: ctx.permissions.clone(),
+            allowed_tools,
+            disallowed_tools,
+        };
+        session_backend(backend, &permissions).map_err(|error| deny(error.to_string()))
+    }
+
     /// Dispatch a task to the configured MCP-backed sub-agent. Public so
     /// callers that want direct access (e.g. harness tests) can bypass
     /// the full spawn lifecycle. Returns the raw [`DispatchResponse`]
@@ -1830,28 +1869,25 @@ impl SpawnTool {
             .clone()
             .unwrap_or_else(|| DEFAULT_MCP_AGENT_TOOL_NAME.to_string());
 
-        // #714: the public `dispatch_to_mcp_agent` helper is a thin
-        // wrapper around `dispatch_with_metrics`. Apply the same policy
-        // gate the main `execute` agent_mcp branch uses so a configured
-        // policy cannot be bypassed by routing through this helper. The
-        // gate inspects the dispatch payload (tool_name + task) before
-        // any backend round-trip, so denials never touch the network
-        // and never increment the dispatch metric. On denial we
-        // synthesise a `RemoteError` response carrying the gate reason
-        // so the existing harness-event + dispatch-event pipeline
-        // surfaces the failure with the same shape as a backend error.
-        if let Some(policy) = self.dispatch_policy.as_ref() {
-            if let Err(denial) = crate::dispatch_policy::enforce_dispatch_gates(
-                policy,
-                backend.as_ref(),
+        let ctx = super::ToolContext::standalone_worker(
+            self.sandbox.workspace_write && self.workspace_write_access,
+        );
+        let backend = match self
+            .session_backend_for_task(
+                backend,
                 crate::dispatch_policy::DispatchTarget {
                     dispatch_id: task_id,
                     tool_name: &tool_name,
                     task: &task,
                 },
+                &ctx,
+                None,
+                Vec::new(),
             )
             .await
-            {
+        {
+            Ok(bound) => bound,
+            Err(denial) => {
                 warn!(
                     task_id = %task_id,
                     outcome = %denial.last_dispatch_outcome,
@@ -1885,7 +1921,7 @@ impl SpawnTool {
                 })?;
                 return Ok((denied_response, event));
             }
-        }
+        };
 
         let request = DispatchRequest::new(tool_name, task).with_context_contract(
             // #1021 / M17-C — populate backend_kind/agent_id/risk so the
@@ -3644,29 +3680,24 @@ impl Tool for SpawnTool {
                 "additional_instructions": input.additional_instructions,
             });
 
-            // #714: pre-dispatch policy gate. Runs **before** any
-            // budget reservation or backend dispatch so a denial
-            // short-circuits the whole pipeline (no reservation taken,
-            // no backend touched) — the same ordering the swarm
-            // dispatcher uses in `octos_swarm::dispatch_with_budget`.
-            // Without a configured policy this is a noop and the
-            // existing path is unchanged. With one, the gate enforces
-            // `tool_policy`, env denylist / allowlist, `require_approval`,
-            // and `require_sandboxed` so the agent_mcp branch can no
-            // longer bypass the constraints the operator wired into
-            // `octos serve`.
-            if let Some(policy) = self.dispatch_policy.as_ref() {
-                if let Err(denial) = crate::dispatch_policy::enforce_dispatch_gates(
-                    policy,
-                    backend.as_ref(),
+            // Check the original transport policy and bind the session ceiling
+            // before reserving budget or entering the external executor.
+            let backend = match self
+                .session_backend_for_task(
+                    backend,
                     crate::dispatch_policy::DispatchTarget {
                         dispatch_id: &task_id_for_event,
                         tool_name: &tool_name,
                         task: &dispatch_payload,
                     },
+                    ctx,
+                    (!allowed_tools.is_empty()).then_some(effective_allowed_tools),
+                    manifest_disallowed_tools,
                 )
                 .await
-                {
+            {
+                Ok(bound) => bound,
+                Err(denial) => {
                     warn!(
                         task_id = %task_id_for_event,
                         outcome = %denial.last_dispatch_outcome,
@@ -3684,7 +3715,7 @@ impl Tool for SpawnTool {
                         ..Default::default()
                     });
                 }
-            }
+            };
 
             // Pre-dispatch budget reservation (F-003). Absent a
             // configured accountant the reservation short-circuits to
