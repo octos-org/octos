@@ -1,0 +1,319 @@
+//! Durable claims for outbound notifications. A provider write cannot be in
+//! the same transaction as its receipt. Once claimed, an occurrence therefore
+//! stays unconfirmed until an explicit outcome arrives; reopening the store
+//! never makes it eligible for a second write.
+use chrono::{DateTime, Utc};
+use eyre::Result;
+use redb::{Database, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::Path;
+use uuid::Uuid;
+
+const SETTINGS: TableDefinition<&str, &str> = TableDefinition::new("notification_settings");
+const EVENTS: TableDefinition<&str, &str> = TableDefinition::new("notification_events");
+const OCCURRENCES: TableDefinition<&str, &str> = TableDefinition::new("notification_occurrences");
+const RECENT: TableDefinition<(&str, i64, u128), &str> =
+    TableDefinition::new("notification_recent");
+const QUEUED: TableDefinition<&str, ()> = TableDefinition::new("notification_queued");
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialOrd, Ord, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    ApprovalRequested,
+    TurnCompleted,
+    TurnFailed,
+    CronCompleted,
+    CronFailed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Subscription {
+    pub destination_id: String,
+    pub events: BTreeSet<EventKind>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Setting {
+    pub revision: u64,
+    pub subscription: Option<Subscription>,
+    since: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Queued,
+    Delivered,
+    Failed,
+    Unconfirmed,
+    Expired,
+    Revoked,
+}
+
+/// Only stable reason codes cross the boundary to a delivery consumer.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SendResult {
+    Confirmed,
+    ProviderRefused,
+    Disconnected,
+    Unconfirmed,
+}
+
+/// All identifiers originate in Core. The payload has no field for message
+/// text, tool arguments, model output, provider responses, or credentials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Observation {
+    pub kind: EventKind,
+    pub occurrence_id: String,
+    pub occurred_at: DateTime<Utc>,
+    pub session_ref: Option<String>,
+    pub approval_id: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Delivery {
+    pub event_id: Uuid,
+    pub source: String,
+    pub destination_id: String,
+    pub revision: u64,
+    pub event: Observation,
+    pub state: DeliveryState,
+    pub outcome: Option<SendResult>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub enum SetResult {
+    Applied(Setting),
+    Conflict,
+}
+
+/// The caller opens one store per installation and keys each source by its
+/// authenticated owner, profile, resource kind and canonical resource id.
+pub struct NotificationOutbox(Database);
+
+impl NotificationOutbox {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Database::create(path)?;
+        let tx = db.begin_write()?;
+        tx.open_table(SETTINGS)?;
+        tx.open_table(EVENTS)?;
+        tx.open_table(OCCURRENCES)?;
+        tx.open_table(QUEUED)?;
+        tx.open_table(RECENT)?;
+        tx.commit()?;
+        Ok(Self(db))
+    }
+
+    pub fn setting(&self, source: &str) -> Result<Setting> {
+        let tx = self.0.begin_read()?;
+        let table = tx.open_table(SETTINGS)?;
+        Ok(table
+            .get(source)?
+            .map(|v| serde_json::from_str(v.value()))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub fn set(
+        &self,
+        source: &str,
+        revision: u64,
+        subscription: Option<Subscription>,
+        now: DateTime<Utc>,
+    ) -> Result<SetResult> {
+        let tx = self.0.begin_write()?;
+        let mut settings = tx.open_table(SETTINGS)?;
+        let mut row: Setting = settings
+            .get(source)?
+            .map(|v| serde_json::from_str(v.value()))
+            .transpose()?
+            .unwrap_or_default();
+        if row.subscription == subscription {
+            return Ok(SetResult::Applied(row));
+        }
+        if row.revision != revision {
+            return Ok(SetResult::Conflict);
+        }
+        row.revision = row
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| eyre::eyre!("notification revision exhausted"))?;
+        row.since = Some(now);
+        row.subscription = subscription;
+        settings.insert(source, serde_json::to_string(&row)?.as_str())?;
+        drop(settings);
+        tx.commit()?;
+        Ok(SetResult::Applied(row))
+    }
+
+    /// The occurrence id names the original runtime event, including across replay.
+    pub fn enqueue(
+        &self,
+        source: &str,
+        event: Observation,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Uuid>> {
+        let tx = self.0.begin_write()?;
+        let settings = tx.open_table(SETTINGS)?;
+        let Some(setting) = settings
+            .get(source)?
+            .map(|v| serde_json::from_str::<Setting>(v.value()))
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let Some(subscription) = setting.subscription else {
+            return Ok(None);
+        };
+        if !subscription.events.contains(&event.kind)
+            || setting.since.is_none_or(|since| event.occurred_at < since)
+            || event.expires_at.is_some_and(|expiry| expiry <= now)
+        {
+            return Ok(None);
+        }
+        let key = serde_json::to_string(&(
+            source,
+            event.kind,
+            &event.occurrence_id,
+            &subscription.destination_id,
+        ))?;
+        let mut occurrences = tx.open_table(OCCURRENCES)?;
+        if occurrences.get(key.as_str())?.is_some() {
+            return Ok(None);
+        }
+        let event_id = Uuid::new_v4();
+        let id = event_id.to_string();
+        let row = Delivery {
+            event_id,
+            source: source.into(),
+            destination_id: subscription.destination_id,
+            revision: setting.revision,
+            event,
+            state: DeliveryState::Queued,
+            outcome: None,
+            updated_at: now,
+        };
+        occurrences.insert(key.as_str(), id.as_str())?;
+        drop(occurrences);
+        drop(settings);
+        tx.open_table(EVENTS)?
+            .insert(id.as_str(), serde_json::to_string(&row)?.as_str())?;
+        tx.open_table(RECENT)?.insert(
+            (
+                source,
+                row.event.occurred_at.timestamp_micros(),
+                event_id.as_u128(),
+            ),
+            id.as_str(),
+        )?;
+        tx.open_table(QUEUED)?.insert(id.as_str(), ())?;
+        tx.commit()?;
+        Ok(Some(event_id))
+    }
+
+    pub fn recent(&self, source: &str) -> Result<Vec<Delivery>> {
+        let tx = self.0.begin_read()?;
+        let index = tx.open_table(RECENT)?;
+        let rows = tx.open_table(EVENTS)?;
+        let range = (source, i64::MIN, 0u128)..=(source, i64::MAX, u128::MAX);
+        index
+            .range(range)?
+            .rev()
+            .take(20)
+            .map(|entry| {
+                let (_, id) = entry?;
+                let row = rows
+                    .get(id.value())?
+                    .ok_or_else(|| eyre::eyre!("indexed notification missing"))?;
+                Ok(serde_json::from_str(row.value())?)
+            })
+            .collect()
+    }
+
+    pub fn queued(&self, limit: usize) -> Result<Vec<Uuid>> {
+        let tx = self.0.begin_read()?;
+        let table = tx.open_table(QUEUED)?;
+        table
+            .iter()?
+            .take(limit)
+            .map(|item| Ok(Uuid::parse_str(item?.0.value())?))
+            .collect()
+    }
+
+    pub fn get(&self, event_id: Uuid) -> Result<Option<Delivery>> {
+        let tx = self.0.begin_read()?;
+        let table = tx.open_table(EVENTS)?;
+        Ok(table
+            .get(event_id.to_string().as_str())?
+            .map(|v| serde_json::from_str(v.value()))
+            .transpose()?)
+    }
+
+    /// A subscription edit and a send claim serialize on this transaction.
+    /// A crash after the commit leaves no queued id for a retry.
+    pub fn claim(&self, event_id: Uuid, now: DateTime<Utc>) -> Result<Option<Delivery>> {
+        let id = event_id.to_string();
+        let tx = self.0.begin_write()?;
+        if tx.open_table(QUEUED)?.remove(id.as_str())?.is_none() {
+            return Ok(None);
+        }
+        let mut events = tx.open_table(EVENTS)?;
+        let mut row: Delivery = serde_json::from_str(
+            events
+                .get(id.as_str())?
+                .ok_or_else(|| eyre::eyre!("queued notification missing"))?
+                .value(),
+        )?;
+        let setting: Setting = serde_json::from_str(
+            tx.open_table(SETTINGS)?
+                .get(row.source.as_str())?
+                .ok_or_else(|| eyre::eyre!("notification setting missing"))?
+                .value(),
+        )?;
+        row.state = if row.revision != setting.revision {
+            DeliveryState::Revoked
+        } else if row.event.expires_at.is_some_and(|expiry| expiry <= now) {
+            DeliveryState::Expired
+        } else {
+            DeliveryState::Unconfirmed
+        };
+        row.updated_at = now;
+        events.insert(id.as_str(), serde_json::to_string(&row)?.as_str())?;
+        drop(events);
+        tx.commit()?;
+        Ok((row.state == DeliveryState::Unconfirmed).then_some(row))
+    }
+
+    pub fn finish(&self, event_id: Uuid, outcome: SendResult, now: DateTime<Utc>) -> Result<()> {
+        let id = event_id.to_string();
+        let tx = self.0.begin_write()?;
+        let mut events = tx.open_table(EVENTS)?;
+        let mut row: Delivery = serde_json::from_str(
+            events
+                .get(id.as_str())?
+                .ok_or_else(|| eyre::eyre!("notification missing"))?
+                .value(),
+        )?;
+        if row.state != DeliveryState::Unconfirmed || row.outcome.is_some() {
+            eyre::ensure!(
+                row.outcome == Some(outcome),
+                "notification was not claimed or already has another outcome"
+            );
+            return Ok(());
+        }
+        row.state = match outcome {
+            SendResult::Confirmed => DeliveryState::Delivered,
+            SendResult::ProviderRefused | SendResult::Disconnected => DeliveryState::Failed,
+            SendResult::Unconfirmed => DeliveryState::Unconfirmed,
+        };
+        row.outcome = Some(outcome);
+        row.updated_at = now;
+        events.insert(id.as_str(), serde_json::to_string(&row)?.as_str())?;
+        drop(events);
+        tx.commit()?;
+        Ok(())
+    }
+}
