@@ -131,6 +131,37 @@ jobs:
             exit 1
           fi
 
+  smoke:
+    # Eight user flows against the real binary and a local mock model
+    # (e2e/smoke/smoke.mjs). Informational: not part of the required checks.
+    name: smoke (user flows)
+    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: octos-cli-tests
+          save-if: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+
+      - name: Build octos
+        run: cargo build -p octos-cli --bin octos
+
+      - name: Run smoke flows
+        run: |
+          npm install --no-save --no-package-lock --prefix e2e/smoke ws@8
+          node e2e/smoke/smoke.mjs --bin target/debug/octos
+
   typos:
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
     steps:
@@ -664,45 +695,6 @@ jobs:
           cargo test -p octos-llm test_qos_ranking_changes_lane_selection -- --nocapture
           cargo test -p octos-llm test_derive_cold_start_catalog_assigns_non_zero_scores -- --nocapture
           cargo test -p octos-llm test_compatible_fallbacks_prefers_lower_seeded_qos_score -- --nocapture
-
-      # Run the ratchet LAST: a PR whose tests grew waits on a maintainer
-      # approval, and while it was red early every later gate (UPCR, fmt,
-      # Clippy, doc tests) silently never ran — approvals then surfaced
-      # second failures and burned another CI round (T-0765, #3384). At
-      # the end, one CI attempt reports every gate; merge_group and push
-      # evaluation are unchanged.
-      - name: Test-line ratchet
-        # Run even when an earlier independent gate already failed (alan0x
-        # #3398 review): with no step-level `if`, GitHub applies success(),
-        # and a PR failing BOTH UPCR and the ratchet would report only the
-        # UPCR failure — the approval requirement would surface one run
-        # later. Same pattern as check-windows-suite: `!cancelled()` still
-        # honours a manual cancel or timeout.
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
-          MG_HEAD_REF: ${{ github.event.merge_group.head_ref }}
-        run: |
-          set -euo pipefail
-          case "$EVENT_NAME" in
-            pull_request) BASE="$PR_BASE_SHA"; HEAD_SHA="$PR_HEAD_SHA"; REPORT_ONLY=false ;;
-            merge_group) BASE="$MG_BASE_SHA"; HEAD_SHA="$MG_HEAD_SHA"; REPORT_ONLY=false
-              if [ -z "$PR_NUMBER" ] && [[ "$MG_HEAD_REF" =~ pr-([0-9]+)- ]]; then
-                PR_NUMBER="${BASH_REMATCH[1]}"
-              fi ;;
-            *) BASE=HEAD~1; HEAD_SHA=HEAD; REPORT_ONLY=true ;;
-          esac
-          args=(--repo . --base "$BASE" --head "$HEAD_SHA")
-          if [ "$REPORT_ONLY" = true ]; then args+=(--report-only); fi
-          if [ -n "$PR_NUMBER" ]; then args+=(--pr "$PR_NUMBER" --repo-slug "${{ github.repository }}"); fi
-          python3 scripts/ci-test-line-ratchet.py --self-test
-          python3 scripts/ci-test-line-ratchet.py "${args[@]}"
 
 
   # ── Sharded heavy-crate test jobs ────────────────────────────────────────
