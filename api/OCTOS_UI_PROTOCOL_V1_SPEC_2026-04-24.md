@@ -961,6 +961,28 @@ Runtime, auth, profile, and onboarding inspection (server-handled
 - `mcp/chat/set_access`, `mcp/chat/forget_tool` (negotiated `mcp.chat_consent.v1` and `approval.typed.v1`)
 - `mcp/oauth/start`, `mcp/oauth/complete`, `mcp/oauth/cancel`, `mcp/oauth/revoke`
   (gate `mcp.oauth.v1`, UPCR-2026-062)
+- `onboarding/local_models` (accepted UPCR-2026-R86FDE405) takes `{}`.
+  An unscoped, authenticated administrator WebSocket on a local solo server with
+  profile and user stores can call it before or after creating a profile.
+  Profile-routed, ingress and host-managed connections and stdio omit the method.
+  The same authorization applies at dispatch, before opening a socket.
+  The result is `{services: [{service, status, models: [{id, vision, tools}]}]}`.
+  Each of `ollama` and `lm_studio` independently returns `available` (possibly
+  empty), `unreachable`, `authentication_required` or `invalid_response`.
+  Failed rows have no models. An undeclared capability is null.
+  Core uses numeric loopback only, bypasses proxies, refuses redirects and does
+  not load a model or read or write profile configuration. Ollama uses
+  `11434/api/tags` and, when needed, `11434/api/show` for local completion models.
+  LM Studio uses `1234/api/v1/models` for chat model metadata. Its REST list
+  also includes linked devices, so Core verifies local model keys using the SDK
+  `listDownloadedModels` call on `1234/system`. Only an explicit null
+  `deviceIdentifier` identifies a local download. Keys shared with a linked
+  device are omitted. A failed verification returns a service failure.
+  Limits are 2 seconds per HTTP request or SDK exchange, 8 seconds per service,
+  1 MiB per HTTP body or SDK message and 64 entries per inventory. An oversized
+  inventory is invalid. Neither service returns private paths or raw metadata.
+  [LM Studio REST list](https://lmstudio.ai/docs/developer/rest/list) ·
+  [SDK model provenance](https://github.com/lmstudio-ai/lmstudio-js/blob/main/packages/lms-shared-types/src/ModelInfoBase.ts)
 - `onboarding/workspace_probe` (gate `onboarding.workspace_probe.v1`,
   local-solo only; #1057)
 - `onboarding/workspace_list`, `onboarding/workspace_create` (gate
