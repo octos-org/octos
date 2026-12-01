@@ -1,6 +1,6 @@
 # UPCR-2026-R0181EB25 — Find a session by text in its conversation
 
-Status: proposed
+Status: implemented as the optional raw AppUI method `session/history/search`
 
 ## User need
 

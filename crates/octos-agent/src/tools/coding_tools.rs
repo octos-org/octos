@@ -38,6 +38,12 @@ const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_EXEC_YIELD_MS: u64 = 1_000;
 const MAX_CAPTURE_BYTES: usize = 50_000;
 
+pub(crate) fn exec_timeout_secs(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
+        .clamp(1, MAX_EXEC_TIMEOUT_SECS)
+}
+
 static EXEC_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 static EXEC_SESSIONS: std::sync::OnceLock<Arc<Mutex<HashMap<String, ExecSession>>>> =
     std::sync::OnceLock::new();
@@ -428,10 +434,7 @@ impl ExecCommandTool {
         cwd: PathBuf,
         input: ExecCommandInput,
     ) -> Result<ToolResult> {
-        let timeout_secs = input
-            .timeout_secs
-            .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
-            .clamp(1, MAX_EXEC_TIMEOUT_SECS);
+        let timeout_secs = exec_timeout_secs(input.timeout_secs);
         // #28d — deny knob on the CODING bash path: same heuristic judge
         // and escape hatch as ShellTool (single shared implementation in
         // `super::shell`), loaded at construction. A refusal happens BEFORE
@@ -617,10 +620,7 @@ impl ExecCommandTool {
         let output = CommandOutput::new(&self.base_dir)?;
         let exit_code = Arc::new(Mutex::new(None));
         let status = exit_code.clone();
-        let seconds = input
-            .timeout_secs
-            .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
-            .clamp(1, MAX_EXEC_TIMEOUT_SECS);
+        let seconds = exec_timeout_secs(input.timeout_secs);
         let mut cmd = self.sandbox.wrap_command(&command, &cwd);
         sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
         super::shell::apply_continuation_owner_env(&mut cmd, &ToolContext::zero());

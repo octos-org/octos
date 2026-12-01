@@ -1270,6 +1270,12 @@ impl Agent {
                 // arguments is still the same terminal operation and must
                 // not execute again.
                 let mut terminal_tools_for_turn = HashSet::new();
+                let mut tool_failures = self.interactive_failure_budget.then(|| {
+                    super::tool_failures::ToolFailures::new(
+                        retry_state.limits.tool_execution,
+                        self.config.default_interactive_tool_timeout_secs,
+                    )
+                });
                 let mut turn_ledger = self.new_turn_ledger();
                 // #1691 (codex gap G6): fire the in-band budget reminder once,
                 // when the run first crosses ~80% of its iteration cap.
@@ -2055,6 +2061,18 @@ impl Agent {
                             // pre-execution stops belong to legacy periodic mode.
                             for raw_call in &response.tool_calls {
                                 let tc = self.effective_tool_call(raw_call);
+                                if let Some(reason) = tool_failures.as_ref()
+                                    .and_then(|guard| guard.before_command(&tc))
+                                {
+                                    return Err(attach_evidence_progress(
+                                        eyre::eyre!(reason),
+                                        &turn,
+                                        &turn_output_log,
+                                        &files_modified,
+                                        &files_to_send,
+                                        &tool_structured_metadata,
+                                    ));
+                                }
                                 if terminal_tools_for_turn.contains(&tc.name) {
                                     self.emit_cost_update(&turn, &response, attributed_cost);
                                     warn!(
@@ -2335,6 +2353,7 @@ impl Agent {
                             // duplicate) — and the content-fallback in the
                             // gate also keys on the original id, so it
                             // misses too. See doc on `handle_tool_use`.
+                            let log_start = turn_output_log.messages.len();
                             let mut iter_pending_approval: Option<
                                 crate::approval::PendingApprovalDraft,
                             > = None;
@@ -2433,6 +2452,22 @@ impl Agent {
                                 });
                             }
 
+                            if let Some(guard) = &mut tool_failures
+                                && let Some(reason) = guard.observe(
+                                    &sanitized_response.tool_calls,
+                                    &iter_tool_success,
+                                    &turn_output_log.messages[log_start..],
+                                )
+                            {
+                                return Err(attach_evidence_progress(
+                                    eyre::eyre!(reason),
+                                    &turn,
+                                    &turn_output_log,
+                                    &files_modified,
+                                    &files_to_send,
+                                    &tool_structured_metadata,
+                                ));
+                            }
                             if let Err(e) = self
                                 .maybe_run_verifier_after_tool_batch(
                                     &mut messages,
@@ -3953,7 +3988,7 @@ impl Agent {
 /// `spawn_only_message`) and for every regular successful tool body, so the
 /// detector never produces a false positive that suppresses the ack for a
 /// genuinely-started background task.
-fn is_error_tool_message(content: &str) -> bool {
+pub(super) fn is_error_tool_message(content: &str) -> bool {
     let trimmed = content.trim_start();
     if trimmed.is_empty() {
         return false;

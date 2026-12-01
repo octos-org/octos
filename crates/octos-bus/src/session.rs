@@ -160,6 +160,9 @@ fn rewrite_tmp_path(target: &Path) -> PathBuf {
     target.with_extension(format!("jsonl.{pid}-{seq}.tmp"))
 }
 
+#[path = "session_search.rs"]
+pub mod search;
+
 #[path = "session_tail.rs"]
 mod tail;
 
@@ -3036,172 +3039,14 @@ impl SessionManager {
 
         let key_clone = key.clone();
         tokio::task::spawn_blocking(move || {
-            // Parse a session file into its meta + an un-applied timeline
-            // (messages interleaved with rollback markers). The rollback drop
-            // is DEFERRED — the flat + per-user merge below applies markers
-            // against the COMBINED transcript, so a marker co-located with one
-            // layout still trims turns that live in the other (codex P1: a
-            // mixed flat/per-user layout must not resurrect rolled-back turns).
-            fn parse_session_file(
-                path: &Path,
-                key: &SessionKey,
-                budget: u64,
-            ) -> Option<SessionWindow> {
-                load_session_window(path, key, budget)
-            }
-
-            // Fold a single file's timeline into a `Session` (per-user only or
-            // legacy flat only — the marker application is unambiguous).
-            fn session_from(window: SessionWindow, key: &SessionKey) -> Session {
-                let SessionWindow {
-                    meta,
-                    timeline,
-                    base_seq,
-                    sealed_segments,
-                    loaded_sealed,
-                } = window;
-                Session {
-                    key: key.clone(),
-                    parent_key: meta.parent_key.map(SessionKey),
-                    topic: meta.topic,
-                    summary: meta.summary,
-                    title: meta.title,
-                    title_manual: meta.title_manual,
-                    child_contracts: meta.child_contracts,
-                    work_mode: meta.work_mode,
-                    messages: fold_session_timeline(timeline),
-                    base_seq,
-                    sealed_segments,
-                    loaded_sealed,
-                    created_at: meta.created_at,
-                    updated_at: meta.updated_at,
-                }
-            }
-
             let flat = session_file_present(&flat_path)
-                .then(|| parse_session_file(&flat_path, &key_clone, budget))
+                .then(|| load_session_window(&flat_path, &key_clone, budget))
                 .flatten();
             let per_user = session_file_present(&per_user_path)
-                .then(|| parse_session_file(&per_user_path, &key_clone, budget))
+                .then(|| load_session_window(&per_user_path, &key_clone, budget))
                 .flatten();
 
-            let merged = match (flat, per_user) {
-                (Some(flat), Some(per_user)) => {
-                    // Segments only ever accrue on the layout being written
-                    // to, so the window bookkeeping comes from whichever side
-                    // has them (the canonical per-user file wins a tie).
-                    let (base_seq, sealed_segments, loaded_sealed) =
-                        if per_user.sealed_segments > 0 || flat.sealed_segments == 0 {
-                            (
-                                per_user.base_seq,
-                                per_user.sealed_segments,
-                                per_user.loaded_sealed,
-                            )
-                        } else {
-                            (flat.base_seq, flat.sealed_segments, flat.loaded_sealed)
-                        };
-                    let (flat_meta, flat_timeline) = (flat.meta, flat.timeline);
-                    let (per_user_meta, per_user_timeline) = (per_user.meta, per_user.timeline);
-                    // Merge the two timelines: dedup messages by fingerprint (a
-                    // message migrated into both layouts appears once), keep
-                    // EVERY rollback marker, then order by timestamp so each
-                    // marker lands after the messages it should trim
-                    // (message-before-marker on an exact tie). Folding the
-                    // combined, ordered timeline applies the drop across BOTH
-                    // files — the fix for the mixed-layout resurrection.
-                    let mut items: Vec<SessionTimelineItem> = Vec::with_capacity(
-                        flat_timeline.len().saturating_add(per_user_timeline.len()),
-                    );
-                    let mut seen: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-
-                    for item in flat_timeline.into_iter().chain(per_user_timeline) {
-                        match item {
-                            SessionTimelineItem::Rollback { .. } => items.push(item),
-                            SessionTimelineItem::Message(message) => {
-                                // The dedup fingerprint must be synthesis-INDEPENDENT: a
-                                // legacy flat row (no persisted `thread_id`) and its
-                                // migrated per-user copy (a `thread_id` synthesized +
-                                // persisted by an earlier migration, possibly a
-                                // migration-added `client_message_id`) are the SAME
-                                // logical message. `thread_id` is only synthesized later
-                                // in `fold_session_timeline`, and neither field is content
-                                // identity, so normalize both to `None` before
-                                // fingerprinting — else the two copies fingerprint
-                                // differently, both survive, and a partial-migration
-                                // (stale flat + per-user) session doubles on reload.
-                                let mut ident = (*message).clone();
-                                ident.thread_id = None;
-                                ident.client_message_id = None;
-                                let Ok(fingerprint) = serde_json::to_string(&ident) else {
-                                    continue;
-                                };
-                                // On a cross-layout dup, keep the RICHER copy: the
-                                // migrated per-user row carries the canonical
-                                // thread_id/client_message_id the legacy flat row lacks,
-                                // so hydrate/thread projections resolve the real IDs on
-                                // reload rather than the flat row's missing/synthesized
-                                // ones (flat is processed first, so without this the
-                                // stale row would win).
-                                let richness = message.thread_id.is_some() as u8
-                                    + message.client_message_id.is_some() as u8;
-                                match seen.get(&fingerprint).copied() {
-                                    None => {
-                                        seen.insert(fingerprint, items.len());
-                                        items.push(SessionTimelineItem::Message(message));
-                                    }
-                                    Some(idx) => {
-                                        let kept = match &items[idx] {
-                                            SessionTimelineItem::Message(existing) => {
-                                                existing.thread_id.is_some() as u8
-                                                    + existing.client_message_id.is_some() as u8
-                                            }
-                                            SessionTimelineItem::Rollback { .. } => u8::MAX,
-                                        };
-                                        if richness > kept {
-                                            items[idx] = SessionTimelineItem::Message(message);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Stable sort: preserves flat-before-per-user order for
-                    // messages sharing a timestamp (matches the prior merge's
-                    // `sort_by_key(|m| m.timestamp)` stability).
-                    items.sort_by_key(|item| match item {
-                        SessionTimelineItem::Message(message) => (message.timestamp, 0u8),
-                        SessionTimelineItem::Rollback { at, .. } => (*at, 1u8),
-                    });
-                    let messages = fold_session_timeline(items);
-
-                    Session {
-                        key: key_clone.clone(),
-                        parent_key: per_user_meta
-                            .parent_key
-                            .or(flat_meta.parent_key)
-                            .map(SessionKey),
-                        topic: per_user_meta.topic.or(flat_meta.topic),
-                        summary: per_user_meta.summary.or(flat_meta.summary),
-                        title: per_user_meta.title.or(flat_meta.title),
-                        title_manual: per_user_meta.title_manual || flat_meta.title_manual,
-                        child_contracts: merge_child_contracts(
-                            flat_meta.child_contracts,
-                            per_user_meta.child_contracts,
-                        ),
-                        work_mode: per_user_meta.work_mode.or(flat_meta.work_mode),
-                        messages,
-                        base_seq,
-                        sealed_segments,
-                        loaded_sealed,
-                        created_at: flat_meta.created_at.min(per_user_meta.created_at),
-                        updated_at: flat_meta.updated_at.max(per_user_meta.updated_at),
-                    }
-                }
-                (Some(window), None) | (None, Some(window)) => session_from(window, &key_clone),
-                (None, None) => return None,
-            };
-
+            let merged = Self::merge_session_windows(&key_clone, flat, per_user)?;
             debug!(
                 key = %key_clone,
                 messages = merged.messages.len(),
@@ -3215,6 +3060,157 @@ impl SessionManager {
         .await
         .ok()
         .flatten()
+    }
+
+    // Reopen and read-only search fold the same cross-layout rollback timeline.
+    fn merge_session_windows(
+        key: &SessionKey,
+        flat: Option<SessionWindow>,
+        per_user: Option<SessionWindow>,
+    ) -> Option<Session> {
+        // Fold a single file's timeline into a `Session` (per-user only or
+        // legacy flat only — the marker application is unambiguous).
+        fn session_from(window: SessionWindow, key: &SessionKey) -> Session {
+            let SessionWindow {
+                meta,
+                timeline,
+                base_seq,
+                sealed_segments,
+                loaded_sealed,
+            } = window;
+            Session {
+                key: key.clone(),
+                parent_key: meta.parent_key.map(SessionKey),
+                topic: meta.topic,
+                summary: meta.summary,
+                title: meta.title,
+                title_manual: meta.title_manual,
+                child_contracts: meta.child_contracts,
+                work_mode: meta.work_mode,
+                messages: fold_session_timeline(timeline),
+                base_seq,
+                sealed_segments,
+                loaded_sealed,
+                created_at: meta.created_at,
+                updated_at: meta.updated_at,
+            }
+        }
+
+        Some(match (flat, per_user) {
+            (Some(flat), Some(per_user)) => {
+                // Segments only ever accrue on the layout being written
+                // to, so the window bookkeeping comes from whichever side
+                // has them (the canonical per-user file wins a tie).
+                let (base_seq, sealed_segments, loaded_sealed) =
+                    if per_user.sealed_segments > 0 || flat.sealed_segments == 0 {
+                        (
+                            per_user.base_seq,
+                            per_user.sealed_segments,
+                            per_user.loaded_sealed,
+                        )
+                    } else {
+                        (flat.base_seq, flat.sealed_segments, flat.loaded_sealed)
+                    };
+                let (flat_meta, flat_timeline) = (flat.meta, flat.timeline);
+                let (per_user_meta, per_user_timeline) = (per_user.meta, per_user.timeline);
+                // Merge the two timelines: dedup messages by fingerprint (a
+                // message migrated into both layouts appears once), keep
+                // EVERY rollback marker, then order by timestamp so each
+                // marker lands after the messages it should trim
+                // (message-before-marker on an exact tie). Folding the
+                // combined, ordered timeline applies the drop across BOTH
+                // files — the fix for the mixed-layout resurrection.
+                let mut items: Vec<SessionTimelineItem> =
+                    Vec::with_capacity(flat_timeline.len().saturating_add(per_user_timeline.len()));
+                let mut seen: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+
+                for item in flat_timeline.into_iter().chain(per_user_timeline) {
+                    match item {
+                        SessionTimelineItem::Rollback { .. } => items.push(item),
+                        SessionTimelineItem::Message(message) => {
+                            // The dedup fingerprint must be synthesis-INDEPENDENT: a
+                            // legacy flat row (no persisted `thread_id`) and its
+                            // migrated per-user copy (a `thread_id` synthesized +
+                            // persisted by an earlier migration, possibly a
+                            // migration-added `client_message_id`) are the SAME
+                            // logical message. `thread_id` is only synthesized later
+                            // in `fold_session_timeline`, and neither field is content
+                            // identity, so normalize both to `None` before
+                            // fingerprinting — else the two copies fingerprint
+                            // differently, both survive, and a partial-migration
+                            // (stale flat + per-user) session doubles on reload.
+                            let mut ident = (*message).clone();
+                            ident.thread_id = None;
+                            ident.client_message_id = None;
+                            let Ok(fingerprint) = serde_json::to_string(&ident) else {
+                                continue;
+                            };
+                            // On a cross-layout dup, keep the RICHER copy: the
+                            // migrated per-user row carries the canonical
+                            // thread_id/client_message_id the legacy flat row lacks,
+                            // so hydrate/thread projections resolve the real IDs on
+                            // reload rather than the flat row's missing/synthesized
+                            // ones (flat is processed first, so without this the
+                            // stale row would win).
+                            let richness = message.thread_id.is_some() as u8
+                                + message.client_message_id.is_some() as u8;
+                            match seen.get(&fingerprint).copied() {
+                                None => {
+                                    seen.insert(fingerprint, items.len());
+                                    items.push(SessionTimelineItem::Message(message));
+                                }
+                                Some(idx) => {
+                                    let kept = match &items[idx] {
+                                        SessionTimelineItem::Message(existing) => {
+                                            existing.thread_id.is_some() as u8
+                                                + existing.client_message_id.is_some() as u8
+                                        }
+                                        SessionTimelineItem::Rollback { .. } => u8::MAX,
+                                    };
+                                    if richness > kept {
+                                        items[idx] = SessionTimelineItem::Message(message);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Stable sort: preserves flat-before-per-user order for
+                // messages sharing a timestamp (matches the prior merge's
+                // `sort_by_key(|m| m.timestamp)` stability).
+                items.sort_by_key(|item| match item {
+                    SessionTimelineItem::Message(message) => (message.timestamp, 0u8),
+                    SessionTimelineItem::Rollback { at, .. } => (*at, 1u8),
+                });
+                let messages = fold_session_timeline(items);
+
+                Session {
+                    key: key.clone(),
+                    parent_key: per_user_meta
+                        .parent_key
+                        .or(flat_meta.parent_key)
+                        .map(SessionKey),
+                    topic: per_user_meta.topic.or(flat_meta.topic),
+                    summary: per_user_meta.summary.or(flat_meta.summary),
+                    title: per_user_meta.title.or(flat_meta.title),
+                    title_manual: per_user_meta.title_manual || flat_meta.title_manual,
+                    child_contracts: merge_child_contracts(
+                        flat_meta.child_contracts,
+                        per_user_meta.child_contracts,
+                    ),
+                    work_mode: per_user_meta.work_mode.or(flat_meta.work_mode),
+                    messages,
+                    base_seq,
+                    sealed_segments,
+                    loaded_sealed,
+                    created_at: flat_meta.created_at.min(per_user_meta.created_at),
+                    updated_at: flat_meta.updated_at.max(per_user_meta.updated_at),
+                }
+            }
+            (Some(window), None) | (None, Some(window)) => session_from(window, key),
+            (None, None) => return None,
+        })
     }
 
     /// Append a message to the active JSONL file, sealing it into a segment
