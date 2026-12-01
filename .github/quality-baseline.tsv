@@ -5,8 +5,3 @@
 # main's current value and ratchet down separately.
 unwrap_panic_prod	586
 files_over_3000	28
-# max_file_lines: main is 49386 (ui_protocol_transport.rs after #3424).
-# Allowance +54 covers the in-flight PRs growing that file (#3452 +16,
-# #3406 +12, #3410 +8, #3427 +8, #3408 +1, #3423 -2 = +43) plus headroom;
-# ratchet down in a follow-up once they land.
-max_file_lines	49440

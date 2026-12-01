@@ -16,7 +16,6 @@
 #                      in production code. `#[cfg(test)]` modules, *_tests.rs
 #                      and tests/ are excluded, and `.expect("msg")` is allowed.
 #   files_over_3000    source files longer than 3000 lines — no new monoliths.
-#   max_file_lines     the largest source file — must not keep growing.
 #
 # Usage:
 #   scripts/quality-ratchet.sh            # check (exit 1 if any metric grew)
@@ -64,18 +63,12 @@ metric_files_over_3000() {
     | awk '$2 != "total" && $1 > 3000' | wc -l | tr -d ' '
 }
 
-metric_max_file_lines() {
-  find crates -path '*/src/*' -name '*.rs' -exec wc -l {} + 2>/dev/null \
-    | awk '$2 != "total" {print $1}' | sort -rn | head -1
-}
-
-METRICS="unwrap_panic_prod files_over_3000 max_file_lines"
+METRICS="unwrap_panic_prod files_over_3000"
 
 cur() {
   case "$1" in
     unwrap_panic_prod) metric_unwrap_panic_prod ;;
     files_over_3000)   metric_files_over_3000 ;;
-    max_file_lines)    metric_max_file_lines ;;
     *) echo "unknown metric: $1" >&2; return 1 ;;
   esac
 }

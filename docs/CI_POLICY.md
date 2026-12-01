@@ -43,17 +43,16 @@ match `<type>/<description>` (lower-case). Valid types: `feat`, `feature`,
 
 ### 2. Quality debt may not grow — the ratchet
 
-`scripts/quality-ratchet.sh` measures three metrics and fails if any of them
+`scripts/quality-ratchet.sh` measures two metrics and fails if any of them
 gets **worse** than `.github/quality-baseline.tsv`:
 
 | metric | meaning |
 | --- | --- |
 | `unwrap_panic_prod` | `unwrap()` / `panic!()` / `unreachable!()` / `todo!()` / `unimplemented!()` in production code (test modules and `*_tests.rs` excluded; `.expect("msg")` allowed) |
 | `files_over_3000` | source files longer than 3000 lines |
-| `max_file_lines` | the largest source file |
 
 **Why a ratchet and not a hard limit.** The repo currently has 586 production
-`unwrap/panic` calls, 53 files over 3000 lines, and a 50 509-line file. Any
+`unwrap/panic` calls and 53 files over 3000 lines. Any
 absolute threshold would fail on `main` itself and be disabled within a day. A
 ratchet lets existing debt stand while making new debt visible and blocking.
 
@@ -62,7 +61,6 @@ Baseline at adoption:
 ```
 unwrap_panic_prod  586
 files_over_3000     53
-max_file_lines   50509
 ```
 
 If a change legitimately increases a metric, run
