@@ -48,10 +48,10 @@ pub struct ModelHints {
     #[serde(default)]
     pub lacks_video: bool,
 
-    /// Keep the latest complete image group through subsequent text tool calls.
-    /// Enabled by default; false explicitly selects current-batch-only images.
-    /// See tool_media::retained_images. Pixels are never resized by this
-    /// policy; video keeps its current-batch-only behavior.
+    /// Keep images from earlier tool batches in later requests, each on the row
+    /// that first showed it (see tool_media). Enabled by default; false
+    /// explicitly selects current-batch-only images. Pixels are never resized
+    /// by this policy; video keeps its current-batch-only behavior.
     #[serde(default = "default_true")]
     pub retain_tool_images: bool,
 
