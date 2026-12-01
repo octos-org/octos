@@ -14,5 +14,6 @@ pub mod approvals_audit;
 pub mod login_allowlist;
 pub mod setup_state_store;
 pub mod smtp_secret_store;
+pub mod snapshot_shares;
 pub mod usage_ledger;
 pub mod user_store;
