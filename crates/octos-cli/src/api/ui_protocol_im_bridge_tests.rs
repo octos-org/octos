@@ -3,8 +3,10 @@
 use super::super::external_turns::tests::{Fixture, ScriptedLlm, restart, scripted, serve, unique};
 use super::super::tests::test_support::*;
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const BOT: i64 = 900;
+const SECOND_CHAT: i64 = ME + 1;
 /// A person, and their direct chat with the bot (Telegram gives both one id).
 pub(crate) const ME: i64 = 4242;
 pub(crate) const SOMEONE: i64 = 5151;
@@ -16,7 +18,12 @@ const STOP_TOO_LATE: &str = "Nothing sent before this /stop is running.";
 #[derive(Default)]
 pub(crate) struct FakeChannel {
     sent: StdMutex<Vec<(i64, String, Option<i64>)>>,
-    fail: std::sync::atomic::AtomicBool,
+    fail: AtomicBool,
+    lose_ack: AtomicBool,
+    /// Callback data for each keyboard in delivery order.
+    buttoned: StdMutex<Vec<Vec<String>>>,
+    /// Each callback ACK: whether it was an alert.
+    pub(crate) acked: StdMutex<Vec<bool>>,
 }
 
 #[async_trait::async_trait]
@@ -28,13 +35,41 @@ impl ImChannel for FakeChannel {
         }
     }
     async fn send(&self, chat: i64, text: &str, reply_to: Option<i64>) -> eyre::Result<()> {
-        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.fail.load(Ordering::SeqCst) {
             eyre::bail!("the platform did not answer");
         }
         self.sent
             .lock()
             .unwrap()
             .push((chat, text.into(), reply_to));
+        Ok(())
+    }
+
+    fn buttons(&self) -> bool {
+        true
+    }
+
+    async fn send_buttons(
+        &self,
+        _chat: i64,
+        _text: &str,
+        _reply_to: Option<i64>,
+        buttons: &[(String, String)],
+    ) -> eyre::Result<Option<i64>> {
+        let data = buttons.iter().map(|(_, data)| data.clone()).collect();
+        let mut sent = self.buttoned.lock().unwrap();
+        sent.push(data);
+        Ok(Some(sent.len() as i64))
+    }
+
+    async fn edit(&self, chat: i64, _message_id: i64, text: &str) -> eyre::Result<()> {
+        self.sent.lock().unwrap().push((chat, text.into(), None));
+        Ok(())
+    }
+
+    async fn answer_callback(&self, _id: &str, _text: &str, alert: bool) -> eyre::Result<()> {
+        self.acked.lock().unwrap().push(alert);
+        eyre::ensure!(!self.lose_ack.swap(false, Ordering::SeqCst), "ACK lost");
         Ok(())
     }
 }
@@ -58,6 +93,15 @@ pub(crate) fn message(id: i64, text: &str) -> ImMessage {
     }
 }
 
+/// A served chat and its scripted model, on a temp profile.
+async fn setup(key: &str) -> (tempfile::TempDir, Arc<ScriptedLlm>, Fixture, BoundChat) {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = scripted();
+    let fx = serve(dir.path(), llm.clone()).await;
+    let chat = fx.chat(&unique(key)).await;
+    (dir, llm, fx, chat)
+}
+
 fn binding(chat: i64, sender: i64, target: &BoundChat) -> ImBinding {
     ImBinding {
         channel: FakeChannel::default().id(),
@@ -67,18 +111,16 @@ fn binding(chat: i64, sender: i64, target: &BoundChat) -> ImBinding {
     }
 }
 
-/// A bridge on `fx` with my chat bound to `target`.
-fn bridge(fx: &Fixture, target: &BoundChat) -> (Arc<ServeImBridge>, Arc<FakeChannel>) {
+fn bridge(fx: &Fixture, chats: &[&BoundChat]) -> (Arc<ServeImBridge>, Arc<FakeChannel>) {
     let channel = Arc::new(FakeChannel::default());
     let turns = ExternalTurns::new(fx.state.clone(), fx.ledger.clone(), fx.contracts.clone());
-    let bridge = ServeImBridge::new(
-        turns,
-        channel.clone(),
-        vec![ME],
-        vec![binding(ME, ME, target)],
-        TTL,
-    );
-    (bridge.unwrap(), channel)
+    let bindings = [ME, SECOND_CHAT]
+        .into_iter()
+        .zip(chats)
+        .map(|(id, chat)| binding(id, ME, chat))
+        .collect();
+    let bridge = ServeImBridge::new(turns, channel.clone(), vec![ME], bindings, TTL).unwrap();
+    (bridge, channel)
 }
 
 async fn delivered(handled: Handled) -> Delivery {
@@ -94,11 +136,8 @@ fn prompts(llm: &ScriptedLlm) -> Vec<String> {
 
 #[tokio::test]
 async fn a_bound_message_runs_once_and_its_result_goes_back_to_its_chat() {
-    let dir = tempfile::tempdir().unwrap();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let chat = fx.chat(&unique("im")).await;
-    let (bridge, channel) = bridge(&fx, &chat);
+    let (_dir, llm, fx, chat) = setup("im").await;
+    let (bridge, channel) = bridge(&fx, &[&chat]);
 
     assert_eq!(
         delivered(bridge.handle(message(1, "hello")).await).await,
@@ -154,10 +193,7 @@ async fn a_bound_message_runs_once_and_its_result_goes_back_to_its_chat() {
 
 #[tokio::test]
 async fn the_bridge_refuses_in_the_chat_what_it_cannot_tie_to_its_one_person() {
-    let dir = tempfile::tempdir().unwrap();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let chat = fx.chat(&unique("im")).await;
+    let (_dir, llm, fx, chat) = setup("im").await;
     let second = fx.chat(&unique("im-2")).await;
     let turns = || ExternalTurns::new(fx.state.clone(), fx.ledger.clone(), fx.contracts.clone());
     let elsewhere = ImBinding {
@@ -200,80 +236,31 @@ async fn the_bridge_refuses_in_the_chat_what_it_cannot_tie_to_its_one_person() {
         );
     }
 
-    let (bridge, channel) = bridge(&fx, &chat);
-    let refusals = [
+    let (bridge, channel) = bridge(&fx, &[&chat]);
+    type Change = fn(&mut ImMessage);
+    let refusals: &[(Change, Refusal)] = &[
+        (|m| m.chat = SOMEONE, Refusal::UnknownChat),
+        (|m| m.direct = false, Refusal::NotDirect),
         (
-            ImMessage {
-                chat: SOMEONE,
-                ..message(1, "hi")
-            },
-            Refusal::UnknownChat,
-        ),
-        (
-            ImMessage {
-                direct: false,
-                ..message(2, "hi")
-            },
-            Refusal::NotDirect,
-        ),
-        (
-            ImMessage {
-                sender: ImSender::Person(SOMEONE),
-                ..message(3, "hi")
-            },
+            |m| m.sender = ImSender::Person(SOMEONE),
             Refusal::NotAllowed,
         ),
-        (
-            ImMessage {
-                sender: ImSender::Bot(ME),
-                ..message(4, "hi")
-            },
-            Refusal::NotAllowed,
-        ),
-        (
-            ImMessage {
-                sender: ImSender::Chat(ME),
-                ..message(5, "hi")
-            },
-            Refusal::NotAllowed,
-        ),
-        // A button press: no message id, and none made up.
-        (
-            ImMessage {
-                message_id: None,
-                ..message(6, "hi")
-            },
-            Refusal::NoMessageId,
-        ),
-        (
-            ImMessage {
-                sent_at: None,
-                ..message(7, "hi")
-            },
-            Refusal::NoPlatformTime,
-        ),
-        (
-            ImMessage {
-                sent_at: Some(Utc::now() - TTL * 2),
-                ..message(8, "hi")
-            },
-            Refusal::Stale,
-        ),
-        (
-            ImMessage {
-                attachments: 1,
-                ..message(9, "hi")
-            },
-            Refusal::Attachment,
-        ),
-        (message(10, "  "), Refusal::Empty),
-        (message(11, "/shell ls"), Refusal::UnknownCommand),
+        (|m| m.sender = ImSender::Bot(ME), Refusal::NotAllowed),
+        (|m| m.sender = ImSender::Chat(ME), Refusal::NotAllowed),
+        (|m| m.message_id = None, Refusal::NoMessageId),
+        (|m| m.sent_at = None, Refusal::NoPlatformTime),
+        (|m| m.sent_at = Some(Utc::now() - TTL * 2), Refusal::Stale),
+        (|m| m.attachments = 1, Refusal::Attachment),
+        (|m| m.text = "  ".into(), Refusal::Empty),
+        (|m| m.text = "/shell ls".into(), Refusal::UnknownCommand),
     ];
     let mut replies = Vec::new();
-    for (message, refusal) in refusals {
+    for (index, (change, refusal)) in refusals.iter().enumerate() {
+        let mut message = message(index as i64 + 1, "hi");
+        change(&mut message);
         let chat = message.chat;
         match bridge.handle(message).await {
-            Handled::Refused(got) => assert_eq!(got, refusal),
+            Handled::Refused(got) => assert_eq!(&got, refusal),
             other => panic!("{refusal:?} not refused: {other:?}"),
         }
         replies.push(chat);
@@ -289,14 +276,20 @@ async fn the_bridge_refuses_in_the_chat_what_it_cannot_tie_to_its_one_person() {
 
 #[tokio::test]
 async fn a_revoked_chat_gets_no_result() {
-    let dir = tempfile::tempdir().unwrap();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let chat = fx.chat(&unique("im")).await;
-    let (bridge, channel) = bridge(&fx, &chat);
+    let (_dir, llm, fx, chat) = setup("im").await;
+    let (bridge, channel) = bridge(&fx, &[&chat]);
 
     let held = bridge.handle(message(1, "hold")).await;
-    bridge.revoke(ME);
+    let approval = raise(&bridge, &chat, "low");
+    let keyboard = projected(&channel, 0).await;
+    bridge.revoke(ME).await;
+    assert_eq!(
+        channel.take(),
+        [(ME, "This chat is no longer linked.".into(), None)]
+    );
+    bridge.handle_callback(press(ME, ME, &keyboard[0])).await;
+    assert_eq!(*channel.acked.lock().unwrap(), [true]);
+    assert!(!approval.is_finished());
     llm.release.add_permits(1);
     assert_eq!(delivered(held).await, Delivery::Revoked);
     assert!(matches!(
@@ -318,23 +311,19 @@ async fn after_a_restart_a_redelivered_message_runs_nothing_again() {
     {
         let fx = serve(dir.path(), llm.clone()).await;
         let chat = fx.chat(&key).await;
-        let (bridge, channel) = bridge(&fx, &chat);
+        let (bridge, channel) = bridge(&fx, &[&chat]);
         assert_eq!(
             delivered(bridge.handle(message(1, "before")).await).await,
             Delivery::Sent
         );
         // The platform did not take the result: it is not sent again, and
         // the turn stays recorded.
-        channel
-            .fail
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        channel.fail.store(true, Ordering::SeqCst);
         assert_eq!(
             delivered(bridge.handle(message(2, "lost")).await).await,
             Delivery::NotConfirmed
         );
-        channel
-            .fail
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        channel.fail.store(false, Ordering::SeqCst);
         let stopped = bridge.handle(message(4, "hold")).await;
         assert!(matches!(
             bridge.handle(message(5, "/stop")).await,
@@ -360,7 +349,7 @@ async fn after_a_restart_a_redelivered_message_runs_nothing_again() {
     }
     let fx = restart(dir.path(), llm.clone()).await;
     let chat = BoundChat::verify(fx.profile.clone(), key.clone()).unwrap();
-    let (bridge, channel) = bridge(&fx, &chat);
+    let (bridge, channel) = bridge(&fx, &[&chat]);
     let recorded = fx.entry.reconcile(&fx.profile).await;
     assert_eq!(recorded.len(), 1);
     assert_eq!(*recorded[0].2.as_ref().unwrap(), TurnRecord::Completed);
@@ -396,21 +385,14 @@ async fn after_a_restart_a_redelivered_message_runs_nothing_again() {
 
 #[tokio::test]
 async fn a_deleted_chat_runs_nothing_more() {
-    let dir = tempfile::tempdir().unwrap();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let (first, second) = (fx.chat(&unique("im")).await, fx.chat(&unique("im-2")).await);
-    // Another chat of mine.
-    const MINE: i64 = 4343;
-    let channel = Arc::new(FakeChannel::default());
-    let turns = ExternalTurns::new(fx.state.clone(), fx.ledger.clone(), fx.contracts.clone());
-    let bindings = vec![binding(ME, ME, &first), binding(MINE, ME, &second)];
-    let bridge = ServeImBridge::new(turns, channel.clone(), vec![ME], bindings, TTL).unwrap();
+    let (_dir, llm, fx, first) = setup("im").await;
+    let second = fx.chat(&unique("im-2")).await;
+    let (bridge, channel) = bridge(&fx, &[&first, &second]);
     let in_chat = |chat, id, text| ImMessage {
         chat,
         ..message(id, text)
     };
-    for chat in [ME, MINE] {
+    for chat in [ME, SECOND_CHAT] {
         let handled = bridge.handle(in_chat(chat, 1, "hello")).await;
         assert_eq!(delivered(handled).await, Delivery::Sent);
     }
@@ -418,7 +400,7 @@ async fn a_deleted_chat_runs_nothing_more() {
     // Each chat deleted while its message 2 is under way: the first while
     // its turn is admitted, the second after that and before it runs.
     let mut racing = Vec::new();
-    for (chat, target, at) in [(ME, &first, ""), (MINE, &second, "/run")] {
+    for (chat, target, at) in [(ME, &first, ""), (SECOND_CHAT, &second, "/run")] {
         let pause = || Arc::new(tokio::sync::Notify::new());
         let (reached, release) = (pause(), pause());
         let turn = turn_id_for(&binding(chat, ME, target), 2);
@@ -454,7 +436,7 @@ async fn a_deleted_chat_runs_nothing_more() {
     assert!(
         channel
             .take()
-            .contains(&(MINE, "The turn failed.".into(), Some(2)))
+            .contains(&(SECOND_CHAT, "The turn failed.".into(), Some(2)))
     );
     // Nothing stays recorded.
     assert!(fx.entry.reconcile(&fx.profile).await.is_empty());
@@ -510,4 +492,101 @@ async fn a_stop_decision_lasts_while_its_stop_can_be_accepted() {
     for message in [stop(MINE, 1, now), stop(MINE, 2, ahead)] {
         assert!(matches!(reopened.handle(message).await, Handled::Repeated));
     }
+}
+
+fn press(chat: i64, sender: i64, data: &str) -> ImCallback {
+    ImCallback {
+        chat,
+        sender: ImSender::Person(sender),
+        callback_id: "callback".into(),
+        data: data.into(),
+    }
+}
+
+pub(crate) fn raise(
+    bridge: &ServeImBridge,
+    chat: &BoundChat,
+    risk: &str,
+) -> tokio::task::JoinHandle<ToolApprovalDecision> {
+    let (turn, _) = bridge
+        .running_turn(chat.session_id())
+        .expect("running IM turn");
+    bridge.turns.request_fixture_approval(chat, turn, risk)
+}
+
+/// Wait for a keyboard the fake channel actually received.
+async fn projected(channel: &FakeChannel, at: usize) -> Vec<String> {
+    until("approval keyboard", || {
+        channel.buttoned.lock().unwrap().get(at).cloned()
+    })
+    .await
+}
+
+/// The first send/edit containing ANY needle; two needles cover racing
+/// terminal texts ("cancelled" from the interrupt, the sweep's other text).
+async fn sent_with(channel: &FakeChannel, needles: &[&str]) {
+    until(&format!("channel send/edit containing {needles:?}"), || {
+        let sent = channel.sent.lock().unwrap();
+        sent.iter()
+            .any(|(_, t, _)| needles.iter().any(|n| t.contains(n)))
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_the_bound_chat_can_decide_a_live_approval_once() {
+    let (_dir, _llm, fx, chat) = setup("im-approval").await;
+    let other = fx.chat(&unique("im-other")).await;
+    let (bridge, channel) = bridge(&fx, &[&chat, &other]);
+    let held = bridge.handle(message(1, "hold")).await;
+    let request = |risk| raise(&bridge, &chat, risk);
+    let click = |chat, sender, data: &str| bridge.handle_callback(press(chat, sender, data));
+
+    let approve = request("low");
+    let keyboard = projected(&channel, 0).await;
+    for (chat, sender, data) in [
+        (SECOND_CHAT, ME, keyboard[0].as_str()),
+        (ME, SOMEONE, &keyboard[0]),
+        (ME, ME, "imp:unknown:a"),
+    ] {
+        click(chat, sender, data).await;
+    }
+    assert_eq!(*channel.acked.lock().unwrap(), [true; 3]);
+    assert!(channel.take().is_empty());
+    assert!(!approve.is_finished());
+    click(ME, ME, &keyboard[0]).await;
+    assert_eq!(approve.await.unwrap(), ToolApprovalDecision::Approve);
+    sent_with(&channel, &["Approved."]).await;
+    click(ME, ME, &keyboard[0]).await;
+    assert_eq!(
+        *channel.acked.lock().unwrap(),
+        [true, true, true, false, true]
+    );
+
+    let deny = request("medium");
+    let keyboard = projected(&channel, 1).await;
+    channel.lose_ack.store(true, Ordering::SeqCst);
+    click(ME, ME, &keyboard[1]).await;
+    assert_eq!(deny.await.unwrap(), ToolApprovalDecision::Deny);
+    sent_with(&channel, &["may not have gone through"]).await;
+
+    let expired = request("low");
+    let keyboard = projected(&channel, 2).await;
+    bridge.expire_stale_buttons(Utc::now() + APPROVAL_TTL).await;
+    sent_with(&channel, &["expired"]).await;
+    click(ME, ME, &keyboard[0]).await;
+    assert!(!expired.is_finished());
+    let risky = request("high");
+    sent_with(&channel, &["high-risk"]).await;
+    assert_eq!(channel.buttoned.lock().unwrap().len(), 3);
+    assert!(!risky.is_finished());
+
+    let _stopped = request("low");
+    let keyboard = projected(&channel, 3).await;
+    bridge.handle(message(2, "/stop")).await;
+    sent_with(&channel, &["no longer open", "was cancelled"]).await;
+    click(ME, ME, &keyboard[0]).await;
+    assert_eq!(channel.acked.lock().unwrap().last(), Some(&true));
+    assert_eq!(delivered(held).await, Delivery::Sent);
 }

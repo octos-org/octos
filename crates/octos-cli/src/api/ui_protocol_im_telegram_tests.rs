@@ -14,6 +14,7 @@ use octos_bus::telegram_api::Update;
 use super::super::external_turns::tests::{Fixture, restart, scripted, serve, unique};
 use super::super::im_bridge::tests::ME;
 use super::super::im_config::{ServeIm, start, tests::config};
+use super::super::tests::test_support::until;
 use super::*;
 
 const TOKEN: &str = "900:fake-secret";
@@ -195,16 +196,6 @@ async fn start_telegram(
     )
     .await
     .unwrap()
-}
-
-async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-    for _ in 0..1000 {
-        if let Some(done) = ready() {
-            return done;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("{what} did not happen");
 }
 
 #[test]
@@ -429,7 +420,7 @@ async fn neither_an_unreadable_update_nor_a_panic_holds_up_the_bot_and_it_is_pol
                 assert_ne!(message.text, "panic", "a bug that panics on one message");
             }
         };
-        poll_with(&bot, handle).await
+        poll_with(&bot, handle, |_| async {}).await
     });
     until("asking from 64", || fake.asked_from(64).then_some(())).await;
     assert_eq!(*seen.lock().unwrap(), ["one", "panic", "two"]);
@@ -444,4 +435,38 @@ async fn neither_an_unreadable_update_nor_a_panic_holds_up_the_bot_and_it_is_pol
     );
     assert_eq!(fake.most_polling.load(Ordering::SeqCst), 1);
     poller.abort();
+}
+
+#[tokio::test]
+async fn approval_buttons_press_and_edit_through_the_bot_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = scripted();
+    let fx = serve(dir.path(), llm.clone()).await;
+    let chat = fx.chat(&unique("approval-bot")).await;
+    let (api, url) = FakeTelegram::start().await;
+    let im = start_telegram(&fx, chat.session_id(), dir.path(), &url).await;
+    let call = |method: &str| {
+        api.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, ..)| m == method)
+            .map(|(_, body, _)| body.clone())
+    };
+    api.push(update(8, ME, "private", "hold"));
+    until("admitted turn", || api.asked_from(9).then_some(())).await;
+    let approval = super::super::im_bridge::tests::raise(&im.bridges[0], &chat, "low");
+    let sent = until("keyboard", || call("sendMessage")).await;
+    let data = &sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"];
+    let message = json!({ "message_id": 42, "date": 1, "chat": { "id": ME, "type": "private" } });
+    api.push(json!({ "update_id": 9, "callback_query": {
+        "id": "cb-9", "from": { "id": ME, "is_bot": false }, "data": data, "message": message
+    }}));
+    let ack = until("callback ACK", || call("answerCallbackQuery")).await;
+    assert_eq!(ack["callback_query_id"], "cb-9");
+    assert_eq!(approval.await.unwrap(), ToolApprovalDecision::Approve);
+    let edit = until("original message edit", || call("editMessageText")).await;
+    assert_eq!(edit["message_id"], 1);
+    assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
+    llm.release.add_permits(1);
 }
