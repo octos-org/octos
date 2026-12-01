@@ -65,6 +65,22 @@ pub(crate) fn read(data_dir: &Path, profile: &str, session: &SessionKey) -> io::
     Ok(record.connector_grants)
 }
 
+/// Pin the live Chat across the final check and local MCP queue admission.
+pub(crate) fn locked(
+    data_dir: &Path,
+    profile: &str,
+    session: &SessionKey,
+) -> io::Result<(File, Grants)> {
+    let (_, root) = read_record(data_dir, session)?.ok_or_else(|| unusable("missing Chat"))?;
+    let guard = lock_records(&root)?;
+    let (record, live) = read_record(data_dir, session)?.ok_or_else(|| unusable("Chat removed"))?;
+    check_profile(profile, session, &record)?;
+    if live != root || lookup(data_dir, session)?.is_none() {
+        return Err(unusable("Chat workspace changed"));
+    }
+    Ok((guard, record.connector_grants))
+}
+
 pub(crate) fn update<T>(
     data_dir: &Path,
     profile: &str,

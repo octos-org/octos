@@ -188,6 +188,20 @@ fn default_mcp_enabled() -> bool {
 }
 
 impl McpServerConfig {
+    /// Stable authority retained by a discovered Chat transport, apart from its display label.
+    pub fn same_chat_transport(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.enabled == other.enabled
+            && self.allowlist_entry_id == other.allowlist_entry_id
+            && self.url == other.url
+            && self.command == other.command
+            && self.args == other.args
+            && self.env == other.env
+            && self.headers == other.headers
+            && self.oauth == other.oauth
+            && self.scopes == other.scopes
+            && self.resolved_concurrency_class() == other.resolved_concurrency_class()
+    }
     /// Stable id for management/status APIs. Legacy entries fall back to the
     /// display name and are assigned an id on the next management mutation.
     pub fn connector_id(&self) -> String {
@@ -477,7 +491,7 @@ struct McpToolSpec {
 }
 
 /// A Chat grant must identify exactly one management row, including offline and legacy rows.
-fn unique_chat_connector_ids(configs: &[McpServerConfig]) -> HashSet<String> {
+pub fn unique_chat_connector_ids(configs: &[McpServerConfig]) -> HashSet<String> {
     let mut eligible = HashMap::new();
     for config in configs {
         eligible
@@ -673,6 +687,14 @@ impl McpClient {
             services,
             tools,
             statuses,
+        })
+    }
+
+    /// Does this discovery snapshot still describe the exact configured service?
+    pub fn connected_for_chat(&self, config: &McpServerConfig) -> bool {
+        self.statuses.iter().any(|row| {
+            row.config.same_chat_transport(config)
+                && row.service.as_ref().is_some_and(|svc| !svc.is_closed())
         })
     }
 
@@ -993,13 +1015,30 @@ impl Tool for McpTool {
         };
         // Approval may complete as the user stops the turn. Keep cancellation
         // ahead of dispatch, including while the transport queue is full.
-        let handle = tokio::select! {
-            biased;
-            _ = &mut turn_stopped => return interrupted_before_send(),
-            handle = self.service.send_cancellable_request(
-                request, rmcp::service::PeerRequestOptions::no_options(),
-            ) => handle.map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?,
-        };
+        let send = self
+            .service
+            .send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options());
+        let handle = if permit.is_some() {
+            // A Chat permit serializes local revocation with the transport handoff.
+            // Never park an executor thread holding that guard on a full MCP queue.
+            use futures::FutureExt;
+            if ctx
+                .turn_cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return interrupted_before_send();
+            }
+            send.now_or_never()
+                .ok_or_else(|| eyre::eyre!("MCP transport busy; call was not sent"))?
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut turn_stopped => return interrupted_before_send(),
+                handle = send => handle,
+            }
+        }
+        .map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?;
         let revoked = permit.map(|permit| permit.revoked);
         let request_id = handle.id.clone();
         let timed = timeout(TOOL_CALL_TIMEOUT, handle.await_response());

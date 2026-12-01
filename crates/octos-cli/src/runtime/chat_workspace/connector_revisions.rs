@@ -17,26 +17,12 @@ pub(crate) fn eligible<'a>(
     servers: &'a [McpServerConfig],
     id: &str,
 ) -> Option<&'a McpServerConfig> {
-    let mut matching = servers.iter().filter(|row| row.connector_id() == id);
-    let row = matching.next()?;
-    (row.enabled
-        && !id.trim().is_empty()
-        && row.id.as_deref() == Some(id)
-        && matching.next().is_none())
-    .then_some(row)
-}
-
-pub(crate) fn same_transport(a: &McpServerConfig, b: &McpServerConfig) -> bool {
-    a.id == b.id
-        && a.enabled == b.enabled
-        && a.allowlist_entry_id == b.allowlist_entry_id
-        && a.url == b.url
-        && a.command == b.command
-        && a.args == b.args
-        && a.env == b.env
-        && a.headers == b.headers
-        && a.oauth == b.oauth
-        && a.scopes == b.scopes
+    if !octos_agent::mcp::unique_chat_connector_ids(servers).contains(id) {
+        return None;
+    }
+    servers
+        .iter()
+        .find(|row| row.enabled && row.id.as_deref() == Some(id))
 }
 
 impl ProfileLock {
@@ -58,7 +44,7 @@ impl ProfileLock {
         })
     }
 
-    fn read(&self) -> io::Result<BTreeMap<String, Uuid>> {
+    pub(crate) fn read(&self) -> io::Result<BTreeMap<String, Uuid>> {
         match std::fs::read(&self.revisions) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
@@ -115,7 +101,7 @@ impl ProfileLock {
                 store.resolve_data_dir(old) == store.resolve_data_dir(new)
                     && eligible(&old.config.mcp_servers, id)
                         .zip(eligible(&new.config.mcp_servers, id))
-                        .is_some_and(|(a, b)| same_transport(a, b))
+                        .is_some_and(|(a, b)| a.same_chat_transport(b))
             });
             if !keep {
                 removed.push(*revision);

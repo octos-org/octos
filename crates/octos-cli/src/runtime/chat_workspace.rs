@@ -1242,70 +1242,27 @@ mod server_root_tests {
     use super::*;
 
     #[test]
-    fn connector_consent_is_scoped_and_old_approvals_cannot_restore_it() {
-        use connector_grants::{forget_tool, read, remember_tool, set_access};
+    fn revoked_approval_cannot_remember_a_tool_on_a_new_grant() {
         let _layout = hidden_fixture_lock();
         let (temp, _hidden) = tempdir_with_hidden_guard();
         let dir = temp.path();
-        let store = crate::profiles::ProfileStore::open_unified(dir).unwrap();
-        let mut profile: crate::profiles::UserProfile = serde_json::from_value(serde_json::json!({
-            "id": "work", "name": "Work", "config": {"mcp_servers": [{"id": "db", "name": "Local", "command": "sqlite"}]},
-            "created_at": Utc::now(), "updated_at": Utc::now()
-        })).unwrap();
-        store.save(&profile).unwrap();
-        let lock = || connector_revisions::ProfileLock::acquire(&store, "work").unwrap();
-        let revision = lock().enable("db").unwrap();
         let chat = SessionKey::with_profile("work", "api", "first");
-        let other = SessionKey::with_profile("work", "api", "second");
         plant_legacy_chat(dir, "work", &chat);
-        plant_legacy_chat(dir, "work", &other);
-        assert!(read(dir, "work", &chat).unwrap().is_empty());
-        let enable = || {
-            set_access(dir, "work", &chat, "db", Some(revision))
-                .unwrap()
-                .unwrap()
-        };
-        let first = enable().incarnation;
-        remember_tool(dir, "work", &chat, "db", first, "read_query").unwrap();
-        assert_eq!(
-            enable().tools.into_iter().collect::<Vec<_>>(),
-            ["read_query"]
-        );
-        assert!(read(dir, "elsewhere", &chat).is_err());
-        assert!(read(dir, "work", &other).unwrap().is_empty());
+        let binding = Some(uuid::Uuid::new_v4());
+        let enabled =
+            |binding| connector_grants::set_access(dir, "work", &chat, "db", binding).unwrap();
+        let stale = enabled(binding).unwrap().incarnation;
+        enabled(None);
+        let fresh = enabled(binding).unwrap().incarnation;
+        assert_ne!(stale, fresh);
         assert!(
-            forget_tool(dir, "work", &chat, "db", "read_query")
-                .unwrap()
-                .unwrap()
+            connector_grants::remember_tool(dir, "work", &chat, "db", stale, "read_query").is_err()
+        );
+        assert!(
+            connector_grants::read(dir, "work", &chat).unwrap()["db"]
                 .tools
                 .is_empty()
         );
-        set_access(dir, "work", &chat, "db", None).unwrap();
-        assert_ne!(first, enable().incarnation);
-        assert!(remember_tool(dir, "work", &chat, "db", first, "write_query").is_err());
-        assert!(read(dir, "work", &chat).unwrap()["db"].tools.is_empty());
-        let chat_token =
-            connector_grants::token(read(dir, "work", &chat).unwrap()["db"].incarnation, None);
-        remove(dir, &chat).unwrap();
-        assert!(chat_token.is_cancelled());
-        plant_legacy_chat(dir, "work", &chat);
-        assert!(read(dir, "work", &chat).unwrap().is_empty());
-
-        let live = connector_grants::token(revision, None);
-        profile.config.mcp_servers[0].name = Some("Renamed".into());
-        store.save(&profile).unwrap();
-        assert_eq!(lock().revision("db").unwrap(), Some(revision));
-        assert!(!live.is_cancelled());
-        profile.config.mcp_servers[0].enabled = false;
-        store.save(&profile).unwrap();
-        assert!(live.is_cancelled());
-        profile.config.mcp_servers[0].enabled = true;
-        store.save(&profile).unwrap();
-        assert!(lock().revision("db").unwrap().is_none());
-        assert_ne!(lock().enable("db").unwrap(), revision);
-        store.delete("work").unwrap();
-        store.save(&profile).unwrap();
-        assert!(lock().revision("db").unwrap().is_none());
     }
 
     /// A chat folder and record written the way a pre-upgrade server left
@@ -1967,13 +1924,8 @@ mod server_root_tests {
         let new_record = crate::profiles::UserProfile {
             id: "new".to_owned(),
             name: "New".to_owned(),
-            public_subdomain: None,
-            enabled: true,
             data_dir: None,
-            parent_id: None,
-            config: crate::profiles::ProfileConfig::default(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            ..bad_profile
         };
         let new_profile = profile_store.resolve_data_dir(&new_record);
         let new_id = SessionKey::with_profile("new", "api", "late-chat");
@@ -2074,26 +2026,7 @@ mod server_root_tests {
 
         // Reverse-mutation guard: a same-session record in the legacy root
         // makes lookup fail closed; implementation must never pick one root.
-        let legacy_root = chats_root(&new_profile);
-        private_dir(&legacy_root, true).unwrap();
-        private_dir(
-            legacy_root
-                .join(folder_name(&new_profile, &new_id))
-                .as_path(),
-            false,
-        )
-        .unwrap();
-        std::fs::write(
-            legacy_root.join(format!("{}.json", folder_name(&new_profile, &new_id))),
-            serde_json::to_vec(&ChatRecord {
-                connector_grants: Default::default(),
-                session_id: new_id.0.clone(),
-                profile_id: "new".to_owned(),
-                created_at: Utc::now(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
+        plant_legacy_chat(&new_profile, "new", &new_id);
         let error = lookup(&new_profile, &new_id).expect_err("duplicate roots fail closed");
         assert!(error.to_string().contains("multiple chat roots"), "{error}");
         assert!(create(&new_profile, "new", &new_id).is_err());

@@ -950,6 +950,7 @@ async fn should_answer_a_host_tool_approval_only_on_its_connection_when_turn_ids
             &peers_root(&fx),
             "news",
         )),
+        None,
     );
     assert!(crate::peers::host_tools::host_approval_visible(
         &approval_id.0.to_string(),
