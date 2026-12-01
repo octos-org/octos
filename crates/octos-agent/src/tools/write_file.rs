@@ -7,6 +7,7 @@ use eyre::{Result, WrapErr};
 use serde::Deserialize;
 use tracing::warn;
 
+use super::turn_write::TurnWriter;
 use super::write_grant::WritePathGrant;
 use super::{ConcurrencyClass, Tool, ToolContext, ToolResult};
 use crate::policy::{FileAccessMode, FilesystemScope};
@@ -82,6 +83,10 @@ struct WriteFileInput {
 
 #[async_trait]
 impl Tool for WriteFileTool {
+    fn records_turn_writes(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "write_file"
     }
@@ -436,6 +441,7 @@ impl WriteFileTool {
             // the fenced path, which otherwise re-opens the leaf with O_TRUNC and
             // clobbers whatever it resolves to. Only existing-file overwrites
             // (never create_only) take the checked path.
+            super::turn_write::unsupported(ctx);
             match (grant.create_only(), authorized_epoch) {
                 (false, Some(expected)) => {
                     match super::write_grant::confined_write_checked(
@@ -526,43 +532,34 @@ impl WriteFileTool {
             // refused, not clobbered. Non-authorized writes (new files, small
             // never-read files under today's blind semantics) take the plain
             // O_NOFOLLOW path.
-            match authorized_epoch {
-                Some(expected) => {
-                    match super::write_no_follow_checked(&path, input.content.as_bytes(), expected)
-                        .await
+            match TurnWriter::new(ctx, &self.base_dir, &path)
+                .write(&input.content, authorized_epoch)
+                .await
+            {
+                Ok(super::CheckedWrite::Written) => {}
+                Ok(super::CheckedWrite::EpochChanged { found }) => {
+                    // The inode we were authorized against is gone;
+                    // forget the now-invalid coverage and refuse.
+                    if let Some(session) =
+                        ctx.parent_session_key.as_deref().filter(|s| !s.is_empty())
                     {
-                        Ok(super::CheckedWrite::Written) => {}
-                        Ok(super::CheckedWrite::EpochChanged { found }) => {
-                            // The inode we were authorized against is gone;
-                            // forget the now-invalid coverage and refuse.
-                            if let Some(session) =
-                                ctx.parent_session_key.as_deref().filter(|s| !s.is_empty())
-                            {
-                                super::read_window::forget(session, &path);
-                            }
-                            let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
-                            return Ok(ToolResult {
-                                output: format!(
-                                    "{} write_file refused: {} changed on disk between your read \
+                        super::read_window::forget(session, &path);
+                    }
+                    let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
+                    return Ok(ToolResult {
+                        output: format!(
+                            "{} write_file refused: {} changed on disk between your read \
                                      and this write ({} bytes now), so the overwrite was not \
                                      applied. Re-read it with read_file, then retry.",
-                                    super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
-                                    shown_path,
-                                    found.size,
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
-                        }
-                        Err(e) => return Ok(super::file_io_error(e, &input.path)),
-                    }
+                            super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
+                            shown_path,
+                            found.size,
+                        ),
+                        success: false,
+                        ..Default::default()
+                    });
                 }
-                None => {
-                    // Write file (O_NOFOLLOW atomically rejects symlinks, no TOCTOU race).
-                    if let Err(e) = super::write_no_follow(&path, input.content.as_bytes()).await {
-                        return Ok(super::file_io_error(e, &input.path));
-                    }
-                }
+                Err(e) => return Ok(super::file_io_error(e, &input.path)),
             }
         }
 

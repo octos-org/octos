@@ -10,6 +10,7 @@ type HiddenMounts = (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
 type HiddenMountsResult = std::io::Result<HiddenMounts>;
 
 /// Linux sandbox using bubblewrap (bwrap).
+#[derive(Clone)]
 pub struct BwrapSandbox {
     pub(crate) allow_network: bool,
     /// When `false`, the working directory is bound read-only
@@ -135,6 +136,17 @@ impl Sandbox for BwrapSandbox {
     fn runs_posix_sh(&self) -> bool {
         // `wrap_command` terminates in `sh -c` (Linux).
         true
+    }
+
+    fn wrap_read_only_command(&self, command: &str, cwd: &Path) -> Option<Command> {
+        let sandbox = Self {
+            workspace_write: false,
+            deliverable_root: None,
+            repo_git_write: None,
+            allow_network: false,
+            ..self.clone()
+        };
+        Some(sandbox.wrap_command(command, cwd))
     }
 
     fn wrap_command(&self, shell_command: &str, cwd: &Path) -> Command {

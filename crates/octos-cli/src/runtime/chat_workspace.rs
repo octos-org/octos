@@ -180,6 +180,16 @@ fn server_root() -> Option<PathBuf> {
     layout_read().server_root.clone()
 }
 
+/// Pin the server-wide hidden directory before allocating any private records
+/// under it. Callers may use dot-prefixed control directories alongside the
+/// hashed Chat profile names.
+#[cfg(feature = "api")]
+pub(crate) fn pinned_server_root() -> std::io::Result<PathBuf> {
+    let root = server_root().ok_or_else(|| std::io::Error::other("server state not configured"))?;
+    track_populated_server_root(&root)?;
+    Ok(root)
+}
+
 fn server_profile_root(profile_id: &str) -> Option<PathBuf> {
     server_root().map(|root| root.join(profile_folder_name(profile_id)))
 }
@@ -845,11 +855,7 @@ fn creation_root(data_dir: &Path, profile_id: &str) -> std::io::Result<PathBuf> 
         return Ok(root.clone());
     }
     if let Some(root) = server_profile_root(profile_id) {
-        let server_root = server_root().expect("server_profile_root implies server_root");
-        // Once a profile can create a chat here, disappearance no longer proves
-        // the root was empty. Validate and pin the populated identity before
-        // caching this profile's mapping.
-        track_populated_server_root(&server_root)?;
+        pinned_server_root()?;
         layout_write()
             .profile_server_roots
             .insert(profile_dir, root.clone());

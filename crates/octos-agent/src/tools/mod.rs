@@ -635,6 +635,11 @@ pub trait Tool: Send + Sync {
         true
     }
 
+    /// Native file writers announce every mutation before touching disk.
+    fn records_turn_writes(&self) -> bool {
+        false
+    }
+
     /// Tool name (must be unique).
     fn name(&self) -> &str;
 
@@ -912,6 +917,7 @@ pub mod shell;
 pub mod spawn;
 pub mod synthesize_research;
 pub(crate) mod terminal;
+mod turn_write;
 pub mod watch_external_job;
 pub mod web_fetch;
 pub mod web_search;
