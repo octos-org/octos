@@ -150,6 +150,9 @@ spec and UPCR documents. The authoritative source remains code:
 | `memory/promote` | authenticated source-filtered Document nomination into existing consolidation |
 | `memory/entries` | structured `{id, text, version}` list of the profile's MEMORY.md entries, honestly truncated, UPCR-2026-RD1002E7E |
 | `memory/edit` | synchronous verbatim entry edit preconditioned on `version`; no model call, UPCR-2026-RD1002E7E |
+| `memory/records` | profile-scoped keyset pages of Recall documents and episodes, with content versions, UPCR-2026-RB971189D |
+| `memory/record_sources` | keyset pages of distinct sources for those records, UPCR-2026-RB971189D |
+| `memory/record_delete` | durable version-conditional removal from the profile Recall index, UPCR-2026-RB971189D |
 | `memory/delete` | synchronous entry delete with id-bound-forget scrub semantics, preconditioned on `version`, UPCR-2026-RD1002E7E |
 | `cron/create` | capability-gated create with server id and exact session/profile origin, UPCR-2026-058 |
 | `cron/delete` | idempotent delete with profile authorization, UPCR-2026-058 |

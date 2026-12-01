@@ -625,6 +625,7 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
   `memory/promote` (Recall/Knowledge index —
   `docs/adr/personal-memory-tiers.md`; auth-bound like `memory/overview`,
   refused for session-ingress credentials)
+- `memory/records`, `memory/record_sources`, `memory/record_delete` (profile Recall index, UPCR-2026-RB971189D)
 - `memory/entries`, `memory/edit`, `memory/delete` (synchronous, model-free
   MEMORY.md entry list/edit/delete, UPCR-2026-RD1002E7E; auth-bound like
   `memory/request`, refused for session-ingress credentials)
@@ -2966,6 +2967,41 @@ Change record: [UPCR-2026-052](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_202
   promotion guarantee.
 - Errors: auth/runtime errors as above; `invalid_params` for bounds or malformed
   labels; `internal_error` if nomination/staging persistence fails.
+
+#### `memory/records`, `memory/record_sources` and `memory/record_delete`
+
+[UPCR-2026-RB971189D](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RB971189D_RECALL_RECORD_MANAGEMENT.md).
+Negotiate each method in `supported_methods` under `auxiliary.rest_to_ws.v1`.
+All three use the authenticated profile or the authorized explicit `session_id`
+under `memory.session_scope.v1`, with the same scope and runtime resolution
+as `memory/ingest`. App-bound sessions, session-ingress and host-managed external
+credentials cannot access profile Recall. Stdio omits these methods. An
+unavailable durable Recall store returns `runtime_not_ready`.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `memory/records` | `{session_id?, source?, cursor?, limit?}` | `{records: [{id, kind, source, title, abstract, version}], next_cursor}` |
+| `memory/record_sources` | `{session_id?, cursor?, limit?}` | `{sources: string[], next_cursor}` |
+| `memory/record_delete` | `{session_id?, id, version}` | `{id, version}` of the deleted record |
+
+The two lists browse documents and episodes. Records are ordered by id and
+can be filtered by exact source. The sources list returns distinct source
+strings in lexical order. Both accept limits of 1–50 (default 25). Pass the
+returned exclusive cursor on the next call with the same profile and filter.
+A null cursor ends the scan. A bounded scan may return an empty page with a
+cursor. Pages are live reads. Restart from the beginning to see inserts
+before a cursor. Use `memory/load` for record bodies. If even one item cannot
+fit in a response frame, the server reports an explicit error.
+
+The version is an opaque lowercase SHA-256 digest of the producer content.
+Visits and promotion keep the version stable. The server compares it inside
+the same write transaction that removes the Recall record and vector. A
+malformed id (empty or whitespace) or version returns `invalid_params`.
+A missing id or knowledge record returns `resource_not_found` (-32170),
+resource type `memory_record`. A stale version returns `resource_conflict`
+(-32171) with `data.current_version`. Deletion affects the indexed copy only.
+The producer can ingest it again. Upstream episodes, bank pages, daily notes
+and MEMORY.md keep their own lifecycle.
 
 #### `memory/entries`
 
