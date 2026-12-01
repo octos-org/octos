@@ -18,10 +18,13 @@ If there are no eligible bindings, reading the settings still succeeds.
 
 ## Wire contract for clients
 
-The source is either `{"kind":"session","id":"<session_id>"}` or
+The source is either `{"kind":"session","id":"<session_ref>"}` or
 `{"kind":"cron","id":"<job_id>"}`. All source reads and writes also take
 `profile_id`. The server verifies the current caller, the canonical owner of
-the source and its workspace where applicable. A profile may have several
+the source and its workspace where applicable. Use the server-minted session
+reference from UPCR-2026-060, resolved in that profile. A reused wire session
+id does not identify a workspace. Match events using the workspace captured
+when the turn was admitted. Skip events whose owner is ambiguous. A profile may have several
 eligible private destinations. Each destination must be explicitly bound to
 the same operator identity within that profile. A shared/group chat or a
 binding whose ownership cannot be established is ineligible. A client
@@ -90,7 +93,8 @@ approval authority. Recheck the original pending approval, its deadline and
 current scope at action time; an already open page cannot approve through an
 expired notification. An existing ordinary approval retains its independent
 permission rules. For a notification-originated action, the interactive
-approval response must also carry its event id so the server can enforce that
+approval response must also carry the optional `notification_event_id` field
+with its event id so the server can enforce that
 deadline atomically with the pending decision. Clients lacking this extension
 may navigate to the session but cannot act through the notification.
 
