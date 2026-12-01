@@ -16,7 +16,6 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
@@ -27,7 +26,6 @@ use subtle::ConstantTimeEq;
 use super::AppState;
 
 const LOGIN_TIMESTAMP_MAX_DRIFT_SECS: i64 = 15 * 60;
-const RUN_ID_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// frps plugin request envelope.
 #[derive(Debug, Deserialize)]
@@ -211,15 +209,6 @@ pub async fn frps_auth(
                         run_id = %content.run_id,
                         "frps Login: authenticated"
                     );
-                    // First Login has no run ID yet. Keep nonempty IDs for
-                    // diagnostics only; NewProxy never trusts this cache.
-                    if !content.run_id.is_empty() {
-                        state.run_id_cache.insert(
-                            content.run_id.clone(),
-                            tenant.id.clone(),
-                            RUN_ID_CACHE_TTL,
-                        );
-                    }
                     return Ok(Json(PluginResponse::allow()));
                 }
             }

@@ -2745,43 +2745,6 @@ fn shared_session_gateway<'a>(
     Ok(same_store.then_some(endpoint))
 }
 
-// Helper for `ui_protocol_transport::handle_session_title_set` (M12 Phase D-5).
-// The REST route `PATCH /api/sessions/{id}/title` was retired; this
-// function survives as the implementation backing the WS
-// `session/title.set` RPC method.
-/// Backing request shape for the WS `session/title.set` RPC method
-/// (formerly the body of `PATCH /api/sessions/{id}/title`). The title
-/// persists across new messages — auto-derivation from the first user
-/// message no longer overrides it once a manual title is set.
-#[allow(dead_code)]
-#[derive(Deserialize)]
-pub struct UpdateTitleRequest {
-    pub title: String,
-}
-
-/// Backing impl for the WS `session/title.set` RPC method.
-#[allow(dead_code)]
-pub async fn update_session_title(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    identity: Option<Extension<AuthIdentity>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    Json(body): Json<UpdateTitleRequest>,
-) -> Response {
-    match SessionQueryService::new(state)
-        .title(
-            &headers,
-            identity.as_ref().map(|ext| &ext.0),
-            &id,
-            &body.title,
-        )
-        .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => error.into_response(),
-    }
-}
-
 async fn update_session_title_response(
     state: Arc<AppState>,
     headers: HeaderMap,
