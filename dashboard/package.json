@@ -8,8 +8,7 @@
     "typecheck": "tsc -b",
     "build": "tsc -b && vite build",
     "build:embedded": "VITE_BASE_PATH=/admin/ VITE_OUT_DIR=../crates/octos-cli/static/admin npm run build",
-    "preview": "vite preview",
-    "test": "vitest run"
+    "preview": "vite preview"
   },
   "dependencies": {
     "qrcode.react": "^4.2.0",

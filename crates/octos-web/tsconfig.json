@@ -16,5 +16,5 @@
     "moduleDetection": "force",
     "types": ["node", "vitest/globals"]
   },
-  "include": ["src", "vitest.config.ts"]
+  "include": ["src"]
 }

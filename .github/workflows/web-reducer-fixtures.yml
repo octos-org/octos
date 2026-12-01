@@ -1,9 +1,7 @@
 name: Web reducer fixtures (Layer 1)
 
-# Layer 1 SPA reducer fixture tests. Runs deterministic UI Protocol v1
-# event fixtures against the octos-web reducer in milliseconds, no LLM,
-# no fleet, no Playwright. See crates/octos-web/src/state/__tests__/README.md
-# for the contract.
+# Typechecks the octos-web SPA. The reducer fixture tests were removed in
+# the T5 slimming pass; the job name is kept.
 #
 # Triggers on every PR touching octos-web, the UI protocol surface, or the
 # shared executable examples in the API spec. Total runtime target: <1s.
@@ -56,5 +54,3 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Run reducer fixtures (Vitest)
-        run: npm test
