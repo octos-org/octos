@@ -176,6 +176,29 @@ fn editable_delivery_media(root: &Path, media: &[String]) -> bool {
         })
 }
 
+pub(super) fn merge_appui_out_of_band_row(
+    manager: &mut ContextManager,
+    session_id: &SessionKey,
+    message: &Message,
+    seq: usize,
+    source_event_kind: &str,
+) {
+    // An external record is not a turn boundary: unlike background rows it
+    // must never close the receiving ledger's open tool interactions.
+    let ids = if source_event_kind == EXTERNAL_RECORD_EVENT_KIND {
+        manager.record_external_message_merging_prompt_equivalent(message, seq)
+    } else {
+        manager.record_persisted_message_merging_prompt_equivalent(message, seq)
+    };
+    manager.mark_source_event_kind(&ids, source_event_kind);
+    debug!(
+        session = %session_id.0,
+        seq,
+        generated_items = ids.len(),
+        "appui context manager recorded background row"
+    );
+}
+
 /// Record an out-of-band `session/append_message` row (UPCR-2026-042) into
 /// the session's AppUI context view, tagged `external_record`. Mirrors the
 /// background-row recording path (live manager first, durable snapshot

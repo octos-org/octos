@@ -3,8 +3,6 @@
 use crate::SessionKey;
 
 pub const FEATURE: &str = "session.delivered_text.edit.v1";
-pub const OPEN: &str = "session/delivered_text/open";
-pub const SAVE: &str = "session/delivered_text/save";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

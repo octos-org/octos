@@ -621,11 +621,13 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// does not see it keeps the typed-path form and hides every browsing
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
-use octos_core::ui_protocol::delivered_text::{
-    FEATURE as EDIT_FEATURE, OPEN as EDIT_OPEN, SAVE as EDIT_SAVE,
-};
+use octos_core::ui_protocol::delivered_text::FEATURE as EDIT_FEATURE;
+const EDIT_OPEN: &str = methods::SESSION_DELIVERED_TEXT_OPEN;
+const EDIT_SAVE: &str = methods::SESSION_DELIVERED_TEXT_SAVE;
 
 const APPUI_EXTRA_METHODS: &[&str] = &[
+    EDIT_OPEN,
+    EDIT_SAVE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
@@ -2708,9 +2710,6 @@ impl ConnectionUiFeatures {
         let mut capabilities = self.negotiated_capabilities();
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
             push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
-            capabilities
-                .supported_methods
-                .extend([EDIT_OPEN.to_owned(), EDIT_SAVE.to_owned()]);
         }
         if crate::runtime::host_scope::active() {
             push_capability_feature(
@@ -2749,6 +2748,11 @@ impl ConnectionUiFeatures {
             APPUI_FEATURE_PEER_PREPARE_INPUTS,
         );
         for method in APPUI_EXTRA_METHODS {
+            if matches!(*method, EDIT_OPEN | EDIT_SAVE)
+                && !(cfg!(unix) && self.delivered_text_edit && !self.stdio_transport)
+            {
+                continue;
+            }
             if *method == APPUI_METHOD_PROFILE_LOCAL_CREATE
                 && !supports_local_solo_profile_create(state)
             {
@@ -5565,29 +5569,6 @@ mod postturn_context_batch;
 /// (UPCR-2026-042). Load-bearing for the mid-turn deferral policy — the
 /// adoption filter and copy-back fold key on it — so it lives in one place.
 const EXTERNAL_RECORD_EVENT_KIND: &str = "external_record";
-
-fn merge_appui_out_of_band_row(
-    manager: &mut ContextManager,
-    session_id: &SessionKey,
-    message: &Message,
-    seq: usize,
-    source_event_kind: &str,
-) {
-    // An external record is not a turn boundary: unlike background rows it
-    // must never close the receiving ledger's open tool interactions.
-    let ids = if source_event_kind == EXTERNAL_RECORD_EVENT_KIND {
-        manager.record_external_message_merging_prompt_equivalent(message, seq)
-    } else {
-        manager.record_persisted_message_merging_prompt_equivalent(message, seq)
-    };
-    manager.mark_source_event_kind(&ids, source_event_kind);
-    debug!(
-        session = %session_id.0,
-        seq,
-        generated_items = ids.len(),
-        "appui context manager recorded background row"
-    );
-}
 
 fn replace_voice_user_message_content(messages: &mut [Message], transcript: Option<&str>) {
     let Some(transcript) = transcript.map(str::trim).filter(|s| !s.is_empty()) else {
