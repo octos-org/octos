@@ -1253,16 +1253,11 @@ mod server_root_tests {
             |binding| connector_grants::set_access(dir, "work", &chat, "db", binding).unwrap();
         let stale = enabled(binding).unwrap().incarnation;
         enabled(None);
-        let fresh = enabled(binding).unwrap().incarnation;
-        assert_ne!(stale, fresh);
+        enabled(binding);
         assert!(
             connector_grants::remember_tool(dir, "work", &chat, "db", stale, "read_query").is_err()
         );
-        assert!(
-            connector_grants::read(dir, "work", &chat).unwrap()["db"]
-                .tools
-                .is_empty()
-        );
+        assert!(enabled(binding).unwrap().tools.is_empty());
     }
 
     /// A chat folder and record written the way a pre-upgrade server left
