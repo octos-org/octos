@@ -8,7 +8,9 @@
     "typecheck": "tsc -b",
     "build": "tsc -b && vite build",
     "build:embedded": "VITE_BASE_PATH=/swarm/ VITE_OUT_DIR=../crates/octos-cli/static/swarm npm run build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "react": "^19.0.0",

@@ -118,6 +118,10 @@ jobs:
         working-directory: swarm-app
         run: npm run build
 
+      - name: Swarm-app unit tests
+        working-directory: swarm-app
+        run: npx vitest run
+
       - name: Verify embedded swarm-app assets are up to date
         run: |
           ./scripts/build-swarm-app.sh
@@ -213,8 +217,13 @@ jobs:
   bundle-release-check:
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
     steps:
-      - name: Tests removed (slimming T5)
-        run: echo "Tests for this job were removed in the T5 slimming pass; the job name stays so CI required keeps its shape."
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Test bundle checksum sidecar
+        run: scripts/test-bundle-release.sh
+
+      - name: Test portable skill resources and release build parity
+        run: python3 scripts/tests/test-bundled-resource-skills.py
 
   # Selects changed Cargo packages plus their declared direct dependents for
   # ordinary PRs. Documentation-only PRs skip Rust jobs; lock/toolchain/CI,
