@@ -30934,20 +30934,16 @@ async fn handle_task_restart_from_node(
 /// `None` for every other row and for a result whose call the transcript no
 /// longer holds. One pass over the whole transcript, so a hydrate `after`
 /// cursor that skips the call row still names its result.
-fn hydrated_tool_names(messages: &[Message]) -> Vec<Option<String>> {
+fn hydrated_tool_names(messages: &[Message]) -> impl Iterator<Item = Option<&str>> {
     let mut names: HashMap<&str, &str> = HashMap::new();
-    messages
-        .iter()
-        .map(|msg| {
-            for call in msg.tool_calls.iter().flatten() {
-                names.insert(call.id.as_str(), call.name.as_str());
-            }
-            msg.tool_call_id
-                .as_deref()
-                .and_then(|id| names.get(id))
-                .map(|name| (*name).to_owned())
-        })
-        .collect()
+    messages.iter().map(move |msg| {
+        for call in msg.tool_calls.iter().flatten() {
+            names.insert(call.id.as_str(), call.name.as_str());
+        }
+        msg.tool_call_id
+            .as_deref()
+            .and_then(|id| names.get(id).copied())
+    })
 }
 
 /// A transcript row's tool calls as hydrate carries them (UPCR-2026-039):
@@ -31330,7 +31326,7 @@ async fn handle_session_rollback(
                 reasoning_content: None,
                 media: msg.media.clone(),
                 tool_call_id: msg.tool_call_id.clone(),
-                tool_name,
+                tool_name: tool_name.map(str::to_owned),
                 tool_calls: hydrated_tool_calls(msg),
                 // UPCR-2026-086: rollback's thread rows share the hydrate
                 // shape; the rollback path scans no retained references, so
@@ -31366,6 +31362,7 @@ async fn handle_session_rollback(
         .collect::<Vec<_>>();
 
     let thread = SessionHydrateResult {
+        message_chunk: None,
         file_mutations: None,
         session_id: params.session_id.clone(),
         cursor: head_cursor,
@@ -46696,10 +46693,9 @@ fn frame_text_within_cap(text: String) -> Option<String> {
 /// NO session/owner scoping (that whole class of complexity is intentionally
 /// avoided — it is the entire point of this approach).
 ///
-/// Because EVERY outbound frame flows through [`frame_for`], this covers
-/// every oversized frame type: `assistant_persisted` / `message_delta`
-/// notifications, `tool_end` errors, the retired persisted-message /
-/// `ToolCompleted` notifications, and `session/hydrate` RPC results.
+/// This is the generic preview used by [`frame_for`], including message and
+/// tool notifications. Session hydration uses [`hydrate_frame`] to preserve
+/// complete transcript rows and authoritative snapshot fields.
 ///
 /// Algorithm (serialized frame `> MAX_TEXT_FRAME_BYTES`):
 ///   1. Parse the frame JSON. Parse failure -> return the original unchanged;
