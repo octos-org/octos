@@ -531,6 +531,9 @@ const APPUI_METHOD_PEER_TOOLS_UNREGISTER: &str = "peer/tools/unregister";
 const APPUI_METHOD_TURN_STEER: &str = "turn/steer";
 #[path = "session_history.rs"]
 mod session_history;
+#[path = "session_history_search.rs"]
+mod session_history_search;
+const APPUI_METHOD_SESSION_HISTORY_SEARCH: &str = "session/history/search";
 const APPUI_METHOD_SESSION_HISTORY_LIST: &str = "session/history/list";
 const APPUI_METHOD_PROFILE_SKILLS_LIST: &str = "profile/skills/list";
 const APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH: &str = "profile/skills/registry/search";
@@ -670,6 +673,7 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_PEER_TOOLS_UNREGISTER,
     APPUI_METHOD_TURN_STEER,
     APPUI_METHOD_SESSION_HISTORY_LIST,
+    APPUI_METHOD_SESSION_HISTORY_SEARCH,
     APPUI_METHOD_PROFILE_SKILLS_LIST,
     APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH,
     APPUI_METHOD_PROFILE_SKILLS_INSTALL,
@@ -900,6 +904,7 @@ pub(crate) struct WsConnection {
     /// forwarder task's lifetime, so the synchronous send helpers can tell
     /// whether an untagged ledger append will reach this connection.
     live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, usize>>>,
+    search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
 }
 
 /// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
@@ -940,6 +945,7 @@ impl WsConnection {
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            search_cursors: Arc::default(),
         }
     }
 
@@ -971,6 +977,7 @@ impl WsConnection {
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            search_cursors: Arc::default(),
         }
     }
 
@@ -2754,6 +2761,11 @@ impl ConnectionUiFeatures {
                     | APPUI_METHOD_ONBOARDING_WORKSPACE_LIST
                     | APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE
             ) && !supports_local_solo_profile_create(state)
+            {
+                continue;
+            }
+            if *method == APPUI_METHOD_SESSION_HISTORY_SEARCH
+                && !session_history_search::available(state, self)
             {
                 continue;
             }
@@ -22271,6 +22283,9 @@ async fn handle_raw_appui_rpc_with_identity(
             ))
             .await
         }
+        APPUI_METHOD_SESSION_HISTORY_SEARCH => {
+            session_history_search::page(ws, state, request, connection_profile_id, features).await
+        }
         APPUI_METHOD_SESSION_HISTORY_LIST => {
             session_history::list(state, request, connection_profile_id).await
         }
@@ -22886,6 +22901,7 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_SERVER_SHUTDOWN
             | APPUI_METHOD_SESSION_STATUS_READ
             | APPUI_METHOD_SESSION_HISTORY_LIST
+            | APPUI_METHOD_SESSION_HISTORY_SEARCH
             | APPUI_METHOD_PROFILE_LLM_CATALOG
             | APPUI_METHOD_PROFILE_LLM_LIST
             | APPUI_METHOD_PROFILE_LLM_UPSERT
