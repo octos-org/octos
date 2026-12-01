@@ -14252,6 +14252,7 @@ fn enqueue_background_skill_action_jobs(
 async fn run_background_skill_action_job(
     registry: Arc<octos_agent::ToolRegistry>,
     queued: QueuedSkillActionJob,
+    permissions: &tokio::sync::watch::Receiver<u64>,
 ) {
     let supervisor = registry.supervisor();
     let task = match supervisor.get_task(&queued.task_id) {
@@ -14267,6 +14268,14 @@ async fn run_background_skill_action_job(
     };
     let cancel_token = supervisor.cancel_token(&queued.task_id);
     if cancel_token.is_cancelled() {
+        return;
+    }
+    // Admission is per job, after the exclusive slot and any preceding job.
+    if permissions.has_changed().unwrap_or(true) {
+        // A concurrent user cancellation or task removal is already terminal.
+        if let Err(error) = supervisor.cancel(&queued.task_id) {
+            debug!(task_id = %queued.task_id, %error, "queued skill action already retired");
+        }
         return;
     }
     supervisor.mark_running(&queued.task_id);
@@ -14350,6 +14359,7 @@ fn reserve_skill_action_batch() -> Result<tokio::sync::OwnedSemaphorePermit, Rpc
 async fn run_background_skill_action_batch(
     registry: Arc<octos_agent::ToolRegistry>,
     queued_jobs: Vec<QueuedSkillActionJob>,
+    permissions: tokio::sync::watch::Receiver<u64>,
     concurrency_class: octos_agent::ConcurrencyClass,
     _batch_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
@@ -14365,7 +14375,7 @@ async fn run_background_skill_action_batch(
     };
 
     for queued_job in queued_jobs {
-        run_background_skill_action_job(Arc::clone(&registry), queued_job).await;
+        run_background_skill_action_job(Arc::clone(&registry), queued_job, &permissions).await;
     }
 }
 
@@ -14501,6 +14511,9 @@ async fn raw_skill_action_invoke(
         params.profile_id.as_deref(),
         connection_profile_id,
     )?;
+    let permissions = state
+        .session_cache
+        .watch_session_generation(&params.session_id);
     let session_runtime = session_runtime_with_effective_permissions(
         state,
         &params.session_id,
@@ -14640,6 +14653,7 @@ async fn raw_skill_action_invoke(
             tokio::spawn(run_background_skill_action_batch(
                 registry,
                 queued_jobs,
+                permissions,
                 concurrency_class,
                 batch_permit,
             ));

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use eyre::Result;
 use octos_agent::{EffectivePermissions, SandboxConfig};
 use octos_core::SessionKey;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use super::{ProfileRuntime, SessionRuntime};
@@ -62,6 +62,7 @@ type CacheKey = (String, SessionKey, PathBuf);
 /// Storage shape for the main cache. Entries and their total heuristic weight
 /// live under ONE lock so eviction/invalidation cannot drift the accounting.
 type CacheStorage = Arc<tokio::sync::RwLock<CacheState>>;
+type SessionGenerations = Arc<std::sync::Mutex<HashMap<SessionKey, watch::Sender<u64>>>>;
 
 /// Storage shape for the per-key single-flight inflight map.
 /// Uses [`std::sync::Mutex`] (not [`tokio::sync::Mutex`]) so the
@@ -132,7 +133,7 @@ pub struct SessionRuntimeCache {
     /// insert its now-stale runtime after the sweep. Session-scoped rather
     /// than profile-scoped because a permission change targets one session
     /// but its runtime may be cached under any of several profile ids.
-    session_generations: Arc<std::sync::Mutex<HashMap<SessionKey, u64>>>,
+    session_generations: SessionGenerations,
     max_size: usize,
     idle_ttl: Duration,
     byte_budget: u64,
@@ -347,6 +348,7 @@ impl SessionRuntimeCache {
     pub fn new(max_size: usize, idle_ttl: Duration) -> Self {
         let inner = Arc::new(tokio::sync::RwLock::new(CacheState::default()));
         let shutdown = Arc::new(Notify::new());
+        let session_generations = SessionGenerations::default();
 
         // Spawn the periodic sweep task. The task holds a weak
         // reference (via the `inner` Arc) to the map and exits when
@@ -354,14 +356,19 @@ impl SessionRuntimeCache {
         let sweep_task = tokio::runtime::Handle::try_current().ok().map(|handle| {
             let inner = Arc::clone(&inner);
             let shutdown = Arc::clone(&shutdown);
-            handle.spawn(background_sweep_loop(inner, idle_ttl, shutdown))
+            handle.spawn(background_sweep_loop(
+                inner,
+                idle_ttl,
+                shutdown,
+                Arc::clone(&session_generations),
+            ))
         });
 
         Self {
             inner,
             inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             generations: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            session_generations: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_generations,
             max_size,
             idle_ttl,
             byte_budget: DEFAULT_BYTE_BUDGET_BYTES,
@@ -892,16 +899,21 @@ impl SessionRuntimeCache {
             // and fence both in-flight bootstrap generations after any SET.
             invalidated.push(SessionKey(format!("{}#default", canonical.0)));
         }
+        // A subscriber to the new generation must see the eviction before it
+        // can obtain a cached runtime.
+        let mut guard = self.inner.write().await;
         {
             let mut generations = self
                 .session_generations
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for key in &invalidated {
-                *generations.entry(key.clone()).or_insert(0) += 1;
+            for key in invalidated {
+                generations
+                    .entry(key)
+                    .or_default()
+                    .send_modify(|epoch| *epoch += 1);
             }
         }
-        let mut guard = self.inner.write().await;
         guard.retain(|(_, key_session, _), _| {
             super::session_ownership::raw_storage_identity(key_session) != canonical
         });
@@ -914,18 +926,22 @@ impl SessionRuntimeCache {
     /// workspace and permissions.
     pub async fn invalidate_sessions_with_topic(&self, topic: &str) {
         let mut guard = self.inner.write().await;
-        let stale: Vec<SessionKey> = guard
-            .keys()
-            .filter(|(_, key, _)| key.topic() == Some(topic))
-            .map(|(_, key, _)| key.clone())
-            .collect();
         {
             let mut generations = self
                 .session_generations
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for key in &stale {
-                *generations.entry(key.clone()).or_insert(0) += 1;
+                .unwrap_or_else(|p| p.into_inner());
+            for (_, key, _) in guard
+                .keys()
+                .filter(|(_, key, _)| key.topic() == Some(topic))
+            {
+                generations.entry(key.clone()).or_default();
+            }
+            // Queued work can outlive its LRU entry.
+            for (key, generation) in generations.iter() {
+                if key.topic() == Some(topic) {
+                    generation.send_modify(|epoch| *epoch += 1);
+                }
             }
         }
         guard.retain(|(_, key, _), _| key.topic() != Some(topic));
@@ -936,8 +952,18 @@ impl SessionRuntimeCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(session_key)
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |epoch| *epoch.borrow())
+    }
+
+    /// Subscribe before resolving permissions. A queued caller keeps the
+    /// generation alive across idle sweeps until its last job leaves the queue.
+    pub(crate) fn watch_session_generation(&self, key: &SessionKey) -> watch::Receiver<u64> {
+        self.session_generations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key.clone())
+            .or_default()
+            .subscribe()
     }
 
     /// Mark every cached runtime for `session` as used right now, so the
@@ -979,8 +1005,8 @@ impl SessionRuntimeCache {
         guard.retain(|_, entry| now.duration_since(entry.last_used) < ttl);
         drop(guard);
 
-        // A generation is needed only while an older bootstrap can still
-        // finish and attempt insertion. Hold the inflight map while pruning so
+        // Keep generations for queued jobs and older bootstraps that can
+        // still attempt insertion. Hold the inflight map while pruning so
         // no new bootstrap can slip into the snapshot; active bootstraps keep
         // their session generation and the stale-insert guard remains intact.
         let inflight = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
@@ -988,10 +1014,11 @@ impl SessionRuntimeCache {
             .session_generations
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        generations.retain(|session, _| {
-            inflight
-                .keys()
-                .any(|(_, inflight_session, _)| inflight_session == session)
+        generations.retain(|session, generation| {
+            generation.receiver_count() > 0
+                || inflight
+                    .keys()
+                    .any(|(_, inflight_session, _)| inflight_session == session)
         });
     }
 
@@ -1026,7 +1053,12 @@ impl Drop for SessionRuntimeCache {
     }
 }
 
-async fn background_sweep_loop(inner: CacheStorage, idle_ttl: Duration, shutdown: Arc<Notify>) {
+async fn background_sweep_loop(
+    inner: CacheStorage,
+    idle_ttl: Duration,
+    shutdown: Arc<Notify>,
+    session_generations: SessionGenerations,
+) {
     loop {
         tokio::select! {
             _ = shutdown.notified() => break,
@@ -1034,6 +1066,11 @@ async fn background_sweep_loop(inner: CacheStorage, idle_ttl: Duration, shutdown
                 let now = Instant::now();
                 let mut guard = inner.write().await;
                 guard.retain(|_, entry| now.duration_since(entry.last_used) < idle_ttl);
+                drop(guard);
+                // A subscription alone creates a zero-generation entry. Once
+                // its last job leaves, absence has the same generation.
+                session_generations.lock().unwrap_or_else(|p| p.into_inner())
+                    .retain(|_, epoch| epoch.receiver_count() > 0 || *epoch.borrow() != 0);
             }
         }
     }
@@ -1050,14 +1087,12 @@ mod tests {
         let alias = SessionKey(format!("{}#default", base.0));
         let other = SessionKey(format!("{}#work", base.0));
 
-        cache.invalidate_session(&base).await;
-        assert_eq!(cache.session_generation(&base), 1);
-        assert_eq!(cache.session_generation(&alias), 1);
-        assert_eq!(cache.session_generation(&other), 0);
-
-        cache.invalidate_session(&alias).await;
-        assert_eq!(cache.session_generation(&base), 2);
-        assert_eq!(cache.session_generation(&alias), 2);
-        assert_eq!(cache.session_generation(&other), 0);
+        for (changed, epoch) in [(&base, 1), (&alias, 2)] {
+            cache.invalidate_session(changed).await;
+            for key in [&base, &alias] {
+                assert_eq!(cache.session_generation(key), epoch);
+            }
+            assert_eq!(cache.session_generation(&other), 0);
+        }
     }
 }
