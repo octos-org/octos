@@ -12982,11 +12982,14 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
             continue;
         };
         let family = families.entry(reg.name.to_owned()).or_insert_with(|| {
-            json!({
+            let mut family = json!({
                 "env": reg.api_key_env.unwrap_or(""),
-                "default_base_url": reg.default_base_url,
                 "models": []
-            })
+            });
+            if let Some(url) = reg.default_base_url {
+                family["default_base_url"] = json!(url);
+            }
+            family
         });
         let Some(models) = family.get_mut("models").and_then(Value::as_array_mut) else {
             continue;
