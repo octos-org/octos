@@ -23,6 +23,9 @@ use chrono::{DateTime, Utc};
 use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod connector_grants;
+pub(crate) mod connector_revisions;
+
 const CHATS_DIR: &str = "chats";
 const CHAT_WORKSPACES_DIR: &str = "chat-workspaces";
 
@@ -94,6 +97,8 @@ pub(crate) const CHAT_TOOLS: &[&str] = &[
 
 #[derive(Serialize, Deserialize)]
 struct ChatRecord {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    connector_grants: connector_grants::Grants,
     session_id: String,
     profile_id: String,
     created_at: DateTime<Utc>,
@@ -869,9 +874,14 @@ pub(crate) fn create(
     } else {
         private_dir(&root, true)?;
     }
+    let _locked = connector_grants::lock_records(&root)?;
+    if let Some(existing) = lookup(data_dir, session_id)? {
+        return Ok(existing);
+    }
     let name = folder_name(data_dir, session_id);
     private_dir(&root.join(&name), false)?;
     let record = serde_json::to_vec(&ChatRecord {
+        connector_grants: Default::default(),
         session_id: session_id.0.clone(),
         profile_id: profile_id.to_owned(),
         created_at: Utc::now(),
@@ -1182,25 +1192,37 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
         return Ok(());
     }
     let candidates = record_candidates(data_dir, session_id);
-    let mut present = 0;
-    for (_root, path) in &candidates {
-        let named = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ChatRecord>(&bytes).ok());
-        if named.is_some_and(|record| record.session_id != session_id.0) {
-            return Err(unusable("its record names another session"));
-        }
-        if path.try_exists()? {
-            present += 1;
+    let mut present = None;
+    for (root, path) in &candidates {
+        if path.try_exists()? && present.replace((root, path)).is_some() {
+            return Err(unusable("its record exists in multiple chat roots"));
         }
     }
-    if present > 1 {
-        return Err(unusable("its record exists in multiple chat roots"));
+    let Some((root, path)) = present else {
+        return Ok(());
+    };
+    let _locked = connector_grants::lock_records(root)?;
+    for (_, other) in &candidates {
+        if other != path && other.try_exists()? {
+            return Err(unusable("its record exists in multiple chat roots"));
+        }
     }
-    for (_root, path) in candidates {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            result => result?,
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let record = serde_json::from_slice::<ChatRecord>(&bytes).ok();
+    if record
+        .as_ref()
+        .is_some_and(|record| record.session_id != session_id.0)
+    {
+        return Err(unusable("its record names another session"));
+    }
+    std::fs::remove_file(path)?;
+    if let Some(record) = record {
+        for grant in record.connector_grants.into_values() {
+            connector_grants::cancel(grant.incarnation);
         }
     }
     Ok(())
@@ -1219,6 +1241,73 @@ pub(crate) fn confine_chat_tools(tools: &mut octos_agent::ToolRegistry) {
 mod server_root_tests {
     use super::*;
 
+    #[test]
+    fn connector_consent_is_scoped_and_old_approvals_cannot_restore_it() {
+        use connector_grants::{forget_tool, read, remember_tool, set_access};
+        let _layout = hidden_fixture_lock();
+        let (temp, _hidden) = tempdir_with_hidden_guard();
+        let dir = temp.path();
+        let store = crate::profiles::ProfileStore::open_unified(dir).unwrap();
+        let mut profile: crate::profiles::UserProfile = serde_json::from_value(serde_json::json!({
+            "id": "work", "name": "Work", "config": {"mcp_servers": [{"id": "db", "name": "Local", "command": "sqlite"}]},
+            "created_at": Utc::now(), "updated_at": Utc::now()
+        })).unwrap();
+        store.save(&profile).unwrap();
+        let lock = || connector_revisions::ProfileLock::acquire(&store, "work").unwrap();
+        let revision = lock().enable("db").unwrap();
+        let chat = SessionKey::with_profile("work", "api", "first");
+        let other = SessionKey::with_profile("work", "api", "second");
+        plant_legacy_chat(dir, "work", &chat);
+        plant_legacy_chat(dir, "work", &other);
+        assert!(read(dir, "work", &chat).unwrap().is_empty());
+        let enable = || {
+            set_access(dir, "work", &chat, "db", Some(revision))
+                .unwrap()
+                .unwrap()
+        };
+        let first = enable().incarnation;
+        remember_tool(dir, "work", &chat, "db", first, "read_query").unwrap();
+        assert_eq!(
+            enable().tools.into_iter().collect::<Vec<_>>(),
+            ["read_query"]
+        );
+        assert!(read(dir, "elsewhere", &chat).is_err());
+        assert!(read(dir, "work", &other).unwrap().is_empty());
+        assert!(
+            forget_tool(dir, "work", &chat, "db", "read_query")
+                .unwrap()
+                .unwrap()
+                .tools
+                .is_empty()
+        );
+        set_access(dir, "work", &chat, "db", None).unwrap();
+        assert_ne!(first, enable().incarnation);
+        assert!(remember_tool(dir, "work", &chat, "db", first, "write_query").is_err());
+        assert!(read(dir, "work", &chat).unwrap()["db"].tools.is_empty());
+        let chat_token =
+            connector_grants::token(read(dir, "work", &chat).unwrap()["db"].incarnation, None);
+        remove(dir, &chat).unwrap();
+        assert!(chat_token.is_cancelled());
+        plant_legacy_chat(dir, "work", &chat);
+        assert!(read(dir, "work", &chat).unwrap().is_empty());
+
+        let live = connector_grants::token(revision, None);
+        profile.config.mcp_servers[0].name = Some("Renamed".into());
+        store.save(&profile).unwrap();
+        assert_eq!(lock().revision("db").unwrap(), Some(revision));
+        assert!(!live.is_cancelled());
+        profile.config.mcp_servers[0].enabled = false;
+        store.save(&profile).unwrap();
+        assert!(live.is_cancelled());
+        profile.config.mcp_servers[0].enabled = true;
+        store.save(&profile).unwrap();
+        assert!(lock().revision("db").unwrap().is_none());
+        assert_ne!(lock().enable("db").unwrap(), revision);
+        store.delete("work").unwrap();
+        store.save(&profile).unwrap();
+        assert!(lock().revision("db").unwrap().is_none());
+    }
+
     /// A chat folder and record written the way a pre-upgrade server left
     /// them, so startup registration sees real legacy data (T-0670).
     fn plant_legacy_chat(data_dir: &Path, profile_id: &str, session_id: &SessionKey) -> PathBuf {
@@ -1229,6 +1318,7 @@ mod server_root_tests {
         std::fs::write(
             root.join(format!("{name}.json")),
             serde_json::to_vec(&ChatRecord {
+                connector_grants: Default::default(),
                 session_id: session_id.0.clone(),
                 profile_id: profile_id.to_owned(),
                 created_at: Utc::now(),
@@ -1996,6 +2086,7 @@ mod server_root_tests {
         std::fs::write(
             legacy_root.join(format!("{}.json", folder_name(&new_profile, &new_id))),
             serde_json::to_vec(&ChatRecord {
+                connector_grants: Default::default(),
                 session_id: new_id.0.clone(),
                 profile_id: "new".to_owned(),
                 created_at: Utc::now(),
