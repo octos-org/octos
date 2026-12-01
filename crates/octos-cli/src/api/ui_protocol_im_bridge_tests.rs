@@ -3,7 +3,6 @@
 use super::super::external_turns::tests::{Fixture, ScriptedLlm, restart, scripted, serve, unique};
 use super::super::tests::test_support::*;
 use super::*;
-use octos_agent::ToolApprovalRequester;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const BOT: i64 = 900;
@@ -281,8 +280,7 @@ async fn a_revoked_chat_gets_no_result() {
     let (bridge, channel) = bridge(&fx, &[&chat]);
 
     let held = bridge.handle(message(1, "hold")).await;
-    let turn = turn_id_for(&binding(ME, ME, &chat), 1);
-    let approval = raise(&fx, &bridge, &chat, &turn, "low");
+    let approval = raise(&bridge, &chat, "low");
     let keyboard = projected(&channel, 0).await;
     bridge.revoke(ME).await;
     assert_eq!(
@@ -505,36 +503,15 @@ fn press(chat: i64, sender: i64, data: &str) -> ImCallback {
     }
 }
 
-fn raise(
-    fx: &Fixture,
+pub(crate) fn raise(
     bridge: &ServeImBridge,
     chat: &BoundChat,
-    turn: &TurnId,
     risk: &str,
 ) -> tokio::task::JoinHandle<ToolApprovalDecision> {
-    let tool = format!("im-fixture-{risk}");
-    octos_core::ui_protocol::register_tool_approval_risk(&tool, risk);
-    let requester = UiProtocolApprovalRequester {
-        ws: bridge.turns.test_connection(),
-        ledger: fx.ledger.clone(),
-        contracts: fx.contracts.clone(),
-        state: fx.state.clone(),
-        peers_root: fx.profile.data_dir().join("peers"),
-        session_id: chat.session_id().clone(),
-        turn_id: turn.clone(),
-        features: ExternalTurns::ui_features(),
-    };
-    let request = ToolApprovalRequest {
-        tool_id: "fixture".into(),
-        tool_name: tool,
-        title: "Review".into(),
-        body: "Fixture approval".into(),
-        command: None,
-        cwd: None,
-        once_only: false,
-        host_tool: None,
-    };
-    tokio::spawn(async move { requester.request_approval(request).await })
+    let (turn, _) = bridge
+        .running_turn(chat.session_id())
+        .expect("running IM turn");
+    bridge.turns.request_fixture_approval(chat, turn, risk)
 }
 
 /// Wait for a keyboard the fake channel actually received.
@@ -562,9 +539,8 @@ async fn only_the_bound_chat_can_decide_a_live_approval_once() {
     let (_dir, _llm, fx, chat) = setup("im-approval").await;
     let other = fx.chat(&unique("im-other")).await;
     let (bridge, channel) = bridge(&fx, &[&chat, &other]);
-    let turn = turn_id_for(&binding(ME, ME, &chat), 1);
     let held = bridge.handle(message(1, "hold")).await;
-    let request = |risk| raise(&fx, &bridge, &chat, &turn, risk);
+    let request = |risk| raise(&bridge, &chat, risk);
     let click = |chat, sender, data: &str| bridge.handle_callback(press(chat, sender, data));
 
     let approve = request("low");

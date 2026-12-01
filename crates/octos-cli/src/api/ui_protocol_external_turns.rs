@@ -92,6 +92,13 @@ impl BoundChat {
         }
     }
 
+    pub(super) fn is_current(&self) -> std::io::Result<bool> {
+        Ok(
+            chat_workspace::lookup(&self.profile.data_dir, &self.session_id)?
+                .is_some_and(|chat| chat.profile_id == self.profile.id),
+        )
+    }
+
     pub(crate) fn session_id(&self) -> &SessionKey {
         &self.session_id
     }
@@ -439,11 +446,6 @@ impl ExternalTurns {
             typed_approvals: true,
             ..Default::default()
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_connection(&self) -> Arc<dyn TurnConnection> {
-        self.connection.clone()
     }
 
     fn caller(&self) -> ExternalCaller {

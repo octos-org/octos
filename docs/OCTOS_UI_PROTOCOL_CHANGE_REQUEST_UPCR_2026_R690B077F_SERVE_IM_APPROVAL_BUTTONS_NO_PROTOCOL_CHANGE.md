@@ -1,31 +1,13 @@
-# UPCR-2026-R690B077F — Telegram approval buttons for `serve.im` (no protocol change)
+# UPCR-2026-R690B077F — Telegram private-chat approval buttons for `serve.im`
 
-Status: proposed
-PR: #3379
+Status: proposed in #3379
 
 ## Decision record
 
-T-0690 (`docs/IM_REMOTE_CONTROL.md` §15) renders a pending OUP tool approval
-as Telegram inline buttons with one-time nonces: a press answers the
-SAME `approval/respond` call the in-app button would have made, over the
-bridge's ledger-only connection. Every refusal is fail-closed: unknown or
-replayed nonces, the wrong sender, a press from another chat or against
-another session (rejected WITHOUT touching the original entry — alan0x r2),
-an expired approval (its TTL), and an approval whose turn already ended.
+The Telegram bridge implements the approval flow in §8 of [IM remote control](IM_REMOTE_CONTROL.md). It consumes the existing typed approval event on its server-owned external connection. The existing protocol methods, error codes, event shapes and ownership rules continue to apply.
 
-Nothing on the wire changes:
+A private chat receives inline buttons for pending approvals with a server-classified low or medium risk. Other risks receive directions to the PWA. The callback carries a one-time nonce and a decision. The server maps that nonce to the approval UUID, bound chat, session and turn. Edits use the message ID returned when Telegram accepted the keyboard.
 
-- No method, params, result, error code, message, `data`, capability,
-  feature token or event shape is added, removed or altered. The buttons
-  are Telegram Bot API surfaces (inline keyboard + callback query), and the
-  decision travels the EXISTING `approval/respond` semantics with the same
-  scope/nonce the server already issued.
-- `api/ui_protocol_im_telegram.rs` additionally subscribes to callback
-  queries, answers them, and edits the button message to its terminal text;
-  `api/ui_protocol_im_bridge.rs` projects a pending approval to buttons,
-  validates the nonce, and invalidates only approvals that are expired or
-  ended on their own binding.
-- No raw chat/sender id, approval payload beyond the decision, or server
-  internals cross to Telegram beyond the button text the chat already saw.
+The bridge verifies the sender, chat membership, current turn, owning connection and pending approval before answering with one-decision scope. The button expires ten minutes after the ledger recorded the request. A callback from another binding leaves the original button usable. Cancellation and revocation retire the keyboard. If the server cannot confirm a decision, the bridge reports uncertainty and preserves a pending button. If Telegram loses the callback acknowledgement, the bridge rechecks server state before sending a notice.
 
-Cite this record elsewhere as `UPCR-2026-R690B077F`.
+The Telegram Bot API handles the keyboard, edits and callback acknowledgements. Feishu retains its existing private-message transport.

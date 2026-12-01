@@ -21,8 +21,7 @@
 //!
 //! `octos serve` makes a bridge for each `serve.im` bot (T-0654), fed by
 //! Telegram polling or a Feishu callback. The tests here drive it with a
-//! fake channel. Attachments, IM approvals and an outbox that redelivers
-//! results are later work.
+//! fake channel. Telegram projects eligible approvals onto private-chat buttons.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashSet;
@@ -549,7 +548,9 @@ impl<I: PlatformId> ServeImBridge<I> {
                     UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(e))
                         if e.turn_id == *turn_id =>
                     {
-                        self.project_approval(binding, e).await
+                        if let Some(at) = event.recorded_at {
+                            self.project_approval(binding, e, at).await;
+                        }
                     }
                     UiProtocolLedgerEvent::Notification(UiNotification::ApprovalDecided(e)) => {
                         let text = match e.decision {
@@ -588,7 +589,12 @@ impl<I: PlatformId> ServeImBridge<I> {
     /// high-risk one (permission tiers, network, writes outside the
     /// workspace, credentials/connectors), only a pointer to the PWA. A send
     /// failure drops the projection; the approval stays pending in the PWA.
-    async fn project_approval(&self, binding: &ImBinding<I>, event: ApprovalRequestedEvent) {
+    async fn project_approval(
+        &self,
+        binding: &ImBinding<I>,
+        event: ApprovalRequestedEvent,
+        observed_at: DateTime<Utc>,
+    ) {
         if !self.channel.buttons()
             || self.binding(binding.chat.clone()).is_none()
             || !matches!(
@@ -626,8 +632,13 @@ impl<I: PlatformId> ServeImBridge<I> {
             session_id: binding.target.session_id().clone(),
             turn_id: event.turn_id.clone(),
             message_id: None,
-            observed_at: Utc::now(),
+            observed_at,
         };
+        if entry.expired(Utc::now()) {
+            self.answer_or_send(binding.chat.clone(), "This approval expired.", None)
+                .await;
+            return;
+        }
         self.lock_buttons().insert(nonce.clone(), entry);
         let buttons = [
             ("Approve".to_owned(), format!("{CALLBACK_PREFIX}{nonce}:a")),
@@ -671,14 +682,18 @@ impl<I: PlatformId> ServeImBridge<I> {
     }
 
     async fn invalidate_matching(&self, matches: impl Fn(&PendingButton<I>) -> bool, text: &str) {
-        let removed: Vec<_> = self
-            .lock_buttons()
-            .extract_if(|_, entry| matches(entry))
-            .collect();
-        for (_, entry) in removed {
-            if let Some(id) = entry.message_id {
-                self.edit_button(entry.chat, id, text).await;
+        let mut edits = Vec::new();
+        self.lock_buttons().retain(|_, entry| {
+            if !matches(entry) {
+                return true;
             }
+            if let Some(id) = entry.message_id.take() {
+                edits.push((entry.chat.clone(), id));
+            }
+            false
+        });
+        for (chat, id) in edits {
+            self.edit_button(chat, id, text).await;
         }
     }
 
@@ -715,11 +730,6 @@ impl<I: PlatformId> ServeImBridge<I> {
             if entry.chat != callback.chat || entry.session_id != *binding.target.session_id() {
                 break 'checks "This approval is no longer open.";
             }
-            if BoundChat::verify(binding.target.profile().clone(), entry.session_id.clone())
-                .is_err()
-            {
-                break 'checks "This chat is no longer available.";
-            }
             // An approval whose turn already ended elsewhere is closed for
             // real: invalidate it on its own binding.
             if self
@@ -729,11 +739,6 @@ impl<I: PlatformId> ServeImBridge<I> {
                 self.invalidate_button(&entry.approval_id, "This approval is no longer open.")
                     .await;
                 break 'checks "This approval is no longer open.";
-            }
-            if entry.expired(Utc::now()) {
-                self.invalidate_button(&entry.approval_id, "This approval expired.")
-                    .await;
-                break 'checks "This approval expired; answer it in octos if it is still open.";
             }
             match self.turns.record(&binding.target, &entry.turn_id).await {
                 Ok(TurnRecord::Running) => {}
@@ -754,6 +759,25 @@ impl<I: PlatformId> ServeImBridge<I> {
                 self.invalidate_button(&entry.approval_id, "This approval is no longer open.")
                     .await;
                 break 'checks "This approval is no longer open.";
+            }
+            match binding.target.is_current() {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.invalidate_button(&entry.approval_id, "This chat is no longer available.")
+                        .await;
+                    break 'checks "This chat is no longer available.";
+                }
+                Err(_) => {
+                    break 'checks "The chat status could not be confirmed. Check it in octos.";
+                }
+            }
+            if entry.expired(Utc::now()) {
+                self.invalidate_button(&entry.approval_id, "This approval expired.")
+                    .await;
+                break 'checks "This approval expired; answer it in octos if it is still open.";
+            }
+            if self.binding(callback.chat.clone()).is_none() {
+                break 'checks "This chat is not linked to octos.";
             }
             let decision = match decision {
                 "a" => ApprovalDecision::Approve,

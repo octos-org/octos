@@ -437,44 +437,36 @@ async fn neither_an_unreadable_update_nor_a_panic_holds_up_the_bot_and_it_is_pol
     poller.abort();
 }
 
-/// T-0690: a button press, the keyboard, the ACK and the invalidating edit.
 #[tokio::test]
 async fn approval_buttons_press_and_edit_through_the_bot_api() {
-    let press = json!({ "update_id": 9, "callback_query": { "id": "cb-9", "from": { "id": ME, "is_bot": false }, "data": "imp:0123456789abcdef:a", "message": { "message_id": 42, "date": 1, "chat": { "id": ME, "type": "private" } } } });
-    let update: Update = serde_json::from_value(press).unwrap();
-    let callback = im_callback(update.callback_query.as_ref().unwrap()).unwrap();
-    let got = (
-        callback.chat,
-        callback.callback_id.as_str(),
-        callback.data.as_str(),
-    );
-    assert_eq!(got, (ME, "cb-9", "imp:0123456789abcdef:a"));
-
-    let (fake, url) = FakeTelegram::start().await;
-    let bot = TelegramBotApi::new(&url, TOKEN);
-    let keyboard = [vec![("Approve".to_owned(), "imp:x:a".to_owned())]];
-    let id = bot
-        .send_message_keyboard(ME, "Approval", false, None, &keyboard)
-        .await
-        .unwrap();
-    bot.answer_callback_query("cb-9", Some("Approved."), false)
-        .await
-        .unwrap();
-    bot.edit_message_text(ME, id, "Approved.", false)
-        .await
-        .unwrap();
-    let calls = fake.calls.lock().unwrap();
-    let called = |method: &str| &calls.iter().find(|(m, ..)| m == method).unwrap().1;
-    assert_eq!(
-        called("sendMessage")["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
-        json!("imp:x:a")
-    );
-    assert_eq!(
-        called("answerCallbackQuery")["callback_query_id"],
-        json!("cb-9")
-    );
-    assert_eq!(
-        called("editMessageText")["reply_markup"]["inline_keyboard"],
-        json!([])
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let llm = scripted();
+    let fx = serve(dir.path(), llm.clone()).await;
+    let chat = fx.chat(&unique("approval-bot")).await;
+    let (api, url) = FakeTelegram::start().await;
+    let im = start_telegram(&fx, chat.session_id(), dir.path(), &url).await;
+    let call = |method: &str| {
+        api.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, ..)| m == method)
+            .map(|(_, body, _)| body.clone())
+    };
+    api.push(update(8, ME, "private", "hold"));
+    until("admitted turn", || api.asked_from(9).then_some(())).await;
+    let approval = super::super::im_bridge::tests::raise(&im.bridges[0], &chat, "low");
+    let sent = until("keyboard", || call("sendMessage")).await;
+    let data = &sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"];
+    let message = json!({ "message_id": 42, "date": 1, "chat": { "id": ME, "type": "private" } });
+    api.push(json!({ "update_id": 9, "callback_query": {
+        "id": "cb-9", "from": { "id": ME, "is_bot": false }, "data": data, "message": message
+    }}));
+    let ack = until("callback ACK", || call("answerCallbackQuery")).await;
+    assert_eq!(ack["callback_query_id"], "cb-9");
+    assert_eq!(approval.await.unwrap(), ToolApprovalDecision::Approve);
+    let edit = until("original message edit", || call("editMessageText")).await;
+    assert_eq!(edit["message_id"], 1);
+    assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
+    llm.release.add_permits(1);
 }
