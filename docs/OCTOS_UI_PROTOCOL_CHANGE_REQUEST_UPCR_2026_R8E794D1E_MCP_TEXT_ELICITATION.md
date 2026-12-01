@@ -14,6 +14,8 @@ For an operator-reviewed stdio connector/tool, bind the permitted field and its 
 
 Only an eligible, call-scoped MCP connection advertises `{"elicitation":{"form":{}}}` during initialization. The server issues `elicitation/create` only after this handshake. There is no corresponding server capability bit. On a connection without a provable association between the child request and a single active parent call, do not offer this facility. An already-initialized legacy connection keeps its original capabilities.
 
+A fresh stdio process is appropriate only for tools the operator has reviewed for isolated invocation. A tool that relies on existing process state keeps its shared connection. Opening the isolated connection must never dispatch the tool a second time or retry an uncertain invocation.
+
 ## OUP frames
 
 On the owning connection send `mcp/elicitation/requested` with the following params:
@@ -51,6 +53,8 @@ Validate ownership before revealing the pending state or validating the answer. 
 An explicit form cancellation is a result on the server-originated request. A Core-initiated cancellation notification for the parent `tools/call` names the client-originated ID. Do not interchange these directions.
 
 ## Review and rollout
+
+Two concurrent Paper Board processes both sent the string request ID `form-1` for the integer tool call ID `1`. In an isolated Rust client using rmcp 2.1.0, the first received a single accepted value after two concurrent submissions. The second received only a cancellation. Independently, decoding and re-encoding a schema through the same SDK discarded a string `pattern`. Validate the original form parameters before that conversion. Keep withdrawal and the final write on the same transport generation so a queued answer cannot be delivered after the request is retired.
 
 Review the provenance of the configured public field, parent-call binding on stdio, and who may consume the pending handle. Test accepted/cancelled Paper Board wire frames, old and mixed versions, withdrawal, owner disconnect, connector exit, interrupted turns, malformed answers and duplicate responses. Verify the normal user entry point with two independent sessions. Update the protocol catalog, wire types and fixtures on acceptance. Clients that do not implement input keep the existing text fallback, including the TUI.
 
