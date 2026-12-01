@@ -161,6 +161,7 @@ pub struct SessionRuntimeCache {
 struct CacheEntry {
     /// The cached per-session runtime.
     runtime: Arc<SessionRuntime>,
+    peer_permissions: Option<EffectivePermissions>,
     /// Monotonic timestamp of the most recent
     /// [`SessionRuntimeCache::get_or_init`] hit. Used by the
     /// eviction logic to identify idle entries.
@@ -508,7 +509,7 @@ impl SessionRuntimeCache {
     /// Look up or build a session runtime using explicit effective
     /// permissions. Callers should invalidate a cached session before changing
     /// permission policy; cache hits intentionally keep the first bootstrapped
-    /// runtime for a session key.
+    /// runtime for a session key unless its peer binding supplies a new policy.
     pub async fn get_or_init_with_permissions(
         &self,
         profile: &Arc<ProfileRuntime>,
@@ -537,7 +538,7 @@ impl SessionRuntimeCache {
     /// Look up or build a session runtime using explicit effective
     /// permissions plus an optional, already-validated sandbox override.
     /// Cache hits intentionally keep the first bootstrapped runtime for a
-    /// session key, including its sandbox policy.
+    /// session key, subject to current peer permissions and workspace bindings.
     pub async fn get_or_init_with_permissions_and_sandbox(
         &self,
         profile: &Arc<ProfileRuntime>,
@@ -558,6 +559,10 @@ impl SessionRuntimeCache {
         // identity separates the same key opened against different project
         // cwds (flag on) while staying constant — `profile.data_dir` — for
         // every session when the flag is off (byte-identical legacy keying).
+        // Ordinary peer topics can be opened before staging. A new binding
+        // supplies a selection even when no explicit SET invalidated the cache.
+        let peer_permissions = super::session_permissions::is_peer_permission_topic(&session_key)
+            .then_some(permissions);
         let key_root = super::session::resolve_sessions_root_from_hint(
             profile,
             workspace_hint.as_deref(),
@@ -588,7 +593,9 @@ impl SessionRuntimeCache {
                         // permissions. Drop it and rebuild.
                         // UPCR-2026-R1EFC56A3: likewise a chat whose folder
                         // was removed or replaced since it was cached.
-                        if entry.runtime.app_binding_is_current()
+                        if (entry.peer_permissions == peer_permissions
+                            || self.session_generation(&session_key) != permissions_epoch)
+                            && entry.runtime.app_binding_is_current()
                             && entry.runtime.chat_binding_is_current()
                         {
                             entry.last_used = Instant::now();
@@ -706,6 +713,7 @@ impl SessionRuntimeCache {
                                 .insert_with_eviction(
                                     key.clone(),
                                     runtime,
+                                    peer_permissions,
                                     generation_at_start,
                                     session_generation_at_start,
                                 )
@@ -762,6 +770,7 @@ impl SessionRuntimeCache {
         &self,
         key: CacheKey,
         runtime: Arc<SessionRuntime>,
+        peer_permissions: Option<EffectivePermissions>,
         generation_at_start: u64,
         session_generation_at_start: u64,
     ) -> Arc<SessionRuntime> {
@@ -792,7 +801,9 @@ impl SessionRuntimeCache {
         // `Arc` — the caller will hand THAT Arc back, not the
         // redundant one we built.
         let existing = guard.get_mut(&key).and_then(|entry| {
-            if Arc::ptr_eq(&entry.runtime.profile, &runtime.profile) {
+            if Arc::ptr_eq(&entry.runtime.profile, &runtime.profile)
+                && entry.peer_permissions == peer_permissions
+            {
                 entry.last_used = Instant::now();
                 Some(Arc::clone(&entry.runtime))
             } else {
@@ -823,6 +834,7 @@ impl SessionRuntimeCache {
             key,
             CacheEntry {
                 runtime,
+                peer_permissions,
                 last_used: Instant::now(),
                 estimated_bytes: SESSION_RUNTIME_BASE_BYTES,
             },

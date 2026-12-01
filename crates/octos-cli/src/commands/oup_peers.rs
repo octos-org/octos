@@ -14,18 +14,13 @@ use super::oup_session::{OupFrontend, OupSession};
 
 pub(crate) struct OupPeerHost {
     state: Arc<crate::api::AppState>,
-    permissions: octos_agent::EffectivePermissions,
     peers: Mutex<HashMap<SessionKey, (CancellationToken, JoinHandle<()>)>>,
 }
 
 impl OupPeerHost {
-    pub(crate) fn new(
-        state: Arc<crate::api::AppState>,
-        permissions: octos_agent::EffectivePermissions,
-    ) -> Self {
+    pub(crate) fn new(state: Arc<crate::api::AppState>) -> Self {
         Self {
             state,
-            permissions,
             peers: Mutex::new(HashMap::new()),
         }
     }
@@ -56,12 +51,11 @@ impl OupPeerHost {
             return None;
         }
         let state = self.state.clone();
-        let permissions = self.permissions;
         let stop = CancellationToken::new();
         let stopped = stop.clone();
         let (ready, receiver) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            if let Err(error) = serve_peer(state, event, permissions, stopped, ready).await {
+            if let Err(error) = serve_peer(state, event, stopped, ready).await {
                 eprintln!("Peer session failed: {error}");
             }
         });
@@ -202,13 +196,12 @@ impl OupFrontend for PeerFrontend {
 async fn serve_peer(
     state: Arc<crate::api::AppState>,
     event: PeerStagedEvent,
-    permissions: octos_agent::EffectivePermissions,
     stop: CancellationToken,
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) -> Result<()> {
     let key = SessionKey(format!("{}#{}", event.session_id.base_key(), event.topic));
     let session =
-        match OupSession::open(state, key, std::path::Path::new(&event.cwd), permissions).await {
+        match OupSession::open(state, key, std::path::Path::new(&event.cwd), None, true).await {
             Ok(session) => session,
             Err(error) => {
                 let _ = ready.send(Err(error.to_string()));
@@ -289,6 +282,18 @@ mod tests {
         let state = factory.oup_state().await.unwrap();
         let root = data.path().join("peers");
         let master = SessionKey::with_profile(octos_core::MAIN_PROFILE_ID, "cli", "restore-peer");
+        use crate::runtime::session_permissions::{
+            StoredSessionPermissionProfile, persist_session_permission, session_permission_profiles,
+        };
+        let scope = master.profile_id();
+        let parent_policy = StoredSessionPermissionProfile {
+            selection: PermissionProfileSelection {
+                mode: PermissionProfileMode::ReadOnly,
+                network: PermissionNetworkPolicy::Deny,
+            },
+            approval_policy: Some(octos_agent::ApprovalPolicy::Never),
+        };
+        persist_session_permission(data.path(), scope, &master, parent_policy).unwrap();
         let staged = crate::peers::stage_peer_with_budget(
             &root,
             workspace.path(),
@@ -303,8 +308,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let permissions = octos_agent::EffectivePermissions::workspace_write();
-        let first = OupPeerHost::new(state.clone(), permissions);
+        // The binding owns the selection from staging even if the parent changes.
+        persist_session_permission(data.path(), scope, &master, Default::default()).unwrap();
+        let first = OupPeerHost::new(state.clone());
         assert_eq!(first.restore(&master, workspace.path()).await.unwrap(), 1);
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while !root.join(&staged.slug).join("result.md").exists() {
@@ -315,8 +321,23 @@ mod tests {
         .unwrap();
         first.close().await;
         assert_eq!(model.0.load(Ordering::SeqCst), 1);
-        let second = OupPeerHost::new(state, permissions);
+        let peer = SessionKey(format!("{}#{}", master.base_key(), staged.topic));
+        let current = || {
+            session_permission_profiles()
+                .get_state_explicit(&peer, scope)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(current(), parent_policy);
+        let stricter = StoredSessionPermissionProfile {
+            approval_policy: Some(octos_agent::ApprovalPolicy::Ask),
+            ..parent_policy
+        };
+        persist_session_permission(data.path(), scope, &peer, stricter).unwrap();
+        session_permission_profiles().remove(&peer, scope);
+        let second = OupPeerHost::new(state);
         assert_eq!(second.restore(&master, workspace.path()).await.unwrap(), 1);
+        assert_eq!(current(), stricter);
         assert_eq!(second.restore(&master, workspace.path()).await.unwrap(), 0);
         assert_eq!(
             crate::peers::peer_trusted_session(octos_core::MAIN_PROFILE_ID, &staged.slug),
@@ -395,7 +416,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let host = OupPeerHost::new(state, octos_agent::EffectivePermissions::workspace_write());
+        let host = OupPeerHost::new(state);
         assert_eq!(host.restore(&master, workspace.path()).await.unwrap(), 0);
         assert_eq!(model.0.load(Ordering::SeqCst), 0);
         host.close().await;
@@ -429,7 +450,7 @@ mod tests {
         )
         .unwrap();
         std::fs::remove_file(root.join(&legacy.slug).join("workspace-root")).unwrap();
-        let host = OupPeerHost::new(state, octos_agent::EffectivePermissions::workspace_write());
+        let host = OupPeerHost::new(state);
         assert_eq!(host.restore(&master, workspace.path()).await.unwrap(), 0);
         let fenced = crate::peers::stage_peer_with_budget(
             &root,

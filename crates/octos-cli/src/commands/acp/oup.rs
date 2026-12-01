@@ -56,15 +56,9 @@ async fn open(
         // ACP v1 has request_permission, but no standard structured question
         // response. Do not negotiate OUP's blocking question extension; the
         // common backend returns the normal unsupported-client tool result.
-        let oup = OupSession::open_with_questions(
-            state.clone(),
-            key,
-            &cwd,
-            octos_agent::EffectivePermissions::workspace_write(),
-            false,
-        )
-        .await
-        .map_err(internal)?;
+        let oup = OupSession::open(state.clone(), key, &cwd, None, false)
+            .await
+            .map_err(internal)?;
         Ok(Arc::new(ProtocolSession {
             oup,
             cancelled: PromptCancellation::default(),
@@ -72,10 +66,7 @@ async fn open(
             busy_watch: tokio::sync::watch::channel(false).0,
             idle_started: AtomicBool::new(false),
             segments: std::sync::Mutex::new(AssistantTextProjection::default()),
-            peers: crate::commands::oup_peers::OupPeerHost::new(
-                state,
-                octos_agent::EffectivePermissions::workspace_write(),
-            ),
+            peers: crate::commands::oup_peers::OupPeerHost::new(state),
         }))
     })
     .await

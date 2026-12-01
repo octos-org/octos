@@ -12050,9 +12050,12 @@ async fn ensure_session_permission_loaded_with_fallback(
     authorized_profile_id: Option<&str>,
     fallback_data_dir: Option<PathBuf>,
 ) -> Result<(), RpcError> {
-    if session_permission_profiles()
-        .get_state_explicit(session_id, authorized_profile_id)
-        .is_some()
+    // A topic can acquire a new peer binding while Core is running. Re-read
+    // its effective selection, including the binding, before reusing a runtime.
+    if !crate::runtime::session_permissions::is_peer_permission_topic(session_id)
+        && session_permission_profiles()
+            .get_state_explicit(session_id, authorized_profile_id)
+            .is_some()
     {
         return Ok(());
     }
@@ -16865,6 +16868,7 @@ async fn raw_peer_prepare(
         // codex #6 — the originating session owns this member; `stage_peer`
         // records it atomically BEFORE brief.md and rolls staging back on
         // failure. Absent session_id (profile-scoped prepare) = no owner.
+        let member_profile_id = profile_id.clone();
         let member_originator = params
             .session_id
             .as_ref()
@@ -16879,6 +16883,7 @@ async fn raw_peer_prepare(
                 &member_seed,
                 member_name.as_deref(),
                 member_originator.as_deref(),
+                Some(&member_profile_id),
                 &member_brief,
                 member_worktree,
                 // peer/prepare RPC does not (yet) carry a goal context; the
@@ -17325,11 +17330,23 @@ fn raw_peer_context_open_from(
             false
         }
         None => {
+            let peer_session = SessionKey(format!("{}#peer-{slug}", params.session_id.base_key()));
+            let data_dir = peers_root
+                .parent()
+                .ok_or_else(|| RpcError::internal_error("missing peer data directory"))?;
+            let initial_permission =
+                crate::runtime::session_permissions::InitialPeerPermission::capture(
+                    data_dir,
+                    Some(&profile_id),
+                    &peer_session,
+                )
+                .map_err(session_permission_error_to_rpc)?;
             write_context_binding(
                 &peers_root,
                 &slug,
                 &context_id,
                 &PeerContextBinding {
+                    initial_permission,
                     version: 1,
                     cwd: requested_cwd.clone(),
                     memory_namespace: namespace.clone(),
@@ -41357,6 +41374,7 @@ async fn run_standalone_turn(
             )));
             let fork_peers_root = session_runtime.profile.data_dir.join("peers");
             let fork_origin_session = session_id.to_string();
+            let fork_profile = session_runtime.profile.profile_id.clone();
             tool_registry.register(octos_agent::PeerForkTool::new(Arc::new(
                 move |ident: String, name: Option<String>| {
                     crate::peers::fork_staged_peer(
@@ -41364,6 +41382,7 @@ async fn run_standalone_turn(
                         &ident,
                         &fork_origin_session,
                         name.as_deref(),
+                        Some(&fork_profile),
                     )
                 },
             )));

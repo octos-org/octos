@@ -1,6 +1,6 @@
 //! Durable, profile-scoped session permission selections.
 //!
-//! Legacy means "no record": only a missing file inherits the server default.
+//! A session without its own record inherits its bound parent selection or the server default.
 //! Corrupt, partial, misplaced, unreadable, or unwritable records are errors and
 //! are remembered as such instead of falling back to wider permissions.
 
@@ -30,7 +30,7 @@ fn canonical_session_identity(session_id: &SessionKey) -> SessionKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredSessionPermissionProfile {
     pub selection: PermissionProfileSelection,
     pub approval_policy: Option<ApprovalPolicy>,
@@ -126,7 +126,7 @@ impl SessionPermissionProfileStore {
         &self,
         key: PermissionKey,
         expected_generation: u64,
-        value: PermissionResult,
+        value: Option<PermissionResult>,
     ) -> bool {
         let mut generations = self
             .generations
@@ -137,10 +137,15 @@ impl SessionPermissionProfileStore {
         }
         // Keep the generation guard through publication so a writer cannot bump
         // between the comparison and the entry update.
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(key.clone(), value);
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(value) = value {
+            entries.insert(key.clone(), value);
+        } else {
+            entries.remove(&key);
+        }
         generations.entry(key).or_insert(expected_generation);
         true
     }
@@ -490,6 +495,133 @@ fn read_record(
     record.validate(data_dir, &path).map(Some)
 }
 
+pub(crate) fn is_peer_permission_topic(session: &SessionKey) -> bool {
+    session.topic().is_some_and(|topic| {
+        topic.starts_with("peer-")
+            || topic.starts_with(crate::peers::app_binding::PEER_CONTEXT_TOPIC_PREFIX)
+    })
+}
+
+/// Keep a binding snapshot in the profile and session that supplied it. Two
+/// profiles may share a data directory and may use identical raw wire IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InitialPeerPermission {
+    profile_id: String,
+    parent: SessionKey,
+    policy: StoredSessionPermissionProfile,
+}
+
+impl InitialPeerPermission {
+    pub(crate) fn capture(
+        data_dir: &Path,
+        profile_id: Option<&str>,
+        parent: &SessionKey,
+    ) -> Result<Option<Self>, SessionPermissionError> {
+        let profile_id = profile_id
+            .or_else(|| parent.profile_id())
+            .unwrap_or("_main");
+        Ok(
+            bound_session_permission(data_dir, Some(profile_id), parent)?.map(|policy| Self {
+                profile_id: profile_id.to_owned(),
+                parent: parent.clone(),
+                policy,
+            }),
+        )
+    }
+
+    fn for_parent(
+        &self,
+        profile_id: Option<&str>,
+        parent: &SessionKey,
+    ) -> Option<StoredSessionPermissionProfile> {
+        (self.parent == *parent
+            && self.profile_id
+                == profile_id
+                    .or_else(|| parent.profile_id())
+                    .unwrap_or("_main"))
+        .then_some(self.policy)
+    }
+}
+
+/// A saved choice takes precedence over the initial policy of a bound child.
+/// Older bindings only recorded the originator. Resolve that exact identity
+/// within this profile, including its topic, when the snapshot is absent.
+fn bound_session_permission(
+    data_dir: &Path,
+    profile_id: Option<&str>,
+    session_id: &SessionKey,
+) -> Result<Option<StoredSessionPermissionProfile>, SessionPermissionError> {
+    use crate::peers::{app_binding, peer_io, staged_peer_dir};
+    let peers = data_dir.join("peers");
+    let mut current = session_id.clone();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if let Some(Err(error)) =
+            session_permission_profiles().get_state_explicit(&current, profile_id)
+        {
+            return Err(error);
+        }
+        if let Some(stored) = read_record(data_dir, profile_id, &current)? {
+            return Ok(Some(stored));
+        }
+        let Some(topic) = current.topic() else {
+            return Ok(None);
+        };
+        let context = app_binding::parse_context_topic(topic);
+        let Some(slug) = context
+            .map(|(slug, _)| slug)
+            .or_else(|| topic.strip_prefix("peer-"))
+        else {
+            return Ok(None);
+        };
+        let Some(dir) = staged_peer_dir(&peers, slug) else {
+            return Ok(None);
+        };
+        let owner = match peer_io::read_peer_identity_file(&dir, "originator") {
+            peer_io::PeerFileRead::Valid(owner) => SessionKey(owner.trim().to_owned()),
+            peer_io::PeerFileRead::Missing => return Ok(None),
+            peer_io::PeerFileRead::Invalid(error) => {
+                return Err(SessionPermissionError::invalid(error.to_string()));
+            }
+        };
+        if owner.base_key() != current.base_key() {
+            return Ok(None);
+        }
+        if !seen.insert(current.clone()) {
+            return Err(SessionPermissionError::invalid(
+                "cyclic peer permission binding",
+            ));
+        }
+        let (parent, snapshot) = if let Some((_, id)) = context {
+            if app_binding::validate_context_id(id).is_err() {
+                return Ok(None);
+            }
+            let Some(binding) = app_binding::read_context_binding(&peers, slug, id) else {
+                return Ok(None);
+            };
+            (
+                SessionKey(format!("{}#peer-{slug}", owner.base_key())),
+                binding.initial_permission,
+            )
+        } else {
+            let snapshot = peer_io::read_peer_control_file(
+                &dir,
+                "initial-permission.json",
+                peer_io::PEER_FILE_READ_CAP_SMALL,
+            )
+            .map_err(|error| SessionPermissionError::io(error.to_string()))?
+            .map(|s| serde_json::from_str::<InitialPeerPermission>(&s))
+            .transpose()
+            .map_err(|error| SessionPermissionError::invalid(error.to_string()))?;
+            (owner, snapshot)
+        };
+        if let Some(initial) = snapshot.and_then(|s| s.for_parent(profile_id, &parent)) {
+            return Ok(Some(initial));
+        }
+        current = parent;
+    }
+}
+
 pub fn load_session_permission(
     data_dir: &Path,
     profile_id: Option<&str>,
@@ -497,17 +629,20 @@ pub fn load_session_permission(
 ) -> Result<Option<StoredSessionPermissionProfile>, SessionPermissionError> {
     let store = session_permission_profiles();
     let (key, generation) = store.begin_read(session_id, profile_id);
-    match read_record(data_dir, profile_id, session_id) {
+    match bound_session_permission(data_dir, profile_id, session_id) {
         Ok(Some(state)) => {
-            if store.publish_read(key, generation, Ok(state)) {
+            if store.publish_read(key, generation, Some(Ok(state))) {
                 Ok(Some(state))
             } else {
                 Ok(None)
             }
         }
-        Ok(None) => Ok(None),
+        Ok(None) => {
+            store.publish_read(key, generation, None);
+            Ok(None)
+        }
         Err(error) => {
-            if store.publish_read(key, generation, Err(error.clone())) {
+            if store.publish_read(key, generation, Some(Err(error.clone()))) {
                 Err(error)
             } else {
                 Ok(None)
@@ -850,7 +985,7 @@ mod tests {
             restricted.selection,
             restricted.approval_policy,
         );
-        assert!(!store.publish_read(key.clone(), before_set, Ok(old)));
+        assert!(!store.publish_read(key.clone(), before_set, Some(Ok(old))));
         assert_eq!(
             store
                 .get_state_explicit(&session, Some("unit-race"))
@@ -862,7 +997,7 @@ mod tests {
 
         let before_delete = store.generation(&key);
         store.remove(&session, Some("unit-race"));
-        assert!(!store.publish_read(key, before_delete, Ok(old)));
+        assert!(!store.publish_read(key, before_delete, Some(Ok(old))));
         assert!(
             store
                 .get_state_explicit(&session, Some("unit-race"))
@@ -872,6 +1007,6 @@ mod tests {
         let topic = SessionKey(format!("{}#work", session.0));
         let (topic_key, before_scope_delete) = store.begin_read(&topic, Some("unit-race"));
         store.remove_scope(&session, Some("unit-race"));
-        assert!(!store.publish_read(topic_key, before_scope_delete, Ok(old)));
+        assert!(!store.publish_read(topic_key, before_scope_delete, Some(Ok(old))));
     }
 }

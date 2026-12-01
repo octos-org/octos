@@ -2390,6 +2390,7 @@ pub(crate) fn stage_peer_with_budget(
         seed,
         name,
         originator,
+        None,
         brief,
         worktree,
         goal_id,
@@ -2413,6 +2414,7 @@ pub(crate) fn stage_peer_with_inputs(
     seed: &str,
     name: Option<&str>,
     originator: Option<&str>,
+    profile_id: Option<&str>,
     brief: &str,
     worktree: bool,
     goal_id: Option<&str>,
@@ -2427,6 +2429,22 @@ pub(crate) fn stage_peer_with_inputs(
             "token_budget must be a positive integer",
         ));
     }
+    // Read the parent's selection before reserving anything. A failed read
+    // cannot publish a peer that would start with the profile default.
+    let initial_permission = if let Some(owner) = originator {
+        let owner = SessionKey(owner.to_owned());
+        let data_dir = peers_root
+            .parent()
+            .ok_or_else(|| RpcError::internal_error("missing peer data directory"))?;
+        crate::runtime::session_permissions::InitialPeerPermission::capture(
+            data_dir,
+            profile_id.or_else(|| owner.profile_id()),
+            &owner,
+        )
+        .map_err(|error| RpcError::internal_error(error.detail))?
+    } else {
+        None
+    };
     // A NAMED peer reserves its EXACT (name-derived) slug and rejects
     // collisions — a name is the primary address, so it must be unique and
     // stable. An unnamed (legacy `peer/prepare`) peer keeps the auto-suffix
@@ -2575,6 +2593,20 @@ pub(crate) fn stage_peer_with_inputs(
             cleanup_staged_peer(workspace_root, &slug, &peer_dir);
             return Err(RpcError::internal_error(format!(
                 "failed to record peer originator: {err}"
+            )));
+        }
+    }
+
+    if let Some(initial) = initial_permission {
+        let written = serde_json::to_string(&initial)
+            .map_err(std::io::Error::other)
+            .and_then(|json| {
+                peer_io::write_peer_file_durable(&peer_dir, "initial-permission.json", &json)
+            });
+        if let Err(error) = written {
+            cleanup_staged_peer(workspace_root, &slug, &peer_dir);
+            return Err(RpcError::internal_error(format!(
+                "failed to record initial peer permission: {error}"
             )));
         }
     }
@@ -3074,6 +3106,7 @@ pub(crate) fn build_peer_handoff_callback(
             &request.name,
             Some(&request.name),
             Some(originator.as_str()),
+            Some(&profile_id),
             &request.brief,
             effective_worktree,
             // Explicit goal_id wins; else the master's active goal (auto-bind).
@@ -4456,6 +4489,7 @@ pub(crate) fn fork_staged_peer(
     ident: &str,
     origin_session: &str,
     new_name: Option<&str>,
+    profile_id: Option<&str>,
 ) -> Result<(String, String), String> {
     let slug = resolve_peer_name_to_slug(peers_root, ident).ok_or_else(|| {
         format!("no peer named '{ident}' — check the name (or slug) with peer_list")
@@ -4537,6 +4571,7 @@ pub(crate) fn fork_staged_peer(
         &fork_name,
         named,
         Some(origin_session),
+        profile_id,
         &brief,
         false,
         None,
@@ -4692,14 +4727,15 @@ mod reopen_fork_tests {
         assert!(persist_peer_task_id_binding(&peers, &slug, "task-source-1"));
 
         // Permission denied: only the source's originator may fork it.
-        let denied = fork_staged_peer(&peers, "analyst", "web:tester#other", None).unwrap_err();
+        let denied =
+            fork_staged_peer(&peers, "analyst", "web:tester#other", None, None).unwrap_err();
         assert!(denied.contains("not the owner"), "{denied}");
         assert!(
             !peers.join("analyst-fork").exists(),
             "a refused fork leaves nothing"
         );
 
-        let (new_slug, note) = fork_staged_peer(&peers, "analyst", MASTER, None).unwrap();
+        let (new_slug, note) = fork_staged_peer(&peers, "analyst", MASTER, None, None).unwrap();
         assert_ne!(new_slug, slug, "a fork is a NEW identity");
         assert!(note.contains("NOT"), "{note}");
         let fork_dir = peers.join(&new_slug);
@@ -4769,8 +4805,8 @@ mod reopen_fork_tests {
         .slug;
 
         // Two unnamed forks: distinct slugs and NO shared display name.
-        let (first, _) = fork_staged_peer(&peers, "analyst", MASTER, None).unwrap();
-        let (second, _) = fork_staged_peer(&peers, "analyst", MASTER, None).unwrap();
+        let (first, _) = fork_staged_peer(&peers, "analyst", MASTER, None, None).unwrap();
+        let (second, _) = fork_staged_peer(&peers, "analyst", MASTER, None, None).unwrap();
         assert_ne!(first, second);
         for fork in [&first, &second] {
             let fork_dir = peers.join(fork);
@@ -4797,7 +4833,7 @@ mod reopen_fork_tests {
         // A fenced source is refused and leaves nothing behind.
         let dir = peers.join(&slug);
         peer_io::write_peer_file_atomic(&dir, "workspace-mode", "fenced").unwrap();
-        let err = fork_staged_peer(&peers, "analyst", MASTER, None).unwrap_err();
+        let err = fork_staged_peer(&peers, "analyst", MASTER, None, None).unwrap_err();
         assert!(err.contains("fenced"), "{err}");
         let count = std::fs::read_dir(&peers).unwrap().count();
         assert_eq!(
@@ -4826,13 +4862,13 @@ mod reopen_fork_tests {
             peer_is_closed(&peers, &slug),
             "the purge's close marker survives"
         );
-        let err = fork_staged_peer(&peers, "researcher", MASTER, None).unwrap_err();
+        let err = fork_staged_peer(&peers, "researcher", MASTER, None, None).unwrap_err();
         assert!(err.contains("tombstone"), "{err}");
         assert!(!peers.join("researcher-fork").exists());
         // Finalized tombstone: still refused (a purge owns the slug's residue).
         purge::finalize_slug_tombstone(&peers, &slug, "2026-11-21T00:00:00Z").unwrap();
         assert!(reopen_closed_peer(&peers, "researcher", MASTER).is_err());
-        assert!(fork_staged_peer(&peers, "researcher", MASTER, None).is_err());
+        assert!(fork_staged_peer(&peers, "researcher", MASTER, None, None).is_err());
 
         // A live purge intent / recovery in progress: also refused.
         let clean = stage(&peers, "analyst", "compare the two cache designs");
@@ -4853,7 +4889,7 @@ mod reopen_fork_tests {
         purge::write_purge_intent(&peers, &intent).unwrap();
         let err = reopen_closed_peer(&peers, "analyst", MASTER).unwrap_err();
         assert!(err.contains("purge intent"), "{err}");
-        let err = fork_staged_peer(&peers, "analyst", MASTER, None).unwrap_err();
+        let err = fork_staged_peer(&peers, "analyst", MASTER, None, None).unwrap_err();
         assert!(err.contains("purge intent"), "{err}");
     }
 
@@ -4863,7 +4899,7 @@ mod reopen_fork_tests {
         let peers = root.path().join("peers");
         stage(&peers, "analyst", "compare the two cache designs");
         let (new_slug, _) =
-            fork_staged_peer(&peers, "analyst", MASTER, Some("cache-reviewer")).unwrap();
+            fork_staged_peer(&peers, "analyst", MASTER, Some("cache-reviewer"), None).unwrap();
         assert_eq!(new_slug, "cache-reviewer");
         let fork_dir = peers.join(&new_slug);
         assert_eq!(
@@ -4871,7 +4907,8 @@ mod reopen_fork_tests {
             Some("cache-reviewer")
         );
         // A duplicate explicit name is refused and changes nothing.
-        let err = fork_staged_peer(&peers, "analyst", MASTER, Some("cache-reviewer")).unwrap_err();
+        let err =
+            fork_staged_peer(&peers, "analyst", MASTER, Some("cache-reviewer"), None).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
     }
 }
