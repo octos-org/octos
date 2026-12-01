@@ -11,6 +11,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 const SCRIPT: &str = include_str!("cover_page.octoscript");
+// The old script accepts exactly the same historical outcomes. The new branch
+// adds a reviewer self-referral without changing their replay or pending phase.
+const PRE_REVIEW_REFERRAL_SCRIPT: &str =
+    "5afe721dfdf7705355ec601d05365a25bd53e6baf35589a58123a3c3c9a78d00";
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -131,7 +135,9 @@ pub(super) fn advance_bound(
         }
     };
     ensure!(
-        journal["page"] == page && journal["workflow_sha256"] == fingerprint,
+        journal["page"] == page
+            && (journal["workflow_sha256"] == fingerprint
+                || journal["workflow_sha256"] == PRE_REVIEW_REFERRAL_SCRIPT),
         "workflow plan changed"
     );
     let waiting = journal["next"].as_str().unwrap_or("make").to_owned();
@@ -171,6 +177,7 @@ pub(super) fn advance_bound(
         events.last_mut().unwrap()["next"] = json!(next);
     }
     journal["next"] = json!(next);
+    journal["workflow_sha256"] = json!(fingerprint);
     peer_io::write_peer_file_durable_locked(
         &dir,
         &leaf,
@@ -183,11 +190,44 @@ pub(super) fn advance_bound(
 mod tests {
     use super::*;
     #[test]
+    fn pending_review_in_the_previous_workflow_can_continue_on_the_same_candidate() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("peers");
+        let pair = digest(b"independent review pair");
+        let journal_dir = directory.path().join("pptx-cover-workflow");
+        std::fs::create_dir(&journal_dir).unwrap();
+        let file = journal_dir.join(format!("{pair}.json"));
+        let prior = json!({"kind":"candidate","id":"first","outcome":"published","next":"review"});
+        let journal = json!({"page":"slide","workflow_sha256":PRE_REVIEW_REFERRAL_SCRIPT,"events":[prior],"next":"review"});
+        std::fs::write(&file, serde_json::to_vec(&journal).unwrap()).unwrap();
+        assert_eq!(
+            advance(
+                &root,
+                &pair,
+                "slide",
+                "verdict",
+                "partial",
+                "review_requested"
+            )
+            .unwrap(),
+            "review"
+        );
+        assert_eq!(
+            advance(&root, &pair, "slide", "verdict", "final", "approved").unwrap(),
+            "complete"
+        );
+        let resumed: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(resumed["events"][0], prior);
+        assert_eq!(resumed["workflow_sha256"], digest(SCRIPT.as_bytes()));
+    }
+
+    #[test]
     fn cover_workflow_consumes_native_outcomes() {
         let mut e = vec![];
         assert_eq!(follow(&e).unwrap(), "make");
         for (kind, outcome, next) in [
             ("candidate", "published", "review"),
+            ("verdict", "review_requested", "review"),
             ("verdict", "manual", "arbitrate"),
             ("decision", "dispute", "review"),
             ("verdict", "native", "repair"),
