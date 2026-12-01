@@ -768,6 +768,16 @@ impl FeishuChannel {
         channel
     }
 
+    /// Send proactive plain text to a bound chat and require a platform receipt.
+    pub async fn send_text_to_chat(&self, chat_id: &str, text: &str) -> Result<()> {
+        let content = serde_json::json!({ "text": text }).to_string();
+        self.send_message_returning_id(chat_id, "text", &content)
+            .await?
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| eyre::eyre!("Feishu did not confirm the message"))?;
+        Ok(())
+    }
+
     /// A Feishu reply is confirmed only when the platform returns its new message id.
     pub async fn reply_text(&self, parent: &str, text: &str) -> Result<()> {
         let content = serde_json::json!({ "text": text }).to_string();
@@ -1839,6 +1849,13 @@ mod tests {
             }));
         }
 
+        if serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .is_some_and(|request| request["receive_id"] == "oc_unconfirmed")
+        {
+            return axum::Json(serde_json::json!({"code": 0, "data": {}}));
+        }
+
         axum::Json(serde_json::json!({
             "code": 0,
             "data": { "message_id": "om_unthreaded_child" }
@@ -1976,6 +1993,28 @@ mod tests {
                 .any(|req| req.method == "POST" && req.path == "/im/v1/messages"),
             "reply_to must not use the unthreaded Feishu send endpoint"
         );
+    }
+
+    #[tokio::test]
+    async fn proactive_text_requires_a_receipt_from_the_bound_chat() {
+        let (url, state) = spawn_mock_feishu_server().await;
+        let bot = FeishuChannel::serve_bot("app", "fixture", &url);
+        bot.send_text_to_chat("oc_private", "Turn completed")
+            .await
+            .unwrap();
+        assert!(
+            bot.send_text_to_chat("oc_unconfirmed", "Turn completed")
+                .await
+                .is_err()
+        );
+        let requests = state.requests.lock().await;
+        let message = requests
+            .iter()
+            .find(|r| r.path == "/im/v1/messages")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&message.body).unwrap();
+        assert_eq!(body["receive_id"], "oc_private");
+        assert_eq!(body["msg_type"], "text");
     }
 
     /// Exercise the production webhook router over HTTP.
