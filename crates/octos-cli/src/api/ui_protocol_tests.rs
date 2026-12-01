@@ -1083,30 +1083,9 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     ] {
         assert_eq!(open(&state, id, request, on).await, expected, "{id}");
     }
-    let (ws, mut rx) = ws_connection_for_test(8);
-    let params = SessionHydrateParams {
-        message_cursor: None,
-        session_id: SessionKey("local:chat".into()),
-        after: None,
-        include: vec![],
-    };
-    let stores = UiProtocolContractStores::default();
     let ledger = event_ledger(&state).await;
-    handle_session_hydrate(
-        &ws,
-        &state,
-        &ledger,
-        &stores.approvals,
-        &stores.user_questions,
-        &active_turns_registry(),
-        None,
-        None,
-        on,
-        "h".into(),
-        params,
-    )
-    .await;
-    assert_eq!(recv_rpc_json(&mut rx).await["result"]["work_mode"], "chat");
+    let chat = hydrate_now(&state, &ledger, json!({"session_id":"local:chat"}), on).await;
+    assert_eq!(chat["work_mode"], "chat");
     let mut rows = json!(crate::api::handlers::list_profile_sessions(
         temp.path(),
         &HashSet::new(),
@@ -1148,6 +1127,8 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
     {
         let mut sessions = state.sessions.as_ref().unwrap().lock().await;
         let mut assistant = Message::assistant_with_thread("running tools", ThreadId("t".into()));
+        assistant.media.push("report.csv".into());
+        assistant.reasoning_content = Some("trace".into());
         assistant.tool_calls = Some(vec![
             call("call-1", "exec"),
             call("call-2", "exec"),
@@ -1205,45 +1186,51 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         .unwrap();
     let b8 = tool_completed(&session_id, &new_turn(), "call-8", "exec", Some(true));
     ledger.append_notification(b8);
-    let result = hydrate_now(
-        &state,
-        &ledger,
-        &UiProtocolContractStores::default(),
-        &active_turns_registry(),
-        &session_id,
-        None,
-        vec![],
-        false,
-    )
-    .await;
-    let messages = result["messages"].as_array().unwrap();
-    let row = |id: &str| {
-        messages
-            .iter()
-            .find(|row| row["tool_call_id"] == id)
-            .unwrap_or_else(|| panic!("no hydrated row for {id}"))
-    };
-    assert_eq!(row("call-1")["is_error"], true);
-    assert_eq!(row("call-2")["is_error"], false);
-    assert_eq!(row("call-3")["is_error"], true);
-    assert!(row("call-4").get("is_error").is_none());
-    // Reused id with opposite outcomes: both rows omit is_error.
-    let call5: Vec<_> = messages
-        .iter()
-        .filter(|row| row["tool_call_id"] == "call-5")
-        .collect();
-    assert_eq!(call5.len(), 2);
-    for row in call5 {
-        assert!(row.get("is_error").is_none(), "{row}");
+    for projection_envelope_v2 in [false, true] {
+        let features = ConnectionUiFeatures {
+            projection_envelope_v2,
+            ..Default::default()
+        };
+        let read = |params| hydrate_now(&state, &ledger, params, features);
+        let result = read(json!({"session_id":session_id})).await;
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["media"], json!(["report.csv"]));
+        assert_eq!(
+            messages[0].get("reasoning_content").is_some(),
+            projection_envelope_v2
+        );
+        let mut cursor = json!({"snapshot":result["cursor"], "seq":0, "offset":0,
+        "through_seq":1, "through_persisted_at":messages[1]["persisted_at"]});
+        for expected in &messages[..2] {
+            let mut page = read(json!({"session_id":session_id, "message_cursor":cursor})).await;
+            let row = page["message_chunk"].as_object_mut().unwrap();
+            cursor = row.remove("next").unwrap();
+            assert_eq!(row.remove("offset"), Some(json!(0)));
+            assert_eq!(row, expected.as_object().unwrap());
+        }
+        assert!(cursor.is_null());
+        let row = |id: &str| {
+            messages
+                .iter()
+                .find(|row| row["tool_call_id"] == id)
+                .unwrap_or_else(|| panic!("no hydrated row for {id}"))
+        };
+        assert_eq!(row("call-1")["is_error"], true);
+        assert_eq!(row("call-2")["is_error"], false);
+        assert_eq!(row("call-3")["is_error"], true);
+        assert!(row("call-4").get("is_error").is_none());
+        // Reused id with opposite outcomes: both rows omit is_error.
+        for ambiguous in ["call-5", "call-6"] {
+            let rows: Vec<_> = messages
+                .iter()
+                .filter(|row| row["tool_call_id"] == ambiguous)
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row.get("is_error").is_none()));
+        }
+        assert!(row("call-7").get("is_error").is_none());
+        assert!(row("call-8").get("is_error").is_none());
     }
-    let call6: Vec<_> = messages
-        .iter()
-        .filter(|row| row["tool_call_id"] == "call-6")
-        .collect();
-    assert_eq!(call6.len(), 2);
-    assert!(call6.iter().all(|row| row.get("is_error").is_none()));
-    assert!(row("call-7").get("is_error").is_none());
-    assert!(row("call-8").get("is_error").is_none());
 }
 
 // T-0752 (T-0746 F-02): hydrate must not replay the trimmed turns' sections.
@@ -1325,20 +1312,16 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         .await
         .unwrap();
 
-    let stores = UiProtocolContractStores::default();
-    let turns = active_turns_registry();
     let hydrated = hydrate_now(
         &state,
         &ledger,
-        &stores,
-        &turns,
-        &session_id,
-        None,
-        vec![],
-        true,
+        json!({"session_id":session_id}),
+        ConnectionUiFeatures {
+            projection_envelope_v2: true,
+            ..Default::default()
+        },
     )
     .await;
-    let hydrated = &hydrated;
     assert_eq!(hydrated["messages"].as_array().unwrap().len(), 1);
     let turns_json = hydrated["turns"].as_array().unwrap();
     assert_eq!(turns_json.len(), 1);
@@ -1372,12 +1355,9 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     let incremental = hydrate_now(
         &state,
         &ledger,
-        &stores,
-        &turns,
-        &session_id,
-        Some(head_seq - 1),
-        vec!["turns".into()],
-        false,
+        json!({"session_id":session_id,
+        "after":{"stream":session_id, "seq":head_seq-1}, "include":["turns"]}),
+        Default::default(),
     )
     .await;
     assert!(

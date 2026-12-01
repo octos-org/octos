@@ -124,24 +124,19 @@ fn hydrate_frame(id: &str, mut result: SessionHydrateResult) -> Result<String, R
         threads: Option<WholeRows<'a, ThreadGraphEntry>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         turns: Option<WholeRows<'a, HydratedTurn>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        replayed_envelopes: Option<WholeRows<'a, EnvelopeV2>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        replayed_tool_envelopes: Option<WholeRows<'a, EnvelopeV2>>,
     }
-    // The optional canonical replay and its checkpoints describe one atomic projection.
-    // Older readers can rebuild from the durable transcript when both fields are absent.
-    if result.replayed_projection_envelopes.take().is_some() {
-        result.projection_thread_sequences = None;
-        if let Some(text) = bounded_hydrate_json(&RpcResponse::success(id, &result))? {
-            return Ok(text);
-        }
+    // All replay views describe the same ledger. Let clients rebuild from transcript
+    // rows instead of exposing partial tool/event windows with intact checkpoints.
+    result.replayed_projection_envelopes = None;
+    result.projection_thread_sequences = None;
+    result.replayed_envelopes = None;
+    result.replayed_tool_envelopes = None;
+    if let Some(text) = bounded_hydrate_json(&RpcResponse::success(id, &result))? {
+        return Ok(text);
     }
     let messages = result.messages.take();
     let turns = result.turns.take();
     let threads = result.threads.take();
-    let replay = result.replayed_envelopes.take();
-    let tools = result.replayed_tool_envelopes.take();
     let rows = messages.as_deref().unwrap_or_default();
     let last_user = rows.iter().rposition(|m| m.role == "user").unwrap_or(0);
     // A late tool result can belong to a thread rooted before a newer user row.
@@ -159,8 +154,6 @@ fn hydrate_frame(id: &str, mut result: SessionHydrateResult) -> Result<String, R
         rows.len(),
         turns.as_ref().map_or(0, Vec::len),
         threads.as_ref().map_or(0, Vec::len),
-        replay.as_ref().map_or(0, Vec::len),
-        tools.as_ref().map_or(0, Vec::len),
     ]
     .into_iter()
     .max()
@@ -179,8 +172,6 @@ fn hydrate_frame(id: &str, mut result: SessionHydrateResult) -> Result<String, R
             }),
             turns: turns.as_deref().map(|r| WholeRows::window(r, divisor, 0)),
             threads: threads.as_deref().map(|r| WholeRows::window(r, divisor, 0)),
-            replayed_envelopes: replay.as_deref().map(|r| WholeRows::window(r, divisor, 0)),
-            replayed_tool_envelopes: tools.as_deref().map(|r| WholeRows::window(r, divisor, 0)),
         };
         if let Some(text) = bounded_hydrate_json(&RpcResponse::success(id, preview))? {
             return Ok(text);
@@ -203,7 +194,7 @@ fn hydrate_frame(id: &str, mut result: SessionHydrateResult) -> Result<String, R
 
 fn hydrate_message_chunk(
     rows: &[octos_core::Message],
-    cursor: HydrateMessageCursor,
+    cursor: &HydrateMessageCursor,
 ) -> Result<HydrateMessageChunk, RpcError> {
     if cursor.seq > cursor.through_seq
         || rows.get(cursor.through_seq).map(|m| m.timestamp) != Some(cursor.through_persisted_at)
@@ -214,6 +205,12 @@ fn hydrate_message_chunk(
         );
     }
     let row = &rows[cursor.seq];
+    if row.thread_id.as_ref().map_or(0, String::len)
+        + row.tool_call_id.as_ref().map_or(0, String::len)
+        > MAX_TEXT_FRAME_BYTES
+    {
+        return Err(hydrate_budget_error());
+    }
     let remaining = row
         .content
         .get(cursor.offset..)
@@ -226,27 +223,75 @@ fn hydrate_message_chunk(
     let next = if size < remaining.len() {
         Some(HydrateMessageCursor {
             offset: cursor.offset + size,
-            ..cursor
+            ..cursor.clone()
         })
     } else if cursor.seq < cursor.through_seq {
         Some(HydrateMessageCursor {
             seq: cursor.seq + 1,
             offset: 0,
-            ..cursor
+            ..cursor.clone()
         })
     } else {
         None
     };
     Ok(HydrateMessageChunk {
-        seq: cursor.seq,
+        row: HydratedMessage {
+            seq: cursor.seq as u64,
+            persisted_at: row.timestamp,
+            role: row.role.as_str().to_owned(),
+            thread_id: row.thread_id.clone(),
+            tool_call_id: row.tool_call_id.clone(),
+            content: remaining[..size].to_owned(),
+            ..Default::default()
+        },
         offset: cursor.offset,
-        persisted_at: row.timestamp,
-        role: row.role.as_str().to_owned(),
-        thread_id: row.thread_id.clone(),
-        tool_call_id: row.tool_call_id.clone(),
-        content: remaining[..size].to_owned(),
         next,
     })
+}
+
+fn deliver_message_chunk(
+    ws: &WsConnection,
+    id: String,
+    session_id: &SessionKey,
+    cursor: &HydrateMessageCursor,
+    chunk: Result<HydrateMessageChunk, RpcError>,
+) {
+    #[derive(Serialize)]
+    struct Page<'a> {
+        session_id: &'a SessionKey,
+        cursor: &'a UiCursor,
+        message_chunk: &'a HydrateMessageChunk,
+    }
+    let frame = chunk.and_then(|mut chunk| {
+        loop {
+            let page = Page {
+                session_id,
+                cursor: &cursor.snapshot,
+                message_chunk: &chunk,
+            };
+            if let Some(text) = bounded_hydrate_json(&RpcResponse::success(&id, page))? {
+                return Ok(text);
+            }
+            // Leave room for first-page metadata and keep at least one code point
+            // so subsequent reads always advance.
+            let body = &mut chunk.row.content;
+            let mut size = body.len() / 2;
+            while !body.is_char_boundary(size) {
+                size -= 1;
+            }
+            let first = body.chars().next().map_or(0, char::len_utf8);
+            size = size.max(first);
+            if size == body.len() {
+                return Err(hydrate_budget_error());
+            }
+            body.truncate(size);
+            chunk.next = Some(HydrateMessageCursor {
+                offset: cursor.offset + size,
+                ..cursor.clone()
+            });
+        }
+    });
+    deliver_hydrate_frame(ws, id, frame);
 }
 
 #[cfg(test)]

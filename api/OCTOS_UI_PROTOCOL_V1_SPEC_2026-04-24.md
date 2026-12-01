@@ -1287,11 +1287,17 @@ error `-32005` has `data.kind = "hydrate_message_content_required"`,
 
 To read those bodies, send `{session_id, message_cursor}` with no filters.
 Each result has `session_id`, the original ledger `cursor`, and `message_chunk`
-with row `seq`, UTF-8 byte `offset`, `persisted_at`, `role`, optional `thread_id`
-and `tool_call_id`, exact `content` (up to 64 KiB), and `next`. Follow `next`
-until null. Treat the cursor as opaque and verify the returned typed chunk.
-A changed transcript range returns `stale_message_cursor`; restart hydration.
-Chunk reads do not advance live replay or reconstruct other hydrate sections.
+with row `seq`, UTF-8 byte `offset`, exact `content` (up to 64 KiB), and `next`.
+At offset zero, use all the chunk's row fields as the ordinary negotiated
+`HydratedMessage` projection. On later pieces append only the body. Follow
+`next` until null. If the row's metadata alone cannot fit with a first piece,
+Core returns `hydrate_references_unavailable` with reason `response_bytes_limit`.
+Treat the cursor as opaque. A missing or replaced range end returns
+`stale_message_cursor`; restart hydration. The anchor checks the ending row's
+position and persistence timestamp. Chunk reads do not advance live replay.
+On overflow the canonical, background, and tool replay arrays and the thread
+checkpoints are withdrawn together. Thread and turn omission markers report
+counts and positions without a continuation cursor.
 
 Optional result fields from the M16 `context.lifecycle.v1` contract:
 

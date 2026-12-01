@@ -1599,22 +1599,15 @@ pub(crate) fn background_child_completed(
     }
 }
 
-/// Hydrate a session and return the result payload. `after_seq` sets the
-/// incremental cursor on the session stream.
-#[allow(clippy::too_many_arguments)]
+/// Run a hydrate request with the same wire params as a reconnecting client.
 pub(crate) async fn hydrate_now(
     state: &std::sync::Arc<crate::api::AppState>,
     ledger: &std::sync::Arc<super::super::UiProtocolLedger>,
-    stores: &super::super::UiProtocolContractStores,
-    turns: &super::super::SharedActiveTurns,
-    session_id: &octos_core::SessionKey,
-    after_seq: Option<u64>,
-    include: Vec<String>,
-    projection_v2: bool,
+    params: serde_json::Value,
+    features: super::super::ConnectionUiFeatures,
 ) -> serde_json::Value {
-    use super::super::{
-        ConnectionUiFeatures, SessionHydrateParams, UiCursor, handle_session_hydrate,
-    };
+    use super::super::{UiProtocolContractStores, active_turns_registry, handle_session_hydrate};
+    let stores = UiProtocolContractStores::default();
     let (ws, mut rx) = ws_connection_for_test(8);
     handle_session_hydrate(
         &ws,
@@ -1622,23 +1615,12 @@ pub(crate) async fn hydrate_now(
         ledger,
         &stores.approvals,
         &stores.user_questions,
-        turns,
+        &active_turns_registry(),
         None,
         None,
-        ConnectionUiFeatures {
-            projection_envelope_v2: projection_v2,
-            ..Default::default()
-        },
+        features,
         "h".into(),
-        SessionHydrateParams {
-            message_cursor: None,
-            session_id: session_id.clone(),
-            after: after_seq.map(|seq| UiCursor {
-                stream: session_id.0.clone(),
-                seq,
-            }),
-            include,
-        },
+        serde_json::from_value(params).unwrap(),
     )
     .await;
     let response = recv_rpc_json(&mut rx).await;

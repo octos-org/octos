@@ -3318,20 +3318,16 @@ pub struct HydrateMessageCursor {
 /// One lossless slice of a durable message body, with its original row identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HydrateMessageChunk {
-    pub seq: usize,
+    /// At byte zero this carries the inline projection. Later pieces carry
+    /// only the identity needed to append their content to that row.
+    #[serde(flatten)]
+    pub row: HydratedMessage,
     pub offset: usize,
-    pub role: String,
-    pub persisted_at: DateTime<Utc>,
-    pub content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
     pub next: Option<HydrateMessageCursor>,
 }
 
 /// Single hydrated chat row in `SessionHydrateResult.messages`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HydratedMessage {
     pub seq: u64,
     pub role: String,

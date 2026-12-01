@@ -24,18 +24,15 @@ async fn session_hydrate_file_mutations_honor_include_after_and_profile_scope() 
     ));
     for (include, expected) in [
         (vec![], true),
-        (vec!["messages".into()], true),
-        (vec!["turns".into()], false),
+        (vec!["messages"], true),
+        (vec!["turns"], false),
     ] {
         let result = hydrate_now(
             &state,
             &ledger,
-            &UiProtocolContractStores::default(),
-            &active_turns_registry(),
-            &session,
-            Some(entry.cursor.seq),
-            include,
-            false,
+            json!({"session_id":session,
+            "after":entry.cursor,"include":include}),
+            Default::default(),
         )
         .await;
         assert!(result.is_object(), "{result}");
