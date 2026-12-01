@@ -397,6 +397,7 @@ fn stamp_session_work_modes(sessions: &mut Value, negotiated: bool) {
 /// how a client tells the two apart for the same `{cwd}` request.
 fn session_list_result_value(sessions: Value, scope: Option<&SessionListScope>) -> Value {
     serde_json::to_value(octos_core::ui_protocol::SessionListResult {
+        fork_origins_complete: scope.is_some(),
         sessions,
         workspace_root: scope.map(|scope| scope.workspace_root.to_string_lossy().into_owned()),
         profile_id: scope.map(|scope| scope.profile_id.clone()),

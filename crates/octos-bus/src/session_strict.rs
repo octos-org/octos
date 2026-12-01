@@ -194,6 +194,7 @@ fn load_for_update(active: &Path, key: &SessionKey, budget: u64) -> Result<Optio
     Ok(Some(Session {
         key: key.clone(),
         parent_key: meta.parent_key.map(SessionKey),
+        fork_origin: meta.fork_origin,
         topic: meta.topic,
         summary: meta.summary,
         title: meta.title,

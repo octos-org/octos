@@ -1309,6 +1309,14 @@ fn merge_child_contracts(
     merged
 }
 
+/// The parent incarnation stays on disk. Clients receive only the public origin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StoredForkOrigin {
+    #[serde(flatten)]
+    origin: octos_core::ui_protocol::SessionForkOrigin,
+    parent_created_at: DateTime<Utc>,
+}
+
 /// Metadata stored as the first line of each JSONL session file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionMeta {
@@ -1318,6 +1326,8 @@ struct SessionMeta {
     session_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_origin: Option<StoredForkOrigin>,
     /// Topic name for multi-session support (e.g. "research", "code").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     topic: Option<String>,
@@ -1362,6 +1372,7 @@ impl SessionMeta {
             schema_version: CURRENT_SESSION_SCHEMA,
             session_key: key.0.clone(),
             parent_key: None,
+            fork_origin: None,
             topic: key.topic().map(str::to_owned),
             summary: None,
             title: None,
@@ -1382,6 +1393,7 @@ pub struct Session {
     pub key: SessionKey,
     /// Parent session key if this session was forked.
     pub parent_key: Option<SessionKey>,
+    fork_origin: Option<StoredForkOrigin>,
     /// Topic name for multi-session support.
     pub topic: Option<String>,
     /// Short summary of the session content.
@@ -1431,6 +1443,7 @@ impl Session {
         Self {
             key,
             parent_key: None,
+            fork_origin: None,
             topic,
             summary: None,
             title: None,
@@ -1716,6 +1729,13 @@ pub type SessionTitleMetaRow = (
     Option<String>,
 );
 
+#[derive(Clone)]
+struct ListingRow {
+    summary: SessionTitleMetaRow,
+    created_at: Option<DateTime<Utc>>,
+    fork_origin: Option<StoredForkOrigin>,
+}
+
 /// Byte budget for the `last_prompt` preview surfaced on `session/list`.
 /// UTF-8 safe truncation (see [`last_user_prompt_from_jsonl`]) keeps this a
 /// soft ~100-character cap; multibyte scripts yield fewer characters.
@@ -1735,7 +1755,7 @@ const LAST_PROMPT_PREVIEW_BYTES: usize = 100;
 struct CachedListingRow {
     len: u64,
     modified: std::time::SystemTime,
-    row: SessionTitleMetaRow,
+    row: ListingRow,
 }
 
 /// Process-wide listing row cache, keyed by file path. Held off the manager
@@ -1974,6 +1994,37 @@ impl SessionManager {
     /// only the per-user layout exists. A missing store yields an empty list.
     pub fn list_top_level_sessions_with_meta_at(data_dir: &Path) -> Vec<SessionTitleMetaRow> {
         Self::list_sessions_inner_with_title_at(&data_dir.join("sessions"), true)
+            .into_iter()
+            .map(|r| r.summary)
+            .collect()
+    }
+
+    /// Join explicit fork metadata to parents present in this one visible store.
+    pub fn list_workspace_sessions_with_origins(
+        data_dir: &Path,
+        visible: impl Fn(&str) -> bool,
+    ) -> Vec<(
+        SessionTitleMetaRow,
+        Option<octos_core::ui_protocol::SessionForkOrigin>,
+    )> {
+        let rows = Self::list_sessions_inner_with_title_at(&data_dir.join("sessions"), true);
+        let parents: std::collections::HashMap<_, _> = rows
+            .iter()
+            .filter(|r| visible(&r.summary.0))
+            .filter_map(|r| Some((r.summary.0.clone(), r.created_at?)))
+            .collect();
+        rows.into_iter()
+            .filter(|r| visible(&r.summary.0))
+            .map(|r| {
+                let origin = r
+                    .fork_origin
+                    .filter(|f| {
+                        parents.get(&f.origin.parent_session_id) == Some(&f.parent_created_at)
+                    })
+                    .map(|f| f.origin);
+                (r.summary, origin)
+            })
+            .collect()
     }
 
     fn list_sessions_inner_with_title(
@@ -1981,12 +2032,15 @@ impl SessionManager {
         skip_internal_topics: bool,
     ) -> Vec<SessionTitleMetaRow> {
         Self::list_sessions_inner_with_title_at(&self.sessions_dir, skip_internal_topics)
+            .into_iter()
+            .map(|r| r.summary)
+            .collect()
     }
 
     fn list_sessions_inner_with_title_at(
         sessions_dir: &Path,
         skip_internal_topics: bool,
-    ) -> Vec<SessionTitleMetaRow> {
+    ) -> Vec<ListingRow> {
         // Reuse the path discovery from list_sessions_inner, but read each
         // file's first line to extract the title alongside the line count.
         // The walk runs through the canonical sessions dir so cache keys are
@@ -2016,7 +2070,7 @@ impl SessionManager {
                                session_key: String,
                                seen: &mut std::collections::HashSet<String>,
                                fresh: &mut std::collections::HashMap<PathBuf, CachedListingRow>,
-                               out: &mut Vec<SessionTitleMetaRow>| {
+                               out: &mut Vec<ListingRow>| {
             if seen.contains(&session_key) {
                 return;
             }
@@ -2041,7 +2095,7 @@ impl SessionManager {
                     .cloned()
             {
                 seen.insert(session_key);
-                seen.insert(cached.row.0.clone());
+                seen.insert(cached.row.summary.0.clone());
                 fresh.insert(path.to_owned(), cached.clone());
                 out.push(cached.row);
                 return;
@@ -2051,7 +2105,7 @@ impl SessionManager {
             // is now allowed to be large (#2392). The persisted key is
             // authoritative when a bounded flat filename cannot be decoded
             // back to the original (truncated + hash-suffixed) wire id.
-            let stored_meta = read_session_meta(path);
+            let mut stored_meta = read_session_meta(path);
             let session_key = stored_meta
                 .as_ref()
                 .map(|meta| meta.session_key.clone())
@@ -2059,6 +2113,10 @@ impl SessionManager {
             if seen.contains(&session_key) {
                 return;
             }
+            let created_at = stored_meta.as_ref().map(|meta| meta.created_at);
+            let fork_origin = stored_meta
+                .as_mut()
+                .and_then(|meta| meta.fork_origin.take());
             let (title, meta_updated_at, work_mode) = stored_meta
                 .map(|meta| (meta.title, Some(meta.updated_at), meta.work_mode))
                 .unwrap_or((None, None, None));
@@ -2082,14 +2140,18 @@ impl SessionManager {
             let last_prompt = last_user_prompt_from_file(path);
             let count = Self::count_lines(path);
             seen.insert(session_key.clone());
-            let row = (
-                session_key,
-                count,
-                title,
-                updated_at,
-                last_prompt,
-                work_mode,
-            );
+            let row = ListingRow {
+                created_at,
+                fork_origin,
+                summary: (
+                    session_key,
+                    count,
+                    title,
+                    updated_at,
+                    last_prompt,
+                    work_mode,
+                ),
+            };
             if let Some((len, modified)) = stat {
                 fresh.insert(
                     path.to_owned(),
@@ -3081,6 +3143,7 @@ impl SessionManager {
             Session {
                 key: key.clone(),
                 parent_key: meta.parent_key.map(SessionKey),
+                fork_origin: meta.fork_origin,
                 topic: meta.topic,
                 summary: meta.summary,
                 title: meta.title,
@@ -3191,6 +3254,10 @@ impl SessionManager {
                         .parent_key
                         .or(flat_meta.parent_key)
                         .map(SessionKey),
+                    fork_origin: match (per_user_meta.fork_origin, flat_meta.fork_origin) {
+                        (Some(a), Some(b)) if a != b => None,
+                        (a, b) => a.or(b),
+                    },
                     topic: per_user_meta.topic.or(flat_meta.topic),
                     summary: per_user_meta.summary.or(flat_meta.summary),
                     title: per_user_meta.title.or(flat_meta.title),
@@ -3228,6 +3295,8 @@ impl SessionManager {
         // Prepare metadata outside spawn_blocking (needs cache access)
         let session_peek = self.cache.peek(&key.0);
         let parent_key = session_peek.and_then(|s| s.parent_key.as_ref().map(|k| k.0.clone()));
+        let fork_origin = session_peek.and_then(|s| s.fork_origin.clone());
+        let created_at = session_peek.map(|s| s.created_at).unwrap_or_else(Utc::now);
         let topic = session_peek.and_then(|s| s.topic.clone());
         let summary = session_peek.and_then(|s| s.summary.clone());
         let title = session_peek.and_then(|s| s.title.clone());
@@ -3253,13 +3322,14 @@ impl SessionManager {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: key_str.clone(),
                 parent_key,
+                fork_origin,
                 topic,
                 summary,
                 title,
                 title_manual,
                 child_contracts,
                 work_mode,
-                created_at: Utc::now(),
+                created_at,
                 updated_at: Utc::now(),
                 sealed_segments,
                 base_seq,
@@ -3311,6 +3381,7 @@ impl SessionManager {
             schema_version: CURRENT_SESSION_SCHEMA,
             session_key: key.0.clone(),
             parent_key: session.parent_key.as_ref().map(|k| k.0.clone()),
+            fork_origin: session.fork_origin.clone(),
             topic: session.topic.clone(),
             summary: session.summary.clone(),
             title: session.title.clone(),
@@ -3363,6 +3434,30 @@ impl SessionManager {
     ) -> Result<SessionKey> {
         let parent = self.get_or_create(parent_key).await;
         let messages: Vec<Message> = parent.get_history(copy_messages).to_vec();
+        // The copy is a suffix. Its last message is at the end of the original
+        // history, even when the suffix contains no user message itself.
+        let after_turn = if parent.is_partial() {
+            None
+        } else {
+            let turns = parent
+                .messages
+                .iter()
+                .filter(|m| matches!(m.role, MessageRole::User))
+                .count();
+            if messages.is_empty() && turns != 0 {
+                None
+            } else {
+                u32::try_from(turns).ok()
+            }
+        };
+        let fork_origin = StoredForkOrigin {
+            origin: octos_core::ui_protocol::SessionForkOrigin {
+                parent_session_id: parent_key.0.clone(),
+                copied_messages: u32::try_from(messages.len())?,
+                after_turn,
+            },
+            parent_created_at: parent.created_at,
+        };
         // A fork of a chat is a chat.
         let work_mode = parent.work_mode.clone();
         // Shared derivation rule (SessionKey::fork_child): profile +
@@ -3373,6 +3468,7 @@ impl SessionManager {
         let session = Session {
             key: new_key.clone(),
             parent_key: Some(parent_key.clone()),
+            fork_origin: Some(fork_origin),
             topic: None,
             summary: None,
             title: None,
@@ -3842,6 +3938,7 @@ impl SessionManager {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: session_key_str,
                 parent_key: None,
+                fork_origin: None,
                 topic: if topic.is_empty() {
                     None
                 } else {
@@ -4830,6 +4927,7 @@ impl SessionHandle {
             schema_version: CURRENT_SESSION_SCHEMA,
             session_key: self.session.key.0.clone(),
             parent_key: self.session.parent_key.as_ref().map(|k| k.0.clone()),
+            fork_origin: self.session.fork_origin.clone(),
             topic: self.session.topic.clone(),
             summary: self.session.summary.clone(),
             title: self.session.title.clone(),
@@ -4936,6 +5034,7 @@ impl SessionHandle {
             schema_version: CURRENT_SESSION_SCHEMA,
             session_key: session.key.0.clone(),
             parent_key: session.parent_key.as_ref().map(|k| k.0.clone()),
+            fork_origin: session.fork_origin.clone(),
             topic: session.topic.clone(),
             summary: session.summary.clone(),
             title: session.title.clone(),
@@ -4960,6 +5059,8 @@ impl SessionHandle {
     ) -> Result<(bool, Option<ActiveFileFingerprint>)> {
         let path = self.session_path();
         let parent_key = self.session.parent_key.as_ref().map(|k| k.0.clone());
+        let fork_origin = self.session.fork_origin.clone();
+        let created_at = self.session.created_at;
         let topic = self.session.topic.clone();
         let summary = self.session.summary.clone();
         let title = self.session.title.clone();
@@ -4980,13 +5081,14 @@ impl SessionHandle {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: key_str.clone(),
                 parent_key,
+                fork_origin,
                 topic,
                 summary,
                 title,
                 title_manual,
                 child_contracts,
                 work_mode,
-                created_at: Utc::now(),
+                created_at,
                 updated_at: Utc::now(),
                 sealed_segments,
                 base_seq,
@@ -5022,6 +5124,7 @@ impl SessionHandle {
         Some(Session {
             key: key.clone(),
             parent_key: meta.parent_key.map(SessionKey),
+            fork_origin: meta.fork_origin,
             topic: meta.topic,
             summary: meta.summary,
             title: meta.title,

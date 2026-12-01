@@ -1141,7 +1141,20 @@ async fn list_sessions_response(
     // store instead of the profile/global stores. Runs BEFORE the legacy
     // merge so a project session list never bleeds in another scope's rows.
     if let Some(cwd_root) = cwd_sessions_root {
-        let cwd_sessions = list_profile_sessions(&cwd_root, active_turns, effective_profile_id);
+        let rows =
+            octos_bus::SessionManager::list_workspace_sessions_with_origins(&cwd_root, |id| {
+                !is_internal_api_session_id(id)
+            });
+        let cwd_sessions: Vec<_> = rows
+            .into_iter()
+            .map(|(row, fork_origin)| {
+                let session = profile_session_info(row, active_turns, effective_profile_id);
+                WorkspaceSessionRow {
+                    session,
+                    fork_origin,
+                }
+            })
+            .collect();
         return Json(cwd_sessions).into_response();
     }
 
@@ -1365,22 +1378,35 @@ pub(super) fn list_profile_sessions(
 ) -> Vec<SessionInfo> {
     octos_bus::SessionManager::list_top_level_sessions_with_meta_at(profile_data_dir)
         .into_iter()
-        .filter_map(|(id, count, title, updated_at, last_prompt, work_mode)| {
-            if is_internal_api_session_id(&id) {
-                return None;
-            }
-            let active_turn = session_id_has_active_turn(active_turns, effective_profile_id, &id);
-            Some(SessionInfo {
-                id,
-                message_count: count,
-                title,
-                updated_at: updated_at.map(|dt| dt.to_rfc3339()),
-                last_prompt,
-                active_turn,
-                work_mode: Some(WorkMode::from_stored(work_mode.as_deref())),
-            })
-        })
+        .filter(|row| !is_internal_api_session_id(&row.0))
+        .map(|row| profile_session_info(row, active_turns, effective_profile_id))
         .collect()
+}
+
+#[derive(Serialize)]
+struct WorkspaceSessionRow {
+    #[serde(flatten)]
+    session: SessionInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fork_origin: Option<octos_core::ui_protocol::SessionForkOrigin>,
+}
+
+fn profile_session_info(
+    row: octos_bus::session::SessionTitleMetaRow,
+    active_turns: &std::collections::HashSet<SessionKey>,
+    effective_profile_id: &str,
+) -> SessionInfo {
+    let (id, count, title, updated_at, last_prompt, work_mode) = row;
+    let active_turn = session_id_has_active_turn(active_turns, effective_profile_id, &id);
+    SessionInfo {
+        id,
+        message_count: count,
+        title,
+        updated_at: updated_at.map(|dt| dt.to_rfc3339()),
+        last_prompt,
+        active_turn,
+        work_mode: Some(WorkMode::from_stored(work_mode.as_deref())),
+    }
 }
 
 // Helper for `ui_protocol_transport::handle_session_messages_page` (M12 Phase D-5).

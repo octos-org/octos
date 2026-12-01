@@ -381,3 +381,37 @@ fn should_not_split_a_live_persist_lock_while_pruning() {
     assert!(same.try_lock().is_err());
     drop(guard);
 }
+
+#[tokio::test]
+async fn fork_origin_survives_reopen_but_not_parent_replacement() {
+    let dir = TempDir::new().unwrap();
+    let parent = SessionKey("p:api:parent".into());
+    let mut store = SessionManager::open(dir.path()).unwrap();
+    for text in ["first", "second"] {
+        store
+            .add_message_with_seq(&parent, Message::user(text))
+            .await
+            .unwrap();
+    }
+    let child = store.fork(&parent, "child", 1).await.unwrap();
+    drop(store);
+
+    let origin = || {
+        SessionManager::list_workspace_sessions_with_origins(dir.path(), |_| true)
+            .into_iter()
+            .find(|(row, _)| row.0 == child.0)
+            .unwrap()
+            .1
+    };
+    let recorded = origin().unwrap();
+    assert_eq!(recorded.parent_session_id, parent.0);
+    assert_eq!(
+        (recorded.copied_messages, recorded.after_turn),
+        (1, Some(2))
+    );
+    let mut store = SessionManager::open(dir.path()).unwrap();
+    store.delete(&parent).await.unwrap();
+    assert!(origin().is_none());
+    store.ensure_session_record(&parent).await.unwrap();
+    assert!(origin().is_none());
+}
