@@ -946,27 +946,45 @@ impl Tool for McpTool {
         // of only dropping the local future while the remote work continues.
         let request =
             rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(param));
-        let permit = match &self.approval {
-            Some(approval) => Some(approval.authorize(&self.name, args).await?),
-            None => None,
-        };
-        let handle = self
-            .service
-            .send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options())
-            .await
-            .map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?;
-        let revoked = permit.map(|permit| permit.revoked);
-        let request_id = handle.id.clone();
-        let timed = timeout(TOOL_CALL_TIMEOUT, handle.await_response());
         let cancelled = |token: Option<tokio_util::sync::CancellationToken>| async move {
             match token {
                 Some(token) => token.cancelled_owned().await,
                 None => std::future::pending().await,
             }
         };
+        let turn_stopped = cancelled(ctx.turn_cancel.clone());
+        tokio::pin!(turn_stopped);
+        let interrupted_before_send = || {
+            Ok(ToolResult {
+                output: format!("MCP tool '{}' was not sent: turn interrupted.", self.name),
+                success: false,
+                ..Default::default()
+            })
+        };
+
+        let permit = match &self.approval {
+            Some(approval) => tokio::select! {
+                biased;
+                _ = &mut turn_stopped => return interrupted_before_send(),
+                permit = approval.authorize(&self.name, args) => Some(permit?),
+            },
+            None => None,
+        };
+        // Approval may complete as the user stops the turn. Keep cancellation
+        // ahead of dispatch, including while the transport queue is full.
+        let handle = tokio::select! {
+            biased;
+            _ = &mut turn_stopped => return interrupted_before_send(),
+            handle = self.service.send_cancellable_request(
+                request, rmcp::service::PeerRequestOptions::no_options(),
+            ) => handle.map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?,
+        };
+        let revoked = permit.map(|permit| permit.revoked);
+        let request_id = handle.id.clone();
+        let timed = timeout(TOOL_CALL_TIMEOUT, handle.await_response());
         let result = tokio::select! {
             result = timed => Ok(result),
-            _ = cancelled(ctx.turn_cancel.clone()) => Err("turn interrupted"),
+            _ = &mut turn_stopped => Err("turn interrupted"),
             _ = cancelled(revoked) => Err("connector access revoked"),
         };
         let result = match result {
