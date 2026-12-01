@@ -331,6 +331,16 @@ pub async fn delete_user(
         delete_user_profiles(&state, ps, &id).await?;
     }
 
+    // T-0923: deleting the account must end its sessions immediately —
+    // the next request with an old token is rejected, not honoured until
+    // the session expires. The id is tombstoned by the store delete, so a
+    // surviving invitation can re-register only a NEW identity.
+    let sessions_revoked = if let Some(ref auth) = state.auth_manager {
+        auth.revoke_sessions_for_user(&id).await
+    } else {
+        0
+    };
+
     match us.delete(&id) {
         Ok(true) => {
             tracing::info!(user_id = %id, "delete_user: user deleted");
@@ -342,7 +352,7 @@ pub async fn delete_user(
                 before_user
                     .as_ref()
                     .and_then(super::admin_audit::summary_value),
-                None,
+                Some(serde_json::json!({ "sessions_revoked": sessions_revoked })),
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             Ok(Json(ActionResponse {
@@ -381,6 +391,9 @@ async fn delete_user_profiles(
         // self-registration enabled `verify` would auto-create a fresh
         // TOP-LEVEL profile for it, resurrecting the deleted sub-account
         // with broken parentage.
+        if let Some(ref auth) = state.auth_manager {
+            auth.revoke_sessions_for_user(&sub.id).await;
+        }
         if let Some(ref us) = state.user_store {
             match us.delete(&sub.id) {
                 Ok(true) => {
