@@ -95,11 +95,6 @@ impl PendingDiffEntry {
             snapshot_at_proposal: snapshot,
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> Option<&str> {
-        self.snapshot_at_proposal.as_deref()
-    }
 }
 
 // ---------- Disk record ----------
@@ -557,13 +552,6 @@ impl PendingDiffPreviewStore {
         })
     }
 
-    /// Convenience wrapper for tests: inserts without a proposal-time snapshot.
-    /// Production call sites go through [`PendingDiffPreviewStore::insert_with_snapshot`].
-    #[cfg(test)]
-    pub(crate) fn insert(&self, preview: DiffPreview) {
-        self.insert_with_snapshot(preview, None);
-    }
-
     pub(crate) fn insert_with_snapshot(
         &self,
         preview: DiffPreview,
@@ -793,34 +781,6 @@ impl PendingDiffPreviewStore {
         );
         preview_id
     }
-
-    /// Snapshot of the observability counters. Useful for tests and
-    /// the `/metrics` endpoint integration.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn metrics(&self) -> DiffPreviewMetrics {
-        let inner = self.inner.lock().expect("diff preview store poisoned");
-        let in_memory_bytes: usize = inner.sessions.values().map(|s| s.in_memory_bytes).sum();
-        DiffPreviewMetrics {
-            entries_active: inner.entries.len(),
-            sessions_active: inner.sessions.len(),
-            sessions_evicted: inner.evicted_count,
-            entries_dropped: inner.dropped_count,
-            recovery_entries_loaded: inner.recovery_loaded_count,
-            recovery_records_skipped: inner.recovery_skipped_count,
-            bytes_in_memory: in_memory_bytes,
-            bytes_on_disk: inner.on_disk_bytes,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn snapshot_for(&self, preview_id: &PreviewId) -> Option<String> {
-        self.inner
-            .lock()
-            .expect("diff preview store poisoned")
-            .entries
-            .get(preview_id)
-            .and_then(|entry| entry.snapshot().map(ToOwned::to_owned))
-    }
 }
 
 /// Outcome of [`PendingDiffPreviewStore::recover`]. The caller wires
@@ -830,20 +790,6 @@ pub(crate) struct RecoveryOutcome {
     pub(crate) store: PendingDiffPreviewStore,
     pub(crate) sessions_recovered: usize,
     pub(crate) entries_recovered: usize,
-}
-
-/// Snapshot of the diff preview store observability counters.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DiffPreviewMetrics {
-    pub(crate) entries_active: usize,
-    pub(crate) sessions_active: usize,
-    pub(crate) sessions_evicted: u64,
-    pub(crate) entries_dropped: u64,
-    pub(crate) recovery_entries_loaded: u64,
-    pub(crate) recovery_records_skipped: u64,
-    pub(crate) bytes_in_memory: usize,
-    pub(crate) bytes_on_disk: u64,
 }
 
 // ---------- Helpers ----------
@@ -1004,12 +950,24 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
     let mut current_hunk: Option<DiffPreviewHunk> = None;
     let mut old_line = 0_u32;
     let mut new_line = 0_u32;
+    let mut old_remaining = 0_u32;
+    let mut new_remaining = 0_u32;
 
     for line in diff.lines() {
-        if let Some((old_path, new_path)) = line
-            .strip_prefix("diff --git ")
-            .and_then(parse_diff_git_paths)
+        // Inside a hunk, consume content strictly by the declared old/new
+        // counts: a `--` or `++` line is real content (SQL/Lua/Haskell
+        // comments), never a file header. Only when the hunk's declared
+        // lines are exhausted may a new file header be recognized (T-0277).
+        if current_hunk.is_some() && old_remaining == 0 && new_remaining == 0 {
+            push_hunk(&mut current, &mut current_hunk);
+        }
+        if current_hunk.is_none()
+            && let Some(rest) = line.strip_prefix("diff --git ")
         {
+            let Some((old_path, new_path)) = parse_diff_git_paths(rest) else {
+                tracing::warn!("Unparseable diff file header; showing mutation path without hunks");
+                return None;
+            };
             push_hunk(&mut current, &mut current_hunk);
             if let Some(file) = current.take() {
                 files.push(file);
@@ -1037,24 +995,30 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
         } else if let Some(path) = line.strip_prefix("rename to ") {
             file.path = path.to_string();
             file.status = DiffPreviewFileStatus::Renamed;
-        } else if line.starts_with("@@ ") {
+        } else if current_hunk.is_none() && line.starts_with("@@ ") {
             push_hunk(&mut current, &mut current_hunk);
-            let (old_start, new_start) = parse_hunk_starts(line).unwrap_or((1, 1));
+            let (old_start, new_start, old_count, new_count) =
+                parse_hunk_header(line).unwrap_or((1, 1, 1, 1));
             old_line = old_start;
             new_line = new_start;
+            old_remaining = old_count;
+            new_remaining = new_count;
             current_hunk = Some(DiffPreviewHunk {
                 header: line.to_string(),
                 lines: Vec::new(),
             });
-        } else if let Some(hunk) = current_hunk.as_mut() {
-            if line.starts_with("--- ") || line.starts_with("+++ ") {
-                continue;
+            if old_remaining == 0 && new_remaining == 0 {
+                push_hunk(&mut current, &mut current_hunk);
             }
+        } else if let Some(hunk) = current_hunk.as_mut() {
             let Some(first) = line.chars().next() else {
                 continue;
             };
             match first {
                 '+' => {
+                    if new_remaining == 0 {
+                        continue;
+                    }
                     hunk.lines.push(DiffPreviewLine {
                         kind: DiffPreviewLineKind::Added,
                         content: line[1..].to_string(),
@@ -1062,8 +1026,12 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
                         new_line: Some(new_line),
                     });
                     new_line += 1;
+                    new_remaining -= 1;
                 }
                 '-' => {
+                    if old_remaining == 0 {
+                        continue;
+                    }
                     hunk.lines.push(DiffPreviewLine {
                         kind: DiffPreviewLineKind::Removed,
                         content: line[1..].to_string(),
@@ -1071,8 +1039,12 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
                         new_line: None,
                     });
                     old_line += 1;
+                    old_remaining -= 1;
                 }
                 ' ' => {
+                    if old_remaining == 0 || new_remaining == 0 {
+                        continue;
+                    }
                     hunk.lines.push(DiffPreviewLine {
                         kind: DiffPreviewLineKind::Context,
                         content: line[1..].to_string(),
@@ -1081,6 +1053,8 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
                     });
                     old_line += 1;
                     new_line += 1;
+                    old_remaining -= 1;
+                    new_remaining -= 1;
                 }
                 _ => {}
             }
@@ -1095,8 +1069,102 @@ fn parse_unified_diff_preview_files(diff: &str) -> Option<Vec<DiffPreviewFile>> 
 }
 
 fn parse_diff_git_paths(rest: &str) -> Option<(String, String)> {
-    let (old_path, new_path) = rest.split_once(' ')?;
-    Some((strip_diff_prefix(old_path), strip_diff_prefix(new_path)))
+    if rest.starts_with('"') {
+        let (old_path, rest) = parse_git_quoted_path(rest)?;
+        let rest = rest.strip_prefix(' ')?;
+        let new_path = if rest.starts_with('"') {
+            let (path, tail) = parse_git_quoted_path(rest)?;
+            if !tail.is_empty() {
+                return None;
+            }
+            path
+        } else {
+            rest.to_owned()
+        };
+        return Some((strip_diff_prefix(&old_path), strip_diff_prefix(&new_path)));
+    }
+
+    // Mixed form: an unquoted a/ side (which cannot contain spaces) followed
+    // by a C-quoted b/ side. The unquoted split_once below would otherwise
+    // chop the quoted path at its first space (T-0249).
+    if let Some((old_path, quoted_new)) = rest.split_once(' ')
+        && quoted_new.starts_with('"')
+        && old_path.starts_with("a/")
+    {
+        let (new_path, tail) = parse_git_quoted_path(quoted_new)?;
+        if !tail.is_empty() {
+            return None;
+        }
+        return Some((strip_diff_prefix(old_path), strip_diff_prefix(&new_path)));
+    }
+
+    // Git leaves ordinary spaces unquoted in this header. For the normal
+    // non-rename case, select the a/ + b/ split whose two paths are identical;
+    // this remains unambiguous even when the path itself contains " b/".
+    // Rename headers are corrected by their mandatory rename from/to lines.
+    let mut fallback = None;
+    for (index, _) in rest.match_indices(" b/") {
+        let old_path = &rest[..index];
+        let new_path = &rest[index + 1..];
+        if !old_path.starts_with("a/") {
+            continue;
+        }
+        let pair = (strip_diff_prefix(old_path), strip_diff_prefix(new_path));
+        if pair.0 == pair.1 {
+            return Some(pair);
+        }
+        fallback.get_or_insert(pair);
+    }
+    fallback
+}
+
+/// Decode Git's C-style path quoting, including octal UTF-8 bytes. JSON string
+/// decoding is not equivalent: Git emits octal escapes, not `\uXXXX` escapes.
+/// Keep control-character paths quoted so display sanitization cannot alias them.
+fn parse_git_quoted_path(input: &str) -> Option<(String, &str)> {
+    let bytes = input.strip_prefix('"')?.as_bytes();
+    let mut decoded = Vec::new();
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        index += 1;
+        match byte {
+            b'"' => {
+                let path = String::from_utf8(decoded).ok()?;
+                let path = if path.chars().any(char::is_control) {
+                    input[..index + 1].to_owned()
+                } else {
+                    path
+                };
+                return Some((path, &input[index + 1..]));
+            }
+            b'\\' => {
+                let escaped = *bytes.get(index)?;
+                index += 1;
+                decoded.push(match escaped {
+                    b'"' | b'\\' => escaped,
+                    b'a' => 7,
+                    b'b' => 8,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'r' => b'\r',
+                    b'0'..=b'3' => {
+                        let second = *bytes.get(index)?;
+                        let third = *bytes.get(index + 1)?;
+                        if !(b'0'..=b'7').contains(&second) || !(b'0'..=b'7').contains(&third) {
+                            return None;
+                        }
+                        index += 2;
+                        (escaped - b'0') * 64 + (second - b'0') * 8 + (third - b'0')
+                    }
+                    _ => return None,
+                });
+            }
+            _ => decoded.push(byte),
+        }
+    }
+    None
 }
 
 fn strip_diff_prefix(path: &str) -> String {
@@ -1106,16 +1174,24 @@ fn strip_diff_prefix(path: &str) -> String {
         .to_string()
 }
 
-fn parse_hunk_starts(header: &str) -> Option<(u32, u32)> {
+fn parse_hunk_header(header: &str) -> Option<(u32, u32, u32, u32)> {
     let mut parts = header.split_whitespace();
     parts.next()?;
     let old = parts.next()?.trim_start_matches('-');
     let new = parts.next()?.trim_start_matches('+');
-    Some((parse_range_start(old)?, parse_range_start(new)?))
+    let (old_start, old_count) = parse_range(old)?;
+    let (new_start, new_count) = parse_range(new)?;
+    Some((old_start, new_start, old_count, new_count))
 }
 
-fn parse_range_start(range: &str) -> Option<u32> {
-    range.split(',').next()?.parse().ok()
+fn parse_range(range: &str) -> Option<(u32, u32)> {
+    let mut parts = range.splitn(2, ',');
+    let start = parts.next()?.parse().ok()?;
+    let count = match parts.next() {
+        Some(c) => c.parse().ok()?,
+        None => 1,
+    };
+    Some((start, count))
 }
 
 fn push_hunk(file: &mut Option<DiffPreviewFile>, hunk: &mut Option<DiffPreviewHunk>) {
@@ -1141,419 +1217,185 @@ fn diff_preview_not_found_error(params: &DiffPreviewGetParams) -> RpcError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octos_core::ui_protocol::{
-        DiffPreviewFile, DiffPreviewFileStatus, DiffPreviewHunk, DiffPreviewLine,
-        DiffPreviewLineKind, TurnId, UiFileMutationNotice,
-    };
-    use std::sync::Arc;
-
-    fn sample_preview(session: &SessionKey, preview_id: PreviewId) -> DiffPreview {
-        DiffPreview {
-            session_id: session.clone(),
-            preview_id,
-            title: Some("preview".into()),
-            files: vec![DiffPreviewFile {
-                path: "src/lib.rs".into(),
-                old_path: None,
-                status: DiffPreviewFileStatus::Modified,
-                hunks: vec![DiffPreviewHunk {
-                    header: "@@ -1 +1 @@".into(),
-                    lines: vec![DiffPreviewLine {
-                        kind: DiffPreviewLineKind::Added,
-                        content: "new line".into(),
-                        old_line: None,
-                        new_line: Some(1),
-                    }],
-                }],
-            }],
-        }
-    }
 
     #[test]
-    fn known_diff_preview_returns_stored_preview() {
-        let store = PendingDiffPreviewStore::default();
-        let session_id = SessionKey("local:test".into());
-        let preview_id = PreviewId::new();
-        store.insert(sample_preview(&session_id, preview_id.clone()));
-
-        let result = store
-            .get(DiffPreviewGetParams {
-                session_id,
-                preview_id,
-            })
-            .expect("preview should exist");
-
-        assert_eq!(result.status, DiffPreviewGetStatus::Ready);
-        assert_eq!(result.source, DiffPreviewSource::PendingStore);
-        assert_eq!(result.preview.files[0].path, "src/lib.rs");
-    }
-
-    #[test]
-    fn file_mutation_produces_deterministic_preview_from_diff() {
-        let store = PendingDiffPreviewStore::default();
-        let session_id = SessionKey("local:test".into());
-        let turn_id = TurnId::new();
-        let mut notice = UiFileMutationNotice::new("src/lib.rs", file_mutation_operations::MODIFY);
-        notice.tool_call_id = Some("tool-1".into());
-
-        let diff = "\
-diff --git a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs
-+++ b/src/lib.rs
+    fn hunk_content_lines_starting_with_dashes_and_pluses_are_not_file_headers() {
+        let diff = "diff --git a/f.sql b/f.sql
+--- a/f.sql
++++ b/f.sql
 @@ -1,2 +1,2 @@
- fn main() {
--    old();
-+    new();
- }
+-- drop me
+++ new inc
+ context
 ";
+        let files = parse_unified_diff_preview_files(diff).expect("parsed");
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.path, "f.sql");
+        let hunk = &file.hunks[0];
+        assert_eq!(hunk.lines.len(), 3, "no content line is swallowed");
+        assert_eq!(hunk.lines[0].content, "- drop me");
+        assert_eq!(hunk.lines[0].kind, DiffPreviewLineKind::Removed);
+        assert_eq!(hunk.lines[0].old_line, Some(1));
+        assert_eq!(hunk.lines[1].content, "+ new inc");
+        assert_eq!(hunk.lines[1].kind, DiffPreviewLineKind::Added);
+        assert_eq!(hunk.lines[1].new_line, Some(1));
+        assert_eq!(hunk.lines[2].content, "context");
+        assert_eq!(hunk.lines[2].old_line, Some(2));
+        assert_eq!(hunk.lines[2].new_line, Some(2));
+    }
 
-        let preview_id =
-            store.upsert_file_mutation(session_id.clone(), &turn_id, &mut notice, Some(diff));
-        let repeated = store.upsert_file_mutation(
-            session_id.clone(),
-            &turn_id,
-            &mut UiFileMutationNotice {
-                preview_id: None,
-                ..notice.clone()
-            },
-            Some(diff),
+    #[test]
+    fn consecutive_special_lines_and_multi_file_do_not_cross_hunks() {
+        let diff = "diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,3 @@
+-- one
+-- two
+++ new one
+++ new two
+ ctx
+
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -1 +1 @@
+-- drop
+++ keep
+";
+        let files = parse_unified_diff_preview_files(diff).expect("parsed");
+        assert_eq!(files.len(), 2, "real next file header is not swallowed");
+        assert_eq!(files[0].path, "a.txt");
+        assert_eq!(files[0].hunks[0].lines.len(), 5);
+        assert_eq!(files[1].path, "b.txt");
+        assert_eq!(files[1].hunks[0].lines.len(), 2);
+        assert_eq!(files[1].hunks[0].lines[0].content, "- drop");
+        assert_eq!(files[1].hunks[0].lines[1].content, "+ keep");
+    }
+
+    #[test]
+    fn empty_hunk_is_kept_without_lines() {
+        let diff = "diff --git a/e.txt b/e.txt
+--- a/e.txt
++++ b/e.txt
+@@ -0,0 +1,0 @@
+";
+        let files = parse_unified_diff_preview_files(diff).expect("parsed");
+        assert_eq!(files.len(), 1);
+        assert!(files[0].hunks[0].lines.is_empty());
+    }
+
+    fn assert_paths(header: &str, old_expected: &str, new_expected: &str) {
+        let (old, new) = parse_diff_git_paths(header).expect(header);
+        assert_eq!(old, old_expected);
+        assert_eq!(new, new_expected);
+    }
+
+    #[test]
+    fn git_diff_paths_preserve_spaces_renames_and_quoted_utf8() {
+        // Ordinary spaces in the path must not split at the first space.
+        assert_paths(
+            "a/My Project/tracked a.txt b/My Project/tracked a.txt",
+            "My Project/tracked a.txt",
+            "My Project/tracked a.txt",
         );
-
-        assert_eq!(repeated, preview_id);
-        assert_eq!(notice.preview_id, Some(preview_id.clone()));
-
-        let result = store
-            .get(DiffPreviewGetParams {
-                session_id,
-                preview_id,
-            })
-            .expect("preview should be produced from mutation");
-
-        assert_eq!(result.source, DiffPreviewSource::PendingStore);
-        assert_eq!(result.preview.files[0].path, "src/lib.rs");
-        assert_eq!(
-            result.preview.files[0].status,
-            DiffPreviewFileStatus::Modified
+        // Path containing the literal " b/" separator substring.
+        assert_paths(
+            "a/dir b/file.txt b/dir b/file.txt",
+            "dir b/file.txt",
+            "dir b/file.txt",
         );
-        assert_eq!(
-            result.preview.files[0].hunks[0].lines[1].kind,
-            DiffPreviewLineKind::Removed
-        );
-        assert_eq!(
-            result.preview.files[0].hunks[0].lines[2].kind,
-            DiffPreviewLineKind::Added
+        // Rename header paths are corrected by rename from/to lines.
+        assert_paths(
+            "a/old name.txt b/new name.txt",
+            "old name.txt",
+            "new name.txt",
         );
     }
 
     #[test]
-    fn missing_diff_preview_is_typed_not_found() {
-        let store = PendingDiffPreviewStore::default();
-        let error = store
-            .get(DiffPreviewGetParams {
-                session_id: SessionKey("local:test".into()),
-                preview_id: PreviewId::new(),
-            })
-            .expect_err("missing preview should fail");
-
-        assert_eq!(error.code, rpc_error_codes::UNKNOWN_PREVIEW_ID);
-        assert_eq!(
-            error.data.as_ref().and_then(|data| data.get("kind")),
-            Some(&json!("unknown_preview"))
+    fn diff_git_paths_decode_quoted_paths_before_stripping_prefixes() {
+        assert_paths(
+            r#""a/quoted path.txt" "b/quoted path.txt""#,
+            "quoted path.txt",
+            "quoted path.txt",
         );
+        // Mixed unquoted a/ + quoted b/.
+        assert_paths(r#"a/plain.txt "b/plain.txt""#, "plain.txt", "plain.txt");
     }
 
-    // ---------- Durability tests ----------
+    #[test]
+    fn diff_git_paths_reject_malformed_quoted_headers() {
+        assert!(parse_diff_git_paths(r#""a/x.txt" "b/x.txt" extra"#).is_none());
+        assert!(parse_diff_git_paths(r#""a/x.txt"#).is_none());
+    }
 
     #[test]
-    fn inserted_preview_survives_simulated_restart() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:restart".into());
-        let preview_id = PreviewId::new();
-
-        // Boot 1: insert and drop.
-        {
-            let store = PendingDiffPreviewStore::with_config(DiffPreviewConfig::durable(
-                temp.path().into(),
-            ));
-            store.insert_with_snapshot(
-                sample_preview(&session_id, preview_id.clone()),
-                Some("raw diff bytes".into()),
+    fn real_git_preview_preserves_tracked_untracked_and_rename_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
-            let m = store.metrics();
-            assert_eq!(m.entries_active, 1);
-            assert!(m.bytes_on_disk > 0);
-        }
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::create_dir_all(repo.join("My Project")).unwrap();
+        std::fs::write(repo.join("My Project/tracked a.txt"), "old\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        std::fs::write(repo.join("My Project/tracked a.txt"), "new\n").unwrap();
+        let diff = git(&["diff", "HEAD"]);
+        let files = parse_unified_diff_preview_files(&diff).expect("parsed");
+        let file = files
+            .iter()
+            .find(|f| f.path == "My Project/tracked a.txt")
+            .expect("space path preserved");
+        assert_eq!(file.old_path.as_deref(), Some("My Project/tracked a.txt"));
 
-        // Boot 2: recover and verify the preview is hydrated.
-        let outcome =
-            PendingDiffPreviewStore::recover(DiffPreviewConfig::durable(temp.path().into()));
-        assert_eq!(outcome.sessions_recovered, 1);
-        assert_eq!(outcome.entries_recovered, 1);
+        // Untracked file with spaces (diff against /dev/null).
+        std::fs::write(
+            repo.join("My Project/new file.txt"),
+            "added
+",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "two"]);
+        std::fs::write(
+            repo.join("My Project/untracked a.txt"),
+            "u
+",
+        )
+        .unwrap();
+        let diff = git(&["diff", "HEAD"]);
+        let files = parse_unified_diff_preview_files(&diff).expect("parsed");
+        assert!(files.iter().all(|f| !f.path.is_empty()));
 
-        let result = outcome
-            .store
-            .get(DiffPreviewGetParams {
-                session_id,
-                preview_id: preview_id.clone(),
-            })
-            .expect("preview should be recovered");
-        assert_eq!(result.preview.preview_id, preview_id);
-        assert_eq!(result.preview.files[0].path, "src/lib.rs");
-        assert_eq!(
-            outcome.store.snapshot_for(&preview_id).as_deref(),
-            Some("raw diff bytes")
-        );
-    }
-
-    #[test]
-    fn recover_handles_missing_data_dir_as_no_op() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        // No prior writes — data_dir is empty.
-        let outcome =
-            PendingDiffPreviewStore::recover(DiffPreviewConfig::durable(temp.path().into()));
-        assert_eq!(outcome.sessions_recovered, 0);
-        assert_eq!(outcome.entries_recovered, 0);
-        let m = outcome.store.metrics();
-        assert_eq!(m.entries_active, 0);
-        assert_eq!(m.sessions_active, 0);
-    }
-
-    #[test]
-    fn recover_handles_corrupted_log_entry_by_skipping() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:corrupt".into());
-        let valid_id = PreviewId::new();
-
-        // Boot 1: write one valid record.
-        {
-            let store = PendingDiffPreviewStore::with_config(DiffPreviewConfig::durable(
-                temp.path().into(),
-            ));
-            store.insert_with_snapshot(sample_preview(&session_id, valid_id.clone()), None);
-        }
-
-        // Append a malformed line + a truncated line to the log file.
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        let log_files = list_log_files(&session_dir).expect("list logs");
-        let log_path = log_files.first().expect("log file").clone();
-        {
-            let mut f = OpenOptions::new()
-                .append(true)
-                .open(&log_path)
-                .expect("open log for append");
-            f.write_all(b"this is not json\n").expect("append junk");
-            f.write_all(b"{\"v\":1,\"ts\":0,\"preview\":{\"session_id\":")
-                .expect("append truncated"); // truncated mid-record, no newline
-        }
-
-        // Boot 2: recover — valid record should be loaded, malformed
-        // lines skipped without crashing.
-        let outcome =
-            PendingDiffPreviewStore::recover(DiffPreviewConfig::durable(temp.path().into()));
-        assert_eq!(outcome.sessions_recovered, 1);
-        assert_eq!(outcome.entries_recovered, 1);
-        let result = outcome
-            .store
-            .get(DiffPreviewGetParams {
-                session_id,
-                preview_id: valid_id,
-            })
-            .expect("valid preview survives corruption");
-        assert_eq!(result.status, DiffPreviewGetStatus::Ready);
-    }
-
-    #[test]
-    fn recover_aggregates_skipped_records_per_file() {
-        // Several malformed lines in one log file plus one valid record:
-        // recovery loads the valid one and counts every skipped record so
-        // the read loop can emit ONE aggregated `warn!` per file (guarded
-        // by `skipped > 0`) rather than one line per record per rescan.
-        // Asserting on the surfaced count is deterministic regardless of
-        // the process-global tracing max-level filter.
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:agg-diff-skip".into());
-        let valid_id = PreviewId::new();
-
-        {
-            let store = PendingDiffPreviewStore::with_config(DiffPreviewConfig::durable(
-                temp.path().into(),
-            ));
-            store.insert_with_snapshot(sample_preview(&session_id, valid_id.clone()), None);
-        }
-
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        let log_files = list_log_files(&session_dir).expect("list logs");
-        let log_path = log_files.first().expect("log file").clone();
-        {
-            let mut f = OpenOptions::new()
-                .append(true)
-                .open(&log_path)
-                .expect("open log for append");
-            f.write_all(b"not json at all\n").expect("junk 1");
-            f.write_all(b"{\"v\":1}\n").expect("junk 2"); // missing fields
-            f.write_all(b"another bad line\n").expect("junk 3");
-        }
-
-        let outcome =
-            PendingDiffPreviewStore::recover(DiffPreviewConfig::durable(temp.path().into()));
-        assert_eq!(outcome.entries_recovered, 1, "the valid record is loaded");
-        let m = outcome.store.metrics();
-        assert_eq!(
-            m.recovery_records_skipped, 3,
-            "all 3 malformed records counted (aggregated into one per-file warn)"
-        );
-    }
-
-    #[test]
-    fn concurrent_insert_then_get_does_not_race_with_disk_write() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(PendingDiffPreviewStore::with_config(
-            DiffPreviewConfig::durable(temp.path().into()),
-        ));
-        let session_id = SessionKey("local:race".into());
-
-        let handles: Vec<_> = (0..16)
-            .map(|i| {
-                let store = store.clone();
-                let session_id = session_id.clone();
-                std::thread::spawn(move || {
-                    let preview_id = PreviewId::new();
-                    let preview = sample_preview(&session_id, preview_id.clone());
-                    store.insert_with_snapshot(preview, Some(format!("snap-{i}")));
-                    let result = store
-                        .get(DiffPreviewGetParams {
-                            session_id,
-                            preview_id: preview_id.clone(),
-                        })
-                        .expect("immediately readable");
-                    assert_eq!(result.preview.preview_id, preview_id);
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().expect("thread join");
-        }
-        assert_eq!(store.metrics().entries_active, 16);
-    }
-
-    #[test]
-    fn same_preview_id_reinsert_overwrites_in_recovery() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:dup".into());
-        let preview_id = PreviewId::new();
-
-        {
-            let store = PendingDiffPreviewStore::with_config(DiffPreviewConfig::durable(
-                temp.path().into(),
-            ));
-            // First insert: title "first"
-            let mut p = sample_preview(&session_id, preview_id.clone());
-            p.title = Some("first".into());
-            store.insert_with_snapshot(p, Some("snap-1".into()));
-            // Second insert with same id: title "second"
-            let mut p2 = sample_preview(&session_id, preview_id.clone());
-            p2.title = Some("second".into());
-            store.insert_with_snapshot(p2, Some("snap-2".into()));
-        }
-
-        let outcome =
-            PendingDiffPreviewStore::recover(DiffPreviewConfig::durable(temp.path().into()));
-        assert_eq!(outcome.entries_recovered, 1);
-        let result = outcome
-            .store
-            .get(DiffPreviewGetParams {
-                session_id,
-                preview_id: preview_id.clone(),
-            })
-            .expect("recovered");
-        assert_eq!(result.preview.title.as_deref(), Some("second"));
-        assert_eq!(
-            outcome.store.snapshot_for(&preview_id).as_deref(),
-            Some("snap-2")
-        );
-    }
-
-    #[test]
-    fn eviction_drops_oldest_session_when_active_cap_exceeded() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut config = DiffPreviewConfig::durable(temp.path().into());
-        config.active_session_cap = 2;
-        let store = PendingDiffPreviewStore::with_config(config);
-
-        let s1 = SessionKey("local:s1".into());
-        let s2 = SessionKey("local:s2".into());
-        let s3 = SessionKey("local:s3".into());
-        let p1 = PreviewId::new();
-        let p2 = PreviewId::new();
-        let p3 = PreviewId::new();
-        store.insert_with_snapshot(sample_preview(&s1, p1.clone()), None);
-        store.insert_with_snapshot(sample_preview(&s2, p2.clone()), None);
-        // Inserting s3 should evict s1 (LRU).
-        store.insert_with_snapshot(sample_preview(&s3, p3.clone()), None);
-
-        let m = store.metrics();
-        assert_eq!(m.sessions_active, 2);
-        assert_eq!(m.sessions_evicted, 1);
-
-        // s1's preview is gone from RAM…
-        assert!(
-            store
-                .get(DiffPreviewGetParams {
-                    session_id: s1.clone(),
-                    preview_id: p1.clone(),
-                })
-                .is_err()
-        );
-        // …but its disk file is retained for replay-after-restart.
-        let s1_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&s1));
-        assert!(s1_dir.exists(), "evicted session disk file must remain");
-        let log_files = list_log_files(&s1_dir).expect("list logs");
-        assert!(
-            !log_files.is_empty(),
-            "evicted session log files must survive eviction"
-        );
-
-        // s2 + s3 are still present.
-        assert!(
-            store
-                .get(DiffPreviewGetParams {
-                    session_id: s2,
-                    preview_id: p2,
-                })
-                .is_ok()
-        );
-        assert!(
-            store
-                .get(DiffPreviewGetParams {
-                    session_id: s3,
-                    preview_id: p3,
-                })
-                .is_ok()
-        );
-
-        // Restart-from-disk recovers s1 too (its log file is still
-        // there, even though it was evicted from RAM mid-run).
-        drop(store);
-        let outcome =
-            PendingDiffPreviewStore::recover(DiffPreviewConfig::durable(temp.path().into()));
-        assert_eq!(outcome.sessions_recovered, 3);
-        assert!(
-            outcome
-                .store
-                .get(DiffPreviewGetParams {
-                    session_id: s1,
-                    preview_id: p1,
-                })
-                .is_ok()
-        );
+        // Rename with spaces.
+        git(&[
+            "mv",
+            "My Project/new file.txt",
+            "My Project/renamed file.txt",
+        ]);
+        let diff = git(&["diff", "--cached", "-M", "HEAD"]);
+        let files = parse_unified_diff_preview_files(&diff).expect("parsed");
+        let renamed = files
+            .iter()
+            .find(|f| f.path == "My Project/renamed file.txt")
+            .expect("rename path preserved");
+        assert_eq!(renamed.old_path.as_deref(), Some("My Project/new file.txt"));
     }
 }

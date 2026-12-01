@@ -54,7 +54,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -78,6 +78,12 @@ use tracing::{debug, info, warn};
 /// the connection should fall back to cursor-based replay. The ledger is
 /// still the durable source of truth — broadcast is a live-fan-out shortcut.
 const LIVE_BROADCAST_CAPACITY: usize = 256;
+
+#[path = "ui_protocol_retained_references.rs"]
+mod retained_references;
+pub(crate) use retained_references::{
+    file_mutation, hydrate_references_error, tool_completed_outcome, tool_start_reference,
+};
 
 // ---------- Public configuration ----------
 
@@ -241,6 +247,9 @@ impl ConnectionId {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LedgeredUiProtocolEvent {
     pub(crate) cursor: UiCursor,
+    /// Wall-clock time captured once at durable append. Legacy records have
+    /// no value; projections must never replace it with their own clock.
+    pub(crate) recorded_at: Option<chrono::DateTime<chrono::Utc>>,
     pub(crate) event: UiProtocolLedgerEvent,
     /// If `Some`, identifies the connection whose handler direct-sent this
     /// event to the wire. Forwarders running on the same connection must
@@ -265,6 +274,10 @@ struct LedgerDiskRecord {
     v: u32,
     seq: u64,
     event: UiProtocolLedgerEvent,
+    /// Durable append time used by terminal projections. Additive and absent
+    /// on old records, so disk/snapshot format versions stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recorded_at: Option<chrono::DateTime<chrono::Utc>>,
     /// UPCR-2026-036 (#2625): set on the approval and question events
     /// (`approval/requested`, `approval/decided`, `approval/cancelled`,
     /// `approval/auto_resolved`, `user_question/requested`) of a prompt
@@ -274,9 +287,9 @@ struct LedgerDiskRecord {
     ///
     /// Additive, so [`LEDGER_DISK_VERSION`] and `SESSION_SNAPSHOT_VERSION`
     /// stay at 1: it is written only when `true` and after `event` (the
-    /// `{"v","seq","event"}` prefix `cheap_record_seq` reads is unchanged),
-    /// a record without it reads as `false` (behaviour as before), and an
-    /// older reader ignores it (the record is not `deny_unknown_fields`).
+    /// `{"v","seq","event"}` prefix stays intact), a record without it
+    /// reads as `false` (behaviour as before), and an older reader ignores
+    /// it (the record is not `deny_unknown_fields`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     external_prompt: bool,
 }
@@ -423,6 +436,7 @@ impl From<LegacyLedgerDiskRecord> for LedgerDiskRecord {
             seq: legacy.seq,
             event: legacy.event.into(),
             external_prompt: false,
+            recorded_at: None,
         }
     }
 }
@@ -488,6 +502,7 @@ fn is_missing_record_kind_tag(err: &serde_json::Error) -> bool {
 struct LedgerEntry {
     seq: u64,
     event: UiProtocolLedgerEvent,
+    recorded_at: Option<chrono::DateTime<chrono::Utc>>,
     /// See [`LedgerDiskRecord::external_prompt`].
     external_prompt: bool,
     /// Approximate bytes for the in-memory representation. Used for
@@ -507,11 +522,12 @@ struct DiskSessionSnapshot {
     /// [`SessionLedger::external_prompts`]), rebuilt from EVERY marked
     /// record of the retained logs and snapshot, not just the ring.
     external_prompts: std::collections::HashSet<String>,
+    /// Malformed or unknown-version records. Known compatible legacy rows
+    /// are excluded; cold recovery and append must reject this history.
+    unrecoverable_records: u64,
     /// Total records skipped across all scanned log files (unknown
-    /// version + genuinely-malformed). Surfaced so callers/tests can
-    /// assert the aggregation deterministically without depending on the
-    /// process-global tracing subscriber's level filter.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// version + genuinely-malformed), surfaced as an aggregate runtime
+    /// warning after the scan.
     skipped_records: u64,
 }
 
@@ -524,9 +540,10 @@ struct SessionLedger {
     in_memory_bytes: usize,
     /// Active log file path (None when RAM-only).
     active_log_path: Option<PathBuf>,
-    /// Cached size of the active log file in bytes (so we don't `metadata`
-    /// on every append).
+    /// Committed bytes for rotation; rollback checks the pre-write file length.
     active_log_bytes: u64,
+    /// Exact pre-write length if rollback itself failed. No further append is admitted.
+    pending_rollback: Option<u64>,
     /// External prompt ids awaiting a terminal notification. Retained even
     /// after the bounded connection-owner table evicts an id, so a later
     /// cancellation stays private. Rebuilt from all retained records on reload.
@@ -534,6 +551,9 @@ struct SessionLedger {
     /// Since answers have no ledger event, reload can retain historical ids,
     /// bounded by the retained logs, until this session is evicted.
     external_prompts: std::collections::HashSet<String>,
+    /// A write error may be partial/ambiguous. Latch the session unavailable
+    /// until restart reconciles the actual log instead of retrying a cursor.
+    unavailable: Option<String>,
 }
 
 impl SessionLedger {
@@ -545,7 +565,9 @@ impl SessionLedger {
             in_memory_bytes: 0,
             active_log_path: None,
             active_log_bytes: 0,
+            pending_rollback: None,
             external_prompts: std::collections::HashSet::new(),
+            unavailable: None,
         }
     }
 }
@@ -590,6 +612,7 @@ pub(crate) struct UiProtocolLedger {
     /// first read/write touch of a session. Guarded by its own tiny mutex
     /// (never held across `inner`).
     index: Mutex<HashMap<SessionKey, SessionIndexEntry>>,
+    index_scan_failed: std::sync::atomic::AtomicBool,
     /// Test-only counter of lazy disk replays performed by
     /// [`ensure_session_loaded`]. Used to assert that touching session A
     /// never replays session B (acceptance scenario 3).
@@ -608,7 +631,7 @@ pub(crate) struct UiProtocolLedger {
 struct SessionIndexEntry {
     dir: PathBuf,
     reconciled: bool,
-    failed: bool,
+    failed: Option<RecoveryFailure>,
 }
 
 struct LedgerInner {
@@ -629,6 +652,9 @@ struct LedgerInner {
     /// further envelope on the same thread is DROPPED at the live emit
     /// site and counted in `octos_projection_post_completion_drop_total`.
     thread_seq: HashMap<(SessionKey, String), ThreadSeqState>,
+    /// A failed write-ahead allocation must not become a successful retry
+    /// in the same process. Restart reconciles the persisted intent and log.
+    failed_projections: HashMap<(SessionKey, String), String>,
     /// Process-lifetime aggregate counters.
     evicted_count: u64,
     dropped_count: u64,
@@ -645,6 +671,11 @@ struct ThreadSeqState {
     /// Per-thread envelope seq that established the acknowledged owner.
     /// Separate from next_seq: allocation advances before its source append.
     assistant_owner_seq: Option<u64>,
+}
+
+enum ProjectionSeqAllocationError {
+    PostCompletion(&'static str),
+    Unavailable(LedgerError),
 }
 
 fn native_assistant_order(thread: &str, identity: &str) -> Option<(u32, bool)> {
@@ -755,6 +786,101 @@ struct AppendLockedOutcome {
     external_prompt: bool,
 }
 
+/// Durable ledger failure with enough context to reject an operation without
+/// mistaking existing-but-unavailable history for an empty session.
+#[derive(Debug)]
+pub(crate) struct LedgerError {
+    operation: &'static str,
+    session_id: SessionKey,
+    seq: Option<u64>,
+    source: std::io::Error,
+}
+
+impl LedgerError {
+    fn new(
+        operation: &'static str,
+        session_id: &SessionKey,
+        seq: Option<u64>,
+        source: std::io::Error,
+    ) -> Self {
+        Self {
+            operation,
+            session_id: session_id.clone(),
+            seq,
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for LedgerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "ledger operation={} session={}",
+            self.operation, self.session_id.0
+        )?;
+        if let Some(seq) = self.seq {
+            write!(formatter, " seq={seq}")?;
+        }
+        write!(formatter, ": {}", self.source)
+    }
+}
+
+impl std::error::Error for LedgerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+impl From<LedgerError> for RpcError {
+    fn from(error: LedgerError) -> Self {
+        RpcError::internal_error(error.to_string())
+    }
+}
+
+#[cfg(test)]
+struct InjectedLedgerWriteSpec {
+    session_dir: PathBuf,
+    detail: String,
+    after_write: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECTED_LEDGER_WRITE_FAILURE: std::cell::RefCell<Option<InjectedLedgerWriteSpec>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[cfg(test)]
+fn injected_ledger_write_error(session_dir: &Path, after_write: bool) -> Option<std::io::Error> {
+    INJECTED_LEDGER_WRITE_FAILURE.with(|slot| {
+        slot.borrow().as_ref().and_then(|spec| {
+            (spec.session_dir == session_dir && spec.after_write == after_write).then(|| {
+                std::io::Error::other(format!("injected ledger write failure: {}", spec.detail))
+            })
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECTED_WATERMARK_WRITE_FAILURE: std::cell::RefCell<Option<(PathBuf, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[cfg(test)]
+fn injected_watermark_write_error(session_dir: &Path) -> Option<std::io::Error> {
+    INJECTED_WATERMARK_WRITE_FAILURE.with(|slot| {
+        slot.borrow().as_ref().and_then(|(path, detail)| {
+            (path == session_dir).then(|| {
+                std::io::Error::other(format!("injected watermark write failure: {detail}"))
+            })
+        })
+    })
+}
+
 impl LedgerInner {
     fn new() -> Self {
         Self {
@@ -762,6 +888,7 @@ impl LedgerInner {
             lru: VecDeque::new(),
             subscribers: HashMap::new(),
             thread_seq: HashMap::new(),
+            failed_projections: HashMap::new(),
             evicted_count: 0,
             dropped_count: 0,
             on_disk_bytes: 0,
@@ -800,7 +927,7 @@ impl UiProtocolLedger {
                     target = "octos::ledger",
                     ?error,
                     path = %dir.join("ui-protocol").display(),
-                    "failed to create ui-protocol data dir; falling back to RAM-only"
+                    "failed to create ui-protocol data dir; durable operations will report errors"
                 );
             }
         }
@@ -809,6 +936,7 @@ impl UiProtocolLedger {
             inner: Mutex::new(LedgerInner::new()),
             scopes: Mutex::new(HashMap::new()),
             index: Mutex::new(HashMap::new()),
+            index_scan_failed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             lazy_replays: std::sync::atomic::AtomicUsize::new(0),
             recovered_session_ids: Mutex::new(std::collections::HashSet::new()),
@@ -865,7 +993,7 @@ impl UiProtocolLedger {
     /// (codex v2 P2). A NUL pushes that collision outside anything a
     /// legitimate client id contains; the byte is opaque to the stable dir
     /// encoding, the HashMap keys, and JSON cursor `stream` strings.
-    fn storage_session_id(&self, session_id: &SessionKey) -> SessionKey {
+    pub(super) fn storage_session_id(&self, session_id: &SessionKey) -> SessionKey {
         let scopes = self.scopes.lock().unwrap_or_else(|p| p.into_inner());
         match scopes.get(session_id.0.as_str()) {
             Some(scope) => SessionKey(format!("{}\u{0}~cwd-{scope}", session_id.0)),
@@ -896,62 +1024,16 @@ impl UiProtocolLedger {
                 events_recovered: 0,
             };
         };
-        let ui_dir = dir.join("ui-protocol");
-        let entries = match fs::read_dir(&ui_dir) {
-            Ok(entries) => entries,
+        let indexed = match ledger.index_session_directories(&dir.join("ui-protocol")) {
+            Ok(indexed) => indexed,
             Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    warn!(
-                        target = "octos::ledger",
-                        ?error,
-                        path = %ui_dir.display(),
-                        "failed to read ui-protocol dir during recovery"
-                    );
-                }
-                return RecoveryOutcome {
-                    ledger: Arc::new(ledger),
-                    sessions_recovered: 0,
-                    events_recovered: 0,
-                };
+                ledger
+                    .index_scan_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                warn!(target: "octos::ledger", ?error, "ledger index unavailable; reads will retry");
+                0
             }
         };
-        let mut indexed = 0usize;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(safe_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let Some(session_key) = decode_session_directory(&path, safe_name) else {
-                continue;
-            };
-            ledger
-                .recovered_session_ids
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(session_key.clone());
-            // Index only — the session's events are replayed on first touch.
-            ledger
-                .index
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(
-                    session_key,
-                    SessionIndexEntry {
-                        dir: path,
-                        reconciled: false,
-                        failed: false,
-                    },
-                );
-            indexed += 1;
-        }
-        info!(
-            target = "octos::ledger",
-            sessions_indexed = indexed,
-            "ledger session index built (lazy recovery; events replay on first touch)"
-        );
         RecoveryOutcome {
             ledger: Arc::new(ledger),
             sessions_recovered: indexed,
@@ -959,14 +1041,42 @@ impl UiProtocolLedger {
         }
     }
 
+    fn fail_session_recovery(
+        &self,
+        storage_id: &SessionKey,
+        session_dir: &Path,
+        error: std::io::Error,
+    ) -> LedgerError {
+        warn!(
+            target = "octos::ledger",
+            ?error,
+            session_id = %storage_id.0,
+            "failed to recover session from disk; session unavailable"
+        );
+        let detail = error.to_string();
+        let mut index = self.index.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = index
+            .entry(storage_id.clone())
+            .or_insert_with(|| SessionIndexEntry {
+                dir: session_dir.to_path_buf(),
+                reconciled: false,
+                failed: None,
+            });
+        // A read retry must never erase a concurrent durable-write latch.
+        if entry.failed.as_ref().is_none_or(RecoveryFailure::retryable) {
+            entry.failed = Some(RecoveryFailure::from_read(&error, detail));
+        }
+        LedgerError::new("recover_session", storage_id, None, error)
+    }
+
     /// Replay one indexed session's disk log into the in-memory ring on
     /// first touch, then cache it. Idempotent: a session already resident
     /// in `inner.sessions` returns immediately without any disk I/O.
     ///
     /// A session whose log fails to read is marked `failed` in the index so
-    /// subsequent touches return `false` immediately WITHOUT retrying a
-    /// doomed full scan — one corrupt session never blocks boot or any
-    /// other session.
+    /// read-only I/O failures can be retried after repair. Malformed history
+    /// and ambiguous writes remain unavailable until restart; retries must not
+    /// repair away a previously confirmed corrupt record.
     ///
     /// Disk I/O happens OUTSIDE the `inner` lock; the hydrate under the
     /// lock applies the stale-live guard so a concurrent append can never
@@ -975,19 +1085,73 @@ impl UiProtocolLedger {
     /// its synthesized terminal events are appended into the freshly
     /// hydrated ring via [`append_with_storage_id`] — which sees the
     /// session as resident and therefore does not recurse into disk replay.
-    fn ensure_session_loaded(&self, storage_id: &SessionKey) -> bool {
+    /// `Ok(true)` = Loaded/resident, `Ok(false)` = genuinely Absent, and
+    /// `Err` = existing-but-Unavailable. Callers that can create history must
+    /// not collapse the last case into Absent.
+    fn ensure_session_loaded(&self, storage_id: &SessionKey) -> Result<bool, LedgerError> {
+        self.check_recovery_latch(storage_id)?;
         {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if inner.sessions.contains_key(storage_id) {
-                return true;
+            if let Some(session) = inner.sessions.get(storage_id) {
+                check_session_available(storage_id, session)?;
+                return Ok(true);
+            }
+        }
+        let Some(data_dir) = self.config.data_dir.as_ref() else {
+            return Ok(false);
+        };
+        if self
+            .index_scan_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            match self.index_session_directories(&data_dir.join("ui-protocol")) {
+                Ok(_) => self
+                    .index_scan_failed
+                    .store(false, std::sync::atomic::Ordering::Release),
+                Err(error) => {
+                    // The index scan failed. If the ledger ROOT itself is not
+                    // a readable directory (e.g. replaced by a file), every
+                    // session is unavailable — fail closed, because on Windows
+                    // the direct read below would otherwise swallow the
+                    // resulting NotFound as an empty history (Unix surfaces
+                    // ENOTDIR as an error). If the root is a valid directory,
+                    // the failure is scoped to some OTHER session: keep the
+                    // direct read so a healthy session still hydrates
+                    // (per-session isolation). T-0225 Windows merge-group.
+                    let root = data_dir.join("ui-protocol");
+                    if !std::fs::metadata(&root)
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false)
+                    {
+                        return Err(LedgerError::new(
+                            "index_session_directories",
+                            storage_id,
+                            None,
+                            error,
+                        ));
+                    }
+                    warn!(target: "octos::ledger", ?error,
+                        "ledger index retry failed; reading requested session directly");
+                }
             }
         }
         let (session_dir, reconciled) = {
-            let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
-            match index.get(storage_id) {
-                Some(entry) if !entry.failed => (entry.dir.clone(), entry.reconciled),
-                _ => return false,
+            let mut index = self.index.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = index
+                .entry(storage_id.clone())
+                .or_insert_with(|| SessionIndexEntry {
+                    dir: data_dir
+                        .join("ui-protocol")
+                        .join(encode_session_dir_name(storage_id)),
+                    reconciled: !self
+                        .index_scan_failed
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    failed: None,
+                });
+            if let Some(failure) = &entry.failed {
+                failure.check(storage_id)?;
             }
+            (entry.dir.clone(), entry.reconciled)
         };
         // Outer-review 1b fix: existing large ledgers must not wait for
         // the append cadence to earn their FIRST snapshot. Detect whether
@@ -1001,33 +1165,36 @@ impl UiProtocolLedger {
                 self.read_session_snapshot(storage_id, &session_dir),
                 Ok(Some(_))
             );
-        let snapshot = match self.read_session_disk_snapshot(storage_id, &session_dir, None, false)
+        let snapshot = match self
+            .repair_session_tail(storage_id, &session_dir)
+            .and_then(|()| self.read_session_disk_snapshot(storage_id, &session_dir, None, false))
         {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                warn!(
-                    target = "octos::ledger",
-                    ?error,
-                    session_id = %storage_id.0,
-                    "failed to lazily recover session from disk; session unavailable"
-                );
-                self.index
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .entry(storage_id.clone())
-                    .and_modify(|entry| entry.failed = true);
-                return false;
+                return Err(self.fail_session_recovery(storage_id, &session_dir, error));
             }
         };
         let Some(snapshot) = snapshot else {
+            self.clear_read_failure(storage_id);
             // No log files (or all rotated away): nothing to replay. Leave
             // the index entry — a later append will create the ring and
             // `snapshot_if_session_absent` re-reads the dir then.
-            return false;
+            return Ok(false);
         };
-        if snapshot.retained_entries.is_empty() && snapshot.head_seq == 0 {
-            return false;
+        if snapshot.unrecoverable_records > 0 {
+            let error = std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} unrecoverable ledger record(s) in retained history",
+                    snapshot.unrecoverable_records
+                ),
+            );
+            return Err(self.fail_session_recovery(storage_id, &session_dir, error));
         }
+        if snapshot.retained_entries.is_empty() && snapshot.head_seq == 0 {
+            return Ok(false);
+        }
+        self.clear_read_failure(storage_id);
         let total_disk_bytes = snapshot.total_disk_bytes;
         let replayed_events = snapshot.retained_entries.len();
         let mut hydrated_now = false;
@@ -1042,6 +1209,8 @@ impl UiProtocolLedger {
                 .sessions
                 .entry(storage_id.clone())
                 .or_insert_with(SessionLedger::new);
+            check_session_available(storage_id, session)?;
+            self.check_recovery_latch(storage_id)?;
             // Stale-live guard (same rule as `snapshot_with_cursor` /
             // `replay_after_from_disk_with_head`): an append that landed
             // while we were reading disk made the ring newer than our
@@ -1087,7 +1256,7 @@ impl UiProtocolLedger {
         if hydrated_now && !reconciled {
             // The process that wrote these events is gone; rows it left
             // non-terminal will never terminate on their own.
-            let swept = self.reconcile_orphaned_rows(storage_id);
+            let swept = self.reconcile_orphaned_rows(storage_id)?;
             if swept > 0 {
                 info!(
                     target = "octos::ledger",
@@ -1111,7 +1280,7 @@ impl UiProtocolLedger {
             hydrated_now,
             "ledger lazily recovered session on first touch"
         );
-        true
+        Ok(true)
     }
 
     /// Boot-time reconciliation for one recovered session: any task, turn,
@@ -1126,9 +1295,26 @@ impl UiProtocolLedger {
     /// Safe because recovery runs before this process serves any connection
     /// (nothing genuinely live exists yet) and idempotent because swept rows
     /// replay as terminal on the next boot.
-    fn reconcile_orphaned_rows(&self, session_id: &SessionKey) -> usize {
-        let Ok((events, _)) = self.snapshot_with_cursor(session_id, None) else {
-            return 0;
+    fn reconcile_orphaned_rows(&self, session_id: &SessionKey) -> Result<usize, LedgerError> {
+        let events: Vec<LedgeredUiProtocolEvent> = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(session) = inner.sessions.get(session_id) else {
+                return Ok(0);
+            };
+            session
+                .entries
+                .iter()
+                .map(|entry| LedgeredUiProtocolEvent {
+                    cursor: UiCursor {
+                        stream: session_id.0.clone(),
+                        seq: entry.seq,
+                    },
+                    event: entry.event.clone(),
+                    recorded_at: entry.recorded_at,
+                    from_connection: None,
+                    external_prompt: entry.external_prompt,
+                })
+                .collect()
         };
         let mut tasks: std::collections::HashMap<
             String,
@@ -1153,6 +1339,12 @@ impl UiProtocolLedger {
                     tasks.insert(task.task_id.to_string(), task.clone());
                 }
                 UiNotification::TurnStarted(turn) => {
+                    // A start opens a new generation even when an earlier
+                    // generation reused the same wire turn_id. Only a terminal
+                    // after this start may close it; otherwise restart must
+                    // orphan the new generation instead of inheriting the old
+                    // terminal time/state.
+                    terminal_turns.remove(&turn.turn_id.0.to_string());
                     started_turns.insert(
                         turn.turn_id.0.to_string(),
                         // Carry the turn's own WIRE session id for the
@@ -1193,7 +1385,7 @@ impl UiProtocolLedger {
                     session_id.clone(),
                     UiProtocolLedgerEvent::Notification(UiNotification::TaskUpdated(task)),
                     None,
-                );
+                )?;
                 swept += 1;
             }
         }
@@ -1215,7 +1407,7 @@ impl UiProtocolLedger {
                     partial_result: None,
                 })),
                 None,
-            );
+            )?;
             swept += 1;
         }
         for (_, mut agent) in agents {
@@ -1231,10 +1423,10 @@ impl UiProtocolLedger {
                 session_id.clone(),
                 UiProtocolLedgerEvent::Notification(UiNotification::AgentUpdated(agent)),
                 None,
-            );
+            )?;
             swept += 1;
         }
-        swept
+        Ok(swept)
     }
 
     fn read_session_disk_snapshot(
@@ -1267,14 +1459,10 @@ impl UiProtocolLedger {
         log_files.sort();
 
         let active_log_path = log_files.last().expect("non-empty after sort").clone();
-        let active_log_bytes = fs::metadata(&active_log_path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let active_log_bytes = fs::metadata(&active_log_path)?.len();
         let mut total_disk_bytes = 0u64;
         for path in &log_files {
-            if let Ok(metadata) = fs::metadata(path) {
-                total_disk_bytes = total_disk_bytes.saturating_add(metadata.len());
-            }
+            total_disk_bytes = total_disk_bytes.saturating_add(fs::metadata(path)?.len());
         }
 
         let mut oldest_seq = None;
@@ -1283,6 +1471,7 @@ impl UiProtocolLedger {
         let mut external_prompts = std::collections::HashSet::new();
         let mut replay_entries = Vec::new();
         let mut skipped_records = 0u64;
+        let mut unrecoverable_records = 0u64;
         let cap = self.config.retained_per_session;
 
         // Step 1b: seed from the projection snapshot when one exists and
@@ -1372,6 +1561,7 @@ impl UiProtocolLedger {
                                     seq: record.seq,
                                 },
                                 event: record.event.clone(),
+                                recorded_at: record.recorded_at,
                                 from_connection: None,
                                 external_prompt: record.external_prompt,
                             });
@@ -1380,6 +1570,7 @@ impl UiProtocolLedger {
                         retained_entries.push_back(LedgerEntry {
                             seq: record.seq,
                             event: record.event,
+                            recorded_at: record.recorded_at,
                             bytes,
                             external_prompt: record.external_prompt,
                         });
@@ -1433,54 +1624,13 @@ impl UiProtocolLedger {
             for line_bytes in buf.split(|b| *b == b'\n') {
                 let line_result: std::io::Result<&str> = std::str::from_utf8(line_bytes)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
-                let line = match line_result {
-                    Ok(line) => line,
-                    Err(error) => {
-                        warn!(
-                            target = "octos::ledger",
-                            ?error,
-                            session_id = %session_id.0,
-                            path = %path.display(),
-                            "io error reading ledger line; truncating this file here"
-                        );
-                        break;
-                    }
-                };
+                let line = line_result?;
                 if line.trim().is_empty() {
                     continue;
                 }
-                // Snapshot-seeded recovery fast path: records at or below
-                // the snapshot head are already materialised in the ring,
-                // so skip the expensive full event parse. We still extract
-                // the record's `seq` cheaply (a tiny partial JSON scan of
-                // the flat leading fields — the disk writer always emits
-                // `{"v":…,"seq":…,"event":…}` in that order) to keep
-                // `head_seq` advancing; a line whose seq can't be cheaply
-                // extracted falls through to the full parse below, which
-                // re-applies the same skip as a safety net.
-                if skip_through_seq > 0 {
-                    if let Some(seq) = cheap_record_seq(line) {
-                        if seq <= skip_through_seq {
-                            oldest_seq.get_or_insert(seq);
-                            head_seq = head_seq.max(seq);
-                            // #2625: a marked record below the snapshot head
-                            // still feeds the external-prompt set, even if
-                            // the snapshot's ring no longer holds it. Only
-                            // marked lines (rare) pay the full parse.
-                            if line.contains(EXTERNAL_PROMPT_MARKER_JSON)
-                                && let Ok(ParsedLedgerDiskRecord::Record(record)) =
-                                    parse_ledger_disk_record(line)
-                            {
-                                track_external_prompt(
-                                    &mut external_prompts,
-                                    &record.event,
-                                    record.external_prompt,
-                                );
-                            }
-                            continue;
-                        }
-                    }
-                }
+                // Parse every record strictly before skipping materialization
+                // below the projection head; malformed prefix rows must not
+                // hide behind the snapshot fast path.
                 // Dual-read the outer event tag: canonical `record_kind`
                 // first, then the strict legacy `envelope`-tagged shim for
                 // pre-#1358 records (see `parse_ledger_disk_record`). Both
@@ -1573,6 +1723,7 @@ impl UiProtocolLedger {
                             seq: record.seq,
                         },
                         event: record.event.clone(),
+                        recorded_at: record.recorded_at,
                         from_connection: None,
                         external_prompt: record.external_prompt,
                     });
@@ -1582,6 +1733,7 @@ impl UiProtocolLedger {
                 retained_entries.push_back(LedgerEntry {
                     seq: record.seq,
                     event: record.event,
+                    recorded_at: record.recorded_at,
                     bytes,
                     external_prompt: record.external_prompt,
                 });
@@ -1589,8 +1741,9 @@ impl UiProtocolLedger {
                     retained_entries.pop_front();
                 }
             }
-            let skipped_total =
-                skipped_unknown_version + skipped_legacy_message_persisted + skipped_malformed;
+            let skipped_unrecoverable = skipped_unknown_version + skipped_malformed;
+            unrecoverable_records = unrecoverable_records.saturating_add(skipped_unrecoverable);
+            let skipped_total = skipped_unrecoverable + skipped_legacy_message_persisted;
             if skipped_total > 0 {
                 skipped_records = skipped_records.saturating_add(skipped_total);
                 warn!(
@@ -1606,7 +1759,7 @@ impl UiProtocolLedger {
             }
         }
 
-        Ok(Some(DiskSessionSnapshot {
+        let snapshot = DiskSessionSnapshot {
             active_log_path,
             active_log_bytes,
             total_disk_bytes,
@@ -1615,8 +1768,19 @@ impl UiProtocolLedger {
             retained_entries,
             replay_entries,
             external_prompts,
+            unrecoverable_records,
             skipped_records,
-        }))
+        };
+        if snapshot.skipped_records > 0 {
+            warn!(
+                target = "octos::ledger",
+                session_id = %session_id.0,
+                path = %session_dir.display(),
+                skipped_records = snapshot.skipped_records,
+                "skipped ledger records during session scan (all files)"
+            );
+        }
+        Ok(Some(snapshot))
     }
 
     /// No terminal notification follows an answered question. Its requester
@@ -1634,42 +1798,60 @@ impl UiProtocolLedger {
         }
     }
 
+    pub(crate) fn ensure_session_available(
+        &self,
+        session_id: &SessionKey,
+    ) -> Result<(), LedgerError> {
+        let storage_id = self.storage_session_id(session_id);
+        self.snapshot_if_session_absent(&storage_id).map(|_| ())
+    }
+
+    pub(crate) fn try_append_notification(
+        &self,
+        notification: UiNotification,
+    ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
+        self.append(UiProtocolLedgerEvent::Notification(notification), None)
+    }
+
+    /// Test fixture shortcut for an append expected to succeed. Production
+    /// callers must use `try_append_notification` and handle the error.
+    #[cfg(test)]
     pub(crate) fn append_notification(
         &self,
         notification: UiNotification,
     ) -> LedgeredUiProtocolEvent {
-        self.append(UiProtocolLedgerEvent::Notification(notification), None)
+        self.try_append_notification(notification)
+            .expect("test ledger append must succeed")
     }
 
     #[cfg(test)]
-    // Test-only counterpart to `append_notification`; some test builds never
-    // call it, but the pair keeps ledger tests symmetric.
     #[allow(dead_code)]
     pub(crate) fn append_progress(&self, event: UiProgressEvent) -> LedgeredUiProtocolEvent {
         self.append(UiProtocolLedgerEvent::Progress(event), None)
+            .expect("test ledger progress append must succeed")
     }
 
-    /// Like [`append_notification`] but tags the broadcast event with the
+    /// Like [`try_append_notification`] but tags the broadcast event with the
     /// originating connection so that connection's live forwarder can skip
     /// it (the handler already direct-sent the wire frame). Other
     /// connections still receive it via fan-out.
-    pub(crate) fn append_notification_from(
+    pub(crate) fn try_append_notification_from(
         &self,
         notification: UiNotification,
         from_connection: ConnectionId,
-    ) -> LedgeredUiProtocolEvent {
+    ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
         self.append(
             UiProtocolLedgerEvent::Notification(notification),
             Some(from_connection),
         )
     }
 
-    /// Progress counterpart of [`append_notification_from`].
-    pub(crate) fn append_progress_from(
+    /// Progress counterpart of [`try_append_notification_from`].
+    pub(crate) fn try_append_progress_from(
         &self,
         event: UiProgressEvent,
         from_connection: ConnectionId,
-    ) -> LedgeredUiProtocolEvent {
+    ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
         self.append(
             UiProtocolLedgerEvent::Progress(event),
             Some(from_connection),
@@ -1680,13 +1862,13 @@ impl UiProtocolLedger {
     /// sequence and terminal-barrier discipline. The cursor is assigned by the
     /// durable append path, never by a caller, so live delivery and replay
     /// observe the identical envelope.
-    pub(crate) fn emit_envelope_v2(
+    pub(crate) fn try_emit_envelope_v2(
         &self,
         session_id: &SessionKey,
         thread_id: String,
         payload: PayloadV2,
         client_message_id: Option<String>,
-    ) -> Option<LedgeredUiProtocolEvent> {
+    ) -> Result<Option<LedgeredUiProtocolEvent>, LedgerError> {
         let topic = session_id.topic().map(ToOwned::to_owned);
         self.emit_envelope_v2_inner(session_id, thread_id, payload, client_message_id, topic)
     }
@@ -1698,15 +1880,16 @@ impl UiProtocolLedger {
         payload: PayloadV2,
         client_message_id: Option<String>,
         topic: Option<String>,
-    ) -> Option<LedgeredUiProtocolEvent> {
+    ) -> Result<Option<LedgeredUiProtocolEvent>, LedgerError> {
         let session_id_clone = session_id.clone();
         let storage_id = self.storage_session_id(session_id);
-        let preload_snapshot = self.snapshot_if_session_absent(&storage_id);
+        let preload_snapshot = self.snapshot_if_session_absent(&storage_id)?;
         let cursor;
         let stamped;
         let on_disk_delta;
         let ledgered;
         let broadcast_sender;
+        let recorded_at = chrono::Utc::now();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let is_terminal = matches!(
@@ -1720,15 +1903,16 @@ impl UiProtocolLedger {
                 &mut inner,
             ) {
                 Ok(seq) => seq,
-                Err(kind) => {
+                Err(ProjectionSeqAllocationError::PostCompletion(kind)) => {
                     drop(inner);
                     metrics::counter!(
                         "octos_projection_post_completion_drop_total",
                         "kind" => kind,
                     )
                     .increment(1);
-                    return None;
+                    return Ok(None);
                 }
+                Err(ProjectionSeqAllocationError::Unavailable(error)) => return Err(error),
             };
 
             let assistant_identity = match &payload {
@@ -1759,8 +1943,14 @@ impl UiProtocolLedger {
             ));
             event.stamp_topic_from_session();
 
-            let append_outcome =
-                self.append_locked(&storage_id, event, None, preload_snapshot, &mut inner);
+            let append_outcome = self.append_locked(
+                &storage_id,
+                event,
+                None,
+                recorded_at,
+                preload_snapshot,
+                &mut inner,
+            )?;
             cursor = append_outcome.cursor;
             stamped = append_outcome.stamped;
             if let Some(identity) = assistant_identity
@@ -1770,12 +1960,21 @@ impl UiProtocolLedger {
                 && update_native_assistant_owner(state, &thread_id, identity)
             {
                 state.assistant_owner_seq = Some(seq);
-                self.persist_thread_watermark_locked(&storage_id, &thread_id, state);
+                if let Err(error) =
+                    self.persist_thread_watermark_locked(&storage_id, &thread_id, state)
+                {
+                    warn!(
+                        target = "octos::ledger",
+                        ?error,
+                        "assistant owner watermark lagged; durable replay will reconcile it"
+                    );
+                }
             }
             on_disk_delta = append_outcome.on_disk_delta;
             ledgered = LedgeredUiProtocolEvent {
                 cursor: cursor.clone(),
                 event: stamped.clone(),
+                recorded_at: Some(recorded_at),
                 from_connection: None,
                 external_prompt: append_outcome.external_prompt,
             };
@@ -1792,7 +1991,7 @@ impl UiProtocolLedger {
             }
         }
         let _ = broadcast_sender;
-        Some(ledgered)
+        Ok(Some(ledgered))
     }
 
     /// Return the stable one-based assistant-segment ordinal for a v1
@@ -1820,7 +2019,15 @@ impl UiProtocolLedger {
         before_cursor_seq: u64,
     ) -> u64 {
         let storage_id = self.storage_session_id(session_id);
-        self.ensure_session_loaded(&storage_id);
+        if let Err(error) = self.ensure_session_loaded(&storage_id) {
+            // Projection ordinals are an auxiliary, visibly degraded view;
+            // durable append/replay/hydrate paths propagate this same error.
+            warn!(
+                target = "octos::ledger",
+                error = %error,
+                "session unavailable while deriving projection ordinal; using resident entries only"
+            );
+        }
         let inner = self
             .inner
             .lock()
@@ -2035,7 +2242,7 @@ impl UiProtocolLedger {
         thread_id: &str,
         is_terminal: bool,
         inner: &mut LedgerInner,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<u64, ProjectionSeqAllocationError> {
         let key = (session_id.clone(), thread_id.to_owned());
         let needs_recovery = !inner.thread_seq.contains_key(&key);
         if needs_recovery {
@@ -2045,8 +2252,18 @@ impl UiProtocolLedger {
             // be empty if the session was LRU-evicted or the retained
             // window aged out the relevant envelopes; the watermark
             // file preserves max-seq + completion state independently.
-            let recovered = self.recover_thread_seq_state(session_id, thread_id, inner);
+            let recovered = self
+                .recover_thread_seq_state(session_id, thread_id, inner)
+                .map_err(ProjectionSeqAllocationError::Unavailable)?;
             inner.thread_seq.insert(key.clone(), recovered);
+        }
+        if let Some(reason) = inner.failed_projections.get(&key) {
+            return Err(ProjectionSeqAllocationError::Unavailable(LedgerError::new(
+                "persist_thread_watermark",
+                session_id,
+                None,
+                std::io::Error::other(reason.clone()),
+            )));
         }
         let state = inner
             .thread_seq
@@ -2054,11 +2271,13 @@ impl UiProtocolLedger {
             .expect("thread_seq entry inserted above");
         // Hard barrier per spec § 14.6.
         if state.completed {
-            return Err(if is_terminal {
-                "duplicate_completed"
-            } else {
-                "post_completion"
-            });
+            return Err(ProjectionSeqAllocationError::PostCompletion(
+                if is_terminal {
+                    "duplicate_completed"
+                } else {
+                    "post_completion"
+                },
+            ));
         }
         if state.next_seq == 0 {
             state.next_seq = 1;
@@ -2068,119 +2287,110 @@ impl UiProtocolLedger {
         if is_terminal {
             state.completed = true;
         }
-        // Codex #1336 round-2 BLOCKER 3: persist the new watermark to
-        // disk WHILE STILL HOLDING THE LOCK so a crash mid-emit can
-        // still recover monotonically (write-ahead pattern).
-        self.persist_thread_watermark_locked(session_id, thread_id, state);
+        // Persist the allocation intent before the log. A failure rejects
+        // the emit instead of leaving a durable row without its high-watermark.
+        if let Err(error) = self.persist_thread_watermark_locked(session_id, thread_id, state) {
+            inner.failed_projections.insert(key, error.to_string());
+            return Err(ProjectionSeqAllocationError::Unavailable(error));
+        }
         Ok(seq)
     }
 
-    /// Daemon-restart recovery for the per-thread seq allocator.
-    ///
-    /// Codex #1336 round-2 BLOCKER 3: consults TWO sources in priority
-    /// order:
-    ///
-    ///   1. **Persistent watermark file** (write-ahead, see
-    ///      [`persist_thread_watermark_locked`]). Survives LRU eviction
-    ///      AND retained-window compaction — the in-memory ring may
-    ///      have aged out every envelope for this `(session, thread)`
-    ///      while the watermark file still records `max(seq) +
-    ///      completed`. This is the "structurally honest" answer.
-    ///   2. **In-memory ring** (fallback). Used when the watermark file
-    ///      does not exist (ephemeral ledger, or a thread that has not
-    ///      yet recorded a watermark — e.g. when running with
-    ///      `LedgerConfig::ephemeral`). Returns `max(observed seq) + 1`.
-    ///
-    /// The watermark wins on conflict: if disk says `next_seq=42,
-    /// completed=true` but the ring has only seen seq=37, we resume
-    /// from seq=42 with completed=true. This is the safer direction
-    /// (never reissue a seq the client already saw).
-    ///
-    /// Owner recovery scans retained durable sources on a cold watermark
-    /// load, because allocation and owner acknowledgement are separate
-    /// writes. New threads without a watermark keep the in-memory fallback.
-    /// The allocator recovery runs at most once per
-    /// `(session, thread)` pair per process lifetime (subsequent calls
-    /// hit the `thread_seq` map).
+    /// Cold per-thread recovery merges the persisted allocation watermark with the
+    /// authoritative retained durable replay. The larger next_seq and latched
+    /// completion win, so a stale watermark cannot reuse a sequence or reopen
+    /// a terminal. Missing metadata means a new thread; unreadable metadata or
+    /// durable history is an error. Ephemeral ledgers scan their resident ring.
     fn recover_thread_seq_state(
         &self,
         session_id: &SessionKey,
         thread_id: &str,
         inner: &LedgerInner,
-    ) -> ThreadSeqState {
-        // --- step 1: try the durable watermark file ---
-        if let Some(mut persisted) = self.read_thread_watermark(session_id, thread_id) {
-            self.reconcile_durable_assistant_owner(session_id, thread_id, &mut persisted);
-            return persisted;
+    ) -> Result<ThreadSeqState, LedgerError> {
+        let mut state = self
+            .read_thread_watermark(session_id, thread_id)?
+            .unwrap_or_default();
+        if self.config.data_dir.is_some() {
+            self.reconcile_durable_assistant_owner(session_id, thread_id, &mut state)?;
+            return Ok(state);
         }
-        // --- step 2: fall back to the in-memory ring scan ---
-        let mut state = ThreadSeqState::default();
         let Some(session_state) = inner.sessions.get(session_id) else {
-            return state;
+            return Ok(state);
         };
         for entry in &session_state.entries {
-            match &entry.event {
-                UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(ev))
-                    if ev.envelope.thread_id == thread_id =>
-                {
-                    if let PayloadV2::AssistantDelta {
-                        assistant_segment_id,
-                        ..
-                    }
-                    | PayloadV2::AssistantPersisted {
-                        assistant_segment_id,
-                        ..
-                    } = &ev.envelope.payload
-                    {
-                        if update_native_assistant_owner(
-                            &mut state,
-                            thread_id,
-                            assistant_segment_id.clone(),
-                        ) {
-                            state.assistant_owner_seq = Some(ev.envelope.seq);
-                        }
-                    }
-                    if ev.envelope.seq >= state.next_seq {
-                        state.next_seq = ev.envelope.seq + 1;
-                    }
-                    if matches!(
-                        &ev.envelope.payload,
-                        PayloadV2::TurnTerminal { .. } | PayloadV2::BackgroundChildCompleted { .. }
-                    ) {
-                        state.completed = true;
-                    }
+            if let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(ev)) =
+                &entry.event
+                && ev.envelope.thread_id == thread_id
+            {
+                if let PayloadV2::AssistantDelta {
+                    assistant_segment_id,
+                    ..
                 }
-                _ => {}
+                | PayloadV2::AssistantPersisted {
+                    assistant_segment_id,
+                    ..
+                } = &ev.envelope.payload
+                    && update_native_assistant_owner(
+                        &mut state,
+                        thread_id,
+                        assistant_segment_id.clone(),
+                    )
+                {
+                    state.assistant_owner_seq = Some(ev.envelope.seq);
+                }
+                if ev.envelope.seq >= state.next_seq {
+                    state.next_seq = ev.envelope.seq + 1;
+                }
+                if matches!(
+                    &ev.envelope.payload,
+                    PayloadV2::TurnTerminal { .. } | PayloadV2::BackgroundChildCompleted { .. }
+                ) {
+                    state.completed = true;
+                }
             }
         }
-        state
+        Ok(state)
     }
 
-    /// The write-ahead watermark remains authoritative for next_seq/completed,
-    /// but its owner may lag a source appended before the second watermark
-    /// write. Reconcile only actual native assistant sources; the full retained
-    /// disk replay (not its tiny RAM tail) also covers LRU-evicted sessions.
+    /// Merge durable sequence/completion state and repair an assistant owner
+    /// whose acknowledgement lagged its source append. Full retained disk replay
+    /// (not the RAM tail) also covers LRU-evicted sessions.
     fn reconcile_durable_assistant_owner(
         &self,
         session: &SessionKey,
         thread: &str,
         state: &mut ThreadSeqState,
-    ) {
+    ) -> Result<(), LedgerError> {
         let Some(data_dir) = self.config.data_dir.as_ref() else {
-            return;
+            return Ok(());
         };
         let dir = data_dir
             .join("ui-protocol")
             .join(encode_session_dir_name(session));
         let snapshot = match self.read_session_disk_snapshot(session, &dir, Some(0), false) {
             Ok(Some(snapshot)) => snapshot,
-            Ok(None) => return,
+            Ok(None) => return Ok(()),
             Err(error) => {
-                warn!(target: "octos::ledger", ?error, session_id = %session.0, thread_id = thread,
-                    "failed to reconcile assistant owner; retaining acknowledged watermark");
-                return;
+                return Err(LedgerError::new(
+                    "recover_thread_history",
+                    session,
+                    None,
+                    error,
+                ));
             }
         };
+        for entry in &snapshot.replay_entries {
+            if let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(event)) =
+                &entry.event
+                && event.envelope.thread_id == thread
+            {
+                state.next_seq = state.next_seq.max(event.envelope.seq.saturating_add(1));
+                state.completed |= matches!(
+                    event.envelope.payload,
+                    PayloadV2::TurnTerminal { .. } | PayloadV2::BackgroundChildCompleted { .. }
+                );
+            }
+        }
         let sources: Vec<_> = snapshot
             .replay_entries
             .iter()
@@ -2234,54 +2444,44 @@ impl UiProtocolLedger {
                 state.assistant_owner_seq = Some(seq);
             }
         }
+        Ok(())
     }
 
-    /// Codex #1336 round-2 BLOCKER 3: persist `(session, thread) →
-    /// (next_seq, completed)` write-ahead so daemon restart can recover
-    /// monotonically EVEN WHEN:
-    ///   - the session was LRU-evicted (the in-memory ring was dropped),
-    ///   - the retained-window compaction aged out every envelope for
-    ///     this thread (the ring still has the session but no envelopes
-    ///     matching `thread_id`),
-    ///   - the process crashes between allocate and append (the
-    ///     watermark is written BEFORE the ledger record so a restart
-    ///     observes the same `next_seq` even if the in-flight envelope
-    ///     never reached disk).
-    ///
-    /// **No-op on the ephemeral ledger** (no `data_dir`). Tests that
-    /// use `UiProtocolLedger::new(_)` keep their in-memory-only
-    /// recovery semantics; production durable ledgers get the disk
-    /// guarantee.
-    ///
-    /// Write-ahead pattern: temporary-file write plus rename of the small
-    /// per-thread JSON file. Lock-held so a concurrent emit cannot see a
-    /// half-written watermark; the next emit either reads the
-    /// pre-update value (then writes a fresh one) or the just-updated
-    /// value, never an interleaving.
+    /// Persist the write-ahead `(session, thread)` allocation intent before
+    /// its log append. Allocation callers propagate failure; a later owner-only
+    /// refresh may stay best-effort because replay reconciles that field.
     fn persist_thread_watermark_locked(
         &self,
         session_id: &SessionKey,
         thread_id: &str,
         state: &ThreadSeqState,
-    ) {
+    ) -> Result<(), LedgerError> {
         let Some(data_dir) = &self.config.data_dir else {
-            return;
+            return Ok(());
         };
         let session_dir = data_dir
             .join("ui-protocol")
             .join(encode_session_dir_name(session_id));
-        let dir = session_dir.join("threads");
-        if let Err(error) = ensure_session_directory(&session_dir, session_id)
-            .and_then(|_| fs::create_dir_all(&dir))
-        {
-            warn!(
-                target = "octos::ledger",
-                ?error,
-                path = %dir.display(),
-                "failed to create thread watermark dir; recovery will fall back to ring scan"
-            );
-            return;
+        #[cfg(test)]
+        if let Some(error) = injected_watermark_write_error(&session_dir) {
+            return Err(LedgerError::new(
+                "persist_thread_watermark",
+                session_id,
+                Some(state.next_seq),
+                error,
+            ));
         }
+        let dir = session_dir.join("threads");
+        ensure_session_directory(&session_dir, session_id)
+            .and_then(|_| fs::create_dir_all(&dir))
+            .map_err(|error| {
+                LedgerError::new(
+                    "persist_thread_watermark",
+                    session_id,
+                    Some(state.next_seq),
+                    error,
+                )
+            })?;
         let safe_name = encode_thread_file_name(thread_id);
         let path = dir.join(format!("{safe_name}.json"));
         let record = ThreadWatermarkRecord {
@@ -2293,103 +2493,100 @@ impl UiProtocolLedger {
             assistant_segment_id: state.assistant_segment_id.clone(),
             assistant_owner_seq: state.assistant_owner_seq,
         };
-        let json = match serde_json::to_vec(&record) {
-            Ok(json) => json,
-            Err(error) => {
-                warn!(
-                    target = "octos::ledger",
-                    ?error,
-                    session_id = %session_id.0,
-                    thread_id,
-                    "failed to serialize thread watermark"
-                );
-                return;
-            }
-        };
-        // Atomic-ish replace: write to `.tmp` then rename so a crash
-        // mid-write never leaves a partially-written watermark. The
-        // OS page cache provides "good enough" durability — an fsync
-        // here would dominate the allocate latency budget.
+        let json = serde_json::to_vec(&record).map_err(|error| {
+            LedgerError::new(
+                "persist_thread_watermark",
+                session_id,
+                Some(state.next_seq),
+                std::io::Error::other(error),
+            )
+        })?;
         let tmp = dir.join(format!("{safe_name}.json.tmp"));
-        match fs::write(&tmp, &json).and_then(|_| fs::rename(&tmp, &path)) {
-            Ok(_) => {}
-            Err(error) => {
-                warn!(
-                    target = "octos::ledger",
-                    ?error,
-                    session_id = %session_id.0,
-                    thread_id,
-                    "failed to write thread watermark"
-                );
-            }
-        }
+        fs::write(&tmp, &json)
+            .and_then(|_| fs::rename(&tmp, &path))
+            .map_err(|error| {
+                LedgerError::new(
+                    "persist_thread_watermark",
+                    session_id,
+                    Some(state.next_seq),
+                    error,
+                )
+            })?;
+        Ok(())
     }
 
-    /// Codex #1336 round-2 BLOCKER 3: read the persistent watermark
-    /// file written by [`persist_thread_watermark_locked`]. Returns
-    /// `None` when the file is missing, malformed, or the ledger has
-    /// no `data_dir`. Callers (recovery) fall back to scanning the
-    /// in-memory ring on `None`.
+    /// Read the persisted allocation watermark. `Ok(None)` means genuine absence or
+    /// an ephemeral ledger; read, parse, and version failures are typed errors.
     fn read_thread_watermark(
         &self,
         session_id: &SessionKey,
         thread_id: &str,
-    ) -> Option<ThreadSeqState> {
-        let data_dir = self.config.data_dir.as_ref()?;
+    ) -> Result<Option<ThreadSeqState>, LedgerError> {
+        let Some(data_dir) = self.config.data_dir.as_ref() else {
+            return Ok(None);
+        };
         let safe_name = encode_thread_file_name(thread_id);
         let session_dir = data_dir
             .join("ui-protocol")
             .join(encode_session_dir_name(session_id));
-        validate_session_directory(&session_dir, session_id).ok()?;
+        if let Err(error) = validate_session_directory(&session_dir, session_id) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(LedgerError::new(
+                "read_thread_watermark",
+                session_id,
+                None,
+                error,
+            ));
+        }
         let path = session_dir
             .join("threads")
             .join(format!("{safe_name}.json"));
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                warn!(
-                    target = "octos::ledger",
-                    ?error,
-                    path = %path.display(),
-                    "failed to read thread watermark"
-                );
-                return None;
+                return Err(LedgerError::new(
+                    "read_thread_watermark",
+                    session_id,
+                    None,
+                    error,
+                ));
             }
         };
-        match serde_json::from_slice::<ThreadWatermarkRecord>(&bytes) {
-            Ok(record) if record.v == THREAD_WATERMARK_DISK_VERSION => Some(ThreadSeqState {
-                next_seq: record.next_seq,
-                completed: record.completed,
-                assistant_segment_id: record.assistant_segment_id,
-                assistant_owner_seq: record.assistant_owner_seq,
-            }),
-            Ok(record) => {
-                warn!(
-                    target = "octos::ledger",
-                    version = record.v,
-                    path = %path.display(),
-                    "skipping thread watermark with unknown version"
-                );
-                None
-            }
-            Err(error) => {
-                warn!(
-                    target = "octos::ledger",
-                    ?error,
-                    path = %path.display(),
-                    "thread watermark file malformed; falling back to ring scan"
-                );
-                None
-            }
+        let record = serde_json::from_slice::<ThreadWatermarkRecord>(&bytes).map_err(|error| {
+            LedgerError::new(
+                "read_thread_watermark",
+                session_id,
+                None,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+            )
+        })?;
+        if record.v != THREAD_WATERMARK_DISK_VERSION {
+            return Err(LedgerError::new(
+                "read_thread_watermark",
+                session_id,
+                None,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unsupported thread watermark version {}", record.v),
+                ),
+            ));
         }
+        Ok(Some(ThreadSeqState {
+            next_seq: record.next_seq,
+            completed: record.completed,
+            assistant_segment_id: record.assistant_segment_id,
+            assistant_owner_seq: record.assistant_owner_seq,
+        }))
     }
 
     fn append(
         &self,
         event: UiProtocolLedgerEvent,
         from_connection: Option<ConnectionId>,
-    ) -> LedgeredUiProtocolEvent {
+    ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
         // Ring/LRU/disk are keyed by the per-project STORAGE identity; the
         // live fan-out stays on the plain wire id (`publish_live`).
         let storage_id = self.storage_session_id(event.session_id());
@@ -2408,18 +2605,25 @@ impl UiProtocolLedger {
         storage_id: SessionKey,
         mut event: UiProtocolLedgerEvent,
         from_connection: Option<ConnectionId>,
-    ) -> LedgeredUiProtocolEvent {
+    ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
         event.stamp_topic_from_session();
         let session_id = event.session_id().clone();
-        let preload_snapshot = self.snapshot_if_session_absent(&storage_id);
+        let preload_snapshot = self.snapshot_if_session_absent(&storage_id)?;
         let cursor;
         let stamped;
         let on_disk_delta;
         let external_prompt;
+        let recorded_at = chrono::Utc::now();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let outcome =
-                self.append_locked(&storage_id, event, None, preload_snapshot, &mut inner);
+            let outcome = self.append_locked(
+                &storage_id,
+                event,
+                None,
+                recorded_at,
+                preload_snapshot,
+                &mut inner,
+            )?;
             cursor = outcome.cursor;
             stamped = outcome.stamped;
             on_disk_delta = outcome.on_disk_delta;
@@ -2435,11 +2639,12 @@ impl UiProtocolLedger {
         let ledgered = LedgeredUiProtocolEvent {
             cursor,
             event: stamped,
+            recorded_at: Some(recorded_at),
             from_connection,
             external_prompt,
         };
         self.publish_live(&session_id, &ledgered);
-        ledgered
+        Ok(ledgered)
     }
 
     /// Locked half of [`append`] — does the LRU + cursor + disk-write +
@@ -2460,16 +2665,18 @@ impl UiProtocolLedger {
     /// `from_connection` tag is set on the wrapper [`LedgeredUiProtocolEvent`]
     /// AFTER the lock is released. We accept it on the signature so the
     /// call site can document intent (the new envelope path always
-    /// passes `None`; legacy `append_notification_from` paths still wrap
+    /// passes `None`; legacy `try_append_notification_from` paths still wrap
     /// the wire-tagged ledgered event manually).
     fn append_locked(
         &self,
         session_id: &SessionKey,
         mut event: UiProtocolLedgerEvent,
         _from_connection: Option<ConnectionId>,
+        recorded_at: chrono::DateTime<chrono::Utc>,
         preload_snapshot: Option<DiskSessionSnapshot>,
         inner: &mut LedgerInner,
-    ) -> AppendLockedOutcome {
+    ) -> Result<AppendLockedOutcome, LedgerError> {
+        self.check_recovery_latch(session_id)?;
         // `event.stamp_topic_from_session` is idempotent — `append`
         // already invokes it before locking; the envelope path stamps
         // inside the lock to keep the call ordering local. Either way
@@ -2486,11 +2693,14 @@ impl UiProtocolLedger {
             && file.attachment_owner.is_none()
         {
             let thread = file.turn_id.0.to_string();
-            let state = inner
+            let state = match inner
                 .thread_seq
                 .get(&(session_id.clone(), thread.clone()))
                 .cloned()
-                .unwrap_or_else(|| self.recover_thread_seq_state(session_id, &thread, inner));
+            {
+                Some(state) => state,
+                None => self.recover_thread_seq_state(session_id, &thread, inner)?,
+            };
             file.attachment_owner = Some(octos_core::ui_protocol::AttachmentOwnerV2 {
                 assistant_segment_id: state
                     .assistant_segment_id
@@ -2515,11 +2725,18 @@ impl UiProtocolLedger {
                 hydrate_session_from_snapshot(session, snapshot);
             }
         }
-        session.next_seq += 1;
-        session.last_touched_at = Instant::now();
+        if let Some(reason) = &session.unavailable {
+            return Err(LedgerError::new(
+                "session_unavailable",
+                session_id,
+                Some(session.next_seq.saturating_add(1)),
+                std::io::Error::other(reason.clone()),
+            ));
+        }
+        let next_seq = session.next_seq.saturating_add(1);
         let cursor = UiCursor {
             stream: session_id.0.clone(),
-            seq: session.next_seq,
+            seq: next_seq,
         };
         let stamped = event.with_cursor(cursor.clone());
         // UPCR-2026-036 (#2625): durably mark an external client's prompt
@@ -2530,34 +2747,50 @@ impl UiProtocolLedger {
             session.external_prompts.contains(&prompt_id)
                 || super::host_managed::external_prompt_owner(&prompt_id).is_some()
         });
-        track_external_prompt(&mut session.external_prompts, &stamped, external_prompt);
 
-        // Write-ahead to disk before signaling the wire — happens
-        // inside the lock so two appends to the same session never
-        // interleave bytes in the file.
+        // Write-ahead to disk before signaling the wire or consuming the
+        // cursor in memory. A durable error aborts before ring/publish/ACK.
         let on_disk_delta: i64 = if self.config.data_dir.is_some() {
-            match self.write_record_locked(session_id, session, &stamped, external_prompt) {
-                Ok((written, reclaimed)) => (written as i64) - (reclaimed as i64),
+            let (written, reclaimed) = match self.write_record_locked(
+                session_id,
+                session,
+                &stamped,
+                external_prompt,
+                recorded_at,
+                next_seq,
+            ) {
+                Ok(outcome) => outcome,
                 Err(error) => {
+                    session.unavailable = Some(error.to_string());
                     warn!(
                         target = "octos::ledger",
                         ?error,
                         session_id = %session_id.0,
                         seq = cursor.seq,
-                        "failed to append ledger record to disk; in-memory only"
+                        "failed to append ledger record to disk; session unavailable until restart"
                     );
-                    0
+                    return Err(LedgerError::new(
+                        "append_log",
+                        session_id,
+                        Some(next_seq),
+                        error,
+                    ));
                 }
-            }
+            };
+            (written as i64) - (reclaimed as i64)
         } else {
             0
         };
 
+        session.next_seq = next_seq;
+        session.last_touched_at = Instant::now();
+        track_external_prompt(&mut session.external_prompts, &stamped, external_prompt);
         let bytes = approx_event_bytes(&stamped);
         session.in_memory_bytes = session.in_memory_bytes.saturating_add(bytes);
         session.entries.push_back(LedgerEntry {
             seq: cursor.seq,
             event: stamped.clone(),
+            recorded_at: Some(recorded_at),
             external_prompt,
             bytes,
         });
@@ -2593,12 +2826,12 @@ impl UiProtocolLedger {
             }
         }
 
-        AppendLockedOutcome {
+        Ok(AppendLockedOutcome {
             cursor,
             stamped,
             on_disk_delta,
             external_prompt,
-        }
+        })
     }
 
     /// Fan the just-persisted event out to live subscribers. Runs after the
@@ -2680,38 +2913,44 @@ impl UiProtocolLedger {
         drop_it
     }
 
-    fn snapshot_if_session_absent(&self, session_id: &SessionKey) -> Option<DiskSessionSnapshot> {
-        self.config.data_dir.as_ref()?;
+    fn snapshot_if_session_absent(
+        &self,
+        session_id: &SessionKey,
+    ) -> Result<Option<DiskSessionSnapshot>, LedgerError> {
+        let Some(data_dir) = self.config.data_dir.as_ref() else {
+            return Ok(None);
+        };
         // Lazy recovery: if this session was indexed at boot, replay it
         // now (first touch) instead of reading a raw snapshot below.
-        if self.ensure_session_loaded(session_id) {
-            return None;
+        if self.ensure_session_loaded(session_id)? {
+            return Ok(None);
         }
         {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.sessions.contains_key(session_id) {
-                return None;
+                return Ok(None);
             }
         }
 
-        let session_dir = self
-            .config
-            .data_dir
-            .as_ref()?
+        let session_dir = data_dir
             .join("ui-protocol")
             .join(encode_session_dir_name(session_id));
-        match self.read_session_disk_snapshot(session_id, &session_dir, None, false) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                warn!(
-                    target = "octos::ledger",
-                    ?error,
-                    session_id = %session_id.0,
-                    "failed to hydrate retained ledger logs before append"
-                );
-                None
-            }
+        let snapshot = self
+            .read_session_disk_snapshot(session_id, &session_dir, None, false)
+            .map_err(|error| LedgerError::new("hydrate_before_append", session_id, None, error))?;
+        if let Some(snapshot) = &snapshot
+            && snapshot.unrecoverable_records > 0
+        {
+            let error = std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} unrecoverable ledger record(s) in retained history",
+                    snapshot.unrecoverable_records
+                ),
+            );
+            return Err(self.fail_session_recovery(session_id, &session_dir, error));
         }
+        Ok(snapshot)
     }
 
     /// Returns `(bytes_written, bytes_reclaimed_by_rotation)`. The caller
@@ -2722,6 +2961,8 @@ impl UiProtocolLedger {
         session: &mut SessionLedger,
         event: &UiProtocolLedgerEvent,
         external_prompt: bool,
+        recorded_at: chrono::DateTime<chrono::Utc>,
+        candidate_seq: u64,
     ) -> std::io::Result<(u64, u64)> {
         let Some(dir) = &self.config.data_dir else {
             return Ok((0, 0));
@@ -2730,13 +2971,20 @@ impl UiProtocolLedger {
         let session_dir = dir
             .join("ui-protocol")
             .join(encode_session_dir_name(session_id));
+        #[cfg(test)]
+        if let Some(error) = injected_ledger_write_error(&session_dir, false) {
+            return Err(error);
+        }
         ensure_session_directory(&session_dir, session_id)?;
         let mut reclaimed: u64 = 0;
         if session.active_log_path.is_none() {
-            let path = session_dir.join(new_log_file_name());
+            let (path, len) = repair_latest_log(session_id, &session_dir)?
+                .unwrap_or_else(|| (session_dir.join(new_log_file_name()), 0));
             session.active_log_path = Some(path);
-            session.active_log_bytes = 0;
-        } else if session.active_log_bytes >= self.config.rotate_bytes {
+            session.active_log_bytes = len;
+        } else if session.pending_rollback.is_none()
+            && session.active_log_bytes >= self.config.rotate_bytes
+        {
             reclaimed = self.rotate_locked(session_id, session, &session_dir)?;
         }
         let path = session
@@ -2749,6 +2997,7 @@ impl UiProtocolLedger {
             seq: 0, // filled in by appender below
             event: event.clone(),
             external_prompt,
+            recorded_at: Some(recorded_at),
         };
         let cursor_seq = match event {
             UiProtocolLedgerEvent::Notification(notification) => {
@@ -2756,21 +3005,23 @@ impl UiProtocolLedger {
             }
             UiProtocolLedgerEvent::Progress(_) => None,
         }
-        .unwrap_or(session.next_seq);
+        .unwrap_or(candidate_seq);
 
         let to_write = LedgerDiskRecord {
             v: record.v,
             seq: cursor_seq,
             event: record.event,
             external_prompt: record.external_prompt,
+            recorded_at: record.recorded_at,
         };
-        let line = serde_json::to_string(&to_write).map_err(std::io::Error::other)?;
+        let mut line = serde_json::to_vec(&to_write).map_err(std::io::Error::other)?;
+        line.push(b'\n');
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let bytes = line.len() as u64 + 1; // newline
-        let mut writer = BufWriter::with_capacity(8192, &mut file);
-        writer.write_all(line.as_bytes())?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
+        let bytes = append_complete_record(&path, &mut file, &mut session.pending_rollback, &line)?;
+        #[cfg(test)]
+        if let Some(error) = injected_ledger_write_error(&session_dir, true) {
+            return Err(error);
+        }
         // We rely on the OS page cache for durability; an fsync per
         // append is too expensive for the latency budget. The ADR
         // documents this as a deliberate tradeoff.
@@ -2804,6 +3055,7 @@ impl UiProtocolLedger {
                     seq: entry.seq,
                     event: entry.event.clone(),
                     external_prompt: entry.external_prompt,
+                    recorded_at: entry.recorded_at,
                 })
                 .collect(),
         };
@@ -2914,7 +3166,11 @@ impl UiProtocolLedger {
         let Some(victim) = inner.lru.pop_back() else {
             return;
         };
+        inner
+            .thread_seq
+            .retain(|(session, _), _| session != &victim);
         if let Some(state) = inner.sessions.remove(&victim) {
+            self.preserve_write_failure(&victim, &state);
             inner.evicted_count = inner.evicted_count.saturating_add(1);
             info!(
                 target = "octos::ledger",
@@ -2939,7 +3195,9 @@ impl UiProtocolLedger {
             .map(|(key, _)| key.clone())
             .collect();
         for key in victims {
+            inner.thread_seq.retain(|(session, _), _| session != &key);
             if let Some(state) = inner.sessions.remove(&key) {
+                self.preserve_write_failure(&key, &state);
                 inner.evicted_count = inner.evicted_count.saturating_add(1);
                 if let Some(idx) = inner.lru.iter().position(|k| k == &key) {
                     inner.lru.remove(idx);
@@ -2976,162 +3234,6 @@ impl UiProtocolLedger {
             "ledger sweep tick"
         );
         evicted
-    }
-
-    /// Test helper: count broadcast senders currently held in the
-    /// subscribers map. Used to assert pruning behaviour.
-    #[cfg(test)]
-    pub(crate) fn subscriber_count(&self) -> usize {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.subscribers.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_session_in_memory_for_test(&self, session_id: &SessionKey) -> bool {
-        let session_id = self.storage_session_id(session_id);
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.sessions.contains_key(&session_id)
-    }
-
-    /// Test helper: number of lazy disk replays performed so far.
-    #[cfg(test)]
-    pub(crate) fn lazy_replay_count_for_test(&self) -> usize {
-        self.lazy_replays.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Test helper: is this session's index entry latched as failed?
-    #[cfg(test)]
-    pub(crate) fn index_failed_for_test(&self, session_id: &SessionKey) -> bool {
-        let session_id = self.storage_session_id(session_id);
-        self.index
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&session_id)
-            .map(|entry| entry.failed)
-            .unwrap_or(false)
-    }
-
-    /// Snapshot of the observability counters. Useful for tests and the
-    /// `/metrics` endpoint integration.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn metrics(&self) -> LedgerMetrics {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        LedgerMetrics {
-            sessions_active: inner.sessions.len(),
-            sessions_evicted: inner.evicted_count,
-            events_dropped: inner.dropped_count,
-            bytes_in_memory: inner.in_memory_bytes(),
-            bytes_on_disk: inner.on_disk_bytes,
-        }
-    }
-
-    /// Read only canonical message identity evidence through an already
-    /// captured, scoped hydrate head. This is NOT a cursor replay request:
-    /// earlier files may have rotated away while useful identity references
-    /// remain in later retained files outside the hot ring.
-    ///
-    /// The complete hot-ring case is O(ring length), without disk I/O. A cold
-    /// or trimmed ring scans the bounded retained log files, O(retained bytes).
-    /// This runs on hydration only, never on the per-token append path. It does
-    /// not hydrate/replace runtime state or change snapshot/replay semantics.
-    pub(crate) fn retained_message_identity_references(
-        &self,
-        session_id: &SessionKey,
-        through: &UiCursor,
-    ) -> Result<Vec<LedgeredUiProtocolEvent>, RpcError> {
-        fn is_identity_reference(event: &UiProtocolLedgerEvent) -> bool {
-            matches!(event,
-                UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(notification))
-                    if matches!(notification.envelope.payload,
-                        PayloadV2::AssistantPersisted { .. } | PayloadV2::BackgroundChildCompleted { .. }))
-                || matches!(
-                    event,
-                    UiProtocolLedgerEvent::Notification(UiNotification::TurnSpawnComplete(_))
-                )
-        }
-
-        self.retained_references(session_id, through, is_identity_reference)
-    }
-
-    /// Actual tool mutations through the hydrate head, independent of `after`
-    /// and the hot ring. These already contain durable diff-preview references.
-    pub(crate) fn retained_file_mutations(
-        &self,
-        session_id: &SessionKey,
-        through: &UiCursor,
-    ) -> Result<Vec<UiFileMutationNotice>, RpcError> {
-        fn mutation(event: &UiProtocolLedgerEvent) -> Option<&UiFileMutationNotice> {
-            match event {
-                UiProtocolLedgerEvent::Progress(event)
-                | UiProtocolLedgerEvent::Notification(UiNotification::ProgressUpdated(event)) => {
-                    event.metadata.file_mutation.as_ref()
-                }
-                _ => None,
-            }
-        }
-        Ok(self
-            .retained_references(session_id, through, |event| mutation(event).is_some())?
-            .into_iter()
-            .filter_map(|entry| mutation(&entry.event).cloned())
-            .collect())
-    }
-
-    fn retained_references(
-        &self,
-        session_id: &SessionKey,
-        through: &UiCursor,
-        include: fn(&UiProtocolLedgerEvent) -> bool,
-    ) -> Result<Vec<LedgeredUiProtocolEvent>, RpcError> {
-        let session_id = self.storage_session_id(session_id);
-        validate_cursor_stream(&session_id, through)?;
-        if through.seq == 0 {
-            return Ok(Vec::new());
-        }
-        let (mut references, needs_disk) = {
-            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let session = inner.sessions.get(&session_id);
-            let references = session
-                .into_iter()
-                .flat_map(|session| &session.entries)
-                .filter(|entry| entry.seq <= through.seq && include(&entry.event))
-                .map(|entry| LedgeredUiProtocolEvent {
-                    cursor: UiCursor {
-                        stream: session_id.0.clone(),
-                        seq: entry.seq,
-                    },
-                    event: entry.event.clone(),
-                    from_connection: None,
-                    external_prompt: entry.external_prompt,
-                })
-                .collect::<Vec<_>>();
-            let needs_disk = session
-                .and_then(|session| session.entries.front())
-                .is_none_or(|oldest| oldest.seq > 1);
-            (references, needs_disk)
-        };
-        if needs_disk {
-            if let Some(data_dir) = &self.config.data_dir {
-                let session_dir = data_dir
-                    .join("ui-protocol")
-                    .join(encode_session_dir_name(&session_id));
-                match self.read_session_disk_snapshot(&session_id, &session_dir, Some(0), false) {
-                    Ok(Some(snapshot)) => {
-                        references.extend(snapshot.replay_entries.into_iter().filter(|entry| {
-                            entry.cursor.seq <= through.seq && include(&entry.event)
-                        }))
-                    }
-                    Ok(None) => {}
-                    Err(error) => warn!(target = "octos::ledger", ?error,
-                        session_id = %session_id.0,
-                        "cannot read retained hydrate references"),
-                }
-            }
-        }
-        references.sort_by_key(|entry| entry.cursor.seq);
-        // Preserve contradictory records so the one-to-one identity resolver
-        // can reject them; deduplicate only identical hot/disk copies.
-        references.dedup_by(|left, right| left.cursor == right.cursor && left.event == right.event);
-        Ok(references)
     }
 
     /// Atomically snapshot the session's events ≥ `after` AND the head cursor
@@ -3218,7 +3320,8 @@ impl UiProtocolLedger {
 
         // Lazy recovery: first touch of a boot-indexed session replays its
         // disk log into the ring before we evaluate the preload condition.
-        self.ensure_session_loaded(session_id);
+        self.ensure_session_loaded(session_id)
+            .map_err(hydrate_ledger_error)?;
 
         // Pre-load disk snapshot for sessions whose ring has dropped
         // below `after`. We do this before the lock to avoid blocking
@@ -3244,6 +3347,11 @@ impl UiProtocolLedger {
         };
 
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_recovery_latch(session_id)
+            .map_err(hydrate_ledger_error)?;
+        if let Some(session) = inner.sessions.get(session_id) {
+            check_session_available(session_id, session).map_err(hydrate_ledger_error)?;
+        }
         if let Some(snapshot) = preload_snapshot {
             // Hydrate the in-memory ring from disk, mirroring what
             // `replay_after_from_disk` does, but inside the same lock
@@ -3299,6 +3407,7 @@ impl UiProtocolLedger {
                     seq: entry.seq,
                 },
                 event: entry.event.clone(),
+                recorded_at: entry.recorded_at,
                 from_connection: None,
                 external_prompt: entry.external_prompt,
             })
@@ -3352,7 +3461,23 @@ impl UiProtocolLedger {
             .join("ui-protocol")
             .join(encode_session_dir_name(session_id));
         match self.read_session_disk_snapshot(session_id, &session_dir, Some(after.seq), true) {
-            Ok(snapshot) => Ok(snapshot),
+            Ok(snapshot) => {
+                if snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.unrecoverable_records > 0)
+                {
+                    let error = std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unrecoverable ledger records",
+                    );
+                    return Err(hydrate_ledger_error(self.fail_session_recovery(
+                        session_id,
+                        &session_dir,
+                        error,
+                    )));
+                }
+                Ok(snapshot)
+            }
             Err(error) => {
                 warn!(
                     target = "octos::ledger",
@@ -3360,7 +3485,12 @@ impl UiProtocolLedger {
                     session_id = %session_id.0,
                     "failed to read retained ledger logs for atomic snapshot"
                 );
-                Ok(None)
+                Err(hydrate_ledger_error(LedgerError::new(
+                    "read_snapshot",
+                    session_id,
+                    None,
+                    error,
+                )))
             }
         }
     }
@@ -3396,7 +3526,7 @@ impl UiProtocolLedger {
         // Lazy recovery: even a "live only" caller needs the head seq of a
         // boot-indexed session, so replay-on-first-touch runs before any
         // branch below reads `next_seq`.
-        self.ensure_session_loaded(session_id);
+        self.ensure_session_loaded(session_id)?;
         let Some(after) = after else {
             // No `after` — caller asked for "live only", no replay history.
             // Pair the empty replay with the current head_seq so the
@@ -3487,7 +3617,12 @@ impl UiProtocolLedger {
                     session_id = %session_id.0,
                     "failed to read retained ledger logs for replay"
                 );
-                cursor_out_of_range_error(session_id, after, 0, None)
+                RpcError::from(LedgerError::new(
+                    "replay_log",
+                    session_id,
+                    Some(after.seq),
+                    error,
+                ))
             })?;
         let Some(mut snapshot) = snapshot else {
             return if after.seq == 0 {
@@ -3558,17 +3693,6 @@ pub(crate) struct RecoveryOutcome {
     pub(crate) events_recovered: usize,
 }
 
-/// Snapshot of the ledger observability counters.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LedgerMetrics {
-    pub(crate) sessions_active: usize,
-    pub(crate) sessions_evicted: u64,
-    pub(crate) events_dropped: u64,
-    pub(crate) bytes_in_memory: usize,
-    pub(crate) bytes_on_disk: u64,
-}
-
 /// Spawn the periodic idle-eviction sweep on the current Tokio runtime.
 /// Returns the join handle so callers can abort during shutdown if they
 /// care. The sweep holds only a weak reference so closing an embedded runtime
@@ -3613,6 +3737,7 @@ fn replay_from_entries(
                 seq: entry.seq,
             },
             event: entry.event.clone(),
+            recorded_at: entry.recorded_at,
             from_connection: None,
             external_prompt: entry.external_prompt,
         })
@@ -3635,11 +3760,6 @@ pub(crate) fn ledger_event_prompt_id(event: &UiProtocolLedgerEvent) -> Option<St
         _ => None,
     }
 }
-
-/// `"external_prompt":true` as the disk writer emits it (see
-/// [`LedgerDiskRecord::external_prompt`]); a cheap pre-filter for lines the
-/// snapshot fast path does not otherwise parse.
-const EXTERNAL_PROMPT_MARKER_JSON: &str = "\"external_prompt\":true";
 
 /// Apply one record to a session's set of external prompts awaiting a terminal event
 /// (see [`SessionLedger::external_prompts`]).
@@ -3842,29 +3962,6 @@ fn notification_cursor_seq(notification: &UiNotification) -> Option<u64> {
 // (`:`, `/`, etc.). Short names retain the legacy reversible hex encoding;
 // long names use a bounded hash with verified full identity metadata.
 
-/// Cheaply extract the top-level `seq` from a ledger disk line WITHOUT
-/// parsing the nested event payload. The writer (`write_record_locked`)
-/// always serialises the flat struct in field order
-/// `{"v":…,"seq":N,"event":…}`, so a byte scan for `"seq":` before the
-/// `"event"` key suffices. Returns `None` for any shape we don't
-/// recognise — callers then fall back to the full strict parse.
-fn cheap_record_seq(line: &str) -> Option<u64> {
-    let seq_key = line.find("\"seq\":")?;
-    let event_key = line.find("\"event\"")?;
-    if seq_key > event_key {
-        return None; // nested/foreign layout — not our writer's shape
-    }
-    let start = seq_key + "\"seq\":".len();
-    let digits: String = line[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse().ok()
-}
-
 /// Scrub credentials from every notification shape that can carry
 /// model-issued or client-supplied free text into the durable ledger (and,
 /// through `send_notification_durable`, onto the wire):
@@ -4006,18 +4103,6 @@ fn read_directory_identity(dir: &Path) -> std::io::Result<SessionKey> {
     Ok(key)
 }
 
-fn decode_session_directory(dir: &Path, name: &str) -> Option<SessionKey> {
-    let metadata = fs::symlink_metadata(dir).ok()?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return None;
-    }
-    if name.starts_with(HASHED_SESSION_PREFIX) {
-        read_directory_identity(dir).ok()
-    } else {
-        decode_session_dir_name(name)
-    }
-}
-
 fn validate_session_directory(dir: &Path, key: &SessionKey) -> std::io::Result<()> {
     if key.0.len() <= LEGACY_SESSION_MAX_BYTES {
         return Ok(());
@@ -4156,3574 +4241,49 @@ fn list_log_files(session_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     for entry in fs::read_dir(session_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_file() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("ledger-") && name.ends_with(".log") {
-                    out.push(path);
-                }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("ledger-") && name.ends_with(".log"))
+        {
+            // Only read_dir's NotFound means the session directory is absent.
+            // A vanished/dangling log is an unavailable history, not an empty one.
+            let metadata = fs::metadata(&path).map_err(std::io::Error::other)?;
+            if !metadata.is_file() {
+                return Err(std::io::Error::other("ledger log is not a file"));
             }
+            out.push(path);
         }
     }
     Ok(out)
 }
 
-// ---------- Tests ----------
+include!("ui_protocol_ledger_recovery.rs");
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octos_core::ui_protocol::{MessageDeltaEvent, TurnId, rpc_error_codes};
-    use std::time::Duration as StdDuration;
 
-    fn stage_assistant_owner_watermark_crash(
-        dir: &Path,
-        previous_iteration: Option<u32>,
-        terminal_watermark: bool,
-    ) -> (LedgerConfig, SessionKey, TurnId) {
-        let mut config = LedgerConfig::durable(dir.to_owned());
-        config.retained_per_session = 1;
-        config.active_session_cap = 1;
-        let session = SessionKey("local:assistant-owner-write-crash".into());
-        let turn = TurnId::new();
-        let thread = turn.0.to_string();
-        let ledger = UiProtocolLedger::with_config(config.clone());
-        if let Some(iteration) = previous_iteration {
-            ledger
-                .emit_envelope_v2(
-                    &session,
-                    thread.clone(),
-                    PayloadV2::AssistantDelta {
-                        text: "old preamble".into(),
-                        assistant_segment_id: format!("{thread}:assistant:iteration:{iteration}"),
-                    },
-                    None,
-                )
-                .unwrap();
-        }
-        let mut before_owner_write = ledger
-            .inner
-            .lock()
-            .unwrap()
-            .thread_seq
-            .get(&(session.clone(), thread.clone()))
-            .cloned()
-            .unwrap_or_default();
-        let new = ledger
-            .emit_envelope_v2(
-                &session,
-                thread.clone(),
-                PayloadV2::AssistantDelta {
-                    text: "new durable answer".into(),
-                    assistant_segment_id: format!("{thread}:assistant:iteration:9"),
-                },
-                None,
-            )
-            .unwrap();
-        let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(new)) = new.event else {
-            panic!("native delta")
-        };
-        // Recreate the actual two-write crash pair: allocation persisted the
-        // advanced sequence + OLD owner, append persisted the NEW assistant,
-        // then the process died before the owner's second watermark write.
-        before_owner_write.next_seq = if terminal_watermark {
-            900
-        } else {
-            new.envelope.seq + 1
-        };
-        before_owner_write.completed = terminal_watermark;
-        ledger.persist_thread_watermark_locked(&session, &thread, &before_owner_write);
-        // Ordinary durable notifications evict the assistant from the tiny
-        // hot ring without allocating another projection sequence/watermark.
-        for _ in 0..4 {
-            ledger.append_notification(delta(&session, "unrelated legacy progress"));
-        }
-        (config, session, turn)
-    }
-
-    #[test]
-    fn should_recover_appended_assistant_owner_after_pre_owner_watermark_crash() {
-        for previous in [None, Some(2)] {
-            let dir = tempfile::tempdir().unwrap();
-            let (config, session, turn) =
-                stage_assistant_owner_watermark_crash(dir.path(), previous, false);
-            let ledger = UiProtocolLedger::recover(config).ledger;
-            // Model an active-session-cap eviction: allocation recovery runs
-            // before append hydrates the separately loaded disk snapshot.
-            ledger.inner.lock().unwrap().sessions.remove(&session);
-            assert!(!ledger.inner.lock().unwrap().sessions.contains_key(&session));
-            let source = ledger
-                .emit_envelope_v2(
-                    &session,
-                    turn.0.to_string(),
-                    PayloadV2::ToolStart {
-                        write_path: None,
-                        tool_call_id: "after-cold-recovery".into(),
-                        name: "read_file".into(),
-                        arguments_preview: None,
-                    },
-                    None,
-                )
-                .unwrap();
-            let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(source)) =
-                source.event
-            else {
-                panic!("tool start")
-            };
-            assert_eq!(source.envelope.seq, if previous.is_some() { 3 } else { 2 });
-            let attached = ledger.append_notification(UiNotification::FileAttached(
-                octos_core::ui_protocol::FileAttachedEvent {
-                    session_id: session.clone(),
-                    topic: None,
-                    turn_id: turn.clone(),
-                    path: "answer.png".into(),
-                    tool_call_id: Some("after-cold-recovery".into()),
-                    attachment_owner: None,
-                    mime: None,
-                },
-            ));
-            let UiProtocolLedgerEvent::Notification(UiNotification::FileAttached(attached)) =
-                attached.event
-            else {
-                panic!("file")
-            };
-            assert_eq!(
-                attached.attachment_owner.unwrap().assistant_segment_id,
-                Some(format!("{}:assistant:iteration:9", turn.0)),
-                "durable assistant must repair the stale watermark owner before new attachment commit"
-            );
-        }
-    }
-
-    #[test]
-    fn should_preserve_watermark_sequence_and_terminal_while_repairing_assistant_owner() {
-        let dir = tempfile::tempdir().unwrap();
-        let (config, session, turn) =
-            stage_assistant_owner_watermark_crash(dir.path(), Some(2), true);
-        let ledger = UiProtocolLedger::recover(config).ledger;
-        ledger.inner.lock().unwrap().sessions.remove(&session);
-        let state = ledger.recover_thread_seq_state(
-            &session,
-            &turn.0.to_string(),
-            &ledger.inner.lock().unwrap(),
-        );
-        assert_eq!(
-            state.next_seq, 900,
-            "durable replay must never lower reserved sequence"
-        );
-        assert!(
-            state.completed,
-            "owner repair must not reopen a completed thread"
-        );
-        assert_eq!(
-            state.assistant_segment_id,
-            Some(format!("{}:assistant:iteration:9", turn.0))
-        );
-        assert!(
-            ledger
-                .emit_envelope_v2(
-                    &session,
-                    turn.0.to_string(),
-                    PayloadV2::AssistantDelta {
-                        text: "must remain blocked".into(),
-                        assistant_segment_id: "forbidden".into(),
-                    },
-                    None
-                )
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn should_repair_opaque_assistant_owner_using_acknowledged_source_sequence() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = LedgerConfig::durable(dir.path().to_owned());
-        let session = SessionKey("local:opaque-owner-crash".into());
-        let thread = "opaque-thread";
-        let ledger = UiProtocolLedger::with_config(config.clone());
-        for identity in ["opaque-first", "opaque-second"] {
-            ledger
-                .emit_envelope_v2(
-                    &session,
-                    thread.into(),
-                    PayloadV2::AssistantDelta {
-                        text: "same words".into(),
-                        assistant_segment_id: identity.into(),
-                    },
-                    None,
-                )
-                .unwrap();
-        }
-        ledger.persist_thread_watermark_locked(
-            &session,
-            thread,
-            &ThreadSeqState {
-                next_seq: 3,
-                completed: false,
-                assistant_segment_id: Some("opaque-first".into()),
-                assistant_owner_seq: Some(1),
-            },
-        );
-        drop(ledger);
-        let reopened = UiProtocolLedger::with_config(config);
-        let state =
-            reopened.recover_thread_seq_state(&session, thread, &reopened.inner.lock().unwrap());
-        assert_eq!(state.assistant_segment_id.as_deref(), Some("opaque-second"));
-        assert_eq!(state.assistant_owner_seq, Some(2));
-        assert_eq!(state.next_seq, 3);
-    }
-
-    #[test]
-    fn should_migrate_legacy_owner_without_guessing_rotated_opaque_identity_order() {
-        for (old, retained, expected) in [
-            (
-                "thread:assistant:iteration:2",
-                "thread:assistant:iteration:9",
-                "thread:assistant:iteration:9",
-            ),
-            (
-                "thread:assistant:iteration:9",
-                "thread:assistant:iteration:2",
-                "thread:assistant:iteration:9",
-            ),
-            ("opaque-rotated", "opaque-retained", "opaque-rotated"),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let config = LedgerConfig::durable(dir.path().to_owned());
-            let session = SessionKey("local:legacy-owner-migration".into());
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            ledger
-                .emit_envelope_v2(
-                    &session,
-                    "thread".into(),
-                    PayloadV2::AssistantDelta {
-                        text: "retained source".into(),
-                        assistant_segment_id: retained.into(),
-                    },
-                    None,
-                )
-                .unwrap();
-            // The old owner's source is no longer retained; legacy records
-            // have no acknowledgement seq. Only explicit native producer
-            // order can prove advancement here, never lexical opaque IDs.
-            ledger.persist_thread_watermark_locked(
-                &session,
-                "thread",
-                &ThreadSeqState {
-                    next_seq: 900,
-                    completed: false,
-                    assistant_segment_id: Some(old.into()),
-                    assistant_owner_seq: None,
-                },
-            );
-            drop(ledger);
-            let reopened = UiProtocolLedger::with_config(config);
-            let state = reopened.recover_thread_seq_state(
-                &session,
-                "thread",
-                &reopened.inner.lock().unwrap(),
-            );
-            assert_eq!(state.assistant_segment_id.as_deref(), Some(expected));
-            assert_eq!(state.next_seq, 900);
-        }
-    }
-
-    #[test]
-    fn should_preserve_acknowledged_owner_when_reserved_assistant_append_never_landed() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = LedgerConfig::durable(dir.path().to_owned());
-        let session = SessionKey("local:owner-without-new-source".into());
-        let ledger = UiProtocolLedger::with_config(config.clone());
-        ledger
-            .emit_envelope_v2(
-                &session,
-                "thread".into(),
-                PayloadV2::AssistantDelta {
-                    text: "real prior source".into(),
-                    assistant_segment_id: "thread:assistant:iteration:2".into(),
-                },
-                None,
-            )
-            .unwrap();
-        ledger.persist_thread_watermark_locked(
-            &session,
-            "thread",
-            &ThreadSeqState {
-                next_seq: 3,
-                completed: false,
-                assistant_segment_id: Some("thread:assistant:iteration:2".into()),
-                assistant_owner_seq: Some(1),
-            },
-        );
-        drop(ledger);
-        let reopened = UiProtocolLedger::with_config(config);
-        let state =
-            reopened.recover_thread_seq_state(&session, "thread", &reopened.inner.lock().unwrap());
-        assert_eq!(
-            state.assistant_segment_id.as_deref(),
-            Some("thread:assistant:iteration:2")
-        );
-        assert_eq!(state.assistant_owner_seq, Some(1));
-        assert_eq!(state.next_seq, 3);
-    }
-
-    fn delta(session: &SessionKey, text: &str) -> UiNotification {
-        UiNotification::MessageDelta(MessageDeltaEvent {
-            session_id: session.clone(),
-            topic: None,
-            turn_id: TurnId::new(),
-            text: text.into(),
-        })
-    }
-
-    fn replay_texts(replay: &[LedgeredUiProtocolEvent]) -> Vec<String> {
-        replay
-            .iter()
-            .filter_map(|event| match &event.event {
-                UiProtocolLedgerEvent::Notification(UiNotification::MessageDelta(delta)) => {
-                    Some(delta.text.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn session_log_payload(data_dir: &Path, session_id: &SessionKey) -> String {
-        let session_dir = data_dir
-            .join("ui-protocol")
-            .join(encode_session_dir_name(session_id));
-        let mut log_files = list_log_files(&session_dir).expect("list session log files");
-        log_files.sort();
-        assert!(
-            !log_files.is_empty(),
-            "expected persisted JSONL log files for {}",
-            session_id.0
-        );
-        log_files
-            .iter()
-            .map(|path| std::fs::read_to_string(path).expect("read session log file"))
-            .collect::<String>()
-    }
-
-    #[test]
-    fn ledger_replays_notifications_after_cursor_in_order() {
-        let ledger = UiProtocolLedger::new(8);
-        let session_id = SessionKey("local:test".into());
-        let first = ledger.append_notification(delta(&session_id, "one"));
-        ledger.append_notification(delta(&session_id, "two"));
-
-        let replay = ledger
-            .replay_after(&session_id, Some(&first.cursor))
-            .expect("replay after cursor");
-
-        assert_eq!(replay.len(), 1);
-        assert_eq!(replay[0].cursor.seq, 2);
-        assert!(matches!(
-            &replay[0].event,
-            UiProtocolLedgerEvent::Notification(UiNotification::MessageDelta(event))
-                if event.text == "two"
-        ));
-    }
-
-    #[test]
-    fn ledger_assigns_cursor_to_turn_completed() {
-        let ledger = UiProtocolLedger::new(8);
-        let session_id = SessionKey("local:test".into());
-        let turn_id = TurnId::new();
-
-        let completed =
-            ledger.append_notification(UiNotification::TurnCompleted(TurnCompletedEvent {
-                session_id,
-                topic: None,
-                turn_id,
-                cursor: None,
-                tokens_in: None,
-                tokens_out: None,
-                session_result: None,
-                token_usage: None,
-            }));
-
-        assert!(matches!(
-            completed.event,
-            UiProtocolLedgerEvent::Notification(UiNotification::TurnCompleted(event))
-                if event.cursor == Some(completed.cursor)
-        ));
-    }
-
-    #[test]
-    fn ledger_rejects_wrong_stream_and_stale_cursors() {
-        let ledger = UiProtocolLedger::new(1);
-        let session_id = SessionKey("local:test".into());
-        ledger.append_notification(delta(&session_id, "one"));
-        ledger.append_notification(delta(&session_id, "two"));
-
-        let wrong_stream = ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: "local:other".into(),
-                    seq: 1,
-                }),
-            )
-            .expect_err("wrong stream");
-        assert_eq!(
-            wrong_stream.data.as_ref().and_then(|data| data.get("kind")),
-            Some(&json!("cursor_stream_mismatch"))
-        );
-        assert_eq!(wrong_stream.code, rpc_error_codes::CURSOR_INVALID);
-
-        let stale = ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 0,
-                }),
-            )
-            .expect_err("stale cursor");
-        assert_eq!(
-            stale.data.as_ref().and_then(|data| data.get("kind")),
-            Some(&json!("cursor_expired"))
-        );
-        assert_eq!(stale.code, rpc_error_codes::CURSOR_OUT_OF_RANGE);
-    }
-
-    // ---------- M9-FIX-05 acceptance tests ----------
-
-    #[test]
-    fn ledger_per_session_capacity_enforced() {
-        let ledger = UiProtocolLedger::new(4);
-        let session_id = SessionKey("local:cap".into());
-        for i in 0..10 {
-            ledger.append_notification(delta(&session_id, &format!("msg-{i}")));
-        }
-        let metrics = ledger.metrics();
-        assert_eq!(metrics.sessions_active, 1);
-        // 10 written, ring cap 4 ⇒ 6 dropped from RAM.
-        assert_eq!(metrics.events_dropped, 6);
-        // Verify ring contents are the most recent four.
-        let replay = ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 6,
-                }),
-            )
-            .expect("replay");
-        let texts: Vec<_> = replay
-            .iter()
-            .filter_map(|e| match &e.event {
-                UiProtocolLedgerEvent::Notification(UiNotification::MessageDelta(d)) => {
-                    Some(d.text.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(texts, vec!["msg-6", "msg-7", "msg-8", "msg-9"]);
-    }
-
-    #[test]
-    fn ledger_idle_session_evicted_after_ttl() {
-        let mut config = LedgerConfig::ephemeral(8);
-        config.idle_ttl = StdDuration::from_millis(50);
-        let ledger = UiProtocolLedger::with_config(config);
-        let session_id = SessionKey("local:idle".into());
-        ledger.append_notification(delta(&session_id, "hi"));
-        assert_eq!(ledger.metrics().sessions_active, 1);
-        std::thread::sleep(StdDuration::from_millis(80));
-        let evicted = ledger.sweep_idle();
-        assert_eq!(evicted, 1);
-        let metrics = ledger.metrics();
-        assert_eq!(metrics.sessions_active, 0);
-        assert_eq!(metrics.sessions_evicted, 1);
-    }
-
-    #[test]
-    fn ledger_active_session_cap_enforced() {
-        let mut config = LedgerConfig::ephemeral(4);
-        config.active_session_cap = 3;
-        let ledger = UiProtocolLedger::with_config(config);
-        for i in 0..5 {
-            let session = SessionKey(format!("local:s{i}"));
-            ledger.append_notification(delta(&session, "x"));
-        }
-        let metrics = ledger.metrics();
-        assert_eq!(metrics.sessions_active, 3);
-        // 5 unique sessions opened, cap 3 ⇒ 2 evicted.
-        assert_eq!(metrics.sessions_evicted, 2);
-        // The two oldest were evicted; the three newest survive.
-        // Use cursor seq=1 (matches each session's single event) so that
-        // present sessions resolve cleanly (next_seq=1, replay returns
-        // Ok(empty)) and evicted sessions hit the unknown-session
-        // cursor_out_of_range branch (after.seq != 0 → Err). With
-        // cursor seq=0 a fresh session and an evicted session are
-        // indistinguishable by design (both → Ok(empty)).
-        for (i, expected_present) in [(2usize, true), (3, true), (4, true), (0, false), (1, false)]
-        {
-            let session = SessionKey(format!("local:s{i}"));
-            let replay = ledger.replay_after(
-                &session,
-                Some(&UiCursor {
-                    stream: session.0.clone(),
-                    seq: 1,
-                }),
-            );
-            assert_eq!(
-                replay.is_ok(),
-                expected_present,
-                "session local:s{i} expected_present={expected_present}, replay={:?}",
-                replay
-            );
-        }
-    }
-
-    #[test]
-    fn ledger_replays_from_disk_after_lru_eviction() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut config = LedgerConfig::durable(temp.path().into());
-        config.retained_per_session = 1;
-        config.active_session_cap = 1;
-        let ledger = UiProtocolLedger::with_config(config);
-        let evicted = SessionKey("local:lru-disk".into());
-        let other = SessionKey("local:lru-other".into());
-
-        ledger.append_notification(delta(&evicted, "one"));
-        ledger.append_notification(delta(&evicted, "two"));
-        ledger.append_notification(delta(&evicted, "three"));
-        ledger.append_notification(delta(&other, "evict"));
-        assert_eq!(ledger.metrics().sessions_evicted, 1);
-
-        let replay = ledger
-            .replay_after(
-                &evicted,
-                Some(&UiCursor {
-                    stream: evicted.0.clone(),
-                    seq: 1,
-                }),
-            )
-            .expect("replay evicted session from disk");
-
-        assert_eq!(replay_texts(&replay), vec!["two", "three"]);
-    }
-
-    #[test]
-    fn ledger_post_eviction_validation_path_replays_from_persisted_jsonl() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut config = LedgerConfig::durable(temp.path().into());
-        config.retained_per_session = 4;
-        config.active_session_cap = 1;
-        let ledger = UiProtocolLedger::with_config(config);
-        let target = SessionKey("local:post-eviction-target".into());
-        let filler = SessionKey("local:post-eviction-filler".into());
-
-        ledger.append_notification(delta(&target, "target-one"));
-        ledger.append_notification(delta(&target, "target-two"));
-        assert!(ledger.has_session_in_memory_for_test(&target));
-        assert!(session_log_payload(temp.path(), &target).contains("target-two"));
-
-        ledger.append_notification(delta(&filler, "filler-evicts-target"));
-        let post_eviction_metrics = ledger.metrics();
-        assert_eq!(post_eviction_metrics.sessions_evicted, 1);
-        assert_eq!(post_eviction_metrics.sessions_active, 1);
-        assert!(!ledger.has_session_in_memory_for_test(&target));
-        assert!(ledger.has_session_in_memory_for_test(&filler));
-
-        let (replayed, cursor) = ledger
-            .snapshot_with_cursor(
-                &target,
-                Some(&UiCursor {
-                    stream: target.0.clone(),
-                    seq: 1,
-                }),
-            )
-            .expect("hydrate evicted target session from JSONL");
-
-        assert_eq!(replay_texts(&replayed), vec!["target-two"]);
-        assert_eq!(cursor.seq, 2);
-        assert!(ledger.has_session_in_memory_for_test(&target));
-        assert!(!ledger.has_session_in_memory_for_test(&filler));
-        assert_eq!(ledger.metrics().sessions_evicted, 2);
-    }
-
-    #[test]
-    fn ledger_replays_from_disk_after_idle_ttl_eviction() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut config = LedgerConfig::durable(temp.path().into());
-        config.retained_per_session = 1;
-        config.idle_ttl = StdDuration::from_millis(10);
-        let ledger = UiProtocolLedger::with_config(config);
-        let session_id = SessionKey("local:idle-disk".into());
-
-        ledger.append_notification(delta(&session_id, "one"));
-        ledger.append_notification(delta(&session_id, "two"));
-        std::thread::sleep(StdDuration::from_millis(30));
-        assert_eq!(ledger.sweep_idle(), 1);
-        assert_eq!(ledger.metrics().sessions_active, 0);
-
-        let replay = ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 1,
-                }),
-            )
-            .expect("replay idle-evicted session from disk");
-
-        assert_eq!(replay_texts(&replay), vec!["two"]);
-    }
-
-    #[test]
-    fn ledger_recovers_after_simulated_restart() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:restart".into());
-        // First boot: write 3 events.
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            ledger.append_notification(delta(&session_id, "one"));
-            ledger.append_notification(delta(&session_id, "two"));
-            ledger.append_notification(delta(&session_id, "three"));
-            let metrics = ledger.metrics();
-            assert_eq!(metrics.sessions_active, 1);
-            assert!(metrics.bytes_on_disk > 0);
-        }
-        // Second boot: drop the in-memory ledger, lazily recover from disk.
-        // Lazy recovery (step 1a): boot indexes the session but replays
-        // NOTHING — the ring is empty until first touch.
-        let outcome = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        assert_eq!(outcome.sessions_recovered, 1, "session indexed at boot");
-        assert_eq!(
-            outcome.events_recovered, 0,
-            "lazy recovery replays no events at boot"
-        );
-        assert!(
-            !outcome.ledger.has_session_in_memory_for_test(&session_id),
-            "indexed session must not be resident before first touch"
-        );
-        // First touch replays this session's log.
-        let replay = outcome
-            .ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 1,
-                }),
-            )
-            .expect("replay after restart");
-        assert_eq!(replay.len(), 2);
-        assert_eq!(replay[0].cursor.seq, 2);
-        assert_eq!(replay[1].cursor.seq, 3);
-        // Append after recovery continues from seq 4.
-        let next = outcome
-            .ledger
-            .append_notification(delta(&session_id, "four"));
-        assert_eq!(next.cursor.seq, 4);
-    }
-
-    #[test]
-    fn ledger_recovers_tail_across_multiple_rotated_files() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:recover-rotated".into());
-        {
-            let mut config = LedgerConfig::durable(temp.path().into());
-            config.retained_per_session = 6;
-            config.retained_log_files = 16;
-            config.rotate_bytes = 512;
-            let ledger = UiProtocolLedger::with_config(config);
-            for i in 1..=8 {
-                ledger.append_notification(delta(
-                    &session_id,
-                    &format!("rotated-{i}-{}", "x".repeat(800)),
-                ));
-                std::thread::sleep(StdDuration::from_millis(1));
-            }
-        }
-
-        let mut config = LedgerConfig::durable(temp.path().into());
-        config.retained_per_session = 6;
-        config.retained_log_files = 16;
-        config.rotate_bytes = 512;
-        let outcome = UiProtocolLedger::recover(config);
-
-        assert_eq!(outcome.sessions_recovered, 1);
-        assert_eq!(
-            outcome.events_recovered, 0,
-            "lazy recovery indexes rotated logs without replaying them"
-        );
-        let replay = outcome
-            .ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 2,
-                }),
-            )
-            .expect("replay recovered tail");
-        assert_eq!(replay.len(), 6);
-        assert_eq!(replay[0].cursor.seq, 3);
-        assert_eq!(replay[5].cursor.seq, 8);
-    }
-
-    #[test]
-    fn ledger_disk_log_rotates_on_size_threshold() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut config = LedgerConfig::durable(temp.path().into());
-        // Tiny rotate threshold so even a few events trigger a rotation.
-        config.rotate_bytes = 256;
-        config.retained_log_files = 3;
-        let ledger = UiProtocolLedger::with_config(config);
-        let session_id = SessionKey("local:rotate".into());
-        for i in 0..50 {
-            ledger.append_notification(delta(&session_id, &format!("rotate-payload-{i}")));
-        }
-        let dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        let log_files = list_log_files(&dir).expect("list logs");
-        assert!(
-            log_files.len() > 1,
-            "expected rotation, got {} files",
-            log_files.len()
-        );
-        assert!(
-            log_files.len() <= 3,
-            "expected ≤3 retained files, got {}",
-            log_files.len()
-        );
-    }
-
-    #[test]
-    fn ledger_rejects_cursor_older_than_retained_disk_logs() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut config = LedgerConfig::durable(temp.path().into());
-        config.retained_per_session = 1;
-        config.retained_log_files = 1;
-        config.rotate_bytes = 512;
-        let ledger = UiProtocolLedger::with_config(config);
-        let session_id = SessionKey("local:stale-disk".into());
-
-        for i in 1..=6 {
-            ledger.append_notification(delta(
-                &session_id,
-                &format!("stale-{i}-{}", "x".repeat(800)),
-            ));
-            std::thread::sleep(StdDuration::from_millis(1));
-        }
-
-        let err = ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 0,
-                }),
-            )
-            .expect_err("cursor older than retained logs");
-
-        assert_eq!(err.code, rpc_error_codes::CURSOR_OUT_OF_RANGE);
-        assert_eq!(
-            err.data.as_ref().and_then(|data| data.get("kind")),
-            Some(&json!("cursor_expired"))
-        );
-        assert_eq!(
-            err.data
-                .as_ref()
-                .and_then(|data| data.get("oldest_retained_seq")),
-            Some(&json!(6))
-        );
-    }
-
-    #[test]
-    fn snapshot_from_beginning_succeeds_on_trimmed_ring() {
-        // Regression: `session/hydrate { after: None }` (from-beginning) against a
-        // large/trimmed session (oldest retained seq > 1) must NOT be rejected as
-        // cursor_out_of_range — "from the beginning" means "everything you still
-        // retain". This previously broke reconnect-rehydration on long sessions
-        // (mini5 soak: ledger head ~5.5k, hydrate errored + the transcript went
-        // empty). A genuine stale non-zero cursor is still rejected elsewhere.
-        let ledger = UiProtocolLedger::new(3);
-        let session_id = SessionKey("local:trimmed".into());
-        for i in 1..=6 {
-            ledger.append_notification(delta(&session_id, &format!("msg-{i}")));
-        }
-        // Ring retains only the last 3 (seq 4,5,6); oldest_seq = 4 > 1.
-        let (events, _head) = ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("from-beginning hydrate must succeed on a trimmed ring");
-        assert_eq!(replay_texts(&events), vec!["msg-4", "msg-5", "msg-6"]);
-    }
-
-    fn append_turn_lifecycle(
-        ledger: &UiProtocolLedger,
-        session_id: &SessionKey,
-        turn_id: &TurnId,
-        terminal: UiNotification,
-    ) {
-        ledger.append_notification(UiNotification::TurnStarted(
-            octos_core::ui_protocol::TurnStartedEvent {
-                session_id: session_id.clone(),
-                turn_id: turn_id.clone(),
-                timestamp: chrono::Utc::now(),
-                topic: None,
-            },
-        ));
-        ledger.emit_envelope_v2(
-            session_id,
-            turn_id.0.to_string(),
-            PayloadV2::AssistantDelta {
-                text: format!("answer for {}", turn_id.0),
-                assistant_segment_id: format!("{}:assistant:iteration:0", turn_id.0),
-            },
-            None,
-        );
-        ledger.append_notification(terminal);
-    }
-
-    fn turn_event_seqs(events: &[LedgeredUiProtocolEvent]) -> Vec<u64> {
-        events.iter().map(|event| event.cursor.seq).collect()
-    }
-
-    /// Explicit expected-set enumeration for one turn: the same event kinds
-    /// `project_turn_from_ledger` consumes, spelled out inline rather than
-    /// through `event_belongs_to_turn`. This is deliberately a third copy of
-    /// those arms — it is the ledger-level expectation; the drift guard is
-    /// the transport-side projection-equivalence test, which runs the real
-    /// projection over both snapshots.
-    fn full_snapshot_turn_seqs(events: &[LedgeredUiProtocolEvent], turn_id: &TurnId) -> Vec<u64> {
-        events
-            .iter()
-            .filter(|event| match &event.event {
-                UiProtocolLedgerEvent::Notification(UiNotification::TurnStarted(started)) => {
-                    started.turn_id == *turn_id
-                }
-                UiProtocolLedgerEvent::Notification(UiNotification::TurnCompleted(completed)) => {
-                    completed.turn_id == *turn_id
-                }
-                UiProtocolLedgerEvent::Notification(UiNotification::TurnError(errored)) => {
-                    errored.turn_id == *turn_id
-                }
-                UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) => {
-                    envelope.envelope.turn_id == turn_id.0.to_string()
-                }
-                _ => false,
-            })
-            .map(|event| event.cursor.seq)
-            .collect()
-    }
-
-    #[test]
-    fn turn_scoped_snapshot_returns_only_target_turn_events_in_order() {
-        let ledger = UiProtocolLedger::new(16);
-        let session_id = SessionKey("local:turn-scoped".into());
-        let turn_a = TurnId::new();
-        let turn_b = TurnId::new();
-        ledger.append_notification(delta(&session_id, "noise-1"));
-        append_turn_lifecycle(
-            &ledger,
-            &session_id,
-            &turn_a,
-            UiNotification::TurnCompleted(TurnCompletedEvent {
-                session_id: session_id.clone(),
-                topic: None,
-                turn_id: turn_a.clone(),
-                cursor: None,
-                tokens_in: None,
-                tokens_out: None,
-                session_result: None,
-                token_usage: None,
-            }),
-        );
-        ledger.append_notification(delta(&session_id, "noise-2"));
-        append_turn_lifecycle(
-            &ledger,
-            &session_id,
-            &turn_b,
-            UiNotification::TurnError(TurnErrorEvent {
-                session_id: session_id.clone(),
-                topic: None,
-                turn_id: turn_b.clone(),
-                code: "interrupted".into(),
-                message: "stop".into(),
-                token_usage: None,
-                partial_result: None,
-            }),
-        );
-
-        let (full, head) = ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("full snapshot");
-        assert_eq!(full.len(), 8);
-
-        for turn in [&turn_a, &turn_b] {
-            let scoped = ledger
-                .snapshot_events_for_turn(&session_id, turn)
-                .expect("turn-scoped snapshot");
-            assert_eq!(
-                turn_event_seqs(&scoped),
-                full_snapshot_turn_seqs(&full, turn),
-                "turn-scoped snapshot must equal the full snapshot's events for the target turn, in order"
-            );
-            assert_eq!(scoped.len(), 3);
-            assert!(scoped.iter().all(|event| event.cursor.seq <= head.seq));
-        }
-    }
-
-    #[test]
-    fn turn_scoped_snapshot_recovers_cold_session_from_disk() {
-        // The turn-scoped read must keep the lazy disk-recovery contract of
-        // `snapshot_with_cursor`: a session whose ring is cold (fresh
-        // process, nothing loaded yet) still projects its turn from the
-        // durable log.
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:turn-scoped-cold".into());
-        let turn_id = TurnId::new();
-        let config = {
-            let mut config = LedgerConfig::durable(temp.path().into());
-            config.active_session_cap = 4;
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            append_turn_lifecycle(
-                &ledger,
-                &session_id,
-                &turn_id,
-                UiNotification::TurnError(TurnErrorEvent {
-                    session_id: session_id.clone(),
-                    topic: None,
-                    turn_id: turn_id.clone(),
-                    code: "failed".into(),
-                    message: "boom".into(),
-                    token_usage: None,
-                    partial_result: None,
-                }),
-            );
-            ledger.append_notification(delta(&session_id, "noise"));
-            config
-        };
-
-        let recovered = UiProtocolLedger::recover(config);
-        let scoped = recovered
-            .ledger
-            .snapshot_events_for_turn(&session_id, &turn_id)
-            .expect("turn-scoped snapshot on a cold session");
-        assert_eq!(scoped.len(), 3);
-        let (full, _) = recovered
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("full snapshot after recovery");
-        assert_eq!(
-            turn_event_seqs(&scoped),
-            full_snapshot_turn_seqs(&full, &turn_id)
-        );
-    }
-
-    #[test]
-    fn turn_scoped_snapshot_on_unknown_session_is_empty() {
-        let ledger = UiProtocolLedger::new(4);
-        let events = ledger
-            .snapshot_events_for_turn(
-                &SessionKey("local:turn-scoped-missing".into()),
-                &TurnId::new(),
-            )
-            .expect("unknown session is empty, not an error");
-        assert!(events.is_empty());
-    }
-
-    #[test]
-    fn turn_scoped_snapshot_succeeds_on_trimmed_ring_missing_turn_started() {
-        // From-beginning (after: None) is always valid even when the ring
-        // wrapped past the turn's TurnStarted: the scoped read must return
-        // the retained subset — envelope(s) plus terminal — without a
-        // cursor error, and every retained envelope stays in the result
-        // (dedup/first-wins is the projection's call, not the filter's).
-        let ledger = UiProtocolLedger::new(3);
-        let session_id = SessionKey("local:turn-scoped-trimmed".into());
-        let turn_id = TurnId::new();
-        ledger.append_notification(UiNotification::TurnStarted(
-            octos_core::ui_protocol::TurnStartedEvent {
-                session_id: session_id.clone(),
-                turn_id: turn_id.clone(),
-                timestamp: chrono::Utc::now(),
-                topic: None,
-            },
-        ));
-        ledger.append_notification(delta(&session_id, "filler-1"));
-        ledger.emit_envelope_v2(
-            &session_id,
-            turn_id.0.to_string(),
-            PayloadV2::AssistantDelta {
-                text: "first".into(),
-                assistant_segment_id: format!("{}:assistant:iteration:0", turn_id.0),
-            },
-            None,
-        );
-        ledger.emit_envelope_v2(
-            &session_id,
-            turn_id.0.to_string(),
-            PayloadV2::AssistantDelta {
-                text: "second".into(),
-                assistant_segment_id: format!("{}:assistant:iteration:1", turn_id.0),
-            },
-            None,
-        );
-        ledger.append_notification(UiNotification::TurnCompleted(TurnCompletedEvent {
-            session_id: session_id.clone(),
-            topic: None,
-            turn_id: turn_id.clone(),
-            cursor: None,
-            tokens_in: None,
-            tokens_out: None,
-            session_result: None,
-            token_usage: None,
-        }));
-
-        // Ring (cap 3) retains: envelope "first", envelope "second",
-        // turn/completed — TurnStarted and the filler were evicted.
-        let scoped = ledger
-            .snapshot_events_for_turn(&session_id, &turn_id)
-            .expect("trimmed-ring scoped read must succeed");
-        let kinds: Vec<&str> = scoped
-            .iter()
-            .map(|event| match &event.event {
-                UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) => {
-                    assert_eq!(envelope.envelope.turn_id, turn_id.0.to_string());
-                    "envelope"
-                }
-                UiProtocolLedgerEvent::Notification(UiNotification::TurnCompleted(_)) => {
-                    "completed"
-                }
-                other => panic!("unexpected event in scoped snapshot: {other:?}"),
-            })
-            .collect();
-        assert_eq!(kinds, vec!["envelope", "envelope", "completed"]);
-    }
-
-    /// Boot recovery must synthesize terminal events for task/turn/agent
-    /// rows the dead server generation left non-terminal — otherwise every
-    /// hydrate replays phantom running work forever.
-    #[test]
-    fn recovery_sweeps_rows_orphaned_by_restart() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:orphan-sweep".into());
-        let turn_id = octos_core::TurnId::new();
-        let ghost_task = octos_core::TaskId::new();
-        {
-            let config = LedgerConfig::durable(temp.path().into());
-            let ledger = UiProtocolLedger::with_config(config);
-            let task: octos_core::ui_protocol::TaskUpdatedEvent = serde_json::from_value(json!({
-                "session_id": session_id.0.clone(),
-                "task_id": ghost_task.to_string(),
-                "title": "astro dev server",
-                "state": "running",
-            }))
-            .expect("task event");
-            ledger.append_notification(UiNotification::TaskUpdated(task));
-            let started: octos_core::ui_protocol::TurnStartedEvent =
-                serde_json::from_value(json!({
-                    "session_id": session_id.0,
-                    "turn_id": turn_id.0,
-                    "timestamp": chrono::Utc::now(),
-                }))
-                .expect("turn started");
-            ledger.append_notification(UiNotification::TurnStarted(started));
-            let agent: octos_core::ui_protocol::AgentUpdatedEvent = serde_json::from_value(json!({
-                "session_id": session_id.0,
-                "agent": {
-                    "agent_id": "agent-ghost",
-                    "session_id": session_id.0,
-                    "path": "root/agent-ghost",
-                    "role": "worker",
-                    "nickname": "ghost",
-                    "backend_kind": "native",
-                    "status": "running",
-                    "profile_id": "dev",
-                    "created_at_ms": 1,
-                    "updated_at_ms": 1,
-                }
-            }))
-            .expect("agent event");
-            ledger.append_notification(UiNotification::AgentUpdated(agent));
-        } // process "dies" — no terminal events were emitted
-
-        let recovered = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        let (events, _) = recovered
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("snapshot");
-
-        let mut task_terminal = false;
-        let mut turn_terminal = false;
-        let mut agent_terminal = false;
-        for event in &events {
-            let UiProtocolLedgerEvent::Notification(notification) = &event.event else {
-                continue;
-            };
-            match notification {
-                UiNotification::TaskUpdated(task)
-                    if task.state == octos_core::ui_protocol::TaskRuntimeState::Cancelled
-                        && task.runtime_detail.as_deref() == Some("orphaned_by_restart") =>
-                {
-                    task_terminal = true;
-                }
-                UiNotification::TurnError(error)
-                    if error.turn_id == turn_id && error.code == "orphaned_by_restart" =>
-                {
-                    turn_terminal = true;
-                }
-                UiNotification::AgentUpdated(agent)
-                    if agent.agent.agent_id == "agent-ghost" && agent.agent.status == "failed" =>
-                {
-                    agent_terminal = true;
-                }
-                _ => {}
-            }
-        }
-        assert!(
-            task_terminal,
-            "orphaned running task must be swept terminal"
-        );
-        assert!(turn_terminal, "orphaned started turn must error terminal");
-        assert!(
-            agent_terminal,
-            "orphaned running agent must be swept terminal"
-        );
-
-        // Idempotence: a second recovery must not append more sweep events.
-        let count_after_first = events.len();
-        drop(recovered);
-        let recovered_again = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        let (events_again, _) = recovered_again
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("snapshot again");
-        assert_eq!(
-            events_again.len(),
-            count_after_first,
-            "second recovery must sweep nothing (rows already terminal)"
-        );
-    }
-
-    /// #1666 per-project isolation: two projects (`appui.sessions_in_cwd`)
-    /// can share the same WIRE session id. Registering distinct storage
-    /// scopes must give them distinct in-memory rings AND on-disk dirs —
-    /// including the warm-ring case where project A's events are still
-    /// resident when project B opens — while replayed events keep the plain
-    /// wire id in their payloads.
-    #[test]
-    fn should_isolate_ledger_storage_between_cwd_scopes_sharing_a_wire_key() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let key = SessionKey("glm:local:tui#coding".into());
-
-        ledger.set_session_scope(&key, Some("aaaa111122223333".into()));
-        ledger.append_notification(delta(&key, "from-project-a"));
-
-        // Project B re-registers the SAME wire key under its own scope while
-        // A's ring entry is still warm.
-        ledger.set_session_scope(&key, Some("bbbb444455556666".into()));
-        ledger.append_notification(delta(&key, "from-project-b"));
-        let (events, _) = ledger
-            .snapshot_with_cursor(&key, None)
-            .expect("scoped snapshot");
-        assert_eq!(
-            replay_texts(&events),
-            vec!["from-project-b"],
-            "project B must not replay project A's warm-ring events"
-        );
-        assert!(
-            events.iter().all(|event| event.event.session_id() == &key),
-            "replayed payloads keep the PLAIN wire id, never the storage id"
-        );
-
-        // Back to A: its events are intact under its own storage identity.
-        ledger.set_session_scope(&key, Some("aaaa111122223333".into()));
-        let (events, _) = ledger
-            .snapshot_with_cursor(&key, None)
-            .expect("re-scoped snapshot");
-        assert_eq!(replay_texts(&events), vec!["from-project-a"]);
-
-        // Clearing the scope falls back to the (empty) legacy identity.
-        ledger.set_session_scope(&key, None);
-        let (events, _) = ledger
-            .snapshot_with_cursor(&key, None)
-            .expect("unscoped snapshot");
-        assert!(
-            replay_texts(&events).is_empty(),
-            "no scope registered → plain storage identity, which holds nothing"
-        );
-
-        // And the two projects own two distinct on-disk dirs (NUL-separated
-        // storage identities — see `storage_session_id`).
-        let scoped_a = SessionKey(format!("{}\u{0}~cwd-aaaa111122223333", key.0));
-        let scoped_b = SessionKey(format!("{}\u{0}~cwd-bbbb444455556666", key.0));
-        for scoped in [&scoped_a, &scoped_b] {
-            let dir = temp
-                .path()
-                .join("ui-protocol")
-                .join(encode_session_dir_name(scoped));
-            assert!(dir.is_dir(), "expected scoped dir {}", dir.display());
-        }
-
-        // Injectivity: a WIRE key that literally spells the old plain-ASCII
-        // marker shape must NOT alias into a scoped dir — its storage
-        // identity is itself (no NUL), so it stays a separate, empty bucket.
-        let impostor = SessionKey(format!("{}~cwd-aaaa111122223333", key.0));
-        let (events, _) = ledger
-            .snapshot_with_cursor(&impostor, None)
-            .expect("impostor snapshot");
-        assert!(
-            replay_texts(&events).is_empty(),
-            "a literal `~cwd-` wire key must not read a scoped project's events"
-        );
-    }
-
-    /// #1666: scoped dirs survive a restart under the SAME storage identity —
-    /// recovery decodes the scoped dir name verbatim, and a re-registered
-    /// scope replays it while an unregistered (plain) read stays empty.
-    #[test]
-    fn should_recover_scoped_sessions_under_their_storage_identity() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let key = SessionKey("glm:local:tui#coding".into());
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            ledger.set_session_scope(&key, Some("aaaa111122223333".into()));
-            ledger.append_notification(delta(&key, "scoped-before-restart"));
-        } // process "dies"
-
-        let recovered = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        let (unregistered, _) = recovered
-            .ledger
-            .snapshot_with_cursor(&key, None)
-            .expect("plain snapshot");
-        assert!(
-            replay_texts(&unregistered).is_empty(),
-            "without a registered scope the plain identity must not see scoped events"
-        );
-
-        recovered
-            .ledger
-            .set_session_scope(&key, Some("aaaa111122223333".into()));
-        let (events, _) = recovered
-            .ledger
-            .snapshot_with_cursor(&key, None)
-            .expect("scoped snapshot after recovery");
-        assert_eq!(replay_texts(&events), vec!["scoped-before-restart"]);
-    }
-
-    /// #1666: recovery's orphan sweep must close rows INSIDE a scoped dir
-    /// (the synthesized terminal lands in the same scoped ring, not the
-    /// plain one) and its synthesized payloads must carry the plain WIRE
-    /// session id — never the `~cwd-` storage identity.
-    #[test]
-    fn recovery_sweeps_orphans_in_scoped_dirs_with_wire_session_ids() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let key = SessionKey("glm:local:tui#coding".into());
-        let turn_id = octos_core::TurnId::new();
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            ledger.set_session_scope(&key, Some("aaaa111122223333".into()));
-            let started: octos_core::ui_protocol::TurnStartedEvent =
-                serde_json::from_value(json!({
-                    "session_id": key.0,
-                    "turn_id": turn_id.0,
-                    "timestamp": chrono::Utc::now(),
-                }))
-                .expect("turn started");
-            ledger.append_notification(UiNotification::TurnStarted(started));
-        } // dies mid-turn, no terminal event
-
-        let recovered = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        recovered
-            .ledger
-            .set_session_scope(&key, Some("aaaa111122223333".into()));
-        let (events, _) = recovered
-            .ledger
-            .snapshot_with_cursor(&key, None)
-            .expect("scoped snapshot");
-        let synthesized = events
-            .iter()
-            .find_map(|event| match &event.event {
-                UiProtocolLedgerEvent::Notification(UiNotification::TurnError(error))
-                    if error.code == "orphaned_by_restart" =>
-                {
-                    Some(error.clone())
-                }
-                _ => None,
-            })
-            .expect("orphan sweep must synthesize the terminal INSIDE the scoped ring");
-        assert_eq!(
-            synthesized.session_id, key,
-            "synthesized terminal must carry the plain wire id, not the storage id"
-        );
-        assert_eq!(synthesized.turn_id, turn_id);
-    }
-
-    #[test]
-    fn snapshot_with_cursor_does_not_hydrate_stale_disk_over_newer_live() {
-        // codex P1: `snapshot_with_cursor` must not let a STALE disk snapshot
-        // roll back a newer live session — `hydrate_session_from_snapshot` resets
-        // `next_seq` and clears the ring, which would drop/duplicate live events.
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut config = LedgerConfig::durable(temp.path().into());
-        config.retained_per_session = 1;
-        config.retained_log_files = 4;
-        config.rotate_bytes = 1024 * 1024;
-        let ledger = UiProtocolLedger::with_config(config);
-        let session_id = SessionKey("local:stale-live-snap".into());
-
-        ledger.append_notification(delta(&session_id, "one"));
-        ledger.append_notification(delta(&session_id, "two"));
-        ledger.append_notification(delta(&session_id, "three")); // live next_seq=4, ring=[seq3]
-
-        // Truncate the disk log to a STALE snapshot (only seq 1,2 → head_seq=2).
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        let mut log_files = list_log_files(&session_dir).expect("list logs");
-        log_files.sort();
-        let active_log = log_files.last().expect("active log");
-        let contents = std::fs::read_to_string(active_log).expect("read log");
-        let stale = contents
-            .lines()
-            .take(2)
-            .map(|line| format!("{line}\n"))
-            .collect::<String>();
-        std::fs::write(active_log, stale).expect("truncate to stale snapshot");
-
-        // From-beginning snapshot: with the guard it must keep the LIVE tail and
-        // the live head, not roll back to the stale disk.
-        let (events, head) = ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("from-beginning must succeed without rolling back");
-        assert_eq!(
-            head.seq, 3,
-            "live head (3) must be preserved, not rolled back to the stale disk head (2)"
-        );
-        assert_eq!(
-            replay_texts(&events),
-            vec!["three"],
-            "the live tail survives; the stale disk must not replace it"
-        );
-    }
-
-    #[test]
-    fn ledger_replay_cannot_hydrate_stale_disk_over_newer_live_session() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut config = LedgerConfig::durable(temp.path().into());
-        config.retained_per_session = 1;
-        config.retained_log_files = 4;
-        config.rotate_bytes = 1024 * 1024;
-        let ledger = UiProtocolLedger::with_config(config);
-        let session_id = SessionKey("local:stale-live".into());
-
-        ledger.append_notification(delta(&session_id, "one"));
-        ledger.append_notification(delta(&session_id, "two"));
-        ledger.append_notification(delta(&session_id, "three"));
-
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        let mut log_files = list_log_files(&session_dir).expect("list logs");
-        log_files.sort();
-        let active_log = log_files.last().expect("active log");
-        let contents = std::fs::read_to_string(active_log).expect("read log");
-        let stale_contents = contents
-            .lines()
-            .take(2)
-            .map(|line| {
-                let mut line = line.to_owned();
-                line.push('\n');
-                line
-            })
-            .collect::<String>();
-        std::fs::write(active_log, stale_contents).expect("truncate log to stale snapshot");
-
-        let err = ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 1,
-                }),
-            )
-            .expect_err("stale disk snapshot must not replace live state");
-        assert_eq!(err.code, rpc_error_codes::CURSOR_OUT_OF_RANGE);
-        assert_eq!(
-            err.data.as_ref().and_then(|data| data.get("kind")),
-            Some(&json!("cursor_expired"))
-        );
-
-        let fourth = ledger.append_notification(delta(&session_id, "four"));
-        assert_eq!(fourth.cursor.seq, 4);
-        let replay = ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 3,
-                }),
-            )
-            .expect("replay live tail after stale disk rejection");
-        assert_eq!(replay_texts(&replay), vec!["four"]);
-    }
-
-    #[test]
-    fn ledger_write_ahead_durable_before_wire_signal() {
-        // Race-shape test: append commits to disk *before* the function
-        // returns. We simulate "wire path killed between disk-write and
-        // wire-emit" by recording the cursor returned from append_*
-        // (which corresponds to the on-disk record) but never sending a
-        // wire frame. Then we restart and verify the event is recovered.
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:wa".into());
-        let returned_cursor;
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            let appended = ledger.append_notification(delta(&session_id, "would-be-wire"));
-            returned_cursor = appended.cursor.clone();
-            // Intentionally drop the ledger here; the wire frame never
-            // gets sent in this simulated crash.
-        }
-        let outcome = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        assert_eq!(outcome.sessions_recovered, 1);
-        let replay = outcome
-            .ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 0,
-                }),
-            )
-            .expect("replay after simulated crash");
-        assert_eq!(replay.len(), 1);
-        assert_eq!(replay[0].cursor, returned_cursor);
-    }
-
-    // ---- Lazy recovery (perf/ledger-lazy-recovery, step 1a) -------------
-    // Acceptance scenarios from .octos/OUTER_LOOP_REVIEW.md §1a.
-
-    /// Scenario 1: cold boot that touches nothing replays NOTHING — boot
-    /// only builds the index; no session is resident; zero lazy replays.
-    #[test]
-    fn lazy_recovery_boot_indexes_without_replay() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let s1 = SessionKey("local:lazy-boot-1".into());
-        let s2 = SessionKey("local:lazy-boot-2".into());
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            for i in 0..5 {
-                ledger.append_notification(delta(&s1, &format!("a-{i}")));
-                ledger.append_notification(delta(&s2, &format!("b-{i}")));
-            }
-        }
-        let outcome = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        assert_eq!(outcome.sessions_recovered, 2, "both sessions indexed");
-        assert_eq!(
-            outcome.events_recovered, 0,
-            "boot must NOT replay any events"
-        );
-        assert_eq!(outcome.ledger.lazy_replay_count_for_test(), 0);
-        assert!(!outcome.ledger.has_session_in_memory_for_test(&s1));
-        assert!(!outcome.ledger.has_session_in_memory_for_test(&s2));
-        let m = outcome.ledger.metrics();
-        assert_eq!(m.sessions_active, 0, "no session resident after boot");
-    }
-
-    /// Scenario 2 (equivalence): hydrate of a lazily-recovered session
-    /// must be field-for-field identical to the eager full-replay
-    /// projection of the same on-disk ledger.
-    #[test]
-    fn lazy_recovery_projection_equivalent_to_eager_replay() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:lazy-equiv".into());
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            for i in 0..20 {
-                ledger.append_notification(delta(&session_id, &format!("ev-{i}")));
-            }
-        }
-        // Eager reference path: read the disk snapshot directly (what the
-        // old boot-time recover did) and hydrate a fresh in-memory session.
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        let reference = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let snapshot = reference
-            .read_session_disk_snapshot(&session_id, &session_dir, None, false)
-            .expect("read snapshot")
-            .expect("snapshot exists");
-        let mut reference_session = SessionLedger::new();
-        hydrate_session_from_snapshot(&mut reference_session, snapshot);
-        let reference_entries: Vec<String> = reference_session
-            .entries
-            .iter()
-            .map(|entry| format!("{:?}", entry))
-            .collect();
-
-        // Lazy path: boot-index, then hydrate on first touch.
-        let outcome = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        let (events, head) = outcome
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("lazy hydrate");
-        assert_eq!(events.len(), 20);
-        assert_eq!(head.seq, 20);
-        let lazy_entries: Vec<String> = outcome
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("second hydrate")
-            .0
-            .iter()
-            .map(|entry| format!("{:?}", entry))
-            .collect();
-        // Both paths must produce the same event payloads in order.
-        let lazy_texts = replay_texts(
-            &outcome
-                .ledger
-                .snapshot_with_cursor(&session_id, None)
-                .unwrap()
-                .0,
-        );
-        let expected: Vec<String> = (0..20).map(|i| format!("ev-{i}")).collect();
-        assert_eq!(lazy_texts, expected);
-        assert_eq!(
-            lazy_entries.len(),
-            reference_entries.len(),
-            "lazy and eager projections must have identical entry counts"
-        );
-        assert!(
-            outcome.ledger.has_session_in_memory_for_test(&session_id),
-            "touched session must be cached in the ring"
-        );
-    }
-
-    /// Scenario 3: touching session A must never replay session B.
-    #[test]
-    fn lazy_recovery_touch_a_does_not_replay_b() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let a = SessionKey("local:lazy-a".into());
-        let b = SessionKey("local:lazy-b".into());
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            for i in 0..3 {
-                ledger.append_notification(delta(&a, &format!("a-{i}")));
-            }
-            for i in 0..7 {
-                ledger.append_notification(delta(&b, &format!("b-{i}")));
-            }
-        }
-        let outcome = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        assert_eq!(outcome.ledger.lazy_replay_count_for_test(), 0);
-        // Touch A twice.
-        let (events_a, _) = outcome
-            .ledger
-            .snapshot_with_cursor(&a, None)
-            .expect("hydrate A");
-        assert_eq!(replay_texts(&events_a), vec!["a-0", "a-1", "a-2"]);
-        let _ = outcome
-            .ledger
-            .snapshot_with_cursor(&a, None)
-            .expect("A cached");
-        assert_eq!(
-            outcome.ledger.lazy_replay_count_for_test(),
-            1,
-            "exactly one lazy replay (A on first touch; second touch hits cache)"
-        );
-        assert!(
-            !outcome.ledger.has_session_in_memory_for_test(&b),
-            "B must remain untouched on disk"
-        );
-        // Now touch B: one more replay, A unaffected.
-        let (events_b, head_b) = outcome
-            .ledger
-            .snapshot_with_cursor(&b, None)
-            .expect("hydrate B");
-        assert_eq!(events_b.len(), 7);
-        assert_eq!(head_b.seq, 7);
-        assert_eq!(outcome.ledger.lazy_replay_count_for_test(), 2);
-    }
-
-    /// Scenario 4: a corrupt single-session ledger makes ONLY that session
-    /// unavailable — boot and other sessions proceed normally; the failure
-    /// is latched (no rescan storm on repeated touches).
-    #[test]
-    fn lazy_recovery_corrupt_session_isolated() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let good = SessionKey("local:lazy-good".into());
-        let bad = SessionKey("local:lazy-bad".into());
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            for i in 0..4 {
-                ledger.append_notification(delta(&good, &format!("g-{i}")));
-            }
-            for i in 0..4 {
-                ledger.append_notification(delta(&bad, &format!("x-{i}")));
-            }
-        }
-        let bad_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&bad));
-        let outcome = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        // Poison AFTER boot indexing: the session stays indexed, but its
-        // directory is swapped for a REGULAR FILE, so `list_log_files`'s
-        // read_dir fails with NotADirectory on every platform (Unix ENOTDIR /
-        // Windows ERROR_DIRECTORY) — not the NotFound that
-        // `read_session_disk_snapshot` tolerates — and the error propagates
-        // → the index entry latches `failed`. (chmod 000 on the dir is
-        // Unix-only; a same-named DIRECTORY is silently skipped by
-        // `list_log_files`' is_file() filter and latches nothing.)
-        fs::remove_dir_all(&bad_dir).expect("remove bad dir");
-        fs::write(&bad_dir, b"not a directory").expect("file in dir's place");
-        assert_eq!(
-            outcome.sessions_recovered, 2,
-            "boot indexes both sessions; corruption must not block boot"
-        );
-        // Good session fully usable.
-        let (events_good, head_good) = outcome
-            .ledger
-            .snapshot_with_cursor(&good, None)
-            .expect("good session hydrates");
-        assert_eq!(replay_texts(&events_good), vec!["g-0", "g-1", "g-2", "g-3"]);
-        assert_eq!(head_good.seq, 4);
-        // Bad session: read fails, session stays out of memory, failure latched.
-        let (events_bad, _) = outcome
-            .ledger
-            .snapshot_with_cursor(&bad, None)
-            .expect("bad session must not error the whole hydrate path");
-        assert!(events_bad.is_empty());
-        assert!(outcome.ledger.index_failed_for_test(&bad));
-        // Repeated touches do not rescan (failure latched).
-        let _ = outcome.ledger.snapshot_with_cursor(&bad, None);
-        assert_eq!(
-            outcome.ledger.lazy_replay_count_for_test(),
-            1,
-            "only the good session replayed; the bad one never retries"
-        );
-        // Appends to the good session continue unaffected.
-        let next = outcome.ledger.append_notification(delta(&good, "g-4"));
-        assert_eq!(next.cursor.seq, 5);
-    }
-
-    // ---- Per-session snapshots (perf/ledger-snapshot, step 1b) ---------
-    // Acceptance scenarios from .octos/OUTER_LOOP_REVIEW.md §1b.
-
-    fn snapshot_config(data_dir: &Path, every: u64) -> LedgerConfig {
-        let mut config = LedgerConfig::durable(data_dir.into());
-        config.snapshot_every_events = every;
-        config
-    }
-
-    fn snapshot_file_path(data_dir: &Path, session_id: &SessionKey) -> PathBuf {
-        data_dir
-            .join("ui-protocol")
-            .join(encode_session_dir_name(session_id))
-            .join(SESSION_SNAPSHOT_FILE_NAME)
-    }
-
-    /// #8d — ring already trimmed (oldest > 1) + cold-start hydrate(None):
-    /// the snapshot shortcut MUST apply (no full replay) because
-    /// hydrate(None) is answered by the retained ring alone. And a corrupt
-    /// snapshot whose oldest entry is seq 0 MUST still degrade to a full
-    /// replay.
-    #[test]
-    fn snapshot_shortcut_applies_to_trimmed_ring_from_beginning() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:8d-trimmed".into());
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        // ring=2, snapshot_every=2 → snapshot at seq 4 covers seq 3..4
-        // (trimmed past seq 1: oldest=3 > 1).
-        let mut config = snapshot_config(temp.path(), 2);
-        config.retained_per_session = 2;
-        {
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            for i in 1..=5 {
-                ledger.append_notification(delta(&session_id, &format!("ev-{i}")));
-            }
-        }
-        let raw: Value = serde_json::from_slice(
-            &fs::read(snapshot_file_path(temp.path(), &session_id)).expect("snapshot"),
-        )
-        .expect("json");
-        assert_eq!(raw["head_seq"], 4);
-        let oldest_in_snap = raw["entries"][0]["seq"].as_u64().expect("oldest");
-        assert!(oldest_in_snap > 1, "ring must be trimmed (oldest > 1)");
-
-        // Cold-start hydrate(None): read_session_disk_snapshot with
-        // replay_after_seq=None — the shortcut must apply: the snapshot
-        // seeds the ring and the log scan skips everything ≤ snapshot
-        // head (4), replaying only the tail (seq 5). head_seq reflects
-        // snapshot+tail (5), retained ring = snapshot(3,4)+tail(5) capped
-        // to 2 → (4,5). This is the O(snapshot+tail) path, NOT a full
-        // O(all-events) replay — verified by the retained ring coming
-        // from the snapshot seed, not the full log.
-        let ledger = UiProtocolLedger::with_config(config.clone());
-        let snap = ledger
-            .read_session_disk_snapshot(&session_id, &session_dir, None, false)
-            .expect("read ok")
-            .expect("snapshot");
-        assert_eq!(snap.head_seq, 5, "snapshot head 4 + log tail 5");
-        let ring_seqs: Vec<u64> = snap.retained_entries.iter().map(|e| e.seq).collect();
-        assert_eq!(
-            ring_seqs,
-            vec![4, 5],
-            "retained ring = snapshot seed (3,4) + tail (5), capped to 2"
-        );
-
-        // seq-0 (from-beginning via the replay path) also shortcuts.
-        let ledger2 = UiProtocolLedger::with_config(config.clone());
-        let snap0 = ledger2
-            .read_session_disk_snapshot(&session_id, &session_dir, Some(0), true)
-            .expect("read ok")
-            .expect("snapshot");
-        assert_eq!(snap0.head_seq, 5, "seq-0 from-beginning also shortcuts");
-
-        // Corrupt: a snapshot whose oldest entry is seq 0 MUST degrade to
-        // a full replay (log head 5).
-        let bad = json!({
-            "version": SESSION_SNAPSHOT_VERSION,
-            "head_seq": 4,
-            "entries": [
-                {"v": 1, "seq": 0, "event": raw["entries"][0]["event"]},
-                {"v": 1, "seq": 4, "event": raw["entries"][1]["event"]},
-            ],
-        });
-        fs::write(
-            snapshot_file_path(temp.path(), &session_id),
-            serde_json::to_vec(&bad).unwrap(),
-        )
-        .expect("write corrupt snapshot");
-        let ledger3 = UiProtocolLedger::with_config(config);
-        let snap_bad = ledger3
-            .read_session_disk_snapshot(&session_id, &session_dir, None, false)
-            .expect("read ok")
-            .expect("snapshot");
-        assert_eq!(
-            snap_bad.head_seq, 5,
-            "corrupt seq-0 snapshot must degrade to full replay"
-        );
-    }
-
-    /// 8d-r1 ①/② — session/open {after:{seq:0}} on a TRIMMED snapshot
-    /// (oldest>1) with JSONL still holding seq 1: the snapshot shortcut
-    /// must NOT apply (session/open has no from_beginning exemption) →
-    /// full JSONL scan, replay from seq 1, no cursor_out_of_range.
-    /// Meanwhile session/hydrate from-beginning (read_disk_snapshot_for_
-    /// replay, seq-0 exempt) keeps the retained-window shortcut. And
-    /// replay_after_with_head(None) live-only semantics are unaffected.
-    #[test]
-    fn session_open_seq0_full_replays_but_hydrate_shortcuts() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:8d-r1".into());
-        // ring=2, snapshot at seq 4 (covers seq 3..4; JSONL holds 1..5).
-        let mut config = snapshot_config(temp.path(), 2);
-        config.retained_per_session = 2;
-        {
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            for i in 1..=5 {
-                ledger.append_notification(delta(&session_id, &format!("ev-{i}")));
-            }
-        }
-        let raw: Value = serde_json::from_slice(
-            &fs::read(snapshot_file_path(temp.path(), &session_id)).expect("snapshot"),
-        )
-        .expect("json");
-        assert!(raw["entries"][0]["seq"].as_u64().expect("oldest") > 1);
-
-        // (a) session/open replay path: replay_after {seq:0} → full JSONL
-        // scan from seq 1 (shortcut OFF), no error.
-        let ledger = UiProtocolLedger::with_config(config.clone());
-        let cursor0 = UiCursor {
-            stream: session_id.0.clone(),
-            seq: 0,
-        };
-        let replay = ledger
-            .replay_after(&session_id, Some(&cursor0))
-            .expect("session/open seq-0 must not be cursor_out_of_range");
-        let seqs: Vec<u64> = replay.iter().map(|e| e.cursor.seq).collect();
-        assert_eq!(
-            seqs,
-            vec![1, 2, 3, 4, 5],
-            "session/open seq-0 must full-replay from seq 1"
-        );
-
-        // (b) hydrate from-beginning (read_disk_snapshot_for_replay) keeps
-        // the retained-window shortcut: same data dir, snapshot seeds the
-        // ring and the log scan skips ≤ snapshot head (only the tail 5 is
-        // replayed from disk).
-        let ledger2 = UiProtocolLedger::with_config(config.clone());
-        let (events, head) = ledger2
-            .snapshot_with_cursor(&session_id, None)
-            .expect("hydrate from-beginning");
-        assert_eq!(head.seq, 5);
-        // The hydrate projection comes from the snapshot-seeded ring + tail.
-        let hseqs: Vec<u64> = events.iter().map(|e| e.cursor.seq).collect();
-        assert_eq!(
-            hseqs,
-            vec![4, 5],
-            "hydrate keeps the retained window (snapshot seed 3,4 + tail 5, capped to 2)"
-        );
-
-        // (c) replay_after_with_head(None) live-only: unaffected — on an
-        // already-hydrated session it returns an empty replay paired with
-        // the current head (no full scan, no replayed history).
-        let (live_events, live_head) = ledger2
-            .replay_after_with_head(&session_id, None)
-            .expect("live-only after None");
-        assert!(live_events.is_empty(), "after=None is live-only, no replay");
-        assert_eq!(live_head, 5);
-    }
-
-    /// ymote P1 regression (PR #2114 review): ring=2, snapshot at seq 4 —
-    /// replay after seq 1 MUST return seq 2..5. The snapshot shortcut
-    /// must NOT skip the pre-snapshot range (the retained JSONL still
-    /// holds it), and oldest_seq must come from the full log so the
-    /// cursor is not falsely reported out_of_range. Note the pre-existing
-    /// equivalence test could not catch this hole because it ran with
-    /// snapshot_every_events=0 on the reference path (which disables
-    /// snapshot WRITES but not the snapshot READ being tested here).
-    #[test]
-    fn snapshot_shortcut_replays_pre_snapshot_range() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:ymote-p1".into());
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        // ring=2 (retained_per_session=2), snapshot_every=4 → snapshot at seq 4.
-        let mut config = snapshot_config(temp.path(), 4);
-        config.retained_per_session = 2;
-        {
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            for i in 1..=5 {
-                ledger.append_notification(delta(&session_id, &format!("ev-{i}")));
-            }
-        }
-        // Snapshot file exists with head 4, ring covers only seq 3..4
-        // (retained 2); the JSONL log still holds seq 1..5.
-        let raw: Value = serde_json::from_slice(
-            &fs::read(snapshot_file_path(temp.path(), &session_id)).expect("snapshot"),
-        )
-        .expect("snapshot json");
-        assert_eq!(raw["head_seq"], 4, "snapshot at seq 4");
-
-        // Replay after seq 1 → must return seq 2,3,4,5 (NOT 5 only, NOT
-        // cursor_out_of_range). Drive read_session_disk_snapshot directly
-        // with replay_after_seq = Some(1).
-        let ledger = UiProtocolLedger::with_config(config);
-        let snap = ledger
-            .read_session_disk_snapshot(&session_id, &session_dir, Some(1), false)
-            .expect("read ok")
-            .expect("snapshot exists");
-        let seqs: Vec<u64> = snap.replay_entries.iter().map(|e| e.cursor.seq).collect();
-        assert_eq!(
-            seqs,
-            vec![2, 3, 4, 5],
-            "pre-snapshot range must be replayed from the retained log"
-        );
-        // oldest_seq from the FULL log (1), not the snapshot ring (3), so
-        // a cursor at seq 1 is not falsely out_of_range.
-        assert_eq!(snap.oldest_seq, Some(1));
-        assert_eq!(snap.head_seq, 5);
-    }
-
-    /// Scenario 1 (equivalence): snapshot+tail recovery must produce a
-    /// projection field-for-field identical to a full replay of the same
-    /// ledger — and the snapshot file must exist with the right head.
-    #[test]
-    fn snapshot_plus_tail_equivalent_to_full_replay() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:snap-equiv".into());
-        {
-            let ledger = UiProtocolLedger::with_config(snapshot_config(temp.path(), 4));
-            for i in 1..=11 {
-                ledger.append_notification(delta(&session_id, &format!("ev-{i}")));
-            }
-        }
-        let snap_path = snapshot_file_path(temp.path(), &session_id);
-        assert!(snap_path.exists(), "snapshot must be written at seq 4 & 8");
-        let raw: Value =
-            serde_json::from_slice(&fs::read(&snap_path).expect("read snapshot")).unwrap();
-        assert_eq!(raw["version"], SESSION_SNAPSHOT_VERSION as u64);
-        assert_eq!(raw["head_seq"], 8, "latest snapshot head after 11 events");
-
-        // Snapshot+tail path (lazy recover then hydrate).
-        let outcome = UiProtocolLedger::recover(snapshot_config(temp.path(), 4));
-        let (snap_events, snap_head) = outcome
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("snapshot+tail hydrate");
-        // Full-replay reference: snapshotting disabled.
-        let mut full_config = snapshot_config(temp.path(), 4);
-        full_config.snapshot_every_events = 0;
-        let reference = UiProtocolLedger::recover(full_config);
-        let (full_events, full_head) = reference
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("full replay hydrate");
-
-        assert_eq!(snap_head, full_head);
-        let snap_dbg: Vec<String> = snap_events.iter().map(|e| format!("{e:?}")).collect();
-        let full_dbg: Vec<String> = full_events.iter().map(|e| format!("{e:?}")).collect();
-        assert_eq!(
-            snap_dbg, full_dbg,
-            "snapshot+tail projection must equal full-replay projection"
-        );
-        assert_eq!(replay_texts(&snap_events).len(), 11);
-        // Next append continues the seq space correctly.
-        let next = outcome
-            .ledger
-            .append_notification(delta(&session_id, "ev-12"));
-        assert_eq!(next.cursor.seq, 12);
-    }
-
-    /// Scenario 2 (fault tolerance): a corrupt snapshot must NOT lose data
-    /// — recovery logs a warning and falls back to a full replay.
-    #[test]
-    fn corrupt_snapshot_falls_back_to_full_replay() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:snap-corrupt".into());
-        {
-            let ledger = UiProtocolLedger::with_config(snapshot_config(temp.path(), 2));
-            for i in 1..=6 {
-                ledger.append_notification(delta(&session_id, &format!("ev-{i}")));
-            }
-        }
-        let snap_path = snapshot_file_path(temp.path(), &session_id);
-        assert!(snap_path.exists());
-        fs::write(&snap_path, b"{ not json !!").expect("corrupt snapshot");
-
-        let outcome = UiProtocolLedger::recover(snapshot_config(temp.path(), 2));
-        let (events, head) = outcome
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("corrupt snapshot must not break recovery");
-        assert_eq!(head.seq, 6);
-        assert_eq!(
-            replay_texts(&events),
-            vec!["ev-1", "ev-2", "ev-3", "ev-4", "ev-5", "ev-6"],
-            "full replay must recover everything despite corrupt snapshot"
-        );
-
-        // Unknown-version snapshot also falls back.
-        fs::write(
-            &snap_path,
-            serde_json::to_vec(&json!({
-                "version": 999,
-                "head_seq": 6,
-                "entries": [],
-            }))
-            .unwrap(),
-        )
-        .expect("write unknown-version snapshot");
-        let outcome2 = UiProtocolLedger::recover(snapshot_config(temp.path(), 2));
-        let (events2, head2) = outcome2
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("unknown-version snapshot must fall back");
-        assert_eq!(head2.seq, 6);
-        assert_eq!(replay_texts(&events2).len(), 6);
-    }
-
-    /// Scenario 3 (zero migration): a pre-1b ledger with NO snapshot file
-    /// reads exactly as before.
-    #[test]
-    fn ledger_without_snapshot_reads_unchanged() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:snap-none".into());
-        {
-            let mut config = snapshot_config(temp.path(), 4);
-            config.snapshot_every_events = 0; // simulate a pre-1b writer
-            let ledger = UiProtocolLedger::with_config(config);
-            for i in 1..=7 {
-                ledger.append_notification(delta(&session_id, &format!("old-{i}")));
-            }
-        }
-        assert!(
-            !snapshot_file_path(temp.path(), &session_id).exists(),
-            "pre-1b ledger has no snapshot file"
-        );
-        let outcome = UiProtocolLedger::recover(snapshot_config(temp.path(), 4));
-        let (events, head) = outcome
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("legacy ledger must replay fully");
-        assert_eq!(head.seq, 7);
-        assert_eq!(replay_texts(&events).len(), 7);
-        // And once the new writer touches it, snapshots start appearing.
-        for i in 8..=12 {
-            outcome
-                .ledger
-                .append_notification(delta(&session_id, &format!("new-{i}")));
-        }
-        assert!(
-            snapshot_file_path(temp.path(), &session_id).exists(),
-            "snapshot appears at the next cadence boundary (seq 8/12)"
-        );
-    }
-
-    /// Outer-review 1b fix: an existing (pre-1b) ledger with NO snapshot
-    /// must earn a bootstrap snapshot on its first touch (the full-replay
-    /// path), so the SECOND recovery runs snapshot+tail — the operator's
-    /// 45MB main session never waits for the append cadence.
-    #[test]
-    fn existing_ledger_bootstraps_snapshot_on_first_touch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:snap-bootstrap".into());
-        {
-            let mut config = snapshot_config(temp.path(), 4096);
-            config.snapshot_every_events = 0; // pre-1b writer: no snapshots
-            let ledger = UiProtocolLedger::with_config(config);
-            for i in 1..=10 {
-                ledger.append_notification(delta(&session_id, &format!("old-{i}")));
-            }
-        }
-        let snap_path = snapshot_file_path(temp.path(), &session_id);
-        assert!(!snap_path.exists(), "pre-1b ledger has no snapshot");
-
-        // First touch under the 1b writer: full replay happens AND the
-        // bootstrap snapshot is written immediately.
-        let outcome = UiProtocolLedger::recover(snapshot_config(temp.path(), 4096));
-        let (events, head) = outcome
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("first touch hydrates");
-        assert_eq!(head.seq, 10);
-        assert_eq!(replay_texts(&events).len(), 10);
-        assert!(
-            snap_path.exists(),
-            "full replay must bootstrap-write snapshot.json on first touch"
-        );
-        let raw: Value =
-            serde_json::from_slice(&fs::read(&snap_path).expect("read snapshot")).unwrap();
-        assert_eq!(raw["version"], SESSION_SNAPSHOT_VERSION as u64);
-        assert_eq!(raw["head_seq"], 10);
-
-        // Second recovery: projection still equivalent (snapshot+tail
-        // path — the bootstrap snapshot is used, logs only contribute
-        // the empty tail).
-        drop(outcome);
-        let outcome2 = UiProtocolLedger::recover(snapshot_config(temp.path(), 4096));
-        let (events2, head2) = outcome2
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("second recovery hydrates from snapshot+tail");
-        assert_eq!(head2.seq, 10);
-        let dbg1: Vec<String> = events.iter().map(|e| format!("{e:?}")).collect();
-        let dbg2: Vec<String> = events2.iter().map(|e| format!("{e:?}")).collect();
-        assert_eq!(
-            dbg1, dbg2,
-            "snapshot+tail projection must match full replay"
-        );
-    }
-
-    #[test]
-    fn session_dir_name_round_trip() {
-        let key = SessionKey("local:test:abc/def".into());
-        let encoded = encode_session_dir_name(&key);
-        let decoded = decode_session_dir_name(&encoded).expect("decode");
-        assert_eq!(decoded, key);
-    }
-
-    fn long_phone_session() -> SessionKey {
-        // Same 130-byte shape as a contained app's event context, with fictional tags.
-        SessionKey(format!(
-            "_main:api:octosense#peerctx-org-octosense-samples-inbox-{:016x}.{:08x}-p1-events-gmail-{:032x}",
-            1, 2, 3
-        ))
-    }
-
-    #[test]
-    fn long_session_storage_survives_append_hydrate_and_cold_recovery() {
-        let temp = tempfile::tempdir().unwrap();
-        let key = long_phone_session();
-        assert_eq!(key.0.len(), 130);
-        let config = snapshot_config(temp.path(), 2);
-        {
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            ledger.append_notification(delta(&key, "one"));
-            ledger.append_notification(delta(&key, "two"));
-            ledger.append_notification(delta(&key, "three"));
-            assert!(encode_session_dir_name(&key).len() <= 255);
-            assert!(session_log_payload(temp.path(), &key).contains("three"));
-        }
-        let restored = UiProtocolLedger::recover(config.clone());
-        assert_eq!(restored.sessions_recovered, 1);
-        let (events, head) = restored.ledger.snapshot_with_cursor(&key, None).unwrap();
-        assert_eq!(head.stream, key.0);
-        assert_eq!(head.seq, 3);
-        assert_eq!(replay_texts(&events), vec!["one", "two", "three"]);
-        let next = restored.ledger.append_notification(delta(&key, "four"));
-        assert_eq!(next.cursor.seq, 4);
-        drop(restored);
-        let restored = UiProtocolLedger::recover(config);
-        let (events, head) = restored.ledger.snapshot_with_cursor(&key, None).unwrap();
-        assert_eq!(head.seq, 4);
-        assert_eq!(replay_texts(&events), vec!["one", "two", "three", "four"]);
-    }
-
-    #[test]
-    fn long_session_storage_keeps_unicode_account_and_project_identities_separate() {
-        let temp = tempfile::tempdir().unwrap();
-        let keys = [
-            SessionKey("x".repeat(127)), // legacy 254-byte component
-            SessionKey("x".repeat(128)),
-            SessionKey(format!("{}-account-a", "x".repeat(4096))),
-            SessionKey(format!("{}-account-b", "x".repeat(4096))),
-            SessionKey("日历🗓".repeat(100)),
-            SessionKey(format!("{}\0~cwd-aaaa111122223333", long_phone_session().0)),
-            SessionKey(format!("{}\0~cwd-bbbb444455556666", long_phone_session().0)),
-        ];
-        let config = snapshot_config(temp.path(), 1);
-        {
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            for (index, key) in keys.iter().enumerate() {
-                ledger.append_notification(delta(key, &format!("own-{index}")));
-                let name = encode_session_dir_name(key);
-                assert!(name.len() <= 254);
-                assert_eq!(
-                    decode_session_directory(&temp.path().join("ui-protocol").join(&name), &name),
-                    Some(key.clone())
-                );
-            }
-        }
-        let outcome = UiProtocolLedger::recover(config);
-        assert_eq!(outcome.sessions_recovered, keys.len());
-        for (index, key) in keys.iter().enumerate() {
-            let (events, head) = outcome.ledger.snapshot_with_cursor(key, None).unwrap();
-            assert_eq!(head.seq, 1);
-            assert_eq!(replay_texts(&events), vec![format!("own-{index}")]);
-        }
-    }
-
-    #[test]
-    fn long_session_storage_invalid_identity_never_recovers_or_overwrites_data() {
-        for malformed in [
-            None,
-            Some("not json".to_owned()),
-            Some(json!({"version":2,"session_id":long_phone_session().0}).to_string()),
-            Some(
-                json!({"version":1,"session_id":format!("{}-other",long_phone_session().0)})
-                    .to_string(),
-            ),
-            Some(json!({"version":1,"session_id":long_phone_session().0,"extra":true}).to_string()),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let key = long_phone_session();
-            let config = snapshot_config(temp.path(), 1);
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            ledger.append_notification(delta(&key, "original"));
-            let name = encode_session_dir_name(&key);
-            let dir = temp.path().join("ui-protocol").join(&name);
-            let before = session_log_payload(temp.path(), &key);
-            let metadata = dir.join(SESSION_IDENTITY_FILE);
-            match malformed.as_ref() {
-                Some(value) => fs::write(&metadata, value).unwrap(),
-                None => fs::remove_file(&metadata).unwrap(),
-            }
-            assert!(decode_session_directory(&dir, &name).is_none());
-            assert!(ensure_session_directory(&dir, &key).is_err());
-            assert_eq!(
-                ledger
-                    .read_session_disk_snapshot(&key, &dir, None, false)
-                    .err()
-                    .expect("existing unidentified data must fail closed")
-                    .kind(),
-                std::io::ErrorKind::InvalidData
-            );
-            // A live writer must also recheck the identity rather than trusting
-            // an already-open session after metadata removal/replacement.
-            ledger.append_notification(delta(&key, "must-not-persist"));
-            assert_eq!(session_log_payload(temp.path(), &key), before);
-            drop(ledger);
-            let outcome = UiProtocolLedger::recover(config);
-            assert_eq!(outcome.sessions_recovered, 0);
-            let (events, _) = outcome.ledger.snapshot_with_cursor(&key, None).unwrap();
-            assert!(events.is_empty());
-            match malformed {
-                Some(value) => assert_eq!(fs::read_to_string(metadata).unwrap(), value),
-                None => assert!(!metadata.exists()),
-            }
-        }
-    }
-
-    #[test]
-    fn long_session_storage_preserves_legacy_short_hex_and_empty_create_recovery() {
-        let temp = tempfile::tempdir().unwrap();
-        let short = SessionKey("local:test:abc/def".into());
-        let expected: String = short.0.bytes().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(encode_session_dir_name(&short), expected);
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        ledger.append_notification(delta(&short, "legacy"));
-        assert!(
-            !temp
-                .path()
-                .join("ui-protocol")
-                .join(expected)
-                .join(SESSION_IDENTITY_FILE)
-                .exists()
-        );
-        let long = long_phone_session();
-        let dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&long));
-        fs::create_dir_all(&dir).unwrap();
-        ensure_session_directory(&dir, &long).unwrap();
-        assert_eq!(read_directory_identity(&dir).unwrap(), long);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(dir.join(SESSION_IDENTITY_FILE))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
-    }
-
-    #[test]
-    fn long_session_storage_concurrent_first_creation_keeps_one_exact_identity() {
-        let temp = tempfile::tempdir().unwrap();
-        let key = long_phone_session();
-        let dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&key));
-        let barrier = Arc::new(std::sync::Barrier::new(12));
-        let joins: Vec<_> = (0..12)
-            .map(|_| {
-                let key = key.clone();
-                let dir = dir.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    ensure_session_directory(&dir, &key)
-                })
-            })
-            .collect();
-        for join in joins {
-            join.join().unwrap().unwrap();
-        }
-        assert_eq!(read_directory_identity(&dir).unwrap(), key);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        let config = LedgerConfig::durable(temp.path().into());
-        {
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            ledger.append_notification(delta(&key, "after-concurrent-create"));
-        }
-        let outcome = UiProtocolLedger::recover(config);
-        assert_eq!(outcome.sessions_recovered, 1);
-        let (events, head) = outcome.ledger.snapshot_with_cursor(&key, None).unwrap();
-        assert_eq!(head.seq, 1);
-        assert_eq!(replay_texts(&events), vec!["after-concurrent-create"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn long_session_storage_rejects_symlinked_identity_and_directory() {
-        use std::os::unix::fs::symlink;
-        let temp = tempfile::tempdir().unwrap();
-        let key = long_phone_session();
-        let dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&key));
-        ensure_session_directory(&dir, &key).unwrap();
-        let external = temp.path().join("outside.json");
-        fs::rename(dir.join(SESSION_IDENTITY_FILE), &external).unwrap();
-        symlink(&external, dir.join(SESSION_IDENTITY_FILE)).unwrap();
-        assert!(ensure_session_directory(&dir, &key).is_err());
-        assert!(validate_session_directory(&dir, &key).is_err());
-        fs::remove_file(dir.join(SESSION_IDENTITY_FILE)).unwrap();
-        fs::rename(&external, dir.join(SESSION_IDENTITY_FILE)).unwrap();
-        let other = SessionKey(format!("{}-other", key.0));
-        let other_name = encode_session_dir_name(&other);
-        let alias = temp.path().join("ui-protocol").join(&other_name);
-        symlink(&dir, &alias).unwrap();
-        assert!(ensure_session_directory(&alias, &other).is_err());
-        assert!(decode_session_directory(&alias, &other_name).is_none());
-    }
-
-    #[test]
-    fn metrics_counters_track_active_dropped_evicted() {
-        let mut config = LedgerConfig::ephemeral(2);
-        config.active_session_cap = 2;
-        let ledger = UiProtocolLedger::with_config(config);
-        let s1 = SessionKey("local:m1".into());
-        let s2 = SessionKey("local:m2".into());
-        let s3 = SessionKey("local:m3".into());
-        ledger.append_notification(delta(&s1, "a"));
-        ledger.append_notification(delta(&s1, "b"));
-        ledger.append_notification(delta(&s1, "c")); // drops 1
-        ledger.append_notification(delta(&s2, "a"));
-        ledger.append_notification(delta(&s3, "a")); // evicts s1 (LRU)
-        let m = ledger.metrics();
-        assert_eq!(m.sessions_active, 2);
-        assert_eq!(m.events_dropped, 1);
-        assert_eq!(m.sessions_evicted, 1);
-        assert!(m.bytes_in_memory > 0);
-    }
-
-    /// Manual soak harness — gated behind `OCTOS_LEDGER_SOAK=1` and
-    /// `--ignored` so it doesn't run in CI by default. Spam 10K events
-    /// across 10 sessions, restart from disk, verify recovery within
-    /// bounds. Reports peak memory + disk usage to stdout.
-    #[test]
-    #[ignore = "manual soak; enable with OCTOS_LEDGER_SOAK=1 and --nocapture"]
-    fn ledger_soak_10k_events_10_sessions() {
-        if std::env::var("OCTOS_LEDGER_SOAK").as_deref() != Ok("1") {
-            return;
-        }
-        let temp = tempfile::tempdir().expect("tempdir");
-        let sessions: Vec<SessionKey> = (0..10)
-            .map(|i| SessionKey(format!("local:soak{i}")))
-            .collect();
-        let start = std::time::Instant::now();
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            for i in 0..10_000 {
-                let session = &sessions[i % sessions.len()];
-                ledger.append_notification(delta(session, &format!("soak-{i}")));
-            }
-            let m = ledger.metrics();
-            eprintln!(
-                "[soak] write phase: {:?} | active={} dropped={} mem_bytes={} disk_bytes={}",
-                start.elapsed(),
-                m.sessions_active,
-                m.events_dropped,
-                m.bytes_in_memory,
-                m.bytes_on_disk
-            );
-        }
-        let recover_start = std::time::Instant::now();
-        let outcome = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        eprintln!(
-            "[soak] recovery: {:?} | sessions={} events={}",
-            recover_start.elapsed(),
-            outcome.sessions_recovered,
-            outcome.events_recovered
-        );
-        assert_eq!(outcome.sessions_recovered, sessions.len());
-    }
-
-    #[test]
-    fn recovery_skips_legacy_message_persisted_row_and_preserves_cursor_space() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:legacy-persisted".into());
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        fs::create_dir_all(&session_dir).expect("session dir");
-
-        // Authentic pre-Stage-5 ledger shape. The v2-only reader recognizes
-        // the removed discriminator, skips its payload deliberately, and
-        // retains its cursor position so a new append cannot reuse seq 7.
-        let legacy = json!({
-            "v": LEDGER_DISK_VERSION,
-            "seq": 7,
-            "event": {
-                "record_kind": "notification",
-                "kind": "message_persisted",
-                "session_id": session_id.0,
-                "topic": null,
-                "turn_id": null,
-                "thread_id": "thread-legacy",
-                "seq": 3,
-                "role": "assistant",
-                "message_id": "local:legacy-persisted:3:1",
-                "client_message_id": null,
-                "source": "assistant",
-                "media": [],
-                "cursor": { "stream": session_id.0.clone(), "seq": 7 },
-                "persisted_at": "2026-01-01T00:00:00Z",
-                "content": null
-            }
-        });
-        fs::write(
-            session_dir.join(new_log_file_name()),
-            format!(
-                "{}\n",
-                serde_json::to_string(&legacy).expect("serialize legacy row")
-            ),
-        )
-        .expect("write legacy log");
-
-        let recovered = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        let (replay, cursor) = recovered
-            .ledger
-            .snapshot_with_cursor(&session_id, None)
-            .expect("legacy replay must not crash");
-        assert!(replay.is_empty(), "removed payload must never be re-routed");
-        assert_eq!(cursor.seq, 7, "skipped row still reserves its cursor");
-
-        let next = recovered
-            .ledger
-            .append_notification(delta(&session_id, "v2-next"));
-        assert_eq!(
-            next.cursor.seq, 8,
-            "new row must continue after skipped legacy row"
-        );
-    }
-
-    // ---------- live publish-subscribe (issue #760) ----------
-
-    #[tokio::test]
-    async fn subscribe_delivers_v2_assistant_persisted_to_live_receiver() {
-        let ledger = UiProtocolLedger::new(8);
-        let session_id = SessionKey("local:live".into());
-        let mut rx = ledger.subscribe(&session_id);
-
-        let appended = ledger
-            .emit_envelope_v2(
-                &session_id,
-                "thread-live".into(),
-                PayloadV2::AssistantPersisted {
-                    text: "assistant".into(),
-                    assistant_segment_id: "thread-live:assistant:1".into(),
-                    meta: octos_core::ui_protocol::MessageMeta {
-                        message_id: "msg-1".into(),
-                        persisted_at: chrono::Utc::now(),
-                        media: vec![],
-                    },
-                },
-                None,
-            )
-            .expect("v2 envelope emitted");
-
-        let received = tokio::time::timeout(StdDuration::from_secs(1), rx.recv())
-            .await
-            .expect("live event arrived")
-            .expect("receiver still open");
-
-        assert_eq!(received.cursor, appended.cursor);
-        assert!(matches!(
-            received.event,
-            UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn subscribe_fans_out_to_multiple_receivers() {
-        let ledger = UiProtocolLedger::new(8);
-        let session_id = SessionKey("local:fanout".into());
-        let mut rx_one = ledger.subscribe(&session_id);
-        let mut rx_two = ledger.subscribe(&session_id);
-
-        let appended = ledger.append_notification(delta(&session_id, "fanout"));
-
-        let one = tokio::time::timeout(StdDuration::from_secs(1), rx_one.recv())
-            .await
-            .expect("rx_one timeout")
-            .expect("rx_one open");
-        let two = tokio::time::timeout(StdDuration::from_secs(1), rx_two.recv())
-            .await
-            .expect("rx_two timeout")
-            .expect("rx_two open");
-
-        assert_eq!(one.cursor, appended.cursor);
-        assert_eq!(two.cursor, appended.cursor);
-    }
-
-    #[tokio::test]
-    async fn subscribe_continues_after_one_receiver_drops() {
-        let ledger = UiProtocolLedger::new(8);
-        let session_id = SessionKey("local:drop-one".into());
-        let rx_one = ledger.subscribe(&session_id);
-        let mut rx_two = ledger.subscribe(&session_id);
-        drop(rx_one);
-
-        let appended = ledger.append_notification(delta(&session_id, "after-drop"));
-
-        let received = tokio::time::timeout(StdDuration::from_secs(1), rx_two.recv())
-            .await
-            .expect("rx_two timeout")
-            .expect("rx_two still open after sibling dropped");
-
-        assert_eq!(received.cursor, appended.cursor);
-    }
-
-    #[tokio::test]
-    async fn subscribe_does_not_replay_past_events() {
-        let ledger = UiProtocolLedger::new(8);
-        let session_id = SessionKey("local:no-replay".into());
-        ledger.append_notification(delta(&session_id, "before"));
-
-        let mut rx = ledger.subscribe(&session_id);
-
-        // Nothing should be queued — broadcast is live-only fan-out.
-        let try_recv = rx.try_recv();
-        assert!(
-            matches!(try_recv, Err(broadcast::error::TryRecvError::Empty)),
-            "broadcast must not deliver past events; got {try_recv:?}"
-        );
-
-        // Once a new event lands, the receiver does see it.
-        let after = ledger.append_notification(delta(&session_id, "after"));
-        let live = tokio::time::timeout(StdDuration::from_secs(1), rx.recv())
-            .await
-            .expect("recv timeout")
-            .expect("recv open");
-        assert_eq!(live.cursor, after.cursor);
-    }
-
-    #[tokio::test]
-    async fn append_without_subscribers_is_durable_no_op_for_broadcast() {
-        // No subscribe call — append must still succeed and persist.
-        let ledger = UiProtocolLedger::new(8);
-        let session_id = SessionKey("local:no-sub".into());
-        let appended = ledger.append_notification(delta(&session_id, "alone"));
-        assert_eq!(appended.cursor.seq, 1);
-
-        // Subscriber arriving after the fact only sees future events,
-        // and `replay_after` covers the durable history.
-        let mut rx = ledger.subscribe(&session_id);
-        let after = ledger.append_notification(delta(&session_id, "alone-2"));
-        let live = tokio::time::timeout(StdDuration::from_secs(1), rx.recv())
-            .await
-            .expect("recv timeout")
-            .expect("recv open");
-        assert_eq!(live.cursor, after.cursor);
-    }
-
-    #[test]
-    fn prune_idle_subscribers_drops_orphaned_senders() {
-        let ledger = UiProtocolLedger::new(8);
-        let session_id = SessionKey("local:prune".into());
-        let rx = ledger.subscribe(&session_id);
-        // Sanity: prune is a no-op while a receiver is alive.
-        assert_eq!(ledger.prune_idle_subscribers(), 0);
-        drop(rx);
-        // After all receivers drop, the orphaned sender is removed.
-        assert_eq!(ledger.prune_idle_subscribers(), 1);
-    }
-
-    // ======================================================================
-    // UPCR-2026-014 M9-γ ThreadSeqAllocator + hard-barrier invariants.
-    // ======================================================================
-
-    fn envelope_seq(ledgered: &LedgeredUiProtocolEvent) -> u64 {
-        match &ledgered.event {
-            UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(ev)) => ev.envelope.seq,
-            other => panic!("expected envelope ledger event, got {other:?}"),
-        }
-    }
-
-    fn envelope_payload(ledgered: &LedgeredUiProtocolEvent) -> PayloadV2 {
-        match &ledgered.event {
-            UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(ev)) => {
-                ev.envelope.payload.clone()
-            }
-            other => panic!("expected envelope ledger event, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn thread_seq_allocator_issues_monotonic_seq_within_thread() {
-        let ledger = UiProtocolLedger::new(32);
-        let session_id = SessionKey("local:thread-seq".into());
-        let thread_id = "thread-A".to_owned();
-
-        let a = ledger
-            .emit_envelope_v2(
-                &session_id,
-                thread_id.clone(),
-                PayloadV2::AssistantDelta {
-                    text: "a".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .expect("first emit");
-        let b = ledger
-            .emit_envelope_v2(
-                &session_id,
-                thread_id.clone(),
-                PayloadV2::AssistantDelta {
-                    text: "b".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .expect("second emit");
-        let c = ledger
-            .emit_envelope_v2(
-                &session_id,
-                thread_id.clone(),
-                PayloadV2::AssistantDelta {
-                    text: "c".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .expect("third emit");
-
-        assert_eq!(envelope_seq(&a), 1);
-        assert_eq!(envelope_seq(&b), 2);
-        assert_eq!(envelope_seq(&c), 3);
-    }
-
-    #[test]
-    fn thread_seq_allocator_is_independent_across_threads() {
-        let ledger = UiProtocolLedger::new(32);
-        let session_id = SessionKey("local:multi-thread".into());
-
-        let a1 = ledger
-            .emit_envelope_v2(
-                &session_id,
-                "thread-A".into(),
-                PayloadV2::AssistantDelta {
-                    text: "a1".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .unwrap();
-        let b1 = ledger
-            .emit_envelope_v2(
-                &session_id,
-                "thread-B".into(),
-                PayloadV2::AssistantDelta {
-                    text: "b1".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .unwrap();
-        let a2 = ledger
-            .emit_envelope_v2(
-                &session_id,
-                "thread-A".into(),
-                PayloadV2::AssistantDelta {
-                    text: "a2".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .unwrap();
-        let b2 = ledger
-            .emit_envelope_v2(
-                &session_id,
-                "thread-B".into(),
-                PayloadV2::AssistantDelta {
-                    text: "b2".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .unwrap();
-
-        assert_eq!(envelope_seq(&a1), 1);
-        assert_eq!(envelope_seq(&a2), 2);
-        assert_eq!(envelope_seq(&b1), 1);
-        assert_eq!(envelope_seq(&b2), 2);
-    }
-
-    #[test]
-    fn hard_barrier_drops_post_completion_envelopes() {
-        let ledger = UiProtocolLedger::new(32);
-        let session_id = SessionKey("local:barrier".into());
-        let thread_id = "thread-X".to_owned();
-
-        let _ = ledger
-            .emit_envelope_v2(
-                &session_id,
-                thread_id.clone(),
-                PayloadV2::AssistantDelta {
-                    text: "hi".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .expect("pre-completion emit");
-        let completed = ledger
-            .emit_envelope_v2(
-                &session_id,
-                thread_id.clone(),
-                PayloadV2::TurnTerminal {
-                    outcome: octos_core::ui_protocol::TurnTerminalOutcome::Completed,
-                    error: None,
-                    token_usage: Some(octos_core::ui_protocol::EnvelopeTokenUsage::default()),
-                },
-                None,
-            )
-            .expect("turn_completed emit");
-        assert!(matches!(
-            envelope_payload(&completed),
-            PayloadV2::TurnTerminal { .. }
-        ));
-
-        // Post-completion: ANY further envelope on this thread is dropped.
-        let dropped = ledger.emit_envelope_v2(
-            &session_id,
-            thread_id.clone(),
-            PayloadV2::AssistantDelta {
-                text: "should be dropped".into(),
-                assistant_segment_id: String::new(),
-            },
-            None,
-        );
-        assert!(dropped.is_none(), "post-completion emit must be dropped");
-
-        // A second TurnCompleted is also dropped.
-        let dup = ledger.emit_envelope_v2(
-            &session_id,
-            thread_id,
-            PayloadV2::TurnTerminal {
-                outcome: octos_core::ui_protocol::TurnTerminalOutcome::Completed,
-                error: None,
-                token_usage: Some(octos_core::ui_protocol::EnvelopeTokenUsage::default()),
-            },
-            None,
-        );
-        assert!(
-            dup.is_none(),
-            "duplicate TurnCompleted on the same thread must be dropped"
-        );
-    }
-
-    #[test]
-    fn thread_seq_allocator_recovers_from_in_memory_ledger() {
-        // Daemon restart simulation: pre-fill the ring with envelopes
-        // bearing explicit seqs (as if recovered from disk via `recover`),
-        // then call `emit_envelope` on a fresh allocator — it MUST
-        // continue from max(seq) + 1, not reset to 1.
-        let ledger = UiProtocolLedger::new(32);
-        let session_id = SessionKey("local:restart".into());
-        let thread_id = "thread-R".to_owned();
-
-        // Pre-seed: bypass `emit_envelope` and append raw envelopes so the
-        // `thread_seq` map is NOT populated (simulating the post-restart
-        // state where the ring is hydrated from disk but the per-thread
-        // allocator hasn't observed an emit yet).
-        for seq in [1u64, 2, 3, 4] {
-            let envelope = EnvelopeV2 {
-                thread_id: thread_id.clone(),
-                seq,
-                cursor: None,
-                turn_id: thread_id.clone(),
-                client_message_id: None,
-                payload: PayloadV2::AssistantDelta {
-                    text: format!("delta-{seq}"),
-                    assistant_segment_id: String::new(),
-                },
-            };
-            let notif = UiNotification::EnvelopeV2(EnvelopeV2Notification {
-                session_id: session_id.clone(),
-                topic: None,
-                envelope,
-            });
-            let _ = ledger.append_notification(notif);
-        }
-        // Confirm the ring carries 4 envelopes (replay from seq=0).
-        let baseline = UiCursor {
-            stream: session_id.0.clone(),
-            seq: 0,
-        };
-        let replay = ledger.replay_after(&session_id, Some(&baseline)).unwrap();
-        assert_eq!(replay.len(), 4);
-
-        // Now emit_envelope: the allocator must resume from seq=5.
-        let recovered = ledger
-            .emit_envelope_v2(
-                &session_id,
-                thread_id,
-                PayloadV2::AssistantDelta {
-                    text: "post-recovery".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .expect("emit after recovery");
-        assert_eq!(
-            envelope_seq(&recovered),
-            5,
-            "ThreadSeqAllocator must continue from max(seq) + 1 after restart"
-        );
-    }
-
-    // ────────────────────────────────────────────────────────────────────
-    // Codex #1336 round-2 BLOCKER 2: atomic seq allocation + append
-    // ────────────────────────────────────────────────────────────────────
-
-    /// 100 concurrent emits on the same `(session, thread)` produce a
-    /// contiguous `seq` range `1..=100` and contiguous ledger-cursor
-    /// `seq` values, with the ring entries in EXACTLY the same order
-    /// as the allocated envelope `seq` values.
-    ///
-    /// Pre-fix: `allocate_envelope_seq` and `append` each took the
-    /// mutex independently, so two threads could interleave `(seq=1
-    /// allocate, seq=2 allocate, seq=2 append, seq=1 append)` and end
-    /// up with the ring entries in `seq=2, seq=1` order. A
-    /// `TurnCompleted(seq=2)` published before delta `seq=1` would
-    /// then cause the bridge to drop the delta as post-completion.
-    ///
-    /// Post-fix: allocation + ring push run under a SINGLE critical
-    /// section, so no other emit can interleave its append between
-    /// our allocate and our push.
-    #[test]
-    fn envelope_seq_allocation_and_append_are_atomic_under_concurrency() {
-        use std::sync::Arc;
-        use std::thread;
-        let ledger = Arc::new(UiProtocolLedger::new(256));
-        let session_id = SessionKey("local:atomic".into());
-        let thread_id = "thread-atomic".to_owned();
-        const N: usize = 100;
-
-        // Subscribe BEFORE emits start so the broadcast captures the
-        // delivery order — if seq allocation and append were not
-        // atomic, the broadcast send order could deviate from the
-        // allocation order.
-        let mut subscriber = ledger.subscribe(&session_id);
-
-        let mut handles = Vec::with_capacity(N);
-        for i in 0..N {
-            let ledger = ledger.clone();
-            let session_id = session_id.clone();
-            let thread_id = thread_id.clone();
-            handles.push(thread::spawn(move || {
-                ledger
-                    .emit_envelope_v2(
-                        &session_id,
-                        thread_id,
-                        PayloadV2::AssistantDelta {
-                            text: format!("concurrent-{i}"),
-                            assistant_segment_id: String::new(),
-                        },
-                        None,
-                    )
-                    .expect("concurrent emit must not be dropped")
-            }));
-        }
-        let mut results: Vec<LedgeredUiProtocolEvent> =
-            handles.into_iter().map(|h| h.join().unwrap()).collect();
-
-        // 1. All N seqs are contiguous 1..=N (no gaps, no duplicates).
-        let mut seqs: Vec<u64> = results.iter().map(envelope_seq).collect();
-        seqs.sort();
-        let expected: Vec<u64> = (1..=N as u64).collect();
-        assert_eq!(
-            seqs, expected,
-            "envelope seqs MUST be contiguous 1..=N with no gaps or duplicates"
-        );
-
-        // 2. The ledger cursor seqs are also contiguous (the in-memory
-        // ring order matches the allocation order).
-        let mut cursor_seqs: Vec<u64> = results.iter().map(|r| r.cursor.seq).collect();
-        cursor_seqs.sort();
-        assert_eq!(cursor_seqs, expected);
-
-        // 3. The mapping is consistent: a lower envelope.seq ALWAYS
-        // maps to a lower-or-equal ledger cursor.seq. The two seq
-        // spaces share a monotonic relationship because both are
-        // assigned inside the same critical section.
-        results.sort_by_key(envelope_seq);
-        for window in results.windows(2) {
-            assert!(
-                window[0].cursor.seq < window[1].cursor.seq,
-                "ledger cursor.seq MUST be monotonic with envelope.seq under atomic emit"
-            );
-        }
-
-        // 4. The broadcast delivery order matches the allocation
-        // order. If allocate+append were not atomic, two emits could
-        // race past each other in publish_live and the broadcast
-        // would see seq=k+1 before seq=k.
-        let mut last_seq: u64 = 0;
-        for _ in 0..N {
-            match subscriber.try_recv() {
-                Ok(event) => {
-                    if let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(ev)) =
-                        &event.event
-                    {
-                        assert!(
-                            ev.envelope.seq > last_seq,
-                            "broadcast delivery must observe seq in strictly monotonic order; \
-                             saw {} after {last_seq}",
-                            ev.envelope.seq
-                        );
-                        last_seq = ev.envelope.seq;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                    // Bounded broadcast may lag — that's OK for this test;
-                    // the durability is checked by the seqs/cursor_seqs
-                    // asserts above. We DO NOT assert delivery of all 100
-                    // because a lagged consumer is a separate concern.
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-    }
-
-    /// `TurnCompleted` and one pre-completion delta race: the wire
-    /// MUST observe the delta first (seq=1), then `TurnCompleted`
-    /// (seq=2). Pre-fix this could publish in `(seq=2, seq=1)` order
-    /// because the broadcast send happened after lock release on
-    /// different threads' lock acquisitions.
-    ///
-    /// We test this by emitting from two threads with a barrier so
-    /// they hit the mutex roughly simultaneously, then check the
-    /// in-memory ring's entry order matches the allocation order.
-    #[test]
-    fn turn_completed_never_appended_before_pre_completion_envelope_on_same_thread() {
-        // We can't easily force the OS scheduler to reproduce the
-        // race deterministically, but we can hammer the lock with N
-        // concurrent emits to maximise contention and assert the
-        // ring order matches the allocation order on every iteration.
-        // Combined with the atomicity test above, this gives high
-        // confidence the race is closed.
-        use std::sync::Arc;
-        use std::thread;
-        let ledger = Arc::new(UiProtocolLedger::new(64));
-        let session_id = SessionKey("local:tc-race".into());
-        let thread_id = "thread-tc".to_owned();
-
-        let mut handles = Vec::new();
-        for _ in 0..30 {
-            let l = ledger.clone();
-            let s = session_id.clone();
-            let t = thread_id.clone();
-            handles.push(thread::spawn(move || {
-                l.emit_envelope_v2(
-                    &s,
-                    t,
-                    PayloadV2::AssistantDelta {
-                        text: "delta".into(),
-                        assistant_segment_id: String::new(),
-                    },
-                    None,
-                )
-            }));
-        }
-        let mut delta_results: Vec<u64> = handles
-            .into_iter()
-            .filter_map(|h| h.join().unwrap())
-            .map(|r| envelope_seq(&r))
-            .collect();
-        delta_results.sort();
-        assert_eq!(delta_results, (1u64..=30).collect::<Vec<_>>());
-
-        // Now emit TurnCompleted on the same thread — it MUST land
-        // at seq=31 (after all the deltas).
-        let tc = ledger
-            .emit_envelope_v2(
-                &session_id,
-                thread_id.clone(),
-                PayloadV2::TurnTerminal {
-                    outcome: octos_core::ui_protocol::TurnTerminalOutcome::Completed,
-                    error: None,
-                    token_usage: Some(octos_core::ui_protocol::EnvelopeTokenUsage::default()),
-                },
-                None,
-            )
-            .expect("turn_completed must not be dropped");
-        assert_eq!(envelope_seq(&tc), 31);
-
-        // And any further envelope on this thread is hard-barriered.
-        let post = ledger.emit_envelope_v2(
-            &session_id,
-            thread_id,
-            PayloadV2::AssistantDelta {
-                text: "x".into(),
-                assistant_segment_id: String::new(),
-            },
-            None,
-        );
-        assert!(post.is_none());
-    }
-
-    // ────────────────────────────────────────────────────────────────────
-    // Codex #1336 round-2 BLOCKER 3: persistent thread watermark recovery
-    // ────────────────────────────────────────────────────────────────────
-
-    /// The watermark file persists `(session, thread) → (next_seq,
-    /// completed)` write-ahead so an LRU-evicted session OR a thread
-    /// whose envelopes aged out of the retained window can still
-    /// resume seq allocation monotonically.
-    #[test]
-    fn thread_watermark_recovery_from_evicted_session() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:wm-evict".into());
-        let thread_id = "thread-evict".to_owned();
-        // First boot: emit 3 envelopes — the watermark records
-        // next_seq=4 after the third emit.
-        {
-            let mut config = LedgerConfig::durable(temp.path().into());
-            config.active_session_cap = 8;
-            let ledger = UiProtocolLedger::with_config(config);
-            for _ in 0..3 {
-                let _ = ledger
-                    .emit_envelope_v2(
-                        &session_id,
-                        thread_id.clone(),
-                        PayloadV2::AssistantDelta {
-                            text: "d".into(),
-                            assistant_segment_id: String::new(),
-                        },
-                        None,
-                    )
-                    .expect("emit");
-            }
-        }
-        // Second boot: build a FRESH ledger WITHOUT calling recover()
-        // (which would hydrate the disk into the in-memory ring).
-        // The thread_seq HashMap is empty, the in-memory ring is
-        // empty too — the ONLY way to resume monotonically is via
-        // the persistent watermark file.
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let resumed = ledger
-            .emit_envelope_v2(
-                &session_id,
-                thread_id,
-                PayloadV2::AssistantDelta {
-                    text: "after-evict".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .expect("emit after evicted-session recovery");
-        assert_eq!(
-            envelope_seq(&resumed),
-            4,
-            "watermark recovery MUST resume from next_seq=4 \
-             even with an empty in-memory ring (session was evicted, \
-             retained window has nothing to scan)",
-        );
-    }
-
-    /// When the retained-window compaction drops every envelope for
-    /// a thread but the SESSION itself is still hot, the watermark
-    /// file still records `max_seq + completed` — recovery resumes
-    /// from the watermark, not from a fresh `next_seq=1`.
-    #[test]
-    fn thread_watermark_survives_retained_window_compaction() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:wm-compact".into());
-        let thread_id_a = "thread-A".to_owned();
-        let thread_id_b = "thread-B".to_owned();
-
-        // Tiny retained-window so a few emits on thread-B push
-        // thread-A's envelopes out of the ring.
-        let mut config = LedgerConfig::durable(temp.path().into());
-        config.retained_per_session = 3;
-        let ledger = UiProtocolLedger::with_config(config);
-
-        // Emit on thread-A; watermark records next_seq=3.
-        for _ in 0..2 {
-            let _ = ledger
-                .emit_envelope_v2(
-                    &session_id,
-                    thread_id_a.clone(),
-                    PayloadV2::AssistantDelta {
-                        text: "a".into(),
-                        assistant_segment_id: String::new(),
-                    },
-                    None,
-                )
-                .expect("emit a");
-        }
-        // Hammer thread-B to push thread-A out of the ring.
-        for _ in 0..10 {
-            let _ = ledger
-                .emit_envelope_v2(
-                    &session_id,
-                    thread_id_b.clone(),
-                    PayloadV2::AssistantDelta {
-                        text: "b".into(),
-                        assistant_segment_id: String::new(),
-                    },
-                    None,
-                )
-                .expect("emit b");
-        }
-
-        // Restart and emit again on thread-A — the in-memory ring no
-        // longer has thread-A envelopes (compacted), but the
-        // watermark file persists.
-        drop(ledger);
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let resumed = ledger
-            .emit_envelope_v2(
-                &session_id,
-                thread_id_a,
-                PayloadV2::AssistantDelta {
-                    text: "after-compact".into(),
-                    assistant_segment_id: String::new(),
-                },
-                None,
-            )
-            .expect("emit after compact-recovery");
-        assert_eq!(
-            envelope_seq(&resumed),
-            3,
-            "watermark recovery MUST resume from the persisted max+1 \
-             even when the retained window has compacted out the \
-             originating envelopes",
-        );
-    }
-
-    /// Completion state persists across restart: a thread that
-    /// received `TurnCompleted` BEFORE restart MUST stay barriered
-    /// after restart even when the in-memory ring is empty.
-    #[test]
-    fn thread_watermark_preserves_completed_across_restart() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:wm-completed".into());
-        let thread_id = "thread-tc".to_owned();
-        {
-            let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-            let _ = ledger
-                .emit_envelope_v2(
-                    &session_id,
-                    thread_id.clone(),
-                    PayloadV2::AssistantDelta {
-                        text: "d".into(),
-                        assistant_segment_id: String::new(),
-                    },
-                    None,
-                )
-                .expect("delta");
-            let _ = ledger
-                .emit_envelope_v2(
-                    &session_id,
-                    thread_id.clone(),
-                    PayloadV2::TurnTerminal {
-                        outcome: octos_core::ui_protocol::TurnTerminalOutcome::Completed,
-                        error: None,
-                        token_usage: Some(octos_core::ui_protocol::EnvelopeTokenUsage::default()),
-                    },
-                    None,
-                )
-                .expect("turn_completed");
-        }
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        // Post-completion emit on the same thread MUST be barriered
-        // even though the in-memory ring is empty.
-        let dropped = ledger.emit_envelope_v2(
-            &session_id,
-            thread_id,
-            PayloadV2::AssistantDelta {
-                text: "should be barriered".into(),
-                assistant_segment_id: String::new(),
-            },
-            None,
-        );
-        assert!(
-            dropped.is_none(),
-            "completed=true MUST survive restart so post-completion \
-             envelopes stay barriered even without an in-memory ring"
-        );
-    }
-
-    // ---------- #1358 back-compat: legacy `envelope` outer tag ----------
-
-    /// Construct a legacy on-disk `event` JSON as the PRE-#1358 binary
-    /// wrote it: the outer ledger discriminator was named `envelope`
-    /// (renamed to `record_kind` in #1358). We synthesize it by serializing
-    /// with the current `record_kind` tag and renaming JUST the outer tag
-    /// KEY back to `envelope` via STRING manipulation.
-    ///
-    /// The string-level rename is load-bearing: for the `Envelope` notification
-    /// variant the canonical JSON already contains a nested `envelope` OBJECT
-    /// field, so renaming the outer tag to `envelope` re-creates the genuine
-    /// TWO-`envelope`-keys-in-one-object collision the pre-#1358 binary wrote.
-    /// A `serde_json::Map` could not represent that (it would collapse the two
-    /// keys to last-wins) — which is exactly why the collision was duplicate-key
-    /// garbage on disk (Step 0). For non-`Envelope` notifications and `Progress`
-    /// records there is no inner `envelope` field, so the rename is a clean
-    /// single-key swap.
-    fn legacy_envelope_tagged_json(event: &UiProtocolLedgerEvent) -> String {
-        // serde emits the internally-tagged discriminator FIRST, so the
-        // canonical JSON always begins `{"record_kind":"…",`. Rename only
-        // that leading outer tag key, leaving every other key (including any
-        // nested `envelope` object) byte-for-byte intact.
-        let canonical = serde_json::to_string(event).expect("serialize event");
-        assert!(
-            canonical.starts_with("{\"record_kind\":"),
-            "expected canonical record_kind-tagged JSON, got {canonical}"
-        );
-        canonical.replacen("{\"record_kind\":", "{\"envelope\":", 1)
-    }
-
-    /// Wrap a legacy `envelope`-tagged event JSON into a full on-disk
-    /// `{v, seq, event}` record line — the shape the pre-#1358 binary
-    /// actually wrote. Back-compat lives at the disk-record READ SITE
-    /// (`parse_ledger_disk_record`), not on the bare `UiProtocolLedgerEvent`
-    /// type (whose derived `Deserialize` is now strictly `record_kind`),
-    /// so legacy recovery is exercised through that helper.
-    fn legacy_envelope_tagged_record_line(event: &UiProtocolLedgerEvent, seq: u64) -> String {
-        let event_json: Value =
-            serde_json::from_str(&legacy_envelope_tagged_json(event)).expect("legacy event json");
-        let record = json!({ "v": LEDGER_DISK_VERSION, "seq": seq, "event": event_json });
-        serde_json::to_string(&record).expect("serialize legacy record line")
-    }
-
-    #[test]
-    fn legacy_envelope_tagged_notification_deserializes() {
-        // RED before back-compat: serde's `tag = "record_kind"` cannot find
-        // its discriminator in a record whose `event` carries the legacy
-        // `envelope` tag key, so the canonical parse fails with
-        // `missing field record_kind` and `parse_ledger_disk_record` retries
-        // the strict legacy `envelope`-tagged shim.
-        let session = SessionKey("local:legacy-notif".into());
-        let event = UiProtocolLedgerEvent::Notification(delta(&session, "legacy delta"));
-        let event_json = legacy_envelope_tagged_json(&event);
-        assert!(
-            event_json.contains("\"envelope\":\"notification\""),
-            "fixture must carry the legacy `envelope` outer tag — got {event_json}"
-        );
-        let line = legacy_envelope_tagged_record_line(&event, 1);
-        let record = parse_ledger_disk_record(&line)
-            .unwrap_or_else(|e| panic!("legacy envelope-tagged record MUST deserialize: {e}"));
-        let ParsedLedgerDiskRecord::Record(record) = record else {
-            panic!("legacy envelope-tagged record must remain a canonical record");
-        };
-        assert_eq!(
-            record.event, event,
-            "legacy record must decode to the same variant"
-        );
-    }
-
-    #[test]
-    fn legacy_envelope_tagged_progress_deserializes() {
-        use octos_core::ui_protocol::UiProgressMetadata;
-        let session = SessionKey("local:legacy-progress".into());
-        let event = UiProtocolLedgerEvent::Progress(UiProgressEvent {
-            session_id: session,
-            turn_id: None,
-            metadata: UiProgressMetadata {
-                kind: "thinking".into(),
-                label: None,
-                message: None,
-                detail: None,
-                iteration: None,
-                progress_pct: None,
-                retry: None,
-                file_mutation: None,
-                token_cost: None,
-                extra: Default::default(),
-            },
-        });
-        let event_json = legacy_envelope_tagged_json(&event);
-        assert!(
-            event_json.contains("\"envelope\":\"progress\""),
-            "fixture must carry the legacy `envelope` outer tag — got {event_json}"
-        );
-        let line = legacy_envelope_tagged_record_line(&event, 1);
-        let record = parse_ledger_disk_record(&line)
-            .unwrap_or_else(|e| panic!("legacy envelope-tagged progress MUST deserialize: {e}"));
-        let ParsedLedgerDiskRecord::Record(record) = record else {
-            panic!("legacy envelope-tagged progress must remain a canonical record");
-        };
-        assert_eq!(record.event, event);
-    }
-
-    #[test]
-    fn new_record_kind_tagged_notification_still_deserializes() {
-        // The write side MUST keep emitting `record_kind` (no #1358
-        // regression) and the reader must still accept it.
-        let session = SessionKey("local:new-notif".into());
-        let event = UiProtocolLedgerEvent::Notification(delta(&session, "new delta"));
-        let serialized = serde_json::to_string(&event).expect("serialize");
-        assert!(
-            serialized.contains("\"record_kind\":\"notification\""),
-            "write side must still emit `record_kind` — got {serialized}"
-        );
-        assert!(
-            !serialized.contains("\"envelope\":\"notification\""),
-            "write side must NOT regress to the legacy `envelope` tag — got {serialized}"
-        );
-        let parsed: UiProtocolLedgerEvent =
-            serde_json::from_str(&serialized).expect("record_kind record deserializes");
-        assert_eq!(parsed, event);
-    }
-
-    #[test]
-    fn genuinely_malformed_record_still_errors() {
-        // A record with neither discriminator (and not even valid for the
-        // inner variant) must still be rejected so real corruption is not
-        // silently accepted — both as a bare event and through the actual
-        // disk-record read path.
-        let bad = r#"{"kind":"message_delta","text":"orphan, no outer tag"}"#;
-        let result: Result<UiProtocolLedgerEvent, _> = serde_json::from_str(bad);
-        assert!(
-            result.is_err(),
-            "record lacking any outer discriminator must still error, got {result:?}"
-        );
-        let not_json = "this is not json at all";
-        assert!(
-            serde_json::from_str::<UiProtocolLedgerEvent>(not_json).is_err(),
-            "non-JSON must still error"
-        );
-
-        // Disk-record read path: neither the canonical nor the legacy shim
-        // can decode these, and non-object JSON must not panic.
-        let bad_record = format!("{{\"v\":{LEDGER_DISK_VERSION},\"seq\":1,\"event\":{bad}}}");
-        assert!(
-            parse_ledger_disk_record(&bad_record).is_err(),
-            "malformed event in a disk record must still error via the read path"
-        );
-        assert!(
-            parse_ledger_disk_record("{not valid json}").is_err(),
-            "non-JSON disk line must error, not panic"
-        );
-        assert!(
-            parse_ledger_disk_record("[1,2,3]").is_err(),
-            "non-object JSON disk line must error, not panic"
-        );
-    }
-
-    /// Inject a duplicate key into a JSON object STRING by inserting
-    /// `"key":<value>,` immediately after the opening brace. The result is
-    /// valid JSON syntax with a genuine duplicate top-level key — which a
-    /// `serde_json::Map` cannot represent (it collapses to last-wins), so
-    /// the corruption can only be expressed at the string level. Used to
-    /// prove the deserializer stays STRICT and does not round-trip through
-    /// a duplicate-collapsing `Value`.
-    fn inject_duplicate_key(json: &str, key: &str, value: &str) -> String {
-        let brace = json.find('{').expect("object json");
-        let (head, tail) = json.split_at(brace + 1);
-        format!("{head}\"{key}\":{value},{tail}")
-    }
-
-    #[test]
-    fn duplicate_key_corruption_is_rejected() {
-        // STRICTNESS: the derived `Deserialize` rejects duplicate fields
-        // (`duplicate field …`). The dual-tag rework must NOT regress that
-        // into a duplicate-collapsing `serde_json::Value` round-trip, which
-        // silently keeps the LAST value and accepts corrupted JSON.
-        //
-        // Fixtures are built by serializing a fully-valid event (so every
-        // field — including the UUID `turn_id` — is genuinely valid) and
-        // then injecting ONE duplicate key into the JSON STRING. A
-        // `serde_json::Map` cannot hold duplicate keys, which is exactly why
-        // a Value round-trip loses the strictness the derived path
-        // guaranteed; the ONLY reason any fixture below can error is the
-        // duplicate key.
-        //
-        // RED on 39794cd1: the inner-field cases (`session_id`, `kind`,
-        // `text`) were SILENTLY ACCEPTED (last-wins) because the
-        // `Value::deserialize` step collapsed the duplicate before the
-        // derived shim ever saw it.
-        let session = SessionKey("local:dup".into());
-        let event = UiProtocolLedgerEvent::Notification(delta(&session, "corrupt"));
-        let valid = serde_json::to_string(&event).expect("serialize valid event");
-        // Sanity: the clean record must deserialize (so a failure below is
-        // attributable to the injected duplicate, not a broken fixture).
-        serde_json::from_str::<UiProtocolLedgerEvent>(&valid)
-            .expect("clean fixture must deserialize");
-
-        // Duplicate INNER payload field `session_id` — headline regression.
-        let dup_session = inject_duplicate_key(&valid, "session_id", "\"local:other\"");
-        assert!(
-            serde_json::from_str::<UiProtocolLedgerEvent>(&dup_session).is_err(),
-            "duplicate inner `session_id` must error, not last-wins — got {dup_session}"
-        );
-
-        // Duplicate INNER scalar `text`.
-        let dup_text = inject_duplicate_key(&valid, "text", "\"first\"");
-        assert!(
-            serde_json::from_str::<UiProtocolLedgerEvent>(&dup_text).is_err(),
-            "duplicate inner `text` must error, not last-wins — got {dup_text}"
-        );
-
-        // Duplicate INNER discriminator `kind`.
-        let dup_kind = inject_duplicate_key(&valid, "kind", "\"tool_started\"");
-        assert!(
-            serde_json::from_str::<UiProtocolLedgerEvent>(&dup_kind).is_err(),
-            "duplicate inner `kind` must error, not last-wins — got {dup_kind}"
-        );
-
-        // Duplicate OUTER discriminator `record_kind`.
-        let dup_record_kind = inject_duplicate_key(&valid, "record_kind", "\"progress\"");
-        assert!(
-            serde_json::from_str::<UiProtocolLedgerEvent>(&dup_record_kind).is_err(),
-            "duplicate outer `record_kind` must error, not last-wins — got {dup_record_kind}"
-        );
-
-        // The legacy `envelope`-tagged path runs only at the disk-record
-        // READ SITE (`parse_ledger_disk_record`), so legacy duplicate-key
-        // fixtures are exercised there — proving the STRICT legacy shim
-        // (not a Value collapse) is what recovers them. Wrap each corrupt
-        // legacy event in a `{v, seq, event}` line and assert it is
-        // rejected. (Sanity: the clean legacy line recovers, so failures
-        // below are attributable to the injected duplicate.)
-        let legacy_event = legacy_envelope_tagged_json(&event);
-        let clean_legacy_line = legacy_envelope_tagged_record_line(&event, 1);
-        parse_ledger_disk_record(&clean_legacy_line).expect("clean legacy line must recover");
-
-        // Duplicate legacy OUTER discriminator `envelope` (string tag).
-        let dup_envelope_event = inject_duplicate_key(&legacy_event, "envelope", "\"progress\"");
-        let dup_envelope_line =
-            format!("{{\"v\":{LEDGER_DISK_VERSION},\"seq\":1,\"event\":{dup_envelope_event}}}");
-        assert!(
-            parse_ledger_disk_record(&dup_envelope_line).is_err(),
-            "duplicate legacy outer `envelope` tag must error, not last-wins — got {dup_envelope_line}"
-        );
-
-        // Duplicate INNER `session_id` on a legacy-tagged record.
-        let dup_session_event =
-            inject_duplicate_key(&legacy_event, "session_id", "\"local:other\"");
-        let dup_session_line =
-            format!("{{\"v\":{LEDGER_DISK_VERSION},\"seq\":1,\"event\":{dup_session_event}}}");
-        assert!(
-            parse_ledger_disk_record(&dup_session_line).is_err(),
-            "duplicate inner `session_id` (legacy record) must error — got {dup_session_line}"
-        );
-    }
-
-    #[test]
-    fn ledger_recovers_legacy_envelope_tagged_records_from_disk() {
-        // Whole-chain: write a log file by hand using the legacy
-        // `envelope` outer tag (as the pre-#1358 binary did) and confirm
-        // recovery hydrates them rather than dropping them as malformed.
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:legacy-disk".into());
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        fs::create_dir_all(&session_dir).expect("session dir");
-        let log_path = session_dir.join(new_log_file_name());
-        let mut lines = String::new();
-        for (seq, text) in [(1u64, "legacy-one"), (2, "legacy-two"), (3, "legacy-three")] {
-            let event = UiProtocolLedgerEvent::Notification(delta(&session_id, text));
-            let event_json: Value =
-                serde_json::from_str(&legacy_envelope_tagged_json(&event)).unwrap();
-            let record = json!({ "v": LEDGER_DISK_VERSION, "seq": seq, "event": event_json });
-            lines.push_str(&serde_json::to_string(&record).unwrap());
-            lines.push('\n');
-        }
-        fs::write(&log_path, lines).expect("write legacy log");
-
-        let outcome = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into()));
-        assert_eq!(
-            outcome.events_recovered, 0,
-            "lazy recovery indexes the legacy session without replaying it"
-        );
-        assert_eq!(outcome.sessions_recovered, 1);
-        // First touch replays all 3 legacy `envelope`-tagged records.
-        let replay = outcome
-            .ledger
-            .replay_after(
-                &session_id,
-                Some(&UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: 1,
-                }),
-            )
-            .expect("replay recovered legacy session");
-        assert_eq!(replay_texts(&replay), vec!["legacy-two", "legacy-three"]);
-    }
-
-    #[test]
-    fn scanning_legacy_and_bad_records_aggregates_skips_per_file() {
-        // N legacy + M truly-bad records in ONE file: the N legacy
-        // records are recovered (0 skips, via part 1) and only the M bad
-        // records are counted. `skipped_records` is the per-file
-        // aggregate — proving the read loop emits a single summary `warn!`
-        // per file (the warn is guarded by `skipped_total > 0`, once per
-        // file) rather than one line per record per rescan. We assert on
-        // the returned count rather than captured logs because the
-        // process-global tracing max-level filter (set by the test
-        // harness / other tests) is not deterministically observable.
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey("local:agg-skip".into());
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_id));
-        fs::create_dir_all(&session_dir).expect("session dir");
-        let log_path = session_dir.join(new_log_file_name());
-
-        let mut lines = String::new();
-        // 2 legacy `envelope`-tagged records → recovered by part 1.
-        for (seq, text) in [(1u64, "legacy-a"), (2, "legacy-b")] {
-            let event = UiProtocolLedgerEvent::Notification(delta(&session_id, text));
-            let event_json: Value =
-                serde_json::from_str(&legacy_envelope_tagged_json(&event)).unwrap();
-            let record = json!({ "v": LEDGER_DISK_VERSION, "seq": seq, "event": event_json });
-            lines.push_str(&serde_json::to_string(&record).unwrap());
-            lines.push('\n');
-        }
-        // 3 truly-bad records → skipped (aggregated into one summary).
-        lines.push_str("{not valid json}\n");
-        lines.push_str("{\"v\":1,\"seq\":99}\n"); // missing `event`
-        lines.push_str("garbage line\n");
-        fs::write(&log_path, lines).expect("write mixed log");
-
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let snapshot = ledger
-            .read_session_disk_snapshot(&session_id, &session_dir, None, false)
-            .expect("scan ok")
-            .expect("non-empty snapshot");
-
-        assert_eq!(
-            snapshot.skipped_records, 3,
-            "only the 3 truly-bad records are skipped; the 2 legacy records are recovered"
-        );
-        assert_eq!(
-            snapshot.retained_entries.len(),
-            2,
-            "the 2 legacy `envelope`-tagged records must be recovered, not skipped"
-        );
-        let recovered_texts: Vec<String> = snapshot
-            .retained_entries
-            .iter()
-            .filter_map(|entry| match &entry.event {
-                UiProtocolLedgerEvent::Notification(UiNotification::MessageDelta(d)) => {
-                    Some(d.text.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(recovered_texts, vec!["legacy-a", "legacy-b"]);
-    }
-    // -----------------------------------------------------------------
-    // NEW-2: credentials never reach the durable ledger in tool arguments.
-    // -----------------------------------------------------------------
     const LEAKED_OPENAI_KEY: &str = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
     const LEAKED_BEARER_KEY: &str = "sk-live-XXXXXXXXXXXXXXXXXXXXXXXX";
 
-    fn leaky_tool_arguments() -> serde_json::Value {
-        serde_json::json!({
-            "env": { "OPENAI_API_KEY": LEAKED_OPENAI_KEY },
-            "cmd": format!("curl -H 'Authorization: Bearer {LEAKED_BEARER_KEY}' https://api.example"),
-            "path": "src/main.rs",
-            "query": "todo",
-        })
-    }
-
-    fn tool_started_with(
-        session: &SessionKey,
-        turn_id: &TurnId,
-        arguments: serde_json::Value,
-    ) -> UiNotification {
+    fn tool_started(session: &SessionKey, turn_id: &TurnId) -> UiNotification {
         UiNotification::ToolStarted(octos_core::ui_protocol::ToolStartedEvent {
             session_id: session.clone(),
             topic: None,
             turn_id: turn_id.clone(),
             tool_call_id: "tc-leak".into(),
             tool_name: "shell".into(),
-            arguments: Some(arguments),
+            arguments: Some(serde_json::json!({
+                "env": { "OPENAI_API_KEY": LEAKED_OPENAI_KEY },
+                "cmd": format!("curl -H 'Authorization: Bearer {LEAKED_BEARER_KEY}' https://api.example"),
+                "path": "src/main.rs",
+                "query": "todo",
+            })),
         })
     }
 
-    fn session_log_bytes(temp: &std::path::Path, session: &SessionKey) -> String {
+    fn session_log_bytes(temp: &Path, session: &SessionKey) -> String {
         let dir = temp
             .join("ui-protocol")
             .join(encode_session_dir_name(session));
@@ -7736,93 +4296,22 @@ mod tests {
         files
             .iter()
             .map(|path| fs::read_to_string(path).expect("log file"))
-            .collect::<Vec<_>>()
-            .join("")
-    }
-
-    fn assert_redacted_arguments(arguments: &serde_json::Value) {
-        assert_eq!(arguments["path"], "src/main.rs");
-        assert_eq!(arguments["query"], "todo");
-        assert_eq!(
-            arguments["env"]["OPENAI_API_KEY"],
-            octos_core::secret_redaction::REDACTED_PLACEHOLDER
-        );
-        let cmd = arguments["cmd"].as_str().expect("cmd survives as text");
-        assert!(
-            !cmd.contains(LEAKED_BEARER_KEY),
-            "bearer token leaked: {cmd}"
-        );
-        assert!(
-            cmd.contains("curl"),
-            "non-secret command prefix must survive: {cmd}"
-        );
-        assert!(
-            cmd.contains("https://api.example"),
-            "non-secret command tail must survive: {cmd}"
-        );
-        assert!(cmd.contains(octos_core::secret_redaction::REDACTED_PLACEHOLDER));
-    }
-
-    #[test]
-    fn should_redact_numeric_credentials_before_durable_replay() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session = SessionKey("local:numeric-credentials".into());
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        ledger.append_notification(tool_started_with(
-            &session,
-            &TurnId::new(),
-            serde_json::json!({"password": 918273645, "passcode": 564738291, "retry_count": 2}),
-        ));
-        let disk = session_log_bytes(temp.path(), &session);
-        assert!(!disk.contains("918273645") && !disk.contains("564738291"));
-        drop(ledger);
-        let reloaded = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let replay = reloaded
-            .replay_after(
-                &session,
-                Some(&UiCursor {
-                    stream: session.0.clone(),
-                    seq: 0,
-                }),
-            )
-            .expect("replay");
-        let UiProtocolLedgerEvent::Notification(UiNotification::ToolStarted(event)) =
-            &replay[0].event
-        else {
-            panic!("tool started")
-        };
-        assert_eq!(
-            event.arguments,
-            Some(
-                serde_json::json!({"password": "[REDACTED]", "passcode": "[REDACTED]", "retry_count": 2})
-            )
-        );
+            .collect()
     }
 
     #[test]
     fn should_redact_tool_started_arguments_before_persist_and_replay() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = tempfile::tempdir().unwrap();
         let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
         let session = SessionKey("local:redact-tool-args".into());
-        let turn_id = TurnId::new();
-
-        let appended = ledger.append_notification(tool_started_with(
-            &session,
-            &turn_id,
-            leaky_tool_arguments(),
-        ));
-
-        let appended_json = serde_json::to_string(&appended.event).expect("json");
-        assert!(
-            !appended_json.contains(LEAKED_OPENAI_KEY),
-            "key leaked: {appended_json}"
-        );
+        let appended = ledger.append_notification(tool_started(&session, &TurnId::new()));
+        let appended_json = serde_json::to_string(&appended.event).unwrap();
+        assert!(!appended_json.contains(LEAKED_OPENAI_KEY));
         assert!(!appended_json.contains(LEAKED_BEARER_KEY));
+
         let on_disk = session_log_bytes(temp.path(), &session);
-        assert!(
-            !on_disk.contains(LEAKED_OPENAI_KEY) && !on_disk.contains(LEAKED_BEARER_KEY),
-            "the persisted record must not carry key material: {on_disk}"
-        );
+        assert!(!on_disk.contains(LEAKED_OPENAI_KEY));
+        assert!(!on_disk.contains(LEAKED_BEARER_KEY));
         assert!(on_disk.contains(octos_core::secret_redaction::REDACTED_PLACEHOLDER));
         assert!(on_disk.contains("src/main.rs") && on_disk.contains("todo"));
 
@@ -7838,448 +4327,20 @@ mod tests {
         let UiProtocolLedgerEvent::Notification(UiNotification::ToolStarted(replayed)) =
             &replay[0].event
         else {
-            panic!("expected the tool_started row, got {:?}", replay[0].event);
+            panic!("expected tool_started")
         };
-        assert_redacted_arguments(replayed.arguments.as_ref().expect("arguments kept"));
-    }
-
-    #[test]
-    fn should_redact_tool_start_envelope_previews_at_append() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let session = SessionKey("local:redact-tool-preview".into());
-        let thread_id = TurnId::new().0.to_string();
-        let preview = format!("cmd: \"curl -H 'Authorization: Bearer {LEAKED_BEARER_KEY}'\"");
-
-        let legacy = ledger
-            .emit_envelope_v2(
-                &session,
-                thread_id.clone(),
-                PayloadV2::ToolStart {
-                    write_path: None,
-                    tool_call_id: "tc-1".into(),
-                    name: "shell".into(),
-                    arguments_preview: Some(preview.clone()),
-                },
-                None,
-            )
-            .expect("v1 envelope");
-        let v2 = ledger
-            .emit_envelope_v2(
-                &session,
-                thread_id,
-                PayloadV2::ToolStart {
-                    write_path: None,
-                    tool_call_id: "tc-2".into(),
-                    name: "shell".into(),
-                    arguments_preview: Some(preview),
-                },
-                None,
-            )
-            .expect("v2 envelope");
-
-        for event in [&legacy.event, &v2.event] {
-            let json = serde_json::to_string(event).expect("json");
-            assert!(
-                !json.contains(LEAKED_BEARER_KEY),
-                "bearer token leaked: {json}"
-            );
-            assert!(json.contains(octos_core::secret_redaction::REDACTED_PLACEHOLDER));
-            assert!(json.contains("curl"));
-        }
-        let on_disk = session_log_bytes(temp.path(), &session);
-        assert!(!on_disk.contains(LEAKED_BEARER_KEY));
-    }
-
-    /// `approval/requested` repeats the raw shell command in `body`
-    /// (`Run command: …`) and in the typed `command_line`; both must be
-    /// scrubbed before the durable row and every hydrate replay.
-    #[test]
-    fn should_redact_approval_requested_command_before_durable_ledger_and_replay() {
-        use octos_core::ui_protocol::{
-            ApprovalCommandDetails, ApprovalId, ApprovalRequestedEvent, ApprovalTypedDetails,
-        };
-        let temp = tempfile::tempdir().expect("tempdir");
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let session = SessionKey("local:redact-approval-requested".into());
-        let turn_id = TurnId::new();
-        let command =
-            format!("curl -H 'Authorization: Bearer {LEAKED_BEARER_KEY}' https://api.example");
-        let mut event = ApprovalRequestedEvent::generic(
-            session.clone(),
-            ApprovalId::new(),
-            turn_id.clone(),
-            "shell",
-            "Approve shell command?",
-            format!("Run command: {command}"),
+        let arguments = replayed.arguments.as_ref().unwrap();
+        assert_eq!(arguments["path"], "src/main.rs");
+        assert_eq!(arguments["query"], "todo");
+        assert_eq!(
+            arguments["env"]["OPENAI_API_KEY"],
+            octos_core::secret_redaction::REDACTED_PLACEHOLDER
         );
-        event.typed_details = Some(ApprovalTypedDetails::command(
-            ApprovalCommandDetails {
-                argv: vec!["sh".into(), "-c".into(), command.clone()],
-                command_line: Some(command.clone()),
-                cwd: Some("/workspace".into()),
-                env_keys: Vec::new(),
-                tool_call_id: Some("tc-approval".into()),
-            },
-            None,
-        ));
-
-        let appended = ledger.append_notification(UiNotification::ApprovalRequested(event));
-
-        let appended_json = serde_json::to_string(&appended.event).expect("json");
-        assert!(
-            !appended_json.contains(LEAKED_BEARER_KEY),
-            "approval row leaked the command: {appended_json}"
-        );
-        assert!(appended_json.contains("Run command: curl"));
-        assert!(appended_json.contains("/workspace"));
-        let on_disk = session_log_bytes(temp.path(), &session);
-        assert!(!on_disk.contains(LEAKED_BEARER_KEY), "persisted: {on_disk}");
-        assert!(on_disk.contains(octos_core::secret_redaction::REDACTED_PLACEHOLDER));
-
-        let replay = ledger
-            .replay_after(
-                &session,
-                Some(&UiCursor {
-                    stream: session.0.clone(),
-                    seq: 0,
-                }),
-            )
-            .expect("replay");
-        let UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(replayed)) =
-            &replay[0].event
-        else {
-            panic!("expected the approval row, got {:?}", replay[0].event);
-        };
-        assert!(!replayed.body.contains(LEAKED_BEARER_KEY));
-        let details = replayed
-            .typed_details
-            .as_ref()
-            .and_then(|details| details.command.as_ref())
-            .expect("typed command details kept");
-        assert!(
-            !details
-                .command_line
-                .as_deref()
-                .unwrap_or_default()
-                .contains(LEAKED_BEARER_KEY)
-        );
-        assert!(
-            details
-                .argv
-                .iter()
-                .all(|arg| !arg.contains(LEAKED_BEARER_KEY))
-        );
-        assert_eq!(details.cwd.as_deref(), Some("/workspace"));
-    }
-
-    /// The client-writable `approval/decided` free-text fields were scrubbed
-    /// for the audit file only; the durable UI ledger row must match.
-    #[test]
-    fn should_redact_client_note_in_durable_approval_decided_row() {
-        use octos_core::ui_protocol::{ApprovalDecidedEvent, ApprovalDecision, ApprovalId};
-        let temp = tempfile::tempdir().expect("tempdir");
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let session = SessionKey("local:redact-approval-decided".into());
-        let mut event = ApprovalDecidedEvent::manual(
-            session.clone(),
-            ApprovalId::new(),
-            TurnId::new(),
-            ApprovalDecision::Approve,
-            "user",
-        );
-        event.client_note = Some(format!("use token {LEAKED_BEARER_KEY} for this run"));
-        event.scope = Some("session".into());
-
-        let appended = ledger.append_notification(UiNotification::ApprovalDecided(event));
-
-        let appended_json = serde_json::to_string(&appended.event).expect("json");
-        assert!(
-            !appended_json.contains(LEAKED_BEARER_KEY),
-            "{appended_json}"
-        );
-        assert!(appended_json.contains("\"scope\":\"session\""));
-        let on_disk = session_log_bytes(temp.path(), &session);
-        assert!(!on_disk.contains(LEAKED_BEARER_KEY), "persisted: {on_disk}");
-    }
-
-    /// Tool RESULTS are durable too: `tool/completed.output_preview` and the
-    /// v1/v2 `ToolEnd` preview/error carry the first 2 KB of whatever the
-    /// tool printed (`.env`, `printenv`, an HTTP error echoing a key).
-    #[test]
-    fn should_redact_tool_output_preview_before_durable_ledger() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let session = SessionKey("local:redact-tool-output".into());
-        let turn_id = TurnId::new();
-        let thread_id = turn_id.0.to_string();
-        let preview =
-            format!("OPENAI_API_KEY={LEAKED_OPENAI_KEY}\nDATABASE_URL=postgres://localhost/db\n");
-
-        let completed = ledger.append_notification(UiNotification::ToolCompleted(
-            octos_core::ui_protocol::ToolCompletedEvent {
-                session_id: session.clone(),
-                topic: None,
-                turn_id: turn_id.clone(),
-                tool_call_id: "tc-out".into(),
-                tool_name: "shell".into(),
-                success: Some(true),
-                output_preview: Some(preview.clone()),
-                duration_ms: Some(3),
-            },
-        ));
-        let completed_json = serde_json::to_string(&completed.event).expect("json");
-        assert!(
-            !completed_json.contains(LEAKED_OPENAI_KEY),
-            "{completed_json}"
-        );
-        assert!(completed_json.contains("DATABASE_URL=postgres://localhost/db"));
-
-        let legacy = ledger
-            .emit_envelope_v2(
-                &session,
-                thread_id.clone(),
-                PayloadV2::ToolEnd {
-                    tool_call_id: "tc-out".into(),
-                    status: octos_core::ui_protocol::EnvelopeToolEndStatus::Error,
-                    error: Some(preview.clone()),
-                    reason: None,
-                    output_preview: Some(preview.clone()),
-                    duration_ms: None,
-                },
-                None,
-            )
-            .expect("v1 envelope");
-        let v2 = ledger
-            .emit_envelope_v2(
-                &session,
-                thread_id,
-                PayloadV2::ToolEnd {
-                    tool_call_id: "tc-out".into(),
-                    status: octos_core::ui_protocol::EnvelopeToolEndStatus::Complete,
-                    error: None,
-                    reason: None,
-                    output_preview: Some(preview),
-                    duration_ms: None,
-                },
-                None,
-            )
-            .expect("v2 envelope");
-        for event in [&legacy.event, &v2.event] {
-            let json = serde_json::to_string(event).expect("json");
-            assert!(!json.contains(LEAKED_OPENAI_KEY), "envelope leaked: {json}");
-        }
-        let on_disk = session_log_bytes(temp.path(), &session);
-        assert!(!on_disk.contains(LEAKED_OPENAI_KEY), "persisted: {on_disk}");
-        assert!(on_disk.contains("DATABASE_URL=postgres://localhost/db"));
-    }
-
-    #[test]
-    fn should_not_rewrite_pre_existing_raw_ledger_entries_on_replay() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session = SessionKey("local:raw-legacy-entry".into());
-        let turn_id = TurnId::new();
-        // A record persisted by a pre-redaction daemon: written directly, as
-        // the old appender would have.
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session));
-        fs::create_dir_all(&session_dir).expect("session dir");
-        let raw = UiProtocolLedgerEvent::Notification(tool_started_with(
-            &session,
-            &turn_id,
-            leaky_tool_arguments(),
-        ))
-        .with_cursor(UiCursor {
-            stream: session.0.clone(),
-            seq: 1,
-        });
-        let line = serde_json::to_string(&LedgerDiskRecord {
-            v: LEDGER_DISK_VERSION,
-            seq: 1,
-            event: raw,
-            external_prompt: false,
-        })
-        .expect("record json");
-        let log_path = session_dir.join(new_log_file_name());
-        fs::write(&log_path, format!("{line}\n")).expect("write raw record");
-        let before = fs::read(&log_path).expect("raw bytes");
-        assert!(String::from_utf8_lossy(&before).contains(LEAKED_OPENAI_KEY));
-
-        // A restarted daemon recovers the session from disk and replays it.
-        let ledger = UiProtocolLedger::recover(LedgerConfig::durable(temp.path().into())).ledger;
-        let replay = ledger
-            .replay_after(
-                &session,
-                Some(&UiCursor {
-                    stream: session.0.clone(),
-                    seq: 0,
-                }),
-            )
-            .expect("replay raw entry");
-        assert_eq!(replay.len(), 1, "the raw entry is still replayable");
-        let after_replay = fs::read(&log_path).expect("raw bytes");
-        assert!(
-            after_replay.starts_with(&before),
-            "replay must never rewrite a pre-existing on-disk record"
-        );
-
-        // Appending after the replay never touches the old record either:
-        // the log is append-only and redaction applies to NEW rows only.
-        ledger.append_notification(delta(&session, "later"));
-        let after_append = fs::read(&log_path).expect("raw bytes");
-        assert!(
-            after_append.starts_with(&before),
-            "an append must leave the pre-existing raw record byte-identical"
-        );
-        assert!(
-            String::from_utf8_lossy(&after_append)
-                .lines()
-                .next()
-                .is_some_and(|first| first.contains(LEAKED_OPENAI_KEY)),
-            "the historical row is read-only compatibility data, not rewritten"
-        );
-    }
-
-    // ---------- #2625: durable external-prompt marker ----------
-
-    fn external_marker_approval(session: &SessionKey) -> UiNotification {
-        use octos_core::ui_protocol::{ApprovalId, ApprovalRequestedEvent};
-        UiNotification::ApprovalRequested(ApprovalRequestedEvent::generic(
-            session.clone(),
-            ApprovalId::new(),
-            TurnId::new(),
-            "shell",
-            "Run command",
-            "ls",
-        ))
-    }
-
-    fn external_marker_prompt_id(notification: &UiNotification) -> String {
-        ledger_event_prompt_id(&UiProtocolLedgerEvent::Notification(notification.clone()))
-            .expect("prompt id")
-    }
-
-    /// The pre-#2625 record shape, as an older octos reads it.
-    #[derive(Debug, Deserialize)]
-    struct PreMarkerDiskRecord {
-        v: u32,
-        seq: u64,
-        #[allow(dead_code)]
-        event: UiProtocolLedgerEvent,
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct PreMarkerSnapshotFile {
-        version: u32,
-        #[allow(dead_code)]
-        head_seq: u64,
-        entries: Vec<PreMarkerDiskRecord>,
-    }
-
-    #[test]
-    fn should_write_the_external_prompt_marker_additively_to_logs_and_snapshots() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session = SessionKey("local:ledger-2625-marker".into());
-        let mut config = LedgerConfig::durable(temp.path().into());
-        config.snapshot_every_events = 2;
-        let ledger = UiProtocolLedger::with_config(config.clone());
-        let unmarked = external_marker_approval(&session);
-        let marked = external_marker_approval(&session);
-        let marked_id = external_marker_prompt_id(&marked);
-        super::super::host_managed::register_external_prompt(&marked_id, 7);
-        assert!(!ledger.append_notification(unmarked).external_prompt);
-        assert!(ledger.append_notification(marked).external_prompt);
-        super::super::host_managed::forget_external_prompt(&marked_id);
-
-        let session_dir = temp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session));
-        let log_path = list_log_files(&session_dir).expect("logs")[0].clone();
-        let log = fs::read_to_string(&log_path).expect("log");
-        let lines = log.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 2);
-        // An unmarked record is byte-for-byte the pre-#2625 shape.
-        assert!(!lines[0].contains("external_prompt"), "{}", lines[0]);
-        // The marker is the last key, after `event`, so the leading
-        // `{"v","seq","event"}` layout `cheap_record_seq` reads is unchanged.
-        assert!(
-            lines[1].ends_with(",\"external_prompt\":true}"),
-            "{}",
-            lines[1]
-        );
-        assert_eq!(cheap_record_seq(lines[1]), Some(2));
-        // An older octos reads both records (it ignores the unknown key).
-        for line in &lines {
-            let old = serde_json::from_str::<PreMarkerDiskRecord>(line).expect("old reader");
-            assert_eq!(old.v, LEDGER_DISK_VERSION);
-            assert!(old.seq >= 1);
-        }
-        // The snapshot carries the marker too, readable by an older octos.
-        let snapshot = fs::read_to_string(session_dir.join(SESSION_SNAPSHOT_FILE_NAME))
-            .expect("snapshot written at seq 2");
-        let old = serde_json::from_str::<PreMarkerSnapshotFile>(&snapshot).expect("old reader");
-        assert_eq!(old.version, SESSION_SNAPSHOT_VERSION);
-        assert_eq!(old.entries.len(), 2);
-        assert!(snapshot.contains("\"external_prompt\":true"));
-
-        // Recovery (snapshot shortcut and full log scan alike) restores it.
-        drop(ledger);
-        for use_snapshot in [true, false] {
-            if !use_snapshot {
-                fs::remove_file(session_dir.join(SESSION_SNAPSHOT_FILE_NAME)).expect("rm");
-            }
-            let recovered = UiProtocolLedger::recover(config.clone()).ledger;
-            let replay = recovered
-                .replay_after(
-                    &session,
-                    Some(&UiCursor {
-                        stream: session.0.clone(),
-                        seq: 0,
-                    }),
-                )
-                .expect("replay");
-            let flags = replay
-                .iter()
-                .filter(|event| ledger_event_prompt_id(&event.event).is_some())
-                .map(|event| {
-                    (
-                        ledger_event_prompt_id(&event.event).unwrap() == marked_id,
-                        event.external_prompt,
-                    )
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(flags, vec![(false, false), (true, true)], "{use_snapshot}");
-        }
-    }
-
-    #[test]
-    fn should_mark_a_later_event_of_a_recovered_external_prompt() {
-        // Recovery rebuilds the session's set of external prompt ids, so an
-        // event appended after a session reload is still marked with the
-        // owner table empty.
-        use octos_core::ui_protocol::ApprovalCancelledEvent;
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session = SessionKey("local:ledger-2625-reload".into());
-        let config = LedgerConfig::durable(temp.path().into());
-        let marked = external_marker_approval(&session);
-        let marked_id = external_marker_prompt_id(&marked);
-        let UiNotification::ApprovalRequested(requested) = &marked else {
-            unreachable!()
-        };
-        let (approval_id, turn_id) = (requested.approval_id.clone(), requested.turn_id.clone());
-        {
-            let ledger = UiProtocolLedger::with_config(config.clone());
-            super::super::host_managed::register_external_prompt(&marked_id, 9);
-            ledger.append_notification(marked);
-            super::super::host_managed::forget_external_prompt(&marked_id);
-        }
-        let ledger = UiProtocolLedger::recover(config).ledger;
-        let cancelled = ledger.append_notification(UiNotification::ApprovalCancelled(
-            ApprovalCancelledEvent::turn_interrupted(session.clone(), approval_id, turn_id),
-        ));
-        assert!(cancelled.external_prompt);
+        let command = arguments["cmd"].as_str().unwrap();
+        assert!(!command.contains(LEAKED_BEARER_KEY));
+        assert!(command.contains("curl") && command.contains("https://api.example"));
+        assert!(command.contains(octos_core::secret_redaction::REDACTED_PLACEHOLDER));
     }
 }
+
+// ---------- Tests ----------

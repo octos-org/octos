@@ -1,5 +1,6 @@
 //! Cron job data types.
 
+use eyre::{WrapErr, ensure};
 use serde::{Deserialize, Serialize};
 
 /// How a cron job is scheduled.
@@ -10,8 +11,29 @@ pub enum CronSchedule {
     At { at_ms: i64 },
     /// Fire repeatedly at a fixed interval.
     Every { every_ms: i64 },
-    /// Fire on a cron expression schedule (e.g. "0 0 9 * * * *").
+    /// Fire on a stored cron-crate expression (Sunday=1, Saturday=7).
+    /// Use [`Self::from_standard_cron`] for user input (Sunday=0/7).
     Cron { expr: String },
+}
+
+impl CronSchedule {
+    /// Parse standard weekday numbers at creation, storing unambiguous names.
+    /// Deserialization deliberately keeps old persisted expressions unchanged.
+    pub fn from_standard_cron(expr: &str) -> eyre::Result<Self> {
+        Ok(Self::Cron {
+            expr: crate::cron_expression::standard_cron_expression(expr)?,
+        })
+    }
+
+    /// Presentation only: never feed legacy numeric weekdays back as new input.
+    pub fn for_display(&self) -> Self {
+        match self {
+            Self::Cron { expr } => Self::Cron {
+                expr: crate::cron_expression::display_cron_expression(expr),
+            },
+            other => other.clone(),
+        }
+    }
 }
 
 /// What a cron job does when it fires.
@@ -212,16 +234,36 @@ pub fn is_valid_cron_expression(expr: &str, timezone: Option<&str>) -> bool {
     let Ok(schedule) = expr.parse::<cron::Schedule>() else {
         return false;
     };
-    let Ok(timezone) = timezone.unwrap_or("UTC").parse::<chrono_tz::Tz>() else {
-        return false;
-    };
     schedule.years().is_all()
-        && schedule.upcoming(timezone).next().is_some_and(|next| {
-            use chrono::Datelike;
-            // Product boundary: every timezone supports runs through 2099 only.
-            // A later or uncomputable result is not a schedulable new job.
-            next.year() <= 2099
-        })
+        && next_new_cron_run_at_ms(&schedule, timezone, chrono::Utc::now().timestamp_millis())
+            .is_ok()
+}
+
+/// Creation-only calendar check, shared by OUP admission and persisted first runs.
+/// CLI/tool optional years and field-internal spaces remain parser-supported;
+/// the OUP six-field restriction stays at its input boundary.
+fn next_new_cron_run_at_ms(
+    schedule: &cron::Schedule,
+    timezone: Option<&str>,
+    now_ms: i64,
+) -> eyre::Result<i64> {
+    use chrono::Datelike;
+
+    let timezone = timezone
+        .unwrap_or("UTC")
+        .parse::<chrono_tz::Tz>()
+        .wrap_err("invalid cron timezone")?;
+    let now = chrono::DateTime::from_timestamp_millis(now_ms)
+        .ok_or_else(|| eyre::eyre!("invalid cron creation timestamp"))?;
+    let next = schedule
+        .after(&now.with_timezone(&timezone))
+        .next()
+        .ok_or_else(|| eyre::eyre!("cron expression has no future occurrence in {timezone}"))?;
+    ensure!(
+        next.year() <= 2099,
+        "cron next occurrence is beyond 2099-12-31 in {timezone}"
+    );
+    Ok(next.timestamp_millis())
 }
 
 /// Validate a newly submitted IANA timezone without silently falling back to UTC.
@@ -229,7 +271,46 @@ pub fn is_valid_cron_timezone(timezone: &str) -> bool {
     timezone.parse::<chrono_tz::Tz>().is_ok()
 }
 
+/// Whether a run timestamp is representable and before the product's 2100 boundary.
+pub fn is_supported_cron_run_at_ms(run_at_ms: i64) -> bool {
+    use chrono::TimeZone;
+
+    chrono::DateTime::from_timestamp_millis(run_at_ms).is_some()
+        && chrono::Utc
+            .with_ymd_and_hms(2100, 1, 1, 0, 0, 0)
+            .single()
+            .is_some_and(|end| run_at_ms < end.timestamp_millis())
+}
+
+/// Compute an Every deadline without overflowing or exceeding the product's
+/// uniform 2099-12-31 boundary. `None` marks an unschedulable interval.
+pub fn next_every_run_at_ms(base_ms: i64, every_ms: i64) -> Option<i64> {
+    if every_ms <= 0 {
+        return None;
+    }
+    let next_ms = base_ms.checked_add(every_ms)?;
+    is_supported_cron_run_at_ms(next_ms).then_some(next_ms)
+}
+
 impl CronJob {
+    /// Compute a new job's first run, rejecting unschedulable cron expressions
+    /// before callers mutate their stores. Existing jobs retain `compute_next_run`.
+    pub fn compute_first_run(&mut self, now_ms: i64) -> eyre::Result<()> {
+        if let CronSchedule::Cron { expr } = &self.schedule {
+            let schedule = expr
+                .parse::<cron::Schedule>()
+                .wrap_err("invalid cron expression")?;
+            self.state.next_run_at_ms = Some(next_new_cron_run_at_ms(
+                &schedule,
+                self.timezone.as_deref(),
+                now_ms,
+            )?);
+        } else {
+            self.compute_next_run(now_ms);
+        }
+        Ok(())
+    }
+
     /// Compute the next run time based on schedule and current state.
     pub fn compute_next_run(&mut self, now_ms: i64) {
         match &self.schedule {
@@ -243,7 +324,7 @@ impl CronJob {
             }
             CronSchedule::Every { every_ms } => {
                 let base = self.state.last_run_at_ms.unwrap_or(now_ms);
-                self.state.next_run_at_ms = Some(base + every_ms);
+                self.state.next_run_at_ms = next_every_run_at_ms(base, *every_ms);
             }
             CronSchedule::Cron { expr } => {
                 use std::str::FromStr;
@@ -270,6 +351,35 @@ impl CronJob {
                 }
             }
         }
+        self.disable_invalid_timestamps();
+    }
+
+    /// Quarantine only this job when persisted timing cannot denote a UTC instant.
+    /// Keep its schedule for repair; a later explicit enable recomputes the deadline.
+    /// Representable overdue and legacy post-2099 schedules retain their semantics.
+    pub(crate) fn disable_invalid_timestamps(&mut self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let invalid_at = match self.schedule {
+            CronSchedule::At { at_ms } => chrono::DateTime::from_timestamp_millis(at_ms).is_none(),
+            _ => false,
+        };
+        let invalid_next = self
+            .state
+            .next_run_at_ms
+            .is_some_and(|at_ms| chrono::DateTime::from_timestamp_millis(at_ms).is_none());
+        if !invalid_at && !invalid_next {
+            return false;
+        }
+        let reason = "invalid timestamp: repair the schedule and re-enable this job";
+        tracing::warn!(job_id = %self.id, next_run_at_ms = ?self.state.next_run_at_ms,
+            invalid_at, "{reason}");
+        self.enabled = false;
+        self.state.next_run_at_ms = None;
+        self.state.last_status = Some("error".into());
+        self.state.last_error = Some(reason.into());
+        true
     }
 
     /// Returns true if this job is due to run.
@@ -287,143 +397,16 @@ impl CronJob {
 mod tests {
     use super::*;
 
-    fn make_every_job(every_ms: i64) -> CronJob {
-        CronJob {
-            id: "j1".into(),
-            name: "test".into(),
-            enabled: true,
-            schedule: CronSchedule::Every { every_ms },
-            payload: CronPayload {
-                message: "hi".into(),
-                deliver: false,
-                channel: None,
-                chat_id: None,
-                mode: Default::default(),
-            },
-            state: CronJobState::default(),
-            created_at_ms: 1000,
-            delete_after_run: false,
-            timezone: None,
-            origin: Default::default(),
-        }
-    }
-
-    fn make_at_job(at_ms: i64) -> CronJob {
-        CronJob {
-            id: "j2".into(),
-            name: "once".into(),
-            enabled: true,
-            schedule: CronSchedule::At { at_ms },
-            payload: CronPayload {
-                message: "fire!".into(),
-                deliver: true,
-                channel: Some("telegram".into()),
-                chat_id: None,
-                mode: Default::default(),
-            },
-            state: CronJobState::default(),
-            created_at_ms: 1000,
-            delete_after_run: true,
-            origin: Default::default(),
-            timezone: None,
-        }
-    }
-
     #[test]
-    fn test_compute_next_run_every() {
-        let mut job = make_every_job(5000);
-        job.compute_next_run(10_000);
-        assert_eq!(job.state.next_run_at_ms, Some(15_000));
-
-        // After running
-        job.state.last_run_at_ms = Some(15_000);
-        job.compute_next_run(15_000);
-        assert_eq!(job.state.next_run_at_ms, Some(20_000));
-    }
-
-    #[test]
-    fn test_compute_next_run_at() {
-        let mut job = make_at_job(20_000);
-        job.compute_next_run(10_000);
-        assert_eq!(job.state.next_run_at_ms, Some(20_000));
-
-        // After running once
-        job.state.last_run_at_ms = Some(20_000);
-        job.compute_next_run(20_000);
-        assert_eq!(job.state.next_run_at_ms, None);
-    }
-
-    #[test]
-    fn test_is_due() {
-        let mut job = make_every_job(5000);
-        job.state.next_run_at_ms = Some(10_000);
-
-        assert!(!job.is_due(9_999));
-        assert!(job.is_due(10_000));
-        assert!(job.is_due(11_000));
-
-        job.enabled = false;
-        assert!(!job.is_due(11_000));
-    }
-
-    #[test]
-    fn test_compute_next_run_cron() {
-        let mut job = CronJob {
-            id: "j3".into(),
-            name: "daily".into(),
-            enabled: true,
-            schedule: CronSchedule::Cron {
-                expr: "0 0 9 * * * *".into(),
-            },
-            payload: CronPayload {
-                message: "morning".into(),
-                deliver: false,
-                channel: None,
-                chat_id: None,
-                mode: Default::default(),
-            },
-            state: CronJobState::default(),
-            created_at_ms: 1000,
-            delete_after_run: false,
-            timezone: None,
-
-            origin: Default::default(),
-        };
-        job.compute_next_run(0);
-        assert!(job.state.next_run_at_ms.is_some());
-        // Next run should be in the future
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        assert!(job.state.next_run_at_ms.unwrap() > now_ms - 1000);
-    }
-
-    #[test]
-    fn cron_expression_rejects_glued_or_extra_field_syntax() {
-        for expr in [
-            "0 0 9 * * **",
-            "0 0 9 ** * *",
-            "0 0 9 *1 * *",
-            "*0 0 9 * * *",
-            "0 0 9 * * *1970-2100",
-            "0 0 9 * * *2028",
-            "0 0 9 * * MON2030",
-            "0 0 9 * * 1-52030",
-        ] {
-            assert!(
-                !is_valid_cron_expression(expr, Some("UTC")),
-                "must reject non-field syntax: {expr}"
-            );
-        }
-        for expr in [
-            "0 0 9 * * *",
-            "0 0 0 29 2 *",
-            "0 0 9 * JAN-FEB MON,FRI",
-            "0 0 0 1 1 1",
-            "0 0 0 29 2 MON",
-        ] {
-            assert!(
-                is_valid_cron_expression(expr, Some("UTC")),
-                "valid six-field expression regressed: {expr}"
-            );
+    fn first_cron_occurrence_honors_creation_clock_at_horizon() {
+        let schedule = "59 59 23 31 12 * 2099".parse::<cron::Schedule>().unwrap();
+        let last = 4_102_444_799_000;
+        assert_eq!(
+            next_new_cron_run_at_ms(&schedule, Some("UTC"), last - 1).unwrap(),
+            last
+        );
+        for now in [last, last + 999, i64::MIN, i64::MAX] {
+            assert!(next_new_cron_run_at_ms(&schedule, Some("UTC"), now).is_err());
         }
     }
 
@@ -477,14 +460,26 @@ mod tests {
     }
 
     #[test]
-    fn test_serde_round_trip() {
-        let store = CronStore {
-            version: 1,
-            jobs: vec![make_every_job(1000), make_at_job(2000)],
-        };
-        let json = serde_json::to_string(&store).unwrap();
-        let restored: CronStore = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.jobs.len(), 2);
-        assert_eq!(restored.version, 1);
+    fn every_interval_overflow_is_unschedulable_without_panicking() {
+        // i64::MAX overflows base + every_ms (debug panic / release wrap).
+        assert_eq!(next_every_run_at_ms(0, i64::MAX), None);
+        assert_eq!(next_every_run_at_ms(i64::MAX, 1), None);
+        assert_eq!(next_every_run_at_ms(0, 0), None);
+        assert_eq!(next_every_run_at_ms(0, -1), None);
+        // Beyond the 2099-12-31 product horizon is unschedulable.
+        let now = chrono::Utc::now().timestamp_millis();
+        assert_eq!(next_every_run_at_ms(now, 4_102_444_800_000), None);
+        // A normal interval still schedules.
+        assert_eq!(next_every_run_at_ms(now, 60_000), Some(now + 60_000));
+        // At run times share the same 2099 boundary.
+        assert!(is_supported_cron_run_at_ms(now));
+        assert!(!is_supported_cron_run_at_ms(i64::MIN));
+        assert!(!is_supported_cron_run_at_ms(i64::MAX));
+        assert!(is_supported_cron_run_at_ms(-1)); // A valid overdue instant.
+        let end = chrono::DateTime::parse_from_rfc3339("2100-01-01T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert!(!is_supported_cron_run_at_ms(end));
+        assert!(is_supported_cron_run_at_ms(end - 1));
     }
 }

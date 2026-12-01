@@ -5,7 +5,8 @@ use std::sync::atomic::AtomicBool;
 use eyre::WrapErr;
 use octos_bus::ChannelManager;
 
-use super::settings_str;
+use super::{BotOwners, settings_str};
+use crate::bot_owner::BotOwner;
 use crate::config::ChannelEntry;
 
 pub fn register(
@@ -13,6 +14,7 @@ pub fn register(
     entry: &ChannelEntry,
     shutdown: &Arc<AtomicBool>,
     media_dir: &Path,
+    owners: &mut BotOwners<'_>,
 ) -> eyre::Result<()> {
     let id_env = settings_str(&entry.settings, "app_id_env", "FEISHU_APP_ID");
     let secret_env = settings_str(&entry.settings, "app_secret_env", "FEISHU_APP_SECRET");
@@ -21,6 +23,12 @@ pub fn register(
         .wrap_err_with(|| format!("{id_env} environment variable not set"))?;
     let app_secret = std::env::var(&secret_env)
         .wrap_err_with(|| format!("{secret_env} environment variable not set"))?;
+    let dir = owners
+        .dir
+        .ok_or_else(|| eyre::eyre!("feishu channel refused: no home directory for bot lock"))?;
+    let owner = BotOwner::claim_feishu(dir, &app_id, owners.holder)
+        .map_err(|why| eyre::eyre!("feishu channel refused: {why}"))?;
+    owners.held.push(owner);
     let mode = settings_str(&entry.settings, "mode", "ws");
     let webhook_port: u16 = entry
         .settings

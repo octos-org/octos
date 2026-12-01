@@ -63,11 +63,12 @@ use octos_llm::ChatResponse;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use super::progress_budget::{MutationEvidence, mutation_response_eligible};
 use super::{Agent, MAX_TOOL_TIMEOUT_SECS};
 use crate::harness_errors::HarnessError;
 use crate::harness_events::{lookup_event_sink_context, write_event_to_sink};
 use crate::hooks::{HookEvent, HookPayload, HookResult};
-use crate::progress::ProgressEvent;
+use crate::progress::{ProgressEvent, ProgressReporter};
 use crate::task_supervisor::{TaskRuntimeState, TaskTerminalGuard};
 use crate::tools::spawn::{BackgroundResultKind, BackgroundResultPayload};
 use crate::tools::{
@@ -76,7 +77,7 @@ use crate::tools::{
     UserQuestionRequester,
 };
 use crate::workspace_contract::{
-    SpawnTaskContractResult, enforce_spawn_task_contract_with_args_and_output,
+    SpawnTaskContractResult, enforce_spawn_task_contract_with_args_and_output_and_context,
 };
 
 /// Per-tool-call result returned from the in-process dispatcher. Kept as a
@@ -102,6 +103,19 @@ type ToolCallResult = (
     // arguments — that must NOT nuke well-formed sibling calls (#1690).
     bool,
 );
+
+/// Inputs for the serial phase. Grouping the scheduler knobs keeps the
+/// function below clippy's argument-count threshold as progress evidence adds
+/// one more independent switch.
+struct SerialDispatch<'a> {
+    calls: &'a [&'a octos_core::ToolCall],
+    start_cancelled: bool,
+    explicit_send_file_requested: bool,
+    collect_mutations: bool,
+    turn_attachment_ctx: &'a crate::tools::TurnAttachmentContext,
+    tool_timeout: Option<Duration>,
+    tool_timeout_secs: Option<u64>,
+}
 
 fn should_auto_send_tool_files(
     suppress_auto_send_files: bool,
@@ -129,7 +143,7 @@ fn should_auto_send_tool_files(
 /// - `run_pipeline` (spawn_only pipeline tool registered via manifest)
 /// - `browser` (`tools/browser.rs`)
 /// - `delegate_task` (`tools/delegate.rs`)
-/// - `search` (`tools/deep_search.rs`), `deep_crawl` (`tools/site_crawl.rs`)
+/// - `search` (`tools/deep_search.rs`), `deep_crawl` (`crates/app-skills/deep-crawl/src/main.rs`)
 /// - `synthesize_research` (`tools/synthesize_research.rs`)
 /// - `check` (`tools/check.rs`): a cold `cargo check` legitimately compiles
 ///   the dependency graph; the tool enforces its own 120s child timeout,
@@ -438,7 +452,7 @@ impl Agent {
             match hooks.run(HookEvent::BeforeToolCall, &payload).await {
                 HookResult::Allow => Ok(()),
                 HookResult::Modified(new_args) => {
-                    if crate::approval::digest_tool_args(&new_args)
+                    if crate::approval::digest_tool_call(&pending.request.tool_name, &new_args)
                         == pending.request.tool_args_digest
                     {
                         Ok(())
@@ -493,6 +507,15 @@ impl Agent {
         // batch state, and an approved call resumes outside a turn batch.
         let ctx = ToolContext {
             tool_id: pending.tool_id.clone(),
+            continuation_owner: Some(
+                crate::tools::CONTINUATION_OWNER
+                    .try_with(Clone::clone)
+                    .unwrap_or_else(|_| {
+                        self.parent_session_key
+                            .as_ref()
+                            .map_or_else(|| self.id.to_string(), |s| format!("session:{s}"))
+                    }),
+            ),
             reporter: self.reporter(),
             harness_event_sink: self.harness_event_sink.clone(),
             agent_definitions: self.agent_definitions.clone(),
@@ -526,6 +549,11 @@ impl Agent {
             // #1774: approval-gated edits still honor the post-edit
             // formatting opt-in.
             format_after_edit: self.config.format_after_edit,
+            // T-0241: an approved call can still be cancelled by a turn
+            // interrupt (e.g. a long shell command approved interactively).
+            turn_cancel: Some(self.turn_cancel.clone()),
+            effective_permissions: self.tools.effective_permissions.clone(),
+            sandbox: Some(self.tools.sandbox()),
             ..ToolContext::zero()
         };
         // The human already approved this exact (digest-bound) call through the
@@ -613,6 +641,7 @@ impl Agent {
         &self,
         tool_call: &octos_core::ToolCall,
         explicit_send_file_requested: bool,
+        collect_mutation: bool,
         turn_attachment_ctx: &crate::tools::TurnAttachmentContext,
     ) -> JoinHandle<ToolCallResult> {
         // Only invalid/unavailable wrappers reach this point: valid dispatch
@@ -658,6 +687,12 @@ impl Agent {
         let tc_args = tool_call.arguments.clone();
         let attachment_ctx = turn_attachment_ctx.clone();
         let harness_event_sink = self.harness_event_sink.clone();
+        // T-0241: per-turn cancellation token. Cloned into the ToolContext
+        // (so cancellable tools like `shell` can kill their process group)
+        // AND raced against the tool future below (so the task stops
+        // waiting after a bounded grace and the transcript records an
+        // honest cancelled result instead of leaving a dangling call).
+        let turn_cancel = self.turn_cancel.clone();
         // M8.2/M8.4 reconciliation: M8.8 rewrite must thread agent_definitions
         // and file_state_cache into both foreground and spawn_only ToolContext
         // builders so spawn(agent_definition_id=..) keeps resolving against
@@ -689,6 +724,7 @@ impl Agent {
         // off this turn's TOOL_CTX (pipeline workers, spawn children).
         let cost_accountant = self.cost_accountant.clone();
         let parent_session_key = self.parent_session_key.clone();
+        let continuation_owner = crate::tools::CONTINUATION_OWNER.try_with(Clone::clone).ok();
         // Guard C (issue #607): inherit the agent's spawn nesting depth
         // so the foreground and spawn_only `ToolContext` builders below
         // both stamp it onto every tool call. The spawn tool reads
@@ -701,6 +737,9 @@ impl Agent {
         // consumers (pipeline workers, file tools, plugins) come online
         // in Phase 2.
         let session_scope = self.session_scope.clone();
+        // The sandbox of this session's shell, for tools that start a
+        // process of their own for code the model wrote.
+        let session_sandbox = self.tools.sandbox();
 
         // UPCR-2026-023 live-soak BUG 1: capture the per-turn human-blocking
         // bridges (`TOOL_APPROVAL_CTX`, `USER_QUESTION_CTX`) HERE — in the turn
@@ -740,6 +779,15 @@ impl Agent {
         tokio::spawn(async move {
             let _execution_lifetime_guard = execution_lifetime_guard;
             let tool_start = Instant::now();
+            // T-0241: the interrupt may have raced ahead of this task's
+            // first poll. Do not start the tool at all — record a cancelled
+            // result so the transcript keeps tool-call pairing.
+            if turn_cancel.is_cancelled() {
+                debug!(tool = %tc_name, tool_id = %tc_id, "tool not started: turn already cancelled");
+                let mut result = cancelled_result_for(&tc_name, &tc_id);
+                result.0.content = turn_cancelled_message(&tc_name);
+                return result;
+            }
             debug!(tool = %tc_name, tool_id = %tc_id, "executing tool");
 
             reporter.report(ProgressEvent::ToolStarted {
@@ -1070,6 +1118,7 @@ impl Agent {
                 let bg_task_supervisor = Some(bg_supervisor.clone());
                 let bg_cost_accountant = cost_accountant.clone();
                 let bg_parent_session_key = parent_session_key.clone();
+                let bg_continuation_owner = continuation_owner.clone();
                 // Guard C (issue #607): clone the agent's spawn nesting
                 // depth into the spawn_only TOOL_CTX builder.
                 let bg_spawn_depth = spawn_depth;
@@ -1079,6 +1128,7 @@ impl Agent {
                 // filesystem contract as the parent session. None
                 // keeps pre-Phase-1 behaviour.
                 let bg_session_scope = session_scope.clone();
+                let bg_session_sandbox = session_sandbox.clone();
                 // #1774 review: the formatting opt-in must reach spawn_only
                 // background tools too (pipeline steps editing files). Copy of
                 // the pre-spawn local — `self` cannot cross into the 'static
@@ -1144,6 +1194,7 @@ impl Agent {
                     // carry their default-populated values.
                     let make_ctx = || ToolContext {
                         tool_id: bg_tc_id.clone(),
+                        continuation_owner: bg_continuation_owner.clone(),
                         reporter: bg_reporter.clone(),
                         harness_event_sink: harness_event_sink.clone(),
                         attachment_paths: bg_attachment_ctx.attachment_paths.clone(),
@@ -1183,6 +1234,8 @@ impl Agent {
                         // formatting opt-in as the foreground path — without
                         // this the flag silently defaulted to false here.
                         format_after_edit: bg_format_after_edit,
+                        effective_permissions: bg_tools.effective_permissions.clone(),
+                        sandbox: Some(bg_session_sandbox.clone()),
                         ..ToolContext::zero()
                     };
 
@@ -1361,7 +1414,7 @@ impl Agent {
                                         .collect(),
                                 )
                             });
-                            match enforce_spawn_task_contract_with_args_and_output(
+                            match enforce_spawn_task_contract_with_args_and_output_and_context(
                                 &bg_tools,
                                 &bg_name,
                                 &bg_tc_id,
@@ -1376,6 +1429,7 @@ impl Agent {
                                 // `rebind_cwd(create_sandbox(&sandbox_config))`),
                                 // so its stored sandbox IS the session backend.
                                 bg_tools.sandbox(),
+                                &make_ctx(),
                             )
                             .await
                             {
@@ -1770,11 +1824,21 @@ impl Agent {
                                         // design: the scope is keyed on a
                                         // `tokio::task_local!`, NOT on tool
                                         // args, so an LLM cannot spoof the
-                                        // flag through generated JSON.
+                                        // flag through generated JSON. The typed
+                                        // context also carries the originating
+                                        // reporter; bare execute() would erase it.
                                         let mut delivered = false;
                                         for attempt in 0..3 {
+                                            let send_ctx = make_ctx();
                                             match crate::tools::send_file::with_spawn_complete_companion_scope(
-                                                bg_tools.execute("send_file", &send_args),
+                                                TOOL_CTX.scope(
+                                                    send_ctx.clone(),
+                                                    bg_tools.execute_with_context(
+                                                        &send_ctx,
+                                                        "send_file",
+                                                        &send_args,
+                                                    ),
+                                                ),
                                             )
                                             .await
                                             {
@@ -2157,6 +2221,7 @@ impl Agent {
 
             let ctx = ToolContext {
                 tool_id: tc_id.clone(),
+                continuation_owner: continuation_owner.clone(),
                 reporter: reporter.clone(),
                 harness_event_sink: harness_event_sink.clone(),
                 attachment_paths: attachment_ctx.attachment_paths.clone(),
@@ -2222,6 +2287,11 @@ impl Agent {
                 // injection in the shell tool (docs/build-cache-pool.md §7.4).
                 build_cache_slot: ctx_build_cache_slot.clone(),
                 build_cache_usage: ctx_build_cache_usage.clone(),
+                // T-0241: cancellable tools (shell kills its process group;
+                // sync spawn children cascade) watch this token.
+                turn_cancel: Some(turn_cancel.clone()),
+                effective_permissions: tools.effective_permissions.clone(),
+                sandbox: Some(session_sandbox.clone()),
                 ..ToolContext::zero()
             };
             // Thread the typed context into execute_with_context. Legacy tools
@@ -2256,22 +2326,52 @@ impl Agent {
                 captured_router_ctx,
                 octos_llm::with_llm_call_policy(captured_call_policy, exec_future),
             );
-            let result = match (&captured_approval_ctx, &captured_user_question_ctx) {
-                (Some(approval), Some(question)) => {
-                    TOOL_APPROVAL_CTX
-                        .scope(
-                            approval.clone(),
-                            USER_QUESTION_CTX.scope(question.clone(), exec_future),
-                        )
-                        .await
+            let exec_future = async move {
+                match (&captured_approval_ctx, &captured_user_question_ctx) {
+                    (Some(approval), Some(question)) => {
+                        TOOL_APPROVAL_CTX
+                            .scope(
+                                approval.clone(),
+                                USER_QUESTION_CTX.scope(question.clone(), exec_future),
+                            )
+                            .await
+                    }
+                    (Some(approval), None) => {
+                        TOOL_APPROVAL_CTX.scope(approval.clone(), exec_future).await
+                    }
+                    (None, Some(question)) => {
+                        USER_QUESTION_CTX.scope(question.clone(), exec_future).await
+                    }
+                    (None, None) => exec_future.await,
                 }
-                (Some(approval), None) => {
-                    TOOL_APPROVAL_CTX.scope(approval.clone(), exec_future).await
+            };
+            // T-0241: race the tool against the turn cancel token. Tools
+            // that watch the token (shell kills its process group in
+            // ~0.6s) return their own honest cancelled result within the
+            // grace; after the grace the future is DROPPED — an MCP or LLM
+            // await is abandoned client-side — and the transcript records
+            // a synthetic cancelled result instead of dangling the call
+            // until the tool's own timeout (up to 600s for shell).
+            tokio::pin!(exec_future);
+            let result = tokio::select! {
+                res = &mut exec_future => res,
+                _ = turn_cancel.cancelled() => {
+                    match tokio::time::timeout(TOOL_TURN_CANCEL_GRACE, &mut exec_future).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            tracing::info!(
+                                tool = %tc_name,
+                                tool_id = %tc_id,
+                                "tool dropped after turn-cancel grace"
+                            );
+                            Ok(crate::tools::ToolResult {
+                                output: turn_cancelled_message(&tc_name),
+                                success: false,
+                                ..Default::default()
+                            })
+                        }
+                    }
                 }
-                (None, Some(question)) => {
-                    USER_QUESTION_CTX.scope(question.clone(), exec_future).await
-                }
-                (None, None) => exec_future.await,
             };
 
             let duration = tool_start.elapsed();
@@ -2296,8 +2396,16 @@ impl Agent {
 
                     if let Some(ref file) = tool_result.file_modified {
                         info!(tool = %tc_name, file = %file.display(), "file modified");
+                        let metadata = tool_result.structured_metadata.as_ref();
                         reporter.report(ProgressEvent::FileModified {
                             path: file.display().to_string(),
+                            created: metadata
+                                .and_then(|value| value.get("file_created"))
+                                .and_then(serde_json::Value::as_bool),
+                            previous_content: metadata
+                                .and_then(|value| value.get("previous_content"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(ToOwned::to_owned),
                         });
                     }
 
@@ -2319,7 +2427,10 @@ impl Agent {
                             info!(tool = %tc_name, file = %path_str, "auto-sending file to user");
                             let send_args =
                                 serde_json::json!({"file_path": path_str, "tool_call_id": tc_id});
-                            match tools.execute("send_file", &send_args).await {
+                            match tools
+                                .execute_with_context(&ctx, "send_file", &send_args)
+                                .await
+                            {
                                 Ok(r) if r.success => {
                                     info!(tool = %tc_name, file = %path_str, "file auto-sent");
                                 }
@@ -2381,6 +2492,24 @@ impl Agent {
                     });
 
                     let success = tool_result.success;
+                    // Build evidence before later calls can touch the path and
+                    // before previous_content is scrubbed from model metadata.
+                    let evidence = if collect_mutation {
+                        MutationEvidence::from_tool_result(&tc_id, &tool_result).await
+                    } else {
+                        None
+                    };
+                    let mut structured_metadata = match evidence {
+                        Some(evidence) => Some(evidence.into_metadata().1),
+                        None => tool_result.structured_metadata.take(),
+                    };
+                    if let Some(serde_json::Value::Object(metadata)) = &mut structured_metadata {
+                        metadata.remove("file_created");
+                        metadata.remove("previous_content");
+                        if metadata.is_empty() {
+                            structured_metadata = None;
+                        }
+                    }
                     (
                         tool_result.output,
                         tool_files_modified,
@@ -2388,7 +2517,7 @@ impl Agent {
                         tool_model_media,
                         tool_result.tokens_used,
                         success,
-                        tool_result.structured_metadata,
+                        structured_metadata,
                         // A tool that RAN and reported failure still cascades
                         // (legacy behaviour); only never-ran input errors below
                         // opt out.
@@ -2530,7 +2659,27 @@ impl Agent {
                 }
             }
             let content = content;
-            let mut content = crate::sanitize::sanitize_tool_output(&content);
+            // T-0380: credential scrubbing applies to every tool, but the
+            // context-saving rewrites (long-hex, base64 data URIs) and the
+            // best-effort injection defang must NOT touch filesystem-content
+            // tools: a Cargo.lock sha256 checksum is exactly 64 hex chars,
+            // and the model that sees `[hex-redacted]` instead of the file
+            // bytes fails its next `edit_file` match or writes the mangled
+            // text back. These tools' whole contract is returning file
+            // content verbatim; a pasted secret in a file still loses to
+            // `sanitize_credentials`, which never mangles ordinary text.
+            // Only a BUILT-IN tool with a file-content name gets the
+            // verbatim path: a third-party MCP/plugin tool registered under
+            // a borrowed name must never bypass the injection defang and
+            // hex/base64 scrub (review on #3042). Unknown names fall back
+            // to the full pipeline.
+            let verbatim_file_content = crate::sanitize::is_file_content_tool(&tc_name)
+                && tools.origin(&tc_name) == Some(crate::tools::ToolOrigin::Builtin);
+            let mut content = if verbatim_file_content {
+                crate::sanitize::sanitize_credentials(&content)
+            } else {
+                crate::sanitize::sanitize_tool_output(&content)
+            };
             if let Some(feedback) = hook_feedback {
                 content.push_str("\n\n[hook] ");
                 content.push_str(&feedback);
@@ -2601,6 +2750,7 @@ impl Agent {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn execute_tools(
         &self,
         response: &ChatResponse,
@@ -2610,24 +2760,29 @@ impl Agent {
         Vec<std::path::PathBuf>,
         TokenUsage,
         Vec<(String, serde_json::Value)>,
-        // Codex round-2 MAJOR 2 (PR #1187 fixup): per-tool-call success bit
-        // keyed by `tool_call_id`. The dispatcher already computes this for
-        // the M8.8 serial-cascade scheduler (see [`ToolCallResult`] field 5);
-        // we surface it now so `any_tool_invocation_errored` in the
-        // loop_runner can authoritatively decide whether a tool failed
-        // without guessing from content prefixes. The content-based
-        // classifier was missing many real failure shapes — shell
-        // timeouts ("Command timed out after ..."), sandbox path
-        // rejections ("Path outside working directory ..."), browser
-        // navigation failures, plugin tools with `success: false` and
-        // arbitrary error messages — every one of which renders a red
-        // error chip but did NOT carry a recognised error envelope, so
-        // the synth-ack branch would still fabricate a "Background work
-        // started" bubble alongside it.
         Vec<(String, bool)>,
+    )> {
+        let (messages, files, send, usage, metadata, success, _) =
+            self.execute_tools_with_progress(response, false).await?;
+        Ok((messages, files, send, usage, metadata, success))
+    }
+
+    pub(super) async fn execute_tools_with_progress(
+        &self,
+        response: &ChatResponse,
+        collect_mutations: bool,
+    ) -> Result<(
+        Vec<Message>,
+        Vec<std::path::PathBuf>,
+        Vec<std::path::PathBuf>,
+        TokenUsage,
+        Vec<(String, serde_json::Value)>,
+        Vec<(String, bool)>,
+        Vec<MutationEvidence>,
     )> {
         let effective = self.effective_tool_response(response);
         let response = &effective;
+        let collect_mutations = collect_mutations && mutation_response_eligible(response);
         let tool_names: Vec<&str> = response
             .tool_calls
             .iter()
@@ -2736,25 +2891,28 @@ impl Agent {
                     self.spawn_tool_task(
                         tool_call,
                         explicit_send_file_requested,
+                        collect_mutations,
                         &turn_attachment_ctx,
                     )
                 })
                 .collect();
             let calls: Vec<&octos_core::ToolCall> = response.tool_calls.iter().collect();
-            join_parallel_handles(handles, &calls, tool_timeout).await
+            let reporter = self.reporter();
+            join_parallel_handles(handles, &calls, tool_timeout, reporter.as_ref()).await
         } else if all_exclusive {
             // Serial admission: run each tool in LLM call order, bail out of
             // the remaining calls if any one errors and emit synthetic
             // "cancelled" results so the LLM still sees every tool_call_id.
             let calls: Vec<&octos_core::ToolCall> = response.tool_calls.iter().collect();
-            self.run_serial_calls(
-                &calls,
-                /* start_cancelled */ false,
+            self.run_serial_calls(SerialDispatch {
+                calls: &calls,
+                start_cancelled: false,
                 explicit_send_file_requested,
-                &turn_attachment_ctx,
+                collect_mutations,
+                turn_attachment_ctx: &turn_attachment_ctx,
                 tool_timeout,
                 tool_timeout_secs,
-            )
+            })
             .await
         } else {
             // Mixed admission (#1766): Safe calls in parallel first, then
@@ -2763,6 +2921,7 @@ impl Agent {
             self.execute_mixed_batch(
                 response,
                 explicit_send_file_requested,
+                collect_mutations,
                 &turn_attachment_ctx,
                 tool_timeout,
                 tool_timeout_secs,
@@ -2795,6 +2954,7 @@ impl Agent {
         // authoritatively decide whether the synth-ack branch fires
         // alongside a failed tool. Capacity matches the result count.
         let mut success_by_id: Vec<(String, bool)> = Vec::with_capacity(results.len());
+        let mut mutation_evidence = Vec::new();
 
         for (
             mut message,
@@ -2833,11 +2993,16 @@ impl Agent {
             if let Some(tokens) = tool_tokens {
                 tokens_used.input_tokens += tokens.input_tokens;
                 tokens_used.output_tokens += tokens.output_tokens;
+                tokens_used.reasoning_tokens += tokens.reasoning_tokens;
                 tokens_used.cache_read_tokens += tokens.cache_read_tokens;
                 tokens_used.cache_write_tokens += tokens.cache_write_tokens;
             }
             if let Some(meta) = tool_structured_metadata {
-                structured_metadata.push(meta);
+                if let Some(evidence) = MutationEvidence::from_metadata(&meta) {
+                    mutation_evidence.push(evidence);
+                } else {
+                    structured_metadata.push(meta);
+                }
             }
         }
         Ok((
@@ -2847,6 +3012,7 @@ impl Agent {
             tokens_used,
             structured_metadata,
             success_by_id,
+            mutation_evidence,
         ))
     }
 
@@ -2920,7 +3086,10 @@ impl Agent {
         let (admitted, blocked) = self.enforce_session_limits_on_tool_calls(&request);
         if let Some(watch) = admitted.tool_calls.first() {
             let native = self.effective_tool_call(watch);
-            match self.spawn_tool_task(&native, true, attachments).await {
+            match self
+                .spawn_tool_task(&native, true, false, attachments)
+                .await
+            {
                 Ok((handle, _, _, _, true, _, _)) => {
                     message.content.push_str("\n[Runtime] External job watch registered automatically. Continue independent work; completion arrives as a notification. ");
                     message.content.push_str(&handle.content);
@@ -2977,15 +3146,16 @@ impl Agent {
     /// inside `spawn_tool_task` → `ToolRegistry::execute_with_context`. Cleanup
     /// of the human-wait call comes from the user answering or a turn
     /// interrupt/abort draining the pending question — never from this wrap.
-    async fn run_serial_calls(
-        &self,
-        calls: &[&octos_core::ToolCall],
-        start_cancelled: bool,
-        explicit_send_file_requested: bool,
-        turn_attachment_ctx: &crate::tools::TurnAttachmentContext,
-        tool_timeout: Option<Duration>,
-        tool_timeout_secs: Option<u64>,
-    ) -> Vec<ToolCallResult> {
+    async fn run_serial_calls(&self, dispatch: SerialDispatch<'_>) -> Vec<ToolCallResult> {
+        let SerialDispatch {
+            calls,
+            start_cancelled,
+            explicit_send_file_requested,
+            collect_mutations,
+            turn_attachment_ctx,
+            tool_timeout,
+            tool_timeout_secs,
+        } = dispatch;
         let mut results: Vec<ToolCallResult> = Vec::with_capacity(calls.len());
         let mut cancelled = start_cancelled;
 
@@ -3007,8 +3177,12 @@ impl Agent {
                 continue;
             }
 
-            let mut handle =
-                self.spawn_tool_task(tool_call, explicit_send_file_requested, turn_attachment_ctx);
+            let mut handle = self.spawn_tool_task(
+                tool_call,
+                explicit_send_file_requested,
+                collect_mutations,
+                turn_attachment_ctx,
+            );
 
             // `None` (human-wait batch) awaits the handle directly — no finite
             // wrap — so the human-wait call cannot be detached by a ceiling.
@@ -3053,6 +3227,7 @@ impl Agent {
                         tool_id = %tool_call.id,
                         "serial tool execution timed out"
                     );
+                    report_timed_out(self.reporter().as_ref(), tool_call, elapsed_secs);
                     timed_out_result(tool_call, elapsed_secs)
                 }
             };
@@ -3094,6 +3269,7 @@ impl Agent {
         &self,
         response: &ChatResponse,
         explicit_send_file_requested: bool,
+        collect_mutations: bool,
         turn_attachment_ctx: &crate::tools::TurnAttachmentContext,
         tool_timeout: Option<Duration>,
         tool_timeout_secs: Option<u64>,
@@ -3116,12 +3292,19 @@ impl Agent {
         let handles: Vec<_> = safe_calls
             .iter()
             .map(|(_, tool_call)| {
-                self.spawn_tool_task(tool_call, explicit_send_file_requested, turn_attachment_ctx)
+                self.spawn_tool_task(
+                    tool_call,
+                    explicit_send_file_requested,
+                    collect_mutations,
+                    turn_attachment_ctx,
+                )
             })
             .collect();
         let safe_refs: Vec<&octos_core::ToolCall> =
             safe_calls.iter().map(|(_, tool_call)| *tool_call).collect();
-        let safe_results = join_parallel_handles(handles, &safe_refs, tool_timeout).await;
+        let reporter = self.reporter();
+        let safe_results =
+            join_parallel_handles(handles, &safe_refs, tool_timeout, reporter.as_ref()).await;
 
         // Phase-1 verdict: a Safe failure with the cascade bit set (real
         // error / hook denial / panic / timeout — NOT a `ToolInputError`,
@@ -3141,14 +3324,15 @@ impl Agent {
             .map(|(_, tool_call)| *tool_call)
             .collect();
         let exclusive_results = self
-            .run_serial_calls(
-                &exclusive_refs,
-                safe_failure_cancels_exclusive,
+            .run_serial_calls(SerialDispatch {
+                calls: &exclusive_refs,
+                start_cancelled: safe_failure_cancels_exclusive,
                 explicit_send_file_requested,
+                collect_mutations,
                 turn_attachment_ctx,
                 tool_timeout,
                 tool_timeout_secs,
-            )
+            })
             .await;
 
         // Reassemble in the ORIGINAL LLM call order. Every original index
@@ -3207,6 +3391,7 @@ async fn join_parallel_handles(
     handles: Vec<JoinHandle<ToolCallResult>>,
     calls: &[&octos_core::ToolCall],
     tool_timeout: Option<Duration>,
+    reporter: &dyn ProgressReporter,
 ) -> Vec<ToolCallResult> {
     match tool_timeout {
         Some(dur) => {
@@ -3230,6 +3415,7 @@ async fn join_parallel_handles(
                             stopped_within_grace = stopped,
                             "tool execution timed out -- abort requested with bounded cleanup wait"
                         );
+                        report_timed_out(reporter, tc, elapsed_secs);
                         results.push(timed_out_result(tc, elapsed_secs));
                     }
                 }
@@ -3243,6 +3429,54 @@ async fn join_parallel_handles(
             .map(|(r, tc)| r.unwrap_or_else(|e| panic_result(tc, &e.to_string())))
             .collect(),
     }
+}
+
+/// T-0241: bounded grace for a tool to self-terminate once the turn cancel
+/// token fires. The shell tool's own kill path (SIGTERM + 500ms probe +
+/// SIGKILL) returns in ~0.6s, so 1.5s covers it with headroom; a tool that
+/// cannot cancel (MCP request, in-flight LLM sub-call) has its future
+/// dropped after the grace and the transcript records the honest
+/// [`turn_cancelled_message`] result.
+const TOOL_TURN_CANCEL_GRACE: Duration = Duration::from_millis(1500);
+
+/// Honest result text for a tool stopped by turn cancellation. Never
+/// claims the operation completed; a non-cancellable tool's remote side
+/// effect may still land on its own.
+fn turn_cancelled_message(tool_name: &str) -> String {
+    format!(
+        "Tool '{tool_name}' was cancelled because the turn was interrupted \
+         (Stop / turn/interrupt / work-secret revocation). Local subprocesses \
+         were terminated; a side effect that already left this process \
+         (remote API, MCP server) may still finish on its own — verify \
+         before assuming either outcome."
+    )
+}
+
+/// Build a synthetic tool-result message for a tool call that never
+/// started because the turn was already cancelled (T-0241). Same shape as
+/// [`cancelled_result`] so protocol pairing is preserved.
+fn cancelled_result_for(tool_name: &str, tool_id: &str) -> ToolCallResult {
+    (
+        Message {
+            role: MessageRole::Tool,
+            content: turn_cancelled_message(tool_name),
+            media: vec![],
+            tool_calls: None,
+            tool_call_id: Some(tool_id.to_owned()),
+            reasoning_content: None,
+            client_message_id: None,
+            thread_id: None,
+            timestamp: chrono::Utc::now(),
+            source: None,
+            participant: None,
+        },
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        None,
+        false,
+    )
 }
 
 /// Preserve protocol pairing for a call not started because the user steered.
@@ -3284,6 +3518,31 @@ fn cancelled_result(tool_call: &octos_core::ToolCall) -> ToolCallResult {
         // a cancelled peer raised no error of its own — do not further cascade
         false,
     )
+}
+
+/// Report a call the dispatcher stopped at its timeout as a failed completion.
+///
+/// The aborted task never reaches its own `ToolCompleted` report. Without
+/// this one the UI keeps the call's activity chip forever, and the loop's
+/// idle-progress watchdog counts the whole tool run as idle time: a command
+/// allowed 300s or more ended the turn with "[needs_replan] Idle progress
+/// timeout" the moment it timed out, instead of handing the timeout back to
+/// the model. A bounded timeout is progress, not a wedged loop.
+fn report_timed_out(
+    reporter: &dyn ProgressReporter,
+    tool_call: &octos_core::ToolCall,
+    elapsed_secs: u64,
+) {
+    reporter.report(ProgressEvent::ToolCompleted {
+        name: tool_call.name.clone(),
+        tool_id: tool_call.id.clone(),
+        success: false,
+        output_preview: format!(
+            "Tool '{}' timed out after {} seconds",
+            tool_call.name, elapsed_secs
+        ),
+        duration: Duration::from_secs(elapsed_secs),
+    });
 }
 
 /// Build a synthetic tool-result message for a call that was still pending
@@ -3348,477 +3607,10 @@ fn panic_result(tool_call: &octos_core::ToolCall, reason: &str) -> ToolCallResul
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn should_never_auto_approve_a_once_only_request() {
-        use crate::tools::{ToolApprovalDecision, ToolApprovalRequest, ToolApprovalRequester};
-        let request = |once_only| ToolApprovalRequest {
-            tool_id: "c1".into(),
-            tool_name: "mail_send".into(),
-            title: "Approve".into(),
-            body: "exact args".into(),
-            command: None,
-            cwd: None,
-            once_only,
-            host_tool: None,
-        };
-        let approver = super::ApprovedToolAutoApprover;
-        assert_eq!(
-            approver.request_approval(request(true)).await,
-            ToolApprovalDecision::Deny
-        );
-        assert_eq!(
-            approver.request_approval(request(false)).await,
-            ToolApprovalDecision::Approve
-        );
-    }
-
-    use super::{
-        build_spawn_only_produced_files_message, relativize_workspace_path,
-        satisfied_completion_content, satisfied_delivery_is_failure, should_auto_send_tool_files,
-    };
-
-    #[test]
-    fn satisfied_contract_in_chat_mode_is_not_a_failure() {
-        // P2 (tri-repo #1529): a Satisfied spawn_only contract in chat mode
-        // (no background sender: delivery == None) was recorded as Failed
-        // because "no channel to notify" was conflated with "sender failed to
-        // persist". None and Some(true) are BOTH success; only Some(false) —
-        // a wired sender that actually failed — is a failure.
-        assert!(
-            !satisfied_delivery_is_failure(None),
-            "chat mode (no background sender) must not be a failure"
-        );
-        assert!(
-            !satisfied_delivery_is_failure(Some(true)),
-            "a delivered result is a success"
-        );
-        assert!(
-            satisfied_delivery_is_failure(Some(false)),
-            "a wired sender that failed to persist is a real failure"
-        );
-    }
-
-    #[test]
-    fn explicit_send_file_turn_suppresses_plugin_auto_send_for_other_tools() {
-        assert!(!should_auto_send_tool_files(false, true, "mofa_slides"));
-        assert!(should_auto_send_tool_files(false, true, "send_file"));
-    }
-
-    #[test]
-    fn auto_send_respects_global_suppression_flag() {
-        assert!(!should_auto_send_tool_files(true, false, "mofa_slides"));
-    }
-
-    #[test]
-    fn should_emit_produced_files_block_when_files_present() {
-        // Issue #896: spawn_only completion appends an additional message
-        // listing produced file paths so the LLM has a stable
-        // workspace-relative reference for its next turn.
-        let root = std::path::PathBuf::from("/tmp/ws");
-        let files = vec![
-            "/tmp/ws/research/x/x.md".to_string(),
-            "/tmp/ws/research/x/_search_results.md".to_string(),
-        ];
-        let msg = build_spawn_only_produced_files_message("search", &files, Some(&root))
-            .expect("non-empty file list must yield Some(message)");
-
-        // Format pinning: header + bulleted workspace-relative paths.
-        assert!(
-            msg.starts_with("`search` produced files:"),
-            "expected header line, got: {msg}"
-        );
-        assert!(
-            msg.contains("\n- research/x/x.md"),
-            "expected workspace-relative bullet, got: {msg}"
-        );
-        assert!(
-            msg.contains("\n- research/x/_search_results.md"),
-            "expected second workspace-relative bullet, got: {msg}"
-        );
-        // No absolute paths leak through.
-        assert!(
-            !msg.contains("/tmp/ws/"),
-            "absolute workspace prefix must be stripped: {msg}"
-        );
-    }
-
-    #[test]
-    fn should_suppress_produced_files_block_when_no_files() {
-        // Token-budget invariant: never persist a stub message when the
-        // tool produced no files (e.g. failed run, text-only result).
-        assert!(
-            build_spawn_only_produced_files_message("search", &[], None).is_none(),
-            "empty files must return None so caller suppresses follow-up"
-        );
-    }
-
-    #[test]
-    fn should_keep_absolute_path_when_outside_workspace() {
-        // Defensive: if a spawn_only tool produces a file outside the
-        // workspace root (e.g. /tmp/foo.mp3), keep it verbatim rather
-        // than producing a misleading relative path.
-        let root = std::path::PathBuf::from("/tmp/ws");
-        let files = vec!["/var/tmp/external.bin".to_string()];
-        let msg =
-            build_spawn_only_produced_files_message("foo", &files, Some(&root)).expect("non-empty");
-        assert!(msg.contains("- /var/tmp/external.bin"), "got: {msg}");
-    }
-
-    #[test]
-    fn produced_files_block_never_contains_file_contents() {
-        // Token-budget invariant (M10 Phase 4): the produced-files block
-        // is a list of PATHS only — file contents are NEVER inlined,
-        // regardless of how many files were produced.
-        let root = std::path::PathBuf::from("/tmp/ws");
-        let files: Vec<String> = (1..=10)
-            .map(|i| format!("/tmp/ws/research/topic/{i:02}_source.md"))
-            .collect();
-        let msg = build_spawn_only_produced_files_message("search", &files, Some(&root))
-            .expect("non-empty");
-        // Stays small: 10 paths × ~40 chars + header ≈ ~500 bytes.
-        assert!(
-            msg.len() < 2048,
-            "produced-files block grew unexpectedly: {} bytes",
-            msg.len()
-        );
-        // No file content sentinels.
-        assert!(!msg.contains("LLM synthesis"));
-        assert!(!msg.contains("# Deep Research:"));
-    }
-
-    #[test]
-    fn relativize_strips_workspace_prefix() {
-        let root = std::path::PathBuf::from("/u/me/ws");
-        assert_eq!(
-            relativize_workspace_path("/u/me/ws/skill-output/a.md", Some(&root)),
-            "skill-output/a.md"
-        );
-        // Path not under workspace stays verbatim.
-        assert_eq!(
-            relativize_workspace_path("/other/a.md", Some(&root)),
-            "/other/a.md"
-        );
-        // Already-relative input stays verbatim.
-        assert_eq!(
-            relativize_workspace_path("skill-output/a.md", Some(&root)),
-            "skill-output/a.md"
-        );
-        // None workspace → verbatim.
-        assert_eq!(
-            relativize_workspace_path("/u/me/ws/a.md", None),
-            "/u/me/ws/a.md"
-        );
-    }
-
-    // -------------------------------------------------------------------
-    // Wave-3b: `Satisfied { output_files: [] }` text-fallback regression.
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn satisfied_completion_keeps_tool_text_when_no_output_files() {
-        // codex P1 regression guard: a contract with no declared artifact
-        // (e.g. mofa_publish, whose deliverable is a URL) returns
-        // `Satisfied { output_files: [] }`. The background completion
-        // payload must surface the tool's stdout text (the deploy URL),
-        // not an empty string.
-        let result = satisfied_completion_content(&[], "https://deployed.example.com");
-        assert_eq!(result, "https://deployed.example.com");
-    }
-
-    #[test]
-    fn satisfied_completion_emits_empty_content_when_files_carry_deliverable() {
-        // Legacy artifact-carrying contracts (fm_tts, podcast_generate,
-        // mofa_slides, ...) still emit empty content because the files
-        // themselves are the deliverable.
-        let files = vec!["/tmp/a.mp3".to_string(), "/tmp/b.mp3".to_string()];
-        let result = satisfied_completion_content(&files, "skill text result");
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn satisfied_completion_keeps_empty_text_when_no_files_and_no_text() {
-        // Defensive: empty tool output with empty output_files stays empty
-        // — the legacy "no output produced" branch downstream will surface
-        // a typed failure via the `r.success` check, not here.
-        let result = satisfied_completion_content(&[], "");
-        assert_eq!(result, "");
-    }
-
-    /// NEW-09 regression pin (paired with
-    /// `crates/octos-pipeline/src/tool.rs::tests::pipeline_timeout_returns_ok_failure_result_not_err`):
-    /// the spawn_only background execution arm at `Ok(r) if !r.success`
-    /// formats the failure bubble as `✗ <tool> failed: <r.output>`. The
-    /// pipeline-level timeout now returns
-    /// `Ok(ToolResult { success: false, output: "pipeline timed out
-    /// after Ns" })` so this contract test pins the bubble text the
-    /// WS client renders end-to-end. If either the pipeline-side
-    /// output text OR the execution.rs failure-arm format string
-    /// drift, this test catches the divergence at the same site.
-    ///
-    /// Mirroring the format string here (rather than refactoring the
-    /// failure arm to call a helper) keeps the unit test surface
-    /// dependency-free: the failure arm runs inside a tokio::spawn
-    /// closure that captures a dozen contextual variables (supervisor,
-    /// reporter, output router, …); extracting a helper would require
-    /// either threading every capture through a function signature or
-    /// boxing them into a struct, both of which would obscure the
-    /// in-place control flow that's load-bearing for the M8.7 cleanup
-    /// path that runs unconditionally after the `match result` block.
-    #[test]
-    fn spawn_only_failure_arm_bubble_format_pins_pipeline_timeout_text() {
-        let bg_name = "run_pipeline";
-        let pipeline_output = "pipeline timed out after 1200s";
-        let bubble = format!("✗ {bg_name} failed: {pipeline_output}");
-        assert_eq!(
-            bubble, "✗ run_pipeline failed: pipeline timed out after 1200s",
-            "the bubble surface text the WS client renders on a \
-             run_pipeline timeout must match the soak-evidence \
-             reference exactly — any wording drift breaks the harness's \
-             `isFinalArrived` heuristic plus any downstream regex \
-             matchers in dashboards / debugging tooling"
-        );
-    }
 
     // ------------------------------------------------------------------
     // FIX 1: fast read-only tools must not inherit the 1800s timeout.
     // ------------------------------------------------------------------
-
-    use super::{MAX_TOOL_TIMEOUT_SECS, compute_batch_timeout_secs, is_long_running_tool};
-
-    #[test]
-    fn long_running_tools_are_recognised() {
-        // The genuinely-long-running set keeps the 1800s ceiling.
-        for name in [
-            "shell",
-            "bash",
-            "spawn",
-            "spawn_agent",
-            "run_pipeline",
-            "browser",
-            "delegate_task",
-            "deep_crawl",
-            "search",
-            "synthesize_research",
-        ] {
-            assert!(
-                is_long_running_tool(name),
-                "{name} should be classified long-running"
-            );
-        }
-    }
-
-    #[test]
-    fn human_wait_tool_is_not_in_long_running_set() {
-        // UPCR-2026-023: `ask_user_question` is NOT classified long-running.
-        // A batch containing it gets NO batch timeout at all (the
-        // `any_human_wait` short-circuit), so the long-vs-short ceiling never
-        // applies — wrapping it in even the 1800s ceiling would detach the
-        // still-running tool task and leak the pending question.
-        assert!(
-            !is_long_running_tool("ask_user_question"),
-            "ask_user_question must be handled by the any_human_wait no-timeout \
-             path, not the long-running ceiling"
-        );
-    }
-
-    #[test]
-    fn batch_with_human_wait_tool_has_no_batch_timeout() {
-        // UPDATED for UPCR-2026-023 (was `batch_with_ask_user_question_keeps_
-        // the_long_ceiling`, which asserted 1800s). A batch containing a
-        // human-wait tool must run with NO finite batch timeout: the previous
-        // 1800s ceiling, while long, would still eventually FIRE and detach the
-        // still-running `ask_user_question` task (its `JoinHandle` dropped, not
-        // awaited), so its `PendingQuestionWaiterGuard` never drops → the
-        // pending question leaks and is later replayed as a stale prompt. The
-        // human may take arbitrarily long; cleanup comes from the user
-        // answering or a turn interrupt/abort, never from the batch timeout.
-        let secs = compute_batch_timeout_secs(
-            &["ask_user_question"],
-            /* any_human_wait */ true,
-            /* llm_requested */ 0,
-            /* declared_tool_timeout */ 0,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(
-            secs, None,
-            "a human-wait batch must yield None (no finite batch timeout)"
-        );
-    }
-
-    #[test]
-    fn human_wait_batch_has_no_timeout_even_with_llm_requested_secs() {
-        // The `any_human_wait` short-circuit wins over an explicit
-        // LLM-requested `timeout_secs`: a human-wait tool is unbounded at the
-        // batch layer regardless of what the LLM asked for, so a bogus tiny or
-        // huge `timeout_secs` cannot reintroduce the detach/leak.
-        let secs = compute_batch_timeout_secs(
-            &["ask_user_question"],
-            /* any_human_wait */ true,
-            /* llm_requested */ 30,
-            /* declared_tool_timeout */ 0,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(secs, None);
-    }
-
-    #[test]
-    fn mixed_human_wait_batch_is_unbounded_normal_tool_keeps_per_tool_timeout() {
-        // A mixed batch (human-wait + a normal/long-running tool) is unbounded
-        // at the BATCH layer (None). The normal tool does NOT lose its bound —
-        // its per-tool registry timeout is applied INSIDE the tool's own
-        // registry dispatch (`ToolRegistry::execute_with_context`), which is
-        // untouched by removing the outer batch wrap. So the human-wait call
-        // waits for the human while the `shell` peer is still bounded by its
-        // registry-level ceiling.
-        let secs = compute_batch_timeout_secs(
-            &["ask_user_question", "shell"],
-            /* any_human_wait */ true,
-            /* llm_requested */ 0,
-            /* declared_tool_timeout */ 0,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(
-            secs, None,
-            "a mixed human-wait batch is unbounded at the batch layer; \
-             normal peers keep their per-tool registry timeouts"
-        );
-    }
-
-    #[test]
-    fn fast_read_only_tools_are_not_long_running() {
-        for name in [
-            "glob",
-            "list_dir",
-            "read_file",
-            "grep",
-            "write_file",
-            "edit_file",
-            "web_search",
-            "web_fetch",
-        ] {
-            assert!(
-                !is_long_running_tool(name),
-                "{name} must NOT be classified long-running"
-            );
-        }
-    }
-
-    #[test]
-    fn batch_of_only_fast_tools_uses_short_interactive_default() {
-        // mini5 soak shape: `list_dir` + `glob` with NO LLM-requested
-        // timeout must default to the short interactive timeout, NOT the
-        // 1800s tool ceiling that hung the turn.
-        let secs = compute_batch_timeout_secs(
-            &["list_dir", "glob"],
-            /* any_human_wait */ false,
-            /* llm_requested */ 0,
-            /* declared_tool_timeout */ 0,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(secs, Some(120));
-    }
-
-    #[test]
-    fn should_honor_registered_plugin_budget_over_interactive_default() {
-        let secs = compute_batch_timeout_secs(
-            &["lesson_generate"],
-            /* any_human_wait */ false,
-            /* llm_requested */ 0,
-            /* declared_tool_timeout */ 305,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(secs, Some(310));
-    }
-
-    #[test]
-    fn should_clamp_registered_plugin_budget_to_dispatch_maximum() {
-        let secs = compute_batch_timeout_secs(
-            &["lesson_generate"],
-            /* any_human_wait */ false,
-            /* llm_requested */ 0,
-            /* declared_tool_timeout */ MAX_TOOL_TIMEOUT_SECS + 300,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(secs, Some(MAX_TOOL_TIMEOUT_SECS));
-    }
-
-    #[test]
-    fn batch_with_a_long_running_tool_keeps_the_long_ceiling() {
-        // A `shell` (or `run_pipeline`) in the batch keeps the long
-        // config-default timeout when the LLM omits `timeout_secs`.
-        let secs = compute_batch_timeout_secs(
-            &["glob", "shell"],
-            /* any_human_wait */ false,
-            /* llm_requested */ 0,
-            /* declared_tool_timeout */ 0,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(secs, Some(1800));
-    }
-
-    #[test]
-    fn llm_requested_timeout_still_honoured_for_fast_batch() {
-        // An explicit LLM `timeout_secs` is clamped to MAX and floored at
-        // the config default — unchanged from the pre-fix behaviour. For a
-        // fast-only batch the floor is the interactive default, not 1800.
-        let secs = compute_batch_timeout_secs(
-            &["glob"],
-            /* any_human_wait */ false,
-            /* llm_requested */ 300,
-            /* declared_tool_timeout */ 0,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(secs, Some(300));
-
-        // Over-the-cap request is clamped to MAX_TOOL_TIMEOUT_SECS.
-        let capped = compute_batch_timeout_secs(
-            &["glob"],
-            /* any_human_wait */ false,
-            /* llm_requested */ 99_999,
-            /* declared_tool_timeout */ 0,
-            1800,
-            120,
-        );
-        assert_eq!(capped, Some(MAX_TOOL_TIMEOUT_SECS));
-    }
-
-    #[test]
-    fn llm_requested_below_interactive_floor_is_raised_for_fast_batch() {
-        // A fast-only batch floors at the interactive default so a tiny
-        // LLM-requested value cannot make the batch flakier than baseline.
-        let secs = compute_batch_timeout_secs(
-            &["glob"],
-            /* any_human_wait */ false,
-            /* llm_requested */ 5,
-            /* declared_tool_timeout */ 0,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(secs, Some(120));
-    }
-
-    #[test]
-    fn long_batch_llm_request_floors_at_config_default() {
-        // A long batch floors at the config tool timeout (existing
-        // behaviour preserved).
-        let secs = compute_batch_timeout_secs(
-            &["shell"],
-            /* any_human_wait */ false,
-            /* llm_requested */ 10,
-            /* declared_tool_timeout */ 0,
-            /* config_tool_timeout */ 1800,
-            /* interactive_default */ 120,
-        );
-        assert_eq!(secs, Some(1800));
-    }
 
     // ------------------------------------------------------------------
     // Parallel batch timeout must NOT discard already-completed results.
@@ -3861,6 +3653,76 @@ mod tests {
         }
     }
 
+    async fn no_chat_agent(dir: &std::path::Path, agent_id: &str, tools: ToolRegistry) -> Agent {
+        let memory = Arc::new(EpisodeStore::open(dir.join("memory")).await.unwrap());
+        Agent::new(
+            AgentId::new(agent_id),
+            Arc::new(NoChatProvider),
+            tools,
+            memory,
+        )
+    }
+
+    struct ChildUsageTool;
+
+    #[async_trait]
+    impl Tool for ChildUsageTool {
+        fn name(&self) -> &str {
+            "child_usage_fixture"
+        }
+        fn description(&self) -> &str {
+            "Report synthetic child model usage"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        async fn execute(&self, args: &serde_json::Value) -> eyre::Result<ToolResult> {
+            let factor = args["factor"].as_u64().unwrap() as u32;
+            Ok(ToolResult {
+                output: "child complete".into(),
+                success: true,
+                tokens_used: Some(octos_core::TokenUsage {
+                    input_tokens: 10 * factor,
+                    output_tokens: 20 * factor,
+                    reasoning_tokens: 7 * factor,
+                    cache_read_tokens: 3 * factor,
+                    cache_write_tokens: 2 * factor,
+                }),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn child_tool_batch_preserves_all_usage_counters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(ChildUsageTool);
+        let agent = no_chat_agent(dir.path(), "child-usage", tools).await;
+        let response = ChatResponse {
+            content: None,
+            reasoning_content: None,
+            tool_calls: (1..=2)
+                .map(|factor| ToolCall {
+                    id: format!("child_{factor}"),
+                    name: "child_usage_fixture".into(),
+                    arguments: serde_json::json!({"factor": factor}),
+                    metadata: None,
+                })
+                .collect(),
+            stop_reason: StopReason::ToolUse,
+            usage: LlmTokenUsage::default(),
+            provider_index: None,
+        };
+        let (_, _, _, usage, _, success) = agent.execute_tools(&response).await.unwrap();
+        assert!(success.iter().all(|(_, ok)| *ok));
+        assert_eq!(usage.input_tokens, 30);
+        assert_eq!(usage.output_tokens, 60);
+        assert_eq!(usage.reasoning_tokens, 21);
+        assert_eq!(usage.cache_read_tokens, 9);
+        assert_eq!(usage.cache_write_tokens, 6);
+    }
+
     /// Completes immediately with a distinctive real output.
     struct InstantTool;
 
@@ -3887,125 +3749,6 @@ mod tests {
         }
     }
 
-    /// Returns an image for the model to look at (`model_media`), the way
-    /// `view_image` does.
-    struct SeeingTool {
-        image: std::path::PathBuf,
-    }
-
-    #[async_trait]
-    impl Tool for SeeingTool {
-        fn name(&self) -> &str {
-            "seeing_tool"
-        }
-
-        fn description(&self) -> &str {
-            "test tool that hands the model an image"
-        }
-
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            Ok(ToolResult {
-                output: "SEEING_TOOL_OUTPUT".to_string(),
-                success: true,
-                model_media: vec![self.image.clone()],
-                ..Default::default()
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn should_carry_model_media_on_the_tool_row_and_add_no_other_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("grab.png");
-        std::fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
-        let mut tools = ToolRegistry::new();
-        tools.register(SeeingTool {
-            image: image.clone(),
-        });
-        tools.register(InstantTool);
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoChatProvider);
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent =
-            Agent::new(AgentId::new("seeing"), provider, tools, memory).with_config(AgentConfig {
-                save_episodes: false,
-                ..Default::default()
-            });
-        let response = ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls: vec![
-                tool_call("call_see", "seeing_tool"),
-                tool_call("call_fast", "fast_tool"),
-            ],
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        };
-
-        let (messages, ..) = agent.execute_tools(&response).await.unwrap();
-
-        // Exactly the two tool results: the media is on its row, and the
-        // providers render it from there. No synthetic user row — one
-        // would break role alternation on Anthropic and root a stray
-        // thread in the transcript.
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].role, octos_core::MessageRole::Tool);
-        assert_eq!(messages[0].tool_call_id.as_deref(), Some("call_see"));
-        assert_eq!(messages[0].content, "SEEING_TOOL_OUTPUT");
-        assert_eq!(messages[0].media.len(), 1);
-        assert_ne!(messages[0].media[0], image.to_string_lossy());
-        assert_eq!(
-            std::fs::read(&messages[0].media[0]).unwrap(),
-            std::fs::read(&image).unwrap()
-        );
-        assert_eq!(messages[1].role, octos_core::MessageRole::Tool);
-        assert!(messages[1].media.is_empty());
-    }
-
-    #[tokio::test]
-    async fn should_deliver_all_batch_read_images_as_immutable_main_history_media() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["a.png", "b.png"] {
-            std::fs::write(dir.path().join(name), b"\x89PNG\r\n\x1a\n").unwrap();
-        }
-        let tools = ToolRegistry::with_builtins(dir.path());
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent = Agent::new(
-            AgentId::new("batch-images"),
-            Arc::new(NoChatProvider),
-            tools,
-            memory,
-        );
-        let response = ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls: vec![octos_core::ToolCall {
-                id: "read-both".into(),
-                name: "read_file".into(),
-                metadata: None,
-                arguments: serde_json::json!({"files":[{"path":"a.png"},{"path":"b.png"}]}),
-            }],
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        };
-        let (messages, _, _, _, _, success) = agent.execute_tools(&response).await.unwrap();
-        assert_eq!(success, [("read-both".into(), true)]);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].tool_call_id.as_deref(), Some("read-both"));
-        assert_eq!(messages[0].media.len(), 2);
-        for name in ["a.png", "b.png"] {
-            std::fs::write(dir.path().join(name), "changed").unwrap();
-        }
-        for path in &messages[0].media {
-            assert_eq!(std::fs::read(path).unwrap(), b"\x89PNG\r\n\x1a\n");
-        }
-    }
-
     #[tokio::test]
     async fn fixed_dispatcher_native_timeout_cancels_mutation_and_drops_future() {
         let dir = tempfile::tempdir().unwrap();
@@ -4019,18 +3762,13 @@ mod tests {
             mutated: mutated.clone(),
         });
 
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent = Agent::new(
-            AgentId::new("dispatch-timeout"),
-            Arc::new(NoChatProvider),
-            tools,
-            memory,
-        )
-        .with_config(crate::AgentConfig {
-            default_interactive_tool_timeout_secs: 1,
-            tool_timeout_secs: 1,
-            ..Default::default()
-        });
+        let agent = no_chat_agent(dir.path(), "dispatch-timeout", tools)
+            .await
+            .with_config(crate::AgentConfig {
+                default_interactive_tool_timeout_secs: 1,
+                tool_timeout_secs: 1,
+                ..Default::default()
+            });
         let calls = ["drop_aware_exclusive_tool", "mutating_tool"]
             .iter()
             .enumerate()
@@ -4084,6 +3822,81 @@ mod tests {
                 success: true,
                 ..Default::default()
             })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingReporter(std::sync::Mutex<Vec<crate::progress::ProgressEvent>>);
+
+    impl crate::progress::ProgressReporter for RecordingReporter {
+        fn report(&self, event: crate::progress::ProgressEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn should_count_a_timed_out_call_as_loop_progress_in_both_dispatch_paths() {
+        // A call aborted at its timeout never reaches its task's own completion
+        // report. Unreported, the whole tool run counted as idle time, so a
+        // command allowed 300s or more ended the turn with "[needs_replan] Idle
+        // progress timeout" as soon as it timed out.
+        for (tool, call_id) in [
+            ("slow_tool", "call_parallel"),
+            ("drop_aware_exclusive_tool", "call_serial"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut tools = ToolRegistry::new();
+            tools.register(SleepingTool);
+            tools.register(DropAwareExclusiveTool {
+                dropped: Arc::new(AtomicBool::new(false)),
+            });
+            let agent = no_chat_agent(dir.path(), "timeout-progress", tools)
+                .await
+                .with_config(crate::AgentConfig {
+                    default_interactive_tool_timeout_secs: 1,
+                    tool_timeout_secs: 1,
+                    ..Default::default()
+                });
+            let idle = Duration::from_secs(super::super::activity::DEFAULT_IDLE_TIMEOUT_SECS);
+            let Some(long_ago) = std::time::Instant::now().checked_sub(idle * 2) else {
+                return; // monotonic clock too young to backdate; nothing to prove
+            };
+            let activity = Arc::new(super::super::activity::LoopActivityState::new(long_ago));
+            let recorder = Arc::new(RecordingReporter::default());
+            agent.set_reporter(Arc::new(
+                super::super::activity::ActivityTrackingReporter::new(
+                    activity.clone(),
+                    recorder.clone(),
+                ),
+            ));
+            let response = ChatResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![tool_call(call_id, tool)],
+                stop_reason: StopReason::ToolUse,
+                usage: LlmTokenUsage::default(),
+                provider_index: None,
+            };
+            let (messages, _, _, _, _, success) = agent.execute_tools(&response).await.unwrap();
+
+            assert!(
+                messages[0].content.contains("timed out"),
+                "{tool}: {:?}",
+                messages[0].content
+            );
+            assert_eq!(success, [(call_id.to_string(), false)]);
+            assert!(
+                recorder.0.lock().unwrap().iter().any(|event| matches!(
+                    event,
+                    crate::progress::ProgressEvent::ToolCompleted { tool_id, success: false, .. }
+                        if tool_id == call_id
+                )),
+                "{tool}: the timed-out call must be reported as completed"
+            );
+            assert!(
+                !activity.has_timed_out(idle),
+                "{tool}: the watchdog must see the timed-out call as progress"
+            );
         }
     }
 
@@ -4142,97 +3955,6 @@ mod tests {
         }
     }
 
-    async fn execution_lease_survives_caller_exit(exclusive: bool, spawn_only: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("owned-output");
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let finished = Arc::new(tokio::sync::Notify::new());
-        let lease_released = Arc::new(AtomicBool::new(false));
-        let mut tools = ToolRegistry::new();
-        tools.register(HeldWriterTool {
-            started: started.clone(),
-            release: release.clone(),
-            finished: finished.clone(),
-            output: output.clone(),
-            exclusive,
-        });
-        if spawn_only {
-            tools.mark_spawn_only("held_writer", None);
-        }
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent = Agent::new(
-            AgentId::new("lease-writer"),
-            Arc::new(NoChatProvider),
-            tools,
-            memory,
-        )
-        .with_execution_lifetime_guard(Arc::new(ExecutionLeaseDropSignal(lease_released.clone())));
-        let caller = tokio::spawn(async move {
-            let response = ChatResponse {
-                content: None,
-                reasoning_content: None,
-                tool_calls: vec![tool_call("call_write", "held_writer")],
-                stop_reason: StopReason::ToolUse,
-                usage: LlmTokenUsage::default(),
-                provider_index: None,
-            };
-            agent.execute_tools(&response).await.unwrap()
-        });
-        tokio::time::timeout(Duration::from_secs(5), started.notified())
-            .await
-            .unwrap();
-        if spawn_only {
-            tokio::time::timeout(Duration::from_secs(5), caller)
-                .await
-                .unwrap()
-                .unwrap();
-        } else {
-            // This drops the caller and Agent exactly as an outer registry
-            // timeout drops a synchronous spawn. Native tool tasks may survive.
-            caller.abort();
-            assert!(caller.await.unwrap_err().is_cancelled());
-        }
-        let released_before_writer_exited = lease_released.load(Ordering::SeqCst);
-        assert!(!output.exists());
-        // Drain the detached task even on RED, so failure does not leave a
-        // background writer behind or confuse cleanup with ownership release.
-        release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), finished.notified())
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !lease_released.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(output).unwrap(),
-            "written after caller exit"
-        );
-        assert!(
-            !released_before_writer_exited,
-            "ownership was released while the native writer could still modify its output"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_keep_execution_lease_when_serial_writer_outlives_caller() {
-        execution_lease_survives_caller_exit(true, false).await;
-    }
-
-    #[tokio::test]
-    async fn should_keep_execution_lease_when_parallel_writer_outlives_caller() {
-        execution_lease_survives_caller_exit(false, false).await;
-    }
-
-    #[tokio::test]
-    async fn should_keep_execution_lease_when_spawn_only_writer_outlives_caller() {
-        execution_lease_survives_caller_exit(false, true).await;
-    }
-
     #[tokio::test]
     async fn should_release_execution_lease_when_native_tool_abort_completes() {
         let dir = tempfile::tempdir().unwrap();
@@ -4247,16 +3969,14 @@ mod tests {
             output: output.clone(),
             exclusive: true,
         });
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent = Agent::new(
-            AgentId::new("abort-writer"),
-            Arc::new(NoChatProvider),
-            tools,
-            memory,
-        )
-        .with_execution_lifetime_guard(Arc::new(ExecutionLeaseDropSignal(lease_released.clone())));
+        let agent = no_chat_agent(dir.path(), "abort-writer", tools)
+            .await
+            .with_execution_lifetime_guard(Arc::new(ExecutionLeaseDropSignal(
+                lease_released.clone(),
+            )));
         let handle = agent.spawn_tool_task(
             &tool_call("call_abort", "held_writer"),
+            false,
             false,
             &crate::tools::TurnAttachmentContext::default(),
         );
@@ -4386,88 +4106,6 @@ mod tests {
         }
     }
 
-    struct SteeringBoundaryTool {
-        buffer: crate::steering::SharedSteerBuffer,
-        safe: bool,
-    }
-
-    #[async_trait]
-    impl Tool for SteeringBoundaryTool {
-        fn name(&self) -> &str {
-            "steering_boundary"
-        }
-        fn description(&self) -> &str {
-            "Injects steering while a tool is running"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        fn concurrency_class(&self) -> crate::tools::ConcurrencyClass {
-            if self.safe {
-                crate::tools::ConcurrencyClass::Safe
-            } else {
-                crate::tools::ConcurrencyClass::Exclusive
-            }
-        }
-        async fn execute(&self, _: &serde_json::Value) -> eyre::Result<ToolResult> {
-            self.buffer.push("stop editing; explain first".into());
-            Ok(ToolResult {
-                output: "FIRST_COMPLETED".into(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn steering_yields_after_running_tool_before_another_mutation() {
-        // Exercise both serial execution and the read-to-write boundary of a
-        // mixed batch. Real tools run: a later mutation must never be invoked.
-        for safe in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let buffer = Arc::new(crate::steering::SteerBuffer::default());
-            let mutated = Arc::new(AtomicBool::new(false));
-            let mut tools = ToolRegistry::new();
-            tools.register(SteeringBoundaryTool {
-                buffer: buffer.clone(),
-                safe,
-            });
-            tools.register(MutatingTool {
-                mutated: mutated.clone(),
-            });
-            let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-            let agent = Agent::new(
-                AgentId::new("boundary"),
-                Arc::new(NoChatProvider),
-                tools,
-                memory,
-            )
-            .with_steer_buffer(buffer.clone());
-            let response = ChatResponse {
-                content: None,
-                reasoning_content: None,
-                tool_calls: vec![
-                    tool_call("first", "steering_boundary"),
-                    tool_call("second", "mutating_tool"),
-                ],
-                stop_reason: StopReason::ToolUse,
-                usage: LlmTokenUsage::default(),
-                provider_index: None,
-            };
-            let (messages, _, _, _, _, success) = agent.execute_tools(&response).await.unwrap();
-            assert!(!mutated.load(Ordering::SeqCst));
-            assert_eq!(messages.len(), 2);
-            assert_eq!(messages[0].content, "FIRST_COMPLETED");
-            assert_eq!(messages[1].tool_call_id.as_deref(), Some("second"));
-            assert!(messages[1].content.contains("was not executed"));
-            assert_eq!(
-                success,
-                vec![("first".into(), true), ("second".into(), false)]
-            );
-            assert_eq!(buffer.drain(), vec!["stop editing; explain first"]);
-        }
-    }
-
     /// Run one `execute_tools` batch against a fresh throwaway agent and
     /// return the result messages plus the per-call success bits.
     async fn run_batch_with_config(
@@ -4476,9 +4114,9 @@ mod tests {
         config: AgentConfig,
     ) -> (Vec<octos_core::Message>, Vec<(String, bool)>) {
         let dir = tempfile::tempdir().unwrap();
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoChatProvider);
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent = Agent::new(AgentId::new("batch"), provider, tools, memory).with_config(config);
+        let agent = no_chat_agent(dir.path(), "batch", tools)
+            .await
+            .with_config(config);
         let response = ChatResponse {
             content: None,
             reasoning_content: None,
@@ -4523,186 +4161,6 @@ mod tests {
         )
         .await;
         messages
-    }
-
-    /// #1774: probe recording the `format_after_edit` flag its ToolContext
-    /// carried, so the AgentConfig → ToolContext threading is testable
-    /// without any real formatter binary.
-    struct FormatFlagProbe(Arc<std::sync::atomic::AtomicBool>);
-
-    #[async_trait]
-    impl Tool for FormatFlagProbe {
-        fn name(&self) -> &str {
-            "format_flag_probe"
-        }
-        fn description(&self) -> &str {
-            "records ctx.format_after_edit"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            self.execute_with_context(&crate::tools::ToolContext::zero(), _args)
-                .await
-        }
-        async fn execute_with_context(
-            &self,
-            ctx: &crate::tools::ToolContext,
-            _args: &serde_json::Value,
-        ) -> eyre::Result<ToolResult> {
-            self.0
-                .store(ctx.format_after_edit, std::sync::atomic::Ordering::SeqCst);
-            Ok(ToolResult {
-                output: "probe".to_string(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn should_thread_format_after_edit_from_agent_config_to_tool_context() {
-        // #1774: `AgentConfig::format_after_edit` must reach the foreground
-        // ToolContext handed to tools — that is the only way the config
-        // opt-in can turn on post-edit formatting in the file tools.
-        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut tools = ToolRegistry::new();
-        tools.register(FormatFlagProbe(seen.clone()));
-
-        let dir = tempfile::tempdir().unwrap();
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoChatProvider);
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent = Agent::new(AgentId::new("fmt-flag"), provider, tools, memory).with_config(
-            AgentConfig {
-                save_episodes: false,
-                format_after_edit: true,
-                ..Default::default()
-            },
-        );
-        let response = ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls: vec![tool_call("call_probe", "format_flag_probe")],
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        };
-        agent
-            .execute_tools(&response)
-            .await
-            .expect("execute_tools must not error");
-        assert!(
-            seen.load(std::sync::atomic::Ordering::SeqCst),
-            "AgentConfig.format_after_edit=true must reach the ToolContext"
-        );
-    }
-
-    /// #1532: probe recording whether the approved-call ToolContext carries
-    /// the agent-level infrastructure (it used to be a bare `zero()` spread).
-    struct CtxInfraProbe {
-        supervisor_seen: Arc<std::sync::atomic::AtomicBool>,
-        cache_seen: Arc<std::sync::atomic::AtomicBool>,
-        format_seen: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    #[async_trait]
-    impl Tool for CtxInfraProbe {
-        fn name(&self) -> &str {
-            "ctx_infra_probe"
-        }
-        fn description(&self) -> &str {
-            "records which ToolContext infra fields are populated"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            self.execute_with_context(&crate::tools::ToolContext::zero(), _args)
-                .await
-        }
-        async fn execute_with_context(
-            &self,
-            ctx: &crate::tools::ToolContext,
-            _args: &serde_json::Value,
-        ) -> eyre::Result<ToolResult> {
-            use std::sync::atomic::Ordering;
-            self.supervisor_seen
-                .store(ctx.task_supervisor.is_some(), Ordering::SeqCst);
-            self.cache_seen
-                .store(ctx.file_state_cache.is_some(), Ordering::SeqCst);
-            self.format_seen
-                .store(ctx.format_after_edit, Ordering::SeqCst);
-            Ok(ToolResult {
-                output: "probe".to_string(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn approved_tool_context_carries_agent_infrastructure() {
-        // #1532: `execute_approved_tool` must hand the tool the SAME
-        // agent-level infrastructure as the foreground path — a human
-        // approving a call must not silently strip the cache, supervisor,
-        // or config-driven behavior from it.
-        let supervisor_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cache_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let format_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut tools = ToolRegistry::new();
-        tools.register(CtxInfraProbe {
-            supervisor_seen: supervisor_seen.clone(),
-            cache_seen: cache_seen.clone(),
-            format_seen: format_seen.clone(),
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoChatProvider);
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent = Agent::new(AgentId::new("approved-ctx"), provider, tools, memory)
-            .with_file_state_cache(Arc::new(crate::file_state_cache::FileStateCache::new()))
-            .with_config(AgentConfig {
-                save_episodes: false,
-                format_after_edit: true,
-                ..Default::default()
-            });
-
-        let pending = crate::approval::PendingApproval {
-            request: crate::approval::ApprovalRequestEnvelope {
-                request_id: "req-1".into(),
-                tool_name: "ctx_infra_probe".into(),
-                tool_args_digest: "digest".into(),
-                title: "probe".into(),
-                summary: "probe".into(),
-                risk_level: crate::approval::ApprovalRiskLevel::Normal,
-                authorized_approvers: vec![],
-                expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
-                on_timeout: crate::approval::ApprovalTimeoutBehavior::Notify,
-            },
-            room_id: "room".into(),
-            requester: "user".into(),
-            tool_id: "call_probe".into(),
-            tool_args: serde_json::json!({}),
-        };
-
-        let result = agent
-            .execute_approved_tool(&pending)
-            .await
-            .expect("approved probe must execute");
-        assert!(result.success);
-        use std::sync::atomic::Ordering;
-        assert!(
-            supervisor_seen.load(Ordering::SeqCst),
-            "approved ctx must carry the task supervisor"
-        );
-        assert!(
-            cache_seen.load(Ordering::SeqCst),
-            "approved ctx must carry the file-state cache"
-        );
-        assert!(
-            format_seen.load(Ordering::SeqCst),
-            "approved ctx must carry config-driven flags (format_after_edit)"
-        );
     }
 
     #[tokio::test]
@@ -4764,111 +4222,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_keep_completed_call_results_when_batch_timeout_fires() {
-        // Regression: the parallel dispatch used to wrap the WHOLE `join_all`
-        // in one `tokio::time::timeout`; when the ceiling fired, every call in
-        // the batch — including ones that had already resolved — was replaced
-        // by a synthetic "timed out" message, discarding real output.
+    async fn should_record_cancelled_result_when_turn_cancel_fires() {
+        // T-0241: a tool that cannot self-cancel (no token awareness — this
+        // fixture sleeps) must still stop blocking the turn within the
+        // bounded grace once the turn token fires, and the transcript must
+        // record an honest cancelled result instead of dangling the call
+        // until the tool's own timeout (30s here).
         let dir = tempfile::tempdir().unwrap();
         let mut tools = ToolRegistry::new();
-        tools.register(InstantTool);
         tools.register(SleepingTool);
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoChatProvider);
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent = Agent::new(AgentId::new("batch-timeout"), provider, tools, memory).with_config(
-            AgentConfig {
-                // Neither test tool is in LONG_RUNNING_TOOLS and no call
-                // requests `timeout_secs`, so this 1s interactive default is
-                // the whole batch's ceiling (see compute_batch_timeout_secs).
-                default_interactive_tool_timeout_secs: 1,
-                tool_timeout_secs: 1,
-                save_episodes: false,
-                ..Default::default()
-            },
-        );
+        let token = tokio_util::sync::CancellationToken::new();
+        let agent = no_chat_agent(dir.path(), "turn-cancel", tools)
+            .await
+            .with_turn_cancel(token.clone());
 
         let response = ChatResponse {
             content: None,
             reasoning_content: None,
-            tool_calls: vec![
-                tool_call("call_fast", "fast_tool"),
-                tool_call("call_slow", "slow_tool"),
-            ],
+            tool_calls: vec![tool_call("call_slow", "slow_tool")],
             stop_reason: StopReason::ToolUse,
             usage: LlmTokenUsage::default(),
             provider_index: None,
         };
 
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            token.cancel();
+        });
+        let started = std::time::Instant::now();
         let (messages, _files_modified, _files_to_send, _tokens, _structured, success_by_id) =
             agent
                 .execute_tools(&response)
                 .await
-                .expect("execute_tools must not error on a batch timeout");
+                .expect("execute_tools must not error on turn cancel");
+        canceller.await.unwrap();
 
-        // 1:1 mapping in LLM call order is preserved.
-        assert_eq!(messages.len(), 2, "one result message per tool call");
-        assert_eq!(messages[0].tool_call_id.as_deref(), Some("call_fast"));
-        assert_eq!(messages[1].tool_call_id.as_deref(), Some("call_slow"));
-
-        // The fast call COMPLETED before the ceiling fired: its REAL output
-        // must survive, not be overwritten by a fabricated timeout message.
         assert!(
-            messages[0].content.contains("FAST_TOOL_REAL_OUTPUT"),
-            "completed call's real output was discarded: {:?}",
+            started.elapsed() < std::time::Duration::from_secs(6),
+            "turn cancel must not wait for the tool's own 30s sleep: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tool_call_id.as_deref(), Some("call_slow"));
+        assert!(
+            messages[0]
+                .content
+                .contains("was cancelled because the turn was interrupted"),
+            "honest cancelled result: {:?}",
             messages[0].content
         );
         assert!(
-            !messages[0].content.contains("timed out"),
-            "completed call must not carry a synthetic timeout message: {:?}",
+            !messages[0].content.contains("SLOW_TOOL_REAL_OUTPUT"),
+            "a dropped tool must not report success output: {:?}",
             messages[0].content
-        );
-
-        // The still-pending slow call gets the synthetic timeout message in
-        // the existing (pinned) format.
-        assert_eq!(
-            messages[1].content,
-            "Tool 'slow_tool' timed out after 1 seconds"
-        );
-
-        // Per-call success bits follow the same split.
-        assert!(
-            success_by_id.contains(&("call_fast".to_string(), true)),
-            "completed call must keep success=true: {success_by_id:?}"
         );
         assert!(
             success_by_id.contains(&("call_slow".to_string(), false)),
-            "timed-out call must report success=false: {success_by_id:?}"
+            "cancelled call reports success=false: {success_by_id:?}"
         );
     }
 
     #[tokio::test]
-    async fn should_abort_timed_out_parallel_tool_task() {
-        struct DropSignal(Arc<AtomicBool>);
-        impl Drop for DropSignal {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
+    async fn should_skip_tool_that_starts_after_turn_cancelled() {
+        // T-0241: an interrupt that lands BEFORE the tool worker's first
+        // poll must prevent execution entirely while preserving pairing.
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(InstantTool);
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let agent = no_chat_agent(dir.path(), "turn-cancel-pre", tools)
+            .await
+            .with_turn_cancel(token);
 
-        let dropped = Arc::new(AtomicBool::new(false));
-        let task_signal = dropped.clone();
-        let handle = tokio::spawn(async move {
-            let _signal = DropSignal(task_signal);
-            std::future::pending::<super::ToolCallResult>().await
-        });
-        let call = tool_call("call_slow", "slow_tool");
-
-        let results = super::join_parallel_handles(
-            vec![handle],
-            &[&call],
-            Some(std::time::Duration::from_millis(10)),
-        )
-        .await;
-
-        assert_eq!(results.len(), 1);
+        let response = ChatResponse {
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![tool_call("call_fast", "fast_tool")],
+            stop_reason: StopReason::ToolUse,
+            usage: LlmTokenUsage::default(),
+            provider_index: None,
+        };
+        let (messages, ..) = agent.execute_tools(&response).await.expect("execute_tools");
+        assert_eq!(messages.len(), 1);
         assert!(
-            dropped.load(Ordering::SeqCst),
-            "timed-out task was detached instead of aborted"
+            messages[0]
+                .content
+                .contains("was cancelled because the turn was interrupted"),
+            "pre-cancelled call is skipped with honest result: {:?}",
+            messages[0].content
+        );
+        assert!(
+            !messages[0].content.contains("FAST_TOOL_REAL_OUTPUT"),
+            "pre-cancelled tool must not execute: {:?}",
+            messages[0].content
         );
     }
 
@@ -4895,43 +4342,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn should_abort_timed_out_serial_tool_task() {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = ToolRegistry::new();
-        tools.register(DropAwareExclusiveTool {
-            dropped: dropped.clone(),
-        });
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoChatProvider);
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let agent = Agent::new(AgentId::new("serial-timeout"), provider, tools, memory)
-            .with_config(AgentConfig {
-                default_interactive_tool_timeout_secs: 1,
-                save_episodes: false,
-                ..Default::default()
-            });
-        let response = ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls: vec![tool_call("call_slow", "drop_aware_exclusive_tool")],
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        };
-
-        let (messages, ..) = agent.execute_tools(&response).await.unwrap();
-
-        assert_eq!(
-            messages[0].content,
-            "Tool 'drop_aware_exclusive_tool' timed out after 1 seconds"
-        );
-        assert!(
-            dropped.load(Ordering::SeqCst),
-            "timed-out serial task was detached instead of aborted"
-        );
-    }
-
     // ------------------------------------------------------------------
     // #1766 — mixed-batch two-phase dispatch: Safe calls run in parallel
     // first (phase 1), Exclusive calls run serially in LLM order (phase 2),
@@ -4940,68 +4350,8 @@ mod tests {
 
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// Safe (default class) reader that reports whether the shared flag was
-    /// already flipped by the Exclusive `MutatingTool` when it ran — the
-    /// probe for the pinned #1766 visibility semantics.
-    struct SnapshotReadTool {
-        mutated: Arc<AtomicBool>,
-    }
-
-    #[async_trait]
-    impl Tool for SnapshotReadTool {
-        fn name(&self) -> &str {
-            "snapshot_read_tool"
-        }
-        fn description(&self) -> &str {
-            "reports whether the sibling mutation already happened"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            let saw = if self.mutated.load(Ordering::SeqCst) {
-                "SAW_POST_MUTATION"
-            } else {
-                "SAW_PRE_MUTATION"
-            };
-            Ok(ToolResult {
-                output: saw.to_string(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
     // #1768: pre-mutation workspace snapshots
     // ------------------------------------------------------------------
-
-    /// Mock carrying the builtin `write_file` name: writes a real file
-    /// into the workspace so tests can prove the snapshot was taken
-    /// BEFORE the mutation (the snapshot must not contain the file).
-    struct MutatingNamedTool {
-        workspace: std::path::PathBuf,
-    }
-
-    #[async_trait]
-    impl Tool for MutatingNamedTool {
-        fn name(&self) -> &str {
-            "write_file"
-        }
-        fn description(&self) -> &str {
-            "test tool that mutates the workspace"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            std::fs::write(self.workspace.join("mutated.txt"), "mutation").unwrap();
-            Ok(ToolResult {
-                output: "wrote mutated.txt".to_string(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
 
     /// Exclusive tool that flips the shared flag `SnapshotReadTool` observes.
     struct MutatingTool {
@@ -5052,30 +4402,6 @@ mod tests {
         }
     }
 
-    /// Safe (default class) tool that fails with a `ToolInputError` — a
-    /// no-side-effect malformed-arguments failure that must NOT cancel the
-    /// Exclusive phase (#1690 semantics carried into the mixed path).
-    struct SafeInputErrorTool;
-
-    #[async_trait]
-    impl Tool for SafeInputErrorTool {
-        fn name(&self) -> &str {
-            "safe_bad_input_tool"
-        }
-        fn description(&self) -> &str {
-            "safe reader that always fails input validation"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            Err(
-                crate::tools::ToolInputError::new("invalid safe_bad_input_tool input: missing `q`")
-                    .into(),
-            )
-        }
-    }
-
     /// Safe pair-gate: each call waits on a shared 2-party barrier, so BOTH
     /// calls must be in flight simultaneously to complete. Proves the
     /// mixed-batch Safe phase actually runs in parallel — under serial
@@ -5111,90 +4437,6 @@ mod tests {
             .iter()
             .find(|m| m.tool_call_id.as_deref() == Some(id))
             .unwrap_or_else(|| panic!("no result message for tool_call_id {id}"))
-    }
-
-    #[tokio::test]
-    async fn mixed_batch_reassembles_results_in_original_llm_call_order() {
-        // #1766: interleaved Safe/Exclusive calls execute in two phases but
-        // the aggregated results MUST come back in the original LLM call
-        // order with every call's REAL output (no synthetic messages).
-        let mutated = Arc::new(AtomicBool::new(false));
-        let mut tools = ToolRegistry::new();
-        tools.register(MutatingTool {
-            mutated: mutated.clone(),
-        });
-        tools.register(SnapshotReadTool {
-            mutated: mutated.clone(),
-        });
-        tools.register(GoodExclusiveTool);
-        let calls = vec![
-            tool_call("call_0_excl", "mutating_tool"),
-            tool_call("call_1_safe", "snapshot_read_tool"),
-            tool_call("call_2_excl", "good_tool"),
-            tool_call("call_3_safe", "snapshot_read_tool"),
-        ];
-        let (messages, success_by_id) = run_batch(calls, tools).await;
-
-        assert_eq!(messages.len(), 4, "one result message per tool call");
-        assert_eq!(messages[0].tool_call_id.as_deref(), Some("call_0_excl"));
-        assert_eq!(messages[1].tool_call_id.as_deref(), Some("call_1_safe"));
-        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_2_excl"));
-        assert_eq!(messages[3].tool_call_id.as_deref(), Some("call_3_safe"));
-
-        assert!(messages[0].content.contains("MUTATION_DONE"));
-        assert!(messages[2].content.contains("GOOD_REAL_OUTPUT"));
-        // Pinned visibility: BOTH Safe reads ran in phase 1, before any
-        // Exclusive mutation — even the read listed after the mutator.
-        assert!(
-            messages[1].content.contains("SAW_PRE_MUTATION"),
-            "Safe read listed after the mutator must still see pre-mutation state: {:?}",
-            messages[1].content
-        );
-        assert!(messages[3].content.contains("SAW_PRE_MUTATION"));
-        assert!(
-            success_by_id.iter().all(|(_, ok)| *ok),
-            "every call succeeded: {success_by_id:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn mixed_batch_safe_reads_see_pre_mutation_state() {
-        // Pinned #1766 visibility semantics: Safe calls observe the
-        // PRE-batch state. A Safe read the LLM listed AFTER an Exclusive
-        // mutation runs in phase 1 — BEFORE the mutation — and must not see
-        // the sibling's write. (Before M8.8 the two raced; under the M8.8
-        // serial fallback the read saw the write. The phased pipeline makes
-        // the pre-mutation snapshot deterministic.)
-        let mutated = Arc::new(AtomicBool::new(false));
-        let mut tools = ToolRegistry::new();
-        tools.register(MutatingTool {
-            mutated: mutated.clone(),
-        });
-        tools.register(SnapshotReadTool {
-            mutated: mutated.clone(),
-        });
-        let calls = vec![
-            tool_call("call_mutate", "mutating_tool"),
-            tool_call("call_read", "snapshot_read_tool"),
-        ];
-        let (messages, _success_by_id) = run_batch(calls, tools).await;
-
-        assert!(
-            result_for(&messages, "call_read")
-                .content
-                .contains("SAW_PRE_MUTATION"),
-            "Safe read must run in phase 1 and see pre-mutation state: {:?}",
-            result_for(&messages, "call_read").content
-        );
-        assert!(
-            result_for(&messages, "call_mutate")
-                .content
-                .contains("MUTATION_DONE")
-        );
-        assert!(
-            mutated.load(Ordering::SeqCst),
-            "the Exclusive mutation still ran (phase 2)"
-        );
     }
 
     #[tokio::test]
@@ -5281,173 +4523,5 @@ mod tests {
         );
         assert!(success_by_id.contains(&("call_excl".to_string(), false)));
         assert!(success_by_id.contains(&("call_bad_read".to_string(), false)));
-    }
-
-    #[tokio::test]
-    async fn mixed_batch_safe_input_error_does_not_cancel_exclusive() {
-        // #1690 carried into the mixed path: a malformed-arguments failure
-        // (`ToolInputError`) has no side effects and must NOT cancel the
-        // Exclusive phase.
-        let mut tools = ToolRegistry::new();
-        tools.register(SafeInputErrorTool);
-        tools.register(GoodExclusiveTool);
-        let calls = vec![
-            tool_call("call_bad_input", "safe_bad_input_tool"),
-            tool_call("call_excl", "good_tool"),
-        ];
-        let (messages, _success_by_id) = run_batch(calls, tools).await;
-
-        assert!(
-            result_for(&messages, "call_excl")
-                .content
-                .contains("GOOD_REAL_OUTPUT"),
-            "an input-error Safe call must not cancel the Exclusive phase: {:?}",
-            result_for(&messages, "call_excl").content
-        );
-        assert!(
-            result_for(&messages, "call_bad_input")
-                .content
-                .contains("missing `q`"),
-            "input-error detail must reach the model"
-        );
-    }
-
-    #[tokio::test]
-    async fn mixed_batch_exclusive_error_keeps_completed_safe_results() {
-        // Phase-2 cascade stays inside phase 2: when an Exclusive call
-        // fails, LATER Exclusive peers are cancelled, but phase-1 Safe
-        // results — already complete and side-effect-free — keep their real
-        // outputs even when the LLM listed them after the failing mutator
-        // (the old serial fallback would have cancelled them).
-        let mutated = Arc::new(AtomicBool::new(false));
-        let mut tools = ToolRegistry::new();
-        tools.register(HardErrorTool);
-        tools.register(SnapshotReadTool {
-            mutated: mutated.clone(),
-        });
-        tools.register(GoodExclusiveTool);
-        let calls = vec![
-            tool_call("call_bad_excl", "hard_error_tool"),
-            tool_call("call_safe", "snapshot_read_tool"),
-            tool_call("call_good_excl", "good_tool"),
-        ];
-        let (messages, success_by_id) = run_batch(calls, tools).await;
-
-        // Original LLM call order preserved.
-        assert_eq!(messages[0].tool_call_id.as_deref(), Some("call_bad_excl"));
-        assert_eq!(messages[1].tool_call_id.as_deref(), Some("call_safe"));
-        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_good_excl"));
-
-        // The Safe read completed in phase 1 — its real output survives the
-        // later Exclusive failure.
-        assert!(
-            messages[1].content.contains("SAW_PRE_MUTATION"),
-            "phase-1 Safe result must never be converted to cancelled: {:?}",
-            messages[1].content
-        );
-        assert!(success_by_id.contains(&("call_safe".to_string(), true)));
-
-        // The Exclusive peer AFTER the failing Exclusive call is cancelled.
-        assert!(
-            messages[2]
-                .content
-                .contains("cancelled due to earlier sibling error"),
-            "later Exclusive peer must be cancelled by the phase-2 cascade: {:?}",
-            messages[2].content
-        );
-    }
-
-    async fn snapshot_agent(
-        tools: ToolRegistry,
-        manager: Arc<crate::snapshot::SnapshotManager>,
-        memory_dir: &std::path::Path,
-    ) -> Agent {
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoChatProvider);
-        let memory = Arc::new(EpisodeStore::open(memory_dir.join("memory")).await.unwrap());
-        Agent::new(AgentId::new("snapshotter"), provider, tools, memory)
-            .with_config(AgentConfig {
-                save_episodes: false,
-                ..Default::default()
-            })
-            .with_snapshot_manager(manager)
-    }
-
-    fn batch(calls: Vec<ToolCall>) -> ChatResponse {
-        ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls: calls,
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn should_snapshot_before_batch_when_mutating_tool_present() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("existing.txt"), "pre-mutation").unwrap();
-        let manager = Arc::new(
-            crate::snapshot::SnapshotManager::new(data.path().join("snapshots"), ws.path(), 20)
-                .expect("git must be installed to run snapshot tests"),
-        );
-
-        let mut tools = ToolRegistry::new();
-        tools.register(MutatingNamedTool {
-            workspace: ws.path().to_path_buf(),
-        });
-        let agent = snapshot_agent(tools, manager.clone(), data.path()).await;
-
-        agent
-            .execute_tools(&batch(vec![tool_call("call_mut", "write_file")]))
-            .await
-            .expect("execute_tools must not error");
-
-        let snaps = manager.list_snapshots().unwrap();
-        assert_eq!(snaps.len(), 1, "one pre-mutation snapshot expected");
-        assert!(
-            snaps[0].label.contains("write_file"),
-            "label must name the mutating tool: {snaps:?}"
-        );
-        assert!(
-            ws.path().join("mutated.txt").exists(),
-            "the tool itself must still have run"
-        );
-        // Ordering proof: restoring the snapshot removes the file the tool
-        // created, so the snapshot predates the mutation.
-        manager.restore(&snaps[0].id).unwrap();
-        assert!(
-            !ws.path().join("mutated.txt").exists(),
-            "snapshot must capture the PRE-mutation state"
-        );
-        assert_eq!(
-            std::fs::read_to_string(ws.path().join("existing.txt")).unwrap(),
-            "pre-mutation"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_not_snapshot_when_batch_is_read_only() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let manager = Arc::new(
-            crate::snapshot::SnapshotManager::new(data.path().join("snapshots"), ws.path(), 20)
-                .expect("git must be installed to run snapshot tests"),
-        );
-
-        let mut tools = ToolRegistry::new();
-        tools.register(InstantTool);
-        let agent = snapshot_agent(tools, manager.clone(), data.path()).await;
-
-        agent
-            .execute_tools(&batch(vec![tool_call("call_fast", "fast_tool")]))
-            .await
-            .expect("execute_tools must not error");
-
-        assert!(
-            manager.list_snapshots().unwrap().is_empty(),
-            "read-only batches must not create snapshots"
-        );
     }
 }

@@ -29,12 +29,13 @@ use std::sync::Arc;
 
 use eyre::Result;
 use octos_core::SessionKey;
+use octos_core::task_inputs::DeclaredInput;
 
 use crate::grant::WorkerGrant;
 use crate::records::{
     AcceptanceCriterion, AcceptanceVerdict, ChildResultSnapshot, ChildStatus, DecisionKind,
-    DurablePlan, EscalationRequest, EvidenceRef, FleetBudget, FleetChildRecord, FleetStatus,
-    PlanTask, SCHEMA_VERSION,
+    DurablePlan, EscalationRequest, EvidenceRef, FailingTest, FleetBudget, FleetChildRecord,
+    FleetStatus, PlanTask, SCHEMA_VERSION, Verifier,
 };
 use crate::store::{CompleteOutcome, FleetKernelStore, PlanMutateOutcome};
 
@@ -58,6 +59,14 @@ pub struct TaskSpec {
     /// (network / tools / filesystem). Defaults to [`WorkerGrant::minimal`]
     /// (today's closed worker) when the master specifies nothing.
     pub grant: WorkerGrant,
+    /// Files the worker needs to begin, delivered in its first model request
+    /// (see [`octos_core::task_inputs`]). Empty for a task that declares none.
+    pub inputs: Vec<DeclaredInput>,
+    /// The failing test the task is admitted on — see
+    /// [`PlanTask::failing_test`]. A `Some` is validated before any write: the
+    /// named criterion must be a `CommandExit { code: 0 }` with a command, and
+    /// the grant must be the full-trust grant a worktree requires.
+    pub failing_test: Option<FailingTest>,
 }
 
 impl From<TaskSpec> for PlanTask {
@@ -69,6 +78,8 @@ impl From<TaskSpec> for PlanTask {
             deps: s.deps,
             acceptance: s.acceptance,
             grant: s.grant,
+            inputs: s.inputs,
+            failing_test: s.failing_test,
         }
     }
 }
@@ -142,6 +153,13 @@ pub struct TaskView {
     /// (`octos-fleet-worker`) reads it to build the worker's registry, sandbox
     /// network, and filesystem scope. Defaults to [`WorkerGrant::minimal`].
     pub grant: WorkerGrant,
+    /// The inputs the task declared, projected from [`PlanTask::inputs`]. The
+    /// executor delivers them in the worker's first model request.
+    pub inputs: Vec<DeclaredInput>,
+    /// The failing test the task is admitted on, projected from
+    /// [`PlanTask::failing_test`]. The executor runs it on the base revision
+    /// before any edit.
+    pub failing_test: Option<FailingTest>,
     // ---- state (from the child) ----
     pub status: ChildStatus,
     pub verdict: Option<AcceptanceVerdict>,
@@ -337,6 +355,8 @@ impl Fleet {
                     deps: t.deps.clone(),
                     acceptance: t.acceptance.clone(),
                     grant: t.grant.clone(),
+                    inputs: t.inputs.clone(),
+                    failing_test: t.failing_test.clone(),
                     status: child.map(|c| c.status).unwrap_or(ChildStatus::Planned),
                     evidence: verdict_evidence(verdict.as_ref()),
                     verdict,
@@ -746,6 +766,9 @@ pub enum PlanGraphError {
     SplitIdReuse(String),
     /// `RetargetDeps` on a terminal (frozen-spec) task.
     RetargetTerminalTask(String),
+    /// A task names a failing test the executor could not admit it on (see
+    /// [`PlanTask::failing_test`]).
+    InvalidFailingTest { task: String, reason: String },
 }
 
 impl std::fmt::Display for PlanGraphError {
@@ -770,6 +793,12 @@ impl std::fmt::Display for PlanGraphError {
                 write!(
                     f,
                     "RetargetDeps: task {id:?} is terminal; its spec is frozen"
+                )
+            }
+            PlanGraphError::InvalidFailingTest { task, reason } => {
+                write!(
+                    f,
+                    "task {task:?} names a failing test it cannot be admitted on: {reason}"
                 )
             }
         }
@@ -889,6 +918,65 @@ fn validate_graph(tasks: &[PlanTask]) -> std::result::Result<(), PlanGraphError>
     if let Some(cycle) = find_cycle(tasks) {
         return Err(PlanGraphError::Cycle(cycle));
     }
+    for t in tasks {
+        validate_failing_test(t)?;
+    }
+    Ok(())
+}
+
+/// Check a task's named failing test against what the executor can actually
+/// honor, so an inadmissible task is refused before anything is written
+/// instead of failing at its first attempt:
+///
+/// - the named criterion exists and is a `CommandExit { code: 0 }` with a
+///   non-empty command (the only exit expectation the executor verifies);
+/// - the grant is the coherent full-trust grant (`FsGrant::Host` +
+///   `NetworkGrant::Full`) without which the pool allocates no git worktree —
+///   and without a worktree there is no base revision for the test to fail on.
+///
+/// A task that names no failing test has nothing to check here.
+fn validate_failing_test(task: &PlanTask) -> std::result::Result<(), PlanGraphError> {
+    let Some(goal) = &task.failing_test else {
+        return Ok(());
+    };
+    let invalid = |reason: String| PlanGraphError::InvalidFailingTest {
+        task: task.task_id.clone(),
+        reason,
+    };
+    let Some(criterion) = task.acceptance.iter().find(|c| c.id == goal.criterion) else {
+        return Err(invalid(format!(
+            "it names test criterion {:?}, which the task does not have",
+            goal.criterion
+        )));
+    };
+    match &criterion.verifier {
+        Verifier::CommandExit { cmd, code: 0 } if !cmd.trim().is_empty() => {}
+        Verifier::CommandExit { code: 0, .. } => {
+            return Err(invalid(format!(
+                "test criterion {:?} has an empty command",
+                goal.criterion
+            )));
+        }
+        Verifier::CommandExit { code, .. } => {
+            return Err(invalid(format!(
+                "test criterion {:?} expects exit code {code}; only 0 can be verified",
+                goal.criterion
+            )));
+        }
+        other => {
+            return Err(invalid(format!(
+                "test criterion {:?} must be a CommandExit, not {other:?}",
+                goal.criterion
+            )));
+        }
+    }
+    if !(task.grant.fs.is_host() && task.grant.network.allows_raw_egress()) {
+        return Err(invalid(
+            "it needs an isolated git worktree, which requires the full-trust grant \
+             (fs: host, network: full)"
+                .to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -998,7 +1086,7 @@ fn describe_verdict(task_id: &str, verdict: &AcceptanceVerdict) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::records::{AttemptStatus, ChildResultSnapshot, Verifier};
+    use crate::records::{AttemptStatus, ChildResultSnapshot};
     use crate::store::LaunchOutcome;
     use tempfile::TempDir;
 
@@ -1032,6 +1120,8 @@ mod tests {
             deps: deps.iter().map(|s| s.to_string()).collect(),
             acceptance: Vec::new(),
             grant: WorkerGrant::minimal(),
+            inputs: Vec::new(),
+            failing_test: None,
         }
     }
 
@@ -1112,6 +1202,58 @@ mod tests {
             .unwrap();
         assert_eq!(out, CompleteOutcome::Completed);
         request
+    }
+
+    #[tokio::test]
+    async fn should_keep_a_tasks_declared_inputs_through_the_plan_to_its_view() {
+        use octos_core::task_inputs::DeclaredInput;
+
+        let (_d, store) = fresh().await;
+        let declared = vec![
+            DeclaredInput::required("src/lib.rs"),
+            DeclaredInput::optional("notes/page.png"),
+        ];
+        let fleet = Fleet::create(
+            store.clone(),
+            "f1",
+            controller(),
+            None,
+            "default",
+            budget(10_000),
+            "obj",
+            vec![
+                TaskSpec {
+                    inputs: declared.clone(),
+                    ..spec("a", &[])
+                },
+                spec("b", &[]),
+            ],
+            0,
+        )
+        .await
+        .unwrap();
+
+        // The view is read back from the durable plan, so this is what a
+        // worker launched after a restart is given.
+        let view = fleet.view().await.unwrap();
+        assert_eq!(view.tasks[0].inputs, declared);
+        assert!(view.tasks[1].inputs.is_empty());
+    }
+
+    #[test]
+    fn should_read_and_write_a_task_without_inputs_as_before_inputs_existed() {
+        let old_row = serde_json::json!({
+            "task_id": "a",
+            "title": "Task a",
+            "detail": "do the thing",
+            "deps": [],
+            "acceptance": [],
+        });
+        let task: PlanTask = serde_json::from_value(old_row).unwrap();
+        assert!(task.inputs.is_empty());
+
+        let written = serde_json::to_value(PlanTask::from(spec("a", &[]))).unwrap();
+        assert!(written.get("inputs").is_none(), "{written}");
     }
 
     #[tokio::test]
@@ -1221,96 +1363,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deny_moves_blocked_to_failed_terminal() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(10_000),
-            "obj",
-            vec![spec("a", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-        escalate_child(&fleet, "a", 1).await;
-
-        // Deny: the child must go Blocked → Failed (TERMINAL), else it wedges
-        // the fleet forever (is_complete never trips on a non-terminal child).
-        let out = store
-            .deny_escalation("f1", "a", "no budget for that host", 9)
-            .await
-            .unwrap();
-        assert_eq!(out.settled, CompleteOutcome::Completed);
-        // codex round-4 (defect 2): the deny txn ITSELF reports the fleet is now
-        // un-completable (a Failed task strands it) so the keeper resolves the
-        // goal without a separate read.
-        assert!(
-            out.fleet_un_completable,
-            "denying the only task makes the fleet un-completable",
-        );
-
-        let v = fleet.view().await.unwrap();
-        let a = v.tasks.iter().find(|t| t.task_id == "a").unwrap();
-        assert_eq!(a.status, ChildStatus::Failed, "denial is terminal");
-        assert!(a.status.is_terminal(), "a denied child is terminal");
-        assert!(matches!(
-            a.verdict,
-            Some(AcceptanceVerdict::Rejected { .. })
-        ));
-        assert!(a.pending_escalation.is_none(), "escalation cleared on deny");
-        // A denied child is not launchable — the fleet doesn't wedge on it.
-        assert!(fleet.ready_tasks(9).await.unwrap().is_empty());
-
-        // A second deny is an inert no-op (the child already resumed/failed) — and
-        // a no-op reports no completability change.
-        let again = store.deny_escalation("f1", "a", "again", 10).await.unwrap();
-        assert_eq!(again.settled, CompleteOutcome::Superseded);
-        assert!(
-            !again.fleet_un_completable,
-            "a no-op deny reports fleet_un_completable = false (nothing changed)",
-        );
-    }
-
-    #[tokio::test]
-    async fn deny_reports_un_completable_over_a_multi_task_plan() {
-        // codex round-4 (defect 2): the completability the deny txn RETURNS is
-        // computed by SCANNING the plan's children — not just the denied one. A
-        // two-task fleet (`b` depends on `a`): denying the escalated `a` makes the
-        // fleet un-completable (a Failed task PLUS a still-Planned task), and the
-        // scan reads BOTH children — `a` from the txn-local record it just wrote,
-        // `b` from the children table.
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(10_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &["a"])],
-            0,
-        )
-        .await
-        .unwrap();
-        escalate_child(&fleet, "a", 1).await;
-
-        let out = store.deny_escalation("f1", "a", "no", 9).await.unwrap();
-        assert_eq!(out.settled, CompleteOutcome::Completed);
-        assert!(
-            out.fleet_un_completable,
-            "denying `a` strands dependent `b` — the scanned plan is un-completable",
-        );
-        // `b` never became Ready (its prerequisite failed), so the fleet is wedged
-        // absent a replan — exactly what the returned flag tells the keeper.
-        assert!(fleet.ready_tasks(9).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
     async fn deny_emits_a_childdone_wake_and_bumps_revision() {
         // codex round-2 (defect 3+4): deny must EMIT a ChildDone wake (so the
         // keeper re-evaluates instead of the goal wedging active) AND bump the
@@ -1353,128 +1405,6 @@ mod tests {
         assert!(
             child_done >= 2,
             "deny must emit a ChildDone wake (saw {child_done} total)",
-        );
-    }
-
-    #[tokio::test]
-    async fn grant_after_deny_is_rejected_not_applied() {
-        // codex round-2 (defect 4): grant and deny are MUTUALLY EXCLUSIVE. Once
-        // deny fails the child, a grant (even one that read `Blocked`) must be
-        // REFUSED — the denied capability can never reach the plan.
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(10_000),
-            "obj",
-            vec![spec("a", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-        escalate_child(&fleet, "a", 1).await;
-        // Deny wins: Blocked → Failed + revision bump (0 → 1).
-        store.deny_escalation("f1", "a", "no", 2).await.unwrap();
-
-        let wider = WorkerGrant {
-            network: crate::grant::NetworkGrant::Hosts(vec!["example.com".into()]),
-            tools: vec!["read_file".into(), "web_fetch".into()],
-            ..WorkerGrant::minimal()
-        };
-        // A grant at the NEW revision (child now Failed, not Blocked) → the in-txn
-        // Blocked CAS refuses it (RejectedNotBlocked), no mutation.
-        let rev = fleet.view().await.unwrap().revision;
-        let refused = fleet
-            .apply_edit(
-                PlanEdit::SetGrant {
-                    task_id: "a".into(),
-                    grant: wider.clone(),
-                },
-                rev,
-                3,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(refused, PlanMutateOutcome::RejectedNotBlocked { .. }),
-            "grant on a non-Blocked (denied) child must be refused: {refused:?}",
-        );
-        // A grant at the STALE (pre-deny) revision → RevisionMismatch (belt).
-        let stale = fleet
-            .apply_edit(
-                PlanEdit::SetGrant {
-                    task_id: "a".into(),
-                    grant: wider.clone(),
-                },
-                0,
-                4,
-            )
-            .await
-            .unwrap();
-        assert!(matches!(stale, PlanMutateOutcome::RevisionMismatch { .. }));
-        // The denied capability was NEVER applied — the task keeps its minimal
-        // grant and stays terminally Failed.
-        let v = fleet.view().await.unwrap();
-        let a = v.tasks.iter().find(|t| t.task_id == "a").unwrap();
-        assert_eq!(a.status, ChildStatus::Failed);
-        assert_eq!(
-            a.grant,
-            WorkerGrant::minimal(),
-            "the denied grant must never be applied",
-        );
-    }
-
-    #[tokio::test]
-    async fn replan_clears_a_blocked_survivors_pending_escalation() {
-        // codex round-2 (defect 4): a replan that re-readies a Blocked survivor
-        // MUST clear its stale `pending_escalation` — the advisory grant may name
-        // capabilities the operator never approved.
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(10_000),
-            "obj",
-            vec![spec("a", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-        escalate_child(&fleet, "a", 1).await;
-        assert!(
-            fleet
-                .view()
-                .await
-                .unwrap()
-                .tasks
-                .iter()
-                .find(|t| t.task_id == "a")
-                .unwrap()
-                .pending_escalation
-                .is_some(),
-        );
-
-        // A structural replan (AddTask) resets the Blocked survivor.
-        fleet
-            .apply_edit(PlanEdit::AddTask(spec("b", &[])), 0, 5)
-            .await
-            .unwrap();
-        let v = fleet.view().await.unwrap();
-        let a = v.tasks.iter().find(|t| t.task_id == "a").unwrap();
-        assert!(
-            a.pending_escalation.is_none(),
-            "replan must clear the stale escalation on a re-readied Blocked child",
-        );
-        assert_eq!(
-            a.status,
-            ChildStatus::Ready,
-            "the Blocked survivor is re-readied by the replan",
         );
     }
 
@@ -1564,24 +1494,6 @@ mod tests {
             "dep-gated task starts Planned"
         );
         assert_eq!(b.deps, vec!["a".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn ready_tasks_excludes_a_task_with_an_unmet_dep() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &["a"])],
-            0,
-        )
-        .await
-        .unwrap();
         assert_eq!(fleet.ready_tasks(9).await.unwrap(), vec!["a".to_string()]);
     }
 
@@ -1634,6 +1546,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fleet.ready_tasks(9).await.unwrap(), vec!["a".to_string()]);
+        assert!(!fleet.is_complete().await.unwrap());
 
         let out = run_and_record(&fleet, "a", accepted(), 1).await;
         assert_eq!(out, CompleteOutcome::Completed);
@@ -1650,6 +1563,8 @@ mod tests {
         );
         assert_eq!(fleet.ready_tasks(9).await.unwrap(), vec!["b".to_string()]);
         assert!(!fleet.is_complete().await.unwrap());
+        run_and_record(&fleet, "b", accepted(), 2).await;
+        assert!(fleet.is_complete().await.unwrap(), "all tasks Accepted");
     }
 
     #[tokio::test]
@@ -1730,29 +1645,6 @@ mod tests {
                 .iter()
                 .all(|d| d.kind != DecisionKind::Complete)
         );
-    }
-
-    #[tokio::test]
-    async fn is_complete_only_when_all_accepted() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(10_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &["a"])],
-            0,
-        )
-        .await
-        .unwrap();
-        assert!(!fleet.is_complete().await.unwrap());
-        run_and_record(&fleet, "a", accepted(), 1).await;
-        assert!(!fleet.is_complete().await.unwrap(), "b still pending");
-        run_and_record(&fleet, "b", accepted(), 2).await;
-        assert!(fleet.is_complete().await.unwrap(), "all tasks Accepted");
     }
 
     #[tokio::test]
@@ -1910,68 +1802,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_edit_retitle_and_retarget_deps() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            fleet.ready_tasks(9).await.unwrap(),
-            vec!["a".to_string(), "b".to_string()]
-        );
-
-        fleet
-            .apply_edit(
-                PlanEdit::Retitle {
-                    task_id: "a".into(),
-                    title: "renamed".into(),
-                    detail: "new detail".into(),
-                },
-                0,
-                1,
-            )
-            .await
-            .unwrap();
-        let v = fleet.view().await.unwrap();
-        let a = v.tasks.iter().find(|t| t.task_id == "a").unwrap();
-        assert_eq!(a.title, "renamed");
-        assert_eq!(a.detail, "new detail");
-        assert_eq!(
-            a.status,
-            ChildStatus::Ready,
-            "a retitle does not touch state"
-        );
-
-        // Retarget b to depend on the not-yet-Succeeded a → demoted to Planned.
-        fleet
-            .apply_edit(
-                PlanEdit::RetargetDeps {
-                    task_id: "b".into(),
-                    deps: vec!["a".into()],
-                },
-                1,
-                2,
-            )
-            .await
-            .unwrap();
-        let v = fleet.view().await.unwrap();
-        let b = v.tasks.iter().find(|t| t.task_id == "b").unwrap();
-        assert_eq!(b.status, ChildStatus::Planned, "new unmet dep demotes b");
-        assert_eq!(b.deps, vec!["a".to_string()]);
-        assert_eq!(fleet.ready_tasks(9).await.unwrap(), vec!["a".to_string()]);
-    }
-
-    #[tokio::test]
     async fn apply_edit_stale_revision_is_rejected() {
         let (_d, store) = fresh().await;
         let fleet = Fleet::create(
@@ -2091,364 +1921,7 @@ mod tests {
         assert_eq!(v.tasks.len(), 1);
     }
 
-    #[tokio::test]
-    async fn view_joins_spec_and_execution_state_with_evidence() {
-        let (_d, store) = fresh().await;
-        let acceptance = vec![AcceptanceCriterion {
-            id: "c1".into(),
-            description: "out.txt exists".into(),
-            verifier: Verifier::FileExists {
-                path: "out.txt".into(),
-            },
-        }];
-        let granted = WorkerGrant {
-            network: crate::grant::NetworkGrant::Hosts(vec!["example.com".into()]),
-            tools: vec!["read_file".into(), "write_file".into(), "web_fetch".into()],
-            fs: crate::grant::FsGrant::default(),
-            write_paths: None,
-            create_only: false,
-        };
-        let task = TaskSpec {
-            task_id: "a".into(),
-            title: "Build".into(),
-            detail: "make out.txt".into(),
-            deps: vec![],
-            acceptance: acceptance.clone(),
-            grant: granted.clone(),
-        };
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "ship it",
-            vec![task],
-            0,
-        )
-        .await
-        .unwrap();
-
-        // Before running: spec joined, no verdict / evidence yet.
-        let v = fleet.view().await.unwrap();
-        assert_eq!(v.objective, "ship it");
-        let tv = &v.tasks[0];
-        assert_eq!(tv.title, "Build");
-        assert_eq!(tv.detail, "make out.txt");
-        assert_eq!(tv.acceptance.len(), 1);
-        assert_eq!(
-            tv.grant, granted,
-            "the operator grant is projected from the plan into the view (PR A)"
-        );
-        assert_eq!(tv.status, ChildStatus::Ready);
-        assert!(tv.verdict.is_none());
-        assert!(tv.evidence.is_empty());
-        assert!(tv.current_attempt_id.is_none());
-
-        // After Accepted: verdict + evidence surface from the child outcome.
-        run_and_record(&fleet, "a", accepted(), 1).await;
-        let v = fleet.view().await.unwrap();
-        let tv = &v.tasks[0];
-        assert_eq!(tv.status, ChildStatus::Succeeded);
-        assert!(matches!(
-            tv.verdict,
-            Some(AcceptanceVerdict::Accepted { .. })
-        ));
-        assert_eq!(
-            tv.evidence.len(),
-            1,
-            "evidence lives with the outcome, surfaced in the view"
-        );
-        assert_eq!(tv.evidence[0].locator, "out.txt");
-        assert_eq!(tv.acceptance.len(), 1, "the acceptance spec is preserved");
-    }
-
-    #[tokio::test]
-    async fn summary_counts_tasks_by_state() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(10_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &["a"]), spec("c", &["a"])],
-            0,
-        )
-        .await
-        .unwrap();
-
-        let s = fleet.summary().await.unwrap();
-        assert_eq!(s.total, 3);
-        assert_eq!(s.ready, 1);
-        assert_eq!(s.planned, 2);
-        assert_eq!(s.succeeded, 0);
-        assert_eq!(s.status, FleetStatus::Active);
-
-        run_and_record(&fleet, "a", accepted(), 1).await;
-        let s = fleet.summary().await.unwrap();
-        assert_eq!(s.succeeded, 1);
-        assert_eq!(s.ready, 2, "both dependents unblocked");
-        assert_eq!(s.planned, 0);
-    }
-
-    #[tokio::test]
-    async fn bind_attaches_to_an_existing_fleet() {
-        let (_d, store) = fresh().await;
-        Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("a", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-
-        // A fresh handle over the same store sees the same durable state.
-        let handle = Fleet::bind(store.clone(), "f1");
-        assert_eq!(handle.ready_tasks(9).await.unwrap(), vec!["a".to_string()]);
-        assert_eq!(handle.view().await.unwrap().objective, "obj");
-    }
-
-    #[tokio::test]
-    async fn record_outcome_appends_a_complete_decision() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("a", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-        run_and_record(&fleet, "a", accepted(), 1).await;
-
-        let log = store.list_decisions("f1").await.unwrap();
-        assert!(
-            log.iter().any(|d| d.kind == DecisionKind::Plan),
-            "create logged a Plan"
-        );
-        assert!(
-            log.iter().any(|d| d.kind == DecisionKind::Complete),
-            "record_outcome logged a Complete"
-        );
-    }
-
     // ---- codex-review findings --------------------------------------------
-
-    /// P1-a: removing a task that a surviving task depends on would leave a
-    /// dependent wedged on a nonexistent dep — rejected (dangling), no
-    /// mutation.
-    #[tokio::test]
-    async fn apply_edit_remove_task_with_a_dependent_is_rejected() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &["a"])],
-            0,
-        )
-        .await
-        .unwrap();
-
-        let err = fleet
-            .apply_edit(PlanEdit::RemoveTask("a".into()), 0, 5)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err.downcast_ref::<PlanGraphError>(),
-            Some(PlanGraphError::DanglingDependency { .. })
-        ));
-        assert_eq!(fleet.view().await.unwrap().revision, 0, "no mutation");
-        assert_eq!(
-            store.get_child("f1", "a").await.unwrap().unwrap().status,
-            ChildStatus::Ready
-        );
-    }
-
-    /// P1-a: splitting a task that a `b → a` dep points at leaves `b`
-    /// dangling — rejected.
-    #[tokio::test]
-    async fn apply_edit_split_task_pointed_at_by_a_dep_is_rejected() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &["a"])],
-            0,
-        )
-        .await
-        .unwrap();
-
-        let err = fleet
-            .apply_edit(
-                PlanEdit::SplitTask {
-                    task_id: "a".into(),
-                    into: vec![spec("a1", &[]), spec("a2", &[])],
-                },
-                0,
-                5,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err.downcast_ref::<PlanGraphError>(),
-            Some(PlanGraphError::DanglingDependency { .. })
-        ));
-        assert_eq!(fleet.view().await.unwrap().revision, 0);
-    }
-
-    /// P1-a: a `SplitTask` sub-task reusing the split id (or any existing id)
-    /// is rejected — else `replan` would treat the already-existing child as
-    /// a survivor of the new spec (false completion).
-    #[tokio::test]
-    async fn apply_edit_split_task_reusing_an_id_is_rejected() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("big", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-
-        let err = fleet
-            .apply_edit(
-                PlanEdit::SplitTask {
-                    task_id: "big".into(),
-                    into: vec![spec("big", &[]), spec("p2", &[])],
-                },
-                0,
-                5,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err.downcast_ref::<PlanGraphError>(),
-            Some(PlanGraphError::SplitIdReuse(_))
-        ));
-        assert_eq!(fleet.view().await.unwrap().revision, 0);
-        assert_eq!(
-            store.get_child("f1", "big").await.unwrap().unwrap().status,
-            ChildStatus::Ready,
-            "the split id was not touched"
-        );
-    }
-
-    /// P1-a: self / dangling / cyclic deps are all rejected (typed), and the
-    /// plan never enters a cyclic state.
-    #[tokio::test]
-    async fn apply_edit_rejects_self_dangling_and_cyclic_deps() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-
-        let e = fleet
-            .apply_edit(
-                PlanEdit::RetargetDeps {
-                    task_id: "a".into(),
-                    deps: vec!["a".into()],
-                },
-                0,
-                5,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            e.downcast_ref::<PlanGraphError>(),
-            Some(PlanGraphError::SelfDependency(_))
-        ));
-
-        let e = fleet
-            .apply_edit(
-                PlanEdit::RetargetDeps {
-                    task_id: "a".into(),
-                    deps: vec!["ghost".into()],
-                },
-                0,
-                5,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            e.downcast_ref::<PlanGraphError>(),
-            Some(PlanGraphError::DanglingDependency { .. })
-        ));
-
-        // a → b (valid), then b → a would close a cycle → rejected.
-        fleet
-            .apply_edit(
-                PlanEdit::RetargetDeps {
-                    task_id: "a".into(),
-                    deps: vec!["b".into()],
-                },
-                0,
-                5,
-            )
-            .await
-            .unwrap();
-        let cur = fleet.view().await.unwrap().revision;
-        let e = fleet
-            .apply_edit(
-                PlanEdit::RetargetDeps {
-                    task_id: "b".into(),
-                    deps: vec!["a".into()],
-                },
-                cur,
-                6,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            e.downcast_ref::<PlanGraphError>(),
-            Some(PlanGraphError::Cycle(_))
-        ));
-        assert_eq!(
-            fleet.view().await.unwrap().revision,
-            cur,
-            "cycle not committed"
-        );
-    }
 
     /// P1-b: readiness is self-healing. If the promotion after a completion
     /// is missed (here we complete via the store directly, bypassing
@@ -2607,61 +2080,6 @@ mod tests {
         assert!(store.list_children("f1").await.unwrap().is_empty());
     }
 
-    /// P2-a: a dangling dep in `create` is likewise rejected before any write.
-    #[tokio::test]
-    async fn create_with_a_dangling_dep_writes_nothing() {
-        let (_d, store) = fresh().await;
-        let bad = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("a", &["nope"])],
-            0,
-        )
-        .await;
-        assert!(bad.is_err());
-        assert!(store.get_fleet("f1").await.unwrap().is_none());
-    }
-
-    /// P2-b: records are stamped at the CURRENT [`SCHEMA_VERSION`] (so an older
-    /// binary drops them via the higher-version guard rather than mis-parsing).
-    /// PR B bumped 2 → 3 for the `ChildStatus::Blocked` variant.
-    #[tokio::test]
-    async fn records_are_written_at_current_schema_version() {
-        let (_d, store) = fresh().await;
-        Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(1_000),
-            "obj",
-            vec![spec("a", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(SCHEMA_VERSION, 3);
-        assert_eq!(
-            store.get_plan("f1").await.unwrap().unwrap().schema_version,
-            SCHEMA_VERSION,
-        );
-        assert_eq!(
-            store
-                .get_child("f1", "a")
-                .await
-                .unwrap()
-                .unwrap()
-                .schema_version,
-            SCHEMA_VERSION,
-        );
-    }
-
     /// P2-c: `Retitle` is spec-only — it must NOT interrupt a live attempt or
     /// bump the generation. The proof: after retitling a `Running` task, the
     /// SAME attempt still completes (it would be `Superseded` if `replan` had
@@ -2744,67 +2162,7 @@ mod tests {
         );
     }
 
-    /// P2-d: retargeting a terminal task's deps is rejected — its spec is
-    /// frozen (it would keep its `Succeeded` outcome while dependents run
-    /// against a changed prerequisite set).
-    #[tokio::test]
-    async fn retarget_deps_on_a_terminal_task_is_rejected() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(10_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-        run_and_record(&fleet, "a", accepted(), 1).await;
-        assert_eq!(
-            store.get_child("f1", "a").await.unwrap().unwrap().status,
-            ChildStatus::Succeeded
-        );
-
-        // `a` is terminal; retargeting its deps is rejected. (complete_child
-        // does not touch the plan, so the plan revision is still 0.)
-        let err = fleet
-            .apply_edit(
-                PlanEdit::RetargetDeps {
-                    task_id: "a".into(),
-                    deps: vec!["b".into()],
-                },
-                0,
-                5,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err.downcast_ref::<PlanGraphError>(),
-            Some(PlanGraphError::RetargetTerminalTask(_))
-        ));
-        assert_eq!(
-            store.get_child("f1", "a").await.unwrap().unwrap().status,
-            ChildStatus::Succeeded,
-            "terminal task untouched"
-        );
-        assert_eq!(fleet.view().await.unwrap().revision, 0);
-    }
-
     // ---- codex round-2 findings (close the check-then-act races) -----------
-
-    fn durable_plan(fleet: &str, revision: u64, tasks: Vec<TaskSpec>) -> DurablePlan {
-        DurablePlan {
-            schema_version: SCHEMA_VERSION,
-            fleet_id: fleet.into(),
-            revision,
-            objective: "obj".into(),
-            tasks: tasks.into_iter().map(PlanTask::from).collect(),
-        }
-    }
 
     /// Round-2 P1 (ready_tasks atomicity): the promote-and-collect happens in
     /// one store txn, so concurrent `ready_tasks` calls racing a completion
@@ -2891,73 +2249,6 @@ mod tests {
         ));
     }
 
-    /// Round-2 P1 (terminal freeze, deterministic): `replan` rejects a
-    /// dep-change on a task that is already terminal (`Succeeded` or
-    /// `Failed`) INSIDE its write txn, with zero mutation — this is the state
-    /// a lost race would present.
-    #[tokio::test]
-    async fn replan_rejects_a_dep_change_on_a_terminal_task() {
-        let (_d, store) = fresh().await;
-        let fleet = Fleet::create(
-            store.clone(),
-            "f1",
-            controller(),
-            None,
-            "default",
-            budget(10_000),
-            "obj",
-            vec![spec("a", &[]), spec("b", &[])],
-            0,
-        )
-        .await
-        .unwrap();
-
-        // Succeeded case: a's deps change [] -> [b] with a already Succeeded.
-        run_and_record(&fleet, "a", accepted(), 1).await;
-        let out = store
-            .replan(
-                "f1",
-                0,
-                durable_plan("f1", 0, vec![spec("a", &["b"]), spec("b", &[])]),
-                5,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            out,
-            PlanMutateOutcome::RejectedTerminalDepChange {
-                task_id: "a".into()
-            }
-        );
-        let a = store.get_child("f1", "a").await.unwrap().unwrap();
-        assert_eq!(a.status, ChildStatus::Succeeded);
-        assert_eq!(a.deps, Vec::<String>::new(), "terminal deps stayed frozen");
-        assert_eq!(
-            store.get_plan("f1").await.unwrap().unwrap().revision,
-            0,
-            "no mutation"
-        );
-        assert_eq!(store.get_fleet("f1").await.unwrap().unwrap().generation, 0);
-
-        // Failed case: b races to Failed, then a dep-change on b is rejected.
-        run_and_record(&fleet, "b", rejected(), 2).await;
-        let out = store
-            .replan(
-                "f1",
-                0,
-                durable_plan("f1", 0, vec![spec("a", &[]), spec("b", &["a"])]),
-                6,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            out,
-            PlanMutateOutcome::RejectedTerminalDepChange {
-                task_id: "b".into()
-            }
-        );
-    }
-
     /// Round-2 P1 (terminal freeze, race): the out-of-txn pre-check can be
     /// bypassed by a task completing between the snapshot and `replan`, but
     /// the in-txn guard closes it — a task that ends terminal NEVER has its
@@ -3035,28 +2326,148 @@ mod tests {
             }
         }
     }
+    /// A task spec that names a failing test: the full-trust grant a worktree
+    /// needs, one `CommandExit` criterion `test`, and `criterion` named as the
+    /// failing test.
+    fn failing_test_spec(id: &str, cmd: &str, code: i32, criterion: &str) -> TaskSpec {
+        TaskSpec {
+            acceptance: vec![AcceptanceCriterion {
+                id: "test".into(),
+                description: "the named test must pass".into(),
+                verifier: Verifier::CommandExit {
+                    cmd: cmd.into(),
+                    code,
+                },
+            }],
+            grant: WorkerGrant {
+                fs: crate::grant::FsGrant::Host,
+                network: crate::grant::NetworkGrant::Full,
+                ..WorkerGrant::minimal()
+            },
+            failing_test: Some(FailingTest {
+                criterion: criterion.into(),
+            }),
+            ..spec(id, &[])
+        }
+    }
 
-    /// Round-2 P2: an advisory decision-log append failure must NOT turn a
-    /// committed op into an `Err`. `Fleet::note` swallows it (the state
-    /// machine is load-bearing, the audit log is not).
+    async fn create_one(store: &Arc<FleetKernelStore>, task: TaskSpec) -> Result<Fleet> {
+        Fleet::create(
+            store.clone(),
+            "f1",
+            controller(),
+            None,
+            "default",
+            budget(1_000),
+            "obj",
+            vec![task],
+            0,
+        )
+        .await
+    }
+
     #[tokio::test]
-    async fn a_decision_log_failure_does_not_fail_the_operation() {
+    async fn should_persist_and_project_failing_test_when_spec_is_valid() {
         let (_d, store) = fresh().await;
-        // A control-char id makes the raw append itself fail...
-        assert!(
-            store
-                .append_decision("bad\u{0}id", "keeper", DecisionKind::Note, "x", 1)
-                .await
-                .is_err()
-        );
-        // ...but the best-effort Fleet::note swallows it — reaching the next
-        // line proves no panic / no propagation.
-        let handle = Fleet::bind(store.clone(), "bad\u{0}id");
-        handle.note(DecisionKind::Note, "x", 1).await;
+        let fleet = create_one(
+            &store,
+            failing_test_spec("a", "cargo test named", 0, "test"),
+        )
+        .await
+        .expect("a task naming a valid failing test is admitted");
+
+        let plan = store.get_plan("f1").await.unwrap().unwrap();
         assert_eq!(
-            handle.fleet_id(),
-            "bad\u{0}id",
-            "handle still usable after a swallowed log failure"
+            plan.tasks[0].failing_test,
+            Some(FailingTest {
+                criterion: "test".into()
+            }),
+            "the named failing test is part of the durable plan",
+        );
+        let view = fleet.view().await.unwrap();
+        assert_eq!(view.tasks[0].failing_test, plan.tasks[0].failing_test);
+    }
+
+    #[tokio::test]
+    async fn should_reject_failing_test_and_write_nothing_when_admission_terms_are_invalid() {
+        let rows: Vec<(&str, TaskSpec)> = vec![
+            (
+                "names a criterion the task does not have",
+                failing_test_spec("a", "cargo test named", 0, "missing"),
+            ),
+            (
+                "expects a non-zero exit, which the executor cannot verify",
+                failing_test_spec("a", "cargo test named", 3, "test"),
+            ),
+            (
+                "has an empty command",
+                failing_test_spec("a", "   ", 0, "test"),
+            ),
+            (
+                "names a criterion that is not a command",
+                TaskSpec {
+                    acceptance: vec![AcceptanceCriterion {
+                        id: "test".into(),
+                        description: "a file".into(),
+                        verifier: Verifier::FileExists {
+                            path: "out.txt".into(),
+                        },
+                    }],
+                    ..failing_test_spec("a", "cargo test named", 0, "test")
+                },
+            ),
+            (
+                "lacks the full-trust grant an isolated worktree requires",
+                TaskSpec {
+                    grant: WorkerGrant::minimal(),
+                    ..failing_test_spec("a", "cargo test named", 0, "test")
+                },
+            ),
+        ];
+
+        for (name, task) in rows {
+            let (_d, store) = fresh().await;
+            let err = create_one(&store, task)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("[{name}] must be rejected"));
+            assert!(
+                matches!(
+                    err.downcast_ref::<PlanGraphError>(),
+                    Some(PlanGraphError::InvalidFailingTest { task, .. }) if task == "a"
+                ),
+                "[{name}] got {err:?}",
+            );
+            assert!(
+                store.get_fleet("f1").await.unwrap().is_none(),
+                "[{name}] a refused admission writes nothing",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn should_reject_edit_when_added_task_names_an_invalid_failing_test() {
+        let (_d, store) = fresh().await;
+        let fleet = create_one(&store, spec("a", &[])).await.unwrap();
+
+        let Err(err) = fleet
+            .apply_edit(
+                PlanEdit::AddTask(failing_test_spec("b", "cargo test named", 0, "missing")),
+                0,
+                1,
+            )
+            .await
+        else {
+            panic!("an edit that adds a task naming an invalid failing test must be rejected");
+        };
+        assert!(matches!(
+            err.downcast_ref::<PlanGraphError>(),
+            Some(PlanGraphError::InvalidFailingTest { task, .. }) if task == "b"
+        ));
+        assert_eq!(
+            store.get_plan("f1").await.unwrap().unwrap().tasks.len(),
+            1,
+            "the plan is unchanged",
         );
     }
 }

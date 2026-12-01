@@ -40,7 +40,7 @@ pub enum CronSubcommand {
         /// Run every N seconds (recurring).
         #[arg(long)]
         every: Option<i64>,
-        /// Cron expression (e.g. "0 0 9 * * * *").
+        /// Cron expression with seconds first; weekday 0/7=Sun, 1-5=Mon-Fri.
         #[arg(long)]
         cron: Option<String>,
         /// Run once at this ISO timestamp.
@@ -116,20 +116,62 @@ fn load_store(path: &std::path::Path) -> CronStore {
         .unwrap_or_default()
 }
 
-fn save_store(path: &std::path::Path, store: &CronStore) -> Result<()> {
+fn save_store(path: &std::path::Path, store: &impl serde::Serialize) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).wrap_err("failed to create cron store directory")?;
     }
     let json = serde_json::to_string_pretty(store).wrap_err("failed to serialize cron store")?;
-    std::fs::write(path, json).wrap_err("failed to write cron store")?;
-    Ok(())
+    octos_bus::write_cron_json_atomic(path, &json).wrap_err("failed to write cron store")
+}
+
+/// Add/remove preserve untouched job bytes, including omitted defaults and
+/// fields written by newer versions. Only an absent store starts empty.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct EditableCronStore {
+    version: u32,
+    jobs: Vec<Box<serde_json::value::RawValue>>,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl EditableCronStore {
+    fn load(path: &std::path::Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => serde_json::from_str(&content).wrap_err("failed to parse cron store"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                version: CronStore::default().version,
+                jobs: Vec::new(),
+                extra: Default::default(),
+            }),
+            Err(error) => Err(error).wrap_err("failed to read cron store"),
+        }
+    }
+
+    fn job_ids(&self) -> Result<Vec<String>> {
+        self.jobs
+            .iter()
+            .map(|raw| {
+                serde_json::from_str::<CronJob>(raw.get())
+                    .map(|job| job.id)
+                    .wrap_err("failed to parse stored cron job")
+            })
+            .collect()
+    }
+}
+
+fn unused_id(store: &EditableCronStore, mut candidate: String) -> Result<String> {
+    let occupied: std::collections::HashSet<_> = store.job_ids()?.into_iter().collect();
+    while occupied.contains(&candidate) {
+        candidate = short_id();
+    }
+    Ok(candidate)
 }
 
 fn format_schedule(schedule: &CronSchedule) -> String {
     match schedule {
         CronSchedule::At { .. } => "one-time".into(),
         CronSchedule::Every { every_ms } => format!("every {}s", every_ms / 1000),
-        CronSchedule::Cron { expr } => expr.clone(),
+        CronSchedule::Cron { expr } => octos_bus::cron_expression::display_cron_expression(expr),
     }
 }
 
@@ -211,16 +253,16 @@ fn cmd_add(
         let every_ms = secs.checked_mul(1000).ok_or_else(|| {
             eyre::eyre!("--every is too large: {secs} seconds overflows the millisecond interval")
         })?;
-        // `compute_next_run` adds `every_ms` to `now_ms`; reject a value so large
-        // that the addition would overflow i64 (which panics in debug and wraps
-        // to a negative, immediately-due time). Uses the SAME `now_ms` that
-        // scheduling will use below.
-        if now_ms.checked_add(every_ms).is_none() {
-            eyre::bail!("--every is too large: {secs} seconds overflows the next-run timestamp");
+        // Use the same checked arithmetic and 2099 product boundary as WS create
+        // and subsequent scheduling, with the SAME `now_ms` used below.
+        if octos_bus::cron_types::next_every_run_at_ms(now_ms, every_ms).is_none() {
+            eyre::bail!(
+                "--every is too large: {secs} seconds overflows the next-run timestamp or exceeds 2099-12-31"
+            );
         }
         CronSchedule::Every { every_ms }
     } else if let Some(expr) = cron {
-        CronSchedule::Cron { expr }
+        CronSchedule::from_standard_cron(&expr)?
     } else if let Some(at_str) = at {
         let dt = chrono::DateTime::parse_from_rfc3339(&at_str)
             .or_else(|_| {
@@ -228,15 +270,19 @@ fn cmd_add(
                     .map(|naive| naive.and_utc().fixed_offset())
             })
             .wrap_err("invalid timestamp format (use ISO 8601)")?;
-        CronSchedule::At {
-            at_ms: dt.timestamp_millis(),
+        let at_ms = dt.timestamp_millis();
+        // Same 2099-12-31 run-time boundary as WS/agent/Matrix creation.
+        if !octos_bus::cron_types::is_supported_cron_run_at_ms(at_ms) {
+            eyre::bail!("--at is beyond the supported schedule horizon (2099-12-31): {at_str}");
         }
+        CronSchedule::At { at_ms }
     } else {
         eyre::bail!("must specify --every, --cron, or --at");
     };
 
     let delete_after_run = matches!(schedule, CronSchedule::At { .. });
-    let id = short_id();
+    let mut store = EditableCronStore::load(store_path)?;
+    let id = unused_id(&store, short_id())?;
 
     let mut job = CronJob {
         id: id.clone(),
@@ -258,10 +304,9 @@ fn cmd_add(
         // and nothing should ever reap it automatically.
         origin: Default::default(),
     };
-    job.compute_next_run(now_ms);
+    job.compute_first_run(now_ms)?;
 
-    let mut store = load_store(store_path);
-    store.jobs.push(job);
+    store.jobs.push(serde_json::value::to_raw_value(&job)?);
     save_store(store_path, &store)?;
 
     println!("{} Added job '{}' ({})", "OK".green(), name, id.cyan());
@@ -269,20 +314,29 @@ fn cmd_add(
 }
 
 fn cmd_remove(store_path: &std::path::Path, job_id: &str) -> Result<()> {
-    let mut store = load_store(store_path);
-    let before = store.jobs.len();
-    store.jobs.retain(|j| j.id != job_id);
-
-    if store.jobs.len() < before {
-        save_store(store_path, &store)?;
-        println!("{} Removed job {}", "OK".green(), job_id.cyan());
-        Ok(())
-    } else {
-        eyre::bail!(
+    let mut store = EditableCronStore::load(store_path)?;
+    let ids = store.job_ids()?;
+    let matches: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| *id == job_id)
+        .collect();
+    let index = match matches.as_slice() {
+        [(index, _)] => *index,
+        [] => eyre::bail!(
             "No cron job with id '{job_id}'. Run 'octos cron list' for active ids \
              ('--all' includes disabled ones)."
-        );
-    }
+        ),
+        _ => eyre::bail!(
+            "ambiguous cron job id '{job_id}': {} stored jobs match; resolve duplicate ids in {} before removing a job (nothing changed)",
+            matches.len(),
+            store_path.display()
+        ),
+    };
+    store.jobs.remove(index);
+    save_store(store_path, &store)?;
+    println!("{} Removed job {}", "OK".green(), job_id.cyan());
+    Ok(())
 }
 
 fn cmd_enable(store_path: &std::path::Path, job_id: &str, enabled: bool) -> Result<()> {
@@ -317,9 +371,13 @@ fn cmd_enable(store_path: &std::path::Path, job_id: &str, enabled: bool) -> Resu
 }
 
 fn short_id() -> String {
-    let id = uuid::Uuid::now_v7();
-    format!("{:x}", id.as_u128())[..8].to_string()
+    // A v7 prefix is only a timestamp. Use random bits, then check the store.
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
+
+#[cfg(test)]
+#[path = "cron_creation_tests.rs"]
+mod creation_tests;
 
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -334,82 +392,107 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
-    fn add(store: &std::path::Path, every: Option<i64>) -> Result<()> {
+    const LEGACY: &str = r#"{ "id":"legacy", "name":"old", "enabled":true,
+      "schedule":{"kind":"Cron","expr":"0 0 9 * * 2"},
+      "payload":{"message":"keep me","channel":null,"chat_id":null},
+      "state":{"next_run_at_ms":1800000000000,"last_run_at_ms":null,"last_status":null},
+      "created_at_ms":1,"delete_after_run":false,"future_field":{"keep":[1, 2]} }"#;
+
+    fn add(path: &std::path::Path, name: &str) {
         cmd_add(
-            store,
-            "t".into(),
-            "ping".into(),
-            every,
+            path,
+            name.into(),
+            name.into(),
+            Some(60),
             None,
             None,
             false,
             None,
             None,
         )
+        .unwrap();
     }
 
     #[test]
-    fn should_reject_nonpositive_every() {
+    fn should_create_distinct_ids_and_remove_only_one_job() {
         let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("cron.json");
-        assert!(add(&store, Some(0)).is_err());
-        assert!(add(&store, Some(-5)).is_err());
-    }
-
-    #[test]
-    fn should_reject_every_that_overflows_milliseconds() {
-        // Regression: `secs * 1000` overflowed i64 for very large values,
-        // panicking in debug and wrapping to a negative (immediately-due)
-        // interval in release. Must be rejected, not silently wrapped.
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("cron.json");
-        assert!(add(&store, Some(i64::MAX)).is_err());
-    }
-
-    #[test]
-    fn should_reject_every_that_overflows_next_run_timestamp() {
-        // Regression (codex P2): a value that passes `checked_mul(1000)` can
-        // still overflow `now_ms + every_ms` inside compute_next_run. i64::MAX/1000
-        // multiplies cleanly but the timestamp add overflows — must be rejected.
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("cron.json");
-        assert!(add(&store, Some(i64::MAX / 1000)).is_err());
-    }
-
-    #[test]
-    fn should_accept_valid_every() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("cron.json");
-        assert!(add(&store, Some(60)).is_ok());
-    }
-
-    #[test]
-    fn should_error_when_removing_or_enabling_unknown_job() {
-        // Regression: remove/enable on an unknown id used to print red and exit
-        // 0; they must now return Err so scripts can detect failure.
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("cron.json");
-        assert!(cmd_remove(&store, "nope").is_err());
-        assert!(cmd_enable(&store, "nope", true).is_err());
-    }
-
-    #[test]
-    fn unknown_job_error_points_at_cron_list() {
-        // #2414 — the bare "Job {id} not found." dead-ends; it must say where
-        // the active ids live.
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("cron.json");
-
-        let error = cmd_remove(&store, "nope").unwrap_err();
-        assert!(
-            error.to_string().contains("Run 'octos cron list'"),
-            "remove error must point at 'octos cron list': {error}"
+        let path = dir.path().join("cron.json");
+        for name in ["first", "second", "third", "fourth"] {
+            add(&path, name);
+        }
+        let before = load_store(&path);
+        let ids: std::collections::HashSet<_> = before.jobs.iter().map(|j| &j.id).collect();
+        assert_eq!(ids.len(), 4, "consecutive creations must not share an id");
+        cmd_remove(&path, &before.jobs[1].id).unwrap();
+        let after = load_store(&path);
+        let kept: Vec<_> = before
+            .jobs
+            .into_iter()
+            .filter(|j| j.name != "second")
+            .collect();
+        assert_eq!(
+            serde_json::to_value(after.jobs).unwrap(),
+            serde_json::to_value(kept).unwrap()
         );
+    }
 
-        let error = cmd_enable(&store, "nope", true).unwrap_err();
+    #[test]
+    fn should_refuse_ambiguous_historical_ids_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cron.json");
+        let contents = format!("{{\"version\":1,\"jobs\":[{LEGACY},{LEGACY}]}}");
+        std::fs::write(&path, &contents).unwrap();
+        let error = cmd_remove(&path, "legacy").unwrap_err();
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        assert!(cmd_remove(&path, "missing").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    }
+
+    #[test]
+    fn should_preserve_other_jobs_raw_bytes_across_add_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cron.json");
+        std::fs::write(&path, format!("{{\"version\":1,\"jobs\":[{LEGACY}]}}")).unwrap();
+        add(&path, "new");
+        let after_add = std::fs::read_to_string(&path).unwrap();
         assert!(
-            error.to_string().contains("Run 'octos cron list'"),
-            "enable error must point at 'octos cron list': {error}"
+            after_add.contains(LEGACY),
+            "add rewrote an unrelated legacy job"
         );
+        let new_id = load_store(&path).jobs[1].id.clone();
+        cmd_remove(&path, &new_id).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains(LEGACY));
+        assert_eq!(load_store(&path).jobs.len(), 1);
+    }
+
+    #[test]
+    fn should_retry_an_occupied_id_and_refuse_unreadable_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cron.json");
+        let bytes = format!("{{\"version\":1,\"jobs\":[{LEGACY}]}}");
+        std::fs::write(&path, &bytes).unwrap();
+        let store = EditableCronStore::load(&path).unwrap();
+        let chosen = unused_id(&store, "legacy".into()).unwrap();
+        assert_ne!(chosen, "legacy", "occupied candidate must be regenerated");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(
+            cmd_add(
+                &path,
+                "new".into(),
+                "new".into(),
+                Some(60),
+                None,
+                None,
+                false,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(cmd_remove(&path, "legacy").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+        assert!(EditableCronStore::load(dir.path()).is_err());
     }
 }

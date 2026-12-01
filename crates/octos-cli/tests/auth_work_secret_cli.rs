@@ -1,6 +1,5 @@
-//! Issue #2444: the work-secret CLI must keep `issue-work-secret` stdout
-//! machine-readable (exactly the encoded secret, notes on stderr) and let
-//! operators audit issued grants without ever exposing the bearer token.
+//! Issue #2444: work-secret CLI stdout stays machine-readable and list output
+//! never exposes the bearer token.
 
 use std::path::Path;
 use std::process::Command;
@@ -21,7 +20,6 @@ fn run_octos(args: &[&str], data_dir: &Path) -> std::process::Output {
 fn issue_stdout_stays_the_secret_and_list_never_shows_the_token() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path();
-
     let out = run_octos(
         &[
             "auth",
@@ -35,8 +33,6 @@ fn issue_stdout_stays_the_secret_and_list_never_shows_the_token() {
     );
     assert!(out.status.success());
 
-    // stdout is exactly one line — the encoded secret — and nothing else:
-    // `SECRET=$(octos auth issue-work-secret …)` is a documented pattern.
     let stdout = String::from_utf8(out.stdout).unwrap();
     let mut lines = stdout.lines();
     let encoded = lines.next().unwrap();
@@ -47,19 +43,14 @@ fn issue_stdout_stays_the_secret_and_list_never_shows_the_token() {
     let secret = WorkSecret::decode(encoded).unwrap();
     assert!(!secret.session_ingress_token.is_empty());
 
-    // Operator notes (expiry, replacement semantics) go to stderr only.
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("expires"), "stderr: {stderr:?}");
     assert!(stderr.contains("replaces"), "stderr: {stderr:?}");
-    assert!(!stdout.contains("expires"), "no notes may leak into stdout");
+    assert!(!stdout.contains("expires"));
 
-    // The listing shows the grant, by hash only — never the bearer token.
     let list = run_octos(&["auth", "list-work-secrets"], data);
     assert!(list.status.success());
     let listed = String::from_utf8(list.stdout).unwrap();
     assert!(listed.contains("cli:audit"), "listed: {listed:?}");
-    assert!(
-        !listed.contains(&secret.session_ingress_token),
-        "the raw token must never appear in a listing"
-    );
+    assert!(!listed.contains(&secret.session_ingress_token));
 }

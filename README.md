@@ -42,6 +42,39 @@ This repository is for developers embedding, extending, or integrating the
 harness kernel. Application installation and everyday coding workflows belong
 in the client repositories above.
 
+### Install the Octos runtime (prebuilt)
+
+To host the runtime a client connects to (`octos serve`), install from the
+published release assets — no repo clone or Rust toolchain needed:
+
+```bash
+curl -fsSL https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/install.sh | bash -s -- --version v2.1.0-rc.1
+```
+
+- The script downloads the `octos-bundle-<target>` archive for your platform
+  and verifies it against the `.sha256` sidecar published next to it, then
+  installs under `~/.octos/bin`. Platform targets: Linux x86-64 and ARM64,
+  macOS ARM64, Windows x86-64.
+- `--version TAG` pins a release; the default is the latest release. See
+  `install.sh --help` for `--prefix`, `--port`, `--uninstall` and `--doctor`.
+- **sudo note:** registering the background service (`octos-serve` systemd
+  unit on Linux, LaunchDaemon on macOS) needs sudo. Without sudo, extract the
+  bundle and run the binary directly instead — no service is required:
+
+  ```bash
+  set -e   # stop on any failed download or verification
+  mkdir -p ~/.octos/bin
+  curl -fSLO https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/octos-bundle-x86_64-unknown-linux-gnu.tar.gz
+  curl -fSLO https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/octos-bundle-x86_64-unknown-linux-gnu.tar.gz.sha256
+  sha256sum -c octos-bundle-x86_64-unknown-linux-gnu.tar.gz.sha256
+  tar xzf octos-bundle-x86_64-unknown-linux-gnu.tar.gz -C ~/.octos/bin
+  ~/.octos/bin/octos serve --port 8080   # dashboard at http://127.0.0.1:8080
+  ```
+
+- Upgrading means swapping the binary for a newer bundle; see
+  [docs/UPGRADE-v2.1.0.md](docs/UPGRADE-v2.1.0.md) for the exact swap and
+  rollback steps and the Chat-workspace layout notes.
+
 <a id="embed-octos"></a>
 
 ## Build with Octos
@@ -73,8 +106,8 @@ The Rust workspace lets you compose the parts your application needs:
 | [`octos-bus`](crates/octos-bus) / [`octos-cli`](crates/octos-cli) | Session infrastructure, runtime composition, and OUP hosting/adapters |
 
 The CLI/server uses native `search` and `deep_crawl` for research. `run_pipeline`
-and the DOT engine are retired from the runtime; the `octos-pipeline` source
-remains a standalone development crate and is not a runtime dependency.
+and the DOT engine are retired from the runtime. The unused standalone
+`octos-pipeline` crate was removed in #3044; see git history.
 
 From a checkout, build the native agent library or a library for a non-Rust host:
 
@@ -294,18 +327,18 @@ kernel's execution and supervision machinery.
 
 ### Workflows and task supervision
 
-The pipeline library represents multi-step work as DOT graphs, with per-node
-model selection, parallel branches, conditions, checkpoints, human gates, and
-artifact validation. A host can compose workflows through the Rust library, or
-let an agent launch a configured workflow through its tools. OUP exposes the
-resulting supervised tasks to the application.
+Native workflow definitions and supervised background tasks represent multi-step
+work, with parallel workers, validation, and retained artifacts. A host can
+compose workflows through the Rust library or let an agent launch a configured
+workflow through its tools. OUP exposes the resulting supervised tasks to the
+application.
 
 - **Follow execution:** `task/list`, `task/updated`, and `task/output/delta`
   provide task state and live output. `task/output/read` retrieves recorded
   output; `task/artifact/list` and `task/artifact/read` expose retained artifacts.
 - **Intervene and recover:** `task/cancel` stops a scoped active task.
-  `task/restart_from_node` relaunches a terminal task and returns a new task ID;
-  supported pipeline tasks can restart from a selected node.
+  `task/restart_from_node` requests a successor task ID; relaunch support depends
+  on the task backend.
 - **Use a built-in orchestration entry point:** when advertised, `review/start`
   starts the runtime's supervised review workflow and reports progress through
   the same turn, task, and agent surfaces.
@@ -404,6 +437,8 @@ Follow one Calendar request through admission, Tokio tasks, a host tool and its 
 - [Artifact and workflow integration guide](docs/OCTOS_HARNESS_DEVELOPER_GUIDE.md)
 - [Harness compatibility and versioning](docs/OCTOS_HARNESS_ABI_VERSIONING.md)
 - [Progress feedback and opt-in periodic reflection](docs/event-driven-reflection.md)
+- [Running from source with live patching (experimental)](docs/JIT_DEV_MODE.md)
+- [GitHub Action: mentions, prompts and pull request watch](action/README.md)
 - [Documentation site](https://octos-org.github.io/octos/)
 
 ## Contributing
@@ -418,6 +453,36 @@ cargo test --workspace
 
 Protocol changes must keep the specification, Rust types, runtime dispatch,
 capability advertisement, and client behavior aligned.
+
+### Live patching from source (experimental)
+
+`scripts/jit/octos-jit` runs this checkout through a patched
+[Relax](https://github.com/makepad/relax) JIT instead of a cargo build. A saved
+edit is compiled and patched into the running server without a restart, and an
+edit that does not compile is refused while the previous code keeps running.
+An agent working in the checkout can change its own harness this way.
+
+```bash
+scripts/jit/setup-relax.sh    # once: fetch the pinned Relax, apply the fixes, build it
+scripts/jit/octos-jit serve --solo --data-dir /absolute/path/to/data
+```
+
+Skills are separate programs, and `octos skills` runs one from its Rust source
+the same way: an edit to a skill is in effect on the next tool call, with no
+build and no install step.
+
+```bash
+octos skills jit setup                                        # once, in place of the setup script
+octos skills new my-skill                                     # a starter crate in ./my-skill
+octos skills run ./my-skill my_skill '{"text":"hello"}'       # one call from source
+octos skills check ./my-skill                                 # type and borrow check, the skill is not run
+octos skills --profile alice dev ./my-skill                   # let alice's agent use the source
+```
+
+This is a developer mode, checked on macOS ARM64 only. Release builds still
+come from cargo and are unchanged, and the cargo checks above remain the gate
+for every change. Setup, limits and measurements are in the
+[live patching guide](docs/JIT_DEV_MODE.md).
 
 ## License
 

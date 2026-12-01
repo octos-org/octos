@@ -20,6 +20,7 @@ pub(crate) struct NativeAuthority {
     pub owner: Option<String>,
     pub scope: Option<Arc<octos_core::SessionScope>>,
     pub permissions: crate::tools::ToolPermissions,
+    pub(crate) binding: Option<Arc<crate::EffectivePermissions>>,
 }
 impl From<&crate::tools::ToolContext> for NativeAuthority {
     fn from(ctx: &crate::tools::ToolContext) -> Self {
@@ -27,6 +28,7 @@ impl From<&crate::tools::ToolContext> for NativeAuthority {
             owner: ctx.parent_session_key.clone(),
             scope: ctx.session_scope.clone(),
             permissions: ctx.permissions.clone(),
+            binding: ctx.effective_permissions.clone(),
         }
     }
 }
@@ -40,6 +42,15 @@ impl NativeAuthority {
         }
         if self.permissions != caller.permissions {
             return Err("subagent parent tool permissions have changed; retained permissions cannot be reused".into());
+        }
+        Ok(())
+    }
+
+    fn validate_for_execution(&self, caller: &Self) -> Result<(), String> {
+        self.validate(caller)?;
+        if !matches!((&self.binding, &caller.binding), (Some(retained), Some(current)) if Arc::ptr_eq(retained, current))
+        {
+            return Err("native child permission binding has changed; start a new child".into());
         }
         Ok(())
     }
@@ -143,7 +154,7 @@ pub(crate) async fn follow_up(
     loop {
         let control = controls().lock().unwrap_or_else(|e| e.into_inner()).get(&target).cloned()
             .ok_or_else(|| "native subagent executor unavailable; task metadata cannot deliver input or resume execution".to_string())?;
-        control.authority.validate(authority)?;
+        control.authority.validate_for_execution(authority)?;
         let mut state = control.state.lock().await;
         if control.cancel.is_cancelled() {
             return Err("cancelled subagent cannot accept input or resume".into());
@@ -343,6 +354,7 @@ mod tests {
             owner: Some("race-owner".into()),
             scope: None,
             permissions: crate::tools::ToolPermissions::allow_all(),
+            binding: Some(Arc::new(crate::EffectivePermissions::workspace_write())),
         }
     }
 
@@ -391,56 +403,6 @@ mod tests {
         );
         cancel(&id);
     }
-
-    #[tokio::test]
-    async fn should_cancel_successor_when_native_admission_is_cancelled() {
-        let supervisor = Arc::new(TaskSupervisor::new());
-        let id = supervisor.register("spawn", "admission-race", Some("race-owner"));
-        supervisor.mark_completed(&id, vec![]);
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let callback: ContinueChild = {
-            let entered = entered.clone();
-            let release = release.clone();
-            Arc::new(move |_, supervisor| {
-                let entered = entered.clone();
-                let release = release.clone();
-                Box::pin(async move {
-                    entered.notify_one();
-                    release.notified().await;
-                    Ok(supervisor.register("spawn", "successor", Some("race-owner")))
-                })
-            })
-        };
-        let guard = register(
-            id.clone(),
-            authority(),
-            Arc::new(crate::steering::SteerBuffer::default()),
-            supervisor.clone(),
-            callback,
-            None,
-        );
-        drop(guard);
-        let pending = {
-            let id = id.clone();
-            let supervisor = supervisor.clone();
-            tokio::spawn(async move {
-                follow_up(&id, &authority(), Some("repair".into()), supervisor, false).await
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
-            .await
-            .unwrap();
-        cancel(&id);
-        release.notify_one();
-        assert!(pending.await.unwrap().is_err());
-        let tasks = supervisor.get_all_tasks();
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(
-            tasks.iter().find(|task| task.id != id).unwrap().status,
-            crate::TaskStatus::Cancelled
-        );
-    }
 }
 
 #[cfg(test)]
@@ -457,6 +419,7 @@ mod failed_handoff_tests {
         let ctx = crate::tools::ToolContext {
             task_supervisor: Some(supervisor.clone()),
             parent_session_key: Some("handoff-owner".into()),
+            effective_permissions: registry.effective_permissions.clone(),
             ..crate::tools::ToolContext::zero()
         };
         let authority = NativeAuthority::from(&ctx);

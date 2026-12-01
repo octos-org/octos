@@ -41,6 +41,37 @@ Python 工具。代理在各 profile 中自动发现；首次制作时再准备 
 本仓库面向嵌入、扩展或集成 Harness 内核的开发者。应用安装和日常编码操作，
 请查看上面的客户端仓库。
 
+### 安装 Octos 运行时（预编译）
+
+要托管客户端所连接的运行时（`octos serve`），直接从已发布的发行资产安装——
+无需克隆仓库或 Rust 工具链：
+
+```bash
+curl -fsSL https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/install.sh | bash -s -- --version v2.1.0-rc.1
+```
+
+- 脚本下载适用于你平台的 `octos-bundle-<target>` 压缩包，并按随包发布的
+  `.sha256` 校验文件验证，然后安装到 `~/.octos/bin`。平台目标：Linux
+  x86-64/ARM64、macOS ARM64、Windows x86-64。
+- `--version TAG` 固定发行版；默认 latest。`install.sh --help` 查看
+  `--prefix`、`--port`、`--uninstall`、`--doctor`。
+- **sudo 说明：** 注册后台服务（Linux 的 `octos-serve` systemd 单元、macOS 的
+  LaunchDaemon）需要 sudo。没有 sudo 时请解压 bundle 直接运行二进制——
+  无需服务：
+
+  ```bash
+  set -e   # 任一下载或校验失败即停止
+  mkdir -p ~/.octos/bin
+  curl -fSLO https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/octos-bundle-x86_64-unknown-linux-gnu.tar.gz
+  curl -fSLO https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/octos-bundle-x86_64-unknown-linux-gnu.tar.gz.sha256
+  sha256sum -c octos-bundle-x86_64-unknown-linux-gnu.tar.gz.sha256
+  tar xzf octos-bundle-x86_64-unknown-linux-gnu.tar.gz -C ~/.octos/bin
+  ~/.octos/bin/octos serve --port 8080   # 管理仪表板 http://127.0.0.1:8080
+  ```
+
+- 升级即用新 bundle 替换二进制；精确的替换/回滚命令和 Chat 工作区布局说明见
+  [docs/UPGRADE-v2.1.0.md](docs/UPGRADE-v2.1.0.md)。
+
 ## 基于 Octos 构建应用
 
 用 Octos 构建编码应用、带 Agent 能力的桌面应用、研究服务、工作流引擎，或一组
@@ -68,8 +99,8 @@ Rust workspace 可以按应用需要组合：
 | [`octos-bus`](crates/octos-bus) / [`octos-cli`](crates/octos-cli) | 会话基础设施、运行时组装、OUP 托管与适配层 |
 
 CLI/服务端使用原生 `search` 和 `deep_crawl` 执行研究。运行时已移除
-`run_pipeline` 和 DOT 引擎；`octos-pipeline` 源码保留为独立开发 crate，
-不再是运行时依赖。
+`run_pipeline` 和 DOT 引擎。未使用的独立 `octos-pipeline` crate 已于
+#3044 删除，历史见 git。
 
 在源码仓库中，构建原生 Agent 库或供其他语言调用的库：
 
@@ -251,16 +282,15 @@ Octos 管理会话标识、工作区作用域、对话历史和已提交事件�
 
 ### 工作流与任务监督
 
-Pipeline 库用 DOT 图描述多步骤任务，支持逐节点模型选择、并行分支、条件、检查点、
-人工确认节点与产物验证。宿主可以通过 Rust 库组装工作流，也可以让 Agent 通过工具
-启动已配置的工作流，再通过 OUP 监督生成的任务。
+原生工作流定义与受监督的后台任务可表达多步骤工作，支持并行执行、验证与
+产物保留。宿主可以通过 Rust 库组装工作流，也可以让 Agent 通过工具启动已配置的
+工作流，再通过 OUP 监督生成的任务。
 
 - **跟踪执行：** `task/list`、`task/updated` 和 `task/output/delta` 提供任务
   状态与实时输出；`task/output/read` 读取已记录的输出；`task/artifact/list`
   和 `task/artifact/read` 提供保留的产物。
 - **介入与恢复：** `task/cancel` 停止指定作用域中的活动任务；
-  `task/restart_from_node` 重新启动已结束的任务并返回新的任务 ID，支持此能力的
-  Pipeline 任务可以从指定节点重新开始。
+  `task/restart_from_node` 请求后继任务 ID；能否重新启动取决于任务后端。
 - **使用内置编排入口：** 当运行时公告 `review/start` 时，可以启动受监督的审查
   工作流，并通过同一套轮次、任务和 Agent 接口跟踪进展。
 
@@ -338,6 +368,8 @@ Goal 记录 Agent 要完成什么，Loop 安排周期性轮次，Monitor 观察�
 - [产物与工作流集成指南](docs/OCTOS_HARNESS_DEVELOPER_GUIDE.md)
 - [Harness 兼容性与版本管理](docs/OCTOS_HARNESS_ABI_VERSIONING.md)
 - [基于工具结果的进展提醒与可选周期反思](docs/event-driven-reflection.md)
+- [从源码运行并实时打补丁（实验性）](docs/JIT_DEV_MODE.md)
+- [GitHub Action：@ 提及、固定提示词与 Pull Request 值守](action/README.md)
 - [文档站点](https://octos-org.github.io/octos/zh/)
 
 ## 参与开发
@@ -351,6 +383,33 @@ cargo test --workspace
 ```
 
 协议变更需要同步维护规范、Rust 类型、运行时分发、能力公告与客户端行为。
+
+### 从源码运行并实时打补丁（实验性）
+
+`scripts/jit/octos-jit` 通过打过补丁的 [Relax](https://github.com/makepad/relax) JIT
+直接从源码运行当前 checkout，不经过 cargo 构建。保存的修改会被编译并打进正在运行的
+服务进程，无需重启；无法编译的修改会被拒绝，进程继续运行原有代码。在该 checkout 中
+工作的 Agent 可以用这种方式修改自身的 harness。
+
+```bash
+scripts/jit/setup-relax.sh    # 仅需一次：获取固定版本的 Relax，应用修复并构建
+scripts/jit/octos-jit serve --solo --data-dir /absolute/path/to/data
+```
+
+技能是独立的程序，`octos skills` 以同样的方式直接从 Rust 源码运行技能：修改技能源码后，
+下一次工具调用即生效，无需构建和安装。
+
+```bash
+octos skills jit setup                                        # 仅需一次，可代替上面的准备脚本
+octos skills new my-skill                                     # 在 ./my-skill 生成起步项目
+octos skills run ./my-skill my_skill '{"text":"hello"}'       # 从源码执行一次调用
+octos skills check ./my-skill                                 # 类型与借用检查，不运行技能本身
+octos skills --profile alice dev ./my-skill                   # 让 alice 的智能体使用源码
+```
+
+这是开发模式，目前只在 macOS ARM64 上验证过。发布版本仍由 cargo 构建，不受影响；
+上面的 cargo 检查仍是每项变更的准入标准。安装步骤、限制与实测数据见
+[实时打补丁指南](docs/JIT_DEV_MODE.md)（英文）。
 
 ## 许可证
 

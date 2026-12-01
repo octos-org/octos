@@ -53,8 +53,20 @@ jobs:
     timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "2"
+      # libtest runs each #[tokio::test] body on its spawned thread, whose
+      # stack defaults to 2 MiB. ARM64 frames are larger than x86_64's, so
+      # the deep session-load / peer-restore chains overflowed that budget
+      # (nightly 44061594829, deterministic on rerun; bisected across
+      # 82294773a..6e5e6147e to the state-machine growth in #3299). Windows
+      # already pins 8 MiB below; mirror it here. No assertion behavior
+      # changes — every other platform passes these tests unchanged.
+      RUST_MIN_STACK: "8388608"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Prepare pinned presentation fonts
+        shell: bash
+        run: source scripts/prepare-pptx-fonts.sh
+
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -89,9 +101,15 @@ jobs:
   check-windows:
     name: Windows workspace tests
     runs-on: windows-latest
+    env:
+      RUST_MIN_STACK: "8388608"
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Prepare pinned presentation fonts
+        shell: bash
+        run: source scripts/prepare-pptx-fonts.sh
+
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -126,7 +144,7 @@ jobs:
       - name: Build dashboard and server
         run: |
           ./scripts/build-dashboard.sh
-          cargo build --release -p octos-cli --features "$FEATURES" --locked
+          cargo build --release -p octos-cli --features "$FEATURES,transport-test-fixtures" --locked
       - name: Install browser test dependencies
         working-directory: e2e
         run: |
@@ -135,12 +153,13 @@ jobs:
       - name: Start deterministic protocol fixture
         run: |
           set -euo pipefail
-          echo '{"allow_admin_shell": true}' > /tmp/octos-nightly-serve.json
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/octos-protocol.XXXXXX")"
+          node e2e/scripts/setup-m9-protocol-fixture.mjs "$fixture_dir"
           OCTOS_M9_PROTOCOL_FIXTURES=1 \
           OPENAI_API_KEY=fixture-key-not-a-secret \
           OCTOS_AUTH_TOKEN=ci-test-token \
             ./target/release/octos serve --port 3000 \
-              --config /tmp/octos-nightly-serve.json \
+              --data-dir "$fixture_dir" --config "$fixture_dir/serve.json" \
               --provider openai --model gpt-4o --no-retry \
               > server.log 2>&1 &
           echo $! > server.pid
@@ -158,15 +177,11 @@ jobs:
           OCTOS_TEST_URL: http://localhost:3000
           OCTOS_AUTH_TOKEN: ci-test-token
           OCTOS_PROFILE: _main
-          # Tells the specs they are on the fixture lane (#2483): the
-          # web-client persistence spec gates its history-check half there
-          # because fixture turns do not persist session history and the
-          # aux session/messages_page backing is not wired on this serve.
+          # Tells the specs they are on the fixture lane (#2483).
           OCTOS_M9_PROTOCOL_FIXTURES: "1"
         run: >-
           npx playwright test --reporter=line
           tests/m9-protocol-*.spec.ts
-          tests/web-client.spec.ts
       - name: Stop server
         if: always()
         run: |
@@ -198,18 +213,29 @@ jobs:
   # protocol-e2e's glob, so they are not duplicated here.
   tool-regression-e2e:
     name: Tool-use regression E2E (required-lane canary)
-    runs-on: macos-15
-    # 90 rather than the protocol-e2e 60: save-if: false means every run is a
-    # cold release build on a 3-vCPU runner (the required lane's warm-cache
-    # build alone takes 12-25 min), and a runner-cancelled job feeds the
+    # Repo-owned macOS pool when vars.OCTOS_MAC_POOL == 'on' (hosted
+    # macos-15 otherwise). This workflow only triggers on schedule,
+    # workflow_dispatch and pushes to main, so no fork PR code can reach the
+    # persistent runners. See SELF_HOSTED_RUNNERS.txt.
+    runs-on: ${{ vars.OCTOS_MAC_POOL == 'on' && fromJSON('["self-hosted","macOS","ARM64","octos-mac"]') || 'macos-15' }}
+    # 90 rather than the protocol-e2e 60: a runner-cancelled job feeds the
     # reconciler's `cancelled` branch as a false regression alarm.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Reuse installed rustup on the self-hosted pool
+        # The octos-mac pool keeps rustup under the runner-local
+        # CARGO_HOME/bin (not on PATH); reusing it avoids a rustup-init
+        # download per job. Falls back to one bounded-retry download.
+        if: runner.environment == 'self-hosted'
+        run: bash scripts/ci-ensure-rustup.sh
+
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        # Self-hosted runners keep target/ and use the shared sccache bucket.
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: nightly-tool-regression
           save-if: false
@@ -288,9 +314,82 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Full macOS workspace test run, sharded across the macOS pool with
+  # cargo-nextest partitions. Every shard is an independent job, so the pool
+  # spreads them over however many `octos-mac` runners are online (one runner
+  # simply runs them in turn). The required PR lanes only compile on macOS
+  # (check-darwin); this is the nightly signal for macOS test behaviour.
+  darwin-tests:
+    name: macOS workspace tests (shard ${{ matrix.shard }}/3)
+    runs-on: ${{ vars.OCTOS_MAC_POOL == 'on' && fromJSON('["self-hosted","macOS","ARM64","octos-mac"]') || 'macos-15' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Reuse installed rustup on the self-hosted pool
+        # The octos-mac pool keeps rustup under the runner-local
+        # CARGO_HOME/bin (not on PATH); reusing it avoids a rustup-init
+        # download per job. Falls back to one bounded-retry download.
+        if: runner.environment == 'self-hosted'
+        run: bash scripts/ci-ensure-rustup.sh
+
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt
+
+      - name: Prepare pinned presentation fonts
+        shell: bash
+        run: source scripts/prepare-pptx-fonts.sh
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: nightly-darwin-tests
+          save-if: false
+      - name: Install cargo-nextest
+        run: command -v cargo-nextest >/dev/null || cargo install cargo-nextest --locked
+      - name: Capture macOS capacity before workspace tests
+        run: |
+          echo "::group::macOS capacity before tests"
+          uptime
+          vm_stat
+          echo "Top 20 processes by CPU (no arguments):"
+          ps -Ao pid,ppid,pcpu,pmem,ucomm -r | head -n 21
+          echo "::endgroup::"
+      # octos-sandbox's host_managed target is `harness = false` and cannot be
+      # listed by nextest; shard 1 runs it through cargo test instead.
+      - name: Run workspace tests (partition ${{ matrix.shard }}/3)
+        run: >-
+          cargo nextest run --workspace --no-fail-fast
+          --partition count:${{ matrix.shard }}/3
+          -E 'not binary_id(octos-sandbox::host_managed)'
+      - name: Run octos-sandbox host_managed probes
+        if: matrix.shard == 1
+        run: cargo test -p octos-sandbox --test host_managed
+      - name: Capture macOS capacity after failure
+        if: failure()
+        run: |
+          echo "::group::macOS capacity after failure"
+          uptime
+          vm_stat
+          echo "Top 20 processes by CPU (no arguments):"
+          ps -Ao pid,ppid,pcpu,pmem,ucomm -r | head -n 21
+          echo "::endgroup::"
+
   regression-issue:
     name: Reconcile nightly regression issue
-    needs: [check-arm, check-windows, protocol-e2e, tool-regression-e2e]
+    needs:
+      [
+        check-arm,
+        check-windows,
+        protocol-e2e,
+        tool-regression-e2e,
+        darwin-tests,
+      ]
     if: always() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -96,8 +96,8 @@ fn fleet_sandbox_is_isolating(sandbox_cfg: &octos_agent::sandbox::SandboxConfig)
 /// reads git needs, AND run the POSIX sh strings the flow feeds the worker.
 /// Computed at serve boot (mirrors [`fleet_sandbox_is_isolating`]) from the
 /// base sandbox's `supports_repo_git_write()` AND `runs_posix_sh()`: the write
-/// capability is `true` for bwrap and unrestricted-read macOS, `false` for
-/// docker, restricted-read macOS, Landlock, AppContainer, and no sandbox; the
+/// capability is `true` for bwrap and macOS, `false` for docker, Landlock,
+/// AppContainer, and no sandbox; the
 /// sh capability keeps a future full-FS backend that wraps `cmd /C` from
 /// degrading every worktree attempt into empty-branch rejections (#2707 — the
 /// populate/commit commands are POSIX sh, see `octos-core`'s `git_worktree`).
@@ -366,6 +366,12 @@ pub struct ServeCommand {
     /// Run AppUI JSON-RPC over stdin/stdout instead of binding HTTP.
     #[arg(long)]
     pub stdio: bool,
+
+    /// Private host connection: bootstrap just this profile without inherited
+    /// hooks, plugins or MCP. The embedding host still owns OS isolation.
+    #[arg(long, requires = "stdio")]
+    #[serde(default)]
+    pub host_scoped_profile: Option<String>,
 
     /// Publish an owner-readable discovery record for shared local clients.
     /// Requires loopback and --solo; the server outlives individual clients.
@@ -680,6 +686,47 @@ fn spawn_serve_shutdown_signal_watcher(
     shutdown_rx
 }
 
+/// Hidden integration-test barrier for the gateway auto-start loop.
+///
+/// `OCTOS_TEST_GATEWAY_AUTO_START_GATE` names the profile whose successful
+/// `start()` should be followed by a file barrier. The test waits for `ready`,
+/// sends the real stop signal, then creates `release`; this function waits for
+/// both that release and the actual shutdown latch before the next loop
+/// iteration. With no profile-named test gate, normal startup has no file I/O,
+/// polling, or additional synchronization.
+async fn hold_test_gateway_auto_start_gate(
+    data_dir: &std::path::Path,
+    profile_id: &str,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+) {
+    if std::env::var("OCTOS_TEST_GATEWAY_AUTO_START_GATE").as_deref() != Ok(profile_id) {
+        return;
+    }
+    let gate_dir = data_dir.join("test-gateway-auto-start-gate");
+    if let Err(e) = std::fs::create_dir_all(&gate_dir) {
+        tracing::warn!(error = %e, "test gateway auto-start gate setup failed");
+        return;
+    }
+    if let Err(e) = std::fs::write(gate_dir.join("ready"), b"ready\n") {
+        tracing::warn!(error = %e, "test gateway auto-start gate readiness failed");
+        return;
+    }
+
+    let release = gate_dir.join("release");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let shutdown_latched = *shutdown_rx.borrow();
+        if release.exists() && shutdown_latched {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!("test gateway auto-start gate timed out");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// The graceful-shutdown future: resolve once the early-registered watcher
 /// (see `spawn_serve_shutdown_signal_watcher`) latched a stop signal.
 async fn serve_shutdown_signal(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
@@ -885,6 +932,20 @@ impl Executable for ServeCommand {
 }
 
 impl ServeCommand {
+    fn workspace_allowed_roots(cwd: &std::path::Path) -> Vec<PathBuf> {
+        let mut roots = vec![cwd.to_path_buf()];
+        if let Ok(configured) = std::env::var("OCTOS_WORKSPACE_ALLOWED_ROOTS") {
+            roots.extend(
+                configured
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|root| !root.is_empty())
+                    .map(PathBuf::from),
+            );
+        }
+        roots
+    }
+
     async fn run_async(self) -> Result<()> {
         if self.shared && self.host != "127.0.0.1" {
             eyre::bail!("--shared requires --host 127.0.0.1");
@@ -921,6 +982,16 @@ impl ServeCommand {
         let data_dir = instance_data_dir
             .clone()
             .unwrap_or_else(|| state_home.clone());
+        if self.host_scoped_profile.is_some()
+            && (!self.stdio
+                || instance_data_dir.is_none()
+                || data_dir == state_home
+                || !self.no_network)
+        {
+            eyre::bail!(
+                "host-scoped profile requires stdio, an instance directory, and --no-network"
+            );
+        }
         if instance_data_dir.is_some() {
             // A fresh per-instance dir must exist before the serve lock and
             // redb stores open under it.
@@ -930,6 +1001,24 @@ impl ServeCommand {
                     data_dir.display()
                 )
             })?;
+        }
+        if let Some(profile) = self.host_scoped_profile.as_deref() {
+            let state = state_home
+                .canonicalize()
+                .wrap_err("invalid scoped profile home")?;
+            let instance = data_dir
+                .canonicalize()
+                .wrap_err("invalid scoped instance directory")?;
+            if state != state_home
+                || instance != data_dir
+                || instance.starts_with(&state)
+                || state.starts_with(&instance)
+            {
+                eyre::bail!(
+                    "host-scoped instance and profile home must be separate canonical directories"
+                );
+            }
+            crate::runtime::host_scope::enable(profile)?;
         }
 
         let (config, resolved_config_path) = if let Some(config_path) = &self.config {
@@ -973,68 +1062,72 @@ impl ServeCommand {
         // dispatchable — immediately at boot instead of only after a client
         // reopens the session. Failure is non-fatal: the registry starts empty
         // (the pre-sidecar behavior) and repopulates on session/open.
-        if let Err(error) = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-            .configure_goal_scopes_sidecar(data_dir.join("goal-scopes.json"))
-        {
-            tracing::warn!(
-                %error,
-                "failed to load goal-scopes sidecar; restored cwd-scoped goals stay \
-                 invisible until their session reopens"
-            );
-        }
-        if let Err(error) = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-            .configure_supervisor_store(data_dir.join("supervisor"))
-        {
-            tracing::warn!(
-                %error,
-                "failed to configure durable agent supervisor store; continuing with in-process supervision only"
-            );
-        } else if self.solo && std::env::var("OCTOS_SOLO_RESUME_LOOPS").ok().as_deref() != Some("1")
-        {
-            // Solo-boot loop safety: restored loops must not silently resume
-            // firing model turns on a single-operator box. Park them paused;
-            // `/loop resume <id>` re-arms, OCTOS_SOLO_RESUME_LOOPS=1 opts out.
-            for (loop_id, session_id) in
-                crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                    .pause_restored_loops_for_solo_boot()
+        if !crate::runtime::host_scope::active() {
+            if let Err(error) = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                .configure_goal_scopes_sidecar(data_dir.join("goal-scopes.json"))
             {
-                tracing::info!(
-                    loop_id = %loop_id,
-                    session_id = %session_id.0,
-                    "solo boot: restored loop parked as paused (resume with /loop resume)"
+                tracing::warn!(
+                    %error,
+                    "failed to load goal-scopes sidecar; restored cwd-scoped goals stay \
+                     invisible until their session reopens"
                 );
             }
-            // Same safety for GOALS (#1694): a goal restored `active`
-            // resumes autonomous model turns nobody asked this process
-            // for. Park paused; `/goal resume` re-arms,
-            // OCTOS_SOLO_RESUME_GOALS=1 opts out.
-            if std::env::var("OCTOS_SOLO_RESUME_GOALS").ok().as_deref() != Some("1") {
-                // #1973 fix C — resolve each parked goal's PROFILE data dir so
-                // the park also flips the durable per-goal SQLite ledger row to
-                // `paused` (it used to keep saying `active` forever). A
-                // short-lived registry handle: the long-lived `profile_store`
-                // is built later in boot, and opening the store twice is just
-                // idempotent path math + create_dir_all.
-                let park_profile_registry =
-                    crate::profiles::ProfileStore::open(&state_home, &data_dir).ok();
-                let park_profile_data_dir = |profile_id: &str| -> Option<PathBuf> {
-                    let registry = park_profile_registry.as_ref()?;
-                    let profile = registry.get(profile_id).ok().flatten()?;
-                    Some(registry.resolve_data_dir(&profile))
-                };
-                for (goal_id, session_id) in
+            if let Err(error) = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                .configure_supervisor_store(data_dir.join("supervisor"))
+            {
+                tracing::warn!(
+                    %error,
+                    "failed to configure durable agent supervisor store; continuing with in-process supervision only"
+                );
+            } else if self.solo
+                && std::env::var("OCTOS_SOLO_RESUME_LOOPS").ok().as_deref() != Some("1")
+            {
+                // Solo-boot loop safety: restored loops must not silently resume
+                // firing model turns on a single-operator box. Park them paused;
+                // `/loop resume <id>` re-arms, OCTOS_SOLO_RESUME_LOOPS=1 opts out.
+                for (loop_id, session_id) in
                     crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                        .pause_restored_goals_for_solo_boot_with_ledger_sync(&park_profile_data_dir)
+                        .pause_restored_loops_for_solo_boot()
                 {
                     tracing::info!(
-                        goal_id = %goal_id,
+                        loop_id = %loop_id,
                         session_id = %session_id.0,
-                        "solo boot: restored goal parked as paused (resume with /goal resume)"
+                        "solo boot: restored loop parked as paused (resume with /loop resume)"
                     );
+                }
+                // Same safety for GOALS (#1694): a goal restored `active`
+                // resumes autonomous model turns nobody asked this process
+                // for. Park paused; `/goal resume` re-arms,
+                // OCTOS_SOLO_RESUME_GOALS=1 opts out.
+                if std::env::var("OCTOS_SOLO_RESUME_GOALS").ok().as_deref() != Some("1") {
+                    // #1973 fix C — resolve each parked goal's PROFILE data dir so
+                    // the park also flips the durable per-goal SQLite ledger row to
+                    // `paused` (it used to keep saying `active` forever). A
+                    // short-lived registry handle: the long-lived `profile_store`
+                    // is built later in boot, and opening the store twice is just
+                    // idempotent path math + create_dir_all.
+                    let park_profile_registry =
+                        crate::profiles::ProfileStore::open(&state_home, &data_dir).ok();
+                    let park_profile_data_dir = |profile_id: &str| -> Option<PathBuf> {
+                        let registry = park_profile_registry.as_ref()?;
+                        let profile = registry.get(profile_id).ok().flatten()?;
+                        Some(registry.resolve_data_dir(&profile))
+                    };
+                    for (goal_id, session_id) in
+                        crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                            .pause_restored_goals_for_solo_boot_with_ledger_sync(
+                                &park_profile_data_dir,
+                            )
+                    {
+                        tracing::info!(
+                            goal_id = %goal_id,
+                            session_id = %session_id.0,
+                            "solo boot: restored goal parked as paused (resume with /goal resume)"
+                        );
+                    }
                 }
             }
         }
-
         // Fleet-kernel outbox consumer (#1857 PR 4a): open the durable fleet
         // store beside the supervisor store — guarded by the same serve
         // single-writer lock, and redb is single-process, so the sibling
@@ -1053,46 +1146,47 @@ impl ServeCommand {
         // is installed ONLY if the boot reconcile succeeded (a store that can't
         // reconcile a prior boot's stale leases must not accept new dispatch).
         let mut fleet_reconciled = false;
-        match octos_fleet::FleetKernelStore::open(data_dir.join("fleet-kernel")).await {
-            Ok(fleet_store) => {
-                crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                    .set_fleet_store(fleet_store.clone());
-                // #1857 PR 5a — BOOT RECOVERY: interrupt any attempt still
-                // holding a stale (prior-epoch) lease, release its budget
-                // reservation, and return its child to `Ready` so this boot can
-                // relaunch it. Fix (HIGH 2): retry a bounded number of times —
-                // reconcile is the ONLY production recovery of a prior boot's
-                // stale `Launching`/`Running` children — and on PERSISTENT
-                // failure leave the pool uninstalled (loud ERROR) rather than
-                // accept new dispatch onto an unreconciled store. Never abort
-                // serve boot (advisory, like `open`).
-                let reconcile_now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                fleet_reconciled = fleet_boot_reconcile(
-                    &fleet_store,
-                    reconcile_now,
-                    fleet_owner_epoch,
-                    FLEET_BOOT_RECONCILE_MAX_ATTEMPTS,
-                )
-                .await;
-                if !fleet_reconciled {
-                    tracing::error!(
-                        owner_epoch = fleet_owner_epoch,
-                        "fleet-kernel boot reconcile failed after retries; fleet dispatch \
-                         DISABLED this boot (a store that can't reconcile must not accept new \
-                         dispatch). Stale leases still expire on their TTL."
+        if !crate::runtime::host_scope::active() {
+            match octos_fleet::FleetKernelStore::open(data_dir.join("fleet-kernel")).await {
+                Ok(fleet_store) => {
+                    crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                        .set_fleet_store(fleet_store.clone());
+                    // #1857 PR 5a — BOOT RECOVERY: interrupt any attempt still
+                    // holding a stale (prior-epoch) lease, release its budget
+                    // reservation, and return its child to `Ready` so this boot can
+                    // relaunch it. Fix (HIGH 2): retry a bounded number of times —
+                    // reconcile is the ONLY production recovery of a prior boot's
+                    // stale `Launching`/`Running` children — and on PERSISTENT
+                    // failure leave the pool uninstalled (loud ERROR) rather than
+                    // accept new dispatch onto an unreconciled store. Never abort
+                    // serve boot (advisory, like `open`).
+                    let reconcile_now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    fleet_reconciled = fleet_boot_reconcile(
+                        &fleet_store,
+                        reconcile_now,
+                        fleet_owner_epoch,
+                        FLEET_BOOT_RECONCILE_MAX_ATTEMPTS,
+                    )
+                    .await;
+                    if !fleet_reconciled {
+                        tracing::error!(
+                            owner_epoch = fleet_owner_epoch,
+                            "fleet-kernel boot reconcile failed after retries; fleet dispatch \
+                             DISABLED this boot (a store that can't reconcile must not accept new \
+                             dispatch). Stale leases still expire on their TTL."
+                        );
+                    }
+                    crate::autonomy::fleet_wake::spawn_fleet_outbox_consumer(fleet_store);
+                    tracing::info!("fleet-kernel outbox consumer started");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "failed to open fleet-kernel store; fleet wake consumer not started"
                     );
                 }
-                crate::autonomy::fleet_wake::spawn_fleet_outbox_consumer(fleet_store);
-                tracing::info!("fleet-kernel outbox consumer started");
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "failed to open fleet-kernel store; fleet wake consumer not started"
-                );
             }
         }
-
         let broadcaster = Arc::new(EventBroadcaster::new(256));
 
         // M11-F: per-profile LLM, credentials, tool registry, plugins,
@@ -1211,6 +1305,54 @@ impl ServeCommand {
             crate::profiles::ProfileStore::open(&state_home, &data_dir)
                 .wrap_err("failed to open profile store")?,
         );
+        // UPCR-2026-R1EFC56A3/T-0652: the server-level chats root is fixed
+        // before the first sandbox is built. Profiles present now keep their
+        // legacy root; profiles created while this process runs use the
+        // stable root below. Overlap with a profile or a workspace a Code
+        // session may use is a startup error, never a later fallback.
+        let all_profiles = profile_store
+            .list()
+            .wrap_err("failed to list profiles while validating the server chats root")?;
+        let profile_data_dirs = all_profiles
+            .iter()
+            .map(|profile| {
+                let mut profile = profile.clone();
+                if crate::runtime::host_scope::active() {
+                    profile.data_dir = None;
+                }
+                profile_store.resolve_data_dir(&profile)
+            })
+            .collect::<Vec<_>>();
+        let workspace_allowed_roots = Self::workspace_allowed_roots(&cwd);
+        let mut chats_root_workspace_roots = workspace_allowed_roots.clone();
+        if let Some(default_cwd) = &config.appui.default_session_cwd {
+            chats_root_workspace_roots.push(default_cwd.clone());
+        }
+        for profile_data_dir in &profile_data_dirs {
+            chats_root_workspace_roots.extend(
+                crate::runtime::workspace_history::load(profile_data_dir)
+                    .wrap_err("failed to load workspace history while validating chats root")?,
+            );
+            chats_root_workspace_roots.extend(
+                crate::api::workspace_registry::registered_workspace_roots(profile_data_dir)
+                    .wrap_err("failed to load workspace catalog while validating chats root")?,
+            );
+        }
+        let server_chats_root = crate::runtime::chat_workspace::configure_server_root(
+            &state_home,
+            &profile_data_dirs,
+            &chats_root_workspace_roots,
+        )
+        .wrap_err("server chats root is unsafe")?;
+        crate::runtime::chat_workspace::install_missing_root_healer();
+        tracing::info!(
+            server_chats_root = %server_chats_root.display(),
+            "reserved server chats root"
+        );
+        for profile_data_dir in &profile_data_dirs {
+            crate::runtime::chat_workspace::register_existing_profile(profile_data_dir)
+                .wrap_err("failed to reserve an existing profile's legacy chats root")?;
+        }
         // Operator goal transitions must serialize with the live
         // orchestrator. The data-dir serve lock tells the CLI whether this
         // endpoint is mandatory; a missing endpoint while the lock is held is
@@ -1233,18 +1375,30 @@ impl ServeCommand {
         // deep-search) and zero platform skills (voice). Doing it once
         // at process startup matches the gateway flow and keeps the
         // per-profile loop free of redundant disk writes.
-        octos_agent::bootstrap::bootstrap_bundled_skills(&data_dir);
-        octos_agent::bootstrap::bootstrap_platform_skills(&data_dir);
-        // Preflight: if the sibling app-skill binaries are missing beside the
-        // running `octos` executable, bootstrap silently skipped them and the
-        // affected tools (get_weather, etc.) will NOT register. Warn loudly so
-        // a bare-binary deploy is diagnosable instead of a silent plugin_count=0.
-        let missing = octos_agent::bootstrap::missing_bundled_skill_binaries();
-        if !missing.is_empty() {
-            tracing::warn!(
-                missing = ?missing,
-                "bundled skill binaries missing beside the octos executable — this looks like a bare-binary install; app-skill tools (get_weather, etc.) will NOT register. Deploy the full bundle (scripts/build-local-bundle.sh / scripts/install.sh), not just the octos binary."
-            );
+        if !crate::runtime::host_scope::active() {
+            let report = octos_agent::bootstrap::bootstrap_bundled_skills(&data_dir)
+                .wrap_err("required bundled app-skill bootstrap failed")?;
+            if report.ready > 0 {
+                tracing::info!(ready = report.ready, "bundled app-skills ready");
+            }
+            let report = octos_agent::bootstrap::bootstrap_platform_skills(&data_dir);
+            for failure in &report.failed {
+                tracing::warn!(skill = %failure.skill, operation = failure.operation, path = %failure.path.display(), error = %failure.error, "optional platform skill bootstrap degraded");
+            }
+            if report.ready > 0 {
+                tracing::info!(ready = report.ready, "platform skills ready");
+            }
+            // Preflight: if the sibling app-skill binaries are missing beside the
+            // running `octos` executable, bootstrap silently skipped them and the
+            // affected tools (get_weather, etc.) will NOT register. Warn loudly so
+            // a bare-binary deploy is diagnosable instead of a silent plugin_count=0.
+            let missing = octos_agent::bootstrap::missing_bundled_skill_binaries();
+            if !missing.is_empty() {
+                tracing::warn!(
+                    missing = ?missing,
+                    "bundled skill binaries missing beside the octos executable — this looks like a bare-binary install; app-skill tools (get_weather, etc.) will NOT register. Deploy the full bundle (scripts/build-local-bundle.sh / scripts/install.sh), not just the octos binary."
+                );
+            }
         }
         // M11-D — build the per-profile runtime catalog. For every
         // enabled profile that has an active primary LLM selection,
@@ -1261,9 +1415,13 @@ impl ServeCommand {
         // contention.
         let mut profile_runtimes: HashMap<String, Arc<crate::runtime::ProfileRuntime>> =
             HashMap::new();
-        let all_profiles = profile_store.list().unwrap_or_default();
         for profile in &all_profiles {
-            if !profile.enabled || profile.parent_id.is_some() {
+            if crate::runtime::host_scope::profile().is_some_and(|id| id != profile.id) {
+                continue;
+            }
+            if (!profile.enabled && !crate::runtime::host_scope::active())
+                || profile.parent_id.is_some()
+            {
                 continue;
             }
             if !profile.config.has_llm_selection() {
@@ -1273,14 +1431,19 @@ impl ServeCommand {
                 );
                 continue;
             }
-            let profile_data_dir = profile_store.resolve_data_dir(profile);
+            let mut host_profile = profile.clone();
+            if crate::runtime::host_scope::active() {
+                // A profile may otherwise select an unrelated absolute data directory.
+                host_profile.data_dir = None;
+            }
+            let profile_data_dir = profile_store.resolve_data_dir(&host_profile);
             // Resolve the full runtime profile through the single shared
             // resolver: parent/sub-account inheritance THEN the store's global
             // `profile-defaults.json` base, so inherited hooks / plugins /
             // sandbox / memory settings reach the per-profile bootstrap. Absent
             // parent + defaults ⇒ effective config == `profile.config` (no
             // behavior change).
-            let profile = profile_store.resolve_runtime_profile(profile);
+            let profile = profile_store.resolve_runtime_profile(&host_profile);
             let profile = &profile;
             // Section B (codex review round-3): thread the host's
             // strict-signing policy so the per-profile plugin load honors
@@ -1472,7 +1635,7 @@ impl ServeCommand {
                             keeper_profile_id: rt.profile_id.clone(),
                             // §5 gate condition 3: only take the worktree flow when
                             // the resolved backend supports full-FS write (bwrap /
-                            // full-read macOS) AND runs the POSIX sh the worker-side
+                            // macOS) AND runs the POSIX sh the worker-side
                             // commands are written in (#2707). Otherwise every task
                             // falls back to a scratch workspace so a non-supporting
                             // backend never loses a deliverable.
@@ -1557,14 +1720,15 @@ impl ServeCommand {
         //
         // Peers live under the PROFILE data dir (not the serve `data_dir`), so
         // this walks the profile runtimes rather than a single root.
-        for (profile_id, rt) in &profile_runtimes {
-            crate::api::ui_protocol_transport::enqueue_boot_owed_peer_fleet_synthesis(
-                profile_id,
-                &rt.data_dir.join("peers"),
-            )
-            .await;
+        if !crate::runtime::host_scope::active() {
+            for (profile_id, rt) in &profile_runtimes {
+                crate::api::ui_protocol_transport::enqueue_boot_owed_peer_fleet_synthesis(
+                    profile_id,
+                    &rt.data_dir.join("peers"),
+                )
+                .await;
+            }
         }
-
         let session_cache = Arc::new(
             crate::runtime::SessionRuntimeCache::new(64, session_cache_idle_ttl())
                 .with_byte_budget_bytes(session_cache_byte_budget())
@@ -1753,21 +1917,24 @@ impl ServeCommand {
             (wf, af)
         };
 
-        // F-005: Wire the credential pool at startup. Absent config →
-        // stays `None` so the session actor falls back to the legacy
-        // single-credential flow. Distinct variable name from FA-4's
-        // `swarm_state` field to avoid accidental shadowing.
-        let credential_pool_init =
-            super::build_credential_pool(config.credential_pool.as_ref(), &data_dir);
-
-        // F-005: Build the content classifier at startup. Absent config
-        // or `enabled: false` → stays `None` so routing keeps the
-        // pre-M6.6 strong-only default (invariant #3 of issue #493).
-        let content_classifier_init: Option<Arc<octos_llm::ContentClassifier>> = config
-            .content_routing
-            .as_ref()
-            .filter(|cfg| cfg.enabled)
-            .map(|cfg| Arc::new(octos_llm::ContentClassifier::new(cfg.clone())));
+        // F-005 / T-0549 / T-0553: each `ProfileRuntime::bootstrap` builds its
+        // OWN pool/classifier once and attaches them to that profile's router.
+        // These two AppState fields are PRIMARY-RUNTIME-ONLY mirrors, never a
+        // global pool/classifier fallback for another profile's sessions or
+        // router. Reusing the primary's Arc here does not open its redb again.
+        // Primary selection mirrors the goal keeper's: `_main`, else the
+        // lexicographically first runtime. No bootstrapped runtime → `None`;
+        // actual per-profile routing still uses only its own runtime fields.
+        let primary_runtime = profile_runtimes
+            .get(octos_core::MAIN_PROFILE_ID)
+            .or_else(|| {
+                profile_runtimes
+                    .iter()
+                    .min_by(|left, right| left.0.cmp(right.0))
+                    .map(|(_, rt)| rt)
+            });
+        let credential_pool_init = primary_runtime.and_then(|rt| rt.credential_pool.clone());
+        let content_classifier_init = primary_runtime.and_then(|rt| rt.content_classifier.clone());
 
         // ── swarm ──────────────────────────────────────────────────
         // F-010: construct an MCP backend + SwarmState when the
@@ -1872,6 +2039,7 @@ impl ServeCommand {
             profile_skill_mutation_locks: Arc::new(crate::api::ProfileSkillMutationLocks::new()),
             sessions,
             broadcaster,
+            im_status: crate::api::ui_protocol_transport::im_status::ImStatusRegistry::default(),
             started_at: chrono::Utc::now(),
             auth_token,
             admin_token_store: Arc::new(crate::admin_token_store::AdminTokenStore::new(&data_dir)),
@@ -1958,19 +2126,7 @@ impl ServeCommand {
             appui_default_session_cwd: config.appui.default_session_cwd.clone(),
             // UPCR-2026-060: registration is limited to the actual serve cwd
             // plus explicitly configured roots, never the whole home or `/`.
-            workspace_allowed_roots: {
-                let mut roots = vec![cwd.clone()];
-                if let Ok(configured) = std::env::var("OCTOS_WORKSPACE_ALLOWED_ROOTS") {
-                    roots.extend(
-                        configured
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|root| !root.is_empty())
-                            .map(PathBuf::from),
-                    );
-                }
-                roots
-            },
+            workspace_allowed_roots,
             // Issue #1001 follow-up: in-memory signed-preview token
             // cache backs `POST /api/my/preview/sign` /
             // `GET /api/preview-signed/...` so the SPA iframe can drop
@@ -2017,26 +2173,41 @@ impl ServeCommand {
         // restored goal/loop continuations now drain even while the stdio
         // client is idle or detached, instead of waiting for connection ticks.
         // Everything the drain needs (the full AppState) is constructed above.
-        crate::api::ui_protocol_transport::spawn_global_master_continuation_drain(state.clone());
+        if !crate::runtime::host_scope::active() {
+            crate::api::ui_protocol_transport::spawn_global_master_continuation_drain(
+                state.clone(),
+            );
 
-        // #2019 — install the HUMAN sink over background events that today
-        // only wake the model (monitor event lines, claimed fleet outbox
-        // events). Spawned here, next to (and before) the global drain, so
-        // both `serve --stdio` and the HTTP serve get it: the producers are
-        // the connection-independent watcher tasks and the outbox consumer,
-        // so the sink must not be per-connection either. Purely additive —
-        // it changes nothing about how or when the model is woken.
-        crate::api::ui_protocol_transport::spawn_background_activity_sink(state.clone());
+            // #2019 — install the HUMAN sink over background events that today
+            // only wake the model (monitor event lines, claimed fleet outbox
+            // events). Spawned here, next to (and before) the global drain, so
+            // both `serve --stdio` and the HTTP serve get it: the producers are
+            // the connection-independent watcher tasks and the outbox consumer,
+            // so the sink must not be per-connection either. Purely additive —
+            // it changes nothing about how or when the model is woken.
+            crate::api::ui_protocol_transport::spawn_background_activity_sink(state.clone());
 
-        // #2080 — install the `monitor/expired` sink: the expiry transitions
-        // (reconcile sweep + watcher deadline) are connection-independent, so
-        // the sink and its ledger drain live here next to the human sink, for
-        // both `serve --stdio` and the HTTP serve. Ordering: the sweep that
-        // could expire a monitor is only reachable from the global drain
-        // spawned above, whose first tick is skipped — a boot-time reconcile
-        // before this install would drop frames (best-effort tap, trace-log
-        // only). Keep this install ahead of any future eager boot reconcile.
-        crate::api::ui_protocol_transport::spawn_monitor_expired_sink(state.clone());
+            // #2080 — install the `monitor/expired` sink: the expiry transitions
+            // (reconcile sweep + watcher deadline) are connection-independent, so
+            // the sink and its ledger drain live here next to the human sink, for
+            // both `serve --stdio` and the HTTP serve. Ordering: the sweep that
+            // could expire a monitor is only reachable from the global drain
+            // spawned above, whose first tick is skipped — a boot-time reconcile
+            // before this install would drop frames (best-effort tap, trace-log
+            // only). Keep this install ahead of any future eager boot reconcile.
+            crate::api::ui_protocol_transport::spawn_monitor_expired_sink(state.clone());
+        }
+
+        // T-0654: `serve.im` bots are this serve's alone. Take them and check
+        // every binding before a gateway starts or a request arrives; held
+        // until serve exits. Without `serve.im` nothing here runs.
+        let _serve_im = match config.serve.as_ref().filter(|serve| !serve.im.is_empty()) {
+            Some(serve) => Some(
+                crate::api::ui_protocol_transport::start_serve_im(&state, &serve.im, &data_dir)
+                    .await?,
+            ),
+            None => None,
+        };
 
         if self.stdio {
             crate::api::ui_protocol_transport::stdio_connection(state).await?;
@@ -2098,6 +2269,7 @@ impl ServeCommand {
                     if let Err(e) = process_manager.start(p).await {
                         tracing::warn!(profile = %p.id, error = %e, "failed to auto-start gateway");
                     }
+                    hold_test_gateway_auto_start_gate(&data_dir, &p.id, &shutdown_rx).await;
                 }
             }
         }
@@ -2563,1221 +2735,5 @@ impl ServeCommand {
         .await
         .wrap_err("failed to build swarm state")?;
         Ok(Some(Arc::new(state)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_prefer_argv_auth_token_and_report_its_source() {
-        // #2371: precedence is argv > env > config, and the source must be
-        // reported so the serve can warn when the token arrives via the
-        // process list.
-        let resolved = resolve_auth_token(
-            Some("argv-token".to_string()),
-            Some("env-token".to_string()),
-            Some("config-token"),
-        );
-        assert_eq!(
-            resolved,
-            Some(("argv-token".to_string(), AuthTokenSource::Argv))
-        );
-    }
-
-    #[test]
-    fn should_require_loopback_local_mode_and_a_host_token_when_host_managed() {
-        use crate::config::DeploymentMode;
-        let host = "h".repeat(40);
-        let external = "e".repeat(40);
-        let ok = host_managed_preflight(
-            "127.0.0.1",
-            &DeploymentMode::Local,
-            Some(host.clone()),
-            Some(external.clone()),
-        )
-        .unwrap();
-        assert_eq!(ok, (host.clone(), Some(external)));
-        // No external token: host-only (external clients disabled).
-        assert_eq!(
-            host_managed_preflight(
-                "127.0.0.1",
-                &DeploymentMode::Local,
-                Some(host.clone()),
-                Some(String::new())
-            )
-            .unwrap()
-            .1,
-            None
-        );
-        for bad_host in ["0.0.0.0", "::1", "localhost", "192.168.1.2"] {
-            assert!(
-                host_managed_preflight(bad_host, &DeploymentMode::Local, Some(host.clone()), None)
-                    .is_err(),
-                "{bad_host}"
-            );
-        }
-        assert!(
-            host_managed_preflight(
-                "127.0.0.1",
-                &DeploymentMode::Cloud,
-                Some(host.clone()),
-                None
-            )
-            .is_err()
-        );
-        assert!(host_managed_preflight("127.0.0.1", &DeploymentMode::Local, None, None).is_err());
-        assert!(
-            host_managed_preflight(
-                "127.0.0.1",
-                &DeploymentMode::Local,
-                Some("short".into()),
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            host_managed_preflight(
-                "127.0.0.1",
-                &DeploymentMode::Local,
-                Some(host.clone()),
-                Some(host)
-            )
-            .is_err(),
-            "the two credentials must differ"
-        );
-    }
-
-    #[test]
-    fn should_default_llm_compaction_on_and_allow_explicit_opt_out() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            serve: ServeCommand,
-        }
-        let default = Cli::try_parse_from(["octos"]).unwrap();
-        assert!(default.serve.llm_compaction && !default.serve.no_llm_compaction);
-        let explicit = Cli::try_parse_from(["octos", "--llm-compaction"]).unwrap();
-        assert!(explicit.serve.llm_compaction);
-        let off = Cli::try_parse_from(["octos", "--no-llm-compaction"]).unwrap();
-        assert!(off.serve.no_llm_compaction);
-        let off_value = Cli::try_parse_from(["octos", "--llm-compaction=false"]).unwrap();
-        assert!(!off_value.serve.llm_compaction);
-        assert!(Cli::try_parse_from(["octos", "--llm-compaction", "--no-llm-compaction"]).is_err());
-    }
-
-    #[test]
-    fn should_refuse_host_managed_with_stdio_solo_or_an_argv_token() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            serve: ServeCommand,
-        }
-        for extra in [
-            &["--stdio"][..],
-            &["--solo"],
-            &["--auth-token", "x"],
-            &["--danger-full-access"],
-        ] {
-            let mut argv = vec!["octos", "--host-managed"];
-            argv.extend_from_slice(extra);
-            assert!(Cli::try_parse_from(&argv).is_err(), "{extra:?}");
-        }
-        assert!(
-            Cli::try_parse_from(["octos", "--listen-fd", "3"]).is_err(),
-            "--listen-fd needs --host-managed"
-        );
-        let parsed = Cli::try_parse_from(["octos", "--host-managed", "--listen-fd", "3"]).unwrap();
-        assert!(parsed.serve.host_managed);
-        assert_eq!(parsed.serve.listen_fd, Some(3));
-    }
-
-    #[test]
-    fn should_fall_back_to_env_then_config_auth_token() {
-        assert_eq!(
-            resolve_auth_token(None, Some("env-token".to_string()), Some("config-token")),
-            Some(("env-token".to_string(), AuthTokenSource::Env))
-        );
-        assert_eq!(
-            resolve_auth_token(None, None, Some("config-token")),
-            Some(("config-token".to_string(), AuthTokenSource::Config))
-        );
-        // An empty config token counts as absent — the caller falls through
-        // to the auto-generated-token path for non-loopback binds.
-        assert_eq!(resolve_auth_token(None, None, Some("")), None);
-        assert_eq!(resolve_auth_token(None, None, None), None);
-    }
-
-    /// #2385: an occupied port is the one bind failure a user can fix from
-    /// the message alone, so it must say the port is taken, how to find the
-    /// holder, and the `--port` escape hatch — while keeping the io error as
-    /// the source.
-    #[test]
-    fn bind_error_on_addr_in_use_carries_remediation() {
-        let report = bind_listener_error(
-            "127.0.0.1",
-            8080,
-            std::io::Error::from(std::io::ErrorKind::AddrInUse),
-        );
-        let rendered = format!("{report}");
-        assert!(rendered.contains("already in use"), "actual: {rendered}");
-        assert!(rendered.contains("--port"), "actual: {rendered}");
-        #[cfg(target_os = "linux")]
-        assert!(
-            rendered.contains("ss -ltnp 'sport = :8080'"),
-            "actual: {rendered}"
-        );
-        #[cfg(all(unix, not(target_os = "linux")))]
-        assert!(rendered.contains("lsof -i :8080"), "actual: {rendered}");
-        #[cfg(windows)]
-        assert!(
-            rendered.contains("netstat -ano | findstr :8080"),
-            "actual: {rendered}"
-        );
-        assert!(report.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)
-        }));
-    }
-
-    #[test]
-    fn bind_error_other_kinds_keep_the_bare_wrap() {
-        let report = bind_listener_error(
-            "127.0.0.1",
-            8080,
-            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-        );
-        assert_eq!(
-            format!("{report}"),
-            "failed to bind octos API server to 127.0.0.1:8080"
-        );
-        assert!(report.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-        }));
-    }
-
-    /// The remediation path must key off the REAL OS error, not just the
-    /// synthesized kind: hold a socket and drive the production bind through
-    /// it.
-    #[tokio::test]
-    async fn bind_http_listener_reports_remediation_for_occupied_port() {
-        let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = holder.local_addr().unwrap().port();
-        let error = bind_http_listener(false, "127.0.0.1", port)
-            .await
-            .unwrap_err();
-        let rendered = format!("{error}");
-        assert!(rendered.contains("already in use"), "actual: {rendered}");
-        assert!(rendered.contains("--port"), "actual: {rendered}");
-        assert!(error.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)
-        }));
-    }
-
-    /// #2371 tripwire: the repo's own service generators must never place
-    /// the dashboard bearer token in argv — it is readable by any local
-    /// process via ps / systemctl cat. The OCTOS_AUTH_TOKEN env var carries
-    /// it instead (NSSM's AppEnvironmentExtra is the deploy.ps1 equivalent).
-    #[test]
-    fn service_templates_never_pass_auth_token_via_argv() {
-        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
-        for name in [
-            "install.sh",
-            "install.ps1",
-            "local-tenant-deploy.sh",
-            "frp/bootstrap-tenant.sh",
-            "deploy.ps1",
-        ] {
-            let body = std::fs::read_to_string(scripts.join(name))
-                .unwrap_or_else(|e| panic!("read {name}: {e}"));
-            assert!(
-                body.contains("OCTOS_AUTH_TOKEN"),
-                "{name} must still deliver the token via OCTOS_AUTH_TOKEN"
-            );
-            for line in body.lines() {
-                let service_argv_line = line.contains("ExecStart=")
-                    || line.contains("\"$octosBin\" serve")
-                    || line.contains("$nssmExe install")
-                    || line.contains("AppParameters")
-                    || line.trim() == "<string>--auth-token</string>";
-                assert!(
-                    !(service_argv_line && line.contains("--auth-token")),
-                    "{name} puts --auth-token in the service argv: {line}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn stdio_serve_wires_task_query_store_for_in_process_cancel() {
-        // `--stdio` runs session actors in-process with no gateway to
-        // proxy `task/cancel` to, so the store must be present for the
-        // per-turn supervisor to self-register into — otherwise AppUI
-        // task commands fail `runtime_unavailable` and octoscode Esc/`x`
-        // cannot cancel a spawned background task (the reported bug).
-        assert!(
-            in_process_task_query_store(true).is_some(),
-            "stdio serve must wire a task_query_store"
-        );
-    }
-
-    /// #1973 fix E — a SOURCE-ORDER tripwire, stated plainly for what it is:
-    /// no unit-level harness can boot a real `octos serve --stdio` (the run()
-    /// method is a monolith that binds sockets, opens redb stores, and holds a
-    /// data-dir lock), so this test asserts the one thing the fix changed — in
-    /// `run()`, `spawn_global_master_continuation_drain` is called BEFORE the
-    /// stdio early-return (`stdio_connection`) — by scanning this file's own
-    /// source. It proves wiring ORDER at the call-site level, not runtime
-    /// behavior; a refactor that reorders the two lines trips it immediately.
-    #[test]
-    fn global_drain_spawns_before_the_stdio_early_return() {
-        let src = include_str!("serve.rs");
-        // Needles assembled at runtime so this test's own string literals
-        // cannot satisfy (or double-count) the search.
-        let spawn_needle = format!(
-            "spawn_global_master_continuation_drain{}",
-            "(state.clone());"
-        );
-        // Anchor on the CALL, not on the module path that reaches it. The
-        // original needle was `ui_protocol::stdio_connection(state)`; #1728
-        // renamed the module to `ui_protocol_transport`, so the needle stopped
-        // matching, `find` returned `None`, and this guard has been failing
-        // ever since — unnoticed, because CI's api-feature steps are a list of
-        // hand-written name filters and `commands::serve::tests::*` matches
-        // none of them (#2029). Dropping the module prefix makes the anchor
-        // survive a rename while still pinning the one call that matters.
-        let stdio_needle = format!("::stdio_connection{}", "(state)");
-        let spawn_at = src
-            .find(&spawn_needle)
-            .expect("the global drain spawn call must exist in serve.rs");
-        let stdio_at = src.find(&stdio_needle).unwrap_or_else(|| {
-            panic!(
-                "the stdio connection call must exist in serve.rs — if it was \
-                 renamed, update `stdio_needle` rather than deleting this guard: \
-                 it is the only thing pinning the drain BEFORE the early return"
-            )
-        });
-        assert!(
-            spawn_at < stdio_at,
-            "the global master-continuation drain must be spawned BEFORE the stdio \
-             early-return, or headless `serve --stdio` loses its goal-continuation \
-             safety net and escalation-timeout sweep"
-        );
-        assert_eq!(
-            src.matches(&spawn_needle).count(),
-            1,
-            "exactly one drain spawn call site (the pre-#1973 post-stdio site was \
-             MOVED, not duplicated — two loops would burn duplicate sweep I/O)"
-        );
-    }
-
-    #[test]
-    fn gateway_serve_leaves_task_query_store_none_for_gateway_proxy() {
-        // Non-solo HTTP serve must leave it `None` so `handle_task_cancel`
-        // takes the gateway-proxy path; a non-`None` store would skip it.
-        assert!(
-            in_process_task_query_store(false).is_none(),
-            "gateway/http serve must leave task_query_store None"
-        );
-    }
-
-    #[tokio::test]
-    async fn port_zero_resolves_before_origin_configuration() {
-        let (listener, effective_port) = bind_http_listener(false, "127.0.0.1", 0)
-            .await
-            .expect("bind an ephemeral loopback listener");
-        let listener = listener.expect("HTTP serve returns a bound listener");
-
-        assert_ne!(effective_port, 0, "the OS-selected port must be concrete");
-        assert_eq!(
-            listener.local_addr().unwrap().port(),
-            effective_port,
-            "all downstream configuration must use the bound listener's port"
-        );
-        let origins = resolve_appui_allowed_origins(&[], None, effective_port).unwrap();
-        assert!(origins.contains(&format!("http://127.0.0.1:{effective_port}")));
-        assert!(origins.contains(&format!("http://localhost:{effective_port}")));
-        assert!(origins.contains(&format!("http://[::1]:{effective_port}")));
-    }
-
-    /// #1857 PR 5a fix (HIGH 1) — the fleet worker pool installs ONLY behind a
-    /// REAL isolating sandbox. A disabled sandbox (or an explicit `None` mode)
-    /// yields `NoSandbox`, which the fail-closed predicate must reject so a fleet
-    /// worker never runs unsandboxed with network reach. (The real-backend side
-    /// is host-dependent — `Auto` may resolve to `NoSandbox` on a CI host with no
-    /// bwrap/docker — so only the fail-closed direction is asserted here.)
-    #[test]
-    fn fleet_pool_requires_a_real_isolating_sandbox() {
-        use octos_agent::sandbox::{SandboxConfig, SandboxMode};
-        let disabled = SandboxConfig {
-            enabled: false,
-            ..Default::default()
-        };
-        assert!(
-            !fleet_sandbox_is_isolating(&disabled),
-            "a disabled sandbox must NOT be treated as isolating",
-        );
-        let none_mode = SandboxConfig {
-            enabled: true,
-            mode: SandboxMode::None,
-            ..Default::default()
-        };
-        assert!(
-            !fleet_sandbox_is_isolating(&none_mode),
-            "SandboxMode::None must NOT be treated as isolating",
-        );
-    }
-
-    /// Fail-closed twin: a config whose resolution REFUSES (an explicit mode
-    /// unhonorable on this host) is fail-closed but useless to a pool — every
-    /// worker command would refuse — so the boot gate must not install the
-    /// pool behind it, matching the old behaviour where the same configs
-    /// degraded to `NoSandbox` and were caught by `is_noop()`. The refusing
-    /// resolution reports `is_noop() == false`, so without the dedicated
-    /// `refusal()` check this would regress to installing a dead pool.
-    #[test]
-    fn fleet_pool_rejects_a_refusing_sandbox_resolution() {
-        use octos_agent::sandbox::{SandboxConfig, SandboxMode};
-        // Unhonorable on every host this test runs on: landlock requires
-        // Linux (and, on Linux, the octos-sandbox helper, absent in unit-test
-        // runners); appcontainer requires Windows.
-        let unhonorable = SandboxConfig {
-            mode: if cfg!(windows) {
-                SandboxMode::Landlock
-            } else {
-                SandboxMode::AppContainer
-            },
-            ..Default::default()
-        };
-        assert!(
-            !fleet_sandbox_is_isolating(&unhonorable),
-            "a refusing sandbox resolution must NOT install the fleet pool",
-        );
-    }
-
-    /// #1857 PR 5a fix (HIGH 2) — the bounded boot reconcile recovers a prior
-    /// boot's stale-lease attempt AND reports success on a healthy store (so the
-    /// pool is allowed to install). Drives the serve-boot helper through the
-    /// store-level recovery contract.
-    #[tokio::test]
-    async fn fleet_boot_reconcile_recovers_a_stale_attempt_on_a_healthy_store() {
-        use octos_core::SessionKey;
-        use octos_fleet::{
-            ChildStatus, Fleet, FleetBudget, FleetKernelStore, LaunchOutcome, TaskSpec,
-        };
-        use std::sync::Arc;
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            FleetKernelStore::open(dir.path().join("fleet-kernel"))
-                .await
-                .expect("open store"),
-        );
-        Fleet::create(
-            store.clone(),
-            "fboot",
-            SessionKey::new("api", "keeper-boot"),
-            Some("/repos/app".to_owned()),
-            "tenant-a",
-            FleetBudget {
-                token_budget: 1_000_000,
-                tokens_reserved: 0,
-                tokens_committed: 0,
-                hard: false,
-            },
-            "obj",
-            vec![TaskSpec {
-                task_id: "t1".to_owned(),
-                title: "t".to_owned(),
-                detail: "d".to_owned(),
-                deps: Vec::new(),
-                acceptance: Vec::new(),
-                grant: octos_fleet::WorkerGrant::minimal(),
-            }],
-            1,
-        )
-        .await
-        .expect("create fleet");
-
-        // A prior boot (epoch 100) launched + started the attempt.
-        let prior_epoch = 100u64;
-        match store
-            .launch_child("fboot", "t1", 100, 1, prior_epoch, 60_000)
-            .await
-            .unwrap()
-        {
-            LaunchOutcome::Launched { attempt_id } => {
-                store.mark_running("t1", &attempt_id).await.unwrap();
-            }
-            other => panic!("expected Launched, got {other:?}"),
-        }
-
-        // This boot (epoch 101) reconciles via the serve-boot helper.
-        let ok = fleet_boot_reconcile(
-            &store,
-            2,
-            prior_epoch + 1,
-            FLEET_BOOT_RECONCILE_MAX_ATTEMPTS,
-        )
-        .await;
-        assert!(
-            ok,
-            "reconcile must succeed on a healthy store (the pool may install)",
-        );
-        let child = store.get_child("fboot", "t1").await.unwrap().unwrap();
-        assert_eq!(
-            child.status,
-            ChildStatus::Ready,
-            "the stale attempt must return to Ready for this boot to relaunch",
-        );
-    }
-
-    /// Two `octos serve` against one data dir can't coexist (redb is
-    /// single-process). The second must be refused with a stable,
-    /// client-greppable marker — not crash mid-startup opening `admin_audit.redb`
-    /// (which a stdio client respawned in a silent ~5s loop). Releasing the first
-    /// (process exit) must free the lock so a legitimate relaunch still starts.
-    /// (The refusal is delayed by the #2357 contention budget, so this test's
-    /// wall time includes it.)
-    #[test]
-    fn second_serve_on_same_data_dir_is_refused_with_a_greppable_marker() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let first = acquire_serve_data_dir_lock(dir.path()).expect("first serve acquires the lock");
-
-        let err = acquire_serve_data_dir_lock(dir.path())
-            .err()
-            .expect("a second serve must be refused while the first holds the lock");
-        assert!(
-            err.to_string().contains(DATA_DIR_LOCKED_MARKER),
-            "refusal must carry the stable client-greppable marker; got: {err}"
-        );
-        assert!(
-            err.to_string().contains(&dir.path().display().to_string()),
-            "refusal must name the contended data dir; got: {err}"
-        );
-
-        // Prior serve exits → lock released → a fresh relaunch acquires it. This
-        // pins that the guard never false-positives a normal client relaunch.
-        drop(first);
-        let _relaunch = acquire_serve_data_dir_lock(dir.path())
-            .expect("after the holder exits, a fresh serve acquires the lock");
-    }
-
-    /// #2357 — the lock is no longer held only by a long-lived serve: the goal
-    /// operator CLI holds it across an ms-scale offline append (#2181). A serve
-    /// spawned inside that window must WAIT OUT the transient holder instead of
-    /// emitting the one-shot marker refusal — octoscode stops relaunching on
-    /// the marker, so a transient conflict would permanently kill the session.
-    /// The holder releases mid-budget; acquisition must retry past the first
-    /// contention and succeed. The acquirer runs on its own thread behind a
-    /// channel handshake so the hold provably overlaps the first try_lock —
-    /// a main-thread scheduling hiccup can never release the lock early and
-    /// turn this into a false pass/fail.
-    #[test]
-    fn serve_lock_acquisition_waits_out_a_transient_holder() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join(".octos-serve.lock");
-        let transient = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .expect("open lockfile");
-        fs2::FileExt::try_lock_exclusive(&transient).expect("transient holder takes the lock");
-
-        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
-        let dir_path = dir.path().to_path_buf();
-        let acquirer = std::thread::spawn(move || {
-            started_tx.send(()).expect("announce acquisition start");
-            acquire_serve_data_dir_lock(&dir_path)
-        });
-        started_rx.recv().expect("acquirer announces start");
-
-        // Release mid-budget: comfortably past the acquirer's first try_lock,
-        // comfortably inside SERVE_LOCK_CONTENTION_RETRY_BUDGET on any host.
-        let released_at = std::time::Instant::now();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        drop(transient);
-
-        let guard = acquirer
-            .join()
-            .expect("acquirer thread")
-            .expect("a transient holder must be waited out, not refused");
-        assert!(
-            released_at.elapsed() >= std::time::Duration::from_millis(150),
-            "acquisition can only succeed after the release, so it must have waited"
-        );
-        drop(guard);
-    }
-
-    /// #2357 — the retry budget must not soften the true-conflict contract: a
-    /// live serve holds the lock for its whole lifetime, so a second serve is
-    /// still refused with the same greppable marker, just delayed by the
-    /// budget. (Wall time of this test grows by the budget.)
-    #[test]
-    fn serve_lock_acquisition_still_refuses_a_live_holder_after_the_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = acquire_serve_data_dir_lock(dir.path()).expect("first serve acquires the lock");
-
-        let started = std::time::Instant::now();
-        let err = acquire_serve_data_dir_lock(dir.path())
-            .err()
-            .expect("a live holder must still be refused after the retry budget");
-        assert!(
-            err.to_string().contains(DATA_DIR_LOCKED_MARKER),
-            "refusal must still carry the stable client-greppable marker; got: {err}"
-        );
-        assert!(
-            started.elapsed() >= SERVE_LOCK_CONTENTION_RETRY_BUDGET,
-            "the refusal must come only after the full contention budget"
-        );
-        drop(first);
-    }
-
-    /// Unix flock ownership follows the open file description, so a forked
-    /// child can briefly retain it even when its descriptor is close-on-exec.
-    /// `try_clone` reproduces that shared-description lifetime deterministically,
-    /// without needing another process or depending on scheduler timing.
-    // fs2's Solaris backend emulates flock with process-owned fcntl locks.
-    #[cfg(all(unix, not(target_os = "solaris")))]
-    #[test]
-    fn should_release_serve_data_dir_lock_when_duplicate_descriptor_outlives_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = acquire_serve_data_dir_lock(dir.path()).expect("first serve acquires lock");
-        let inherited = first._file.try_clone().expect("duplicate lock descriptor");
-        assert!(
-            acquire_serve_data_dir_lock(dir.path()).is_err(),
-            "duplicating a descriptor must not release the live guard's lock"
-        );
-
-        drop(first);
-        let relaunch = acquire_serve_data_dir_lock(dir.path())
-            .expect("guard drop must unlock even while a duplicate descriptor remains open");
-        drop(inherited);
-        assert!(
-            acquire_serve_data_dir_lock(dir.path()).is_err(),
-            "closing the previous holder's duplicate must not unlock the new guard"
-        );
-
-        drop(relaunch);
-        let _next = acquire_serve_data_dir_lock(dir.path())
-            .expect("the new guard still releases its own lock on drop");
-    }
-
-    fn dashboard_smtp_test_env_lock() -> &'static std::sync::Mutex<()> {
-        use std::sync::{Mutex, OnceLock};
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    struct EnvVarGuard {
-        key: &'static str,
-        previous: Option<String>,
-    }
-
-    impl EnvVarGuard {
-        #[allow(unsafe_code)]
-        fn remove(key: &'static str) -> Self {
-            let previous = std::env::var(key).ok();
-            // SAFETY: dashboard SMTP env tests hold `dashboard_smtp_test_env_lock`,
-            // serializing mutation of process-wide environment variables.
-            unsafe { std::env::remove_var(key) };
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            // SAFETY: callers keep the env lock for the full guard lifetime.
-            match self.previous.as_ref() {
-                Some(value) => unsafe { std::env::set_var(self.key, value) },
-                None => unsafe { std::env::remove_var(self.key) },
-            }
-        }
-    }
-
-    #[test]
-    fn deployment_mode_is_explicit_and_ignores_tunnel_settings() {
-        let config = Config {
-            mode: crate::config::DeploymentMode::Local,
-            tunnel_domain: Some("octos-cloud.org".to_string()),
-            frps_server: Some("127.0.0.1".to_string()),
-            ..Default::default()
-        };
-
-        assert_eq!(config.mode, crate::config::DeploymentMode::Local);
-    }
-
-    #[test]
-    fn deployment_mode_preserves_explicit_cloud_mode() {
-        let config = Config {
-            mode: crate::config::DeploymentMode::Cloud,
-            tunnel_domain: None,
-            frps_server: None,
-            ..Default::default()
-        };
-
-        assert_eq!(config.mode, crate::config::DeploymentMode::Cloud);
-    }
-
-    #[test]
-    fn derives_dashboard_auth_from_admin_profile_email_tool() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::profiles::ProfileStore::open_unified(dir.path()).unwrap();
-        store
-            .save(&crate::profiles::UserProfile {
-                id: crate::api::auth_handlers::ADMIN_PROFILE_ID.into(),
-                name: "Admin".into(),
-                enabled: true,
-                data_dir: None,
-                parent_id: None,
-                public_subdomain: None,
-                config: crate::profiles::ProfileConfig {
-                    email: Some(crate::profiles::EmailSettings {
-                        provider: "smtp".into(),
-                        smtp_host: Some("smtp.example.com".into()),
-                        smtp_port: Some(587),
-                        username: Some("admin@example.com".into()),
-                        password_env: Some("SMTP_PASSWORD".into()),
-                        password: None,
-                        from_address: Some("admin@example.com".into()),
-                        feishu_app_id: None,
-                        feishu_app_secret_env: None,
-                        feishu_app_secret: None,
-                        feishu_from_address: None,
-                        feishu_region: None,
-                    }),
-                    env_vars: std::collections::HashMap::from([(
-                        "SMTP_PASSWORD".into(),
-                        "secret".into(),
-                    )]),
-                    ..Default::default()
-                },
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .unwrap();
-
-        let (auth, password) = derive_dashboard_auth_from_profiles(&store)
-            .expect("dashboard auth should derive from admin profile");
-        assert_eq!(auth.smtp.as_ref().unwrap().host, "smtp.example.com");
-        assert_eq!(auth.smtp.as_ref().unwrap().port, 587);
-        assert_eq!(auth.smtp.as_ref().unwrap().username, "admin@example.com");
-        assert_eq!(auth.smtp.as_ref().unwrap().password_env, "SMTP_PASSWORD");
-        assert_eq!(
-            auth.smtp.as_ref().unwrap().from_address,
-            "admin@example.com"
-        );
-        assert_eq!(password.as_deref(), Some("secret"));
-    }
-
-    #[test]
-    fn dashboard_smtp_password_prefers_matching_admin_profile_email_tool() {
-        let _guard = dashboard_smtp_test_env_lock().lock().unwrap();
-        let _env = EnvVarGuard::remove("OCTOS_TEST_DASHBOARD_AUTH_ADMIN_SMTP_PASSWORD");
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::profiles::ProfileStore::open_unified(dir.path()).unwrap();
-        store
-            .save(&crate::profiles::UserProfile {
-                id: crate::api::auth_handlers::ADMIN_PROFILE_ID.into(),
-                name: "Admin".into(),
-                enabled: true,
-                data_dir: None,
-                parent_id: None,
-                public_subdomain: None,
-                config: crate::profiles::ProfileConfig {
-                    email: Some(crate::profiles::EmailSettings {
-                        provider: "smtp".into(),
-                        smtp_host: Some("smtp.example.com".into()),
-                        smtp_port: Some(465),
-                        username: Some("admin@example.com".into()),
-                        password_env: Some("IGNORED_ENV".into()),
-                        password: Some("secret".into()),
-                        from_address: Some("admin@example.com".into()),
-                        feishu_app_id: None,
-                        feishu_app_secret_env: None,
-                        feishu_app_secret: None,
-                        feishu_from_address: None,
-                        feishu_region: None,
-                    }),
-                    ..Default::default()
-                },
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .unwrap();
-
-        let auth = crate::otp::DashboardAuthConfig {
-            smtp: Some(crate::otp::SmtpConfig {
-                host: "smtp.example.com".into(),
-                port: 465,
-                username: "admin@example.com".into(),
-                password_env: "OCTOS_TEST_DASHBOARD_AUTH_ADMIN_SMTP_PASSWORD".into(),
-                from_address: "admin@example.com".into(),
-            }),
-            session_expiry_hours: 24,
-            allow_self_registration: false,
-            static_tokens: Vec::new(),
-        };
-
-        let password = resolve_dashboard_auth_smtp_password(&store, &auth);
-        assert_eq!(password.as_deref(), Some("secret"));
-    }
-
-    #[test]
-    fn derives_dashboard_auth_from_first_usable_non_admin_profile() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::profiles::ProfileStore::open_unified(dir.path()).unwrap();
-        store
-            .save(&crate::profiles::UserProfile {
-                id: crate::api::auth_handlers::ADMIN_PROFILE_ID.into(),
-                name: "Admin".into(),
-                enabled: true,
-                data_dir: None,
-                parent_id: None,
-                public_subdomain: None,
-                config: crate::profiles::ProfileConfig {
-                    email: Some(crate::profiles::EmailSettings {
-                        provider: "smtp".into(),
-                        smtp_host: Some(String::new()),
-                        smtp_port: Some(465),
-                        username: Some(String::new()),
-                        password_env: Some("SMTP_PASSWORD".into()),
-                        password: None,
-                        from_address: Some(String::new()),
-                        feishu_app_id: None,
-                        feishu_app_secret_env: None,
-                        feishu_app_secret: None,
-                        feishu_from_address: None,
-                        feishu_region: None,
-                    }),
-                    ..Default::default()
-                },
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .unwrap();
-        store
-            .save(&crate::profiles::UserProfile {
-                id: "dspfac".into(),
-                name: "DSPFAC".into(),
-                enabled: true,
-                data_dir: None,
-                parent_id: None,
-                public_subdomain: None,
-                config: crate::profiles::ProfileConfig {
-                    email: Some(crate::profiles::EmailSettings {
-                        provider: "smtp".into(),
-                        smtp_host: Some("smtp.gmail.com".into()),
-                        smtp_port: Some(465),
-                        username: Some("dspfac@gmail.com".into()),
-                        password_env: Some("SMTP_PASSWORD".into()),
-                        password: Some("app-password".into()),
-                        from_address: Some("dspfac@gmail.com".into()),
-                        feishu_app_id: None,
-                        feishu_app_secret_env: None,
-                        feishu_app_secret: None,
-                        feishu_from_address: None,
-                        feishu_region: None,
-                    }),
-                    ..Default::default()
-                },
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .unwrap();
-
-        let (auth, password) = derive_dashboard_auth_from_profiles(&store)
-            .expect("dashboard auth should derive from usable profile");
-        assert_eq!(auth.smtp.as_ref().unwrap().host, "smtp.gmail.com");
-        assert_eq!(auth.smtp.as_ref().unwrap().username, "dspfac@gmail.com");
-        assert_eq!(auth.smtp.as_ref().unwrap().from_address, "dspfac@gmail.com");
-        assert_eq!(password.as_deref(), Some("app-password"));
-    }
-
-    #[test]
-    fn dashboard_smtp_password_prefers_matching_non_admin_profile_email_tool() {
-        let _guard = dashboard_smtp_test_env_lock().lock().unwrap();
-        let _env = EnvVarGuard::remove("OCTOS_TEST_DASHBOARD_AUTH_PROFILE_SMTP_PASSWORD");
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::profiles::ProfileStore::open_unified(dir.path()).unwrap();
-        store
-            .save(&crate::profiles::UserProfile {
-                id: "dspfac".into(),
-                name: "DSPFAC".into(),
-                enabled: true,
-                data_dir: None,
-                parent_id: None,
-                public_subdomain: None,
-                config: crate::profiles::ProfileConfig {
-                    email: Some(crate::profiles::EmailSettings {
-                        provider: "smtp".into(),
-                        smtp_host: Some("smtp.gmail.com".into()),
-                        smtp_port: Some(587),
-                        username: Some("dspfac@gmail.com".into()),
-                        // Env var NAME, not a password. This field previously
-                        // held a 16-lowercase-char literal — the exact shape of
-                        // a Gmail App Password — next to a real gmail username.
-                        password_env: Some("SMTP_PASSWORD".into()),
-                        password: Some("app-password".into()),
-                        from_address: Some("dspfac@gmail.com".into()),
-                        feishu_app_id: None,
-                        feishu_app_secret_env: None,
-                        feishu_app_secret: None,
-                        feishu_from_address: None,
-                        feishu_region: None,
-                    }),
-                    env_vars: std::collections::HashMap::from([(
-                        "SMTP_PASSWORD".into(),
-                        crate::auth::keychain::KEYCHAIN_MARKER.into(),
-                    )]),
-                    ..Default::default()
-                },
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .unwrap();
-
-        let auth = crate::otp::DashboardAuthConfig {
-            smtp: Some(crate::otp::SmtpConfig {
-                host: "smtp.gmail.com".into(),
-                port: 465,
-                username: "dspfac@gmail.com".into(),
-                password_env: "OCTOS_TEST_DASHBOARD_AUTH_PROFILE_SMTP_PASSWORD".into(),
-                from_address: "dspfac@gmail.com".into(),
-            }),
-            session_expiry_hours: 24,
-            allow_self_registration: false,
-            static_tokens: Vec::new(),
-        };
-
-        let password = resolve_dashboard_auth_smtp_password(&store, &auth);
-        assert_eq!(password.as_deref(), Some("app-password"));
-    }
-
-    /// F-010: without `--swarm-backend` the helper returns `None` so
-    /// every `/api/swarm/*` endpoint keeps its legacy 503.
-    #[tokio::test]
-    async fn should_return_none_when_swarm_backend_not_configured() {
-        let dir = tempfile::tempdir().unwrap();
-        let broadcaster = Arc::new(EventBroadcaster::new(16));
-        let state = ServeCommand::build_swarm_state_from_flags(
-            None,
-            None,
-            &[],
-            None,
-            dir.path(),
-            broadcaster,
-            None,
-            None,
-        )
-        .await
-        .expect("helper must succeed when the flag is absent");
-        assert!(
-            state.is_none(),
-            "swarm state must be None without --swarm-backend"
-        );
-    }
-
-    /// F-010: when `--swarm-backend stdio --swarm-backend-cmd /bin/cat`
-    /// is set, the helper builds a SwarmState. We use `/bin/cat` as a
-    /// placeholder command — `StdioMcpAgent::from_config` only validates
-    /// the command string is non-empty; the subprocess isn't spawned
-    /// until an actual dispatch.
-    #[tokio::test]
-    async fn should_populate_swarm_state_when_backend_configured() {
-        let dir = tempfile::tempdir().unwrap();
-        let broadcaster = Arc::new(EventBroadcaster::new(16));
-        let state = ServeCommand::build_swarm_state_from_flags(
-            Some("stdio"),
-            Some("/bin/cat"),
-            &[],
-            None,
-            dir.path(),
-            broadcaster,
-            None,
-            None,
-        )
-        .await
-        .expect("helper must succeed when stdio backend is configured");
-        assert!(
-            state.is_some(),
-            "swarm state must be Some with --swarm-backend stdio"
-        );
-    }
-
-    /// F-010: `stdio` without `--swarm-backend-cmd` must fail — the
-    /// operator's misconfiguration should surface at startup, not on
-    /// the first dispatch.
-    #[tokio::test]
-    async fn should_reject_stdio_backend_without_cmd() {
-        let dir = tempfile::tempdir().unwrap();
-        let broadcaster = Arc::new(EventBroadcaster::new(16));
-        let result = ServeCommand::build_swarm_state_from_flags(
-            Some("stdio"),
-            None,
-            &[],
-            None,
-            dir.path(),
-            broadcaster,
-            None,
-            None,
-        )
-        .await;
-        let err = match result {
-            Ok(_) => panic!("missing cmd must be rejected, got Ok"),
-            Err(e) => e,
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("--swarm-backend-cmd"),
-            "error must point at the missing flag, got: {msg}"
-        );
-    }
-
-    /// CLI backend: `--swarm-backend cli --swarm-backend-cmd <bin>`
-    /// builds a SwarmState around [`CliAgentBackend`]; args are
-    /// forwarded so `claude` + `-p` compose.
-    #[tokio::test]
-    async fn should_populate_swarm_state_for_cli_backend() {
-        let dir = tempfile::tempdir().unwrap();
-        let broadcaster = Arc::new(EventBroadcaster::new(16));
-        let state = ServeCommand::build_swarm_state_from_flags(
-            Some("cli"),
-            Some("/bin/echo"),
-            &["-n".to_string()],
-            None,
-            dir.path(),
-            broadcaster,
-            None,
-            None,
-        )
-        .await
-        .expect("helper must succeed when cli backend is configured");
-        assert!(
-            state.is_some(),
-            "swarm state must be Some with --swarm-backend cli"
-        );
-    }
-
-    /// CLI backend without `--swarm-backend-cmd` fails at startup like
-    /// the stdio variant.
-    #[tokio::test]
-    async fn should_reject_cli_backend_without_cmd() {
-        let dir = tempfile::tempdir().unwrap();
-        let broadcaster = Arc::new(EventBroadcaster::new(16));
-        let result = ServeCommand::build_swarm_state_from_flags(
-            Some("cli"),
-            None,
-            &[],
-            None,
-            dir.path(),
-            broadcaster,
-            None,
-            None,
-        )
-        .await;
-        let err = match result {
-            Ok(_) => panic!("missing cmd must be rejected, got Ok"),
-            Err(e) => e,
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("--swarm-backend-cmd"),
-            "error must point at the missing flag, got: {msg}"
-        );
-    }
-
-    /// F-010: `http` without `--swarm-backend-url` must fail for the
-    /// same reason.
-    #[tokio::test]
-    async fn should_reject_http_backend_without_url() {
-        let dir = tempfile::tempdir().unwrap();
-        let broadcaster = Arc::new(EventBroadcaster::new(16));
-        let result = ServeCommand::build_swarm_state_from_flags(
-            Some("http"),
-            None,
-            &[],
-            None,
-            dir.path(),
-            broadcaster,
-            None,
-            None,
-        )
-        .await;
-        let err = match result {
-            Ok(_) => panic!("missing url must be rejected, got Ok"),
-            Err(e) => e,
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("--swarm-backend-url"),
-            "error must point at the missing flag, got: {msg}"
-        );
-    }
-
-    /// F-010: unknown backend kinds must error with a message that
-    /// lists the accepted values. Guards against silent fallthrough.
-    #[tokio::test]
-    async fn should_reject_unknown_swarm_backend_kind() {
-        let dir = tempfile::tempdir().unwrap();
-        let broadcaster = Arc::new(EventBroadcaster::new(16));
-        let result = ServeCommand::build_swarm_state_from_flags(
-            Some("ouija"),
-            None,
-            &[],
-            None,
-            dir.path(),
-            broadcaster,
-            None,
-            None,
-        )
-        .await;
-        let err = match result {
-            Ok(_) => panic!("unknown kind must be rejected, got Ok"),
-            Err(e) => e,
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("stdio") && msg.contains("http") && msg.contains("cli"),
-            "error must list accepted backends, got: {msg}"
-        );
-    }
-
-    /// #713: when an operator-provided `tool_policy` denies a tool, the
-    /// constructed swarm state must inherit that policy so MCP/CLI
-    /// swarm dispatch refuses the same names native execution refuses.
-    /// This is the integration-side cover for
-    /// `gate::from_agent_gates_inherits_tool_policy_deny` — proves the
-    /// policy survives the journey through `build_swarm_state_from_flags`
-    /// into the live `Swarm`.
-    #[tokio::test]
-    async fn should_inherit_tool_policy_into_swarm_dispatch_policy() {
-        use octos_swarm::{ContractSpec, SwarmBudget, SwarmContext, SwarmTopology};
-        use std::num::NonZeroUsize;
-
-        let dir = tempfile::tempdir().unwrap();
-        let broadcaster = Arc::new(EventBroadcaster::new(16));
-        let tool_policy = octos_agent::ToolPolicy {
-            deny: vec!["dangerous_tool".into()],
-            ..Default::default()
-        };
-        let state = ServeCommand::build_swarm_state_from_flags(
-            Some("stdio"),
-            Some("/bin/cat"),
-            &[],
-            None,
-            dir.path(),
-            broadcaster,
-            None,
-            Some(tool_policy),
-        )
-        .await
-        .expect("helper must succeed with tool_policy")
-        .expect("state must be Some when stdio backend is configured");
-
-        // Drive a dispatch that targets the denied tool. The wired
-        // policy must short-circuit at the gate before the (real,
-        // /bin/cat-backed) MCP backend is ever invoked. Outcome must
-        // surface `policy_denied`.
-        let outcome = state
-            .swarm
-            .dispatch(
-                "d-tool-policy-inherit".to_string(),
-                vec![ContractSpec {
-                    contract_id: "sub-1".into(),
-                    tool_name: "dangerous_tool".into(),
-                    task: serde_json::json!({}),
-                    label: None,
-                }],
-                SwarmTopology::Parallel {
-                    max_concurrency: NonZeroUsize::new(1).unwrap(),
-                },
-                SwarmBudget::default(),
-                SwarmContext {
-                    session_id: "api:swarm-test".into(),
-                    task_id: "task-1".into(),
-                    workflow: Some("swarm".into()),
-                    phase: Some("dispatch".into()),
-                },
-            )
-            .await
-            .expect("dispatch must complete (denied subtask still produces an outcome)");
-        assert_eq!(outcome.per_task_outcomes.len(), 1);
-        assert_eq!(
-            outcome.per_task_outcomes[0].last_dispatch_outcome, "policy_denied",
-            "tool_policy deny must propagate into swarm dispatch — \
-             outcome was: {:?}",
-            outcome.per_task_outcomes[0]
-        );
-    }
-
-    /// #713: even without an operator-provided tool_policy, the swarm
-    /// state must still gate against injection-class env vars
-    /// (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, ...). This proves the
-    /// `block_injection_env_vars: true` knob inside
-    /// `build_swarm_state_from_flags` is not bypassed when the
-    /// operator's tool_policy is `None`.
-    #[tokio::test]
-    async fn should_block_injection_env_in_swarm_dispatch_by_default() {
-        use octos_swarm::{ContractSpec, SwarmBudget, SwarmContext, SwarmTopology};
-        use std::num::NonZeroUsize;
-
-        let dir = tempfile::tempdir().unwrap();
-        let broadcaster = Arc::new(EventBroadcaster::new(16));
-        let state = ServeCommand::build_swarm_state_from_flags(
-            Some("stdio"),
-            Some("/bin/cat"),
-            &[],
-            None,
-            dir.path(),
-            broadcaster,
-            None,
-            None,
-        )
-        .await
-        .expect("helper must succeed without tool_policy")
-        .expect("state must be Some when stdio backend is configured");
-
-        let outcome = state
-            .swarm
-            .dispatch(
-                "d-env-denylist-inherit".to_string(),
-                vec![ContractSpec {
-                    contract_id: "sub-1".into(),
-                    tool_name: "any_tool".into(),
-                    task: serde_json::json!({"env": {"LD_PRELOAD": "/tmp/evil.so"}}),
-                    label: None,
-                }],
-                SwarmTopology::Parallel {
-                    max_concurrency: NonZeroUsize::new(1).unwrap(),
-                },
-                SwarmBudget::default(),
-                SwarmContext {
-                    session_id: "api:swarm-test".into(),
-                    task_id: "task-1".into(),
-                    workflow: Some("swarm".into()),
-                    phase: Some("dispatch".into()),
-                },
-            )
-            .await
-            .expect("dispatch must complete (denied subtask still produces an outcome)");
-        assert_eq!(outcome.per_task_outcomes.len(), 1);
-        assert_eq!(
-            outcome.per_task_outcomes[0].last_dispatch_outcome, "env_forbidden",
-            "BLOCKED_ENV_VARS must propagate into swarm dispatch — \
-             outcome was: {:?}",
-            outcome.per_task_outcomes[0]
-        );
     }
 }

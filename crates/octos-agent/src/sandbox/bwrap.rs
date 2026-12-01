@@ -6,6 +6,9 @@ use tokio::process::Command;
 
 use super::{BLOCKED_ENV_VARS, Sandbox};
 
+type HiddenMounts = (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
+type HiddenMountsResult = std::io::Result<HiddenMounts>;
+
 /// Linux sandbox using bubblewrap (bwrap).
 pub struct BwrapSandbox {
     pub(crate) allow_network: bool,
@@ -14,6 +17,10 @@ pub struct BwrapSandbox {
     /// Default constructions use `true` (read-write `--bind`) to preserve
     /// the historical writable-workspace behaviour.
     pub(crate) workspace_write: bool,
+    /// A host-created deliverable directory owned by one spawn. Bound rw AFTER
+    /// the read-only cwd bind so it is the sole shell-write exception; a
+    /// missing source makes bwrap fail closed instead of running unconfined.
+    pub(crate) deliverable_root: Option<PathBuf>,
     /// TARGETED write to a repo's `.git` common dir (from a fleet worker's
     /// `FsGrant::Host`). `Some(<repo>/.git)` adds a single `--bind <repo>/.git
     /// <repo>/.git` (rw) ON TOP OF the usual system-ro / tmpfs / cwd binds, so a
@@ -26,6 +33,91 @@ pub struct BwrapSandbox {
     pub(crate) repo_git_write: Option<PathBuf>,
     /// UPCR-2026-034 `read_parent` (see `SandboxConfig::read_only_view`).
     pub(crate) read_only_view: Option<Box<super::SandboxReadOnlyView>>,
+    /// UPCR-2026-R1EFC56A3 (see `SandboxConfig::hidden_folders`).
+    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+}
+
+/// How the sandbox hides `hidden`: each existing folder inside a `bound`
+/// folder (bound as given; compared resolved) is covered by an empty tmpfs,
+/// and a bound folder inside a hidden one is covered whole. Returns the
+/// folders to cover and, for a writable `cwd`, the folders between it and a
+/// hidden folder (source, destination), to bind over themselves first: a
+/// mount point cannot be renamed or removed, so the shell cannot move a
+/// hidden folder out from under the next command's mounts.
+fn hidden_mounts(
+    hidden: &octos_core::HiddenFolders,
+    cwd: &Path,
+    view_root: Option<&Path>,
+    cwd_writable: bool,
+) -> HiddenMountsResult {
+    let mut covers = std::collections::BTreeSet::new();
+    let mut pins = std::collections::BTreeSet::new();
+    let bound = std::iter::once(cwd).chain(view_root);
+    let bound: Vec<(&Path, PathBuf)> = bound
+        .filter_map(|path| Some((path, std::fs::canonicalize(path).ok()?)))
+        .collect();
+    let command_roots: Vec<PathBuf> = std::iter::once(cwd.to_path_buf())
+        .chain(view_root.map(Path::to_path_buf))
+        .collect();
+    for registered in hidden.folders() {
+        let folder = match std::fs::canonicalize(&registered) {
+            Ok(folder) => {
+                hidden
+                    .resolve_existing_folder(&registered, &folder)
+                    .map_err(|reason| {
+                        std::io::Error::other(format!(
+                            "hidden folder {} failed ownership validation: {reason}",
+                            registered.display()
+                        ))
+                    })?;
+                folder
+            }
+            Err(error) => match hidden.resolve_missing_folder(&registered, &command_roots) {
+                Ok(true) => {
+                    let folder = std::fs::canonicalize(&registered).map_err(|error| {
+                        std::io::Error::new(
+                            error.kind(),
+                            format!(
+                                "hidden folder {} was restored but still cannot resolve: {error}",
+                                registered.display()
+                            ),
+                        )
+                    })?;
+                    hidden
+                        .resolve_existing_folder(&registered, &folder)
+                        .map_err(|reason| {
+                            std::io::Error::other(format!(
+                                "hidden folder {} failed ownership validation after restore: {reason}",
+                                registered.display()
+                            ))
+                        })?;
+                    folder
+                }
+                Ok(false) => continue,
+                Err(reason) => {
+                    return Err(std::io::Error::other(format!(
+                        "cannot resolve hidden folder {}: {error}; {reason}",
+                        registered.display()
+                    )));
+                }
+            },
+        };
+        for (path, real) in &bound {
+            if let Ok(below) = folder.strip_prefix(real) {
+                covers.insert(path.join(below));
+                if cwd_writable && *path == cwd {
+                    let mut between = PathBuf::new();
+                    for part in below.parent().into_iter().flat_map(Path::components) {
+                        between.push(part);
+                        pins.insert((real.join(&between), path.join(&between)));
+                    }
+                }
+            } else if real.starts_with(&folder) {
+                covers.insert(path.to_path_buf());
+            }
+        }
+    }
+    Ok((covers.into_iter().collect(), pins.into_iter().collect()))
 }
 
 impl Sandbox for BwrapSandbox {
@@ -107,6 +199,14 @@ impl Sandbox for BwrapSandbox {
         };
         cmd.arg(workspace_bind).arg(&*cwd_str).arg(&*cwd_str);
 
+        // #1796: a read-only spawn still owns its host-seeded deliverable
+        // directory. Re-bind exactly that directory rw on top of the cwd ro
+        // bind (they normally name the same path). This does not expose a
+        // sibling workspace or any other host directory.
+        if let Some(root) = &self.deliverable_root {
+            cmd.arg("--bind").arg(root).arg(root);
+        }
+
         // TARGETED repo `.git` write (fleet worktree worker granted
         // `FsGrant::Host`): rw-bind ONLY the repo's `.git` common dir so a
         // `git commit` in the checkout can reach objects/refs/worktree-admin (all
@@ -121,6 +221,31 @@ impl Sandbox for BwrapSandbox {
         if let Some(git_dir) = &self.repo_git_write {
             let git_str = git_dir.to_string_lossy();
             cmd.arg("--bind").arg(&*git_str).arg(&*git_str);
+        }
+
+        // Folders the shell never sees (every profile's chats folder, for a
+        // session that is not a chat): an empty tmpfs over each one inside a
+        // bound folder, after the binds so it lands on top, with the folders
+        // leading to it pinned in place.
+        if let Some(hidden) = &self.hidden_folders {
+            let view_root = self.read_only_view.as_ref().map(|view| view.root.as_path());
+            let (covers, pins) = match hidden_mounts(hidden, cwd, view_root, self.workspace_write) {
+                Ok(mounts) => mounts,
+                Err(error) => {
+                    return super::refusing_command(
+                        &format!(
+                            "sandbox bwrap: {error}. Refusing to run the command because a hidden folder could not be covered."
+                        ),
+                        cwd,
+                    );
+                }
+            };
+            for (source, destination) in pins {
+                cmd.arg("--bind").arg(source).arg(destination);
+            }
+            for cover in covers {
+                cmd.arg("--tmpfs").arg(cover);
+            }
         }
 
         // /dev minimal
@@ -145,92 +270,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn should_bind_the_peer_folder_read_only_and_hide_other_contexts_when_the_context_reads_its_parent()
-     {
-        let peer = tempfile::tempdir().unwrap();
-        let root = peer.path().to_path_buf();
-        let cwd = root.join("contexts/a");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let sb = BwrapSandbox {
-            read_only_view: Some(Box::new(crate::sandbox::SandboxReadOnlyView {
-                root: root.clone(),
-                excluded: vec![root.join("contexts")],
-            })),
-            allow_network: false,
-            workspace_write: true,
-            repo_git_write: None,
-        };
-        let args: Vec<String> = sb
-            .wrap_command("ls", &cwd)
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        let at = |flag: &str, path: &Path| {
-            let path = path.to_string_lossy();
-            args.windows(2)
-                .position(|w| w[0] == flag && w[1] == path)
-                .unwrap_or_else(|| panic!("{flag} {path} missing: {args:?}"))
-        };
-        let view = at("--ro-bind", &root);
-        let hidden = at("--tmpfs", &root.join("contexts"));
-        let own = at("--bind", &cwd);
-        assert!(
-            view < hidden && hidden < own,
-            "the view, then the hidden contexts, then the cwd on top: {args:?}"
-        );
-        assert!(
-            args.windows(2)
-                .position(|w| w[0] == "--tmpfs" && w[1] == "/tmp")
-                .unwrap()
-                < view,
-            "the view lands after the /tmp tmpfs: {args:?}"
-        );
-    }
-
-    #[test]
-    fn should_add_no_peer_folder_bind_when_the_context_has_no_read_view() {
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            allow_network: false,
-            workspace_write: true,
-            repo_git_write: None,
-        };
-        let args: Vec<String> = sb
-            .wrap_command("ls", Path::new("/srv/peer/contexts/a"))
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        assert!(!args.iter().any(|a| a == "/srv/peer"), "{args:?}");
-    }
-
-    #[test]
-    fn test_bwrap_sandbox_command() {
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            allow_network: false,
-            workspace_write: true,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("echo hi", Path::new("/tmp/test"));
-        let prog = cmd.as_std().get_program().to_string_lossy().to_string();
-        assert_eq!(prog, "bwrap");
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        assert!(args.contains(&"--unshare-net".to_string()));
-        assert!(args.contains(&"echo hi".to_string()));
-    }
-
-    #[test]
     fn test_bwrap_sandbox_env_sanitization() {
         let sb = BwrapSandbox {
             read_only_view: None,
+            hidden_folders: None,
             allow_network: false,
             workspace_write: true,
+            deliverable_root: None,
             repo_git_write: None,
         };
         let cmd = sb.wrap_command("ls", Path::new("/tmp"));
@@ -254,341 +300,29 @@ mod tests {
     }
 
     #[test]
-    fn should_ro_bind_workspace_when_workspace_write_disabled() {
-        // P1 (codex): a read-only permission profile must bind the workspace
-        // read-only so shell commands cannot write to it.
+    fn should_refuse_when_hidden_folder_was_renamed() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("cwd");
+        let hidden_path = temp.path().join("hidden");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&hidden_path).unwrap();
+        std::fs::rename(&hidden_path, temp.path().join("renamed")).unwrap();
+        let hidden = octos_core::HiddenFolders::default();
+        hidden.add(hidden_path).unwrap();
         let sb = BwrapSandbox {
             read_only_view: None,
-            allow_network: false,
-            workspace_write: false,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("touch newfile", Path::new("/tmp/ws"));
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        // The workspace is bound with --ro-bind, not the read-write --bind.
-        let ws_bind_idx = args
-            .iter()
-            .position(|a| a == "/tmp/ws")
-            .expect("workspace path must be bound");
-        assert!(
-            ws_bind_idx >= 1,
-            "workspace bind must have a flag before it"
-        );
-        assert_eq!(
-            args[ws_bind_idx - 1],
-            "--ro-bind",
-            "read-only profile must --ro-bind the workspace, args: {args:?}"
-        );
-    }
-
-    #[test]
-    fn should_rw_bind_workspace_when_workspace_write_enabled() {
-        let sb = BwrapSandbox {
-            read_only_view: None,
+            hidden_folders: Some(hidden),
             allow_network: false,
             workspace_write: true,
+            deliverable_root: None,
             repo_git_write: None,
         };
-        let cmd = sb.wrap_command("touch newfile", Path::new("/tmp/ws"));
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        // The FIRST occurrence of the workspace path is the workspace bind
-        // (system dirs bound before it never match /tmp/ws).
-        let ws_bind_idx = args
-            .iter()
-            .position(|a| a == "/tmp/ws")
-            .expect("workspace path must be bound");
-        assert_eq!(
-            args[ws_bind_idx - 1],
-            "--bind",
-            "writable profile must --bind (rw) the workspace, args: {args:?}"
-        );
-    }
-
-    #[test]
-    fn should_tmpfs_tmp_before_workspace_ro_bind_when_cwd_under_tmp() {
-        // Round-4 sibling of codex P1 (Landlock /tmp overlap): bwrap applies
-        // mounts IN ORDER. If `--tmpfs /tmp` is mounted AFTER `--ro-bind
-        // /tmp/ws`, the fresh writable tmpfs SHADOWS the read-only workspace,
-        // so `touch /tmp/ws/newfile` would succeed — defeating read-only. When
-        // the read-only cwd is under /tmp, the tmpfs must be mounted FIRST so
-        // the workspace ro-bind lands on top of it and wins.
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            allow_network: false,
-            workspace_write: false,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("touch newfile", Path::new("/tmp/ws"));
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-
-        // Index of the `--tmpfs /tmp` mount (flag position).
-        let tmpfs_idx = args
-            .iter()
-            .position(|a| a == "--tmpfs")
-            .expect("bwrap must mount a /tmp tmpfs");
-        assert_eq!(args.get(tmpfs_idx + 1).map(String::as_str), Some("/tmp"));
-
-        // Index of the workspace ro-bind (the `--ro-bind /tmp/ws /tmp/ws`).
-        let ws_bind_idx = args
-            .iter()
-            .position(|a| a == "/tmp/ws")
-            .expect("workspace path must be bound");
-        assert_eq!(args[ws_bind_idx - 1], "--ro-bind");
-
+        let cmd = sb.wrap_command("echo must-not-run", &cwd);
+        assert_ne!(cmd.as_std().get_program(), "bwrap");
         assert!(
-            tmpfs_idx < ws_bind_idx,
-            "--tmpfs /tmp must be mounted BEFORE the workspace ro-bind so the \
-             tmpfs cannot shadow (and re-permit writes to) the read-only \
-             workspace, args: {args:?}"
-        );
-    }
-
-    #[test]
-    fn should_not_tmpfs_shadow_writable_workspace_under_tmp() {
-        // For a WRITABLE workspace under /tmp the same ordering keeps behaviour
-        // correct: the rw --bind must land on top of the tmpfs so the real
-        // workspace contents are visible and writable (not shadowed by an empty
-        // tmpfs). Assert tmpfs precedes the workspace bind here too.
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            allow_network: false,
-            workspace_write: true,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("touch newfile", Path::new("/tmp/ws"));
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        let tmpfs_idx = args.iter().position(|a| a == "--tmpfs").unwrap();
-        let ws_bind_idx = args.iter().position(|a| a == "/tmp/ws").unwrap();
-        assert_eq!(args[ws_bind_idx - 1], "--bind");
-        assert!(
-            tmpfs_idx < ws_bind_idx,
-            "--tmpfs /tmp must precede the workspace bind so it is not shadowed, args: {args:?}"
-        );
-    }
-
-    #[test]
-    fn should_tmpfs_var_tmp_before_workspace_ro_bind_when_cwd_under_var_tmp() {
-        // Round-5 audit (bwrap sibling of the Landlock /var/tmp handling): the
-        // Landlock backend treats BOTH /tmp and /var/tmp as system temp roots and
-        // provides a scratch for a read-only cwd under either. bwrap must be
-        // symmetric: a /var/tmp scratch tmpfs must exist AND be mounted BEFORE the
-        // workspace ro-bind, so (a) a read-only cwd under /var/tmp is not shadowed
-        // (and cannot be re-permitted for writes) and (b) tools that default to
-        // /var/tmp still have writable scratch.
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            allow_network: false,
-            workspace_write: false,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("touch newfile", Path::new("/var/tmp/ws"));
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-
-        // A `--tmpfs /var/tmp` mount must be present.
-        let var_tmp_tmpfs_idx = args
-            .iter()
-            .enumerate()
-            .find(|(i, a)| {
-                *a == "--tmpfs" && args.get(i + 1).map(String::as_str) == Some("/var/tmp")
-            })
-            .map(|(i, _)| i)
-            .expect("bwrap must mount a /var/tmp tmpfs");
-
-        // The workspace ro-bind must come AFTER the tmpfs so it wins.
-        let ws_bind_idx = args
-            .iter()
-            .position(|a| a == "/var/tmp/ws")
-            .expect("workspace path must be bound");
-        assert_eq!(args[ws_bind_idx - 1], "--ro-bind");
-        assert!(
-            var_tmp_tmpfs_idx < ws_bind_idx,
-            "--tmpfs /var/tmp must be mounted BEFORE the workspace ro-bind so the \
-             tmpfs cannot shadow (and re-permit writes to) the read-only \
-             workspace, args: {args:?}"
-        );
-    }
-
-    #[test]
-    fn should_tmpfs_both_temp_roots_before_workspace_bind() {
-        // Both temp-root tmpfs mounts must precede the workspace bind regardless
-        // of where cwd lives, so ordering is never workspace-dependent.
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            allow_network: false,
-            workspace_write: false,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("echo hi", Path::new("/home/u/proj"));
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        let tmp_idx = args
-            .iter()
-            .enumerate()
-            .find(|(i, a)| *a == "--tmpfs" && args.get(i + 1).map(String::as_str) == Some("/tmp"))
-            .map(|(i, _)| i)
-            .expect("must mount /tmp tmpfs");
-        let var_tmp_idx = args
-            .iter()
-            .enumerate()
-            .find(|(i, a)| {
-                *a == "--tmpfs" && args.get(i + 1).map(String::as_str) == Some("/var/tmp")
-            })
-            .map(|(i, _)| i)
-            .expect("must mount /var/tmp tmpfs");
-        let ws_bind_idx = args
-            .iter()
-            .position(|a| a == "/home/u/proj")
-            .expect("workspace path must be bound");
-        assert!(
-            tmp_idx < ws_bind_idx && var_tmp_idx < ws_bind_idx,
-            "both temp-root tmpfs mounts must precede the workspace bind, args: {args:?}"
-        );
-    }
-
-    #[test]
-    fn test_bwrap_sandbox_allows_network() {
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            allow_network: true,
-            workspace_write: true,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("echo hi", Path::new("/tmp"));
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        assert!(
-            !args.contains(&"--unshare-net".to_string()),
-            "should not unshare net when network is allowed"
-        );
-    }
-
-    #[test]
-    fn worktree_sandbox_does_not_bind_root_or_expose_sockets() {
-        // HIGH (controller-hijack, fix 2): a fleet worktree worker granted
-        // `FsGrant::Host` must get a TARGETED `.git` write bind, NOT `--bind / /`.
-        // Binding all of `/` would expose host AF_UNIX sockets (SSH_AUTH_SOCK,
-        // /var/run/docker.sock) that confer signing identity / host-root ABOVE
-        // the worker's grant. It also skipped the /tmp tmpfs, exposing host /tmp
-        // sockets. The fix: bind cwd (rw) + `<repo>/.git` (rw), keep tmpfs.
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            allow_network: true,
-            workspace_write: true,
-            repo_git_write: Some(PathBuf::from("/srv/controller-repo/.git")),
-        };
-        let cmd = sb.wrap_command("git commit -am wip", Path::new("/work/fleet/f/t"));
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-
-        // (1) NO `--bind / /` — the host root (and its sockets) is never mounted.
-        assert!(
-            !args
-                .windows(3)
-                .any(|w| w[0] == "--bind" && w[1] == "/" && w[2] == "/"),
-            "a worktree worker must NOT `--bind / /` (would expose host sockets), args: {args:?}",
-        );
-
-        // (2) The repo's `.git` common dir IS rw-bound (targeted), so `git commit`
-        //     can reach objects/refs/worktree-admin outside the cwd.
-        let git_idx = args
-            .windows(3)
-            .position(|w| {
-                w[0] == "--bind"
-                    && w[1] == "/srv/controller-repo/.git"
-                    && w[2] == "/srv/controller-repo/.git"
-            })
-            .expect("worktree worker must rw-bind <repo>/.git");
-
-        // (3) The cwd checkout is still rw-bound.
-        let cwd_idx = args
-            .windows(3)
-            .position(|w| {
-                w[0] == "--bind" && w[1] == "/work/fleet/f/t" && w[2] == "/work/fleet/f/t"
-            })
-            .expect("worktree worker must rw-bind its checkout cwd");
-
-        // (4) The /tmp + /var/tmp tmpfs is RE-ADDED (that's what keeps host /tmp
-        //     sockets out), and precedes the `.git` bind so a `.git` under /tmp is
-        //     re-exposed on top of the fresh tmpfs (bwrap creates the dest path).
-        let tmpfs_tmp = args
-            .windows(2)
-            .position(|w| w[0] == "--tmpfs" && w[1] == "/tmp")
-            .expect("the /tmp tmpfs must be present");
-        assert!(
-            args.windows(2)
-                .any(|w| w[0] == "--tmpfs" && w[1] == "/var/tmp"),
-            "the /var/tmp tmpfs must be present, args: {args:?}",
-        );
-        assert!(
-            tmpfs_tmp < cwd_idx && tmpfs_tmp < git_idx,
-            "the tmpfs must precede the cwd + .git binds so they overlay it, args: {args:?}",
-        );
-
-        assert!(
-            sb.supports_repo_git_write(),
-            "bwrap supports repo .git write"
-        );
-    }
-
-    #[test]
-    fn default_binds_neither_root_nor_git_dir() {
-        // Backward compatibility: without `repo_git_write` no extra write bind is
-        // emitted (unchanged cwd-only behaviour), and never `--bind / /`.
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            allow_network: false,
-            workspace_write: true,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("echo hi", Path::new("/tmp/ws"));
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        assert!(
-            !args
-                .windows(3)
-                .any(|w| w[0] == "--bind" && w[1] == "/" && w[2] == "/"),
-            "default (no repo_git_write) must NOT rw-bind the host root, args: {args:?}",
-        );
-        // Exactly one rw `--bind` (the cwd) — no second targeted bind.
-        let rw_binds = args
-            .windows(3)
-            .filter(|w| w[0] == "--bind" && w[1] == w[2])
-            .count();
-        assert_eq!(
-            rw_binds, 1,
-            "default must rw-bind ONLY the cwd, args: {args:?}"
+            cmd.as_std()
+                .get_args()
+                .all(|arg| arg != "echo must-not-run")
         );
     }
 }

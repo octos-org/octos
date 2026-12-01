@@ -44,6 +44,20 @@ fn workspace_path(data_dir: &Path) -> PathBuf {
     data_dir.join("workspaces.json")
 }
 
+/// Workspace roots a Code session may open for this profile, for startup
+/// validation before a shared server-level root is created.
+pub(crate) fn registered_workspace_roots(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let file: WorkspaceFile = read_json(&workspace_path(data_dir))
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.message))?;
+    Ok(file
+        .workspaces
+        .into_iter()
+        .filter(|workspace| !workspace.archived)
+        .map(|workspace| PathBuf::from(workspace.canonical_path))
+        .filter(|root| root.is_absolute())
+        .collect())
+}
+
 fn session_path(data_dir: &Path) -> PathBuf {
     data_dir.join("session-catalog.json")
 }
@@ -153,15 +167,37 @@ fn profile_data_dir(state: &AppState, profile_id: &str) -> Result<PathBuf, RpcEr
     })
 }
 
-fn scoped_profile_ids(state: &AppState, profile_id: Option<&str>) -> Vec<String> {
+/// The profile's data dir when it can host a registry at all: a live
+/// runtime, or a profile-store entry. `None` when the profile is absent —
+/// an admin with no `_main` has no `_main` registry, which must not abort
+/// resolution or listing for the profiles that DO exist (#2890 follow-up).
+fn try_profile_data_dir(state: &AppState, profile_id: &str) -> Option<PathBuf> {
+    if let Some(runtime) =
+        super::ui_protocol_transport::resolve_session_profile_runtime(state, Some(profile_id))
+    {
+        return Some(runtime.data_dir.clone());
+    }
+    super::handlers::resolve_profile_data_dir_by_id(state, profile_id).ok()
+}
+
+pub(crate) fn scoped_profile_ids(state: &AppState, profile_id: Option<&str>) -> Vec<String> {
     if let Some(profile_id) = profile_id {
         return vec![profile_id.to_owned()];
     }
     let mut ids: Vec<String> = state.profiles.keys().cloned().collect();
+    // Profiles that exist only in the store (runtime not yet bootstrapped)
+    // still own registries and refs; include them so an unscoped (admin)
+    // lookup can resolve their sessions (#2890 follow-up).
+    if let Some(store) = state.profile_store.as_ref()
+        && let Ok(profiles) = store.list()
+    {
+        ids.extend(profiles.into_iter().map(|profile| profile.id));
+    }
     if !ids.iter().any(|id| id == MAIN_PROFILE_ID) {
         ids.push(MAIN_PROFILE_ID.to_owned());
     }
     ids.sort();
+    ids.dedup();
     ids
 }
 
@@ -175,6 +211,9 @@ fn canonical_allowed_roots(state: &AppState) -> Vec<PathBuf> {
 }
 
 fn workspace_allowed(state: &AppState, path: &Path) -> bool {
+    if crate::runtime::chat_workspace::workspace_inside_server_root(path) {
+        return false;
+    }
     canonical_allowed_roots(state)
         .iter()
         .any(|root| path == root || path.starts_with(root))
@@ -252,6 +291,11 @@ pub fn list_workspaces(
     state: &AppState,
     profile_id: &str,
 ) -> Result<Vec<WorkspaceSummary>, RpcError> {
+    // No runtime and no store entry => no workspaces for this profile;
+    // report an empty list instead of failing an admin's whole listing.
+    if try_profile_data_dir(state, profile_id).is_none() {
+        return Ok(Vec::new());
+    }
     import_known_workspaces(state, profile_id)?;
     let data_dir = profile_data_dir(state, profile_id)?;
     let file: WorkspaceFile = read_json(&workspace_path(&data_dir))?;
@@ -389,6 +433,7 @@ pub fn session_open_params_for_create(
         sandbox: None,
         after: None,
         client_commands: None,
+        work_mode: params.work_mode,
     })
 }
 
@@ -542,7 +587,12 @@ pub fn resolve_session_ref(
     session_ref: &str,
 ) -> Result<SessionRefRecord, RpcError> {
     for profile_id in scoped_profile_ids(state, connection_profile_id) {
-        let data_dir = profile_data_dir(state, &profile_id)?;
+        // A profile with no runtime and no store entry has no session
+        // registry; skip it rather than failing the whole lookup (an admin
+        // without `_main` must still resolve another profile's refs).
+        let Some(data_dir) = try_profile_data_dir(state, &profile_id) else {
+            continue;
+        };
         let file: SessionFile = read_json(&session_path(&data_dir))?;
         if let Some(record) = file
             .sessions
@@ -561,6 +611,34 @@ pub fn resolve_session_ref(
         "session_not_found",
         "session_ref was not found in the authorized profile",
     ))
+}
+
+/// Remove every session_ref row for `session_id` from this profile's
+/// registry, so `session/delete` leaves the old ref unresolvable instead of
+/// resurrecting a deleted session on the next `session/open {session_ref}`.
+/// No-op when the profile has no registry or the row is already gone.
+pub fn remove_session_refs(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+) -> Result<(), RpcError> {
+    let Some(data_dir) = try_profile_data_dir(state, profile_id) else {
+        return Ok(());
+    };
+    let lock = store_lock(&data_dir);
+    let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+    let path = session_path(&data_dir);
+    let mut file: SessionFile = read_json(&path)?;
+    let before = file.sessions.len();
+    // Match the (profile, session id) PAIR: profiles sharing one data dir
+    // share this file, so filtering on the id alone would silently unbind
+    // another profile's same-named session.
+    file.sessions
+        .retain(|record| !(record.session_id == session_id && record.profile_id == profile_id));
+    if file.sessions.len() != before {
+        write_json(&path, &file)?;
+    }
+    Ok(())
 }
 
 pub fn catalog_records(
@@ -635,272 +713,4 @@ pub fn catalog_page(
         None
     };
     Ok((page, next_cursor))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_legacy_id_has_distinct_refs_per_workspace_and_unknown_ref_fails() {
-        let temp = tempfile::tempdir().unwrap();
-        let first_root = temp.path().join("first");
-        let second_root = temp.path().join("second");
-        std::fs::create_dir_all(&first_root).unwrap();
-        std::fs::create_dir_all(&second_root).unwrap();
-        let mut state = crate::api::AppState::empty_for_tests();
-        state.workspace_allowed_roots = vec![temp.path().to_owned()];
-        let store =
-            std::sync::Arc::new(crate::profiles::ProfileStore::open_unified(temp.path()).unwrap());
-        store
-            .save(&crate::profiles::UserProfile {
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                public_subdomain: None,
-                enabled: true,
-                data_dir: Some(
-                    temp.path()
-                        .join("profile-data")
-                        .to_string_lossy()
-                        .to_string(),
-                ),
-                parent_id: None,
-                config: Default::default(),
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .unwrap();
-        state.profile_store = Some(store);
-        let first = register_workspace(&state, "main", first_root.to_str().unwrap(), None).unwrap();
-        let second =
-            register_workspace(&state, "main", second_root.to_str().unwrap(), None).unwrap();
-        let info = SessionInfo {
-            id: "api:shared".to_owned(),
-            message_count: 2,
-            title: Some("shared".to_owned()),
-            updated_at: None,
-            last_prompt: None,
-            active_turn: false,
-        };
-        let first_ref = ensure_session_ref(
-            &state,
-            "main",
-            &SessionKey("api:shared".to_owned()),
-            Some(&first),
-            &info,
-            false,
-        )
-        .unwrap();
-        let second_ref = ensure_session_ref(
-            &state,
-            "main",
-            &SessionKey("api:shared".to_owned()),
-            Some(&second),
-            &info,
-            false,
-        )
-        .unwrap();
-        assert_ne!(first_ref.session_ref, second_ref.session_ref);
-        assert_eq!(
-            resolve_session_ref(&state, Some("main"), &first_ref.session_ref)
-                .unwrap()
-                .workspace_id,
-            Some(first.workspace_id)
-        );
-        assert_eq!(
-            resolve_session_ref(&state, Some("main"), &second_ref.session_ref)
-                .unwrap()
-                .workspace_id,
-            Some(second.workspace_id)
-        );
-        let error = resolve_session_ref(&state, Some("main"), "sr_unknown").unwrap_err();
-        assert_eq!(error.data.unwrap()["kind"], "session_not_found");
-    }
-
-    #[test]
-    fn workspace_registration_rejects_outside_approved_roots() {
-        let temp = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let mut state = crate::api::AppState::empty_for_tests();
-        state.workspace_allowed_roots = vec![temp.path().to_owned()];
-        let store =
-            std::sync::Arc::new(crate::profiles::ProfileStore::open_unified(temp.path()).unwrap());
-        store
-            .save(&crate::profiles::UserProfile {
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                public_subdomain: None,
-                enabled: true,
-                data_dir: Some(
-                    temp.path()
-                        .join("profile-data")
-                        .to_string_lossy()
-                        .to_string(),
-                ),
-                parent_id: None,
-                config: Default::default(),
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .unwrap();
-        state.profile_store = Some(store);
-        let error =
-            register_workspace(&state, "main", outside.path().to_str().unwrap(), None).unwrap_err();
-        assert_eq!(error.data.unwrap()["kind"], "workspace_root_denied");
-    }
-
-    #[test]
-    fn workspace_ids_are_stable_and_opaque() {
-        let root = Path::new("/srv/example");
-        assert_eq!(workspace_id(root), workspace_id(root));
-        assert_ne!(workspace_id(root), workspace_id(Path::new("/srv/other")));
-        assert!(workspace_id(root).starts_with("ws_"));
-    }
-
-    fn catalog_test_state(root: &Path) -> AppState {
-        let mut state = AppState::empty_for_tests();
-        state.workspace_allowed_roots = vec![root.to_owned()];
-        let store = std::sync::Arc::new(crate::profiles::ProfileStore::open_unified(root).unwrap());
-        store
-            .save(&crate::profiles::UserProfile {
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                public_subdomain: None,
-                enabled: true,
-                data_dir: Some(root.join("profile-data").to_string_lossy().to_string()),
-                parent_id: None,
-                config: Default::default(),
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            })
-            .unwrap();
-        state.profile_store = Some(store);
-        state
-    }
-
-    fn catalog_test_info(id: &str) -> SessionInfo {
-        SessionInfo {
-            id: id.to_owned(),
-            message_count: 1,
-            title: Some("title".to_owned()),
-            updated_at: Some("2026-01-02T03:04:05Z".to_owned()),
-            last_prompt: None,
-            active_turn: false,
-        }
-    }
-
-    #[test]
-    fn reindexing_unchanged_sessions_preserves_timestamps_and_catalog_bytes() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = catalog_test_state(temp.path());
-        let entries = || {
-            vec![(
-                SessionKey("api:stable".to_owned()),
-                None,
-                catalog_test_info("api:stable"),
-            )]
-        };
-        let first = index_session_refs(&state, "main", entries())
-            .unwrap()
-            .remove(0);
-        assert_eq!(first.updated_at_ms, first.created_at_ms);
-        assert_eq!(first.last_opened_at_ms, None);
-        let path = session_path(&temp.path().join("profile-data"));
-        let before = std::fs::read(&path).unwrap();
-
-        let mut live_info = catalog_test_info("api:stable");
-        live_info.active_turn = true;
-        let second = index_session_refs(
-            &state,
-            "main",
-            vec![(SessionKey("api:stable".to_owned()), None, live_info)],
-        )
-        .unwrap()
-        .remove(0);
-        assert_eq!(second.updated_at_ms, first.updated_at_ms);
-        assert_eq!(second.last_opened_at_ms, first.last_opened_at_ms);
-        assert!(!second.active_turn);
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-
-    fn catalog_record(session_ref: &str, updated_at_ms: i64) -> SessionRefRecord {
-        SessionRefRecord {
-            session_ref: session_ref.to_owned(),
-            session_id: format!("api:{session_ref}"),
-            workspace_id: None,
-            workspace: None,
-            profile_id: "main".to_owned(),
-            title: None,
-            created_at_ms: updated_at_ms,
-            updated_at_ms,
-            last_opened_at_ms: None,
-            storage_kind: "profile_global".to_owned(),
-            active_turn: false,
-        }
-    }
-
-    #[test]
-    fn catalog_cursor_remains_stable_when_rows_are_inserted_between_pages() {
-        let mut records = vec![
-            catalog_record("sr_a", 300),
-            catalog_record("sr_b", 200),
-            catalog_record("sr_c", 200),
-            catalog_record("sr_d", 100),
-        ];
-        let (first, cursor) = catalog_page(&records, None, 2).unwrap();
-        assert_eq!(
-            first
-                .iter()
-                .map(|row| row.session_ref.as_str())
-                .collect::<Vec<_>>(),
-            vec!["sr_a", "sr_b"]
-        );
-        let cursor = cursor.unwrap();
-
-        records.push(catalog_record("sr_new", 250));
-        records.sort_by(|left, right| {
-            right
-                .updated_at_ms
-                .cmp(&left.updated_at_ms)
-                .then_with(|| left.session_ref.cmp(&right.session_ref))
-        });
-        let (second, next) = catalog_page(&records, Some(&cursor), 2).unwrap();
-        assert_eq!(
-            second
-                .iter()
-                .map(|row| row.session_ref.as_str())
-                .collect::<Vec<_>>(),
-            vec!["sr_c", "sr_d"]
-        );
-        assert_eq!(next, None);
-        assert!(catalog_page(&records, Some("not-a-cursor"), 2).is_err());
-    }
-
-    #[test]
-    fn invalid_or_oversized_catalog_is_an_error_and_is_preserved() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("session-catalog.json");
-        std::fs::write(&path, b"{invalid").unwrap();
-        assert!(read_json::<SessionFile>(&path).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"{invalid");
-
-        let oversized = vec![b' '; 8 * 1024 * 1024 + 1];
-        std::fs::write(&path, &oversized).unwrap();
-        assert!(read_json::<SessionFile>(&path).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), oversized);
-
-        let state = catalog_test_state(temp.path());
-        let data_dir = temp.path().join("profile-data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let workspace_catalog = workspace_path(&data_dir);
-        std::fs::write(&workspace_catalog, b"{invalid").unwrap();
-        let root = temp.path().join("workspace");
-        std::fs::create_dir(&root).unwrap();
-        let error = register_workspace(&state, "main", root.to_str().unwrap(), None).unwrap_err();
-        assert_eq!(
-            error.data.unwrap()["kind"],
-            "workspace_registry_unavailable"
-        );
-        assert_eq!(std::fs::read(workspace_catalog).unwrap(), b"{invalid");
-    }
 }

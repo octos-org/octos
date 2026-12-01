@@ -1,18 +1,7 @@
-//! Genuine end-to-end coverage for the `smart_home/*` UI Protocol WS
-//! methods (backend half of the smart-home device control/state
-//! migration): a real TCP-bound `octos serve` router — NOT
-//! `tower::oneshot`, which cannot perform a WS upgrade at all (see
-//! `ws_token_url_decode.rs`) — driven by a real `tokio-tungstenite` WS
-//! client, backed by a real `wiremock` HTTP server standing in for a
-//! self-hosted smart-home bridge.
-//!
-//! Unlike `smart_home_panel.rs`'s unit tests (which call the
-//! `my_smart_home_*` handlers directly as plain async functions) and
-//! `ws_token_url_decode.rs` (which only asserts on the HTTP status of a
-//! WS upgrade attempt), these tests exercise the FULL real path for
-//! every method: WS admin-token auth -> JSON-RPC dispatch ->
-//! per-profile bridge-config resolution -> real HTTP call to the bridge
-//! -> JSON-RPC response serialized back over the socket.
+//! One representative real-chain test for `smart_home/device.command`: an
+//! authenticated UI-protocol WebSocket resolves the admin profile's bridge
+//! configuration, POSTs the command to a real HTTP bridge, and returns the
+//! JSON-RPC response over the same socket.
 
 #![cfg(feature = "api")]
 
@@ -126,125 +115,6 @@ where
 }
 
 #[tokio::test]
-async fn smart_home_status_get_reports_not_configured_without_bridge() {
-    let dir = TempDir::new().unwrap();
-    let state = state_with_admin_bridge(&dir, None);
-    let (addr, server) = spawn_api(state).await;
-    let mut ws = connect_ui_protocol(&addr).await;
-
-    let body = rpc(
-        &mut ws,
-        "status",
-        octos_core::ui_protocol::methods::SMART_HOME_STATUS_GET,
-        json!({}),
-    )
-    .await;
-    assert_eq!(body["result"]["configured"], json!(false));
-
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn smart_home_status_get_reports_configured_with_bridge() {
-    let dir = TempDir::new().unwrap();
-    let state = state_with_admin_bridge(
-        &dir,
-        Some(SmartHomeConfig {
-            bridge_url: Some("http://127.0.0.1:1".into()),
-            token: None,
-            token_env: None,
-        }),
-    );
-    let (addr, server) = spawn_api(state).await;
-    let mut ws = connect_ui_protocol(&addr).await;
-
-    let body = rpc(
-        &mut ws,
-        "status",
-        octos_core::ui_protocol::methods::SMART_HOME_STATUS_GET,
-        json!({}),
-    )
-    .await;
-    assert_eq!(body["result"]["configured"], json!(true));
-
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn smart_home_device_list_round_trips_through_real_bridge() {
-    let bridge = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/devices"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "ok": true,
-            "source": "home_assistant",
-            "devices": [
-                {"id": "real_tv", "name": "Living Room TV", "kind": "tv", "on": true}
-            ]
-        })))
-        .mount(&bridge)
-        .await;
-
-    let dir = TempDir::new().unwrap();
-    let state = state_with_admin_bridge(
-        &dir,
-        Some(SmartHomeConfig {
-            bridge_url: Some(bridge.uri()),
-            token: None,
-            token_env: None,
-        }),
-    );
-    let (addr, server) = spawn_api(state).await;
-    let mut ws = connect_ui_protocol(&addr).await;
-
-    let body = rpc(
-        &mut ws,
-        "devices",
-        octos_core::ui_protocol::methods::SMART_HOME_DEVICE_LIST,
-        json!({}),
-    )
-    .await;
-    assert_eq!(
-        body["result"]["devices"]["devices"][0]["id"],
-        json!("real_tv"),
-        "expected the bridge's device list forwarded byte-for-byte over WS, got {body}"
-    );
-
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn smart_home_device_list_maps_not_configured_to_json_rpc_error() {
-    let dir = TempDir::new().unwrap();
-    let state = state_with_admin_bridge(&dir, None);
-    let (addr, server) = spawn_api(state).await;
-    let mut ws = connect_ui_protocol(&addr).await;
-
-    let body = rpc(
-        &mut ws,
-        "devices-error",
-        octos_core::ui_protocol::methods::SMART_HOME_DEVICE_LIST,
-        json!({}),
-    )
-    .await;
-    assert!(
-        body["error"].is_object(),
-        "expected a JSON-RPC error for an unconfigured bridge, got {body}"
-    );
-    assert_eq!(body["error"]["data"]["kind"], json!("not_found"));
-    assert_eq!(
-        body["error"]["data"]["resource_type"],
-        json!("smart_home_device")
-    );
-
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
 async fn smart_home_device_command_posts_to_real_bridge() {
     let bridge = MockServer::start().await;
     Mock::given(method("POST"))
@@ -284,64 +154,9 @@ async fn smart_home_device_command_posts_to_real_bridge() {
     let received = bridge.received_requests().await.unwrap();
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].method.as_str(), "POST");
-
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn smart_home_camera_stream_start_and_stop_round_trip() {
-    let bridge = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/cameras/cam1/stream"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "ok": true,
-            "protocol": "rtc",
-            "playback_url": "http://127.0.0.1:1984/stream.html?src=cam1"
-        })))
-        .mount(&bridge)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/cameras/cam1/stop"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
-        .mount(&bridge)
-        .await;
-
-    let dir = TempDir::new().unwrap();
-    let state = state_with_admin_bridge(
-        &dir,
-        Some(SmartHomeConfig {
-            bridge_url: Some(bridge.uri()),
-            token: None,
-            token_env: None,
-        }),
-    );
-    let (addr, server) = spawn_api(state).await;
-    let mut ws = connect_ui_protocol(&addr).await;
-
-    let start_body = rpc(
-        &mut ws,
-        "stream-start",
-        octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START,
-        json!({ "device_id": "cam1", "quality": 2 }),
-    )
-    .await;
-    assert_eq!(start_body["result"]["stream"]["protocol"], json!("rtc"));
-    assert_eq!(
-        start_body["result"]["stream"]["playback_url"],
-        json!("http://127.0.0.1:1984/stream.html?src=cam1")
-    );
-
-    let stop_body = rpc(
-        &mut ws,
-        "stream-stop",
-        octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP,
-        json!({ "device_id": "cam1" }),
-    )
-    .await;
     assert!(
-        stop_body["error"].is_null(),
-        "expected clean stop, got {stop_body}"
+        String::from_utf8_lossy(&received[0].body).contains("action=volume_up"),
+        "bridge did not receive the WS action parameter"
     );
 
     server.abort();

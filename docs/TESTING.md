@@ -90,7 +90,7 @@ cargo test -p octos-core app_ui -- --nocapture
 cargo test -p octos-cli ui_protocol --features api -- --nocapture
 
 # 4. Build and boot a local API server for live browser/protocol checks.
-cargo build --release -p octos-cli --features "octos-cli/api,octos-cli/telegram"
+cargo build --release -p octos-cli --features "octos-cli/api,octos-cli/telegram,octos-cli/transport-test-fixtures"
 OCTOS_AUTH_TOKEN=ci-test-token ./target/release/octos serve --port 3000
 # M12 Phase D-5: `/api/status` was retired; use `/health` for liveness
 # probes and the WS `system/status.get` RPC for the structured payload.
@@ -173,12 +173,6 @@ OCTOS_M12_SOAK_TRANSPORT=both \
   ./scripts/m12-solo-appui-soak.sh run
 ```
 
-The focused fixture test is:
-
-```bash
-npm --prefix e2e run test -- --workers=1 tests/m12-solo-soak-artifacts.spec.ts
-```
-
 ### M19 UX Gate Reporting
 
 Use this gate to classify the UX scenario pack and publish release-facing
@@ -214,8 +208,8 @@ receive the summary artifact.
 
 Recommended lanes:
 
-- PR-local: run `ux:scenario:list:test`, `ux:gate:report:test`, and
-  `ux:gate:local` without `--strict`; upload `ux-summary.*` for inspection.
+- PR-local: run `ux:scenario:list:test` and `ux:gate:local` without `--strict`;
+  upload `ux-summary.*` for inspection.
 - Nightly: run `ux:gate:release` against the latest available UX artifact root
   and publish the summary even when scenarios are skipped or blocked.
 - Soak: run selected `ux:tmux:run` scenarios into one
@@ -278,7 +272,7 @@ After the full workspace run, the CI script re-runs critical subsystems individu
 | Responsiveness | `octos-llm` | `responsiveness::tests` | Baseline learning, degradation detection, recovery, threshold boundaries |
 | Session actor | `octos-cli` | `session_actor::tests` | Queue modes (Followup/Collect/Steer/Interrupt/Speculative), overflow, auto-escalation/deescalation |
 | Session persistence | `octos-bus` | `session::tests` | JSONL storage, LRU eviction, fork, rewrite, timestamp sort, sticky thread_id |
-| Replay harness | `octos-bus` | `tests/jsonl_replay_thread_binding.rs` | thread_id binding correctness on JSONL fixtures (#656) |
+| Thread-binding property | `octos-bus` | `tests/api_channel_property.rs` | Originating thread binding and per-thread event sequences under generated completion orders (#654) |
 | Plugin lifecycle | `octos-plugin` | `tests/lifecycle_sandbox` | Plugin protocol v2 contract — log/phase/progress/cost/artifact events |
 | Swarm contract | `octos-swarm` | `tests/{subtask_contracts,swarm_dispatch}` | Swarm fan-out, ledger, validator gate |
 | Harness starters | `harness-starter-*` | `cargo test -p harness-starter-{audio,coding,generic,report}` | Starter-template skill binaries |
@@ -287,20 +281,22 @@ Session actor tests always run single-threaded (`--test-threads=1`) because they
 
 ### Live-runtime E2E suites (Playwright, `e2e/tests/`)
 
+DOT `run_pipeline`, IR background production, and DOT per-node/restart coverage
+were retired by #2691/#3044; see [the retirement record](DOT_PIPELINE_RETIREMENT.md).
+The suites below retain native research and generic supervised-work coverage.
+
 | Spec | What It Covers |
 |------|----------------|
-| `m8-runtime-invariants-live.spec.ts` | M8 runtime invariants: sub-agent output router, structured resume, supervisor caps, orphan reaper |
-| `live-progress-gate.spec.ts` | Background-task UX (#655) — progress gate, tool-retry collapse |
-| `live-thread-interleave.spec.ts` | Thread interleave + sticky thread_id behaviour (#630) |
-| `live-tool-retry-collapse.spec.ts` | Tool retry collapse on fast retry paths |
-| `session-recovery.spec.ts` | Session recovery after gateway restart |
+| `m8-runtime-invariants-live.spec.ts` | Worktree-missing resume refusal |
+| `live-browser.spec.ts` | TTS, deep research, and podcast delivery across browser reload |
+| `live-overflow-stress.spec.ts`, `live-overflow-thread-binding.spec.ts`, `property/thread-binding.property.ts` | Multi-skill and generated overflow thread binding |
+| `session-recovery.spec.ts` | Double reload during an active stream resumes the same turn |
 | `skill-compat-gate.spec.ts` | Skill ABI/manifest compatibility gate |
-| `harness-dashboard.spec.ts`, `coding-loop-dashboard.spec.ts` | Dashboard surfaces for harness + coding loop |
-| `live-pipeline-end-to-end.spec.ts`, `live-spawn-end-to-end.spec.ts` | Full pipeline + spawn end-to-end |
-| `live-cost-tracking.spec.ts`, `live-restart.spec.ts` | Cost rollup; restart preserves committed state |
-| `live-mofa-skills.spec.ts`, `live-slides-site.spec.ts` | Live skill flows for MOFA and slides |
-| `session-list-regression.spec.ts`, `tool-use-regression.spec.ts` | Regression suites |
-| `coding-hardcases.spec.ts` | Coding-acceptance hardcases (still targeted at `OCTOS_CREW_URL`) |
+| `live-spawn-end-to-end.spec.ts` | Generic spawn-child failure recovery (not DOT-node recovery) |
+| `live-cost-tracking.spec.ts` | Native research via background spawn; plugin v2 cost attribution on supervised tasks |
+| `live-mofa-full-flow.spec.ts`, `live-slides-site.spec.ts` | MoFA lifecycle and slides delivery across reload |
+| `runtime-regression.spec.ts`, `tool-use-regression.spec.ts` | Session isolation/workspace cleanup and the activate_tools → shell → ffmpeg chain |
+| `coding-hardcases.spec.ts` | Coding repair, bounded fanout, and long-idle resume (targeted at `OCTOS_CREW_URL`) |
 
 ---
 
@@ -560,7 +556,7 @@ The local `scripts/ci.sh` is a superset — it runs the same three steps plus fo
 | `crates/octos-llm/src/responsiveness.rs` | Responsiveness observer tests |
 | `crates/octos-cli/src/session_actor.rs` | Session actor tests |
 | `crates/octos-bus/src/session.rs` | Session persistence tests |
-| `crates/octos-bus/tests/jsonl_replay_thread_binding.rs` | Replay harness for thread_id binding correctness on JSONL fixtures |
+| `crates/octos-bus/tests/api_channel_property.rs` | Generated-ordering regression for thread_id binding and per-thread event sequences |
 | `crates/octos-agent/tests/` | Agent integration tests (compaction, m8 end-to-end gate, plugin v2 contract, validator runner, abi compat) |
 | `crates/octos-plugin/tests/lifecycle_sandbox.rs` | Plugin protocol v2 contract tests |
 | `crates/octos-swarm/tests/{subtask_contracts,swarm_dispatch}.rs` | Swarm dispatcher + ledger tests |

@@ -30,6 +30,14 @@ pub fn controller() -> SessionKey {
     SessionKey::new("fleet", "keeper-1")
 }
 
+/// A fresh, empty escalation slot for a test `run_attempt` / registry build.
+/// The agent writes into it via the `escalate` valve; `run_attempt` reads it
+/// after the turn. The single canonical copy, shared by the worker /
+/// closed-registry / escalate test modules.
+pub fn slot() -> crate::EscalationSlot {
+    Arc::new(std::sync::Mutex::new(None))
+}
+
 pub fn budget(cap: u64) -> FleetBudget {
     FleetBudget {
         token_budget: cap,
@@ -73,6 +81,8 @@ pub fn task_spec_granted(
         deps: deps.iter().map(|s| s.to_string()).collect(),
         acceptance,
         grant,
+        inputs: Vec::new(),
+        failing_test: None,
     }
 }
 
@@ -217,6 +227,19 @@ pub fn git_ref_exists(repo: &Path, refname: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `git worktree list --porcelain` for the repo at `repo`: every registered
+/// worktree with the branch it has checked out.
+pub fn git_worktree_list(repo: &Path) -> String {
+    use std::process::Command as StdCommand;
+    let out = StdCommand::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .expect("git worktree list");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// Whether `file` exists in the tree of `branch` in the repo at `repo` (i.e. a
 /// commit that added it landed on the branch). Survives checkout removal, so it
 /// proves the worker's work is durable on the `fleet/*` branch, not just in the
@@ -300,7 +323,7 @@ pub async fn launch(store: &FleetKernelStore, fleet_id: &str, task_id: &str) -> 
 /// under a no-op sandbox, so run_attempt tests thread THIS to exercise the agent
 /// path; a test that wants the fail-closed path passes a genuine [`NoSandbox`].
 /// It also reports `supports_repo_git_write() == true` so it doubles a full-FS
-/// backend (bwrap / full-read macOS) for the worktree-flow tests (codex fix #2b
+/// backend (bwrap / macOS) for the worktree-flow tests (codex fix #2b
 /// terminates a worktree attempt whose resolved sandbox can't grant full-FS
 /// write).
 pub struct MarkerSandbox;
@@ -323,7 +346,7 @@ impl Sandbox for MarkerSandbox {
 }
 
 /// A test double for a real isolating backend that does NOT support full-FS
-/// write (docker / restricted-read macOS): non-noop but
+/// write (docker): non-noop but
 /// `supports_repo_git_write() == false`. Used to prove codex fix #2b — a worktree
 /// attempt whose RESOLVED sandbox degraded to non-full-FS-write is terminated.
 pub struct RestrictedSandbox;
@@ -506,46 +529,6 @@ pub struct SuccessProvider;
 #[async_trait]
 impl LlmProvider for SuccessProvider {
     async fn chat(&self, _m: &[Message], _t: &[ToolSpec], _c: &ChatConfig) -> Result<ChatResponse> {
-        Ok(end_turn("done, nothing to write"))
-    }
-    fn model_id(&self) -> &str {
-        "mock"
-    }
-    fn provider_name(&self) -> &str {
-        "mock"
-    }
-}
-
-/// [`SuccessProvider`] with a gate: every `chat` parks on the returned
-/// [`Notify`] until it fires (one release per agent turn), then ends the turn.
-/// Pins an attempt mid-flight so a test can interleave pool calls against a
-/// live attempt — an instantly-finishing provider lets a whole run settle
-/// between two dispatches, and the launch CAS then answers `RejectedNotReady`
-/// for a terminal child (the correct answer to a different question), which
-/// flaked `dispatch_double_launch_is_rejected` in CI.
-pub struct GatedProvider {
-    release: Arc<tokio::sync::Notify>,
-}
-
-impl GatedProvider {
-    /// Returns the provider and the gate; `notify_one` on the gate lets the
-    /// parked attempt finish. Firing before the first `chat` is also safe (the
-    /// permit is stored and consumed by the first park).
-    pub fn new() -> (Self, Arc<tokio::sync::Notify>) {
-        let gate = Arc::new(tokio::sync::Notify::new());
-        (
-            Self {
-                release: gate.clone(),
-            },
-            gate,
-        )
-    }
-}
-
-#[async_trait]
-impl LlmProvider for GatedProvider {
-    async fn chat(&self, _m: &[Message], _t: &[ToolSpec], _c: &ChatConfig) -> Result<ChatResponse> {
-        self.release.notified().await;
         Ok(end_turn("done, nothing to write"))
     }
     fn model_id(&self) -> &str {

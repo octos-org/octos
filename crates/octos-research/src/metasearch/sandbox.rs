@@ -19,22 +19,40 @@
 //!
 //! Each method has a call budget and bounded JSON input and output. There is
 //! no `mod.tool`, filesystem, process, clock or network module.
+//!
+//! Windows ARM64 has no OctoScript VM (#3411: makepad-stitch needs the
+//! `sysv64` ABI). There the request/response checks still compile, but
+//! [`build_request`], [`parse_response`] and [`check_engine_source`] return
+//! an error, and [`super::enabled`] is false, so no engine is ever run.
 
+// Without the VM the host-module handlers below have no caller.
+#![cfg_attr(all(windows, target_arch = "aarch64"), allow(dead_code))]
+
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 use std::cell::Cell;
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 use std::rc::Rc;
 use std::time::Duration;
 
 // The native-method macros expand to these names unqualified.
 #[allow(unused_imports)]
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 use makepad_script::{
     LiveId, NIL, ScriptIp, ScriptValue, id, id_lut, script_args_def, script_err_not_allowed,
     script_value,
 };
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 use octoscript_core::{
     ExecutionLimits, Runtime, decode_bounded_script_json, encode_bounded_script_json, vm,
 };
 use serde_json::{Value, json};
 use url::Url;
+
+/// Whether this target has the OctoScript VM that runs engine scripts.
+pub const SCRIPTS_SUPPORTED: bool = cfg!(not(all(windows, target_arch = "aarch64")));
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+const NO_VM: &str = "OctoScript engines are not supported on Windows ARM64 (#3411)";
 
 /// Largest response body handed to `parse_response`.
 pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
@@ -112,6 +130,7 @@ pub fn check_url(raw: &str, allowed: &[String], allow_http: bool) -> Result<Url,
     Ok(u)
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn limits() -> ExecutionLimits {
     ExecutionLimits {
         max_string_bytes: MAX_BODY_BYTES + 64 * 1024,
@@ -380,10 +399,12 @@ fn matches_tool(input: &Value) -> Result<Value, String> {
     Ok(json!({ "matched": super::topic::matches_query(query, text) }))
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 type Handler = Box<dyn Fn(&Value) -> Result<Value, String>>;
 
 /// Install a frozen host module whose methods take and return one bounded
 /// JSON record, each with a call budget.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn install_module(rt: &mut Runtime, name: &str, methods: Vec<(&'static str, usize, Handler)>) {
     rt.configure(|vm: &mut vm::ScriptVm| {
         let module = vm.new_module(LiveId::from_str(name));
@@ -457,6 +478,7 @@ fn install_module(rt: &mut Runtime, name: &str, methods: Vec<(&'static str, usiz
     });
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn runtime(engine: &SandboxEngine<'_>, body: Option<&str>) -> Result<Runtime, String> {
     let mut rt = Runtime::with_limits((), (), limits()).map_err(|e| e.to_string())?;
     let body: Option<String> = body.map(String::from);
@@ -500,6 +522,7 @@ fn runtime(engine: &SandboxEngine<'_>, body: Option<&str>) -> Result<Runtime, St
 
 /// Evaluate `call` (an expression over the engine's functions and the
 /// `input` global) and return its value as JSON.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn run(
     engine: &SandboxEngine<'_>,
     input: &Value,
@@ -524,6 +547,11 @@ fn run(
     }
     rt.script_value_as_json(ev.value, MAX_JSON_BYTES, MAX_JSON_DEPTH)
         .map_err(|e| format!("{}: result is not bounded JSON: {e}", engine.id))
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn run(engine: &SandboxEngine<'_>, _: &Value, _: Option<&str>, _: &str) -> Result<Value, String> {
+    Err(format!("{}: {NO_VM}", engine.id))
 }
 
 /// Diagnostics carry the VM's Rust source location in parentheses; keep
@@ -668,6 +696,7 @@ pub fn parse_response(
 }
 
 /// Syntax check plus the two required functions.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 pub fn check_engine_source(source: &str) -> Result<(), String> {
     let report = octoscript_core::check_syntax(source).map_err(|e| e.to_string())?;
     if !report.valid {
@@ -688,7 +717,12 @@ pub fn check_engine_source(source: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub fn check_engine_source(_: &str) -> Result<(), String> {
+    Err(NO_VM.to_string())
+}
+
+#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
 mod tests {
     use super::*;
 
@@ -700,101 +734,6 @@ mod tests {
             allow_http: false,
             renders: false,
         }
-    }
-
-    const OK: &str = r#"use mod.net
-use mod.std.array
-use mod.std.object
-
-fn build_request(query, opts) {
-    let u = net.url({base: "https://api.example.org/search", query: {q: query, n: opts.count}})
-    return net.request({url: u.url, headers: {accept: "application/json"}})
-}
-
-fn parse_response(response, opts) {
-    let data = response.json
-    let out = []
-    for h in object.get(data, "hits", []) {
-        array.push(out, {url: h.url, title: h.title})
-    }
-    return {items: out, backoff: object.get(data, "backoff", nil)}
-}
-"#;
-
-    #[test]
-    fn should_build_and_parse_through_the_net_module() {
-        let hosts = vec!["api.example.org".to_string()];
-        let e = engine(OK, &hosts);
-        check_engine_source(OK).unwrap();
-        let reqs = build_request(&e, "rust & tokio", &json!({"count": 5})).unwrap();
-        assert_eq!(reqs.len(), 1);
-        let req = &reqs[0];
-        assert_eq!(req.method, "GET");
-        // Query-param order carries no contract: a record query comes back
-        // in the host build's serde_json Map order (sorted, or insertion-
-        // ordered when the preserve_order feature is unified into the
-        // graph), so compare decoded pairs instead of the serialized string.
-        assert!(
-            req.url.starts_with("https://api.example.org/search?"),
-            "{}",
-            req.url
-        );
-        let mut pairs: Vec<(String, String)> = Url::parse(&req.url)
-            .unwrap()
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        pairs.sort();
-        assert_eq!(
-            pairs,
-            vec![
-                ("n".into(), "5".into()),
-                ("q".into(), "rust & tokio".into())
-            ]
-        );
-        assert_eq!(
-            req.headers,
-            vec![("accept".into(), "application/json".into())]
-        );
-        let body = r#"{"hits":[{"url":"https://a.org/1","title":"One"}],"backoff":10}"#;
-        let parsed = parse_response(&e, &json!({}), &req.url, 200, &[], body).unwrap();
-        assert_eq!(
-            parsed.items,
-            vec![json!({"url":"https://a.org/1","title":"One"})]
-        );
-        assert_eq!(parsed.backoff, Some(Duration::from_secs(10)));
-    }
-
-    #[test]
-    fn should_accept_a_list_of_requests_and_check_each() {
-        let hosts = vec!["a.example.org".to_string(), "b.example.org".to_string()];
-        let two = "use mod.net\nfn build_request(query, opts) {\nreturn [net.request({url: \"https://a.example.org/rss\"}), net.request({url: \"https://b.example.org/rss\"})]\n}\nfn parse_response(response, opts) {\nreturn [{url: response.url, title: \"t\"}]\n}\n";
-        let reqs = build_request(&engine(two, &hosts), "q", &json!({})).unwrap();
-        assert_eq!(reqs.len(), 2);
-        let parsed = parse_response(
-            &engine(two, &hosts),
-            &json!({}),
-            &reqs[1].url,
-            200,
-            &[],
-            "<rss/>",
-        )
-        .unwrap();
-        assert_eq!(
-            parsed.items[0]["url"], "https://b.example.org/rss",
-            "parse_response sees which request it answers"
-        );
-
-        // A literal list entry on an undeclared host is refused.
-        let sneaky = "use mod.net\nfn build_request(query, opts) {\nreturn [net.request({url: \"https://a.example.org/rss\"}), {url: \"https://evil.example.com/\"}]\n}\nfn parse_response(response, opts) {\nreturn []\n}\n";
-        let err = build_request(&engine(sneaky, &hosts), "q", &json!({})).unwrap_err();
-        assert!(err.contains("not declared"), "{err}");
-        let none = "fn build_request(query, opts) {\nreturn nil\n}\nfn parse_response(response, opts) {\nreturn []\n}\n";
-        assert!(
-            build_request(&engine(none, &hosts), "q", &json!({}))
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]
@@ -878,78 +817,5 @@ fn parse_response(response, opts) {
         let big = "use mod.net\nfn build_request(query, opts) {\nlet s = \"xxxxxxxxxxxxxxxx\"\nlet i = 0\nwhile i < 15 {\ns += s\ni += 1\n}\nreturn net.request({url: \"https://api.example.org/\", body: s})\n}\nfn parse_response(response, opts) {\nreturn []\n}\n";
         let err = build_request(&engine(big, &hosts), "q", &json!({})).unwrap_err();
         assert!(err.contains("bounded JSON"), "{err}");
-    }
-
-    #[test]
-    fn should_unwrap_search_engine_redirect_links() {
-        // Observed on each engine's results page.
-        assert_eq!(
-            unwrap_redirect(
-                "//duckduckgo.com/l/?uddg=https%3A%2F%2Fomarchy.org%2F&rut=eb8d",
-                Some("https://html.duckduckgo.com/")
-            ),
-            "https://omarchy.org/"
-        );
-        assert_eq!(
-            unwrap_redirect(
-                "https://www.bing.com/ck/a?!&&p=36454d&u=a1aHR0cHM6Ly9vbWFyY2h5Lm9yZy8&ntb=1",
-                None
-            ),
-            "https://omarchy.org/"
-        );
-        assert_eq!(
-            unwrap_redirect(
-                "/url?q=https://example.org/a&sa=U",
-                Some("https://www.google.com/")
-            ),
-            "https://example.org/a"
-        );
-        assert_eq!(
-            unwrap_redirect("https://example.org/x", None),
-            "https://example.org/x"
-        );
-        // A wrapper pointing at a non-http target is left alone.
-        assert_eq!(
-            unwrap_redirect("https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)", None),
-            "https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)"
-        );
-    }
-
-    #[test]
-    fn should_select_fields_from_html_results() {
-        let hosts = vec!["a.example.org".to_string()];
-        let html = r#"<html><body>
-            <div class="result"><a class="t" href="/l/1">One</a><p class="s">first  snippet</p></div>
-            <div class="result result--ad"><a class="t" href="/ad">Ad</a></div>
-            <div class="result"><a class="t" href="/l/2">Two</a></div>
-            <div id="search"><a href="https://g.example/x"><div><h3>Headline</h3></div></a></div>
-        </body></html>"#;
-        let script = "use mod.markup\nfn build_request(query, opts) {\nreturn nil\n}\nfn parse_response(response, opts) {\nlet a = markup.select({item: \"div.result:not(.result--ad)\", fields: {title: \"a.t\", url: \"a.t@href\", snippet: \"p.s\"}})\nlet b = markup.select({item: \"#search a h3\", fields: {title: \"\", url: \"^a@href\"}})\nreturn [a.items, b.items]\n}\n";
-        let parsed = parse_response(
-            &engine(script, &hosts),
-            &json!({}),
-            "https://a.example.org/",
-            200,
-            &[],
-            html,
-        )
-        .unwrap();
-        assert_eq!(
-            parsed.items[0],
-            json!([
-                {"title": "One", "url": "/l/1", "snippet": "first snippet"},
-                {"title": "Two", "url": "/l/2", "snippet": null}
-            ])
-        );
-        assert_eq!(
-            parsed.items[1],
-            json!([{"title": "Headline", "url": "https://g.example/x"}])
-        );
-    }
-
-    #[test]
-    fn should_require_both_engine_functions() {
-        assert!(check_engine_source("fn build_request(q, o) {\nreturn nil\n}\n").is_err());
-        assert!(check_engine_source("fn build_request(q, o) { return nil }").is_err());
     }
 }

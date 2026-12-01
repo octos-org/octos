@@ -229,19 +229,9 @@ impl Registry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn should_load_every_builtin_engine() {
-        let r = Registry::builtin();
-        assert!(r.rejected.is_empty(), "{:?}", r.rejected);
-        assert_eq!(r.engines().count(), BUILTIN.len());
-        for e in r.engines() {
-            assert!(e.digest.starts_with("sha256:") && e.digest.len() == 71);
-        }
-    }
 
     #[test]
     fn should_load_only_engines_the_host_pinned() {

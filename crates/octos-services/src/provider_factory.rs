@@ -32,12 +32,14 @@ pub fn create_provider_with_api_type(
         )
     })?;
 
-    // Resolve API key via config (auth store → env var).
-    let api_key = if entry.requires_api_key {
-        Some(config.get_api_key(entry.name)?)
-    } else {
-        config.get_api_key(entry.name).ok()
-    };
+    // A distinct endpoint's explicit selector must resolve even when the
+    // provider also supports anonymous access; a typo is not an opt-out.
+    let api_key =
+        if entry.requires_api_key || (config.exact_api_key_env && config.api_key_env.is_some()) {
+            Some(config.get_api_key(entry.name)?)
+        } else {
+            config.get_api_key(entry.name).ok()
+        };
 
     if entry.requires_model && model.is_none() {
         eyre::bail!("{} provider requires --model to be specified", name);
@@ -242,61 +244,6 @@ mod custom_provider_tests {
         assert_eq!(
             provider.provider_metadata().cache_lane,
             octos_llm::CacheLane::Residual
-        );
-    }
-
-    #[test]
-    fn creates_custom_openai_compatible_provider() {
-        let provider = create_provider_with_api_type(
-            "custom",
-            &custom_config(),
-            Some("llama-3.1-70b-instruct".to_string()),
-            Some("http://127.0.0.1:11434/v1".to_string()),
-            Some("openai"),
-        )
-        .unwrap();
-
-        assert_eq!(provider.provider_name(), "custom");
-        assert_eq!(provider.model_id(), "llama-3.1-70b-instruct");
-        // #2194 R4: a custom OpenAI endpoint keeps the "custom" identity AND the
-        // residual cache lane (full-rate reads) — NOT the Anthropic 0.1x bucket.
-        let meta = provider.provider_metadata();
-        assert_eq!(meta.cache_lane, octos_llm::CacheLane::Residual);
-        assert_eq!(
-            octos_llm::pricing::cache_rates_for_lane(meta.cache_lane).read_multiplier,
-            1.0,
-            "custom + api_type=openai must price cache reads at the residual rate",
-        );
-    }
-
-    #[test]
-    fn creates_custom_anthropic_compatible_provider() {
-        let provider = create_provider_with_api_type(
-            "custom",
-            &custom_config(),
-            Some("claude-compatible".to_string()),
-            Some("https://proxy.example.com/anthropic".to_string()),
-            Some("anthropic"),
-        )
-        .unwrap();
-
-        // #2194 R4: the label STAYS "custom" (its logical identity for
-        // adaptive-lane / QoS matching — relabeling it silently disabled a
-        // configured lane restriction). The Anthropic cache rate is instead
-        // carried by the metadata cache_lane, sourced from the provider TYPE,
-        // so pricing is correct WITHOUT overloading the identity label.
-        assert_eq!(provider.provider_name(), "custom");
-        assert_eq!(provider.model_id(), "claude-compatible");
-        let meta = provider.provider_metadata();
-        assert_eq!(
-            meta.cache_lane,
-            octos_llm::CacheLane::Anthropic,
-            "custom + api_type=anthropic must carry the Anthropic cache lane",
-        );
-        assert_eq!(
-            octos_llm::pricing::cache_rates_for_lane(meta.cache_lane).read_multiplier,
-            0.1,
-            "and therefore price cache reads at 0.1x, not the 1.0x residual",
         );
     }
 

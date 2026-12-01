@@ -73,6 +73,8 @@ test_a2.md
 !ORG-README.md
 !CLAUDE.md
 !CHANGELOG.md
+!crates/octos-agent/TESTS-KEPT.md
+!crates/octos-agent/TESTS-INTEGRATION-AUDIT.md
 !SECURITY.md
 !.octos/AGENTS.md
 !specs/task-issue-2236-fenced-peer-build-cache.spec.md
@@ -84,12 +86,14 @@ test_a2.md
 # User-facing docs only (internal analysis/audits stay local)
 !docs/user-guide.md
 !docs/user-guide-zh.md
+!docs/UPGRADE-v2.1.0.md
 !workstreams/
 !workstreams/open-issue-closure-contract-2026-05-23.md
 !docs/app-skill-dev-guide.md
 !docs/app-skill-dev-guide-zh.md
 !docs/TESTING.md
 !docs/ARCHITECTURE.md
+!docs/JIT_DEV_MODE.md
 !docs/OCTOS_RUNTIME_PHASE2.md
 !docs/OCTOS_RUNTIME_PHASE3.md
 !docs/OCTOS_RUNTIME_PHASE3_CONTRACT.md
@@ -147,6 +151,8 @@ test_a2.md
 # `octos serve --host-managed` operator/host contract (UPCR-2026-036), cited
 # from the CLI help and crates/octos-cli/src/api/host_managed.rs.
 !docs/HOST_MANAGED_SERVE.md
+# IM remote control design (T-0632): serve as a bus ingress; design only.
+!docs/IM_REMOTE_CONTROL.md
 # Architecture Decision Records — landed under docs/adr/ to keep the
 # top-level docs/ flat for one-off design notes. Allowlist the whole
 # directory so future ADRs don't need per-file edits.
@@ -204,3 +210,8 @@ tsconfig.tsbuildinfo
 !docs/reports/**
 !.github/BRANCH_LIFECYCLE.md
 !.github/pull_request_template.md
+
+# Executable skill documentation is release input, not research notes.
+!crates/octos-agent/resource-skills/pptx/**/*.md
+!crates/app-skills/pptx-runtime/SKILL.md
+!crates/app-skills/pptx-runtime/references/*.md

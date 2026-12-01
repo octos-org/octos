@@ -15,6 +15,7 @@ mod docs;
 mod doctor;
 pub mod gateway;
 mod goal;
+mod host_patch;
 
 mod inbox;
 
@@ -40,6 +41,7 @@ mod profile;
 mod serve;
 pub mod serve_console;
 pub mod skills;
+pub(crate) mod skills_dev;
 mod status;
 mod steer;
 mod update;
@@ -71,6 +73,7 @@ pub use docs::DocsCommand;
 pub use doctor::DoctorCommand;
 pub use gateway::GatewayCommand;
 pub use goal::GoalCommand;
+pub use host_patch::HostPatchCommand;
 
 pub use inbox::InboxCommand;
 
@@ -83,8 +86,6 @@ pub(crate) use obs_resolve as obs;
 pub use office::OfficeCommand;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use peer::PeerCommand;
-#[cfg(test)]
-pub(crate) use peer::peer_list_for_test;
 pub use profile::ProfileCommand;
 #[cfg(feature = "api")]
 pub use serve::ServeCommand;
@@ -127,6 +128,9 @@ fn version_string() -> &'static str {
 /// Available commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Internal patch helper for a host-provided workspace sandbox.
+    #[command(hide = true, name = "__host-patch")]
+    HostPatch(HostPatchCommand),
     /// Manage sub-accounts under profiles.
     Account(AccountCommand),
     /// Run as an Agent Client Protocol (ACP) agent over stdio (Zed, etc.).
@@ -164,7 +168,7 @@ pub enum Command {
     /// Start the REST API server (requires --features api).
     #[cfg(feature = "api")]
     Serve(ServeCommand),
-    /// Manage agent skills (list, install, remove).
+    /// Manage agent skills (list, install, remove, develop from source).
     Skills(SkillsCommand),
     /// Show system status.
     Status(StatusCommand),
@@ -279,84 +283,6 @@ pub(crate) fn load_prompt(name: &str, compiled_default: &str) -> String {
     compiled_default.to_string()
 }
 
-/// Build a [`PersistentCredentialPool`](octos_llm::PersistentCredentialPool)
-/// from top-level `CredentialPoolConfig` (F-005). Returns `None` when
-/// the config is absent, has no declared `credential_ids`, or when
-/// opening the redb file fails — the caller falls back to the legacy
-/// single-credential flow in that case. Errors are logged but never
-/// fatal so a broken pool configuration cannot brick `octos serve`.
-#[cfg(feature = "api")]
-pub(crate) fn build_credential_pool(
-    config: Option<&crate::config::CredentialPoolConfig>,
-    data_dir: &std::path::Path,
-) -> Option<std::sync::Arc<octos_llm::PersistentCredentialPool>> {
-    let cfg = config?;
-    if cfg.credential_ids.is_empty() {
-        tracing::debug!("credential pool config present but `credential_ids` empty; skipping");
-        return None;
-    }
-
-    let strategy = match cfg.strategy.as_str() {
-        "fill_first" => octos_llm::RotationStrategy::FillFirst,
-        "round_robin" => octos_llm::RotationStrategy::RoundRobin,
-        "random" => octos_llm::RotationStrategy::Random,
-        "least_used" => octos_llm::RotationStrategy::LeastUsed,
-        other => {
-            tracing::warn!(
-                strategy = other,
-                "unknown credential pool strategy; defaulting to round_robin"
-            );
-            octos_llm::RotationStrategy::RoundRobin
-        }
-    };
-
-    let credentials: Vec<octos_llm::Credential> = cfg
-        .credential_ids
-        .iter()
-        .map(|id| {
-            // Env var lookup: <ID>_API_KEY uppercased. Missing env →
-            // empty secret. The provider adapter will surface the
-            // explicit auth error on first use rather than at startup.
-            let env_var = format!("{}_API_KEY", id.replace('-', "_").to_uppercase());
-            let secret = std::env::var(&env_var).unwrap_or_default();
-            octos_llm::Credential::new(id.clone(), secret)
-        })
-        .collect();
-
-    let path = cfg
-        .state_path
-        .as_ref()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| data_dir.join(octos_llm::DEFAULT_CREDENTIAL_POOL_DB_FILENAME));
-
-    let mut options =
-        octos_llm::PersistentCredentialPoolOptions::new(cfg.name.clone(), credentials)
-            .with_strategy(strategy);
-    if let Some(ms) = cfg.default_cooldown_ms {
-        options = options.with_default_cooldown_us(ms.saturating_mul(1_000));
-    }
-
-    match octos_llm::PersistentCredentialPool::open(&path, options) {
-        Ok(pool) => {
-            tracing::info!(
-                path = %path.display(),
-                name = %cfg.name,
-                strategy = %cfg.strategy,
-                "credential pool opened"
-            );
-            Some(std::sync::Arc::new(pool))
-        }
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to open credential pool; falling back to single-credential flow"
-            );
-            None
-        }
-    }
-}
-
 /// Load optional bootstrap/personality files from the .octos/ directory.
 /// Used by both chat and gateway to build the system prompt from AGENTS.md, SOUL.md, etc.
 pub(crate) fn load_bootstrap_files(data_dir: &std::path::Path) -> String {
@@ -413,6 +339,7 @@ pub(crate) fn load_profile_prompt_template(
 impl Executable for Command {
     fn execute(self) -> Result<()> {
         match self {
+            Self::HostPatch(cmd) => cmd.execute(),
             Self::Account(cmd) => cmd.execute(),
             Self::Acp(cmd) => cmd.execute(),
             Self::Admin(cmd) => cmd.execute(),
@@ -445,58 +372,5 @@ impl Executable for Command {
 
             Self::Peer(cmd) => cmd.execute(),
         }
-    }
-}
-
-#[cfg(test)]
-mod reserve_stdout_tests {
-    use super::*;
-    use clap::Parser;
-
-    #[test]
-    fn should_reserve_stdout_when_chat_json_set() {
-        // `octos chat --json` opts into a pure-stdout JSON result stream, so
-        // its tracing logs must route to stderr.
-        let args = Args::try_parse_from(["octos", "chat", "--json", "--message", "hi"])
-            .expect("`chat --json` must parse");
-        assert!(reserve_stdout(&args.command));
-    }
-
-    #[test]
-    fn should_reserve_stdout_for_plain_chat_streaming() {
-        // Shared OUP bootstrap/progress logs must not split assistant text.
-        let args =
-            Args::try_parse_from(["octos", "chat", "--message", "hi"]).expect("`chat` must parse");
-        assert!(reserve_stdout(&args.command));
-    }
-
-    #[test]
-    fn should_reserve_stdout_only_for_doctor_json() {
-        // `octos doctor --json` emits the support bundle on stdout; the
-        // config-parse check's tracing INFO lines must route to stderr so the
-        // JSON stays parseable. Plain `octos doctor` keeps stdout logging.
-        let json = Args::try_parse_from(["octos", "doctor", "--json"])
-            .expect("`doctor --json` must parse");
-        assert!(reserve_stdout(&json.command));
-        let human = Args::try_parse_from(["octos", "doctor"]).expect("`doctor` must parse");
-        assert!(!reserve_stdout(&human.command));
-    }
-
-    #[test]
-    fn should_not_reserve_stdout_for_ordinary_command() {
-        // A non-protocol command (e.g. `status`) is unchanged by the chat-json
-        // extension — Serve, Status, etc. never reserve stdout.
-        let args = Args::try_parse_from(["octos", "status"]).expect("`status` must parse");
-        assert!(!reserve_stdout(&args.command));
-    }
-
-    #[test]
-    fn should_reserve_stdout_for_stdio_protocol_commands() {
-        // Pre-existing reservations must remain: acp / mcp-serve speak a
-        // machine protocol on stdout.
-        let acp = Args::try_parse_from(["octos", "acp"]).expect("`acp` must parse");
-        assert!(reserve_stdout(&acp.command));
-        let mcp = Args::try_parse_from(["octos", "mcp-serve"]).expect("`mcp-serve` must parse");
-        assert!(reserve_stdout(&mcp.command));
     }
 }

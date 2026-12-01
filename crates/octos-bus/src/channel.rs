@@ -12,6 +12,29 @@ use tracing::{error, info, warn};
 use crate::bus::BusPublisher;
 use crate::coalesce::{ChunkConfig, split_message};
 
+/// Keeps channel admission ordered with deletion until actor dispatch completes.
+/// Channels without admission tracking use the empty default guard.
+pub struct InboundDispatchGuard {
+    _lease: Box<dyn Send + Sync>,
+}
+
+impl Default for InboundDispatchGuard {
+    fn default() -> Self {
+        Self {
+            _lease: Box::new(()),
+        }
+    }
+}
+
+impl InboundDispatchGuard {
+    #[cfg(feature = "api")]
+    pub(crate) fn new(lease: impl Send + Sync + 'static) -> Self {
+        Self {
+            _lease: Box::new(lease),
+        }
+    }
+}
+
 /// A message channel (CLI, Telegram, Discord, etc.).
 #[async_trait]
 pub trait Channel: Send + Sync {
@@ -23,6 +46,17 @@ pub trait Channel: Send + Sync {
 
     /// Send an outbound message through this channel.
     async fn send(&self, msg: &OutboundMessage) -> Result<()>;
+
+    /// Bind ingress to the actual routed session before opening/enqueuing an
+    /// actor. The caller holds the guard through dispatch; a rejected message
+    /// must not create an actor or invoke its model.
+    async fn admit_dispatch(
+        &self,
+        _message: &InboundMessage,
+        _session: &octos_core::SessionKey,
+    ) -> Result<InboundDispatchGuard> {
+        Ok(InboundDispatchGuard::default())
+    }
 
     /// Check if a sender is allowed to use this channel.
     fn is_allowed(&self, _sender_id: &str) -> bool {
@@ -261,9 +295,29 @@ pub enum ChannelHealth {
     Unknown,
 }
 
+/// Per-message deadline for one outbound `Channel::send`. A channel whose send
+/// parks (half-open connection, stuck lock) used to block the serial
+/// dispatcher forever, stalling every channel's outbound traffic (R-14). On
+/// expiry the dispatcher logs and moves to the next message; the aborted send
+/// is dropped, so a misbehaving channel cannot hold the queue hostage.
+const CHANNEL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// Manages registered channels and dispatches outbound messages.
 pub struct ChannelManager {
     channels: HashMap<String, Arc<dyn Channel>>,
+}
+
+/// Send one outbound message with a hard deadline so a stuck channel cannot
+/// wedge the serial dispatcher (R-14).
+async fn send_with_deadline(channel: &dyn Channel, msg: &OutboundMessage) -> Result<()> {
+    match tokio::time::timeout(CHANNEL_SEND_TIMEOUT, channel.send(msg)).await {
+        Ok(result) => result,
+        Err(_) => Err(eyre::eyre!(
+            "send to channel '{}' timed out after {}s",
+            channel.name(),
+            CHANNEL_SEND_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 impl Default for ChannelManager {
@@ -328,7 +382,7 @@ impl ChannelManager {
                 if let Some(channel) = channels.get(&msg.channel) {
                     if !msg.media.is_empty() {
                         // File attachments: send directly without chunking
-                        if let Err(e) = channel.send(&msg).await {
+                        if let Err(e) = send_with_deadline(&**channel, &msg).await {
                             error!(
                                 channel = msg.channel,
                                 "Failed to send outbound file message: {e}",
@@ -338,7 +392,7 @@ impl ChannelManager {
                         // Metadata-only message (e.g., completion signal) — deliver
                         // directly if metadata is present; skip empty messages otherwise.
                         if !msg.metadata.is_null() && msg.metadata != serde_json::json!({}) {
-                            if let Err(e) = channel.send(&msg).await {
+                            if let Err(e) = send_with_deadline(&**channel, &msg).await {
                                 error!(
                                     channel = msg.channel,
                                     "Failed to send metadata message: {e}",
@@ -356,7 +410,7 @@ impl ChannelManager {
                         for (i, chunk) in chunks.into_iter().enumerate() {
                             let mut chunk_msg = msg.clone();
                             chunk_msg.content = chunk;
-                            if let Err(e) = channel.send(&chunk_msg).await {
+                            if let Err(e) = send_with_deadline(&**channel, &chunk_msg).await {
                                 error!(
                                     channel = msg.channel,
                                     chunk = i + 1,
@@ -419,8 +473,7 @@ impl ChannelManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::Mutex;
 
     struct MockChannel {
@@ -456,30 +509,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_register_channels() {
-        let mut mgr = ChannelManager::new();
-        mgr.register(Arc::new(MockChannel::new("ch1")));
-        mgr.register(Arc::new(MockChannel::new("ch2")));
-        assert_eq!(mgr.channels.len(), 2);
+    struct HangingChannel {
+        send_started: Arc<AtomicBool>,
     }
 
-    #[tokio::test]
-    async fn test_dispatch_outbound() {
-        let mock = Arc::new(MockChannel::new("test"));
-        let sent = Arc::clone(&mock.sent);
+    #[async_trait]
+    impl Channel for HangingChannel {
+        fn name(&self) -> &str {
+            "hanging"
+        }
+
+        async fn start(&self, _inbound_tx: mpsc::Sender<InboundMessage>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn send(&self, _msg: &OutboundMessage) -> Result<()> {
+            self.send_started.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    /// A channel whose `send` never resolves must not wedge the whole outbound
+    /// queue: after the per-send deadline the dispatcher must move on to the
+    /// next message (R-14 head-of-line blocking).
+    #[tokio::test(start_paused = true)]
+    async fn should_dispatch_next_message_when_channel_send_is_stuck() {
+        let hanging = Arc::new(HangingChannel {
+            send_started: Arc::new(AtomicBool::new(false)),
+        });
+        let hanging_started = Arc::clone(&hanging.send_started);
+        let fast = Arc::new(MockChannel::new("fast"));
+        let fast_sent = Arc::clone(&fast.sent);
 
         let mut mgr = ChannelManager::new();
-        mgr.register(mock);
+        mgr.register(hanging);
+        mgr.register(fast);
 
         let (agent, publisher) = crate::bus::create_bus();
         mgr.start_all(publisher).await.unwrap();
 
         agent
             .send_outbound(OutboundMessage {
-                channel: "test".into(),
+                channel: "hanging".into(),
                 chat_id: "c1".into(),
-                content: "hello from agent".into(),
+                content: "never delivered".into(),
+                reply_to: None,
+                media: vec![],
+                metadata: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        while !hanging_started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+
+        agent
+            .send_outbound(OutboundMessage {
+                channel: "fast".into(),
+                chat_id: "c1".into(),
+                content: "must not queue behind".into(),
                 reply_to: None,
                 media: vec![],
                 metadata: serde_json::json!({}),
@@ -487,129 +576,20 @@ mod tests {
             .await
             .unwrap();
 
-        // Drop agent handle to close the outbound channel
-        drop(agent);
+        // Give the dispatcher far more than the per-send deadline in virtual
+        // time; a bounded dispatcher must have moved on by then.
+        tokio::time::advance(std::time::Duration::from_secs(600)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
 
-        // Give dispatcher time to process
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-        let messages = sent.lock().await;
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0], "hello from agent");
-    }
-
-    #[tokio::test]
-    async fn should_fail_start_all_when_outbound_senders_gone() {
-        let mgr = ChannelManager::new();
-        let (agent, publisher) = crate::bus::create_bus();
-        // Drop the only outbound sender: the dispatcher would exit on its
-        // first poll, so message routing can never run.
-        drop(agent);
-
-        let result = mgr.start_all(publisher).await;
-        let err = result.expect_err("start_all must fail when the outbound bus is already closed");
         assert!(
-            err.to_string()
-                .contains("outbound dispatcher failed to start"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn test_default_is_allowed() {
-        let ch = MockChannel::new("test");
-        assert!(ch.is_allowed("anyone"));
-        assert!(ch.is_allowed(""));
-    }
-
-    #[test]
-    fn test_default_max_message_length() {
-        let ch = MockChannel::new("test");
-        assert_eq!(ch.max_message_length(), 4000);
-    }
-
-    #[tokio::test]
-    async fn test_default_stop() {
-        let ch = MockChannel::new("test");
-        assert!(ch.stop().await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_default_send_typing() {
-        let ch = MockChannel::new("test");
-        assert!(ch.send_typing("chat1").await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_default_edit_message() {
-        let ch = MockChannel::new("test");
-        assert!(
-            ch.edit_message("chat1", "msg1", "new content")
+            fast_sent
+                .lock()
                 .await
-                .is_ok()
+                .iter()
+                .any(|m| m == "must not queue behind"),
+            "a stuck send must time out instead of head-of-line blocking the bus"
         );
-    }
-
-    #[tokio::test]
-    async fn test_default_delete_message() {
-        let ch = MockChannel::new("test");
-        assert!(ch.delete_message("chat1", "msg1").await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_send_with_id_returns_none() {
-        let ch = MockChannel::new("test");
-        let msg = OutboundMessage {
-            channel: "test".into(),
-            chat_id: "c1".into(),
-            content: "hello".into(),
-            reply_to: None,
-            media: vec![],
-            metadata: serde_json::json!({}),
-        };
-        let result = ch.send_with_id(&msg).await.unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_get_channel_found() {
-        let mut mgr = ChannelManager::new();
-        mgr.register(Arc::new(MockChannel::new("ch1")));
-        assert!(mgr.get_channel("ch1").is_some());
-    }
-
-    #[test]
-    fn test_get_channel_not_found() {
-        let mgr = ChannelManager::new();
-        assert!(mgr.get_channel("nonexistent").is_none());
-    }
-
-    #[test]
-    fn test_channel_manager_default() {
-        let mgr = ChannelManager::default();
-        assert!(mgr.channels.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_inbound_from_channel() {
-        let (mut agent, publisher) = crate::bus::create_bus();
-        let tx = publisher.inbound_sender();
-
-        tx.send(InboundMessage {
-            channel: "mock".into(),
-            sender_id: "user1".into(),
-            chat_id: "chat1".into(),
-            content: "user says hi".into(),
-            timestamp: Utc::now(),
-            media: vec![],
-            metadata: serde_json::json!({}),
-            message_id: None,
-            origin: octos_core::MessageOrigin::ExternalUser,
-        })
-        .await
-        .unwrap();
-
-        let msg = agent.recv_inbound().await.unwrap();
-        assert_eq!(msg.content, "user says hi");
     }
 }

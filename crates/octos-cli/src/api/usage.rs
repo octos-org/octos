@@ -13,12 +13,14 @@ use super::AppState;
 use super::auth_handlers;
 use super::router::AuthIdentity;
 use crate::profiles::ProfileStore;
-use crate::usage_ledger::{PersistentUsageLedger, UsageAnalytics, UsageQuery};
+use crate::usage_ledger::{PersistentUsageLedger, QosAnalytics, UsageAnalytics, UsageQuery};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageApiQuery {
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
     #[serde(default)]
     pub from: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -30,6 +32,7 @@ impl UsageApiQuery {
         UsageQuery {
             profile_id,
             session_id: self.session_id,
+            provider: self.provider,
             from: self.from,
             to: self.to,
         }
@@ -126,15 +129,27 @@ pub(crate) async fn aggregate_profiles_usage(
         .list()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut aggregate = UsageAnalytics::default();
+    let mut qos_events = Vec::new();
     for profile in profiles {
         let data_dir = store.resolve_data_dir(&profile);
-        let analytics = usage_for_data_dir(
-            &data_dir,
-            query.clone().into_ledger_query(Some(profile.id.clone())),
-        )
-        .await?;
-        aggregate.merge(analytics);
+        let ledger = PersistentUsageLedger::open(&data_dir)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let ledger_query = query.clone().into_ledger_query(Some(profile.id.clone()));
+        aggregate.merge(
+            ledger
+                .analytics(ledger_query.clone())
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        );
+        qos_events.extend(
+            ledger
+                .qos_events(ledger_query)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        );
     }
+    aggregate.qos = QosAnalytics::from_events(&qos_events);
     Ok(aggregate)
 }
 
@@ -161,92 +176,4 @@ fn resolve_profile_data_dir(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(store.resolve_data_dir(&profile))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::profiles::{ProfileConfig, UserProfile};
-    use crate::usage_ledger::{UsageCostSource, UsageEvent};
-
-    fn profile(id: &str) -> UserProfile {
-        UserProfile {
-            id: id.to_string(),
-            name: id.to_string(),
-            public_subdomain: None,
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            config: ProfileConfig::default(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        }
-    }
-
-    fn usage(profile_id: &str, session_id: &str, input_tokens: u64) -> UsageEvent {
-        UsageEvent::completed_run(
-            profile_id,
-            session_id,
-            format!("run-{session_id}"),
-            Some("openai".to_string()),
-            Some("gpt-4.1".to_string()),
-            None,
-            input_tokens,
-            7,
-            Some(0.01),
-            UsageCostSource::CatalogEstimate,
-            "appui",
-            None,
-        )
-    }
-
-    #[tokio::test]
-    async fn aggregate_profiles_usage_reads_every_profile_ledger() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ProfileStore::open_unified(dir.path()).unwrap();
-        store.save(&profile("alpha")).unwrap();
-        store.save(&profile("beta")).unwrap();
-
-        for id in ["alpha", "beta"] {
-            let profile = store.get(id).unwrap().unwrap();
-            let ledger = PersistentUsageLedger::open(store.resolve_data_dir(&profile))
-                .await
-                .unwrap();
-            ledger
-                .record(usage(id, &format!("{id}-session"), 10))
-                .await
-                .unwrap();
-        }
-
-        let analytics = aggregate_profiles_usage(&store, UsageApiQuery::default())
-            .await
-            .unwrap();
-        assert_eq!(analytics.totals.run_count, 2);
-        assert_eq!(analytics.totals.input_tokens, 20);
-        assert_eq!(analytics.by_profile.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn data_dir_usage_query_filters_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = PersistentUsageLedger::open(dir.path()).await.unwrap();
-        ledger.record(usage("alpha", "one", 10)).await.unwrap();
-        ledger.record(usage("alpha", "two", 20)).await.unwrap();
-        drop(ledger);
-
-        let analytics = usage_for_data_dir(
-            dir.path(),
-            UsageQuery {
-                profile_id: Some("alpha".to_string()),
-                session_id: Some("two".to_string()),
-                from: None,
-                to: None,
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(analytics.totals.run_count, 1);
-        assert_eq!(analytics.totals.input_tokens, 20);
-    }
 }

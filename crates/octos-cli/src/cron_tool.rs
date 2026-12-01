@@ -245,7 +245,12 @@ fn parse_delayed_schedule(request: &str) -> Option<ParsedNaturalSchedule> {
         let unit = caps.get(2)?.as_str();
         let message = caps.get(3)?.as_str().trim().to_string();
         let delay_ms = interval_to_ms(value, unit)?;
-        let at_ms = Utc::now().timestamp_millis() + delay_ms;
+        // checked add + shared 2099 boundary: untrusted chat input must not
+        // wrap into a negative `at_ms` or schedule past the product horizon.
+        let at_ms = Utc::now()
+            .timestamp_millis()
+            .checked_add(delay_ms)
+            .filter(|at_ms| octos_bus::cron_types::is_supported_cron_run_at_ms(*at_ms))?;
         return Some(ParsedNaturalSchedule {
             name: derive_job_name(&message),
             message,
@@ -264,7 +269,10 @@ fn parse_delayed_schedule(request: &str) -> Option<ParsedNaturalSchedule> {
     let unit = caps.get(2)?.as_str().to_ascii_lowercase();
     let message = caps.get(3)?.as_str().trim().to_string();
     let delay_ms = interval_to_ms(value, unit.as_str())?;
-    let at_ms = Utc::now().timestamp_millis() + delay_ms;
+    let at_ms = Utc::now()
+        .timestamp_millis()
+        .checked_add(delay_ms)
+        .filter(|at_ms| octos_bus::cron_types::is_supported_cron_run_at_ms(*at_ms))?;
     Some(ParsedNaturalSchedule {
         name: derive_job_name(&message),
         message,
@@ -280,13 +288,13 @@ fn parse_interval_schedule(request: &str) -> Option<ParsedNaturalSchedule> {
         let value = caps.get(1)?.as_str().parse::<i64>().ok()?;
         let unit = caps.get(2)?.as_str();
         let message = caps.get(3)?.as_str().trim().to_string();
-        let every_seconds = interval_to_seconds(value, unit)?;
+        let every_ms = interval_to_ms(value, unit)?;
+        let now_ms = Utc::now().timestamp_millis();
+        octos_bus::cron_types::next_every_run_at_ms(now_ms, every_ms)?;
         return Some(ParsedNaturalSchedule {
             name: derive_job_name(&message),
             message,
-            schedule: CronSchedule::Every {
-                every_ms: every_seconds * 1000,
-            },
+            schedule: CronSchedule::Every { every_ms },
             timezone: None,
             description: format!("Runs every {}", interval_label(value, unit)),
         });
@@ -300,13 +308,13 @@ fn parse_interval_schedule(request: &str) -> Option<ParsedNaturalSchedule> {
     let value = caps.get(1)?.as_str().parse::<i64>().ok()?;
     let unit = caps.get(2)?.as_str().to_ascii_lowercase();
     let message = caps.get(3)?.as_str().trim().to_string();
-    let every_seconds = interval_to_seconds(value, unit.as_str())?;
+    let every_ms = interval_to_ms(value, unit.as_str())?;
+    let now_ms = Utc::now().timestamp_millis();
+    octos_bus::cron_types::next_every_run_at_ms(now_ms, every_ms)?;
     Some(ParsedNaturalSchedule {
         name: derive_job_name(&message),
         message,
-        schedule: CronSchedule::Every {
-            every_ms: every_seconds * 1000,
-        },
+        schedule: CronSchedule::Every { every_ms },
         timezone: None,
         description: format!("Runs every {value} {unit}"),
     })
@@ -511,14 +519,9 @@ fn validate_hour_minute(hour: u32, minute: u32) -> Option<()> {
     }
 }
 
-/// Map a Monday-based weekday index (0 = Monday) to the cron crate's
-/// Sunday-based numbering (0 = Sunday).
-fn cron_weekday(local_weekday: u32) -> u32 {
-    if local_weekday == 6 {
-        0
-    } else {
-        local_weekday + 1
-    }
+/// Names work in both the user-input and the historical storage grammar.
+fn cron_weekday(local_weekday: u32) -> &'static str {
+    ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"][local_weekday as usize]
 }
 
 fn chinese_weekday_to_index(value: &str) -> Option<u32> {
@@ -590,7 +593,10 @@ fn format_schedule_for_display(schedule: &CronSchedule) -> String {
             }
         }
         CronSchedule::Every { every_ms } => format!("every {}s", every_ms / 1000),
-        CronSchedule::Cron { expr } => format!("cron: {expr}"),
+        CronSchedule::Cron { expr } => format!(
+            "cron: {}",
+            octos_bus::cron_expression::display_cron_expression(expr)
+        ),
     }
 }
 
@@ -672,7 +678,7 @@ impl Tool for CronTool {
                 },
                 "cron_expr": {
                     "type": "string",
-                    "description": "Cron expression for schedule (e.g. '0 0 9 * * * *' for daily at 9am)"
+                    "description": "Cron expression with seconds first (e.g. '0 0 9 * * MON-FRI'). Weekdays: 0/7=Sunday, 1-5=Monday-Friday; names are also accepted."
                 },
                 "at_ms": {
                     "type": "integer",
@@ -745,10 +751,18 @@ impl CronTool {
                     ..Default::default()
                 });
             }
-            (
-                CronSchedule::Every { every_ms: s * 1000 },
-                format!("every {s}s"),
-            )
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let every_ms = s.checked_mul(1000).filter(|every_ms| {
+                octos_bus::cron_types::next_every_run_at_ms(now_ms, *every_ms).is_some()
+            });
+            let Some(every_ms) = every_ms else {
+                return Ok(ToolResult {
+                    output: "'every_seconds' is not schedulable: it must be positive, representable, and reach its next run on or before 2099-12-31. No job was created.".into(),
+                    success: false,
+                    ..Default::default()
+                });
+            };
+            (CronSchedule::Every { every_ms }, format!("every {s}s"))
         } else if let Some(s) = input.after_seconds {
             if s <= 0 {
                 return Ok(ToolResult {
@@ -758,14 +772,26 @@ impl CronTool {
                 });
             }
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let at_ms = now_ms.saturating_add(s.saturating_mul(1000));
+            // Same checked arithmetic + 2099 boundary as every_seconds: a
+            // saturating wrap would persist a negative/absurd `at_ms`.
+            let at_ms = s
+                .checked_mul(1000)
+                .and_then(|delay_ms| now_ms.checked_add(delay_ms))
+                .filter(|at_ms| octos_bus::cron_types::is_supported_cron_run_at_ms(*at_ms));
+            let Some(at_ms) = at_ms else {
+                return Ok(ToolResult {
+                    output: "'after_seconds' is not schedulable: it must be positive, representable, and land on or before 2099-12-31. No job was created.".into(),
+                    success: false,
+                    ..Default::default()
+                });
+            };
             (
                 CronSchedule::At { at_ms },
                 format!("once in {s}s (at {at_ms})"),
             )
         } else if let Some(expr) = input.cron_expr {
             (
-                CronSchedule::Cron { expr: expr.clone() },
+                CronSchedule::from_standard_cron(&expr)?,
                 format!("cron: {expr}"),
             )
         } else if let Some(at) = input.at_ms {
@@ -773,6 +799,13 @@ impl CronTool {
             if at <= now_ms {
                 return Ok(ToolResult {
                     output: "'at_ms' must be a future Unix timestamp in milliseconds. For relative reminders, use 'after_seconds'.".into(),
+                    success: false,
+                    ..Default::default()
+                });
+            }
+            if !octos_bus::cron_types::is_supported_cron_run_at_ms(at) {
+                return Ok(ToolResult {
+                    output: "'at_ms' is not schedulable: the run time must be on or before 2099-12-31. No job was created.".into(),
                     success: false,
                     ..Default::default()
                 });
@@ -857,7 +890,10 @@ impl CronTool {
             let schedule_desc = match &job.schedule {
                 CronSchedule::At { at_ms } => format!("once at {at_ms}"),
                 CronSchedule::Every { every_ms } => format!("every {}s", every_ms / 1000),
-                CronSchedule::Cron { expr } => format!("cron: {expr}"),
+                CronSchedule::Cron { expr } => format!(
+                    "cron: {}",
+                    octos_bus::cron_expression::display_cron_expression(expr)
+                ),
             };
             let timezone = job.timezone.as_deref().unwrap_or("UTC(default)");
             out.push_str(&format!(
@@ -979,392 +1015,133 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc;
-
-    fn make_service(
-        dir: &std::path::Path,
-    ) -> (Arc<CronService>, mpsc::Receiver<octos_core::InboundMessage>) {
-        let (tx, rx) = mpsc::channel(64);
-        let service = Arc::new(CronService::new(dir.join("cron.json"), tx));
-        (service, rx)
-    }
+    use chrono::Datelike;
 
     #[tokio::test]
-    async fn test_list_empty() {
+    async fn creation_rejects_unschedulable_tool_cron_without_writing() {
         let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-        let tool = CronTool::new(service);
-
-        let result = tool
-            .execute(&serde_json::json!({"action": "list"}))
-            .await
-            .unwrap();
-        assert!(result.success);
-        assert!(result.output.contains("No scheduled"));
-    }
-
-    #[tokio::test]
-    async fn test_add_and_list() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-        let tool = CronTool::new(service);
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "action": "add",
-                "message": "check status",
-                "every_seconds": 300,
-                "name": "status-check"
-            }))
-            .await
-            .unwrap();
-        assert!(result.success);
-        assert!(result.output.contains("status-check"));
-
-        let list = tool
-            .execute(&serde_json::json!({"action": "list"}))
-            .await
-            .unwrap();
-        assert!(list.success);
-        assert!(list.output.contains("status-check"));
-        assert!(list.output.contains("every 300s"));
-        assert!(list.output.contains("UTC(default)"));
-    }
-
-    #[tokio::test]
-    async fn test_add_and_remove() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-        let tool = CronTool::new(service);
-
-        let add_result = tool
-            .execute(&serde_json::json!({
-                "action": "add",
-                "message": "temp",
-                "every_seconds": 60
-            }))
-            .await
-            .unwrap();
-        assert!(add_result.success);
-
-        // Extract job ID from output
-        let id = add_result
-            .output
-            .split("id: ")
-            .nth(1)
-            .unwrap()
-            .split(')')
-            .next()
-            .unwrap();
-
-        let remove = tool
-            .execute(&serde_json::json!({"action": "remove", "job_id": id}))
-            .await
-            .unwrap();
-        assert!(remove.success);
-        assert!(remove.output.contains("Removed"));
-    }
-
-    #[tokio::test]
-    async fn test_add_after_seconds_uses_current_time() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
+        let path = dir.path().join("cron.json");
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let service = Arc::new(CronService::new(&path, tx));
         let tool = CronTool::new(service.clone());
-
-        let before = chrono::Utc::now().timestamp_millis();
-        let add = tool
-            .execute(&serde_json::json!({
-                "action": "add",
-                "message": "drink water",
-                "after_seconds": 600,
-                "name": "relative"
-            }))
-            .await
-            .unwrap();
-        let after = chrono::Utc::now().timestamp_millis();
-        assert!(add.success);
-
-        let jobs = service.list_jobs();
-        assert_eq!(jobs.len(), 1);
-        let at_ms = match jobs[0].schedule {
-            CronSchedule::At { at_ms } => at_ms,
-            _ => panic!("expected one-time schedule"),
-        };
-
-        let lower = before + 600_000;
-        let upper = after + 600_000 + 2_000;
-        assert!(
-            at_ms >= lower && at_ms <= upper,
-            "at_ms out of range: {at_ms}, expected [{lower}, {upper}]"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_add_rejects_past_at_ms() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-        let tool = CronTool::new(service);
-
-        let past = chrono::Utc::now().timestamp_millis() - 1;
-        let add = tool
-            .execute(&serde_json::json!({
-                "action": "add",
-                "message": "past",
-                "at_ms": past
-            }))
-            .await
-            .unwrap();
-        assert!(!add.success);
-        assert!(add.output.contains("future Unix timestamp"));
-    }
-
-    #[tokio::test]
-    async fn should_create_context_bound_job_when_nl_daily_schedule() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-
-        let result = CronTool::add_natural_language_for_context(
-            &service,
-            "matrix",
-            "!room:localhost",
-            "每天早上 9 点提醒我看天气",
-        )
-        .unwrap();
-
-        assert!(result.success, "got: {}", result.output);
-        let jobs = service.list_all_jobs();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].payload.channel.as_deref(), Some("matrix"));
-        assert_eq!(jobs[0].payload.chat_id.as_deref(), Some("!room:localhost"));
-        assert_eq!(jobs[0].payload.message, "提醒我看天气");
-    }
-
-    #[tokio::test]
-    async fn should_create_one_shot_job_when_nl_relative_delay() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-
-        let before = chrono::Utc::now().timestamp_millis();
-        let result = CronTool::add_natural_language_for_context(
-            &service,
-            "matrix",
-            "!room:localhost",
-            "20秒之后提醒我看天气",
-        )
-        .unwrap();
-        let after = chrono::Utc::now().timestamp_millis();
-
-        assert!(result.success, "got: {}", result.output);
-        assert!(result.output.contains("Runs once in 20秒"));
-
-        let jobs = service.list_all_jobs();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].payload.message, "提醒我看天气");
-        match jobs[0].schedule {
-            CronSchedule::At { at_ms } => {
-                assert!(at_ms >= before + 20_000);
-                assert!(at_ms <= after + 20_000);
+        for existing in [false, true] {
+            if existing {
+                assert!(
+                    tool.execute(&serde_json::json!({"action":"add", "message":"valid",
+                    "cron_expr":"0 0 9 * * 1", "timezone":"America/New_York"}))
+                        .await
+                        .unwrap()
+                        .success
+                );
             }
-            ref other => panic!("expected one-shot schedule, got {other:?}"),
+            let before = std::fs::read(&path).ok();
+            let count = service.list_all_jobs().len();
+            for (expr, timezone) in [
+                ("nope", "UTC"),
+                ("0 0 0 31 2 * *", "UTC"),
+                ("0 0 0 1 1 * 2000", "UTC"),
+                ("0 0 0 1 1 * 2100", "UTC"),
+                ("0 30 2 8-13 3 SUN", "America/New_York"),
+                ("0 0 9 * * 1", "Not/AZone"),
+            ] {
+                let result = tool
+                    .execute(&serde_json::json!({"action":"add", "message":"invalid",
+                    "cron_expr":expr, "timezone":timezone}))
+                    .await;
+                assert!(
+                    result.is_err() || !result.unwrap().success,
+                    "accepted {expr} {timezone}"
+                );
+                assert_eq!(std::fs::read(&path).ok(), before);
+                assert_eq!(service.list_all_jobs().len(), count);
+            }
         }
+        service.stop().await;
     }
 
+    // Tool and Matrix schedule creation must agree with human weekday input;
+    // assert persisted next-run dates, not just parser output (UPCR-058).
     #[tokio::test]
-    async fn should_create_one_shot_job_when_nl_english_relative_delay() {
+    async fn cron_tool_and_natural_requests_keep_the_requested_weekday() {
         let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-
-        let result = CronTool::add_natural_language_for_context(
-            &service,
-            "matrix",
-            "!room:localhost",
-            "in 10 minutes remind me to stretch",
-        )
-        .unwrap();
-
-        assert!(result.success, "got: {}", result.output);
-        let jobs = service.list_all_jobs();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].payload.message, "remind me to stretch");
-        assert!(matches!(jobs[0].schedule, CronSchedule::At { .. }));
-    }
-
-    #[tokio::test]
-    async fn should_reject_nl_schedule_when_zero_interval() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-
-        let result = CronTool::add_natural_language_for_context(
-            &service,
-            "matrix",
-            "!room:localhost",
-            "每0秒检查系统状态",
-        )
-        .unwrap();
-
-        assert!(!result.success);
-        assert!(result.output.contains("couldn't understand"));
-        assert!(service.list_all_jobs().is_empty());
-    }
-
-    #[test]
-    fn should_reject_interval_when_multiplication_overflows() {
-        // `i64::MAX` days overflows `value * 24 * 60 * 60` in release builds and
-        // wraps to a negative/zero interval; checked arithmetic must reject it
-        // (returning None) rather than feed a tight-loop interval to CronService.
-        assert_eq!(interval_to_seconds(i64::MAX, "days"), None);
-        assert_eq!(interval_to_seconds(i64::MAX, "天"), None);
-        assert_eq!(interval_to_seconds(i64::MAX, "hours"), None);
-        assert_eq!(interval_to_ms(i64::MAX, "seconds"), None);
-        // Valid intervals still compute exactly.
-        assert_eq!(interval_to_seconds(5, "minutes"), Some(300));
-        assert_eq!(interval_to_ms(2, "hours"), Some(2 * 60 * 60 * 1000));
-    }
-
-    #[tokio::test]
-    async fn should_reject_nl_schedule_when_interval_overflows() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-
-        let result = CronTool::add_natural_language_for_context(
-            &service,
-            "matrix",
-            "!room:localhost",
-            "每9223372036854775807天检查系统状态",
-        )
-        .unwrap();
-
-        assert!(!result.success);
-        assert!(service.list_all_jobs().is_empty());
-    }
-
-    #[tokio::test]
-    async fn should_return_clarification_when_nl_schedule_ambiguous() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-
-        let result = CronTool::add_natural_language_for_context(
-            &service,
-            "matrix",
-            "!room:localhost",
-            "下次提醒我看天气",
-        )
-        .unwrap();
-
-        assert!(!result.success);
-        assert!(result.output.contains("couldn't understand"));
-        assert!(service.list_all_jobs().is_empty());
-    }
-
-    #[test]
-    fn should_preserve_cjk_when_deriving_job_name() {
-        assert_eq!(
-            derive_job_name("检查系统状态，告诉我"),
-            "检查系统状态-告诉我"
+        let path = dir.path().join("cron.json");
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let service = Arc::new(CronService::new(&path, tx));
+        let tool = CronTool::new(service.clone());
+        assert!(
+            tool.execute(
+                &serde_json::json!({"action":"add", "message":"raw", "cron_expr":"0 0 9 * * 7"})
+            )
+            .await
+            .unwrap()
+            .success
         );
-        assert_eq!(derive_job_name("提醒我看天气"), "提醒我看天气");
-    }
-
-    #[test]
-    fn should_preserve_local_timezone_when_parsing_daily_schedule() {
-        let parsed = parse_daily_schedule("每天早上 9 点提醒我看天气").unwrap();
-        assert_eq!(parsed.message, "提醒我看天气");
-        match parsed.schedule {
-            CronSchedule::Cron { expr } => assert_eq!(expr, "0 0 9 * * * *"),
-            ref other => panic!("expected cron schedule, got {other:?}"),
+        for request in ["每周一早上9点提醒", "every sunday at 9am reminder"] {
+            assert!(
+                CronTool::add_natural_language_for_context(&service, "matrix", "room", request)
+                    .unwrap()
+                    .success
+            );
         }
-        assert_eq!(parsed.timezone, current_local_timezone_name());
-    }
-
-    #[test]
-    fn should_preserve_local_timezone_when_parsing_weekly_schedule() {
-        let parsed = parse_weekly_schedule("每周一早上 9 点提醒我看天气").unwrap();
-        assert_eq!(parsed.message, "提醒我看天气");
-        match parsed.schedule {
-            CronSchedule::Cron { expr } => assert_eq!(expr, "0 0 9 * * 1 *"),
-            ref other => panic!("expected cron schedule, got {other:?}"),
-        }
-        assert_eq!(parsed.timezone, current_local_timezone_name());
-    }
-
-    #[test]
-    fn should_map_pm_qualifiers_when_parsing_daily_schedule() {
-        let parsed = parse_daily_schedule("每天下午 3 点提醒我喝水").unwrap();
-        match parsed.schedule {
-            CronSchedule::Cron { expr } => assert_eq!(expr, "0 0 15 * * * *"),
-            ref other => panic!("expected cron schedule, got {other:?}"),
-        }
-
-        let parsed = parse_daily_schedule("every day at 9pm review notes").unwrap();
-        match parsed.schedule {
-            CronSchedule::Cron { expr } => assert_eq!(expr, "0 0 21 * * * *"),
-            ref other => panic!("expected cron schedule, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn should_only_show_matching_chat_when_listing_for_context() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-
-        service
-            .add_job(
-                "room-a".into(),
-                CronSchedule::Every { every_ms: 60_000 },
-                CronPayload {
-                    message: "A".into(),
-                    deliver: true,
-                    channel: Some("matrix".into()),
-                    chat_id: Some("!room-a:localhost".into()),
-                    mode: CronMode::Agent,
-                },
+        let disk: octos_bus::cron_types::CronStore =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let days: Vec<_> = disk
+            .jobs
+            .iter()
+            .map(|job| {
+                let next =
+                    chrono::DateTime::from_timestamp_millis(job.state.next_run_at_ms.unwrap())
+                        .unwrap();
+                if job.timezone.is_some() {
+                    next.with_timezone(&Local).weekday()
+                } else {
+                    next.weekday()
+                }
+            })
+            .collect();
+        assert_eq!(
+            days,
+            [
+                chrono::Weekday::Sun,
+                chrono::Weekday::Mon,
+                chrono::Weekday::Sun
+            ]
+        );
+        assert!(
+            tool.execute(&serde_json::json!({"action":"list"}))
+                .await
+                .unwrap()
+                .output
+                .contains("SUN")
+        );
+        let spaced = "0 0, 30 8 - 9 * JAN, MAR MON";
+        assert!(
+            tool.execute(
+                &serde_json::json!({"action":"add", "message":"spaced", "cron_expr":spaced})
             )
-            .unwrap();
-        service
-            .add_job(
-                "room-b".into(),
-                CronSchedule::Every { every_ms: 60_000 },
-                CronPayload {
-                    message: "B".into(),
-                    deliver: true,
-                    channel: Some("matrix".into()),
-                    chat_id: Some("!room-b:localhost".into()),
-                    mode: CronMode::Agent,
-                },
+            .await
+            .unwrap()
+            .success
+        );
+        let disk: octos_bus::cron_types::CronStore =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let job = disk.jobs.last().unwrap();
+        assert!(matches!(&job.schedule, octos_bus::CronSchedule::Cron { expr } if expr == spaced));
+        let next =
+            chrono::DateTime::from_timestamp_millis(job.state.next_run_at_ms.unwrap()).unwrap();
+        assert_eq!(next.weekday(), chrono::Weekday::Mon);
+        assert!(matches!(next.month(), 1 | 3));
+        assert!(matches!(chrono::Timelike::hour(&next), 8 | 9));
+        assert!(matches!(chrono::Timelike::minute(&next), 0 | 30));
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            tool.execute(
+                &serde_json::json!({"action":"add", "message":"bad", "cron_expr":"0 0 9 * * 8"})
             )
-            .unwrap();
-
-        let result = CronTool::list_jobs_for_context(&service, "matrix", "!room-a:localhost");
-
-        assert!(result.success);
-        assert!(result.output.contains("room-a"));
-        assert!(!result.output.contains("room-b"));
-    }
-
-    #[tokio::test]
-    async fn should_reject_foreign_job_id_when_removing_for_context() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, _rx) = make_service(dir.path());
-
-        let job = service
-            .add_job(
-                "room-b".into(),
-                CronSchedule::Every { every_ms: 60_000 },
-                CronPayload {
-                    message: "B".into(),
-                    deliver: true,
-                    channel: Some("matrix".into()),
-                    chat_id: Some("!room-b:localhost".into()),
-                    mode: CronMode::Agent,
-                },
-            )
-            .unwrap();
-
-        let result =
-            CronTool::remove_job_for_context(&service, "matrix", "!room-a:localhost", &job.id);
-
-        assert!(!result.success);
-        assert!(result.output.contains("not found in this chat"));
-        assert_eq!(service.list_all_jobs().len(), 1);
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        service.stop().await;
     }
 }

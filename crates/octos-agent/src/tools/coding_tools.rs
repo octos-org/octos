@@ -38,6 +38,12 @@ const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_EXEC_YIELD_MS: u64 = 1_000;
 const MAX_CAPTURE_BYTES: usize = 50_000;
 
+pub(crate) fn exec_timeout_secs(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
+        .clamp(1, MAX_EXEC_TIMEOUT_SECS)
+}
+
 static EXEC_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 static EXEC_SESSIONS: std::sync::OnceLock<Arc<Mutex<HashMap<String, ExecSession>>>> =
     std::sync::OnceLock::new();
@@ -428,10 +434,7 @@ impl ExecCommandTool {
         cwd: PathBuf,
         input: ExecCommandInput,
     ) -> Result<ToolResult> {
-        let timeout_secs = input
-            .timeout_secs
-            .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
-            .clamp(1, MAX_EXEC_TIMEOUT_SECS);
+        let timeout_secs = exec_timeout_secs(input.timeout_secs);
         // #28d — deny knob on the CODING bash path: same heuristic judge
         // and escape hatch as ShellTool (single shared implementation in
         // `super::shell`), loaded at construction. A refusal happens BEFORE
@@ -486,6 +489,7 @@ impl ExecCommandTool {
         #[cfg(unix)]
         cmd.process_group(0);
         sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
+        super::shell::apply_continuation_owner_env(&mut cmd, &ToolContext::zero());
         let capture = CommandOutput::new(&self.base_dir)?;
         let child = match cmd.spawn() {
             Ok(child) => child,
@@ -616,12 +620,10 @@ impl ExecCommandTool {
         let output = CommandOutput::new(&self.base_dir)?;
         let exit_code = Arc::new(Mutex::new(None));
         let status = exit_code.clone();
-        let seconds = input
-            .timeout_secs
-            .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
-            .clamp(1, MAX_EXEC_TIMEOUT_SECS);
+        let seconds = exec_timeout_secs(input.timeout_secs);
         let mut cmd = self.sandbox.wrap_command(&command, &cwd);
         sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
+        super::shell::apply_continuation_owner_env(&mut cmd, &ToolContext::zero());
         let (stdin, pid) = if input.tty.unwrap_or(false) {
             let terminal = super::terminal::launch(&cmd, output.clone(), seconds)?;
             let pid = terminal.pid;
@@ -1248,12 +1250,15 @@ fn spawned_task_id(result: &ToolResult) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-async fn spawn_agent_without_delegate(args: &Value, ctx: &ToolContext) -> Result<ToolResult> {
-    if let Some(supervisor) = ctx.task_supervisor.as_ref() {
+async fn spawn_agent_without_delegate(
+    args: &Value,
+    ctx: Option<&ToolContext>,
+) -> Result<ToolResult> {
+    if let Some(supervisor) = ctx.and_then(|c| c.task_supervisor.as_ref()) {
         let task_id = supervisor.register_with_input(
             "spawn_agent",
             &format!("codex-spawn-{}", next_exec_session_id()),
-            ctx.parent_session_key.as_deref(),
+            ctx.and_then(|c| c.parent_session_key.as_deref()),
             Some(args.clone()),
         );
         supervisor.mark_failed(
@@ -1353,10 +1358,17 @@ impl Tool for SpawnAgentTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        self.execute_with_context(&ToolContext::zero(), args).await
+        let ambient = TOOL_CTX.try_with(Clone::clone).ok();
+        self.spawn(ambient.as_ref(), args).await
     }
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
+        self.spawn(Some(ctx), args).await
+    }
+}
+
+impl SpawnAgentTool {
+    async fn spawn(&self, ctx: Option<&ToolContext>, args: &Value) -> Result<ToolResult> {
         // Issue #971 (M14-C): resolve the optional `role` argument
         // against the typed `RoleTemplate` registry BEFORE we forward to
         // the native spawn delegate. Unknown values fail at the boundary
@@ -1434,17 +1446,17 @@ impl Tool for SpawnAgentTool {
             return spawn_agent_without_delegate(args, ctx).await;
         };
         let spawn_args = normalize_spawn_agent_args_with_role(args, role_template);
-        let result = delegate.execute_with_context(ctx, &spawn_args).await?;
+        let result = match ctx {
+            Some(ctx) => delegate.execute_with_context(ctx, &spawn_args).await?,
+            None => delegate.execute(&spawn_args).await?,
+        };
         if !result.success {
             return Ok(result);
         }
         // Correlate this invocation by its returned native handle. Snapshot
         // differences/newest-task heuristics can select a concurrent sibling.
-        let task = spawned_task_id(&result).and_then(|id| {
-            ctx.task_supervisor
-                .as_ref()
-                .and_then(|supervisor| supervisor.get_task(id))
-        });
+        let supervisor = ctx.and_then(|c| c.task_supervisor.as_ref());
+        let task = spawned_task_id(&result).and_then(|id| supervisor?.get_task(id));
         // The external agent_mcp backend completes its dispatch inline even
         // when the caller omitted mode; it has no native supervised handle.
         let completes_inline = spawn_args.get("mode").and_then(Value::as_str) == Some("sync")
@@ -1493,11 +1505,9 @@ impl Tool for SpawnAgentTool {
         // registry to learn the effective policy — defeating the
         // M14-C acceptance "role/tool/sandbox/model policy resolved
         // by the server runtime".
-        if let (Some(template), Some(task_id), Some(supervisor)) = (
-            role_template,
-            resolved_task_id.as_deref(),
-            ctx.task_supervisor.as_ref(),
-        ) {
+        if let (Some(template), Some(task_id), Some(supervisor)) =
+            (role_template, resolved_task_id.as_deref(), supervisor)
+        {
             // Issue #971 codex iter-4 P2 + iter-5 P2: the
             // `allowed_tools` field IS effective when no manifest is
             // referenced (the spawn tool's child registry runs under
@@ -3027,7 +3037,7 @@ impl Tool for ViewImageTool {
 /// Shared image read path. Callers must resolve and authorize the path first;
 /// this helper keeps bounded header reads, symlink checks and model-media limits
 /// identical for `read_file` and `view_image`.
-pub(super) fn inspect_image_file(
+pub(crate) fn inspect_image_file(
     resolved: &std::path::Path,
     path: &str,
     ancestor_stop: Option<&std::path::Path>,
@@ -3098,6 +3108,7 @@ pub(super) fn inspect_image_file(
             let snapshot =
                 octos_llm::vision::snapshot_image(&resolved.to_string_lossy(), ancestor_stop)?;
             payload["shown_to_model"] = json!(true);
+            payload["image_id"] = json!(snapshot.file_name().map(|n| n.to_string_lossy()));
             vec![snapshot]
         }
         Err(reason) => {
@@ -3326,12 +3337,12 @@ const MAX_MODEL_VIDEO_BYTES: u64 = 20 * 1024 * 1024;
 /// Formats every vision API takes inline. SVG and BMP are recognised by
 /// [`detect_image_format`] for the UI's sake but no provider renders them,
 /// and GIF is refused by Gemini, so it is metadata-only too.
-const VISION_FORMATS: &[&str] = &["png", "jpeg", "webp"];
+pub(crate) const VISION_FORMATS: &[&str] = &["png", "jpeg", "webp"];
 
 /// The smallest per-image ceiling among the providers (Anthropic's 5 MB);
 /// above it the request would be rejected, so the model gets a reason
 /// instead of a failed turn.
-const MAX_MODEL_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+pub(crate) const MAX_MODEL_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
 /// #1148 codex P2: bounded-read helper for `view_image` that refuses
 /// to follow symlinks. Reads only the first 512 bytes for magic-byte
@@ -3917,113 +3928,3 @@ fn catalog_score(entry: &ToolCatalogEntry, query: &str, tokens: &[String]) -> i3
 #[cfg(test)]
 #[path = "coding_tools_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod background_handle_contract {
-    use super::*;
-
-    fn context() -> ToolContext {
-        ToolContext {
-            task_supervisor: Some(Arc::new(crate::TaskSupervisor::new())),
-            ..ToolContext::zero()
-        }
-    }
-
-    #[tokio::test]
-    async fn should_collect_bounded_final_output_without_leaking_sibling_tasks() {
-        let mut ctx = context();
-        ctx.parent_session_key = Some("session-a".into());
-        let supervisor = ctx.task_supervisor.as_ref().unwrap();
-        let done = supervisor.register("work", "done", Some("session-a"));
-        supervisor.record_final_output(&done, "结果完成，检查通过");
-        supervisor.mark_completed(&done, vec!["report.txt".into()]);
-        let sibling = supervisor.register("work", "sibling", Some("session-b"));
-        supervisor.record_final_output(&sibling, "SIBLING_SECRET");
-        supervisor.mark_completed(&sibling, vec![]);
-        let result = wait_agent_body(
-            &WaitAgentTool,
-            &json!({
-                "targets":[done,sibling], "timeout_ms":0, "include_output":true,
-                "max_output_bytes":12
-            }),
-            &ctx,
-        )
-        .await
-        .unwrap();
-        let payload: Value = serde_json::from_str(&result.output).unwrap();
-        assert!(!result.success);
-        assert_eq!(payload["agents"][0]["output"], "结果");
-        assert_eq!(payload["agents"][0]["output_truncated"], true);
-        assert_eq!(payload["agents"][0]["output_files"][0], "report.txt");
-        assert_eq!(payload["agents"][1]["status"], "unknown");
-        assert!(!result.output.contains("SIBLING_SECRET"));
-    }
-
-    #[tokio::test]
-    async fn should_reject_unknown_task_handles_without_claiming_completion() {
-        let ctx = context();
-        let result = wait_agent_body(
-            &WaitAgentTool,
-            &json!({"targets":["friendly-label"], "timeout_ms":0}),
-            &ctx,
-        )
-        .await
-        .unwrap();
-        assert!(!result.success, "a label is not a supervisor handle");
-        let value: Value = serde_json::from_str(&result.output).unwrap();
-        assert_eq!(value["agents"][0]["status"], "unknown");
-        assert_eq!(value["agents"][0]["terminal"], false);
-        assert!(
-            value["agents"][0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("not found")
-        );
-    }
-
-    #[tokio::test]
-    async fn should_preserve_known_states_and_reject_a_mixed_unknown_wait() {
-        let ctx = context();
-        let supervisor = ctx.task_supervisor.as_ref().unwrap();
-        let running = supervisor.register("work", "running", None);
-        supervisor.mark_running(&running);
-        let done = supervisor.register("work", "done", None);
-        supervisor.mark_completed(&done, vec![]);
-        let valid = wait_agent_body(
-            &WaitAgentTool,
-            &json!({"targets":[running, done], "timeout_ms":0}),
-            &ctx,
-        )
-        .await
-        .unwrap();
-        assert!(valid.success);
-        let value: Value = serde_json::from_str(&valid.output).unwrap();
-        assert_eq!(value["agents"][0]["status"], "running");
-        assert_eq!(value["agents"][0]["terminal"], false);
-        assert_eq!(value["agents"][1]["status"], "completed");
-        assert_eq!(value["agents"][1]["terminal"], true);
-        let mixed = wait_agent_body(
-            &WaitAgentTool,
-            &json!({"targets":[done, "missing"], "timeout_ms":0}),
-            &ctx,
-        )
-        .await
-        .unwrap();
-        assert!(!mixed.success);
-        let value: Value = serde_json::from_str(&mixed.output).unwrap();
-        assert_eq!(value["agents"][0]["terminal"], true);
-        assert_eq!(value["agents"][1]["terminal"], false);
-    }
-
-    #[tokio::test]
-    async fn should_reject_empty_or_malformed_wait_targets() {
-        let ctx = context();
-        for args in [json!({}), json!({"targets":[]}), json!({"targets":"bad"})] {
-            let result = wait_agent_body(&WaitAgentTool, &args, &ctx).await.unwrap();
-            assert!(
-                !result.success,
-                "invalid target lists cannot mean all work completed"
-            );
-        }
-    }
-}

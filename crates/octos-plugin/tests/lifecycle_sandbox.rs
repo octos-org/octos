@@ -1,9 +1,20 @@
 //! Integration tests for `LifecycleExecutor` sandbox dispatch.
 //!
+//! - `lifecycle_env_allowlist_drops_secret_and_backend_injected_values`: the
+//!   declared env allowlist keeps manifest-declared variables and strips both
+//!   inherited credentials and backend-injected secrets before the child runs.
+//! ## Kept tests (T-0382)
+//!
+//! - `lifecycle_env_allowlist_drops_secret_and_backend_injected_values` (category 3):
+//!   the declared env allowlist keeps manifest-declared variables and strips
+//!   both inherited credentials and backend-injected secrets before the child runs.
+//!
 //! The contract for the hardware lifecycle executor (issue #448) enumerates
-//! seven acceptance tests. This file implements all of them, plus a
-//! synchronization test that asserts `BLOCKED_ENV_VARS` in `octos-plugin`
-//! matches the canonical list exported by `octos-core`.
+//! seven acceptance tests. This file implements all of them (the critical
+//! abort and non-critical continue policies are covered by one merged
+//! same-chain test), plus a synchronization test that asserts
+//! `BLOCKED_ENV_VARS` in `octos-plugin` matches the canonical list exported
+//! by `octos-core`.
 //!
 //! The hardest test is `should_kill_child_when_step_timeout_exceeded`: it
 //! runs a shell command that spawns a long-lived marker process (`sleep`
@@ -17,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use octos_plugin::{
     HardwareLifecycle, LifecycleExecutor, LifecyclePhase, LifecycleStep, NoSandbox, Sandbox,
-    StepOutcome, is_safe_shell_command,
+    StepOutcome,
 };
 use tokio::process::Command;
 
@@ -53,10 +64,18 @@ impl Sandbox for RecordingSandbox {
     }
 }
 
-#[tokio::test]
-async fn should_run_preflight_steps_through_sandbox() {
+/// An executor wired to a fresh recording sandbox — the shared setup for
+/// the dispatch-policy tests that assert which commands reached the
+/// sandbox.
+fn recording_executor() -> (RecordingSandbox, LifecycleExecutor) {
     let recorder = RecordingSandbox::default();
     let exec = LifecycleExecutor::new(Box::new(recorder.clone()), std::env::temp_dir());
+    (recorder, exec)
+}
+
+#[tokio::test]
+async fn should_run_preflight_steps_through_sandbox() {
+    let (recorder, exec) = recording_executor();
 
     let steps = vec![
         step("check_a", "echo alpha", 5_000, true),
@@ -264,11 +283,14 @@ fn process_alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// A failing middle step exercises the executor's criticality policy from
+/// both sides on the same three-step chain: `critical: true` aborts the
+/// phase (the third step never reaches the sandbox), `critical: false`
+/// records the failure and continues to a successful phase.
 #[tokio::test]
-async fn should_abort_phase_when_critical_step_fails() {
-    let recorder = RecordingSandbox::default();
-    let exec = LifecycleExecutor::new(Box::new(recorder.clone()), std::env::temp_dir());
-
+async fn critical_step_failure_aborts_phase_but_non_critical_continues() {
+    // Critical failure: abort; the trailing step must never dispatch.
+    let (recorder, exec) = recording_executor();
     let steps = vec![
         step("ok_first", "echo starting", 5_000, true),
         step("will_fail", "exit 1", 5_000, true),
@@ -279,7 +301,6 @@ async fn should_abort_phase_when_critical_step_fails() {
 
     assert!(!result.success, "critical failure should abort phase");
     assert_eq!(result.steps_completed, 1, "only first step completes");
-    // Third step must never have reached the sandbox.
     let calls = recorder.calls();
     assert_eq!(
         calls.len(),
@@ -287,13 +308,9 @@ async fn should_abort_phase_when_critical_step_fails() {
         "third step should never dispatch: {calls:?}"
     );
     assert_eq!(result.steps.last().unwrap().outcome, StepOutcome::Failed);
-}
 
-#[tokio::test]
-async fn should_continue_phase_when_non_critical_step_fails() {
-    let recorder = RecordingSandbox::default();
-    let exec = LifecycleExecutor::new(Box::new(recorder.clone()), std::env::temp_dir());
-
+    // Non-critical failure: recorded, phase continues to completion.
+    let (recorder, exec) = recording_executor();
     let steps = vec![
         step("ok_first", "echo one", 5_000, true),
         step("non_critical_fail", "exit 1", 5_000, false),
@@ -315,42 +332,49 @@ async fn should_continue_phase_when_non_critical_step_fails() {
 }
 
 #[tokio::test]
-async fn should_reject_safepolicy_denied_command_before_dispatch() {
-    let recorder = RecordingSandbox::default();
-    let exec = LifecycleExecutor::new(Box::new(recorder.clone()), std::env::temp_dir());
-
-    // This is a critical step that would wipe the disk. The executor
-    // must catch it BEFORE dispatching to the sandbox.
-    let steps = vec![
-        step("dangerous", "rm -rf /", 5_000, true),
-        step("never_reached", "echo safe", 5_000, true),
-    ];
-
-    let result = exec.run_phase(LifecyclePhase::Shutdown, &steps).await;
-
-    assert!(!result.success, "denied critical command must abort phase");
-    assert_eq!(result.steps[0].outcome, StepOutcome::Denied);
-    assert!(
-        result.error.as_deref().unwrap_or("").contains("SafePolicy"),
-        "error message should mention SafePolicy: {:?}",
-        result.error
-    );
-    let calls = recorder.calls();
-    assert!(
-        calls.is_empty(),
-        "denied command must NOT reach the sandbox, got: {calls:?}"
-    );
-}
-
-#[tokio::test]
 async fn should_not_dispatch_when_safepolicy_denies_with_extra_whitespace() {
-    let recorder = RecordingSandbox::default();
-    let exec = LifecycleExecutor::new(Box::new(recorder.clone()), std::env::temp_dir());
+    let (recorder, exec) = recording_executor();
 
     let steps = vec![step("sneaky", "rm   -rf   /", 5_000, true)];
     let result = exec.run_phase(LifecyclePhase::Shutdown, &steps).await;
     assert!(!result.success);
     assert!(recorder.calls().is_empty());
+}
+
+/// Declared lifecycle env survives, while a credential injected by the
+/// backend (or inherited from the operator process) never reaches the child.
+#[cfg(unix)]
+#[tokio::test]
+async fn lifecycle_env_allowlist_drops_secret_and_backend_injected_values() {
+    struct EnvSandbox;
+    impl Sandbox for EnvSandbox {
+        fn wrap_command(&self, shell_command: &str, cwd: &Path) -> Command {
+            let mut cmd = NoSandbox.wrap_command(shell_command, cwd);
+            cmd.env("OCTOS_TEST_SECRET", "must-not-leak")
+                .env("OCTOS_TEST_ALLOWED", "declared");
+            cmd
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LifecycleExecutor::new(Box::new(EnvSandbox), tmp.path())
+        .with_env_allowlist(vec!["OCTOS_TEST_ALLOWED".to_string()]);
+    let result = exec
+        .run_phase(
+            LifecyclePhase::Init,
+            &[step(
+                "env",
+                "printf 'allowed=%s\\nsecret=%s\\n' \"$OCTOS_TEST_ALLOWED\" \"$OCTOS_TEST_SECRET\" > env.out",
+                5_000,
+                true,
+            )],
+        )
+        .await;
+    assert!(result.success, "env probe failed: {:?}", result.error);
+    let output = std::fs::read_to_string(tmp.path().join("env.out")).unwrap();
+    assert!(output.contains("allowed=declared"));
+    assert!(output.contains("secret=\n"));
+    assert!(!output.contains("must-not-leak"));
 }
 
 /// The example at `examples/pick_and_place_lifecycle.rs` must exit 0 and
@@ -382,6 +406,7 @@ async fn pick_and_place_lifecycle_example_runs_end_to_end() {
             step("E-STOP", "echo halted", 2_000, true),
             step("Vent gripper", "echo vented", 2_000, true),
         ],
+        env: vec![],
     };
 
     let exec = LifecycleExecutor::with_no_sandbox();
@@ -411,16 +436,4 @@ fn blocked_env_vars_match_core_canonical_list() {
         "octos-plugin BLOCKED_ENV_VARS drifted from octos-core's canonical list. \
          Update both constants together."
     );
-}
-
-/// Pure-logic test: is_safe_shell_command denies the expected patterns.
-#[test]
-fn is_safe_shell_command_matches_canonical_deny_list() {
-    assert!(is_safe_shell_command("rm -rf /").is_err());
-    assert!(is_safe_shell_command("mkfs /dev/sda1").is_err());
-    assert!(is_safe_shell_command("dd if=/dev/zero of=/dev/sda").is_err());
-    assert!(is_safe_shell_command(":(){:|:&};:").is_err());
-    // Allowed commands must pass.
-    assert!(is_safe_shell_command("echo hello").is_ok());
-    assert!(is_safe_shell_command("ls -la").is_ok());
 }

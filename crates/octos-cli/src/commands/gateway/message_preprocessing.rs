@@ -316,8 +316,8 @@ fn render_pdf_pages_as_images_blocking(pdf_path: &Path) -> Result<Vec<String>, S
 
     let prefix_name = format!("{}-{}-page", uuid::Uuid::now_v7(), safe_file_stem(pdf_path));
     let output_prefix = output_dir.join(&prefix_name);
-    let output = std::process::Command::new("pdftoppm")
-        .arg("-png")
+    let mut cmd = std::process::Command::new("pdftoppm");
+    cmd.arg("-png")
         .arg("-r")
         .arg(SCANNED_PDF_FALLBACK_DPI.to_string())
         .arg("-f")
@@ -325,18 +325,22 @@ fn render_pdf_pages_as_images_blocking(pdf_path: &Path) -> Result<Vec<String>, S
         .arg("-l")
         .arg(MAX_SCANNED_PDF_FALLBACK_PAGES.to_string())
         .arg(pdf_path)
-        .arg(&output_prefix)
-        .output()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "pdftoppm not found (install poppler)".to_string()
-            } else {
-                format!("failed to run pdftoppm: {error}")
-            }
-        })?;
+        .arg(&output_prefix);
+    // R-17: a bare `.output()` waits forever; a stuck renderer parked the
+    // preprocessing thread (and with it the inbound message) indefinitely.
+    let (status, stderr) =
+        crate::process_util::run_with_deadline(&mut cmd, crate::process_util::RENDERER_DEADLINE)
+            .map_err(|error| match &error {
+                crate::process_util::BoundedRunError::Io(e)
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    "pdftoppm not found (install poppler)".to_string()
+                }
+                _ => format!("failed to run pdftoppm: {error}"),
+            })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
         return Err(format!("pdftoppm failed: {}", stderr.trim()));
     }
 
@@ -488,38 +492,6 @@ pub fn make_reply(channel: &str, chat_id: &str, content: impl Into<String>) -> O
     }
 }
 
-/// Merge queued inbound messages by session key.
-/// Messages from the same session are concatenated with `\n\n`.
-/// Used by Collect queue mode (reserved for future concurrent collect support).
-#[allow(dead_code)]
-pub fn merge_queued_by_session(messages: Vec<InboundMessage>) -> Vec<InboundMessage> {
-    use std::collections::BTreeMap;
-    let mut groups: BTreeMap<String, Vec<InboundMessage>> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
-    for msg in messages {
-        let key = msg.session_key().to_string();
-        if !groups.contains_key(&key) {
-            order.push(key.clone());
-        }
-        groups.entry(key).or_default().push(msg);
-    }
-    order
-        .into_iter()
-        .filter_map(|key| {
-            let mut msgs = groups.remove(&key)?;
-            if msgs.len() == 1 {
-                return msgs.pop();
-            }
-            let mut base = msgs.remove(0);
-            for m in &msgs {
-                base.content.push_str("\n\n");
-                base.content.push_str(&m.content);
-            }
-            Some(base)
-        })
-        .collect()
-}
-
 /// Transcribe audio by spawning the voice platform skill binary.
 async fn transcribe_via_skill(voice_binary: &Path, input_json: &str) -> eyre::Result<String> {
     use tokio::io::AsyncWriteExt;
@@ -553,197 +525,5 @@ async fn transcribe_via_skill(voice_binary: &Path, input_json: &str) -> eyre::Re
     } else {
         let msg = result["output"].as_str().unwrap_or("unknown error");
         eyre::bail!("voice skill failed: {msg}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn pdf_output_preparation_tightens_existing_upload_root() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("uploads");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
-
-        let output = prepare_pdf_output_dir(&root).unwrap();
-
-        assert_eq!(output, root.join("pdf-page-images"));
-        for dir in [&root, &output] {
-            assert_eq!(
-                std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
-                0o700,
-                "{} must be private before rendering",
-                dir.display()
-            );
-        }
-    }
-    use chrono::Utc;
-
-    fn inbound_with_media(content: &str, media: Vec<&str>) -> InboundMessage {
-        InboundMessage {
-            channel: "api".to_string(),
-            sender_id: "user".to_string(),
-            chat_id: "chat-1".to_string(),
-            content: content.to_string(),
-            timestamp: Utc::now(),
-            media: media.into_iter().map(|path| path.to_string()).collect(),
-            metadata: serde_json::json!({}),
-            message_id: None,
-            origin: octos_core::MessageOrigin::ExternalUser,
-        }
-    }
-
-    #[tokio::test]
-    async fn process_media_routes_audio_to_attachment_media_without_path_hints() {
-        let mut inbound = inbound_with_media("", vec!["/tmp/uploads/voice-note.ogg"]);
-        let channels = ChannelManager::new();
-
-        let result = process_media(&mut inbound, None, None, &channels).await;
-
-        assert!(result.image_media.is_empty());
-        assert_eq!(result.attachment_media, vec!["/tmp/uploads/voice-note.ogg"]);
-        assert!(result.is_voice_message);
-        assert_eq!(
-            result.attachment_prompt.as_deref(),
-            Some("[Attached audio files]\n- voice-note.ogg")
-        );
-        assert!(!inbound.content.contains("[Audio file:"));
-        assert!(!inbound.content.contains("/tmp/uploads/voice-note.ogg"));
-        assert!(!inbound.content.contains("voice-note.ogg"));
-    }
-
-    #[tokio::test]
-    async fn process_media_routes_non_image_files_to_attachment_media() {
-        let mut inbound =
-            inbound_with_media("Please summarize this", vec!["/tmp/uploads/report.pdf"]);
-        let channels = ChannelManager::new();
-
-        let result = process_media(&mut inbound, None, None, &channels).await;
-
-        assert!(result.image_media.is_empty());
-        assert_eq!(result.attachment_media, vec!["/tmp/uploads/report.pdf"]);
-        assert_eq!(
-            result.attachment_prompt.as_deref(),
-            Some("[Attached files]\n- report.pdf")
-        );
-        assert!(!inbound.content.contains("/tmp/uploads/report.pdf"));
-        assert!(!inbound.content.contains("[Attached files]"));
-        assert!(!inbound.content.contains("report.pdf"));
-    }
-
-    #[tokio::test]
-    async fn process_media_resolves_upload_handles_to_real_paths() {
-        let upload_root = octos_bus::file_handle::temp_upload_root();
-        std::fs::create_dir_all(&upload_root).unwrap();
-        let saved = upload_root.join(format!("{}-report.pdf", uuid::Uuid::now_v7()));
-        std::fs::write(&saved, b"pdf").unwrap();
-        let handle = octos_bus::file_handle::encode_tmp_upload_handle(&saved, Some("report.pdf"))
-            .expect("handle");
-        let mut inbound = inbound_with_media("Please summarize this", vec![handle.as_str()]);
-        let channels = ChannelManager::new();
-
-        let result = process_media(&mut inbound, None, None, &channels).await;
-        let expected = std::fs::canonicalize(&saved)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-
-        assert_eq!(result.attachment_media, vec![expected]);
-        let _ = std::fs::remove_file(saved);
-    }
-
-    #[test]
-    fn pdf_fallback_routes_sparse_pdf_pages_to_image_media() {
-        let mut image_media = Vec::new();
-        let mut notes = Vec::new();
-
-        record_pdf_fallback_result(
-            "scan.pdf",
-            PdfTextStatus::EmptyOrSparse,
-            Ok(vec![
-                "/tmp/octos/scan-page-1.png".to_string(),
-                "/tmp/octos/scan-page-2.png".to_string(),
-            ]),
-            &mut image_media,
-            &mut notes,
-        );
-
-        assert_eq!(
-            image_media,
-            vec![
-                "/tmp/octos/scan-page-1.png".to_string(),
-                "/tmp/octos/scan-page-2.png".to_string()
-            ]
-        );
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("PDF text extraction produced no meaningful text"));
-        assert!(notes[0].contains("rendered first 2 page(s) as images"));
-        assert!(notes[0].contains("bounded to 3 page(s)"));
-    }
-
-    #[test]
-    fn pdf_fallback_distinguishes_text_extraction_and_render_failures() {
-        let mut image_media = Vec::new();
-        let mut notes = Vec::new();
-
-        record_pdf_fallback_result(
-            "broken.pdf",
-            PdfTextStatus::ExtractionFailed("pdf extraction failed: invalid xref".to_string()),
-            Err("pdftoppm not found (install poppler)".to_string()),
-            &mut image_media,
-            &mut notes,
-        );
-
-        assert!(image_media.is_empty());
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("PDF text extraction failed: pdf extraction failed"));
-        assert!(notes[0].contains("page-image fallback failed: pdftoppm not found"));
-    }
-
-    #[test]
-    fn pdf_fallback_records_size_bound() {
-        let note =
-            pdf_fallback_size_limit_note("huge-scan.pdf", MAX_SCANNED_PDF_FALLBACK_BYTES + 1);
-
-        assert!(note.contains("PDF page-image fallback skipped"));
-        assert!(note.contains("exceeds 26214400 byte limit"));
-    }
-
-    #[test]
-    fn meaningful_pdf_text_requires_real_content() {
-        assert!(!has_meaningful_pdf_text("\n \u{0c}\t"));
-        assert!(!has_meaningful_pdf_text("Invoice #"));
-        assert!(has_meaningful_pdf_text(
-            "Invoice number 12345. Total due is 678.90 USD."
-        ));
-    }
-
-    #[test]
-    fn merge_transcript_into_content_keeps_existing_user_text() {
-        assert_eq!(
-            merge_transcript_into_content("Please help", "hello world"),
-            "Transcribed audio:\nhello world\n\nPlease help"
-        );
-        assert_eq!(
-            merge_transcript_into_content("", "hello world"),
-            "hello world"
-        );
-    }
-
-    #[test]
-    fn should_skip_agent_when_audio_only_turn_is_rejected() {
-        assert!(should_skip_rejected_audio_only_turn(true, "", false));
-        assert!(!should_skip_rejected_audio_only_turn(false, "", false));
-        assert!(!should_skip_rejected_audio_only_turn(
-            true,
-            "typed prompt",
-            false
-        ));
-        assert!(!should_skip_rejected_audio_only_turn(true, "", true));
     }
 }

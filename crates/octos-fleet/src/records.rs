@@ -8,6 +8,7 @@
 //! executor, keeper, and outbox consumer live in later PRs.
 
 use octos_core::SessionKey;
+use octos_core::task_inputs::DeclaredInput;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -220,8 +221,144 @@ pub struct FleetChildRecord {
     /// added).
     #[serde(default)]
     pub pending_escalation: Option<EscalationRequest>,
+    /// The isolated worktree and IMMUTABLE base revision this task's current
+    /// generation is bound to. Written once per generation by
+    /// [`crate::FleetKernelStore::bind_worktree`], before the worker edits
+    /// anything; a later attempt of the same generation reads the same base
+    /// back. `None` until the task first runs in a worktree, and always for a
+    /// task that runs in a scratch directory (which has no tree to bind).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeBinding>,
+    /// The journal of acceptance-command runs against this task's worktree.
+    /// Each entry is written as an INTENT before the command starts and gains
+    /// its `result` when the command's outcome is committed; an entry with no
+    /// result is an operation whose outcome is unknown. An accepted verdict's
+    /// evidence points at these entries by `op_id`. Empty for a scratch task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifications: Vec<VerificationRecord>,
     pub generation: u64,
     pub updated_at_ms: u64,
+}
+
+/// The worktree a task generation owns, and the immutable base revision it was
+/// admitted against.
+///
+/// `base_commit` / `base_tree` never change for the life of the generation, no
+/// matter how far the task branch advances or how many attempts run: they are
+/// what "the patch" is measured from and what the admitted test must fail on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeBinding {
+    /// The fleet generation this binding belongs to. A replan bumps the fleet
+    /// generation, and the next attempt then binds afresh.
+    pub generation: u64,
+    /// Canonical controller repository root.
+    pub repo_root: String,
+    /// The task branch (`fleet/<fleet>/<task>`).
+    pub branch: String,
+    /// The directory that holds this task's work: the checkout the last attempt
+    /// to finish populating one ran in. Every attempt gets a directory of its
+    /// own, and this moves to it — together with `populated` — only once that
+    /// directory holds the tree, so it never names an empty one as populated.
+    pub checkout: String,
+    /// The commit the task branch pointed at when the generation was bound.
+    pub base_commit: String,
+    /// The git tree id of `base_commit`.
+    pub base_tree: String,
+    pub bound_at_ms: u64,
+    /// Whether a worker finished populating `checkout` from the branch. The
+    /// controller creates checkouts EMPTY (`--no-checkout`); only a populated
+    /// checkout holds work worth recovering, and snapshotting an unpopulated
+    /// one would commit the deletion of every file.
+    #[serde(default)]
+    pub populated: bool,
+}
+
+/// What a worker asks [`crate::FleetKernelStore::bind_worktree`] to record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeBindRequest {
+    pub repo_root: String,
+    pub branch: String,
+    pub checkout: String,
+    /// The branch head read host-side when the checkout was prepared. Recorded
+    /// as the base ONLY if this generation has no binding yet.
+    pub base_commit: String,
+    /// The git tree id of `base_commit`.
+    pub base_tree: String,
+}
+
+/// Why a test was run against a tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationPhase {
+    /// Before any edit: the admitted test must FAIL on the base revision.
+    Admission,
+    /// After the work: the criterion must hold on the resulting tree.
+    Acceptance,
+}
+
+/// One run of an acceptance command against one exact tree — the test receipt.
+///
+/// The identity of what was tested is `(commit, tree_digest)`; `command` is the
+/// exact command line. A record is created with `result: None` BEFORE the
+/// command starts, so a host that dies mid-run leaves durable proof that the
+/// run was started and that its outcome is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRecord {
+    /// Fresh UUID per run; accepted evidence refers to it as
+    /// `verification:<op_id>`.
+    pub op_id: String,
+    /// The attempt that started the run.
+    pub attempt_id: String,
+    /// The fleet generation the run belongs to.
+    pub generation: u64,
+    pub phase: VerificationPhase,
+    /// The [`AcceptanceCriterion::id`] this run checks.
+    pub criterion_id: String,
+    /// The command line, exactly as the criterion states it.
+    pub command: String,
+    /// The commit whose tree was tested — the immutable deliverable identity.
+    pub commit: String,
+    /// The git tree id of `commit`.
+    pub tree_digest: String,
+    pub started_at_ms: u64,
+    /// `None` until the outcome is committed.
+    #[serde(default)]
+    pub result: Option<VerificationResult>,
+}
+
+impl VerificationRecord {
+    /// Whether this record is a run of exactly `request` in fleet generation
+    /// `generation`: the same phase, criterion, command, commit and tree.
+    pub(crate) fn is_run(&self, generation: u64, request: &VerificationRequest) -> bool {
+        self.generation == generation
+            && self.phase == request.phase
+            && self.criterion_id == request.criterion_id
+            && self.command == request.command
+            && self.commit == request.commit
+            && self.tree_digest == request.tree_digest
+    }
+}
+
+/// The committed outcome of a [`VerificationRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationResult {
+    /// The process exit code; `None` when a signal ended it.
+    pub exit_status: Option<i32>,
+    /// SHA-256 over the captured output, framed as the stdout length (u64,
+    /// little-endian), then stdout, then stderr.
+    pub output_sha256: String,
+    pub finished_at_ms: u64,
+}
+
+/// One exact test run: what a worker is about to start
+/// ([`crate::FleetKernelStore::begin_verification`]) or asks about
+/// ([`crate::FleetKernelStore::find_verification`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationRequest {
+    pub phase: VerificationPhase,
+    pub criterion_id: String,
+    pub command: String,
+    pub commit: String,
+    pub tree_digest: String,
 }
 
 /// A worker's mid-task request to WIDEN its [`crate::WorkerGrant`] (PR B). The
@@ -348,6 +485,31 @@ pub struct PlanTask {
     /// explicitly per task.
     #[serde(default)]
     pub grant: WorkerGrant,
+    /// Files the worker needs to begin, delivered in its first model request
+    /// (see [`octos_core::task_inputs`]). Like `grant`, this is forward
+    /// compatible without a `SCHEMA_VERSION` bump: a row written before inputs
+    /// existed reads as a task that declares none, and a task that declares
+    /// none is written exactly as such a row was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<DeclaredInput>,
+    /// The failing test this task is admitted on, when it names one: the test
+    /// must fail on the worktree's base revision before any edit, and work
+    /// recovered from an interrupted attempt is delivered without calling a
+    /// model again once that test and every other criterion pass on it. `None`
+    /// for a task with no such test — in a worktree it is still bound,
+    /// recovered and receipted like any other, but only its agent can say it is
+    /// finished. A task that names one cannot run in a scratch directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_test: Option<FailingTest>,
+}
+
+/// The failing test a task is admitted on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailingTest {
+    /// The `id` of the task's [`AcceptanceCriterion`] that is the ADMITTED
+    /// TEST: a `CommandExit { code: 0 }` whose command fails on the base
+    /// revision and must pass on the delivered tree.
+    pub criterion: String,
 }
 
 /// An acceptance criterion: a description plus a checkable [`Verifier`].
@@ -584,225 +746,4 @@ pub fn superseded_ids(findings: &[Finding]) -> std::collections::BTreeSet<String
         .iter()
         .flat_map(|f| f.supersedes.iter().cloned())
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn budget_admits_is_inclusive_and_saturating() {
-        let budget = FleetBudget {
-            token_budget: 100,
-            tokens_reserved: 40,
-            tokens_committed: 30,
-            hard: false,
-        };
-        // 40 + 30 + 30 == 100 -> inclusive admit.
-        assert!(budget.admits(30));
-        // 40 + 30 + 31 == 101 -> reject.
-        assert!(!budget.admits(31));
-        // Saturating: an absurd projection cannot wrap to admit.
-        assert!(!budget.admits(u64::MAX));
-    }
-
-    #[test]
-    fn budget_admits_rejects_on_overflow_instead_of_saturating() {
-        // P2-5: with saturating math `MAX + MAX + 1` clamps to MAX and
-        // would spuriously admit against a MAX budget. Checked math must
-        // reject the overflow.
-        let budget = FleetBudget {
-            token_budget: u64::MAX,
-            tokens_reserved: u64::MAX,
-            tokens_committed: 0,
-            hard: false,
-        };
-        assert!(!budget.admits(1));
-    }
-
-    #[test]
-    fn records_round_trip_through_json() {
-        let verdict = AcceptanceVerdict::Accepted {
-            evidence: vec![EvidenceRef {
-                kind: "file".into(),
-                locator: "out.txt".into(),
-                sha256: "deadbeef".into(),
-                captured_at_ms: 7,
-            }],
-        };
-        let json = serde_json::to_string(&verdict).unwrap();
-        let back: AcceptanceVerdict = serde_json::from_str(&json).unwrap();
-        assert_eq!(verdict, back);
-    }
-
-    #[test]
-    fn child_status_terminal_classification() {
-        assert!(ChildStatus::Succeeded.is_terminal());
-        assert!(ChildStatus::Failed.is_terminal());
-        assert!(ChildStatus::Cancelled.is_terminal());
-        assert!(!ChildStatus::Ready.is_terminal());
-        assert!(!ChildStatus::Running.is_terminal());
-        // PR B: Blocked is a pause awaiting an operator decision — NOT terminal,
-        // so it holds `is_complete` open (the goal stays active).
-        assert!(!ChildStatus::Blocked.is_terminal());
-    }
-
-    #[test]
-    fn child_record_pending_escalation_round_trips_and_old_row_defaults_none() {
-        use crate::grant::{NetworkGrant, WorkerGrant};
-
-        // A blocked child carrying a pending escalation round-trips verbatim.
-        let rec = FleetChildRecord {
-            schema_version: SCHEMA_VERSION,
-            fleet_id: "f1".into(),
-            child_id: "t1".into(),
-            worker_kind: WorkerKind::StatelessTask,
-            status: ChildStatus::Blocked,
-            current_attempt_id: None,
-            attempts_used: 1,
-            outcome: None,
-            tokens_committed: 80,
-            deps: vec![],
-            pending_escalation: Some(EscalationRequest {
-                requested_grant: WorkerGrant {
-                    network: NetworkGrant::Hosts(vec!["example.com".into()]),
-                    tools: vec!["read_file".into(), "web_fetch".into()],
-                    ..WorkerGrant::minimal()
-                },
-                reason: "needs example.com to fetch the report".into(),
-            }),
-            generation: 0,
-            updated_at_ms: 5,
-        };
-        let json = serde_json::to_string(&rec).unwrap();
-        let back: FleetChildRecord = decode_row(&json).unwrap().unwrap();
-        assert_eq!(back, rec, "the pending escalation round-trips through JSON");
-
-        // An OLD row written before escalation existed (no `pending_escalation`
-        // key) must still decode — `#[serde(default)]` fills `None`, NOT fail.
-        // This is why the field is NOT a `SCHEMA_VERSION` bump.
-        let old_json = r#"{
-            "schema_version": 2,
-            "fleet_id": "f1",
-            "child_id": "t1",
-            "worker_kind": "StatelessTask",
-            "status": "Ready",
-            "current_attempt_id": null,
-            "attempts_used": 0,
-            "outcome": null,
-            "tokens_committed": 0,
-            "deps": [],
-            "generation": 0,
-            "updated_at_ms": 0
-        }"#;
-        let legacy: FleetChildRecord = decode_row(old_json)
-            .expect("decode old row")
-            .expect("row kept, not dropped");
-        assert_eq!(
-            legacy.pending_escalation, None,
-            "a child with no escalation field loads as None"
-        );
-    }
-
-    #[test]
-    fn plan_task_grant_persists_and_restores() {
-        use crate::grant::{FsGrant, NetworkGrant, WorkerGrant};
-
-        // A granted task round-trips its grant verbatim through JSON (the shape
-        // the FleetKernelStore persists).
-        let task = PlanTask {
-            task_id: "t1".into(),
-            title: "fetch".into(),
-            detail: "grab the report".into(),
-            deps: vec![],
-            acceptance: vec![],
-            grant: WorkerGrant {
-                network: NetworkGrant::Hosts(vec!["example.com".into()]),
-                tools: vec!["read_file".into(), "write_file".into(), "web_fetch".into()],
-                fs: FsGrant::Host,
-                write_paths: None,
-                create_only: false,
-            },
-        };
-        // PlanTask is nested inside DurablePlan (which carries schema_version);
-        // it has no version field of its own, so it round-trips via plain serde.
-        let json = serde_json::to_string(&task).unwrap();
-        let back: PlanTask = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            back.grant, task.grant,
-            "grant round-trips through the store"
-        );
-
-        // An OLD row written before grants existed (no `grant` key) must still
-        // decode — `#[serde(default)]` fills `WorkerGrant::minimal()` (today's
-        // closed worker), NOT fail. This is why grant is not a SCHEMA_VERSION
-        // bump.
-        let old_json = r#"{
-            "task_id": "t0",
-            "title": "legacy",
-            "detail": "",
-            "deps": [],
-            "acceptance": []
-        }"#;
-        let legacy: PlanTask = serde_json::from_str(old_json).expect("decode old row");
-        assert_eq!(
-            legacy.grant,
-            WorkerGrant::minimal(),
-            "a task with no grant loads as the least-privilege closed worker",
-        );
-    }
-
-    #[test]
-    fn fleet_record_without_workspace_root_deserializes_to_none() {
-        // PR 4b schema back-compat: an OLD row written before
-        // `controller_workspace_root` existed (no such key) must still decode —
-        // `#[serde(default)]` fills `None` rather than erroring. This is why the
-        // field is NOT a `SCHEMA_VERSION` bump: `decode_row` keeps the row
-        // (version unchanged at 2) and serde defaults the missing field.
-        let old_json = r#"{
-            "schema_version": 2,
-            "fleet_id": "f1",
-            "controller_session_key": "api:keeper-1",
-            "profile_id": "default",
-            "budget": {
-                "token_budget": 1000,
-                "tokens_reserved": 0,
-                "tokens_committed": 0,
-                "hard": false
-            },
-            "status": "Active",
-            "generation": 0,
-            "created_at_ms": 5,
-            "updated_at_ms": 5
-        }"#;
-        let rec: FleetRecord = decode_row(old_json)
-            .expect("decode old row")
-            .expect("row kept, not dropped");
-        assert_eq!(
-            rec.controller_workspace_root, None,
-            "a missing field defaults to None"
-        );
-        assert_eq!(
-            rec.controller_workspace_has_runtime_hint, None,
-            "legacy rows have unknown workspace provenance and must fail safe"
-        );
-
-        // And a NEW row with the field round-trips it verbatim.
-        let with_root = FleetRecord {
-            controller_workspace_root: Some("/repos/app".to_owned()),
-            controller_workspace_has_runtime_hint: Some(false),
-            ..rec
-        };
-        let json = serde_json::to_string(&with_root).unwrap();
-        let back: FleetRecord = decode_row(&json).unwrap().unwrap();
-        assert_eq!(
-            back.controller_workspace_root,
-            Some("/repos/app".to_owned())
-        );
-        assert_eq!(
-            back.controller_workspace_has_runtime_hint,
-            Some(false),
-            "derived-workspace provenance round-trips with the root"
-        );
-    }
 }

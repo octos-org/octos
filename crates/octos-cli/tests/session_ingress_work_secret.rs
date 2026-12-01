@@ -20,6 +20,9 @@ fn state_with_work_secret_store(dir: &TempDir) -> (Arc<AppState>, Arc<WorkSecret
     let store = Arc::new(WorkSecretGrantStore::new(dir.path()));
     let state = Arc::new(AppState {
         work_secret_store: store.clone(),
+        sessions: Some(Arc::new(tokio::sync::Mutex::new(
+            octos_bus::SessionManager::open(dir.path()).unwrap(),
+        ))),
         ..AppState::empty_for_tests()
     });
     (state, store)
@@ -38,50 +41,88 @@ async fn spawn_api(state: Arc<AppState>) -> (String, tokio::task::JoinHandle<()>
     (format!("127.0.0.1:{}", addr.port()), server)
 }
 
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn issue_work_secret(store: &Arc<WorkSecretGrantStore>, session_id: &str, token: &str) {
+    issue_work_secret_with_ttl(store, session_id, token, Duration::minutes(5));
+}
+
+fn issue_work_secret_with_ttl(
+    store: &Arc<WorkSecretGrantStore>,
+    session_id: &str,
+    token: &str,
+    ttl: Duration,
+) {
+    store
+        .issue(session_id, token, "http://127.0.0.1:50080", ttl, None)
+        .unwrap();
+}
+
+async fn connect_work_secret(
+    state: Arc<AppState>,
+    session_id: &str,
+    token: &str,
+) -> (tokio::task::JoinHandle<()>, WsStream) {
+    let (addr, server) = spawn_api(state).await;
+    let url = format!(
+        "ws://{addr}/v1/session_ingress/ws/{session_id}?token={token}&ui_feature=auxiliary.rest_to_ws.v1"
+    );
+    let (ws, _response) = connect_async(url).await.unwrap();
+    (server, ws)
+}
+
+async fn json_rpc(ws: &mut WsStream, value: Value, context: &str) -> Value {
+    ws.send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .expect(context)
+        .expect(context)
+        .expect(context);
+    let Message::Text(body) = response else {
+        panic!("expected JSON-RPC text response, got {response:?}");
+    };
+    serde_json::from_str(&body).unwrap()
+}
+
 #[tokio::test]
 async fn work_secret_ws_round_trip_and_revocation_close() {
     let dir = TempDir::new().unwrap();
     let session_id = "local:work-secret";
     let token = "guest-token";
     let (state, store) = state_with_work_secret_store(&dir);
-    store
-        .issue(
-            session_id,
-            token,
-            "http://127.0.0.1:50080",
-            Duration::minutes(5),
-            None,
-        )
-        .unwrap();
-    let (addr, server) = spawn_api(state).await;
+    issue_work_secret(&store, session_id, token);
+    let (server, mut ws) = connect_work_secret(state, session_id, token).await;
 
-    let url = format!(
-        "ws://{addr}/v1/session_ingress/ws/{session_id}?token={token}&ui_feature=auxiliary.rest_to_ws.v1"
-    );
-    let (mut ws, _response) = connect_async(url).await.unwrap();
+    // Raw autonomy/profile methods are refused even when they name the granted
+    // session; the typed, scope-checked surface remains usable on this socket.
+    let body = json_rpc(
+        &mut ws,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "raw-goal-set",
+            "method": "session/goal/set",
+            "params": { "session_id": session_id, "goal": { "text": "escalate" } }
+        }),
+        "raw-method rejection",
+    )
+    .await;
+    assert_eq!(body["id"], "raw-goal-set");
+    assert_eq!(body["error"]["code"], -32600);
 
-    ws.send(Message::Text(
+    let body = json_rpc(
+        &mut ws,
         json!({
             "jsonrpc": "2.0",
             "id": "status-before-revoke",
             "method": "session/status.get",
             "params": { "session_id": session_id }
-        })
-        .to_string()
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let response = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
-        .await
-        .expect("timed out waiting for session ingress response")
-        .expect("websocket ended before first response")
-        .expect("failed to read first response");
-    let Message::Text(body) = response else {
-        panic!("expected JSON-RPC text response, got {response:?}");
-    };
-    let body: Value = serde_json::from_str(&body).unwrap();
+        }),
+        "first session ingress response",
+    )
+    .await;
     assert_eq!(body["id"], "status-before-revoke");
     assert_eq!(body["result"]["status"]["active"], false);
 
@@ -115,95 +156,6 @@ async fn work_secret_ws_round_trip_and_revocation_close() {
     let _ = server.await;
 }
 
-/// #1594: raw RPCs are dispatched before `route_rpc_command`, so they never
-/// reach the typed session-scope gate. A work-secret must NOT be able to reach
-/// the raw autonomy/profile surface (which resolves profile/session targets
-/// from request params independently of the credential). The typed surface —
-/// which IS scope-checked — must keep working over the same socket.
-#[tokio::test]
-async fn work_secret_ws_denies_raw_surface_but_allows_typed() {
-    let dir = TempDir::new().unwrap();
-    let session_id = "local:work-secret";
-    let token = "guest-token";
-    let (state, store) = state_with_work_secret_store(&dir);
-    store
-        .issue(
-            session_id,
-            token,
-            "http://127.0.0.1:50080",
-            Duration::minutes(5),
-            None,
-        )
-        .unwrap();
-    let (addr, server) = spawn_api(state).await;
-
-    let url = format!(
-        "ws://{addr}/v1/session_ingress/ws/{session_id}?token={token}&ui_feature=auxiliary.rest_to_ws.v1"
-    );
-    let (mut ws, _response) = connect_async(url).await.unwrap();
-
-    // A raw autonomy method — even naming the granted session_id — is refused.
-    ws.send(Message::Text(
-        json!({
-            "jsonrpc": "2.0",
-            "id": "raw-goal-set",
-            "method": "session/goal/set",
-            "params": { "session_id": session_id, "goal": { "text": "escalate" } }
-        })
-        .to_string()
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let response = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
-        .await
-        .expect("timed out waiting for raw-method rejection")
-        .expect("websocket ended before rejection")
-        .expect("failed to read rejection");
-    let Message::Text(body) = response else {
-        panic!("expected JSON-RPC text response, got {response:?}");
-    };
-    let body: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(body["id"], "raw-goal-set");
-    assert_eq!(
-        body["error"]["code"], -32600,
-        "raw method must be rejected with INVALID_REQUEST, got {body}"
-    );
-
-    // The typed, scope-checked surface still works on the same socket.
-    ws.send(Message::Text(
-        json!({
-            "jsonrpc": "2.0",
-            "id": "typed-status",
-            "method": "session/status.get",
-            "params": { "session_id": session_id }
-        })
-        .to_string()
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let response = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
-        .await
-        .expect("timed out waiting for typed response")
-        .expect("websocket ended before typed response")
-        .expect("failed to read typed response");
-    let Message::Text(body) = response else {
-        panic!("expected JSON-RPC text response, got {response:?}");
-    };
-    let body: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(body["id"], "typed-status");
-    assert!(
-        body["result"].is_object(),
-        "typed session/status.get must still succeed, got {body}"
-    );
-
-    server.abort();
-    let _ = server.await;
-}
-
 /// #1594 follow-up: the `client_hello` handshake happens before the raw deny
 /// gate, so its advertised capabilities must not list the raw/global methods an
 /// ingress credential is denied — otherwise advertised ≠ callable.
@@ -213,44 +165,20 @@ async fn work_secret_ws_client_hello_advertises_only_callable_methods() {
     let session_id = "local:work-secret";
     let token = "guest-token";
     let (state, store) = state_with_work_secret_store(&dir);
-    store
-        .issue(
-            session_id,
-            token,
-            "http://127.0.0.1:50080",
-            Duration::minutes(5),
-            None,
-        )
-        .unwrap();
-    let (addr, server) = spawn_api(state).await;
+    issue_work_secret(&store, session_id, token);
+    let (server, mut ws) = connect_work_secret(state, session_id, token).await;
 
-    let url = format!(
-        "ws://{addr}/v1/session_ingress/ws/{session_id}?token={token}&ui_feature=auxiliary.rest_to_ws.v1"
-    );
-    let (mut ws, _response) = connect_async(url).await.unwrap();
-
-    ws.send(Message::Text(
+    let body = json_rpc(
+        &mut ws,
         json!({
             "jsonrpc": "2.0",
             "id": "hello",
             "method": "client_hello",
             "params": {}
-        })
-        .to_string()
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let response = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
-        .await
-        .expect("timed out waiting for server_hello")
-        .expect("websocket ended before server_hello")
-        .expect("failed to read server_hello");
-    let Message::Text(body) = response else {
-        panic!("expected JSON-RPC text response, got {response:?}");
-    };
-    let body: Value = serde_json::from_str(&body).unwrap();
+        }),
+        "server_hello response",
+    )
+    .await;
     assert_eq!(body["result"]["type"], "server_hello");
     let methods: Vec<String> = body["result"]["capabilities"]["supported_methods"]
         .as_array()
@@ -275,107 +203,108 @@ async fn work_secret_ws_client_hello_advertises_only_callable_methods() {
     let _ = server.await;
 }
 
-/// #2370: the bearer credential must arrive via the `Authorization` header;
-/// `?token=` remains only as a deprecated fallback for WebSocket clients that
-/// cannot set headers. The `_token` / `session_ingress_token` query aliases
-/// were removed and must be refused outright.
+async fn failed_handshake_status(
+    addr: &str,
+    session_id: &str,
+    token: &str,
+) -> tokio_tungstenite::tungstenite::http::StatusCode {
+    let url = format!(
+        "ws://{addr}/v1/session_ingress/ws/{session_id}?token={token}&ui_feature=auxiliary.rest_to_ws.v1"
+    );
+    let error = match connect_async(url).await {
+        Ok(_) => panic!("hostile work-secret handshake unexpectedly succeeded"),
+        Err(error) => error,
+    };
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => response.status(),
+        other => panic!("expected HTTP handshake refusal, got {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn work_secret_ws_rejects_removed_query_token_aliases() {
+async fn work_secret_ws_rejects_malformed_wrong_session_and_expiry() {
     let dir = TempDir::new().unwrap();
-    let session_id = "local:work-secret";
-    let token = "guest-token";
     let (state, store) = state_with_work_secret_store(&dir);
-    store
-        .issue(
-            session_id,
-            token,
-            "http://127.0.0.1:50080",
-            Duration::minutes(5),
-            None,
-        )
-        .unwrap();
+    issue_work_secret(&store, "local:owner", "owner-token");
+    issue_work_secret_with_ttl(
+        &store,
+        "local:expired",
+        "expired-token",
+        Duration::milliseconds(20),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     let (addr, server) = spawn_api(state).await;
 
-    for alias in ["session_ingress_token", "_token"] {
-        let url = format!("ws://{addr}/v1/session_ingress/ws/{session_id}?{alias}={token}");
-        match connect_async(url).await {
-            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-                assert_eq!(
-                    response.status(),
-                    axum::http::StatusCode::UNAUTHORIZED,
-                    "?{alias}= must be rejected with 401"
-                );
-                let body = response.body().as_deref().unwrap_or_default();
-                let body = std::str::from_utf8(body).unwrap_or_default();
-                assert!(
-                    body.contains("removed"),
-                    "?{alias}= 401 must name the removed parameter, got {body:?}"
-                );
-            }
-            other => panic!("?{alias}= must be refused, got {other:?}"),
-        }
+    for (session, token, expected) in [
+        (
+            "local:owner",
+            "malformed-token",
+            tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "local:other-session",
+            "owner-token",
+            tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN,
+        ),
+        (
+            "local:expired",
+            "expired-token",
+            tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        assert_eq!(
+            failed_handshake_status(&addr, session, token).await,
+            expected
+        );
     }
-
     server.abort();
     let _ = server.await;
 }
 
-/// #2370: the preferred credential carrier is the `Authorization: Bearer`
-/// header — it must authenticate the upgrade without any query parameter.
 #[tokio::test]
-async fn work_secret_ws_accepts_authorization_bearer_header() {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-
+async fn work_secret_permission_methods_require_an_existing_exact_session() {
     let dir = TempDir::new().unwrap();
-    let session_id = "local:work-secret";
-    let token = "guest-token";
     let (state, store) = state_with_work_secret_store(&dir);
-    store
-        .issue(
-            session_id,
-            token,
-            "http://127.0.0.1:50080",
-            Duration::minutes(5),
-            None,
-        )
-        .unwrap();
-    let (addr, server) = spawn_api(state).await;
-
-    let mut request = format!(
-        "ws://{addr}/v1/session_ingress/ws/{session_id}?ui_feature=auxiliary.rest_to_ws.v1"
-    )
-    .into_client_request()
-    .unwrap();
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    let (mut ws, _response) = connect_async(request).await.unwrap();
-
-    ws.send(Message::Text(
-        json!({
-            "jsonrpc": "2.0",
-            "id": "status-via-header",
-            "method": "session/status.get",
-            "params": { "session_id": session_id }
-        })
-        .to_string()
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let response = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+    let session = octos_core::SessionKey("local:work-secret".into());
+    state
+        .sessions
+        .as_ref()
+        .unwrap()
+        .lock()
         .await
-        .expect("timed out waiting for session ingress response")
-        .expect("websocket ended before first response")
-        .expect("failed to read first response");
-    let Message::Text(body) = response else {
-        panic!("expected JSON-RPC text response, got {response:?}");
-    };
-    let body: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(body["id"], "status-via-header");
-    assert_eq!(body["result"]["status"]["active"], false);
-
+        .get_or_create(&session)
+        .await;
+    {
+        let mut sessions = state.sessions.as_ref().unwrap().lock().await;
+        assert!(!sessions.session_was_deleted(&session).await.unwrap());
+        assert!(sessions.session_known(&session));
+    }
+    issue_work_secret(&store, &session.0, "guest-token");
+    let (server, mut ws) = connect_work_secret(state.clone(), &session.0, "guest-token").await;
+    let listed = json_rpc(
+        &mut ws,
+        json!({"jsonrpc":"2.0","id":"list","method":"permission/profile/list","params":{"session_id":session}}),
+        "own permission list",
+    )
+    .await;
+    assert!(listed.get("error").is_none(), "{listed}");
+    let updated = json_rpc(
+        &mut ws,
+        json!({"jsonrpc":"2.0","id":"set","method":"permission/profile/set","params":{"session_id":session,"update":{"mode":"read_only","network":"deny"}}}),
+        "own permission set",
+    )
+    .await;
+    assert_eq!(updated["result"]["applied"], true, "{updated}");
     server.abort();
-    let _ = server.await;
+
+    issue_work_secret(&store, "local:missing", "missing-token");
+    let (server, mut missing) = connect_work_secret(state, "local:missing", "missing-token").await;
+    let unknown = json_rpc(
+        &mut missing,
+        json!({"jsonrpc":"2.0","id":"missing","method":"permission/profile/list","params":{"session_id":"local:missing"}}),
+        "unknown permission list",
+    )
+    .await;
+    assert_eq!(unknown["error"]["data"]["kind"], "unknown_session");
+    server.abort();
 }

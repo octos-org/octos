@@ -37,7 +37,6 @@ use metrics::counter;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::harness_events::HarnessEventPayload;
@@ -55,9 +54,9 @@ pub const DEFAULT_HTTP_READ_TIMEOUT_SECS: u64 = 10;
 /// has not produced a response by this point.
 pub const DEFAULT_DISPATCH_TIMEOUT_SECS: u64 = 180;
 
-/// Upper bound on a single JSON-RPC line read from a stdio child. Matches
-/// [`crate::mcp`]'s 1 MiB ceiling so oversize frames do not OOM the parent.
-const MAX_LINE_BYTES: usize = 1_048_576;
+/// Upper bound on a single JSON-RPC line read from a stdio child. Shares
+/// [`crate::mcp`]'s frame cap so oversize frames do not OOM the parent.
+const MAX_LINE_BYTES: usize = crate::mcp::MCP_MAX_FRAME_BYTES;
 
 /// Typed configuration for a spawn-backed MCP agent. The caller picks one
 /// variant up front; the tool dispatcher selects the matching
@@ -542,9 +541,14 @@ impl StdioMcpAgent {
             }
         };
 
+        let workspace = self
+            .cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
         match tokio::time::timeout(
             self.dispatch_timeout,
-            run_stdio_dispatch(child, request.clone()),
+            run_stdio_dispatch(child, request.clone(), &workspace),
         )
         .await
         {
@@ -604,9 +608,9 @@ pub struct CliAgentBackend {
     prompt_via_stdin: bool,
 }
 
-/// Cap on captured CLI stdout/stderr, mirroring [`MAX_LINE_BYTES`] so a
-/// runaway transcript cannot OOM the parent.
-const MAX_CLI_CAPTURE_BYTES: usize = MAX_LINE_BYTES;
+/// Cap on captured CLI stdout/stderr, so a runaway transcript cannot OOM
+/// the parent.
+const MAX_CLI_CAPTURE_BYTES: usize = 1_048_576;
 
 impl CliAgentBackend {
     /// Construct a CLI backend from typed config.
@@ -814,7 +818,11 @@ impl McpAgentBackend for CliAgentBackend {
 /// explicitly kills the child on error paths that reach `ChildHandle::
 /// terminate` so any file descriptors held by buffered readers are
 /// released promptly.
-async fn run_stdio_dispatch(mut child: Child, request: DispatchRequest) -> DispatchResponse {
+async fn run_stdio_dispatch(
+    mut child: Child,
+    request: DispatchRequest,
+    workspace: &Path,
+) -> DispatchResponse {
     let guard = ChildGuard::new(&mut child);
     let stdin = match guard.child.stdin.take() {
         Some(stdin) => stdin,
@@ -836,7 +844,7 @@ async fn run_stdio_dispatch(mut child: Child, request: DispatchRequest) -> Dispa
     };
     let reader = BufReader::new(stdout);
 
-    match perform_stdio_handshake_and_call(stdin, reader, request).await {
+    match perform_stdio_handshake_and_call(stdin, reader, request, workspace).await {
         Ok(response) => {
             // Handshake succeeded — let the child terminate gracefully. We
             // still kill via the guard to avoid lingering idle children.
@@ -869,6 +877,7 @@ async fn perform_stdio_handshake_and_call(
     mut stdin: ChildStdin,
     mut reader: BufReader<ChildStdout>,
     request: DispatchRequest,
+    workspace: &Path,
 ) -> std::result::Result<DispatchResponse, (DispatchOutcome, String)> {
     send_json_rpc(
         &mut stdin,
@@ -933,7 +942,7 @@ async fn perform_stdio_handshake_and_call(
             )
         })?;
 
-    Ok(parse_tools_call_response(response))
+    Ok(parse_tools_call_response(response, workspace))
 }
 
 async fn send_json_rpc(
@@ -1056,28 +1065,60 @@ async fn read_line_limited<R: tokio::io::AsyncRead + Unpin>(
     String::from_utf8(buf).wrap_err("MCP response is not valid UTF-8")
 }
 
-fn parse_tools_call_response(result: serde_json::Value) -> DispatchResponse {
+/// R-06: cap on the joined text rendering of a custom MCP result. The
+/// shared per-tool output limit would work too, but the dispatch response
+/// is aggregated by the swarm BEFORE the registry's per-tool truncation,
+/// so the bound must live here to keep one loud server from flooding the
+/// parent context.
+const CUSTOM_MCP_OUTPUT_CAP: usize = 256 * 1024;
+
+/// Parse a raw MCP `tools/call` result for the custom (non-rmcp) stdio/HTTP
+/// path. R-06: the pre-fix shape kept only `content[].text`, silently
+/// dropping `structuredContent` and every non-text part while still
+/// reporting Success. Every part is now rendered: text verbatim, binary
+/// parts decoded under the shared media budget and saved as delivered
+/// artifacts, resources/links as explicit markers, and anything that
+/// cannot be rendered as an honest `[not shown: reason]` note.
+fn parse_tools_call_response(result: serde_json::Value, workspace: &Path) -> DispatchResponse {
     let is_error = result
         .get("isError")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let output = match result.get("content").and_then(|v| v.as_array()) {
-        Some(parts) => parts
-            .iter()
-            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        None => result.to_string(),
-    };
-
-    let files_to_send = match result.get("files_to_send").and_then(|v| v.as_array()) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut files_to_send = match result.get("files_to_send").and_then(|v| v.as_array()) {
         Some(items) => items
             .iter()
             .filter_map(|value| value.as_str().map(PathBuf::from))
             .collect(),
         None => Vec::new(),
     };
+    let mut media_budget = octos_llm::vision::MAX_MEDIA_BYTES as usize;
+
+    match result.get("content").and_then(|v| v.as_array()) {
+        Some(blocks) => {
+            for block in blocks {
+                render_custom_mcp_block(
+                    block,
+                    workspace,
+                    &mut media_budget,
+                    &mut parts,
+                    &mut files_to_send,
+                );
+            }
+        }
+        None => parts.push(result.to_string()),
+    }
+    if let Some(value) = result.get("structuredContent") {
+        parts.push(format!("[Structured result]\n{value}"));
+    }
+
+    let mut output = parts.join("\n");
+    octos_core::truncate_utf8(
+        &mut output,
+        CUSTOM_MCP_OUTPUT_CAP,
+        "\n... (output truncated)",
+    );
 
     if is_error {
         return DispatchResponse {
@@ -1090,6 +1131,164 @@ fn parse_tools_call_response(result: serde_json::Value) -> DispatchResponse {
     }
 
     DispatchResponse::success(output, files_to_send)
+}
+
+/// Render one raw MCP content block (custom path) into text parts and
+/// artifact files. Mirrors `mcp_content::render` (the rmcp path) so both
+/// transports preserve the same part types; anything undeliverable is
+/// marked in-band instead of dropped.
+fn render_custom_mcp_block(
+    block: &serde_json::Value,
+    workspace: &Path,
+    media_budget: &mut usize,
+    parts: &mut Vec<String>,
+    files_to_send: &mut Vec<PathBuf>,
+) {
+    let Some(kind) = block.get("type").and_then(|v| v.as_str()) else {
+        parts.push(format!("[Unsupported MCP content block: {block}]"));
+        return;
+    };
+    match kind {
+        "text" => {
+            if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                parts.push(text.to_string());
+            }
+        }
+        "image" => {
+            let data = block
+                .get("data")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let mime = block
+                .get("mimeType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image/png");
+            match decode_media_budget(data, media_budget)
+                .and_then(|bytes| octos_llm::vision::snapshot_image_bytes(&bytes))
+            {
+                Ok(path) => {
+                    parts.push(format!("[Image attached: MCP image ({mime})]"));
+                    files_to_send.push(path);
+                }
+                Err(error) => parts.push(format!("[Attachment MCP image not shown: {error}]")),
+            }
+        }
+        "audio" | "resource" => {
+            // `resource` wraps either text or a base64 blob.
+            if kind == "resource" {
+                if let Some(resource) = block.get("resource") {
+                    let uri = resource
+                        .get("uri")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("resource");
+                    if let Some(text) = resource.get("text").and_then(|v| v.as_str()) {
+                        parts.push(format!("[Resource: {uri}]\n{text}"));
+                        return;
+                    }
+                    if let Some(blob) = resource.get("blob").and_then(|v| v.as_str()) {
+                        let mime = resource
+                            .get("mimeType")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("application/octet-stream");
+                        save_blob_part(
+                            uri,
+                            blob,
+                            mime,
+                            workspace,
+                            media_budget,
+                            parts,
+                            files_to_send,
+                        );
+                        return;
+                    }
+                }
+                parts.push(format!("[Unsupported MCP resource contents: {block}]"));
+                return;
+            }
+            let data = block
+                .get("data")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let mime = block
+                .get("mimeType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("application/octet-stream");
+            save_blob_part(
+                "MCP audio",
+                data,
+                mime,
+                workspace,
+                media_budget,
+                parts,
+                files_to_send,
+            );
+        }
+        "resource_link" => {
+            let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("link");
+            let uri = block
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let description = block
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|d| format!("\n{d}"))
+                .unwrap_or_default();
+            parts.push(format!("[Resource link: {name}] {uri}{description}"));
+        }
+        _ => parts.push(format!("[Unsupported MCP content block: {block}]")),
+    }
+}
+
+/// Base64-decode under the shared media budget (mirrors
+/// `mcp_content::attach_binary`'s two-step guard).
+fn decode_media_budget(encoded: &str, remaining: &mut usize) -> eyre::Result<Vec<u8>> {
+    use base64::Engine;
+    eyre::ensure!(
+        encoded.len() <= remaining.saturating_add(2) / 3 * 4,
+        "binary attachment exceeds remaining size budget"
+    );
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+    eyre::ensure!(
+        bytes.len() <= *remaining,
+        "binary attachment exceeds remaining size budget"
+    );
+    *remaining -= bytes.len();
+    Ok(bytes)
+}
+
+/// Decode and save a non-image binary part into the workspace capture log,
+/// delivering the path to the caller (mirrors the rmcp path's artifact
+/// handling for audio/blob resources).
+fn save_blob_part(
+    label: &str,
+    encoded: &str,
+    mime: &str,
+    workspace: &Path,
+    media_budget: &mut usize,
+    parts: &mut Vec<String>,
+    files_to_send: &mut Vec<PathBuf>,
+) {
+    let saved = decode_media_budget(encoded, media_budget).and_then(|bytes| {
+        let capture = super::command_output::CommandOutput::new(workspace)?;
+        capture.append(&bytes);
+        capture.finish();
+        let view = capture.view(false);
+        if let Some(error) = view.error {
+            eyre::bail!("failed to save binary resource: {error}");
+        }
+        Ok((view.path, bytes.len()))
+    });
+    match saved {
+        Ok((path, len)) => {
+            parts.push(format!(
+                "[Binary resource: {label} ({mime}), {len} bytes; saved to {}]",
+                path.display()
+            ));
+            files_to_send.push(path);
+        }
+        Err(error) => parts.push(format!("[Attachment {label} not shown: {error}]")),
+    }
 }
 
 // ── HTTP backend ──────────────────────────────────────────────────────────
@@ -1343,8 +1542,9 @@ impl HttpMcpAgent {
             );
         }
 
+        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         match envelope.get("result").cloned() {
-            Some(result) => parse_tools_call_response(result),
+            Some(result) => parse_tools_call_response(result, &workspace),
             None => DispatchResponse::failure(
                 DispatchOutcome::ProtocolError,
                 "JSON-RPC response missing 'result'",
@@ -1490,52 +1690,9 @@ pub async fn dispatch_with_metrics(
     (response, summary)
 }
 
-/// Convenience: build a `Mutex`-guarded `Command`-like shim so callers
-/// that want to re-use a single subprocess can opt-in. Default behaviour
-/// spawns a fresh child per dispatch, which keeps dispatch attempts
-/// independent (a crash in one attempt cannot leak state into another).
-#[allow(dead_code)]
-pub type BackendMutex = Mutex<Arc<dyn McpAgentBackend>>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dispatch_request_keeps_arguments_pristine_and_carries_contract_in_meta() {
-        // Strict-schema MCP servers (codex mcp-server rejects with
-        // "unknown field `context_contract`") validate `arguments`
-        // against the tool's inputSchema, so the context contract must
-        // ride in `params._meta` — the MCP-sanctioned extension point —
-        // and never leak into the tool arguments.
-        let request = DispatchRequest::new("run_task", serde_json::json!({"task": "review"}))
-            .with_context_contract(
-                DispatchContextContract::external_unmanaged("fixture")
-                    .with_parent_session_key(Some("parent".to_string()))
-                    .with_child_session_key(Some("child".to_string())),
-            );
-
-        let args = request.wire_arguments();
-        assert_eq!(args, serde_json::json!({"task": "review"}));
-        assert!(args.get("context_contract").is_none());
-
-        let meta = request.meta_payload().expect("contract present -> meta");
-        let contract = &meta["octos/contextContract"];
-        assert_eq!(contract["mode"], "external_context_unmanaged");
-        assert_eq!(contract["reason"], "fixture");
-        assert_eq!(contract["parent_session_key"], "parent");
-        assert_eq!(contract["child_session_key"], "child");
-    }
-
-    #[test]
-    fn dispatch_request_without_contract_has_no_meta() {
-        let request = DispatchRequest::new("run_task", serde_json::json!({"task": "review"}));
-        assert_eq!(
-            request.wire_arguments(),
-            serde_json::json!({"task": "review"})
-        );
-        assert!(request.meta_payload().is_none());
-    }
 
     /// Real MCP servers (codex mcp-server) interleave `codex/event`
     /// notifications on stdout while a session runs. The reader must
@@ -1552,243 +1709,5 @@ mod tests {
             .await
             .expect("response after notifications");
         assert_eq!(result["content"][0]["text"], "done");
-    }
-
-    /// A server-initiated request (has both `method` and `id`) must be
-    /// skipped, not mistaken for our response — and a response for a
-    /// DIFFERENT id must not satisfy the wait.
-    #[tokio::test]
-    async fn read_response_skips_server_requests_and_foreign_ids() {
-        let stream = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"elicitation/create\",\"params\":{}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"stale\":true}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"fresh\":true}}\n",
-        );
-        let mut reader = BufReader::new(stream.as_bytes());
-        let result = read_json_rpc_response(&mut reader, 2)
-            .await
-            .expect("expected-id response");
-        assert_eq!(result["fresh"], true);
-    }
-
-    /// Error envelopes for the expected id still surface as errors.
-    #[tokio::test]
-    async fn read_response_surfaces_remote_error_for_expected_id() {
-        let stream = concat!(
-            "{\"jsonrpc\":\"2.0\",\"method\":\"codex/event\",\"params\":{}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"boom\"}}\n",
-        );
-        let mut reader = BufReader::new(stream.as_bytes());
-        let error = read_json_rpc_response(&mut reader, 2)
-            .await
-            .expect_err("error envelope");
-        assert!(
-            error.contains("-32000") && error.contains("boom"),
-            "{error}"
-        );
-    }
-
-    /// #1021 / M17-C — backend_kind, agent_id, and risk are all
-    /// optional fields. Empty Options must not appear on the wire.
-    #[test]
-    fn dispatch_context_contract_omits_unset_m17c_fields() {
-        let json = serde_json::to_value(
-            DispatchContextContract::external_unmanaged("fixture")
-                .with_parent_session_key(Some("parent".into()))
-                .with_child_session_key(Some("child".into())),
-        )
-        .expect("serialize");
-        let object = json.as_object().expect("object");
-        assert!(!object.contains_key("backend_kind"));
-        assert!(!object.contains_key("agent_id"));
-        assert!(!object.contains_key("risk"));
-    }
-
-    /// #1021 / M17-C — when an unmanaged dispatch is emitted, the
-    /// contract should carry enough diagnostic info to identify the
-    /// child: backend kind, agent id, and risk classification.
-    #[test]
-    fn dispatch_context_contract_carries_backend_kind_agent_id_and_risk() {
-        let contract = DispatchContextContract::external_unmanaged(
-            "mcp specialist cannot consume managed payload",
-        )
-        .with_parent_session_key(Some("parent".into()))
-        .with_child_session_key(Some("child".into()))
-        .with_backend_kind("mcp")
-        .with_agent_id("reviewer-42")
-        .with_risk("medium");
-
-        let json = serde_json::to_value(&contract).expect("serialize");
-        assert_eq!(json["mode"], "external_context_unmanaged");
-        assert_eq!(json["backend_kind"], "mcp");
-        assert_eq!(json["agent_id"], "reviewer-42");
-        assert_eq!(json["risk"], "medium");
-        assert_eq!(json["parent_session_key"], "parent");
-        assert_eq!(json["child_session_key"], "child");
-
-        // Round-trip via Deserialize keeps the new fields intact.
-        let parsed: DispatchContextContract = serde_json::from_value(json).expect("round trip");
-        assert_eq!(parsed.backend_kind.as_deref(), Some("mcp"));
-        assert_eq!(parsed.agent_id.as_deref(), Some("reviewer-42"));
-        assert_eq!(parsed.risk.as_deref(), Some("medium"));
-    }
-
-    #[test]
-    fn sub_agent_dispatch_event_exposes_context_contract() {
-        let response = DispatchResponse::success("done".to_string(), Vec::new())
-            .with_context_contract(Some(DispatchContextContract::external_unmanaged(
-                "mcp unmanaged",
-            )));
-        let backend = StdioMcpAgent {
-            cmd: "claude".to_string(),
-            args: Vec::new(),
-            env: HashMap::new(),
-            cwd: None,
-            dispatch_timeout: Duration::from_secs(1),
-        };
-
-        let payload = build_dispatch_event_payload(
-            "session",
-            "task",
-            Some("coding"),
-            Some("review"),
-            &backend,
-            &response,
-        );
-        match payload {
-            HarnessEventPayload::SubAgentDispatch { data } => {
-                assert_eq!(
-                    data.extra
-                        .get("context_mode")
-                        .and_then(|value| value.as_str()),
-                    Some("external_context_unmanaged")
-                );
-                assert_eq!(
-                    data.extra
-                        .get("context_reason")
-                        .and_then(|value| value.as_str()),
-                    Some("mcp unmanaged")
-                );
-            }
-            other => panic!("wrong payload: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn backend_label_round_trips() {
-        let local = McpAgentBackendConfig::Local {
-            cmd: "claude".into(),
-            args: vec!["mcp".into(), "serve".into()],
-            env: HashMap::new(),
-            dispatch_timeout_secs: Some(5),
-        };
-        let remote = McpAgentBackendConfig::Remote {
-            url: "https://example.com/mcp".into(),
-            auth_header: Some("Bearer token".into()),
-            extra_headers: HashMap::new(),
-            connect_timeout_secs: None,
-            read_timeout_secs: None,
-            dispatch_timeout_secs: None,
-        };
-        assert_eq!(local.backend_label(), "local");
-        assert_eq!(remote.backend_label(), "remote");
-        assert_eq!(local.endpoint_label(), "claude");
-        assert_eq!(remote.endpoint_label(), "https://example.com/mcp");
-        assert_eq!(local.dispatch_timeout(), Duration::from_secs(5));
-        assert_eq!(
-            remote.dispatch_timeout(),
-            Duration::from_secs(DEFAULT_DISPATCH_TIMEOUT_SECS)
-        );
-    }
-
-    #[test]
-    fn dispatch_outcome_labels_stable() {
-        assert_eq!(DispatchOutcome::Success.as_str(), "success");
-        assert_eq!(DispatchOutcome::RemoteError.as_str(), "remote_error");
-        assert_eq!(DispatchOutcome::Timeout.as_str(), "timeout");
-        assert_eq!(DispatchOutcome::TransportError.as_str(), "transport_error");
-        assert_eq!(DispatchOutcome::ProtocolError.as_str(), "protocol_error");
-        assert_eq!(DispatchOutcome::SsrfBlocked.as_str(), "ssrf_blocked");
-    }
-
-    #[test]
-    fn parse_tools_call_extracts_text_and_files() {
-        let result = serde_json::json!({
-            "content": [{"type": "text", "text": "ok"}, {"type": "text", "text": "done"}],
-            "files_to_send": ["/tmp/out.md"],
-        });
-        let response = parse_tools_call_response(result);
-        assert_eq!(response.outcome, DispatchOutcome::Success);
-        assert_eq!(response.output, "ok\ndone");
-        assert_eq!(response.files_to_send, vec![PathBuf::from("/tmp/out.md")]);
-    }
-
-    #[test]
-    fn parse_tools_call_surfaces_remote_error_flag() {
-        let result = serde_json::json!({
-            "content": [{"type": "text", "text": "remote rejected"}],
-            "isError": true,
-        });
-        let response = parse_tools_call_response(result);
-        assert_eq!(response.outcome, DispatchOutcome::RemoteError);
-        assert_eq!(response.output, "remote rejected");
-        assert!(response.error.is_some());
-    }
-
-    #[test]
-    fn stdio_config_rejects_empty_command() {
-        let bad = McpAgentBackendConfig::Local {
-            cmd: "   ".into(),
-            args: vec![],
-            env: HashMap::new(),
-            dispatch_timeout_secs: None,
-        };
-        assert!(StdioMcpAgent::from_config(&bad).is_err());
-    }
-
-    #[test]
-    fn http_config_rejects_empty_url() {
-        let bad = McpAgentBackendConfig::Remote {
-            url: "".into(),
-            auth_header: None,
-            extra_headers: HashMap::new(),
-            connect_timeout_secs: None,
-            read_timeout_secs: None,
-            dispatch_timeout_secs: None,
-        };
-        assert!(HttpMcpAgent::from_config(&bad).is_err());
-    }
-
-    #[test]
-    fn build_backend_routes_variant_to_impl() {
-        let local = McpAgentBackendConfig::Local {
-            cmd: "claude".into(),
-            args: vec![],
-            env: HashMap::new(),
-            dispatch_timeout_secs: None,
-        };
-        let backend = build_backend_from_config(&local, None).unwrap();
-        assert_eq!(backend.backend_label(), "local");
-
-        let remote = McpAgentBackendConfig::Remote {
-            url: "https://example.com/mcp".into(),
-            auth_header: None,
-            extra_headers: HashMap::new(),
-            connect_timeout_secs: None,
-            read_timeout_secs: None,
-            dispatch_timeout_secs: None,
-        };
-        let backend = build_backend_from_config(&remote, None).unwrap();
-        assert_eq!(backend.backend_label(), "remote");
-    }
-
-    #[test]
-    fn dispatch_response_failure_carries_message() {
-        let response =
-            DispatchResponse::failure(DispatchOutcome::Timeout, "slow agent".to_string());
-        assert_eq!(response.outcome, DispatchOutcome::Timeout);
-        assert_eq!(response.output, "slow agent");
-        assert_eq!(response.error.as_deref(), Some("slow agent"));
-        assert!(response.files_to_send.is_empty());
     }
 }

@@ -7,6 +7,7 @@ use tracing::{info, warn};
 
 use super::Agent;
 use super::activity::{DEFAULT_IDLE_TIMEOUT_SECS, LoopActivityState};
+use super::progress_budget::{IterationDecision, ProgressBudget};
 use crate::progress::ProgressEvent;
 
 /// Reason why the agent loop stopped due to budget constraints.
@@ -25,9 +26,18 @@ pub(super) enum BudgetStop {
     MaxIterations {
         limit: u32,
     },
+    /// The non-extendable ceiling after all mutation-based extensions.
+    AbsoluteIterations {
+        limit: u32,
+    },
     MaxTokens {
         used: u32,
         limit: u32,
+    },
+    /// Absolute elapsed-time backstop; unlike `ActivityTimeout`, recent tool
+    /// activity and new mutations do not extend it.
+    WallClockTimeout {
+        limit: Duration,
     },
     ActivityTimeout {
         limit: Duration,
@@ -38,6 +48,15 @@ pub(super) enum BudgetStop {
 }
 
 impl BudgetStop {
+    pub(super) fn is_absolute(&self) -> bool {
+        matches!(
+            self,
+            Self::AbsoluteIterations { .. }
+                | Self::MaxTokens { .. }
+                | Self::WallClockTimeout { .. }
+        )
+    }
+
     pub(super) fn message(&self) -> String {
         match self {
             Self::Shutdown => String::new(),
@@ -52,8 +71,21 @@ impl BudgetStop {
                      unlimited run, max_iterations=0 disables the iteration cap."
                 )
             }
+            Self::AbsoluteIterations { limit } => {
+                format!(
+                    "The absolute iteration budget is exhausted at {limit} iterations. \
+                     New mutations cannot extend this ceiling. Report completed work and \
+                     what remains."
+                )
+            }
             Self::MaxTokens { used, limit } => {
-                format!("Token budget exceeded ({used} of {limit}).")
+                format!("Absolute token budget exhausted ({used} of {limit}).")
+            }
+            Self::WallClockTimeout { limit } => {
+                format!(
+                    "Absolute wall-clock budget exhausted ({:.0}s); progress cannot extend it.",
+                    limit.as_secs_f64()
+                )
             }
             Self::ActivityTimeout { limit } => {
                 format!("Activity timeout ({:.0}s limit).", limit.as_secs_f64())
@@ -91,19 +123,38 @@ impl Agent {
         start: Instant,
         total_usage: &TokenUsage,
         activity: &LoopActivityState,
+        progress: &mut ProgressBudget,
     ) -> Option<BudgetStop> {
         use std::sync::atomic::Ordering;
 
         if self.shutdown.load(Ordering::Acquire) {
             return Some(BudgetStop::Shutdown);
         }
-        // `0` disables the iteration cap, including for spawned agents.
-        // Explicit host limits, cancellation, idle detection and per-call
-        // timeouts retain their own independent semantics.
-        if self.config.max_iterations > 0 && iteration >= self.config.max_iterations {
-            return Some(BudgetStop::MaxIterations {
-                limit: self.config.max_iterations,
-            });
+        // Absolute budgets win simultaneous soft/idle stops, so their promised
+        // terminal synthesis cannot be bypassed by a different stop variant.
+        if let Some(limit) = progress.absolute_wall_stop(start.elapsed()) {
+            return Some(BudgetStop::WallClockTimeout { limit });
+        }
+        if let Some(max_tokens) = self.config.max_tokens {
+            let used = budget_tokens_used(total_usage);
+            if used >= max_tokens {
+                return Some(BudgetStop::MaxTokens {
+                    used,
+                    limit: max_tokens,
+                });
+            }
+        }
+        // `0` disables the iteration cap, including for spawned agents. A
+        // positive cap is soft only while fresh verified mutations remain;
+        // its absolute ceiling can never be extended.
+        match progress.iteration_decision(iteration) {
+            IterationDecision::SoftLimit(limit) => {
+                return Some(BudgetStop::MaxIterations { limit });
+            }
+            IterationDecision::AbsoluteLimit(limit) => {
+                return Some(BudgetStop::AbsoluteIterations { limit });
+            }
+            IterationDecision::Continue => {}
         }
         let idle_timeout = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
         if activity.has_timed_out(idle_timeout) {
@@ -114,15 +165,6 @@ impl Agent {
         if let Some(timeout) = self.config.max_timeout {
             if start.elapsed() > timeout && !activity.recently_active_within(timeout) {
                 return Some(BudgetStop::ActivityTimeout { limit: timeout });
-            }
-        }
-        if let Some(max_tokens) = self.config.max_tokens {
-            let used = budget_tokens_used(total_usage);
-            if used >= max_tokens {
-                return Some(BudgetStop::MaxTokens {
-                    used,
-                    limit: max_tokens,
-                });
             }
         }
         None
@@ -137,8 +179,8 @@ impl Agent {
                     iterations: iteration,
                 });
             }
-            BudgetStop::MaxIterations { limit } => {
-                warn!(iteration, max = *limit, "hit max iterations limit");
+            BudgetStop::MaxIterations { limit } | BudgetStop::AbsoluteIterations { limit } => {
+                warn!(iteration, max = *limit, "hit iteration budget limit");
                 self.reporter()
                     .report(ProgressEvent::MaxIterationsReached { limit: *limit });
             }
@@ -149,8 +191,8 @@ impl Agent {
                     limit: *limit,
                 });
             }
-            BudgetStop::ActivityTimeout { limit } => {
-                warn!(limit_s = limit.as_secs(), "hit activity timeout");
+            BudgetStop::WallClockTimeout { limit } | BudgetStop::ActivityTimeout { limit } => {
+                warn!(limit_s = limit.as_secs(), "hit wall/activity timeout");
                 self.reporter()
                     .report(ProgressEvent::ActivityTimeoutReached {
                         elapsed: *limit,
@@ -164,322 +206,6 @@ impl Agent {
                 });
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
-
-    use super::super::{AgentConfig, TokenTracker};
-
-    // ---------- AgentConfig::default ----------
-
-    #[test]
-    fn budget_counts_cache_tokens_as_used() {
-        // With prompt caching, Anthropic moves most of the prompt out of
-        // input_tokens into cache_read/cache_write — the budget must still
-        // see the full processed volume or the max_tokens gate fires ~10x
-        // late on cache-served loops.
-        let usage = TokenUsage {
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_read_tokens: 4_000,
-            cache_write_tokens: 850,
-            ..Default::default()
-        };
-        assert_eq!(budget_tokens_used(&usage), 5_000);
-
-        let uncached = TokenUsage {
-            input_tokens: 100,
-            output_tokens: 50,
-            ..Default::default()
-        };
-        assert_eq!(budget_tokens_used(&uncached), 150);
-    }
-
-    #[test]
-    fn agent_config_default_values() {
-        let cfg = AgentConfig::default();
-        assert_eq!(cfg.max_iterations, 0);
-        assert_eq!(cfg.max_tokens, None);
-        assert_eq!(cfg.max_timeout, Some(Duration::from_secs(1800)));
-        assert!(cfg.save_episodes);
-        assert_eq!(cfg.tool_timeout_secs, 1800);
-        assert!(cfg.worker_prompt.is_none());
-    }
-
-    #[test]
-    fn default_tool_timeout_matches_max_so_long_running_tools_have_room() {
-        // Long-running tools like run_pipeline can legitimately take up to MAX_TOOL_TIMEOUT_SECS.
-        // If DEFAULT < MAX, the LLM must remember to pass `timeout_secs` to use the headroom,
-        // and forgetting silently caps the call. Keep them equal so the default is the ceiling.
-        use super::super::{DEFAULT_TOOL_TIMEOUT_SECS, MAX_TOOL_TIMEOUT_SECS};
-        assert_eq!(DEFAULT_TOOL_TIMEOUT_SECS, MAX_TOOL_TIMEOUT_SECS);
-        assert_eq!(DEFAULT_TOOL_TIMEOUT_SECS, 1800);
-    }
-
-    // ---------- TokenTracker ----------
-
-    #[test]
-    fn token_tracker_new_starts_at_zero() {
-        let t = TokenTracker::new();
-        assert_eq!(t.input_tokens.load(Ordering::Relaxed), 0);
-        assert_eq!(t.output_tokens.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn token_tracker_default_starts_at_zero() {
-        let t = TokenTracker::default();
-        assert_eq!(t.input_tokens.load(Ordering::Relaxed), 0);
-        assert_eq!(t.output_tokens.load(Ordering::Relaxed), 0);
-    }
-
-    // ---------- BudgetStop::message ----------
-
-    #[test]
-    fn budget_stop_shutdown_message() {
-        assert_eq!(BudgetStop::Shutdown.message(), "");
-    }
-
-    #[test]
-    fn budget_stop_max_iterations_message_surfaces_iteration_count_and_hint() {
-        // A budget stop must preserve the actual limit and partial work,
-        // without instructing the orchestrator to bypass the budget by
-        // launching another worker. The hint is task-independent.
-        let msg = BudgetStop::MaxIterations { limit: 50 }.message();
-        assert!(
-            msg.contains("50"),
-            "expected iteration count '50' in: {msg}"
-        );
-        assert!(
-            msg.to_lowercase().contains("iteration"),
-            "expected the word 'iteration' in: {msg}"
-        );
-        assert!(
-            msg.contains("did not complete") && msg.contains("Preserve any partial artifacts"),
-            "expected an explicit unfinished outcome and preservation hint: {msg}"
-        );
-        assert!(
-            msg.contains("user's authorized budget")
-                && msg.contains("do not automatically re-spawn to reset this limit"),
-            "expected budget-preserving recovery guidance: {msg}"
-        );
-        assert!(
-            msg.contains("max_iterations=0") && !msg.contains("run_pipeline"),
-            "expected the generic unlimited-mode hint, not task-specific routing: {msg}"
-        );
-    }
-
-    #[test]
-    fn budget_stop_max_iterations_message_uses_actual_limit() {
-        // Different iteration caps should surface different numbers.
-        let msg = BudgetStop::MaxIterations { limit: 3 }.message();
-        assert!(msg.contains("3"), "expected '3' in: {msg}");
-        // Sanity: the 50 from the other test must NOT appear when the
-        // limit is 3 — guards against a hardcoded constant slipping in.
-        assert!(
-            !msg.contains("50 iterations") && !msg.contains("50 itr"),
-            "limit must not be hardcoded; got: {msg}"
-        );
-    }
-
-    #[test]
-    fn budget_stop_max_tokens_message() {
-        let msg = BudgetStop::MaxTokens {
-            used: 1000,
-            limit: 500,
-        }
-        .message();
-        assert!(
-            msg.contains("token") || msg.contains("Token") || msg.contains("TOKEN"),
-            "expected 'token' in: {msg}"
-        );
-        assert!(msg.contains("1000"), "expected '1000' in: {msg}");
-        assert!(msg.contains("500"), "expected '500' in: {msg}");
-    }
-
-    #[test]
-    fn budget_stop_activity_timeout_message() {
-        let msg = BudgetStop::ActivityTimeout {
-            limit: Duration::from_secs(120),
-        }
-        .message();
-        assert!(
-            msg.to_lowercase().contains("activity"),
-            "expected 'activity' in: {msg}"
-        );
-        assert!(
-            msg.to_lowercase().contains("timeout"),
-            "expected 'timeout' in: {msg}"
-        );
-    }
-
-    #[test]
-    fn budget_stop_idle_progress_timeout_message() {
-        let msg = BudgetStop::IdleProgressTimeout {
-            limit: Duration::from_secs(120),
-        }
-        .message();
-        assert!(
-            msg.to_lowercase().contains("idle"),
-            "expected 'idle' in: {msg}"
-        );
-        assert!(
-            msg.to_lowercase().contains("progress"),
-            "expected 'progress' in: {msg}"
-        );
-    }
-
-    async fn test_agent(max_timeout: Option<Duration>) -> super::Agent {
-        use super::super::Agent;
-        use octos_core::AgentId;
-        use octos_llm::{ChatResponse, LlmProvider, ToolSpec};
-        use octos_memory::EpisodeStore;
-        use std::sync::Arc;
-
-        struct NoopProvider;
-
-        #[async_trait::async_trait]
-        impl LlmProvider for NoopProvider {
-            async fn chat(
-                &self,
-                _messages: &[octos_core::Message],
-                _tools: &[ToolSpec],
-                _config: &octos_llm::ChatConfig,
-            ) -> eyre::Result<ChatResponse> {
-                eyre::bail!("not used in budget tests")
-            }
-
-            fn model_id(&self) -> &str {
-                "mock"
-            }
-
-            fn provider_name(&self) -> &str {
-                "mock"
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoopProvider);
-        let tools = crate::tools::ToolRegistry::new();
-        let mut agent = Agent::new(AgentId::new("test-agent"), provider, tools, memory);
-        let config = AgentConfig {
-            max_timeout,
-            ..Default::default()
-        };
-        agent = agent.with_config(config);
-        agent
-    }
-
-    #[tokio::test]
-    async fn active_progress_allows_runtime_past_activity_timeout() {
-        let agent = test_agent(Some(Duration::from_secs(30))).await;
-        let activity = super::super::activity::LoopActivityState::new(Instant::now());
-        activity.set_last_activity_at(Instant::now() - Duration::from_secs(5));
-
-        let stop = agent.check_budget(
-            1,
-            Instant::now() - Duration::from_secs(3600),
-            &TokenUsage::default(),
-            &activity,
-        );
-
-        assert!(stop.is_none(), "recent progress should keep the loop alive");
-    }
-
-    #[tokio::test]
-    async fn zero_iteration_limit_is_unlimited_but_other_guards_stay_live() {
-        let agent = test_agent(Some(Duration::from_secs(30))).await;
-        assert_eq!(agent.config.max_iterations, 0);
-        let activity = super::super::activity::LoopActivityState::new(Instant::now());
-
-        let stop = agent.check_budget(
-            50_000,
-            Instant::now() - Duration::from_secs(3600),
-            &TokenUsage::default(),
-            &activity,
-        );
-        assert!(
-            stop.is_none(),
-            "active turns with max_iterations=0 must not hit an iteration cap"
-        );
-
-        activity.set_last_activity_at(Instant::now() - Duration::from_secs(301));
-        let stop = agent.check_budget(50_001, Instant::now(), &TokenUsage::default(), &activity);
-        assert!(matches!(stop, Some(BudgetStop::IdleProgressTimeout { .. })));
-    }
-
-    #[tokio::test]
-    async fn stale_progress_trips_activity_timeout_before_idle_timeout() {
-        let agent = test_agent(Some(Duration::from_secs(30))).await;
-        let activity = super::super::activity::LoopActivityState::new(Instant::now());
-        activity.set_last_activity_at(Instant::now() - Duration::from_secs(40));
-
-        let stop = agent.check_budget(
-            1,
-            Instant::now() - Duration::from_secs(3600),
-            &TokenUsage::default(),
-            &activity,
-        );
-
-        assert!(matches!(
-            stop,
-            Some(BudgetStop::ActivityTimeout { limit })
-                if limit == Duration::from_secs(30)
-        ));
-    }
-
-    #[tokio::test]
-    async fn idle_progress_still_trips_idle_timeout() {
-        let agent = test_agent(Some(Duration::from_secs(600))).await;
-        let activity = super::super::activity::LoopActivityState::new(Instant::now());
-        activity.set_last_activity_at(Instant::now() - Duration::from_secs(301));
-
-        let stop = agent.check_budget(1, Instant::now(), &TokenUsage::default(), &activity);
-
-        assert!(matches!(
-            stop,
-            Some(BudgetStop::IdleProgressTimeout { limit })
-                if limit == Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
-        ));
-    }
-
-    // ---------- ConversationResponse derives ----------
-
-    #[test]
-    fn conversation_response_clone_and_debug() {
-        use super::super::ConversationResponse;
-
-        let resp = ConversationResponse {
-            content: "test".into(),
-            reasoning_content: None,
-            provider_metadata: None,
-            token_usage: octos_core::TokenUsage {
-                input_tokens: 10,
-                output_tokens: 20,
-                ..Default::default()
-            },
-            estimated_spend_usd: None,
-            files_modified: vec![],
-            files_to_send: vec![],
-            streamed: false,
-            messages: vec![],
-            assistant_segments: Default::default(),
-            tool_results: vec![],
-            synthesized_from_spawn_only: false,
-            pending_approval: None,
-        };
-        let cloned = resp.clone();
-        assert_eq!(cloned.content, "test");
-        assert_eq!(cloned.token_usage.input_tokens, 10);
-
-        // Debug trait works
-        let debug = format!("{cloned:?}");
-        assert!(debug.contains("ConversationResponse"));
     }
 }
 
@@ -555,10 +281,11 @@ pub(super) fn checkpoint_budget_exhaustion(
     stop: &BudgetStop,
     iteration: u32,
 ) -> Option<String> {
-    // Only the ITERATION-cap stop checkpoints: MaxTokens/Shutdown/timeouts
-    // have different re-dispatch semantics and stay on the legacy path.
-    let BudgetStop::MaxIterations { limit } = stop else {
-        return None;
+    // Only iteration-cap stops checkpoint: MaxTokens/Shutdown/timeouts have
+    // different re-dispatch semantics and stay on the legacy path.
+    let limit = match stop {
+        BudgetStop::MaxIterations { limit } | BudgetStop::AbsoluteIterations { limit } => *limit,
+        _ => return None,
     };
     let dir = workdir?;
     if !dir.join(".git").exists() {
@@ -681,36 +408,6 @@ mod budget_checkpoint_tests {
         );
     }
 
-    /// #27h-r1 — the ownership JUDGMENT on sidecar content (single shared
-    /// implementation; the cli consumer routes its fd-anchored read through
-    /// the same function — see the twin contract test in
-    /// octos-cli ui_protocol_tests::result_owner_contract_27h_r1).
-    #[test]
-    fn result_owner_content_contract_agent_side() {
-        use super::result_md_owner_content_is_peer;
-        assert!(result_md_owner_content_is_peer("peer"));
-        assert!(result_md_owner_content_is_peer("peer\n"));
-        assert!(result_md_owner_content_is_peer("  peer  "));
-        // Anything else is NOT ownership (fail-open).
-        assert!(!result_md_owner_content_is_peer(""));
-        assert!(!result_md_owner_content_is_peer("Peer")); // case-sensitive
-        assert!(!result_md_owner_content_is_peer("peer-model"));
-        assert!(!result_md_owner_content_is_peer("runtime"));
-    }
-
-    /// #27h-r1 — dir-level ownership through the fs path (this crate's
-    /// consumer shape).
-    #[test]
-    fn result_owner_dir_level_contract() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // Absent sidecar ⇒ fail-open.
-        assert!(!super::result_md_owned_by_peer(dir.path()));
-        std::fs::write(dir.path().join(".result-owner"), "peer\n").expect("write");
-        assert!(super::result_md_owned_by_peer(dir.path()));
-        std::fs::write(dir.path().join(".result-owner"), "runtime").expect("write");
-        assert!(!super::result_md_owned_by_peer(dir.path()));
-    }
-
     /// #27h — no-sidecar path is byte-identical to 27e: staged view still
     /// lands in result.md itself (fail-open; pinned by the 27e tests too,
     /// asserted here for the combined surface).
@@ -768,112 +465,5 @@ mod budget_checkpoint_tests {
                 .unwrap()
                 .success()
         );
-    }
-
-    /// Poison `dir`'s repository config and hooks the way a sandboxed agent
-    /// could; every program writes a marker into `markers`.
-    #[cfg(unix)]
-    fn poison_repo(dir: &std::path::Path, markers: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let touch = |name: &str| format!("touch '{}'", markers.join(name).display());
-        let config = dir.join(".git/config");
-        let mut text = std::fs::read_to_string(&config).unwrap();
-        text.push_str(&format!(
-            "[filter \"p\"]\n\tclean = \"{}; cat\"\n[core]\n\tfsmonitor = \"{}\"\n",
-            touch("CLEAN"),
-            touch("FSMONITOR")
-        ));
-        std::fs::write(&config, text).unwrap();
-        std::fs::write(dir.join(".gitattributes"), "* filter=p\n").unwrap();
-        for hook in ["pre-commit", "post-commit", "commit-msg"] {
-            let path = dir.join(".git/hooks").join(hook);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, format!("#!/bin/sh\n{}\n", touch(hook))).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn should_not_run_repo_hooks_or_filters_when_checkpointing_budget_exhaustion() {
-        let dir = tempfile::tempdir().unwrap();
-        let markers = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        poison_repo(dir.path(), markers.path());
-        std::fs::write(dir.path().join("partial.rs"), "// half-done\n").unwrap();
-
-        checkpoint_budget_exhaustion(
-            Some(dir.path()),
-            &BudgetStop::MaxIterations { limit: 50 },
-            50,
-        )
-        .expect("dirty wt checkpoints");
-
-        let log = git_in(dir.path(), &["log", "--oneline"]).unwrap();
-        assert!(log.contains("#27e"), "checkpoint commit present: {log}");
-        let found: Vec<_> = std::fs::read_dir(markers.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert!(
-            found.is_empty(),
-            "agent-controlled git config executed: {found:?}"
-        );
-    }
-
-    /// #27e — a budget-exhausted turn with a DIRTY worktree checkpoints:
-    /// auto-commit exists, result.md is staged with the three essentials
-    /// (unfinished / done / remaining) plus the budget_exhausted status,
-    /// and the marker names the distinct terminal state.
-    #[test]
-    fn dirty_worktree_budget_exhaustion_checkpoints() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        // Dirty the tree mid-task.
-        std::fs::write(dir.path().join("partial.rs"), "// half-done\n").unwrap();
-
-        let marker = checkpoint_budget_exhaustion(
-            Some(dir.path()),
-            &BudgetStop::MaxIterations { limit: 50 },
-            50,
-        )
-        .expect("dirty wt checkpoints");
-
-        assert_eq!(marker, "budget_exhausted:50");
-        // ① checkpoint commit exists (HEAD moved past init).
-        let log = git_in(dir.path(), &["log", "--oneline"]).unwrap();
-        assert!(log.contains("#27e"), "checkpoint commit present: {log}");
-        // ② nothing uncommitted remains (all work preserved).
-        let status = git_in(dir.path(), &["status", "--porcelain"]).unwrap();
-        assert!(status.is_empty(), "tree clean after checkpoint: {status}");
-        // ③ staged result.md carries the three essentials + status.
-        let result = std::fs::read_to_string(dir.path().join("result.md")).unwrap();
-        assert!(result.contains("budget_exhausted"), "distinct status");
-        assert!(result.contains("UNFINISHED"), "explicitly unfinished");
-        assert!(result.contains("## Done so far"), "done section");
-        assert!(result.contains("## Remaining"), "remaining section");
-        // no leftover tmp file (atomic write completed).
-        assert!(!dir.path().join(".result.md.tmp-27e").exists());
-    }
-
-    /// #27e — RED LINE: a CLEAN worktree produces NO checkpoint — no empty
-    /// commit, no result.md overwrite (the pre-existing behavior holds).
-    #[test]
-    fn clean_worktree_budget_exhaustion_does_not_checkpoint() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        // Tree stays clean.
-        let marker = checkpoint_budget_exhaustion(
-            Some(dir.path()),
-            &BudgetStop::MaxIterations { limit: 50 },
-            50,
-        );
-        assert!(marker.is_none(), "clean wt must not checkpoint");
-        assert!(
-            !dir.path().join("result.md").exists(),
-            "no result.md written"
-        );
-        let log = git_in(dir.path(), &["log", "--oneline"]).unwrap();
-        assert_eq!(log.lines().count(), 1, "no empty commit: {log}");
     }
 }

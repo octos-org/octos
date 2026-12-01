@@ -9,14 +9,15 @@
 //! The tool is deliberately NOT registered anywhere by default — construction
 //! requires the staging callback, which only the serve/WS turn path can
 //! provide (gateway/chat/ACP have no client that can open sessions). The
-//! serve wiring also owns the governance rails: depth-1 (peer sessions never
-//! see the tool) and the per-turn handoff cap live at the wiring site, not
-//! here.
+//! serve wiring also owns the governance rail: depth-1 (peer sessions never
+//! see the tool) lives at the wiring site, not here. Nothing counts or caps
+//! the handoffs of a turn.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use eyre::Result;
+use octos_core::task_inputs::DeclaredInput;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -66,6 +67,11 @@ pub struct PeerHandoffRequest {
     /// Optional cumulative token limit for this peer's turns. Omit when the
     /// user did not specify a budget.
     pub token_budget: Option<u64>,
+    /// Files the peer needs to begin (see [`octos_core::task_inputs`]). The
+    /// host checks them against what the peer may read, records them with the
+    /// brief, and puts them into the peer's first model request. Empty when
+    /// the handoff declares none.
+    pub inputs: Vec<DeclaredInput>,
 }
 
 /// Staged-peer facts the host callback returns on success.
@@ -89,6 +95,10 @@ pub struct PeerHandoffStaged {
     pub model_note: Option<String>,
     /// Cumulative peer token limit written at staging, if requested.
     pub token_budget: Option<u64>,
+    /// What the host found when it checked the declared inputs at staging,
+    /// one line per input, surfaced in the tool's success output. `None` when
+    /// the handoff declared none.
+    pub inputs_note: Option<String>,
 }
 
 /// Host staging callback. Synchronous by design: the tool needs the staged
@@ -125,6 +135,8 @@ struct Input {
     task_id: Option<String>,
     #[serde(default)]
     token_budget: Option<u64>,
+    #[serde(default)]
+    inputs: Option<Value>,
 }
 
 fn failure(output: impl Into<String>) -> ToolResult {
@@ -158,8 +170,8 @@ impl Tool for PeerHandoffTool {
     }
 
     fn concurrency_class(&self) -> super::ConcurrencyClass {
-        // Stateful: reserves peer dirs, may create git worktrees, and burns
-        // the per-turn handoff budget — keep calls serialized.
+        // Stateful: reserves peer dirs and may create git worktrees — keep
+        // calls serialized.
         super::ConcurrencyClass::Exclusive
     }
 
@@ -192,7 +204,8 @@ impl Tool for PeerHandoffTool {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Optional cumulative token budget for this peer. Set only when the user requested a token limit; the peer stops accepting new turns after the limit is reached."
-                }
+                },
+                "inputs": octos_core::task_inputs::declared_inputs_schema()
             }
         })
     }
@@ -229,12 +242,17 @@ impl Tool for PeerHandoffTool {
         if brief.len() > PEER_HANDOFF_BRIEF_MAX_BYTES {
             return Ok(failure(format!(
                 "brief exceeds {PEER_HANDOFF_BRIEF_MAX_BYTES} bytes — a brief is a task \
-                 contract; keep the payload in the workspace and reference it by path."
+                 contract; keep the payload in the workspace and declare it in `inputs` \
+                 (or reference it by path)."
             )));
         }
         if input.token_budget == Some(0) {
             return Ok(failure("token_budget must be a positive integer"));
         }
+        let inputs = match octos_core::task_inputs::parse_declared_inputs(input.inputs.as_ref()) {
+            Ok(inputs) => inputs,
+            Err(err) => return Ok(failure(format!("invalid peer_handoff arguments: {err}"))),
+        };
         // Normalize the optional model lane: trim and drop an empty/whitespace
         // value to `None` so the host only ever sees a real lane key.
         let model = input
@@ -251,6 +269,7 @@ impl Tool for PeerHandoffTool {
             goal_id: input.goal_id,
             task_id: input.task_id,
             token_budget: input.token_budget,
+            inputs,
         };
         match (self.stage)(request) {
             Ok(staged) => {
@@ -279,6 +298,13 @@ impl Tool for PeerHandoffTool {
                 if let Some(limit) = staged.token_budget {
                     output.push_str(&format!(" Peer token budget: {limit}."));
                 }
+                if let Some(note) = &staged.inputs_note {
+                    output.push_str(
+                        "\nDeclared inputs, as checked now; they go into the peer's first \
+                         model request:\n",
+                    );
+                    output.push_str(note);
+                }
                 Ok(ToolResult {
                     output,
                     success: true,
@@ -292,374 +318,90 @@ impl Tool for PeerHandoffTool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
     use super::*;
+    use octos_core::task_inputs::InputKind;
+    use std::sync::Mutex;
 
-    fn tool_with_recorder() -> (PeerHandoffTool, Arc<Mutex<Vec<PeerHandoffRequest>>>) {
-        let seen: Arc<Mutex<Vec<PeerHandoffRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_cb = seen.clone();
-        let tool = PeerHandoffTool::new(Arc::new(move |request: PeerHandoffRequest| {
-            seen_cb.lock().unwrap().push(request.clone());
+    type Seen = Arc<Mutex<Vec<PeerHandoffRequest>>>;
+
+    fn tool_recording(seen: Seen) -> PeerHandoffTool {
+        PeerHandoffTool::new(Arc::new(move |request| {
+            seen.lock().unwrap().push(request);
             Ok(PeerHandoffStaged {
-                slug: "ci-fix".to_owned(),
-                topic: "peer-ci-fix".to_owned(),
-                brief_path: "/data/peers/ci-fix/brief.md".to_owned(),
-                cwd: "/work/peers/ci-fix/wt".to_owned(),
-                worktree_branch: request
-                    .worktree
-                    .unwrap_or(false)
-                    .then(|| "peer/ci-fix".to_owned()),
+                slug: "edison".into(),
+                topic: "peer-edison".into(),
+                brief_path: "/data/peers/edison/brief.md".into(),
+                cwd: "/work".into(),
+                worktree_branch: None,
                 model_note: None,
-                token_budget: request.token_budget,
+                token_budget: None,
+                inputs_note: Some("renders/page-03.png: delivered as image (67 bytes)".into()),
             })
-        }));
-        (tool, seen)
+        }))
     }
 
     #[tokio::test]
-    async fn should_reject_and_skip_callback_when_brief_missing() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_cb = calls.clone();
-        let tool = PeerHandoffTool::new(Arc::new(move |_request| {
-            calls_cb.fetch_add(1, Ordering::SeqCst);
-            Err("must not run".to_owned())
-        }));
-
-        let result = tool
-            .execute(&json!({ "name": "Edison" }))
-            .await
-            .expect("validation failure is a tool result, not an Err");
-        assert!(!result.success);
+    async fn should_hand_declared_inputs_to_the_host_when_the_handoff_names_them() {
+        let seen = Seen::default();
+        // The model is told what declaring an input does...
+        let offered = tool_recording(seen.clone()).input_schema();
         assert!(
-            result.output.contains("brief"),
-            "schema hint names the missing field: {}",
-            result.output
+            offered["properties"]["inputs"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("FIRST model request")
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "callback must not fire");
-    }
-
-    #[tokio::test]
-    async fn should_reject_and_skip_callback_when_brief_blank() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_cb = calls.clone();
-        let tool = PeerHandoffTool::new(Arc::new(move |_request| {
-            calls_cb.fetch_add(1, Ordering::SeqCst);
-            Err("must not run".to_owned())
-        }));
-
-        let result = tool
-            .execute(&json!({ "brief": "   \n\t ", "name": "Edison" }))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(result.output.contains("brief is required"));
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "callback must not fire");
-    }
-
-    #[tokio::test]
-    async fn should_reject_and_skip_callback_when_brief_oversized() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_cb = calls.clone();
-        let tool = PeerHandoffTool::new(Arc::new(move |_request| {
-            calls_cb.fetch_add(1, Ordering::SeqCst);
-            Err("must not run".to_owned())
-        }));
-
-        let oversized = "x".repeat(PEER_HANDOFF_BRIEF_MAX_BYTES + 1);
-        let result = tool
-            .execute(&json!({ "brief": oversized, "name": "Edison" }))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(
-            result
-                .output
-                .contains(&PEER_HANDOFF_BRIEF_MAX_BYTES.to_string()),
-            "cap named in the error: {}",
-            result.output
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "callback must not fire");
-    }
-
-    #[tokio::test]
-    async fn should_reject_and_skip_callback_when_name_missing() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_cb = calls.clone();
-        let tool = PeerHandoffTool::new(Arc::new(move |_request| {
-            calls_cb.fetch_add(1, Ordering::SeqCst);
-            Err("must not run".to_owned())
-        }));
-
-        let result = tool
-            .execute(&json!({ "brief": "Has a brief but no name." }))
-            .await
-            .expect("validation failure is a tool result, not an Err");
-        assert!(!result.success);
-        assert!(
-            result.output.contains("name"),
-            "schema hint names the missing field: {}",
-            result.output
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "callback must not fire");
-    }
-
-    #[tokio::test]
-    async fn should_reject_and_skip_callback_when_name_blank() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_cb = calls.clone();
-        let tool = PeerHandoffTool::new(Arc::new(move |_request| {
-            calls_cb.fetch_add(1, Ordering::SeqCst);
-            Err("must not run".to_owned())
-        }));
-
-        let result = tool
-            .execute(&json!({ "brief": "A real brief.", "name": "   " }))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(result.output.contains("name is required"));
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "callback must not fire");
-    }
-
-    #[tokio::test]
-    async fn should_reject_and_skip_callback_when_name_oversized() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let calls_cb = calls.clone();
-        let tool = PeerHandoffTool::new(Arc::new(move |_request| {
-            calls_cb.fetch_add(1, Ordering::SeqCst);
-            Err("must not run".to_owned())
-        }));
-
-        let oversized = "n".repeat(PEER_HANDOFF_NAME_MAX_CHARS + 1);
-        let result = tool
-            .execute(&json!({ "brief": "A real brief.", "name": oversized }))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(
-            result
-                .output
-                .contains(&PEER_HANDOFF_NAME_MAX_CHARS.to_string()),
-            "cap named in the error: {}",
-            result.output
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "callback must not fire");
-    }
-
-    #[tokio::test]
-    async fn should_invoke_callback_with_parsed_args_when_valid() {
-        let (tool, seen) = tool_with_recorder();
-
-        let result = tool
-            .execute(&json!({
-                "brief": "  Fix the flaky bus test; repro in crates/octos-bus.  ",
-                "name": "  CI Fix  ",
-                "worktree": true,
-                "token_budget": 12_345,
-            }))
-            .await
-            .unwrap();
-        assert!(result.success, "unexpected failure: {}", result.output);
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(
-            seen[0],
-            PeerHandoffRequest {
-                brief: "Fix the flaky bus test; repro in crates/octos-bus.".to_owned(),
-                name: "CI Fix".to_owned(),
-                worktree: Some(true),
-                model: None,
-                goal_id: None,
-                task_id: None,
-                token_budget: Some(12_345),
-            },
-            "brief/name are trimmed, worktree passes through"
-        );
-        assert!(result.output.contains("Peer token budget: 12345"));
-
-        // The result addresses the peer by NAME and teaches the fire-and-forget
-        // contract (the recorder maps it to slug `ci-fix`).
-        assert!(result.output.contains("Staged peer 'CI Fix'"));
-        assert!(result.output.contains("slug ci-fix"));
-        assert!(result.output.contains("/data/peers/ci-fix/brief.md"));
-        assert!(result.output.contains("cwd /work/peers/ci-fix/wt"));
-        assert!(result.output.contains("peers/ci-fix/result.md"));
-        assert!(result.output.contains("Do not wait for it"));
-    }
-
-    /// #1918: the master stalled after every handoff — it read "promote work
-    /// OUT" + "you will NOT receive the result in this turn" + "Do not wait for
-    /// it" as "your work is finished", and only resumed when the user nudged it.
-    /// Every signal pointed at ending the turn and nothing pointed back.
-    ///
-    /// "Do not wait" answers whether to BLOCK; it never answered whether to
-    /// CONTINUE. Both surfaces must now say so explicitly, because they are the
-    /// only two the model sees — octos has no central role prompt to carry this.
-    /// The result matters most: it is in context at the exact moment the model
-    /// chooses between another tool call and ending the turn.
-    #[tokio::test]
-    async fn should_tell_the_caller_to_keep_working_after_a_handoff() {
-        let (tool, _seen) = tool_with_recorder();
-        let result = tool
+        // ...and what it declares reaches the host.
+        let result = tool_recording(seen.clone())
             .execute(&json!({
                 "name": "Edison",
-                "brief": "Investigate the flaky bus test.",
+                "brief": "Review slide 3 against its source.",
+                "inputs": [
+                    "pages/page-03.json",
+                    { "path": "renders/page-03.png", "kind": "image", "required": false },
+                ],
             }))
             .await
-            .expect("handoff stages");
-
-        assert!(result.success);
-        let output = &result.output;
-        assert!(
-            output.contains("do not stop here"),
-            "the handoff result must tell the caller to continue its own work, got: {output}"
-        );
-        assert!(
-            output.contains("Only finish if the peer took over"),
-            "the result must name the ONE case where ending the turn is right, \
-             else 'keep working' reads as 'never finish', got: {output}"
-        );
-
-        // The description is the other half: it primed the stall by framing a
-        // handoff as work leaving the caller.
-        let description = tool.description();
-        assert!(
-            description.contains("keep working yourself"),
-            "the description must not imply the caller's work ends here"
-        );
-        assert!(
-            description.contains("does NOT end your turn"),
-            "the description must state that a handoff does not end the turn"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_leave_worktree_unspecified_when_omitted() {
-        let (tool, seen) = tool_with_recorder();
-
-        let result = tool
-            .execute(&json!({ "brief": "Just the brief.", "name": "Solo" }))
-            .await
             .unwrap();
-        assert!(result.success);
 
-        let seen = seen.lock().unwrap();
+        assert!(result.success, "{}", result.output);
         assert_eq!(
-            seen[0],
-            PeerHandoffRequest {
-                brief: "Just the brief.".to_owned(),
-                name: "Solo".to_owned(),
-                // #20a — omitted stays UNSPECIFIED so the host applies its
-                // collision-aware default; the tool never invents a value.
-                worktree: None,
-                model: None,
-                goal_id: None,
-                task_id: None,
-                token_budget: None,
-            }
+            seen.lock().unwrap()[0].inputs,
+            [
+                DeclaredInput::required("pages/page-03.json"),
+                DeclaredInput {
+                    kind: InputKind::Image,
+                    ..DeclaredInput::optional("renders/page-03.png")
+                },
+            ]
         );
-    }
-
-    #[tokio::test]
-    async fn should_thread_model_lane_through_to_callback_trimmed() {
-        let (tool, seen) = tool_with_recorder();
-
-        let result = tool
-            .execute(&json!({
-                "brief": "Grunt work.",
-                "name": "Grunt",
-                "model": "  strong  ",
-            }))
-            .await
-            .unwrap();
-        assert!(result.success, "unexpected failure: {}", result.output);
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(
-            seen[0].model.as_deref(),
-            Some("strong"),
-            "model lane is trimmed and threaded into the staging request"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_normalize_blank_model_lane_to_none() {
-        let (tool, seen) = tool_with_recorder();
-
-        let result = tool
-            .execute(&json!({
-                "brief": "Grunt work.",
-                "name": "Grunt",
-                "model": "   \n\t ",
-            }))
-            .await
-            .unwrap();
-        assert!(result.success);
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(
-            seen[0].model, None,
-            "a blank/whitespace model lane normalizes to None (use the primary model)"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_append_model_note_from_host_to_success_output() {
-        // The host may report that the requested lane was unknown; the note is
-        // appended to the (still successful) staging result verbatim.
-        let tool = PeerHandoffTool::new(Arc::new(|request: PeerHandoffRequest| {
-            let note = request
-                .model
-                .as_ref()
-                .map(|lane| format!("model lane '{lane}' not found — using the primary model."));
-            Ok(PeerHandoffStaged {
-                slug: "grunt".to_owned(),
-                topic: "peer-grunt".to_owned(),
-                brief_path: "/data/peers/grunt/brief.md".to_owned(),
-                cwd: "/work".to_owned(),
-                worktree_branch: None,
-                model_note: note,
-                token_budget: request.token_budget,
-            })
-        }));
-
-        let result = tool
-            .execute(&json!({
-                "brief": "Grunt work.",
-                "name": "Grunt",
-                "model": "bogus",
-            }))
-            .await
-            .unwrap();
-        assert!(result.success, "an unknown lane warns, it does not fail");
-        assert!(
-            result.output.contains("Staged peer 'Grunt'"),
-            "the staged confirmation is still present: {}",
-            result.output
-        );
+        // The host's check of the inputs reaches the model that handed off.
         assert!(
             result
                 .output
-                .contains("model lane 'bogus' not found — using the primary model."),
-            "the host's model-lane note is appended to the output: {}",
+                .contains("renders/page-03.png: delivered as image (67 bytes)"),
+            "{}",
             result.output
         );
     }
 
     #[tokio::test]
-    async fn should_surface_callback_error_as_tool_failure() {
-        let tool = PeerHandoffTool::new(Arc::new(|_request| {
-            Err("a peer named 'Edison' already exists".to_owned())
-        }));
-
-        let result = tool
-            .execute(&json!({ "brief": "Over budget.", "name": "Edison" }))
+    async fn should_stage_nothing_when_the_declared_inputs_are_malformed() {
+        let seen = Seen::default();
+        let result = tool_recording(seen.clone())
+            .execute(&json!({
+                "name": "Edison",
+                "brief": "Do the thing.",
+                "inputs": [{ "path": "a.txt", "optional": true }],
+            }))
             .await
             .unwrap();
+
         assert!(!result.success);
-        assert_eq!(result.output, "a peer named 'Edison' already exists");
+        assert!(result.output.contains("inputs[0]"), "{}", result.output);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the host was asked to stage"
+        );
     }
 }

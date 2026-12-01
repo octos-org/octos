@@ -19,7 +19,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::peer_io;
+use super::{
+    app_binding::{PeerContextBinding, PeerHostBinding, host_token_matches},
+    peer_io,
+};
 
 /// Directory (under the profile data dir) of the purge tombstones.
 pub(crate) const PEER_PURGES_DIR: &str = "peer-purges";
@@ -58,6 +61,226 @@ impl PurgeTombstone {
                 .as_deref()
                 .is_some_and(|name| name.trim().eq_ignore_ascii_case(ident))
     }
+}
+
+/// Pre-erase authorization and deletion scope for an unfinished purge (#2712
+/// State 1). This is not a tombstone and never authorizes a retry by itself:
+/// the caller must still prove the originator, host token and live route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PurgeIntent {
+    pub(crate) version: u32,
+    pub(crate) slug: String,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    pub(crate) originator: String,
+    pub(crate) binding: PeerHostBinding,
+    pub(crate) contexts: Vec<(String, PeerContextBinding)>,
+    /// RFC 3339. Retries may resume only before this bounded deadline.
+    pub(crate) expires_at: String,
+}
+
+impl PurgeIntent {
+    pub(crate) fn new(
+        slug: String,
+        name: Option<String>,
+        originator: String,
+        binding: PeerHostBinding,
+        contexts: Vec<(String, PeerContextBinding)>,
+    ) -> Self {
+        Self {
+            version: 1,
+            slug,
+            name,
+            originator,
+            binding,
+            contexts,
+            expires_at: (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339(),
+        }
+    }
+
+    fn names(&self, ident: &str) -> bool {
+        let ident = ident.trim();
+        ident == self.slug
+            || self
+                .name
+                .as_deref()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case(ident))
+    }
+
+    fn expired(&self) -> bool {
+        chrono::DateTime::parse_from_rfc3339(&self.expires_at)
+            .map(|expires| expires <= chrono::Utc::now())
+            .unwrap_or(true)
+    }
+}
+
+const PURGE_INTENT_READ_CAP: usize = peer_io::PEER_FILE_READ_CAP_LARGE;
+const PURGE_INTENT_SCAN_CAP: usize = 1024;
+
+fn intents_dir(peers_root: &Path) -> Option<PathBuf> {
+    purges_dir(peers_root).map(|dir| dir.join("intents"))
+}
+
+fn intent_path(peers_root: &Path, slug: &str) -> Option<PathBuf> {
+    if !super::peer_slug_is_safe(slug) {
+        return None;
+    }
+    Some(intents_dir(peers_root)?.join(format!("{slug}.json")))
+}
+
+/// Persist the complete authorized scope before the first erase. Rewriting an
+/// intent is safe: the atomic durable write leaves either the old or new full
+/// snapshot after a crash, never a partial JSON document.
+pub(crate) fn write_purge_intent(peers_root: &Path, intent: &PurgeIntent) -> std::io::Result<()> {
+    let Some(dir) = intents_dir(peers_root) else {
+        return Err(std::io::Error::other("peers root has no parent"));
+    };
+    if intent.version != 1 {
+        return Err(std::io::Error::other("unsupported purge intent version"));
+    }
+    let body = serde_json::to_string(intent).map_err(std::io::Error::other)?;
+    if body.len() > PURGE_INTENT_READ_CAP {
+        return Err(std::io::Error::other("purge intent exceeds its read cap"));
+    }
+    std::fs::create_dir_all(&dir)?;
+    peer_io::write_peer_file_durable(&dir, &format!("{}.json", intent.slug), &body)
+}
+
+pub(crate) fn remove_purge_intent(peers_root: &Path, slug: &str) -> std::io::Result<()> {
+    let Some(dir) = intents_dir(peers_root) else {
+        return Ok(());
+    };
+    let Some(path) = intent_path(peers_root, slug) else {
+        return Ok(());
+    };
+    remove_tree_within(&dir, &path).map(|_| ())
+}
+
+fn read_purge_intent(peers_root: &Path, slug: &str) -> Option<PurgeIntent> {
+    let path = intent_path(peers_root, slug)?;
+    let dir = path.parent()?;
+    let leaf = path.file_name()?.to_str()?;
+    let body = peer_io::read_peer_file(dir, leaf, PURGE_INTENT_READ_CAP)?;
+    let intent: PurgeIntent = serde_json::from_str(&body).ok()?;
+    (intent.version == 1 && intent.slug == slug).then_some(intent)
+}
+
+fn find_purge_intent(
+    peers_root: &Path,
+    ident: &str,
+    originator: &str,
+    host_token: Option<&str>,
+) -> Option<PurgeIntent> {
+    let authorized = |intent: &PurgeIntent| {
+        intent.originator == originator && host_token_matches(&intent.binding, host_token)
+    };
+    if super::peer_slug_is_safe(ident)
+        && let Some(intent) = read_purge_intent(peers_root, ident)
+        && intent.names(ident)
+        && authorized(&intent)
+    {
+        return Some(intent);
+    }
+    let entries = std::fs::read_dir(intents_dir(peers_root)?).ok()?;
+    for entry in entries.flatten().take(PURGE_INTENT_SCAN_CAP) {
+        let slug = entry.file_name().to_string_lossy().into_owned();
+        let Some(slug) = slug.strip_suffix(".json") else {
+            continue;
+        };
+        if let Some(intent) = read_purge_intent(peers_root, slug)
+            && intent.names(ident)
+            && authorized(&intent)
+        {
+            return Some(intent);
+        }
+    }
+    None
+}
+
+/// Resolve a State-1 retry only when all of these independent facts hold:
+/// originator + host token still match, the intent is unexpired, and the slug
+/// is either the same staged generation or carries its unfinalized tombstone.
+/// Unknown ids, forged scope and a later finalized generation all fail closed.
+pub(crate) fn purge_intent_for_retry(
+    peers_root: &Path,
+    ident: &str,
+    originator: &str,
+    host_token: Option<&str>,
+) -> Option<PurgeIntent> {
+    let intent = find_purge_intent(peers_root, ident, originator, host_token)?;
+    if intent.expired() {
+        let _ = remove_purge_intent(peers_root, &intent.slug);
+        return None;
+    }
+    if intent.originator != originator || !host_token_matches(&intent.binding, host_token) {
+        return None;
+    }
+    let staged_binding = super::app_binding::read_peer_host_binding(peers_root, &intent.slug);
+    if staged_binding
+        .as_ref()
+        .is_some_and(|binding| binding != &intent.binding)
+    {
+        // An unfinalized slug alone must never override a newer staged
+        // generation. Its own binding is the generation fence.
+        return None;
+    }
+    let same_staged_generation = staged_binding.is_some();
+    let unfinished_residue = slug_tombstone_exists(peers_root, &intent.slug)
+        && !slug_tombstone_is_finalized(peers_root, &intent.slug);
+    (same_staged_generation || unfinished_residue).then_some(intent)
+}
+
+/// Whether a slug still has recovery authority that could erase its directory.
+/// Reservation must not admit a new generation while either an unexpired intent
+/// or an unfinalized slug record exists, regardless of whether its new binding
+/// has been written yet.
+pub(crate) fn purge_recovery_in_progress(peers_root: &Path, slug: &str) -> bool {
+    (slug_tombstone_exists(peers_root, slug) && !slug_tombstone_is_finalized(peers_root, slug))
+        || read_purge_intent(peers_root, slug).is_some_and(|intent| !intent.expired())
+}
+
+/// Complete only the metadata tail of a purge whose token tombstone proves the
+/// destructive erase already finished. This covers a crash before slug
+/// finalization or intent cleanup without ever repeating that erase. Expiry is
+/// deliberately irrelevant here: no new deletion authority is granted.
+pub(crate) fn finish_purge_metadata_after_token_tombstone(
+    peers_root: &Path,
+    tombstone: &PurgeTombstone,
+    host_token: Option<&str>,
+) -> std::io::Result<bool> {
+    let Some(intent) = find_purge_intent(
+        peers_root,
+        &tombstone.slug,
+        &tombstone.originator,
+        host_token,
+    ) else {
+        return Ok(false);
+    };
+    if intent.originator != tombstone.originator || !host_token_matches(&intent.binding, host_token)
+    {
+        return Ok(false);
+    }
+    // A different staged binding is a later generation, not metadata for this
+    // purge. Leave both its slug record and the old intent untouched.
+    if super::app_binding::read_peer_host_binding(peers_root, &intent.slug)
+        .is_some_and(|binding| binding != intent.binding)
+    {
+        return Ok(false);
+    }
+    finalize_slug_tombstone(peers_root, &intent.slug, &tombstone.purged_at)?;
+    remove_purge_intent(peers_root, &intent.slug)?;
+    Ok(true)
+}
+
+/// A real non-symlink peer residue directory, without requiring `brief.md`.
+/// Missing paths are handled separately by the idempotent erase.
+pub(crate) fn purge_residue_dir(peers_root: &Path, slug: &str) -> Option<PathBuf> {
+    if !super::peer_slug_is_safe(slug) {
+        return None;
+    }
+    let dir = peers_root.join(slug);
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    (meta.is_dir() && !meta.file_type().is_symlink()).then_some(dir)
 }
 
 fn purges_dir(peers_root: &Path) -> Option<PathBuf> {
@@ -270,174 +493,121 @@ pub(crate) fn is_real_path(path: &Path) -> bool {
     dunce::canonicalize(path).is_ok_and(|real| real == path)
 }
 
+/// #2026 review (BH3GEI) — why a slug must NOT be reopened or forked right
+/// now: a purge tombstone (finalized OR not) means the erase owns the slug's
+/// residue, and a live (unexpired) purge intent means a purge / its recovery
+/// is still in progress. `peer_reopen` would otherwise delete the purge's
+/// close marker and revive a purged peer, and `peer_fork` would copy the
+/// residue brief into a fresh slug. The #3332 fence on `reserve_*` guards
+/// only the NEW slug; this guard covers the SOURCE.
+pub(crate) fn purge_blocks_peer_reuse(
+    peers_root: &Path,
+    slug: &str,
+    _originator: &str,
+) -> Option<&'static str> {
+    if slug_tombstone_exists(peers_root, slug) {
+        return Some("a purge tombstone");
+    }
+    // Existence, not an authorized retry: ANY live intent for this slug
+    // means a purge / its recovery is in progress, regardless of who would
+    // be allowed to resume it. `find_purge_intent` filters by originator +
+    // host token, which is the wrong lens here.
+    if read_purge_intent(peers_root, slug).is_some_and(|intent| !intent.expired()) {
+        return Some("a pending purge intent / recovery in progress");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peers::app_binding::token_digest;
+
+    fn fixture_intent() -> PurgeIntent {
+        PurgeIntent::new(
+            "mail".into(),
+            Some("Mail".into()),
+            "api:owner".into(),
+            PeerHostBinding {
+                version: 1,
+                cwd: PathBuf::from("/tmp/mail-workspace"),
+                memory_namespace: "app/mail/acct-1".into(),
+                token_sha256: token_digest("owner-token"),
+            },
+            Vec::new(),
+        )
+    }
 
     #[test]
-    fn should_finish_an_in_flight_peer_write_before_removing_its_directory() {
-        use std::{sync::mpsc, time::Duration};
+    fn state1_intent_requires_owner_token_and_the_same_unfinished_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let peers_root = dir.path().join("peers");
+        std::fs::create_dir_all(peers_root.join("mail")).unwrap();
+        let intent = fixture_intent();
+        write_purge_intent(&peers_root, &intent).unwrap();
+        write_slug_tombstone(&peers_root, "mail", "2026-11-20T00:00:00Z").unwrap();
 
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("peers");
-        let peer = root.join("news");
-        let sibling = root.join("mail");
-        std::fs::create_dir_all(&peer).unwrap();
-        std::fs::create_dir_all(&sibling).unwrap();
-        std::fs::write(peer.join("brief.md"), "fictional peer").unwrap();
-        let (started, release) = peer_io::mutation_test_hook::pause_append(&peer);
-        let writer_path = peer.clone();
-        let writer = std::thread::spawn(move || {
-            peer_io::append_peer_line(&writer_path, "tool_audit.jsonl", "cancelled\n")
-        });
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (removed_tx, removed_rx) = mpsc::channel();
-        let removal_path = peer.clone();
-        let remover = std::thread::spawn(move || {
-            let result = remove_tree_within(&root, &removal_path);
-            removed_tx.send(result).unwrap();
-        });
-        let early_removal = removed_rx.recv_timeout(Duration::from_millis(100));
-        // A different peer remains writable while this peer is held.
-        let sibling_result = peer_io::append_peer_line(&sibling, "tool_audit.jsonl", "kept\n");
-        release.send(()).unwrap();
-        let write_result = writer.join().unwrap();
-        remover.join().unwrap();
         assert!(
-            early_removal.is_err(),
-            "purge raced an in-flight peer file mutation"
+            purge_intent_for_retry(&peers_root, "mail", "api:other", Some("owner-token")).is_none()
         );
-        write_result.expect("the admitted write finishes before removal");
         assert!(
-            removed_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap()
+            purge_intent_for_retry(&peers_root, "mail", "api:owner", Some("forged-token"))
+                .is_none()
         );
-        sibling_result.unwrap();
         assert!(
-            !peer.exists(),
-            "no leaf or temporary file survives deletion"
+            purge_intent_for_retry(&peers_root, "unknown", "api:owner", Some("owner-token"))
+                .is_none()
         );
+        // A process-local reader has no in-memory authority: this is the same
+        // durable re-read a restarted owner performs.
         assert_eq!(
-            std::fs::read_to_string(sibling.join("tool_audit.jsonl")).unwrap(),
-            "kept\n"
+            purge_intent_for_retry(&peers_root, "Mail", "api:owner", Some("owner-token")),
+            Some(intent)
         );
+
+        finalize_slug_tombstone(&peers_root, "mail", "2026-11-20T00:01:00Z").unwrap();
+        assert!(
+            purge_intent_for_retry(&peers_root, "mail", "api:owner", Some("owner-token")).is_none(),
+            "an old intent must never erase a later finalized generation"
+        );
+    }
+
+    #[test]
+    fn display_name_retry_skips_another_owners_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let peers_root = dir.path().join("peers");
+        std::fs::create_dir_all(peers_root.join("mail-a")).unwrap();
+        std::fs::create_dir_all(peers_root.join("mail-b")).unwrap();
+        let mut shadow = fixture_intent();
+        shadow.slug = "mail-a".into();
+        shadow.originator = "api:other".into();
+        shadow.binding.token_sha256 = token_digest("other-token");
+        let mut authorized = fixture_intent();
+        authorized.slug = "mail-b".into();
+        write_purge_intent(&peers_root, &shadow).unwrap();
+        write_purge_intent(&peers_root, &authorized).unwrap();
+        write_slug_tombstone(&peers_root, "mail-a", "2026-11-20T00:00:00Z").unwrap();
+        write_slug_tombstone(&peers_root, "mail-b", "2026-11-20T00:00:00Z").unwrap();
+
         assert_eq!(
-            peer_io::append_peer_line(&peer, "tool_audit.jsonl", "late\n")
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::NotFound,
-            "a late cancelled tool must not recreate the erased peer",
+            purge_intent_for_retry(&peers_root, "Mail", "api:owner", Some("owner-token")),
+            Some(authorized)
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn should_refuse_to_erase_through_a_symlink_when_it_leaves_the_root() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir_all(root.join("inner")).unwrap();
-        std::fs::create_dir_all(outside.join("victim")).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
-        assert!(remove_tree_within(&root, &root.join("link/victim")).is_err());
+    fn expired_state1_intent_is_removed_and_cannot_authorize_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let peers_root = dir.path().join("peers");
+        std::fs::create_dir_all(peers_root.join("mail")).unwrap();
+        let mut intent = fixture_intent();
+        intent.expires_at = "2000-01-01T00:00:00Z".into();
+        write_purge_intent(&peers_root, &intent).unwrap();
+        write_slug_tombstone(&peers_root, "mail", "2026-11-20T00:00:00Z").unwrap();
+
         assert!(
-            outside.join("victim").is_dir(),
-            "nothing outside is removed"
+            purge_intent_for_retry(&peers_root, "mail", "api:owner", Some("owner-token")).is_none()
         );
-        // The link itself is removed as a link, never followed.
-        assert!(remove_tree_within(&root, &root.join("link")).unwrap());
-        assert!(outside.join("victim").is_dir());
-        assert!(remove_tree_within(&root, &root.join("inner")).unwrap());
-        assert!(!remove_tree_within(&root, &root.join("gone")).unwrap());
-    }
-
-    #[test]
-    fn tombstone_errors_round_trip_and_old_format_defaults_empty() {
-        let mut t = tombstone("news");
-        assert!(t.errors.is_empty(), "a clean purge carries no errors");
-        t.errors
-            .push(String::from("memory namespace: remove failed"));
-        let rendered = serde_json::to_string(&t).unwrap();
-        assert!(
-            rendered.contains("memory namespace: remove failed"),
-            "errors must be recorded on the tombstone"
-        );
-        let back: PurgeTombstone = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(back.errors.len(), 1);
-        // A pre-#2659 tombstone carries no errors field; the additive
-        // default keeps old records loadable and reads as a clean purge.
-        let legacy_json = concat!(
-            "{\"slug\":\"news\",\"originator\":\"dev:api:host#system\",",
-            "\"memory_namespace\":\"app/news/acct-1\",",
-            "\"purged_at\":\"2026-09-30T00:00:00Z\"}",
-        );
-        let legacy: PurgeTombstone = serde_json::from_str(legacy_json).unwrap();
-        assert!(legacy.errors.is_empty());
-    }
-    fn tombstone(slug: &str) -> PurgeTombstone {
-        PurgeTombstone {
-            slug: slug.into(),
-            name: Some("News".into()),
-            originator: "dev:api:host#system".into(),
-            memory_namespace: "app/news/acct-1".into(),
-            purged_at: "2026-09-30T00:00:00Z".into(),
-            errors: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn should_find_the_tombstone_by_token_and_slug_when_a_peer_was_purged() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path().join("peers");
-        std::fs::create_dir_all(&peers_root).unwrap();
-        let (token, digest) = super::super::app_binding::mint_host_token().unwrap();
-        let record = tombstone("news");
-        write_slug_tombstone(&peers_root, "news", &record.purged_at).unwrap();
-        write_token_tombstone(&peers_root, &digest, &record).unwrap();
-        let found = tombstone_for_token(&peers_root, &token).unwrap();
-        assert!(found.names("news") && found.names("NEWS") && !found.names("mail"));
-        assert!(tombstone_for_token(&peers_root, "other-token").is_none());
-        assert!(slug_is_purged(&peers_root, "news"));
-        assert!(!slug_is_purged(&peers_root, "mail"));
-    }
-
-    #[test]
-    fn should_not_count_a_slug_as_purged_when_a_peer_is_staged_under_it_again() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path().join("peers");
-        std::fs::create_dir_all(peers_root.join("news")).unwrap();
-        let record = tombstone("news");
-        write_slug_tombstone(&peers_root, "news", &record.purged_at).unwrap();
-        // No digest: only the slug tombstone exists, no token record.
-        write_token_tombstone(&peers_root, "", &record).unwrap();
-        assert!(slug_is_purged(&peers_root, "news"));
-        std::fs::write(peers_root.join("news/brief.md"), "again").unwrap();
-        assert!(!slug_is_purged(&peers_root, "news"));
-    }
-
-    #[test]
-    fn should_finalize_a_slug_tombstone_only_when_the_purge_completes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path().join("peers");
-        std::fs::create_dir_all(&peers_root).unwrap();
-        let record = tombstone("news");
-        // The initial record stays unfinalized: the erase has not completed,
-        // so a staged, unbound dir under the slug must read as debris.
-        write_slug_tombstone(&peers_root, "news", &record.purged_at).unwrap();
-        assert!(slug_tombstone_exists(&peers_root, "news"));
-        assert!(!slug_tombstone_is_finalized(&peers_root, "news"));
-        // Finalizing completes it, and the stale-session refusal (`slug_is_purged`)
-        // keeps reading the record regardless of its state.
-        finalize_slug_tombstone(&peers_root, "news", &record.purged_at).unwrap();
-        assert!(slug_tombstone_is_finalized(&peers_root, "news"));
-        assert!(slug_is_purged(&peers_root, "news"));
-        // A record left by an older kernel (a bare timestamp) reads as
-        // finalized: it predates the debris check.
-        let record = tombstone("mail");
-        write_slug_record(&peers_root, "mail", &record.purged_at).unwrap();
-        assert!(slug_tombstone_is_finalized(&peers_root, "mail"));
-        assert!(!slug_tombstone_is_finalized(&peers_root, "never-purged"));
+        assert!(read_purge_intent(&peers_root, "mail").is_none());
     }
 }

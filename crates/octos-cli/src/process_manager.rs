@@ -31,6 +31,34 @@ const WEBHOOK_BASE_PORT: u16 = 9321;
 /// Base port for auto-assigned API channel servers (serve mode).
 const API_BASE_PORT: u16 = 9401;
 
+#[cfg(feature = "api")]
+fn gateway_api_auth_token(profile: &UserProfile, command: &Command) -> Option<String> {
+    let channel_token = profile
+        .config
+        .channels
+        .iter()
+        .find_map(|channel| match channel {
+            ChannelCredentials::Api { auth_token, .. } => Some(auth_token.as_deref()),
+            _ => None,
+        })
+        .flatten();
+    octos_bus::api_channel::resolve_api_token_with_env(channel_token, |name| {
+        let value = match command.as_std().get_envs().find(|(key, _)| *key == name) {
+            Some((_, value)) => value.and_then(|value| value.to_str().map(str::to_owned)),
+            None => std::env::var(name).ok(),
+        }?;
+        // Relative config roots are interpreted from the child's cwd.
+        if matches!(name, "HOME" | "OCTOS_DATA_DIR")
+            && !value.is_empty()
+            && Path::new(&value).is_relative()
+            && let Some(cwd) = command.as_std().get_current_dir()
+        {
+            return Some(cwd.join(value).to_string_lossy().into_owned());
+        }
+        Some(value)
+    })
+}
+
 /// Manages gateway and bridge child processes — one of each per user profile.
 pub struct ProcessManager {
     processes: Arc<RwLock<HashMap<String, GatewayProcess>>>,
@@ -72,6 +100,13 @@ pub struct ProcessManager {
     solo_in_process: bool,
 }
 
+#[cfg(feature = "api")]
+pub(crate) struct GatewayApiEndpoint {
+    pub(crate) port: u16,
+    pub(crate) token: Option<String>,
+    pub(crate) data_dir: PathBuf,
+}
+
 struct GatewayProcess {
     pid: u32,
     started_at: DateTime<Utc>,
@@ -81,6 +116,12 @@ struct GatewayProcess {
     webhook_port: Option<u16>,
     /// API channel port this gateway is listening on (if any).
     api_port: Option<u16>,
+    /// Credential captured with the child's channel config and environment.
+    #[cfg(feature = "api")]
+    api_auth_token: Option<String>,
+    /// Store captured at spawn, not a later edit of the profile configuration.
+    #[cfg(feature = "api")]
+    data_dir: PathBuf,
     /// Ring buffer of recent log lines so new subscribers can see history.
     log_history: Arc<Mutex<Vec<String>>>,
 }
@@ -653,6 +694,8 @@ impl ProcessManager {
             }
         }
 
+        #[cfg(feature = "api")]
+        let api_auth_token = gateway_api_auth_token(profile, &cmd);
         tracing::debug!(profile = %profile.id, "start: spawning gateway subprocess");
         let mut child = cmd.spawn()?;
         tracing::debug!(profile = %profile.id, "start: gateway subprocess spawned");
@@ -671,6 +714,10 @@ impl ProcessManager {
             stop_tx,
             webhook_port: feishu_port,
             api_port,
+            #[cfg(feature = "api")]
+            api_auth_token,
+            #[cfg(feature = "api")]
+            data_dir,
             log_history: log_history.clone(),
         };
 
@@ -780,6 +827,7 @@ impl ProcessManager {
                     if let Some(weak) = pm_weak.clone() {
                         let pid2 = profile_id.clone();
                         let ps2 = profile_store_for_restart.clone();
+                        let history = log_history.clone();
                         // Use spawn_local-safe pattern: sleep then restart on current runtime
                         let rt = tokio::runtime::Handle::current();
                         std::thread::spawn(move || {
@@ -796,6 +844,19 @@ impl ProcessManager {
                                                 profile = %pid2,
                                                 "skipping auto-restart: no LLM provider configured"
                                             );
+                                            return;
+                                        }
+                                        // T-0654: a gateway refused its bot (taken, or no
+                                        // usable lock), even after the startup check,
+                                        // would only be refused again.
+                                        let refused = history
+                                            .lock()
+                                            .await
+                                            .iter()
+                                            .find(|line| line.contains(crate::bot_owner::REFUSED) || line.contains("feishu channel refused:"))
+                                            .map(|line| line.trim().to_string());
+                                        if let Some(line) = refused {
+                                            pm.record_configuration_error(&pid2, line).await;
                                             return;
                                         }
                                         if pm.has_configuration_error(&pid2).await {
@@ -1031,6 +1092,43 @@ impl ProcessManager {
     pub async fn api_port(&self, profile_id: &str) -> Option<u16> {
         let procs = self.processes.read().await;
         procs.get(profile_id).and_then(|p| p.api_port)
+    }
+
+    /// Resolve an exact profile's running API endpoint and matching credential.
+    #[cfg(feature = "api")]
+    pub(crate) async fn api_endpoint(&self, profile_id: &str) -> Option<GatewayApiEndpoint> {
+        let procs = self.processes.read().await;
+        let process = procs.get(profile_id)?;
+        Some(GatewayApiEndpoint {
+            port: process.api_port?,
+            token: process.api_auth_token.clone(),
+            data_dir: process.data_dir.clone(),
+        })
+    }
+
+    #[cfg(all(test, feature = "api"))]
+    pub(crate) async fn register_api_port_for_test(
+        &self,
+        profile: &UserProfile,
+        port: u16,
+        command: &Command,
+    ) {
+        let (log_tx, _) = broadcast::channel(1);
+        let (stop_tx, _) = watch::channel(false);
+        self.processes.write().await.insert(
+            profile.id.clone(),
+            GatewayProcess {
+                pid: 0,
+                started_at: Utc::now(),
+                log_tx,
+                stop_tx,
+                webhook_port: None,
+                api_port: Some(port),
+                api_auth_token: gateway_api_auth_token(profile, command),
+                data_dir: self.profile_store.resolve_data_dir(profile),
+                log_history: Arc::new(Mutex::new(Vec::new())),
+            },
+        );
     }
 
     /// Find the first running profile that has an API channel port.
@@ -1524,656 +1622,4 @@ fn find_node() -> Result<PathBuf> {
         }
     }
     bail!("node not found — install Node.js to use managed WhatsApp bridges")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::profiles::{ProfileConfig, ProfileStore, UserProfile};
-    use chrono::Utc;
-    use std::collections::HashSet;
-    use std::sync::Arc;
-
-    /// Create a temporary ProfileStore backed by a real temp directory.
-    fn temp_profile_store() -> (tempfile::TempDir, Arc<ProfileStore>) {
-        let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let store = ProfileStore::open_unified(dir.path()).expect("failed to open profile store");
-        (dir, Arc::new(store))
-    }
-
-    /// Build a minimal UserProfile for testing.
-    fn test_profile(id: &str, channels: Vec<ChannelCredentials>) -> UserProfile {
-        UserProfile {
-            id: id.to_string(),
-            name: id.to_string(),
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            public_subdomain: None,
-            config: ProfileConfig {
-                channels,
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        }
-    }
-
-    fn make_pm() -> (tempfile::TempDir, ProcessManager) {
-        let (dir, store) = temp_profile_store();
-        (dir, ProcessManager::new(store))
-    }
-
-    #[test]
-    fn should_store_host_asr_language_for_spawned_gateways() {
-        let (_dir, pm) = make_pm();
-        let pm = pm.with_host_asr_language(Some("English".to_string()));
-        assert_eq!(pm.host_asr_language.as_deref(), Some("English"));
-    }
-
-    // ── solo in-process gateway-start guard ───────────────────────────
-
-    #[test]
-    fn should_default_to_gateway_starts_allowed_outside_solo_serve() {
-        let (_dir, pm) = make_pm();
-        assert!(!pm.solo_in_process);
-    }
-
-    #[tokio::test]
-    async fn should_refuse_gateway_start_when_solo_serve_hosts_profiles_in_process() {
-        let (_dir, pm) = make_pm();
-        let pm = pm.with_solo_in_process(true);
-        let profile = test_profile("solo-profile", vec![]);
-        let err = pm
-            .start(&profile)
-            .await
-            .expect_err("solo in-process serve must refuse gateway starts");
-        let message = err.to_string();
-        assert!(
-            message.contains("solo-profile")
-                && message.contains("solo serve hosts profiles in-process"),
-            "refusal must name the profile and the in-process ownership, got: {message}"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_refuse_gateway_restart_when_solo_serve_hosts_profiles_in_process() {
-        let (_dir, pm) = make_pm();
-        let pm = pm.with_solo_in_process(true);
-        let profile = test_profile("solo-profile", vec![]);
-        let err = pm
-            .restart(&profile)
-            .await
-            .expect_err("restart delegates to start, so the solo guard must fire");
-        assert!(
-            err.to_string()
-                .contains("solo serve hosts profiles in-process"),
-            "got: {err}"
-        );
-    }
-
-    // ── port_available ────────────────────────────────────────────────
-
-    #[test]
-    fn should_report_bound_port_as_unavailable() {
-        let listener =
-            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("failed to bind ephemeral port");
-        let port = listener.local_addr().unwrap().port();
-        assert!(!port_available(port));
-    }
-
-    #[test]
-    fn should_report_free_port_as_available() {
-        // Bind then drop to get a port that was recently free.
-        let port = {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-                .expect("failed to bind ephemeral port");
-            listener.local_addr().unwrap().port()
-        };
-        // Port should be free now (barring TIME_WAIT race, very unlikely on localhost).
-        assert!(port_available(port));
-    }
-
-    // ── allocate_webhook_port ─────────────────────────────────────────
-
-    #[test]
-    fn should_allocate_webhook_port_from_base_when_no_existing() {
-        let (_dir, pm) = make_pm();
-        let procs = HashMap::new();
-        let port = pm.allocate_webhook_port(&procs);
-        assert_eq!(port, WEBHOOK_BASE_PORT);
-    }
-
-    #[test]
-    fn should_skip_used_webhook_ports() {
-        let (_dir, pm) = make_pm();
-        let mut procs = HashMap::new();
-        // Simulate a process using the base webhook port.
-        let (log_tx, _) = broadcast::channel(1);
-        let (stop_tx, _) = watch::channel(false);
-        procs.insert(
-            "existing".to_string(),
-            GatewayProcess {
-                pid: 1,
-                started_at: Utc::now(),
-                log_tx,
-                stop_tx,
-                webhook_port: Some(WEBHOOK_BASE_PORT),
-                api_port: None,
-                log_history: Arc::new(Mutex::new(Vec::new())),
-            },
-        );
-        let port = pm.allocate_webhook_port(&procs);
-        assert!(port > WEBHOOK_BASE_PORT);
-        // Should not collide with the existing port.
-        assert_ne!(port, WEBHOOK_BASE_PORT);
-    }
-
-    // ── allocate_api_port ─────────────────────────────────────────────
-
-    #[test]
-    fn should_allocate_api_port_from_base_when_no_existing() {
-        let (_dir, pm) = make_pm();
-        let procs = HashMap::new();
-        let port = pm.allocate_api_port(&procs);
-        assert!(port >= API_BASE_PORT);
-    }
-
-    #[test]
-    fn should_skip_used_api_ports() {
-        let (_dir, pm) = make_pm();
-        let mut procs = HashMap::new();
-        let (log_tx, _) = broadcast::channel(1);
-        let (stop_tx, _) = watch::channel(false);
-        procs.insert(
-            "existing".to_string(),
-            GatewayProcess {
-                pid: 1,
-                started_at: Utc::now(),
-                log_tx,
-                stop_tx,
-                webhook_port: None,
-                api_port: Some(API_BASE_PORT),
-                log_history: Arc::new(Mutex::new(Vec::new())),
-            },
-        );
-        let port = pm.allocate_api_port(&procs);
-        assert!(port > API_BASE_PORT);
-    }
-
-    #[test]
-    fn should_allocate_sequential_api_ports_for_multiple_profiles() {
-        let (_dir, pm) = make_pm();
-        let mut procs = HashMap::new();
-
-        // Simulate two existing processes with sequential ports.
-        for (i, id) in ["p1", "p2"].iter().enumerate() {
-            let (log_tx, _) = broadcast::channel(1);
-            let (stop_tx, _) = watch::channel(false);
-            procs.insert(
-                id.to_string(),
-                GatewayProcess {
-                    pid: i as u32 + 1,
-                    started_at: Utc::now(),
-                    log_tx,
-                    stop_tx,
-                    webhook_port: None,
-                    api_port: Some(API_BASE_PORT + i as u16),
-                    log_history: Arc::new(Mutex::new(Vec::new())),
-                },
-            );
-        }
-        let port = pm.allocate_api_port(&procs);
-        // Should be at least API_BASE_PORT + 2 (skipping 0 and 1).
-        assert!(port >= API_BASE_PORT + 2);
-    }
-
-    // ── allocate_bridge_ports ─────────────────────────────────────────
-
-    #[test]
-    fn should_allocate_bridge_ports_as_consecutive_pair() {
-        let (ws, http) = allocate_bridge_ports_with(&HashSet::new(), |_| true);
-        assert_eq!((ws, http), (BRIDGE_BASE_WS_PORT, BRIDGE_BASE_WS_PORT + 1));
-    }
-
-    #[test]
-    fn should_retry_bridge_pair_when_start_port_is_occupied() {
-        let mut probed = Vec::new();
-        let pair = allocate_bridge_ports_with(&HashSet::new(), |port| {
-            probed.push(port);
-            port != BRIDGE_BASE_WS_PORT
-        });
-        assert_eq!(pair, (BRIDGE_BASE_WS_PORT + 2, BRIDGE_BASE_WS_PORT + 3));
-        assert_eq!(
-            probed,
-            vec![
-                BRIDGE_BASE_WS_PORT,
-                BRIDGE_BASE_WS_PORT + 2,
-                BRIDGE_BASE_WS_PORT + 3
-            ],
-            "start-port conflict retry must skip the occupied pair"
-        );
-    }
-
-    #[test]
-    fn should_retry_bridge_pair_when_second_port_is_occupied() {
-        let mut probed = Vec::new();
-        let pair = allocate_bridge_ports_with(&HashSet::new(), |port| {
-            probed.push(port);
-            port != BRIDGE_BASE_WS_PORT + 1
-        });
-        assert_eq!(pair, (BRIDGE_BASE_WS_PORT + 2, BRIDGE_BASE_WS_PORT + 3));
-        assert_eq!(
-            probed,
-            vec![
-                BRIDGE_BASE_WS_PORT,
-                BRIDGE_BASE_WS_PORT + 1,
-                BRIDGE_BASE_WS_PORT + 2,
-                BRIDGE_BASE_WS_PORT + 3
-            ],
-            "second-port conflict retry must reject the partial pair"
-        );
-    }
-
-    #[test]
-    fn should_skip_used_bridge_ports() {
-        let mut bridges = HashMap::new();
-        let (log_tx, _) = broadcast::channel(1);
-        let (stop_tx, _) = watch::channel(false);
-        bridges.insert(
-            "existing".to_string(),
-            BridgeProcess {
-                pid: 1,
-                ws_port: BRIDGE_BASE_WS_PORT,
-                http_port: BRIDGE_BASE_WS_PORT + 1,
-                started_at: Utc::now(),
-                qr_code: Arc::new(Mutex::new(None)),
-                status: Arc::new(Mutex::new(BridgeStatus::Waiting)),
-                phone_number: Arc::new(Mutex::new(None)),
-                lid: Arc::new(Mutex::new(None)),
-                log_tx,
-                stop_tx,
-            },
-        );
-        let used_ports = bridges.values().map(|bridge| bridge.ws_port).collect();
-        let (ws, http) = allocate_bridge_ports_with(&used_ports, |_| true);
-        assert_eq!(
-            (ws, http),
-            (BRIDGE_BASE_WS_PORT + 2, BRIDGE_BASE_WS_PORT + 3)
-        );
-    }
-
-    #[test]
-    fn should_allocate_same_bridge_pair_under_parallel_repetition() {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..8)
-                .map(|_| {
-                    scope.spawn(|| {
-                        for _ in 0..64 {
-                            let pair = allocate_bridge_ports_with(&HashSet::new(), |_| true);
-                            assert_eq!(pair, (BRIDGE_BASE_WS_PORT, BRIDGE_BASE_WS_PORT + 1));
-                        }
-                    })
-                })
-                .collect();
-            for handle in handles {
-                handle.join().expect("parallel allocation must not panic");
-            }
-        });
-    }
-
-    // ── allocate_wechat_port ──────────────────────────────────────────
-
-    #[test]
-    fn should_allocate_wechat_port_from_base() {
-        let (_dir, pm) = make_pm();
-        let bridges = HashMap::new();
-        let port = pm.allocate_wechat_port(&bridges);
-        assert_eq!(port, 3201);
-    }
-
-    // ── needs_managed_bridge ──────────────────────────────────────────
-
-    #[test]
-    fn should_need_bridge_when_whatsapp_url_empty_and_bridge_js_set() {
-        let (dir, store) = temp_profile_store();
-        let bridge_path = dir.path().join("bridge.js");
-        std::fs::write(&bridge_path, "// stub").unwrap();
-        let pm = ProcessManager::new(store).with_bridge_js(bridge_path);
-
-        let profile = test_profile(
-            "wa-auto",
-            vec![ChannelCredentials::WhatsApp {
-                bridge_url: String::new(),
-            }],
-        );
-        assert!(pm.needs_managed_bridge(&profile));
-    }
-
-    #[test]
-    fn should_need_bridge_when_whatsapp_url_is_auto() {
-        let (dir, store) = temp_profile_store();
-        let bridge_path = dir.path().join("bridge.js");
-        std::fs::write(&bridge_path, "// stub").unwrap();
-        let pm = ProcessManager::new(store).with_bridge_js(bridge_path);
-
-        let profile = test_profile(
-            "wa-auto2",
-            vec![ChannelCredentials::WhatsApp {
-                bridge_url: "auto".to_string(),
-            }],
-        );
-        assert!(pm.needs_managed_bridge(&profile));
-    }
-
-    #[test]
-    fn should_not_need_bridge_when_explicit_url() {
-        let (dir, store) = temp_profile_store();
-        let bridge_path = dir.path().join("bridge.js");
-        std::fs::write(&bridge_path, "// stub").unwrap();
-        let pm = ProcessManager::new(store).with_bridge_js(bridge_path);
-
-        let profile = test_profile(
-            "wa-explicit",
-            vec![ChannelCredentials::WhatsApp {
-                bridge_url: "ws://remote:3101".to_string(),
-            }],
-        );
-        assert!(!pm.needs_managed_bridge(&profile));
-    }
-
-    #[test]
-    fn should_not_need_bridge_when_no_bridge_js() {
-        let (_dir, pm) = make_pm();
-        let profile = test_profile(
-            "wa-no-js",
-            vec![ChannelCredentials::WhatsApp {
-                bridge_url: String::new(),
-            }],
-        );
-        assert!(!pm.needs_managed_bridge(&profile));
-    }
-
-    #[test]
-    fn should_not_need_bridge_for_non_whatsapp_profile() {
-        let (dir, store) = temp_profile_store();
-        let bridge_path = dir.path().join("bridge.js");
-        std::fs::write(&bridge_path, "// stub").unwrap();
-        let pm = ProcessManager::new(store).with_bridge_js(bridge_path);
-
-        let profile = test_profile(
-            "tg",
-            vec![ChannelCredentials::Telegram {
-                token_env: "BOT_TOKEN".to_string(),
-                allowed_senders: String::new(),
-            }],
-        );
-        assert!(!pm.needs_managed_bridge(&profile));
-    }
-
-    // ── needs_wechat_bridge ───────────────────────────────────────────
-
-    #[test]
-    fn should_detect_wechat_channel() {
-        let (_dir, pm) = make_pm();
-        let profile = test_profile(
-            "wc",
-            vec![ChannelCredentials::WeChat {
-                token_env: "TOKEN".to_string(),
-                base_url: "http://localhost".to_string(),
-            }],
-        );
-        assert!(pm.needs_wechat_bridge(&profile));
-    }
-
-    #[test]
-    fn should_not_detect_wechat_for_telegram() {
-        let (_dir, pm) = make_pm();
-        let profile = test_profile(
-            "tg",
-            vec![ChannelCredentials::Telegram {
-                token_env: "BOT_TOKEN".to_string(),
-                allowed_senders: String::new(),
-            }],
-        );
-        assert!(!pm.needs_wechat_bridge(&profile));
-    }
-
-    // ── with_serve_config ─────────────────────────────────────────────
-
-    #[test]
-    fn should_set_serve_port_and_admin_token() {
-        let (_dir, store) = temp_profile_store();
-        let pm = ProcessManager::new(store).with_serve_config(8080, Some("secret".to_string()));
-        assert_eq!(pm.serve_port, Some(8080));
-        assert_eq!(pm.admin_token.as_deref(), Some("secret"));
-    }
-
-    #[test]
-    fn should_set_serve_config_without_token() {
-        let (_dir, store) = temp_profile_store();
-        let pm = ProcessManager::new(store).with_serve_config(9090, None);
-        assert_eq!(pm.serve_port, Some(9090));
-        assert!(pm.admin_token.is_none());
-    }
-
-    // ── with_bridge_js ────────────────────────────────────────────────
-
-    #[test]
-    fn should_set_bridge_js_path_when_file_exists() {
-        let (dir, store) = temp_profile_store();
-        let bridge_path = dir.path().join("bridge.js");
-        std::fs::write(&bridge_path, "// stub").unwrap();
-        let pm = ProcessManager::new(store).with_bridge_js(bridge_path.clone());
-        assert_eq!(pm.bridge_js_path, Some(bridge_path));
-    }
-
-    #[test]
-    fn should_ignore_bridge_js_when_file_missing() {
-        let (_dir, store) = temp_profile_store();
-        let pm = ProcessManager::new(store).with_bridge_js(PathBuf::from("/nonexistent/bridge.js"));
-        assert!(pm.bridge_js_path.is_none());
-    }
-
-    // ── ProcessStatus / BridgeStatus ──────────────────────────────────
-
-    #[test]
-    fn should_serialize_process_status_not_running() {
-        let status = ProcessStatus::stopped();
-        let json = serde_json::to_value(&status).unwrap();
-        assert_eq!(json["status"], "stopped");
-        assert_eq!(json["running"], false);
-        assert!(json["pid"].is_null());
-    }
-
-    #[test]
-    fn should_classify_missing_env_startup_output_as_configuration_error() {
-        let detail = "WISEMODEL_API_KEY not set. Run `octos auth login -p minimax` or set the env var\nenvironment variable not found";
-
-        let message = classify_startup_configuration_error(detail).unwrap();
-
-        assert_eq!(message, "missing environment variable WISEMODEL_API_KEY");
-    }
-
-    #[test]
-    fn should_ignore_retryable_startup_output_for_configuration_error() {
-        assert!(classify_startup_configuration_error("port already in use").is_none());
-    }
-
-    #[tokio::test]
-    async fn should_surface_configuration_error_status_until_cleared() {
-        let (_dir, pm) = make_pm();
-
-        pm.record_configuration_error(
-            "admin",
-            "missing environment variable WISEMODEL_API_KEY".to_string(),
-        )
-        .await;
-        let status = pm.status("admin").await;
-
-        assert_eq!(status.status, ProcessState::ConfigurationError);
-        assert!(!status.running);
-        assert_eq!(
-            status.error.as_deref(),
-            Some("missing environment variable WISEMODEL_API_KEY")
-        );
-        assert!(status.error_since.is_some());
-        assert!(pm.has_configuration_error("admin").await);
-
-        pm.clear_configuration_error("admin").await;
-        let status = pm.status("admin").await;
-
-        assert_eq!(status.status, ProcessState::Stopped);
-        assert!(!status.running);
-        assert!(status.error.is_none());
-        assert!(!pm.has_configuration_error("admin").await);
-    }
-
-    #[tokio::test]
-    async fn should_include_configuration_error_in_all_statuses() {
-        let (_dir, pm) = make_pm();
-
-        pm.record_configuration_error(
-            "admin",
-            "missing environment variable WISEMODEL_API_KEY".to_string(),
-        )
-        .await;
-        let statuses = pm.all_statuses().await;
-
-        let status = statuses.get("admin").unwrap();
-        assert_eq!(status.status, ProcessState::ConfigurationError);
-        assert!(!status.running);
-        assert_eq!(
-            status.error.as_deref(),
-            Some("missing environment variable WISEMODEL_API_KEY")
-        );
-    }
-
-    #[test]
-    fn should_serialize_bridge_status_variants() {
-        assert_eq!(
-            serde_json::to_value(BridgeStatus::Waiting)
-                .unwrap()
-                .as_str()
-                .unwrap(),
-            "waiting"
-        );
-        assert_eq!(
-            serde_json::to_value(BridgeStatus::Connected)
-                .unwrap()
-                .as_str()
-                .unwrap(),
-            "connected"
-        );
-        assert_eq!(
-            serde_json::to_value(BridgeStatus::Disconnected)
-                .unwrap()
-                .as_str()
-                .unwrap(),
-            "disconnected"
-        );
-        assert_eq!(
-            serde_json::to_value(BridgeStatus::LoggedOut)
-                .unwrap()
-                .as_str()
-                .unwrap(),
-            "logged_out"
-        );
-    }
-
-    // ── Async tests (status, stop, log_history on empty PM) ──────────
-
-    #[tokio::test]
-    async fn should_return_not_running_for_unknown_profile() {
-        let (_dir, pm) = make_pm();
-        let status = pm.status("nonexistent").await;
-        assert!(!status.running);
-        assert!(status.pid.is_none());
-    }
-
-    #[tokio::test]
-    async fn should_return_false_when_stopping_nonexistent_profile() {
-        let (_dir, pm) = make_pm();
-        let stopped = pm.stop("nonexistent").await.unwrap();
-        assert!(!stopped);
-    }
-
-    #[tokio::test]
-    async fn should_return_empty_log_history_for_unknown_profile() {
-        let (_dir, pm) = make_pm();
-        let history = pm.log_history("nonexistent").await;
-        assert!(history.is_empty());
-    }
-
-    #[tokio::test]
-    async fn should_return_none_for_unknown_webhook_port() {
-        let (_dir, pm) = make_pm();
-        assert!(pm.webhook_port("nonexistent").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn should_return_none_for_unknown_api_port() {
-        let (_dir, pm) = make_pm();
-        assert!(pm.api_port("nonexistent").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn should_return_none_for_first_api_port_when_empty() {
-        let (_dir, pm) = make_pm();
-        assert!(pm.first_api_port().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn should_return_empty_statuses_when_no_processes() {
-        let (_dir, pm) = make_pm();
-        let statuses = pm.all_statuses().await;
-        assert!(statuses.is_empty());
-    }
-
-    #[tokio::test]
-    async fn should_stop_all_return_zero_when_empty() {
-        let (_dir, pm) = make_pm();
-        let count = pm.stop_all().await;
-        assert_eq!(count, 0);
-    }
-
-    #[tokio::test]
-    async fn should_return_none_for_unknown_bridge_qr() {
-        let (_dir, pm) = make_pm();
-        assert!(pm.bridge_qr("nonexistent").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn should_return_none_for_subscribe_logs_unknown() {
-        let (_dir, pm) = make_pm();
-        assert!(pm.subscribe_logs("nonexistent").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn should_return_none_for_read_metrics_unknown() {
-        let (_dir, pm) = make_pm();
-        assert!(pm.read_metrics("nonexistent").await.is_none());
-    }
-
-    // ── No port collision across allocation types ─────────────────────
-
-    #[test]
-    // Deliberately asserts the ordering of compile-time port constants —
-    // the values being constant is the point of the test.
-    #[allow(clippy::assertions_on_constants)]
-    fn should_have_distinct_base_ports() {
-        // Verify that the base port constants are all different.
-        let ports = [BRIDGE_BASE_WS_PORT, WEBHOOK_BASE_PORT, API_BASE_PORT];
-        for i in 0..ports.len() {
-            for j in (i + 1)..ports.len() {
-                assert_ne!(
-                    ports[i], ports[j],
-                    "base port collision at index {i} and {j}"
-                );
-            }
-        }
-        // Bridge ports are in the 3000s, webhook/api in the 9000s.
-        assert!(BRIDGE_BASE_WS_PORT < WEBHOOK_BASE_PORT);
-        assert!(WEBHOOK_BASE_PORT < API_BASE_PORT);
-    }
 }

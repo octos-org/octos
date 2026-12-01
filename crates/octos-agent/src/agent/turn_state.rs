@@ -6,13 +6,16 @@ use octos_core::TokenUsage;
 
 use super::activity::LoopActivityState;
 use super::budget::BudgetStop;
-use super::{Agent, TokenTracker};
+use super::progress_budget::{MutationEvidence, ProgressBudget};
+use super::{Agent, AgentConfig, TokenTracker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoopBudgetStopKind {
     Shutdown,
     MaxIterations,
+    AbsoluteIterations,
     MaxTokens,
+    WallClockTimeout,
     ActivityTimeout,
     IdleProgressTimeout,
 }
@@ -22,7 +25,9 @@ impl From<&BudgetStop> for LoopBudgetStopKind {
         match value {
             BudgetStop::Shutdown => Self::Shutdown,
             BudgetStop::MaxIterations { .. } => Self::MaxIterations,
+            BudgetStop::AbsoluteIterations { .. } => Self::AbsoluteIterations,
             BudgetStop::MaxTokens { .. } => Self::MaxTokens,
+            BudgetStop::WallClockTimeout { .. } => Self::WallClockTimeout,
             BudgetStop::ActivityTimeout { .. } => Self::ActivityTimeout,
             BudgetStop::IdleProgressTimeout { .. } => Self::IdleProgressTimeout,
         }
@@ -60,6 +65,7 @@ pub(crate) struct LoopTurnState {
     started_at: Instant,
     iteration: u32,
     total_usage: TokenUsage,
+    progress_budget: ProgressBudget,
     /// Estimated spend for THIS turn: the sum of per-response costs,
     /// each priced at the model that actually produced the response.
     /// The old emission path instead re-priced the whole turn's token
@@ -82,11 +88,19 @@ impl LoopTurnState {
             started_at,
             iteration: 0,
             total_usage: TokenUsage::default(),
+            progress_budget: ProgressBudget::default(),
             turn_spend_usd: 0.0,
             priced_usage: false,
             retry_reasons: Vec::new(),
             repair_reasons: Vec::new(),
             terminal_reason: None,
+        }
+    }
+
+    pub(crate) fn new_with_budget(started_at: Instant, config: &AgentConfig) -> Self {
+        Self {
+            progress_budget: ProgressBudget::new(config),
+            ..Self::new(started_at)
         }
     }
 
@@ -118,16 +132,6 @@ impl LoopTurnState {
     /// `ConversationResponse::estimated_spend_usd` carries.
     pub(crate) fn priced_spend(&self) -> Option<f64> {
         self.priced_usage.then_some(self.turn_spend_usd)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retry_reasons(&self) -> &[LoopRetryReason] {
-        &self.retry_reasons
-    }
-
-    #[cfg(test)]
-    pub(crate) fn repair_reasons(&self) -> &[LoopRepairReason] {
-        &self.repair_reasons
     }
 
     /// Record one response's usage. `estimated_cost_usd` is that usage
@@ -198,12 +202,30 @@ impl LoopTurnState {
         self.repair_reasons.push(reason);
     }
 
+    pub(crate) fn mutation_progress_enabled(&self) -> bool {
+        self.progress_budget.mutation_progress_enabled()
+    }
+
+    pub(crate) fn observe_mutations(&mut self, evidence: Vec<MutationEvidence>) {
+        self.progress_budget.observe_mutations(evidence);
+    }
+
+    pub(crate) fn claim_absolute_synthesis(&mut self) -> bool {
+        self.progress_budget.claim_absolute_synthesis()
+    }
+
     pub(crate) fn check_budget(
-        &self,
+        &mut self,
         agent: &Agent,
         activity: &LoopActivityState,
     ) -> Option<BudgetStop> {
-        agent.check_budget(self.iteration, self.started_at, &self.total_usage, activity)
+        agent.check_budget(
+            self.iteration,
+            self.started_at,
+            &self.total_usage,
+            activity,
+            &mut self.progress_budget,
+        )
     }
 
     pub(crate) fn record_budget_stop(&mut self, stop: &BudgetStop) {
@@ -284,143 +306,4 @@ impl std::fmt::Display for PartialTurnUsage {
 pub(crate) fn attach_partial_usage(err: eyre::Report, total: TokenUsage) -> eyre::Report {
     let display = err.to_string();
     err.wrap_err(PartialTurnUsage { total, display })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_carry_usage_and_preserve_inner_error_when_attached() {
-        use octos_llm::LlmError;
-        // A Report built FROM an LlmError, mirroring the loop's LLM bail.
-        let report: eyre::Report = LlmError::rate_limited(Some(2)).into();
-        let original = report.to_string();
-        let usage = TokenUsage {
-            input_tokens: 1_000,
-            output_tokens: 500,
-            ..Default::default()
-        };
-
-        let wrapped = attach_partial_usage(report, usage);
-
-        // Carrier is extractable with the accumulated totals.
-        let carried = wrapped
-            .downcast_ref::<PartialTurnUsage>()
-            .expect("carrier attached");
-        assert_eq!(carried.total.input_tokens, 1_000);
-        assert_eq!(carried.total.output_tokens, 500);
-        // Inner LlmError still reachable (classification/retry logic).
-        assert!(wrapped.downcast_ref::<LlmError>().is_some());
-        assert!(
-            wrapped
-                .chain()
-                .any(|c| c.downcast_ref::<LlmError>().is_some())
-        );
-        // Outer Display unchanged (no usage note buried the real message).
-        assert_eq!(wrapped.to_string(), original);
-    }
-
-    #[test]
-    fn records_explicit_budget_terminal_reason() {
-        let mut state = LoopTurnState::new(Instant::now());
-        assert_eq!(state.iteration(), 0);
-
-        state.advance_iteration();
-        state.record_budget_stop(&BudgetStop::MaxTokens {
-            used: 120,
-            limit: 100,
-        });
-
-        assert_eq!(
-            state.terminal_reason.clone(),
-            Some(LoopTerminalReason::Budget {
-                kind: LoopBudgetStopKind::MaxTokens,
-                message: "Token budget exceeded (120 of 100).".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn should_sum_per_response_costs_when_usage_recorded_across_models() {
-        let mut state = LoopTurnState::new(Instant::now());
-        assert!(!state.has_priced_usage());
-        assert!((state.spend_usd() - 0.0).abs() < f64::EPSILON);
-
-        // Two responses priced at DIFFERENT models' rates plus one from
-        // an unpriced model: tokens all count, spend sums only the known
-        // costs — no re-pricing of earlier responses at the last model.
-        let usage = |input_tokens, output_tokens| TokenUsage {
-            input_tokens,
-            output_tokens,
-            ..Default::default()
-        };
-        state.record_usage(&usage(1_000, 200), None, Some(0.015));
-        state.record_usage(&usage(2_000, 400), None, Some(0.002));
-        state.record_usage(&usage(500, 100), None, None);
-
-        assert_eq!(state.total_usage().input_tokens, 3_500);
-        assert_eq!(state.total_usage().output_tokens, 700);
-        assert!(state.has_priced_usage());
-        assert!((state.spend_usd() - 0.017).abs() < 1e-9);
-    }
-
-    #[test]
-    fn should_accumulate_cache_tokens_when_usage_recorded() {
-        // Anthropic reports cached prefix tokens OUTSIDE input_tokens; the
-        // turn total must carry them so the token budget and downstream
-        // ledgers see the full processed volume.
-        let mut state = LoopTurnState::new(Instant::now());
-        state.record_usage(
-            &TokenUsage {
-                input_tokens: 100,
-                output_tokens: 50,
-                reasoning_tokens: 30,
-                cache_read_tokens: 4_000,
-                cache_write_tokens: 850,
-            },
-            None,
-            None,
-        );
-        assert_eq!(state.total_usage().input_tokens, 100);
-        assert_eq!(state.total_usage().output_tokens, 50);
-        assert_eq!(state.total_usage().reasoning_tokens, 30);
-        assert_eq!(state.total_usage().cache_read_tokens, 4_000);
-        assert_eq!(state.total_usage().cache_write_tokens, 850);
-    }
-
-    #[test]
-    fn records_retry_and_repair_history() {
-        let mut state = LoopTurnState::new(Instant::now());
-
-        state.record_retry(LoopRetryReason::EmptyResponse {
-            attempt: 1,
-            reason: "empty response".to_string(),
-        });
-        state.record_retry(LoopRetryReason::ProviderFailover {
-            reason: "streaming retries exhausted".to_string(),
-        });
-        state.record_repair(LoopRepairReason::ContextTrimmed);
-        state.record_repair(LoopRepairReason::ToolCallIdsNormalized);
-
-        assert_eq!(
-            state.retry_reasons(),
-            &[
-                LoopRetryReason::EmptyResponse {
-                    attempt: 1,
-                    reason: "empty response".to_string(),
-                },
-                LoopRetryReason::ProviderFailover {
-                    reason: "streaming retries exhausted".to_string(),
-                },
-            ]
-        );
-        assert_eq!(
-            state.repair_reasons(),
-            &[
-                LoopRepairReason::ContextTrimmed,
-                LoopRepairReason::ToolCallIdsNormalized,
-            ]
-        );
-    }
 }

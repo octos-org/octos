@@ -4,16 +4,21 @@ pub mod bus;
 pub mod channel;
 pub mod cli_channel;
 pub mod coalesce;
+pub mod construction_fence;
+pub mod cron_expression;
 pub mod cron_service;
 pub mod cron_types;
 pub mod dedup;
 pub mod file_handle;
 pub mod heartbeat;
+pub(crate) mod http_client;
 pub mod markdown_html;
 pub mod media;
+pub mod profile_map;
 pub mod resume_policy;
 pub mod session;
 pub mod session_artifacts;
+pub mod telegram_api;
 
 #[cfg(feature = "api")]
 pub mod api_channel;

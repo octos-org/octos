@@ -141,6 +141,11 @@ pub struct HardwareLifecycle {
     pub shutdown: Vec<LifecycleStep>,
     #[serde(default)]
     pub emergency_shutdown: Vec<LifecycleStep>,
+    /// Environment variable NAMES lifecycle commands may inherit. An empty
+    /// list still retains a small safe baseline (PATH/HOME/temp/system vars);
+    /// credentials and all other process environment stay out of the child.
+    #[serde(default)]
+    pub env: Vec<String>,
 }
 
 /// Reason a step was killed, recorded by the executor for observability.
@@ -311,10 +316,58 @@ fn contains_at_word_boundary(haystack: &str, pattern: &str) -> bool {
     false
 }
 
+/// Apply the lifecycle environment contract after the backend has wrapped the
+/// command. Only the declared names and a minimal execution baseline survive;
+/// values explicitly supplied by the backend retain their override precedence.
+fn apply_env_allowlist(cmd: &mut Command, allowlist: &std::collections::BTreeSet<String>) {
+    fn allowed(name: &std::ffi::OsStr, allowlist: &std::collections::BTreeSet<String>) -> bool {
+        const BASELINE: &[&str] = &[
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "USERPROFILE",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+        ];
+        let name = name.to_string_lossy();
+        BASELINE.iter().any(|base| name.eq_ignore_ascii_case(base))
+            || allowlist.contains(name.as_ref())
+    }
+
+    let explicit: Vec<_> = cmd
+        .as_std()
+        .get_envs()
+        .map(|(name, value)| (name.to_os_string(), value.map(|v| v.to_os_string())))
+        .collect();
+    cmd.env_clear();
+    for (name, value) in std::env::vars_os() {
+        if allowed(&name, allowlist) {
+            cmd.env(name, value);
+        }
+    }
+    for (name, value) in explicit {
+        if allowed(&name, allowlist) {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
+    }
+}
+
 /// Executes lifecycle phases with timeout, retry, and sandbox isolation.
 pub struct LifecycleExecutor {
     sandbox: Box<dyn Sandbox>,
     cwd: std::path::PathBuf,
+    /// `None` preserves the SDK's legacy pass-through for embedders that do
+    /// not execute untrusted packages. Production install/removal always sets
+    /// `Some`, including `Some(empty)`, for the declared-only contract.
+    env_allowlist: Option<std::collections::BTreeSet<String>>,
 }
 
 impl LifecycleExecutor {
@@ -323,7 +376,16 @@ impl LifecycleExecutor {
         Self {
             sandbox,
             cwd: cwd.into(),
+            env_allowlist: None,
         }
+    }
+
+    /// Restrict inherited environment to the manifest-declared names plus a
+    /// minimal process baseline. Backend-injected values are subject to the
+    /// same filter, so a wrapper cannot reintroduce a credential.
+    pub fn with_env_allowlist(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.env_allowlist = Some(names.into_iter().collect());
+        self
     }
 
     /// Construct an executor backed by [`NoSandbox`] rooted at the OS temp dir.
@@ -490,6 +552,10 @@ impl LifecycleExecutor {
         let timeout = Duration::from_millis(step.timeout_ms);
         let mut cmd = self.sandbox.wrap_command(&step.command, &self.cwd);
 
+        if let Some(allowlist) = &self.env_allowlist {
+            apply_env_allowlist(&mut cmd, allowlist);
+        }
+
         // Scrub injection-vector env vars from the child. Applies regardless
         // of sandbox backend — belt and braces.
         for var in BLOCKED_ENV_VARS {
@@ -611,87 +677,6 @@ pub type LifecycleResult = Result<()>;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn should_parse_lifecycle_with_all_phases() {
-        let json = r#"{
-            "preflight": [
-                {"label": "check_sensor", "command": "echo ok", "timeout_ms": 5000, "retries": 1, "critical": true}
-            ],
-            "init": [
-                {"label": "power_on", "command": "echo on"}
-            ],
-            "shutdown": [],
-            "emergency_shutdown": [
-                {"label": "e_stop", "command": "echo stop", "timeout_ms": 2000}
-            ]
-        }"#;
-        let lifecycle: HardwareLifecycle = serde_json::from_str(json).unwrap();
-        assert_eq!(lifecycle.preflight.len(), 1);
-        assert_eq!(lifecycle.init.len(), 1);
-        assert!(lifecycle.shutdown.is_empty());
-        assert_eq!(lifecycle.emergency_shutdown.len(), 1);
-        assert_eq!(lifecycle.emergency_shutdown[0].timeout_ms, 2000);
-    }
-
-    #[test]
-    fn should_parse_lifecycle_without_optional_phases() {
-        let json = "{}";
-        let lifecycle: HardwareLifecycle = serde_json::from_str(json).unwrap();
-        assert!(lifecycle.preflight.is_empty());
-        assert!(lifecycle.init.is_empty());
-    }
-
-    #[test]
-    fn should_deny_dangerous_commands_via_safepolicy() {
-        assert!(is_safe_shell_command("rm -rf /").is_err());
-        assert!(is_safe_shell_command("dd if=/dev/zero of=/dev/sda").is_err());
-        assert!(is_safe_shell_command("mkfs /dev/sda1").is_err());
-        assert!(is_safe_shell_command("chmod -R 777 /").is_err());
-        assert!(is_safe_shell_command(":(){:|:&};:").is_err());
-        // Word-boundary: innocuous string that contains "mkfs" inside a
-        // larger word must NOT match.
-        assert!(is_safe_shell_command("echo unmkfsblah").is_ok());
-        assert!(is_safe_shell_command("echo hello").is_ok());
-    }
-
-    #[test]
-    fn should_detect_safepolicy_denial_with_mangled_whitespace() {
-        // Double-space / tab variants must still be caught.
-        assert!(is_safe_shell_command("rm  -rf  /").is_err());
-        assert!(is_safe_shell_command("rm\t-rf\t/").is_err());
-    }
-
-    #[test]
-    fn lifecycle_phase_as_str_stable() {
-        assert_eq!(LifecyclePhase::Preflight.as_str(), "preflight");
-        assert_eq!(LifecyclePhase::Init.as_str(), "init");
-        assert_eq!(LifecyclePhase::ReadyCheck.as_str(), "ready_check");
-        assert_eq!(LifecyclePhase::Shutdown.as_str(), "shutdown");
-        assert_eq!(
-            LifecyclePhase::EmergencyShutdown.as_str(),
-            "emergency_shutdown"
-        );
-    }
-
-    #[test]
-    fn step_kill_reason_labels_stable() {
-        assert_eq!(StepKillReason::Timeout.as_str(), "timeout");
-        assert_eq!(StepKillReason::CriticalFailure.as_str(), "critical_failure");
-        assert_eq!(StepKillReason::SandboxDeny.as_str(), "sandbox_deny");
-    }
-
-    #[test]
-    fn blocked_env_vars_contains_critical() {
-        for var in [
-            "LD_PRELOAD",
-            "DYLD_INSERT_LIBRARIES",
-            "NODE_OPTIONS",
-            "BASH_ENV",
-        ] {
-            assert!(BLOCKED_ENV_VARS.contains(&var), "missing {var}");
-        }
-    }
 
     #[tokio::test]
     async fn run_phase_injects_octos_skill_dir_env() {

@@ -21,6 +21,7 @@ members = [
     "crates/app-skills/time",
     "crates/app-skills/weather",
     "crates/app-skills/office",
+    "crates/app-skills/pptx-runtime",
     "crates/app-skills/smart-home",
     "crates/app-skills/wechat-bridge",
     "crates/app-skills/skill-evolve",
@@ -30,7 +31,6 @@ members = [
     "crates/app-skills/harness-starter-coding",
     "crates/platform-skills/voice",
     "crates/octos-dora-mcp",
-    "crates/octos-pipeline",
     "crates/octos-plugin",
     "crates/octos-sandbox",
     "crates/octos-swarm",
@@ -43,7 +43,7 @@ members = [
     "crates/octos-pyo3",
 ]
 [workspace.package]
-version = "2.0.3"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.85.0"
 authors = ["octos team"]
@@ -66,7 +66,6 @@ octos-workflows = { path = "crates/octos-workflows" }
 octos-server = { path = "crates/octos-server" }
 octos-store = { path = "crates/octos-store" }
 octos-services = { path = "crates/octos-services" }
-octos-pipeline = { path = "crates/octos-pipeline" }
 octos-plugin = { path = "crates/octos-plugin" }
 octos-swarm = { path = "crates/octos-swarm" }
 octos-fleet = { path = "crates/octos-fleet" }
@@ -83,10 +82,11 @@ async-trait = "0.1"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yml = "0.0.12"
+serde_norway = "0.9"
 toml = "0.8"
 base64 = "0.22"
 # Crypto
+ed25519-dalek = "2.2.0"
 md-5 = "0.10"
 sha2 = "0.10"
 fs2 = "0.4"
@@ -141,11 +141,12 @@ tree-sitter-typescript = "0.23"
 # Diff
 similar = "2"
 # Office file manipulation (DOCX/PPTX/XLSX are ZIP+XML)
-zip = "2"
+zip = "9.2.2"
 quick-xml = "0.37"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # PDF text extraction (pure Rust; read_file auto-detects %PDF- magic)
-pdf-extract = "0.9"
+# Includes lopdf >=0.42's bounded object parser (RUSTSEC-2026-0187).
+pdf-extract = "0.12.1"
 # Audio decoding (pure Rust)
 # WAV: always-on (small dep, used by AudioNonSilent validator on .wav files).
 # MP3: gated behind the `audio_mp3` feature on octos-agent so non-audio
@@ -231,6 +232,9 @@ publish = false
 # -- Build profiles -----------------------------------------------------------
 # Keep dev builds small: line tables are enough for backtraces, dependencies
 # get no debug info, and incremental caches are disabled (they grow unbounded).
+[patch.crates-io]
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f9049f9270955caffb5bee5997aebf7", version = "=0.8.2" }
+
 [profile.dev]
 debug = "line-tables-only"
 incremental = false

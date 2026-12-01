@@ -6,12 +6,13 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use octos_agent::progress::{ProgressEvent, ProgressReporter};
 use octos_bus::{ActiveSessionStore, Channel};
 use octos_core::{METADATA_SENDER_USER_ID, OutboundMessage, SessionKey};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc};
 use tracing::{debug, warn};
 
 /// Events forwarded from the synchronous reporter to the async forwarder.
@@ -40,10 +41,345 @@ pub enum StreamProgressEvent {
     RawSse { json: String },
 }
 
-/// A `ProgressReporter` that forwards stream events through an unbounded channel.
+const STREAM_EVENT_CAPACITY: usize = 64;
+const STREAM_EVENT_BYTE_BUDGET: usize = 1024 * 1024;
+const CHUNK_FLUSH_BYTES: usize = 16 * 1024;
+
+#[derive(Debug)]
+struct StreamBudget {
+    max_bytes: usize,
+    semaphore: Arc<Semaphore>,
+    queued_bytes: AtomicUsize,
+    high_water_bytes: AtomicUsize,
+    high_water_events: AtomicUsize,
+    dropped_noncritical: AtomicU64,
+}
+
+impl StreamBudget {
+    fn new(bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes: bytes,
+            semaphore: Arc::new(Semaphore::new(bytes)),
+            queued_bytes: AtomicUsize::new(0),
+            high_water_bytes: AtomicUsize::new(0),
+            high_water_events: AtomicUsize::new(0),
+            dropped_noncritical: AtomicU64::new(0),
+        })
+    }
+
+    fn track(&self, bytes: usize) {
+        let current = self.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.high_water_bytes.fetch_max(current, Ordering::AcqRel);
+    }
+}
+
+/// A queued event owns its byte permits until it is processed OR the receiver
+/// is dropped. Dropping a blocked send therefore also releases its budget.
+pub struct StreamEventEnvelope {
+    event: Option<StreamProgressEvent>,
+    budget: Arc<StreamBudget>,
+    bytes: usize,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl StreamEventEnvelope {
+    fn new(
+        event: StreamProgressEvent,
+        budget: Arc<StreamBudget>,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
+        let bytes = stream_event_bytes(&event);
+        budget.track(bytes);
+        Self {
+            event: Some(event),
+            budget,
+            bytes,
+            _permit: permit,
+        }
+    }
+}
+
+impl Drop for StreamEventEnvelope {
+    fn drop(&mut self) {
+        self.budget
+            .queued_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone)]
+pub struct StreamEventSender {
+    tx: mpsc::Sender<StreamEventEnvelope>,
+    budget: Arc<StreamBudget>,
+    /// Turn-level cancellation flag shared with the SessionActor's `cancelled`.
+    /// When set (by the actor on cancel/interrupt/shutdown), `send_reliable`
+    /// stops waiting and returns immediately, letting the agent's loop observe
+    /// the flag on its next iteration and terminate instead of producing a
+    /// fake-successful turn after its stream consumer died.
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+pub struct StreamEventReceiver {
+    inner: mpsc::Receiver<StreamEventEnvelope>,
+    budget: Arc<StreamBudget>,
+}
+
+impl StreamEventReceiver {
+    pub async fn recv(&mut self) -> Option<StreamEventEnvelope> {
+        self.inner.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<StreamEventEnvelope, mpsc::error::TryRecvError> {
+        self.inner.try_recv()
+    }
+
+    /// Close the receiver explicitly (e.g. when the turn is cancelled or the
+    /// forwarder is aborted). Equivalent to dropping the receiver: queued
+    /// envelopes are drained (releasing their byte permits) and both the
+    /// channel and the byte-permit semaphore are closed so blocked producers
+    /// wake immediately.
+    pub fn close(&mut self) {
+        self.inner.close();
+        // Drain so every queued envelope's Drop releases its byte permits;
+        // a producer blocked on the semaphore is woken by close below and
+        // observes freed capacity or the closed channel on the next poll.
+        while let Ok(envelope) = self.inner.try_recv() {
+            drop(envelope);
+        }
+        self.budget.semaphore.close();
+    }
+}
+
+impl Drop for StreamEventReceiver {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEventStats {
+    pub queued_bytes: usize,
+    pub high_water_bytes: usize,
+    pub high_water_events: usize,
+    pub dropped_noncritical: u64,
+    pub queued_events: usize,
+}
+
+pub fn stream_event_channel() -> (StreamEventSender, StreamEventReceiver) {
+    stream_event_channel_with_limits(STREAM_EVENT_CAPACITY, STREAM_EVENT_BYTE_BUDGET)
+}
+
+pub fn stream_event_channel_with_limits(
+    capacity: usize,
+    byte_budget: usize,
+) -> (StreamEventSender, StreamEventReceiver) {
+    assert!(capacity > 0 && byte_budget > 0);
+    let (tx, inner) = mpsc::channel(capacity);
+    let budget = StreamBudget::new(byte_budget);
+    (
+        StreamEventSender {
+            tx,
+            budget: budget.clone(),
+            cancelled: None,
+        },
+        StreamEventReceiver { inner, budget },
+    )
+}
+
+fn stream_event_bytes(event: &StreamProgressEvent) -> usize {
+    const EVENT_OVERHEAD: usize = 64;
+    EVENT_OVERHEAD
+        + match event {
+            StreamProgressEvent::Chunk { text, .. } => text.len(),
+            StreamProgressEvent::ToolStarted { name }
+            | StreamProgressEvent::ToolCompleted { name, .. }
+            | StreamProgressEvent::FileWritten { path: name } => name.len(),
+            StreamProgressEvent::ToolProgress { name, message } => name.len() + message.len(),
+            StreamProgressEvent::LlmStatus { message } => message.len(),
+            StreamProgressEvent::RawSse { json } => json.len(),
+            StreamProgressEvent::StreamDone { .. } | StreamProgressEvent::BufferReset => 0,
+        }
+}
+
+impl StreamEventSender {
+    /// Bind the turn's cancellation flag so a reliable send stops waiting the
+    /// moment the actor cancels/interrupts the turn or its consumer is dead.
+    pub fn with_cancel_flag(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancelled = Some(cancelled);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    fn try_reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        self.budget
+            .semaphore
+            .clone()
+            .try_acquire_many_owned(bytes)
+            .ok()
+    }
+
+    fn track_event_high_water(&self) {
+        let queued = self.tx.max_capacity() - self.tx.capacity();
+        self.budget
+            .high_water_events
+            .fetch_max(queued, Ordering::AcqRel);
+    }
+
+    /// Drop only explicitly noncritical progress when either bound is full.
+    pub fn send_noncritical(&self, event: StreamProgressEvent) {
+        let bytes = stream_event_bytes(&event);
+        let Some(permit) = self.try_reserve(bytes) else {
+            self.budget
+                .dropped_noncritical
+                .fetch_add(1, Ordering::Relaxed);
+            metrics::counter!("octos_stream_progress_dropped_total", "reason" => "byte_budget")
+                .increment(1);
+            return;
+        };
+        let envelope = StreamEventEnvelope::new(event, self.budget.clone(), permit);
+        match self.tx.try_send(envelope) {
+            Ok(()) => self.track_event_high_water(),
+            Err(_) => {
+                self.budget
+                    .dropped_noncritical
+                    .fetch_add(1, Ordering::Relaxed);
+                metrics::counter!("octos_stream_progress_dropped_total", "reason" => "queue_full")
+                    .increment(1);
+            }
+        }
+    }
+
+    /// Preserve content, tool lifecycle and terminal events. On a multi-thread
+    /// runtime `block_in_place` applies real backpressure without deadlocking
+    /// the receiver. Current-thread hosts use a shared independent forwarder
+    /// runtime, so producers can wait without stalling their receiver.
+    ///
+    /// Cancellation contract: a blocked reliable send aborts (returning
+    /// without delivering) when the receiver is closed. Every SessionActor
+    /// cancel/interrupt/shutdown path pairs its forwarder abort with a bound
+    /// turn `cancelled` flag; on the current-thread/standalone branches the
+    /// 1 ms poll loop additionally observes the flag and exits early, while on
+    /// the multi-thread production path the release comes from the receiver
+    /// close (the parked future is not re-polled on the flag alone). After
+    /// either release the agent loop terminates on the flag at its next
+    /// iteration/budget check, so the turn can never proceed to a
+    /// fake-successful completion with its stream consumer dead.
+    pub fn send_reliable(&self, event: StreamProgressEvent) {
+        let sender = self.clone();
+        let send = async move {
+            if sender.is_cancelled() {
+                return;
+            }
+            let bytes = stream_event_bytes(&event);
+            // A single reliable event larger than the budget is delivered
+            // alone rather than deadlocked or silently dropped. Its actual
+            // payload remains visible in queued/high-water accounting.
+            let reserved = bytes.min(sender.budget.max_bytes);
+            if reserved < bytes {
+                metrics::counter!("octos_stream_oversize_reliable_total").increment(1);
+            }
+            let reserved = u32::try_from(reserved).unwrap_or(u32::MAX);
+            let permit = match sender
+                .budget
+                .semaphore
+                .clone()
+                .acquire_many_owned(reserved)
+                .await
+            {
+                Ok(permit) => permit,
+                Err(_) => return,
+            };
+            if sender.is_cancelled() {
+                return;
+            }
+            let envelope = StreamEventEnvelope::new(event, sender.budget.clone(), permit);
+            if sender.tx.send(envelope).await.is_ok() {
+                sender.track_event_high_water();
+            }
+        };
+        let cancelled = self.cancelled.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(send));
+            }
+            // `send_reliable` may run on a current-thread runtime worker whose
+            // forwarder is hosted by the process-wide fallback runtime. The
+            // fallback's mpsc/semaphore wakers can wake this future while the
+            // worker is blocked, so a bounded send cannot deadlock its own
+            // consumer.
+            Ok(handle) => {
+                let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let done_clone = std::sync::Arc::clone(&done);
+                std::thread::spawn(move || {
+                    handle.block_on(async move {
+                        send.await;
+                        done_clone.store(true, std::sync::atomic::Ordering::Release);
+                    });
+                });
+                // The helper thread may run before the caller registers its
+                // waiter, so poll with a short sleep instead of blocking on
+                // the helper's waker directly. Exit when the helper finishes
+                // OR the turn is cancelled — whichever comes first.
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    if cancelled
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Err(_) => {
+                let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let done_clone = std::sync::Arc::clone(&done);
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("stream send runtime")
+                        .block_on(async move {
+                            send.await;
+                            done_clone.store(true, std::sync::atomic::Ordering::Release);
+                        });
+                });
+                // Same poll-based wait for a standalone thread. Exit when the
+                // helper finishes or the turn is cancelled.
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    if cancelled
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn stats(&self) -> StreamEventStats {
+        StreamEventStats {
+            queued_bytes: self.budget.queued_bytes.load(Ordering::Acquire),
+            high_water_bytes: self.budget.high_water_bytes.load(Ordering::Acquire),
+            high_water_events: self.budget.high_water_events.load(Ordering::Acquire),
+            dropped_noncritical: self.budget.dropped_noncritical.load(Ordering::Relaxed),
+            queued_events: self.tx.max_capacity() - self.tx.capacity(),
+        }
+    }
+}
+
+/// A `ProgressReporter` that forwards stream events through a bounded channel.
 ///
-/// Because `ProgressReporter::report()` is synchronous, we use `unbounded_send()`
-/// which never blocks. The receiving async task handles actual channel I/O.
+/// `ProgressReporter::report()` is synchronous, so reliable events use bounded
+/// synchronous backpressure and text deltas are coalesced before enqueueing.
 ///
 /// M8.10 PR #2: every emitted SSE payload includes `thread_id` (the
 /// client_message_id of the user message that owns this turn). Reporters are
@@ -51,15 +387,60 @@ pub enum StreamProgressEvent {
 /// When `thread_id` is `None`, the field is omitted (preserves wire compat for
 /// non-API channels and pre-cmid clients).
 pub struct ChannelStreamReporter {
-    tx: mpsc::UnboundedSender<StreamProgressEvent>,
+    tx: StreamEventSender,
     thread_id: Option<String>,
+    pending: std::sync::Mutex<PendingChunk>,
+}
+
+#[derive(Default)]
+struct PendingChunk {
+    text: String,
+    iteration: u32,
+}
+
+impl PendingChunk {
+    fn take(&mut self) -> Option<StreamProgressEvent> {
+        if self.text.is_empty() {
+            return None;
+        }
+        Some(StreamProgressEvent::Chunk {
+            text: std::mem::take(&mut self.text),
+            iteration: self.iteration,
+        })
+    }
 }
 
 impl ChannelStreamReporter {
-    pub fn new(tx: mpsc::UnboundedSender<StreamProgressEvent>) -> Self {
+    pub fn new(tx: StreamEventSender) -> Self {
         Self {
             tx,
             thread_id: None,
+            pending: std::sync::Mutex::new(PendingChunk::default()),
+        }
+    }
+
+    fn flush_pending(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(event) = pending.take() {
+            self.tx.send_reliable(event);
+        }
+    }
+
+    fn push_chunk(&self, text: String, iteration: u32) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.text.is_empty() && pending.iteration != iteration
+            || pending.text.len() >= CHUNK_FLUSH_BYTES
+        {
+            if let Some(event) = pending.take() {
+                self.tx.send_reliable(event);
+            }
+        }
+        pending.iteration = iteration;
+        pending.text.push_str(&text);
+        if pending.text.len() >= CHUNK_FLUSH_BYTES
+            && let Some(event) = pending.take()
+        {
+            self.tx.send_reliable(event);
         }
     }
 
@@ -68,6 +449,12 @@ impl ChannelStreamReporter {
     pub fn with_thread_id(mut self, thread_id: Option<String>) -> Self {
         self.thread_id = thread_id.filter(|s| !s.is_empty());
         self
+    }
+}
+
+impl Drop for ChannelStreamReporter {
+    fn drop(&mut self) {
+        self.flush_pending();
     }
 }
 
@@ -89,11 +476,14 @@ impl ProgressReporter for ChannelStreamReporter {
     }
 
     fn report(&self, event: ProgressEvent) {
+        if let ProgressEvent::StreamChunk { text, iteration } = event {
+            self.push_chunk(text, iteration);
+            return;
+        }
+        self.flush_pending();
         let thread_id = self.thread_id.as_deref();
+        let mut reliable = true;
         let mapped = match event {
-            ProgressEvent::StreamChunk { text, iteration } => {
-                StreamProgressEvent::Chunk { text, iteration }
-            }
             ProgressEvent::ReasoningChunk { text, iteration } => {
                 let mut payload = serde_json::json!({
                     "type": "reasoning_chunk",
@@ -120,7 +510,7 @@ impl ProgressReporter for ChannelStreamReporter {
                     "tool_call_id": tool_id,
                 });
                 inject_thread_id(&mut payload, thread_id);
-                let _ = self.tx.send(StreamProgressEvent::RawSse {
+                self.tx.send_reliable(StreamProgressEvent::RawSse {
                     json: payload.to_string(),
                 });
                 StreamProgressEvent::ToolStarted { name: name.clone() }
@@ -138,7 +528,7 @@ impl ProgressReporter for ChannelStreamReporter {
                     "success": success,
                 });
                 inject_thread_id(&mut payload, thread_id);
-                let _ = self.tx.send(StreamProgressEvent::RawSse {
+                self.tx.send_reliable(StreamProgressEvent::RawSse {
                     json: payload.to_string(),
                 });
                 StreamProgressEvent::ToolCompleted {
@@ -151,6 +541,7 @@ impl ProgressReporter for ChannelStreamReporter {
                 ref tool_id,
                 ref message,
             } => {
+                reliable = false;
                 let mut payload = serde_json::json!({
                     "type": "tool_progress",
                     "tool": name,
@@ -158,7 +549,7 @@ impl ProgressReporter for ChannelStreamReporter {
                     "message": message,
                 });
                 inject_thread_id(&mut payload, thread_id);
-                let _ = self.tx.send(StreamProgressEvent::RawSse {
+                self.tx.send_reliable(StreamProgressEvent::RawSse {
                     json: payload.to_string(),
                 });
                 StreamProgressEvent::ToolProgress {
@@ -166,8 +557,11 @@ impl ProgressReporter for ChannelStreamReporter {
                     message: message.clone(),
                 }
             }
-            ProgressEvent::LlmStatus { message, .. } => StreamProgressEvent::LlmStatus { message },
-            ProgressEvent::FileModified { path } => StreamProgressEvent::FileWritten { path },
+            ProgressEvent::LlmStatus { message, .. } => {
+                reliable = false;
+                StreamProgressEvent::LlmStatus { message }
+            }
+            ProgressEvent::FileModified { path, .. } => StreamProgressEvent::FileWritten { path },
             ProgressEvent::StreamRetry { .. } => StreamProgressEvent::BufferReset,
             // Forward discrete progress events as raw SSE JSON for the web client.
             ProgressEvent::Thinking { iteration } => {
@@ -248,7 +642,11 @@ impl ProgressReporter for ChannelStreamReporter {
             }
             _ => return,
         };
-        let _ = self.tx.send(mapped);
+        if reliable {
+            self.tx.send_reliable(mapped);
+        } else {
+            self.tx.send_noncritical(mapped);
+        }
     }
 }
 
@@ -350,6 +748,58 @@ async fn is_session_active(
     my_topic == active_topic
 }
 
+/// Spawn the consumer independently of a current-thread producer. Multi-thread
+/// production keeps the original async task; a shared fallback runtime covers
+/// current-thread hosts without per-session runtimes or blocking-pool tasks.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn spawn_stream_forwarder(
+    rx: StreamEventReceiver,
+    channel: Arc<dyn Channel>,
+    chat_id: String,
+    cancel_status: Option<Arc<std::sync::atomic::AtomicBool>>,
+    status_msg_id: Option<Arc<tokio::sync::Mutex<Option<String>>>>,
+    active_sessions: Arc<RwLock<ActiveSessionStore>>,
+    session_key: SessionKey,
+    sender_user_id: Option<String>,
+    operation_updater: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    thread_id: Option<String>,
+    matrix_app_reply_tools: Arc<HashSet<String>>,
+) -> tokio::task::JoinHandle<StreamResult> {
+    let forward = run_stream_forwarder(
+        rx,
+        channel,
+        chat_id,
+        cancel_status,
+        status_msg_id,
+        active_sessions,
+        session_key,
+        sender_user_id,
+        operation_updater,
+        thread_id,
+        matrix_app_reply_tools,
+    );
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::spawn(forward)
+    } else {
+        // One process-wide fallback runtime drives I/O/timers for hosts using
+        // a current-thread runtime. It is shared, not one thread per session.
+        static FALLBACK_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
+            std::sync::OnceLock::new();
+        FALLBACK_RUNTIME
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .thread_name("octos-stream-forwarder")
+                    .build()
+                    .expect("stream forwarder fallback runtime")
+            })
+            .spawn(forward)
+    }
+}
+
 /// Run the stream forwarder task.
 ///
 /// Receives `StreamProgressEvent`s and progressively edits a channel message
@@ -372,7 +822,7 @@ async fn is_session_active(
 /// inherited the wrong thread_id, collapsing 4 turns onto one bubble.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub async fn run_stream_forwarder(
-    mut rx: mpsc::UnboundedReceiver<StreamProgressEvent>,
+    mut rx: StreamEventReceiver,
     channel: Arc<dyn Channel>,
     chat_id: String,
     cancel_status: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -401,7 +851,11 @@ pub async fn run_stream_forwarder(
     // so we stop streaming edits and let the final reply go through out_tx.
     let mut no_edit_support = false;
 
-    while let Some(event) = rx.recv().await {
+    while let Some(mut envelope) = rx.recv().await {
+        let event = envelope
+            .event
+            .take()
+            .expect("stream envelope contains an event");
         match event {
             StreamProgressEvent::Chunk { text, iteration } => {
                 if suppress_follow_up_text_after_app_reply {
@@ -864,636 +1318,5 @@ async fn do_flush(
                 warn!("stream send failed: {e}");
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    use async_trait::async_trait;
-    use octos_core::{InboundMessage, METADATA_SENDER_USER_ID};
-    use tokio::sync::{Mutex, mpsc};
-
-    /// PR F (M8.10): record every `_bound` call's `thread_id`
-    /// argument so the test can assert the forwarder threads it
-    /// through the trait correctly.
-    type BoundCall = (&'static str, Option<String>);
-
-    #[derive(Default)]
-    struct MockChannel {
-        sent: Arc<Mutex<Vec<OutboundMessage>>>,
-        bound_thread_ids: Arc<Mutex<Vec<BoundCall>>>,
-    }
-
-    #[async_trait]
-    impl Channel for MockChannel {
-        fn name(&self) -> &str {
-            "matrix"
-        }
-
-        async fn start(&self, _inbound_tx: mpsc::Sender<InboundMessage>) -> eyre::Result<()> {
-            Ok(())
-        }
-
-        async fn send(&self, msg: &OutboundMessage) -> eyre::Result<()> {
-            self.sent.lock().await.push(msg.clone());
-            Ok(())
-        }
-
-        async fn send_with_id(&self, msg: &OutboundMessage) -> eyre::Result<Option<String>> {
-            self.sent.lock().await.push(msg.clone());
-            Ok(Some("$stream-1".to_string()))
-        }
-
-        fn supports_edit(&self) -> bool {
-            true
-        }
-
-        async fn edit_message_bound(
-            &self,
-            _chat_id: &str,
-            _message_id: &str,
-            _new_content: &str,
-            thread_id: Option<&str>,
-        ) -> eyre::Result<()> {
-            self.bound_thread_ids
-                .lock()
-                .await
-                .push(("edit_message_bound", thread_id.map(str::to_string)));
-            Ok(())
-        }
-
-        async fn finish_stream_bound(
-            &self,
-            _chat_id: &str,
-            _message_id: &str,
-            _final_content: &str,
-            thread_id: Option<&str>,
-        ) -> eyre::Result<()> {
-            self.bound_thread_ids
-                .lock()
-                .await
-                .push(("finish_stream_bound", thread_id.map(str::to_string)));
-            Ok(())
-        }
-
-        async fn send_raw_sse_bound(
-            &self,
-            _chat_id: &str,
-            _json: &str,
-            thread_id: Option<&str>,
-        ) -> eyre::Result<()> {
-            self.bound_thread_ids
-                .lock()
-                .await
-                .push(("send_raw_sse_bound", thread_id.map(str::to_string)));
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn should_clear_buffer_on_reset_event() {
-        // Simulate the forwarder receiving chunks then a BufferReset.
-        // We can't easily test the full async forwarder, but we can
-        // verify the event enum is correctly structured and mapped.
-        let event = StreamProgressEvent::BufferReset;
-        assert!(matches!(event, StreamProgressEvent::BufferReset));
-    }
-
-    #[test]
-    fn should_map_stream_retry_to_buffer_reset() {
-        use octos_agent::progress::ProgressEvent;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let reporter = ChannelStreamReporter::new(tx);
-
-        reporter.report(ProgressEvent::StreamRetry { iteration: 1 });
-
-        let event = rx.try_recv().unwrap();
-        assert!(matches!(event, StreamProgressEvent::BufferReset));
-    }
-
-    /// M8.10 PR #2: every raw SSE payload emitted by the reporter must
-    /// include a `thread_id` field equal to the bound cmid. Drives every
-    /// variant that produces a `RawSse` event to confirm none are missed.
-    #[test]
-    fn should_inject_thread_id_into_every_raw_sse_event() {
-        use octos_agent::progress::ProgressEvent;
-        use std::time::Duration;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let reporter =
-            ChannelStreamReporter::new(tx).with_thread_id(Some("cmid-thread-A".to_string()));
-
-        reporter.report(ProgressEvent::ToolStarted {
-            name: "shell".into(),
-            tool_id: "t1".into(),
-            arguments: None,
-        });
-        reporter.report(ProgressEvent::ToolCompleted {
-            name: "shell".into(),
-            tool_id: "t1".into(),
-            success: true,
-            output_preview: "ok".into(),
-            duration: Duration::from_millis(5),
-        });
-        reporter.report(ProgressEvent::ToolProgress {
-            name: "shell".into(),
-            tool_id: "t1".into(),
-            message: "step 1".into(),
-        });
-        reporter.report(ProgressEvent::Thinking { iteration: 0 });
-        reporter.report(ProgressEvent::Response {
-            content: "answer".into(),
-            iteration: 1,
-        });
-        reporter.report(ProgressEvent::ReasoningChunk {
-            text: "thinking".into(),
-            iteration: 1,
-        });
-        reporter.report(ProgressEvent::CostUpdate {
-            session_input_tokens: 10,
-            session_output_tokens: 20,
-            turn_input_tokens: 10,
-            turn_output_tokens: 20,
-            response_cost: None,
-            session_cost: None,
-            model: None,
-            context_window: None,
-        });
-
-        let mut raw_payloads: Vec<String> = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            if let StreamProgressEvent::RawSse { json } = event {
-                raw_payloads.push(json);
-            }
-        }
-
-        // ToolStarted, ToolCompleted, ToolProgress emit RawSse + a typed
-        // mapped event each, so 7 reports → 7 RawSse JSON payloads.
-        assert_eq!(
-            raw_payloads.len(),
-            7,
-            "expected 7 RawSse payloads, got {}: {:?}",
-            raw_payloads.len(),
-            raw_payloads
-        );
-        for json in &raw_payloads {
-            let parsed: serde_json::Value = serde_json::from_str(json)
-                .unwrap_or_else(|e| panic!("payload `{json}` failed to parse: {e}"));
-            assert_eq!(
-                parsed.get("thread_id").and_then(|v| v.as_str()),
-                Some("cmid-thread-A"),
-                "payload `{json}` missing `thread_id` field",
-            );
-        }
-    }
-
-    /// The channel stream reporter feeds API/channel clients that read
-    /// the wire payload directly. Codex round-1 P2 — when the agent
-    /// emit layer attaches a `model` id to `CostUpdate`, this reporter
-    /// must thread it through so the chat bubble footer (`model ·
-    /// tokens_in / tokens_out · duration`) works for channel
-    /// consumers, not just the UI-protocol bridge.
-    #[test]
-    fn cost_update_carries_model_into_raw_sse_payload() {
-        use octos_agent::progress::ProgressEvent;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let reporter = ChannelStreamReporter::new(tx);
-
-        reporter.report(ProgressEvent::CostUpdate {
-            session_input_tokens: 12,
-            session_output_tokens: 7,
-            turn_input_tokens: 12,
-            turn_output_tokens: 7,
-            response_cost: None,
-            session_cost: None,
-            model: Some("deepseek-v4-pro".into()),
-            context_window: None,
-        });
-
-        let StreamProgressEvent::RawSse { json } = rx.try_recv().unwrap() else {
-            panic!("expected RawSse for CostUpdate");
-        };
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed["type"], "cost_update");
-        assert_eq!(parsed["model"], "deepseek-v4-pro");
-    }
-
-    /// The channel-stream path must also carry the model context window so
-    /// channel/web clients render an honest ctx gauge, matching the
-    /// BoundedChannel (`event_to_json`) path.
-    #[test]
-    fn cost_update_carries_context_window_into_raw_sse_payload() {
-        use octos_agent::progress::ProgressEvent;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let reporter = ChannelStreamReporter::new(tx);
-
-        reporter.report(ProgressEvent::CostUpdate {
-            session_input_tokens: 12,
-            session_output_tokens: 7,
-            turn_input_tokens: 12,
-            turn_output_tokens: 7,
-            response_cost: None,
-            session_cost: None,
-            model: None,
-            context_window: Some(131_072),
-        });
-
-        let StreamProgressEvent::RawSse { json } = rx.try_recv().unwrap() else {
-            panic!("expected RawSse for CostUpdate");
-        };
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed["type"], "cost_update");
-        assert_eq!(parsed["context_window"], 131_072);
-    }
-
-    /// Symmetric to the test above: a `CostUpdate` without `model`
-    /// must not synthesise a `model` field on the wire — the field is
-    /// strictly opt-in so legacy parsers that key on field presence
-    /// don't trip.
-    #[test]
-    fn cost_update_omits_model_when_absent() {
-        use octos_agent::progress::ProgressEvent;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let reporter = ChannelStreamReporter::new(tx);
-
-        reporter.report(ProgressEvent::CostUpdate {
-            session_input_tokens: 12,
-            session_output_tokens: 7,
-            turn_input_tokens: 12,
-            turn_output_tokens: 7,
-            response_cost: None,
-            session_cost: None,
-            model: None,
-            context_window: None,
-        });
-
-        let StreamProgressEvent::RawSse { json } = rx.try_recv().unwrap() else {
-            panic!("expected RawSse for CostUpdate");
-        };
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(
-            parsed.get("model").is_none(),
-            "model field must be omitted when the emit layer didn't set one, got {parsed}",
-        );
-    }
-
-    /// When the reporter is constructed without a thread_id (or with an
-    /// empty string), payloads must NOT carry a `thread_id` field. This
-    /// preserves wire compatibility with non-API channels and pre-cmid
-    /// clients that expect the field to be absent.
-    #[test]
-    fn should_omit_thread_id_when_not_bound() {
-        use octos_agent::progress::ProgressEvent;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let reporter = ChannelStreamReporter::new(tx);
-
-        reporter.report(ProgressEvent::Thinking { iteration: 0 });
-
-        if let StreamProgressEvent::RawSse { json } = rx.try_recv().unwrap() {
-            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-            assert!(
-                parsed.get("thread_id").is_none(),
-                "thread_id field must be absent when reporter has no bound id, got {parsed}"
-            );
-        } else {
-            panic!("expected RawSse for Thinking event");
-        }
-    }
-
-    #[test]
-    fn should_strip_think_tags_from_buffer() {
-        assert_eq!(
-            strip_think_from_buffer("Hello <think>internal</think> world"),
-            "Hello  world"
-        );
-    }
-
-    #[test]
-    fn should_hide_unclosed_think_tag() {
-        assert_eq!(
-            strip_think_from_buffer("Hello <think>still thinking"),
-            "Hello"
-        );
-    }
-
-    #[test]
-    fn should_strip_invoke_tags_from_buffer() {
-        assert_eq!(
-            strip_think_from_buffer(
-                "before <invoke name=\"cron\">{\"action\":\"list\"}</invoke> after"
-            ),
-            "before  after"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_send_stream_message_with_sender_user_id() {
-        let mock = Arc::new(MockChannel::default());
-        let channel: Arc<dyn Channel> = mock.clone();
-        let mut message_id = None;
-        let mut no_edit_support = false;
-
-        flush_to_channel(
-            &channel,
-            "!room:localhost",
-            "hello",
-            &mut message_id,
-            &mut no_edit_support,
-            Some("@bot_mybot:localhost"),
-            None,
-        )
-        .await;
-
-        let sent = mock.sent.lock().await;
-        let first = sent.first().expect("stream message should be sent");
-        assert_eq!(
-            first
-                .metadata
-                .get(METADATA_SENDER_USER_ID)
-                .and_then(|v| v.as_str()),
-            Some("@bot_mybot:localhost")
-        );
-    }
-
-    #[tokio::test]
-    async fn should_send_final_stream_message_with_sender_user_id() {
-        let mock = Arc::new(MockChannel::default());
-        let channel: Arc<dyn Channel> = mock.clone();
-        let mut message_id = None;
-        let mut no_edit_support = false;
-
-        finish_flush_to_channel(
-            &channel,
-            "!room:localhost",
-            "hello",
-            &mut message_id,
-            &mut no_edit_support,
-            Some("@bot_mybot:localhost"),
-            None,
-        )
-        .await;
-
-        let sent = mock.sent.lock().await;
-        let first = sent.first().expect("final stream message should be sent");
-        assert_eq!(
-            first
-                .metadata
-                .get(METADATA_SENDER_USER_ID)
-                .and_then(|v| v.as_str()),
-            Some("@bot_mybot:localhost")
-        );
-    }
-
-    /// Matrix app-reply hook: once an app_reply-tagged tool succeeds, the
-    /// GPU card IS the reply — the forwarder must drop the transient tool
-    /// status edits and the LLM's follow-up text so the user doesn't see a
-    /// duplicate chat-style summary under the card.
-    #[tokio::test]
-    async fn should_skip_transcript_and_follow_up_chunks_when_matrix_app_reply_succeeds() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let active_sessions = Arc::new(RwLock::new(ActiveSessionStore::open(dir.path()).unwrap()));
-        let mock = Arc::new(MockChannel::default());
-        let channel: Arc<dyn Channel> = mock.clone();
-        let (tx, rx) = mpsc::unbounded_channel();
-
-        tx.send(StreamProgressEvent::ToolStarted {
-            name: "send_app_card".to_string(),
-        })
-        .unwrap();
-        tx.send(StreamProgressEvent::ToolCompleted {
-            name: "send_app_card".to_string(),
-            success: true,
-        })
-        .unwrap();
-        tx.send(StreamProgressEvent::Chunk {
-            text: "hallucinated weather summary".to_string(),
-            iteration: 1,
-        })
-        .unwrap();
-        tx.send(StreamProgressEvent::StreamDone { iteration: 1 })
-            .unwrap();
-        drop(tx);
-
-        let result = run_stream_forwarder(
-            rx,
-            channel,
-            "!room:localhost".to_string(),
-            None,
-            None,
-            active_sessions,
-            octos_core::SessionKey::new("matrix", "!room:localhost"),
-            Some("@octosbot:localhost".to_string()),
-            None,
-            None,
-            Arc::new(HashSet::from(["send_app_card".to_string()])),
-        )
-        .await;
-
-        assert!(result.message_id.is_none());
-        assert!(result.text.is_empty());
-        assert!(mock.sent.lock().await.is_empty());
-        // Review finding #6: the suppression decision must be propagated so the
-        // session actor's final-reply path can skip conv_response.content.
-        assert!(
-            result.suppressed_by_app_reply,
-            "app-reply suppression must be reported to the caller"
-        );
-    }
-
-    /// #649 follow-up (rapid-fire): the streaming path must stamp the
-    /// originating turn's `thread_id` into the OutboundMessage metadata
-    /// every time `do_flush` opens a new bubble via `send_with_id`. Pre-fix
-    /// the metadata was `{streaming: true}` only, so under rapid-fire the
-    /// API channel's `send_with_id` fell back to the per-chat sticky map
-    /// (rotated to the LATEST cmid by every concurrent `handle_chat`
-    /// arrival) and 4 of 5 turns mis-tagged onto a single bubble.
-    ///
-    /// This test drives the exact pre-fix shape (per-turn `thread_id`
-    /// captured at forwarder construction) and asserts the wire-side
-    /// outbound carries it. Pre-fix the assert fails — the metadata only
-    /// has `streaming: true`. Post-fix the assert passes.
-    #[tokio::test]
-    async fn flush_to_channel_stamps_outbound_with_thread_id() {
-        let mock = Arc::new(MockChannel::default());
-        let channel: Arc<dyn Channel> = mock.clone();
-        let mut message_id = None;
-        let mut no_edit_support = false;
-
-        flush_to_channel(
-            &channel,
-            "chat-rapid-fire",
-            "first chunk",
-            &mut message_id,
-            &mut no_edit_support,
-            None,
-            Some("cmid-A"),
-        )
-        .await;
-
-        let sent = mock.sent.lock().await;
-        let first = sent
-            .first()
-            .expect("stream message should be sent through send_with_id");
-        assert_eq!(
-            first.metadata.get("thread_id").and_then(|v| v.as_str()),
-            Some("cmid-A"),
-            "outbound metadata must carry the per-turn thread_id so \
-             ApiChannel does not fall back to the rotated sticky map. \
-             Got metadata: {}",
-            first.metadata
-        );
-    }
-
-    /// #649 follow-up (rapid-fire): same property for the FINAL flush
-    /// path (StreamDone). The final outbound also goes through
-    /// `send_with_id` when the bubble was never opened, so it must
-    /// stamp `thread_id`.
-    #[tokio::test]
-    async fn finish_flush_to_channel_stamps_outbound_with_thread_id() {
-        let mock = Arc::new(MockChannel::default());
-        let channel: Arc<dyn Channel> = mock.clone();
-        let mut message_id = None;
-        let mut no_edit_support = false;
-
-        finish_flush_to_channel(
-            &channel,
-            "chat-rapid-fire",
-            "final chunk",
-            &mut message_id,
-            &mut no_edit_support,
-            None,
-            Some("cmid-E"),
-        )
-        .await;
-
-        let sent = mock.sent.lock().await;
-        let first = sent
-            .first()
-            .expect("final stream message should be sent through send_with_id");
-        assert_eq!(
-            first.metadata.get("thread_id").and_then(|v| v.as_str()),
-            Some("cmid-E"),
-            "final-flush outbound metadata must carry the per-turn thread_id"
-        );
-    }
-
-    /// Backwards-compat: when `thread_id` is None or empty, the outbound
-    /// metadata MUST NOT include a `thread_id` field so non-API channels
-    /// (Matrix, Telegram, …) and pre-cmid clients keep observing the
-    /// pre-fix wire shape.
-    #[tokio::test]
-    async fn flush_omits_thread_id_when_unbound() {
-        let mock = Arc::new(MockChannel::default());
-        let channel: Arc<dyn Channel> = mock.clone();
-        let mut message_id = None;
-        let mut no_edit_support = false;
-
-        flush_to_channel(
-            &channel,
-            "chat-legacy",
-            "hello",
-            &mut message_id,
-            &mut no_edit_support,
-            None,
-            None,
-        )
-        .await;
-
-        let sent = mock.sent.lock().await;
-        let first = sent.first().expect("stream message should be sent");
-        assert!(
-            first.metadata.get("thread_id").is_none(),
-            "thread_id field must be absent when forwarder has no bound id, got {}",
-            first.metadata
-        );
-
-        // Also verify empty-string thread_id is treated as absent (legacy
-        // pre-cmid clients send `client_message_id: ""` on some paths).
-        drop(sent);
-        let mock2 = Arc::new(MockChannel::default());
-        let channel2: Arc<dyn Channel> = mock2.clone();
-        let mut message_id2 = None;
-        let mut no_edit_support2 = false;
-        flush_to_channel(
-            &channel2,
-            "chat-legacy-empty",
-            "hello",
-            &mut message_id2,
-            &mut no_edit_support2,
-            None,
-            Some(""),
-        )
-        .await;
-        let sent2 = mock2.sent.lock().await;
-        let first2 = sent2.first().expect("stream message should be sent");
-        assert!(
-            first2.metadata.get("thread_id").is_none(),
-            "empty-string thread_id must be treated as absent, got {}",
-            first2.metadata
-        );
-    }
-
-    /// PR F (M8.10 thread-binding chain `#649 → #740`): when
-    /// `do_flush` (via `flush_to_channel`/`finish_flush_to_channel`)
-    /// receives a non-`None` `thread_id`, it must thread that through
-    /// the `_bound` Channel trait methods rather than the legacy
-    /// `edit_message`/`finish_stream` (which fall back to the
-    /// api_channel's per-chat sticky map). The mock asserts the actual
-    /// argument observed.
-    #[tokio::test]
-    async fn do_flush_passes_thread_id_to_bound_methods() {
-        let mock = Arc::new(MockChannel::default());
-        let bound_calls = Arc::clone(&mock.bound_thread_ids);
-        let channel: Arc<dyn Channel> = mock.clone();
-
-        // edit path: message_id is set so do_flush dispatches to
-        // `edit_message_bound`. The forwarder's captured `thread_id` is
-        // forwarded as Some("cmid-A").
-        let mut message_id = Some("$stream-1".to_string());
-        let mut no_edit_support = false;
-        flush_to_channel(
-            &channel,
-            "chat-A",
-            "hello",
-            &mut message_id,
-            &mut no_edit_support,
-            None,
-            Some("cmid-A"),
-        )
-        .await;
-        // finish path: dispatches to `finish_stream_bound`.
-        finish_flush_to_channel(
-            &channel,
-            "chat-A",
-            "hello (final)",
-            &mut message_id,
-            &mut no_edit_support,
-            None,
-            Some("cmid-A"),
-        )
-        .await;
-
-        let calls = bound_calls.lock().await.clone();
-        assert!(
-            calls.iter().any(
-                |(name, tid)| *name == "edit_message_bound" && tid.as_deref() == Some("cmid-A")
-            ),
-            "expected edit_message_bound call with thread_id=cmid-A, got: {calls:?}"
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|(name, tid)| *name == "finish_stream_bound"
-                    && tid.as_deref() == Some("cmid-A")),
-            "expected finish_stream_bound call with thread_id=cmid-A, got: {calls:?}"
-        );
     }
 }

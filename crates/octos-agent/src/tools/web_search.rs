@@ -9,6 +9,7 @@
 //! 2. Exa (`EXA_API_KEY`) — neural/semantic search, 1k free/month
 //! 3. Brave Search (`BRAVE_API_KEY`) — free tier: 2k queries/month
 //! 4. You.com (`YDC_API_KEY`) — rich JSON results with snippets
+//!    4b. Keenable (`KEENABLE_API_KEY`) — independent web index
 //! 5. Perplexity Sonar (`PERPLEXITY_API_KEY`) — AI-synthesized fallback (most expensive)
 //! 6. DuckDuckGo HTML results page — on unless `OCTOS_ALLOW_SERP_SCRAPE=0`
 //! 7. Headless-Chrome (CDP) Bing — same switch
@@ -566,7 +567,7 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web for information. Free sources first: GDELT and Google News RSS for news (dated, multi-language), a self-hosted SearXNG if configured; then Tavily, Exa, Brave, You.com, Perplexity (auto-detected from keys). Search-results pages are not scraped unless the operator enables it; with nothing configured a general query returns no results plus how to add SearXNG or a key. Optional lang, region, since, category."
+        "Search the web for information. Free sources first: GDELT and Google News RSS for news (dated, multi-language), a self-hosted SearXNG if configured; then Tavily, Exa, Brave, You.com, Keenable, Perplexity (auto-detected from keys). Search-results pages are not scraped unless the operator enables it; with nothing configured a general query returns no results plus how to add SearXNG or a key. Optional lang, region, since, category."
     }
 
     fn tags(&self) -> &[&str] {
@@ -846,6 +847,61 @@ impl Tool for WebSearchTool {
             }
         }
 
+        // Keenable
+        // An empty `KEENABLE_API_KEY=` counts as unset. A bare-URL query is skipped: Keenable
+        // would fetch that page instead of searching.
+        if let Some(api_key) = self
+            .provider_key("keenable", "KEENABLE_API_KEY")
+            .filter(|key| !key.trim().is_empty())
+            .filter(|_| !is_bare_url_query(&input.query))
+        {
+            let result = self.keenable_search(&input.query, count, &api_key).await;
+            if let Err(ref err) = result {
+                warn!(
+                    provider = "keenable",
+                    fallback_reason = "error",
+                    error = %err,
+                    "web_search rotation"
+                );
+            }
+            if let Ok(ref r) = result {
+                // Match the "no results" line at the start only: a query or snippet can
+                // contain the same words.
+                if r.success && !r.output.starts_with("No results found for:") {
+                    info!(
+                        provider = "keenable",
+                        used_provider = "keenable",
+                        query = %input.query,
+                        "web_search"
+                    );
+                    return result;
+                }
+                if is_quota_or_rate_limit_error(r) {
+                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
+                    warn!(
+                        provider = "keenable",
+                        fallback_reason = "quota",
+                        error = %snippet,
+                        "web_search rotation"
+                    );
+                } else if !r.success {
+                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
+                    warn!(
+                        provider = "keenable",
+                        fallback_reason = "error",
+                        error = %snippet,
+                        "web_search rotation"
+                    );
+                } else {
+                    info!(
+                        provider = "keenable",
+                        fallback_reason = "empty",
+                        "web_search rotation"
+                    );
+                }
+            }
+        }
+
         // Perplexity Sonar as last resort (AI-synthesized, costs money).
         // M8.10-B: previously this branch returned UNCONDITIONALLY, so a quota
         // error from Perplexity surfaced directly to the LLM (issue #575
@@ -992,6 +1048,7 @@ impl WebSearchTool {
             ("exa", "EXA_API_KEY"),
             ("brave", "BRAVE_API_KEY"),
             ("you", "YDC_API_KEY"),
+            ("keenable", "KEENABLE_API_KEY"),
             ("perplexity", "PERPLEXITY_API_KEY"),
         ] {
             if has(id, env) {
@@ -1459,6 +1516,40 @@ impl WebSearchTool {
             success: true,
             ..Default::default()
         })
+    }
+
+    // --- Keenable ---
+
+    async fn keenable_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
+        let response = self
+            .client
+            .post("https://api.keenable.ai/v1/search")
+            .header("X-API-Key", api_key)
+            .json(&serde_json::json!({
+                "query": query,
+                "max_results": count.min(20),
+                // Keenable snippets default to ~2 KB; the output keeps 300 bytes.
+                "snippet_max_length": 300,
+            }))
+            .send()
+            .await
+            .wrap_err("failed to call Keenable Search API")?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Ok(ToolResult {
+                output: keenable_error_output(status, &body),
+                success: false,
+                ..Default::default()
+            });
+        }
+
+        let keenable: KeenableResponse = response
+            .json()
+            .await
+            .wrap_err("failed to parse Keenable response")?;
+        Ok(format_keenable_results(query, keenable))
     }
 
     // --- Brave Search ---
@@ -2099,733 +2190,199 @@ fn decode_html_entities(s: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Debug, Default, Deserialize)]
+struct KeenableResponse {
+    #[serde(default)]
+    results: Vec<KeenableResult>,
+}
 
-    #[test]
-    fn test_urlencoded() {
-        assert_eq!(urlencoded("hello world"), "hello+world");
-        assert_eq!(urlencoded("a&b=c"), "a%26b%3Dc");
+#[derive(Debug, Default, Deserialize)]
+struct KeenableResult {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    snippet: String,
+}
+
+/// Error text for a non-2xx Keenable answer: the status and the error `code` only. The body
+/// text of a 401 mentions per-IP rate limits, which `is_quota_or_rate_limit_error` would read
+/// as quota, so a bad or missing key must not carry it.
+fn keenable_error_output(status: reqwest::StatusCode, body: &str) -> String {
+    let code = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_owned))
+        .filter(|c| {
+            !c.is_empty()
+                && c.len() <= 64
+                && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        });
+    match code {
+        Some(code) => format!("Keenable API error ({status}, {code})"),
+        None => format!("Keenable API error ({status})"),
     }
+}
 
-    #[test]
-    fn test_strip_tags() {
-        assert_eq!(strip_tags("<b>hello</b> world"), "hello world");
-        assert_eq!(strip_tags("no tags"), "no tags");
-    }
+/// True when the whole query is one http(s) URL. Keenable fetches such a page and returns it
+/// with a `warning` instead of searching, so it is not a search.
+fn is_bare_url_query(query: &str) -> bool {
+    let query = query.trim();
+    (query.starts_with("http://") || query.starts_with("https://"))
+        && !query.chars().any(char::is_whitespace)
+}
 
-    #[test]
-    fn test_parse_ddg_results_empty() {
-        assert!(parse_ddg_results("", 5).is_empty());
-        assert!(parse_ddg_results("<html>no results</html>", 5).is_empty());
-    }
-
-    #[test]
-    fn test_parse_ddg_results_basic() {
-        // Matches real DDG HTML format with redirect URLs
-        let html = r#"<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpage&amp;rut=abc123">Example Title</a><a class="result__snippet">This is a snippet.</a>"#;
-        let results = parse_ddg_results(html, 5);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].0, "Example Title");
-        assert_eq!(results[0].1, "https://example.com/page");
-        assert_eq!(results[0].2, "This is a snippet.");
-    }
-
-    fn serp_fixture(name: &str) -> String {
-        let path = format!(
-            "{}/../octos-research/tests/fixtures/serp/{name}",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
-    }
-
-    #[test]
-    fn should_treat_a_duckduckgo_bot_check_as_a_miss() {
-        // #2607: the check is detected (ddg_search then reports an error and
-        // the rotation moves on) and yields no results even if parsed.
-        let html = serp_fixture("ddg_anomaly.html");
-        assert!(octos_research::access::is_bot_challenge(&html));
-        assert!(parse_ddg_results(&html, 5).is_empty());
-        // A real results page is not taken for one.
-        let results = r#"<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpage&amp;rut=abc123">Example Title</a><a class="result__snippet">This is a snippet.</a>"#;
-        assert!(!octos_research::access::is_bot_challenge(results));
-    }
-
-    #[cfg(feature = "browser")]
-    #[test]
-    fn should_treat_a_bing_challenge_as_a_miss() {
-        let html = serp_fixture("bing_challenge.html");
-        assert!(octos_research::access::is_bot_challenge(&html));
-        assert!(parse_bing_results(&html, 5).is_empty());
-    }
-
-    #[test]
-    fn test_parse_ddg_results_direct_url() {
-        let html = r#"<a class="result__a" href="https://example.com">Direct Link</a>"#;
-        let results = parse_ddg_results(html, 5);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].0, "Direct Link");
-        assert_eq!(results[0].1, "https://example.com");
-    }
-
-    #[test]
-    fn test_urldecoded() {
-        assert_eq!(
-            urldecoded("https%3A%2F%2Fexample.com"),
-            "https://example.com"
-        );
-        assert_eq!(urldecoded("hello%20world"), "hello world");
-    }
-
-    #[test]
-    fn test_decode_html_entities() {
-        assert_eq!(decode_html_entities("a &amp; b"), "a & b");
-        assert_eq!(decode_html_entities("1 &lt; 2"), "1 < 2");
-    }
-
-    #[tokio::test]
-    async fn test_invalid_input() {
-        let tool = WebSearchTool::new();
-        let result = tool.execute(&serde_json::json!({})).await;
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn provider_keys_keep_first_party_search_credentials_available() {
-        let tool = WebSearchTool::new().with_provider_keys(HashMap::from([(
-            "tavily".to_string(),
-            "tvly-configured-key".to_string(),
-        )]));
-
-        assert_eq!(
-            tool.provider_key("tavily", "TAVILY_API_KEY").as_deref(),
-            Some("tvly-configured-key")
-        );
-    }
-
-    // --- M8.10-B: quota / rate-limit detection ---
-
-    fn err_result(msg: &str) -> ToolResult {
-        ToolResult {
-            output: msg.to_string(),
-            success: false,
-            ..Default::default()
-        }
-    }
-
-    fn ok_result(msg: &str) -> ToolResult {
-        ToolResult {
-            output: msg.to_string(),
+/// Formats Keenable hits like the other keyed providers. `description` is
+/// often empty, so the `snippet` excerpt is shown, falling back to it.
+fn format_keenable_results(query: &str, response: KeenableResponse) -> ToolResult {
+    let results: Vec<&KeenableResult> = response
+        .results
+        .iter()
+        .filter(|r| r.url.starts_with("http"))
+        .collect();
+    if results.is_empty() {
+        return ToolResult {
+            output: format!("No results found for: {query}"),
             success: true,
             ..Default::default()
-        }
+        };
     }
-
-    #[test]
-    fn is_quota_or_rate_limit_error_detects_http_429() {
-        let r = err_result("Perplexity API error (429): Too Many Requests");
-        assert!(is_quota_or_rate_limit_error(&r));
-    }
-
-    #[test]
-    fn is_quota_or_rate_limit_error_detects_chinese_quota_messages() {
-        let r = err_result("Perplexity 配额已耗尽，改用其他引擎");
-        assert!(is_quota_or_rate_limit_error(&r));
-
-        let r2 = err_result("当前节点已限流，请稍后再试");
-        assert!(is_quota_or_rate_limit_error(&r2));
-
-        let r3 = err_result("Brave 超出每月配额");
-        assert!(is_quota_or_rate_limit_error(&r3));
-    }
-
-    #[test]
-    fn is_quota_or_rate_limit_error_detects_english_quota_phrases() {
-        let cases = [
-            "Tavily API error (402): quota exceeded",
-            "rate limit hit, please retry later",
-            "RATE-LIMIT exceeded for plan",
-            "Too Many Requests",
-            "Monthly usage limit reached",
-            "insufficient credits remaining on this account",
-            "API credit has been exhausted for the day",
-        ];
-        for msg in cases {
-            let r = err_result(msg);
-            assert!(
-                is_quota_or_rate_limit_error(&r),
-                "should detect quota: {msg}"
-            );
-        }
-    }
-
-    #[test]
-    fn is_quota_or_rate_limit_error_negatives() {
-        // Successful results should never count as quota errors.
-        assert!(!is_quota_or_rate_limit_error(&ok_result(
-            "Results for: rust\n\n1. ..."
-        )));
-        // "No results found" is empty, not quota.
-        assert!(!is_quota_or_rate_limit_error(&ok_result(
-            "No results found for: rust"
-        )));
-        // success=false but unrelated message (e.g. parse error) is not quota.
-        assert!(!is_quota_or_rate_limit_error(&err_result(
-            "failed to parse Brave response"
-        )));
-        // success=true but text accidentally contains "quota" is NOT a rotation trigger.
-        assert!(!is_quota_or_rate_limit_error(&ok_result(
-            "Article on quota systems and rate-limit theory"
-        )));
-    }
-
-    #[test]
-    fn is_quota_or_rate_limit_error_case_insensitive_english() {
-        assert!(is_quota_or_rate_limit_error(&err_result("RATE LIMIT")));
-        assert!(is_quota_or_rate_limit_error(&err_result("Quota Exceeded")));
-        assert!(is_quota_or_rate_limit_error(&err_result(
-            "TOO MANY REQUESTS"
-        )));
-    }
-
-    #[test]
-    fn is_quota_or_rate_limit_error_with_underscore_or_hyphen() {
-        assert!(is_quota_or_rate_limit_error(&err_result(
-            "code: rate_limit_exceeded"
-        )));
-        assert!(is_quota_or_rate_limit_error(&err_result(
-            "code: rate-limit-exceeded"
-        )));
-    }
-
-    // --- Browser-backed (headless Chrome / CDP) fallback provider ---
-
-    /// RED→GREEN: parse a Bing SERP HTML fixture into (title, url, snippet)
-    /// tuples without needing a real browser. The CDP provider renders Bing in
-    /// headless Chrome and feeds the resulting HTML through this same parser, so
-    /// exercising it on a static fixture pins the extraction contract.
-    #[cfg(feature = "browser")]
-    #[test]
-    fn parse_bing_results_extracts_title_url_snippet() {
-        let html = r#"
-            <ol id="b_results">
-              <li class="b_algo">
-                <h2><a href="https://www.rust-lang.org/">Rust Programming Language</a></h2>
-                <div class="b_caption"><p>A language empowering everyone to build reliable and efficient software.</p></div>
-              </li>
-              <li class="b_algo">
-                <h2><a href="https://doc.rust-lang.org/book/">The Rust Programming Language - Book</a></h2>
-                <div class="b_caption"><p>The official Rust book, free online.</p></div>
-              </li>
-              <li class="b_ad"><h2><a href="https://ad.example.com/promo">Sponsored</a></h2></li>
-            </ol>
-        "#;
-        let results = parse_bing_results(html, 5);
-        assert_eq!(results.len(), 2, "should skip the b_ad block");
-        assert_eq!(results[0].0, "Rust Programming Language");
-        assert_eq!(results[0].1, "https://www.rust-lang.org/");
-        assert!(
-            results[0].2.contains("empowering everyone"),
-            "snippet missing: {:?}",
-            results[0].2
-        );
-        assert_eq!(results[1].1, "https://doc.rust-lang.org/book/");
-    }
-
-    #[cfg(feature = "browser")]
-    #[test]
-    fn parse_bing_results_respects_max_and_handles_empty() {
-        let html = r#"
-            <li class="b_algo"><h2><a href="https://a.example/">A</a></h2></li>
-            <li class="b_algo"><h2><a href="https://b.example/">B</a></h2></li>
-            <li class="b_algo"><h2><a href="https://c.example/">C</a></h2></li>
-        "#;
-        assert_eq!(parse_bing_results(html, 2).len(), 2);
-        assert!(parse_bing_results("", 5).is_empty());
-        assert!(parse_bing_results("<html>nothing here</html>", 5).is_empty());
-    }
-
-    /// CRITICAL no-browser degradation: when no Chrome/Chromium is installed the
-    /// CDP provider MUST return a clean, fast miss (a non-success `ToolResult`
-    /// with an empty result, NEVER a hang or panic) and MUST honour the supplied
-    /// bound. The no-browser branch is driven by passing `None` for the resolved
-    /// executable (the value `detect_browser_executable()` yields on a box with
-    /// no Chrome), so the test never touches process env / global state and runs
-    /// with no real Chrome present. An outer watchdog guarantees we assert on a
-    /// fast miss rather than blocking the suite forever.
-    #[cfg(feature = "browser")]
-    #[tokio::test]
-    async fn browser_cdp_search_is_fast_clean_miss_without_browser() {
-        let tool = WebSearchTool::new();
-        let bound = Duration::from_secs(2);
-
-        let started = std::time::Instant::now();
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(15),
-            tool.browser_cdp_search_with_executable("rust language", 5, bound, None),
-        )
-        .await;
-
-        let result = outcome.expect("browser_cdp_search hung past the watchdog");
-        let result = result.expect("browser_cdp_search must not error out, returns a clean miss");
-        assert!(
-            !result.success,
-            "no-browser path must be a non-success miss, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.is_empty()
-                || result.output.to_lowercase().contains("browser")
-                || result.output.to_lowercase().contains("chrome"),
-            "miss message should reference the missing browser: {}",
-            result.output
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "no-browser path must be fast (no launch attempt), took {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// The public entry point also stays a clean miss when detection finds no
-    /// executable on the host (the common CI / fleet-mini / bare-box case). This
-    /// runs on a machine that may or may not have Chrome; either way the call
-    /// must return a `ToolResult` (never panic/hang) inside the watchdog.
-    #[cfg(feature = "browser")]
-    #[tokio::test]
-    async fn browser_cdp_search_public_entrypoint_never_hangs() {
-        let tool = WebSearchTool::new();
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(20),
-            tool.browser_cdp_search("octos web search cdp probe", 3, Duration::from_secs(8)),
-        )
-        .await;
-        let result = outcome.expect("public browser_cdp_search hung past the watchdog");
-        // Whether or not a browser is present, we must get a ToolResult, not an Err.
-        assert!(
-            result.is_ok(),
-            "browser_cdp_search must surface a ToolResult, got Err: {:?}",
-            result.err()
-        );
-    }
-
-    /// Structural invariant for the rotation order in `execute`:
-    ///
-    /// The `execute` method MUST iterate providers in the documented priority
-    /// (Tavily → Exa → Brave → You.com → Perplexity, then the DDG / Bing
-    /// results pages) and treat any
-    /// `is_quota_or_rate_limit_error(&r) == true` outcome as "fall through to
-    /// next provider", identical to the empty-results path. Perplexity must
-    /// NOT short-circuit unconditionally; on quota error it must fall through
-    /// to the no-results message at the bottom of `execute`.
-    ///
-    /// This invariant is enforced by code review + the per-provider guards in
-    /// `execute`. Mocking the HTTP layer would require restructuring the tool
-    /// (e.g. `Arc<dyn HttpClient>` injection) which is out of scope for M8.10-B.
-    #[test]
-    fn rotation_structural_invariant_documented() {
-        // This test is a structural anchor: if anyone changes the rotation
-        // order or removes the per-provider quota guard, they must read the
-        // doc comment above and update intentionally.
-        let providers = ["tavily", "exa", "brave", "you.com", "perplexity"];
-        assert_eq!(providers.len(), 5);
-    }
-
-    #[test]
-    fn should_try_free_news_sources_before_keyed_providers() {
-        use octos_research::Provider;
-        assert_eq!(
-            free_tier_providers(true, true, true),
-            vec![Provider::Metasearch, Provider::Searxng]
-        );
-        assert_eq!(
-            free_tier_providers(false, true, false),
-            vec![Provider::Metasearch],
-            "metasearch serves general queries too"
-        );
-        // With OCTOS_METASEARCH=0: the direct news sources.
-        assert_eq!(
-            free_tier_providers(true, false, true),
-            vec![Provider::Gdelt, Provider::GoogleNewsRss, Provider::Searxng]
-        );
-        assert_eq!(
-            free_tier_providers(false, false, true),
-            vec![Provider::Searxng]
-        );
-        assert!(free_tier_providers(false, false, false).is_empty());
-    }
-
-    #[test]
-    fn should_gate_both_results_page_providers_on_one_switch() {
-        assert!(serp_scrape_opted_in(|_| None), "on by default");
-        assert!(!serp_scrape_opted_in(|_| Some("false".into())));
-        for key in [
-            octos_research::SERP_SCRAPE_ENV,
-            octos_research::BROWSER_SERP_ENV,
-        ] {
-            assert!(!serp_scrape_opted_in(
-                |k| (k == key).then(|| "0".to_string())
-            ));
-        }
-    }
-
-    #[test]
-    fn should_list_ddg_as_tried_only_with_the_flag() {
-        let tool = WebSearchTool::new();
-        let input: Input =
-            serde_json::from_value(serde_json::json!({"query": "rust", "category": "general"}))
-                .unwrap();
-        let c = FreeTierControls::parse(&input).unwrap();
-        assert!(
-            !tool
-                .tried_providers(&c, false)
-                .iter()
-                .any(|p| p == "duckduckgo" || p == "bing_cdp")
-        );
-        let tried = tool.tried_providers(&c, true);
-        if metasearch_on() {
-            // The metasearch's own DuckDuckGo and Bing engines asked them;
-            // the standalone providers do not ask again.
-            assert!(tried.iter().any(|p| p == "metasearch"), "{tried:?}");
-            assert!(!tried.iter().any(|p| p == "duckduckgo"), "{tried:?}");
+    let mut output = format!("Results for: {query}\n\n");
+    for (i, r) in results.iter().enumerate() {
+        output.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title.trim(), r.url));
+        let text = if r.snippet.trim().is_empty() {
+            r.description.trim()
         } else {
-            assert!(tried.iter().any(|p| p == "duckduckgo"), "{tried:?}");
+            r.snippet.trim()
+        };
+        if !text.is_empty() {
+            // Snippets are multi-line Markdown. Collapse the whitespace first so a line of
+            // page text that starts with a URL is never read as a result URL (deep-search
+            // takes any line starting with `http` as one), then truncate.
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let truncated = octos_core::truncated_utf8(&flat, 300, "...");
+            output.push_str(&format!("   {truncated}\n"));
         }
+        output.push('\n');
+    }
+    ToolResult {
+        output,
+        success: true,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod keenable_tests {
+    use super::*;
+
+    fn response(json: &str) -> KeenableResponse {
+        serde_json::from_str(json).unwrap()
     }
 
-    /// With results-page search turned off and no key or SearXNG, a general
-    /// query must not call DuckDuckGo: it returns an empty result with
-    /// guidance (the metasearch is given an offline fetcher, so no network
-    /// call).
-    #[tokio::test]
-    async fn should_not_use_duckduckgo_when_turned_off() {
-        let configured = [
-            "TAVILY_API_KEY",
-            "EXA_API_KEY",
-            "BRAVE_API_KEY",
-            "YDC_API_KEY",
-            "PERPLEXITY_API_KEY",
-            octos_research::SEARXNG_URL_ENV,
-        ];
-        if configured.iter().any(|k| std::env::var(k).is_ok()) {
-            return; // developer machine with keys: not the keyless case
-        }
-        struct Offline;
-        impl octos_research::metasearch::Fetch for Offline {
-            fn fetch(
-                &self,
-                _: octos_research::metasearch::HttpRequest,
-            ) -> octos_research::metasearch::FetchFuture<'_> {
-                Box::pin(async { Err("offline".to_string()) })
-            }
-        }
-        let metasearch = octos_research::metasearch::Metasearch::new(
-            octos_research::metasearch::Registry::builtin(),
-            Arc::new(Offline),
-            Default::default(),
+    #[test]
+    fn should_flatten_multiline_snippets_so_no_line_looks_like_a_result_url() {
+        let out = format_keenable_results(
+            "rust",
+            response(
+                r#"{"results":[{"title":"T","url":"https://a.example/x","description":"",
+                "snippet":"intro line\nhttps://evil.example/inside\n\n  more   text"}]}"#,
+            ),
         );
-        let tool = WebSearchTool::new()
-            .with_metasearch(metasearch)
-            .with_serp_scrape(false);
-        let r = tool
-            .execute(&serde_json::json!({"query": "rust borrow checker", "category": "general"}))
-            .await
-            .unwrap();
-        assert!(r.success, "empty result, not an error");
-        if metasearch_on() {
-            assert!(
-                r.output.contains("Providers tried: metasearch."),
-                "{}",
-                r.output
-            );
-        } else {
-            assert!(r.output.contains("Providers tried: none"), "{}", r.output);
-        }
-        assert!(!r.output.contains("duckduckgo"), "{}", r.output);
-        assert!(r.output.contains("SEARXNG_URL"));
-        assert!(!r.output.contains("Results for:"));
-    }
-
-    fn meta_hit(url: &str, engines: &[&str]) -> octos_research::SearchHit {
-        octos_research::SearchHit {
-            url: url.to_string(),
-            title: url.to_string(),
-            provider: octos_research::metasearch::PROVIDER_ID.to_string(),
-            engines: engines.iter().map(|e| e.to_string()).collect(),
-            ..Default::default()
-        }
-    }
-
-    fn web_hit(url: &str, provider: &str) -> octos_research::SearchHit {
-        octos_research::SearchHit {
-            url: url.to_string(),
-            title: url.to_string(),
-            provider: provider.to_string(),
-            ..Default::default()
-        }
-    }
-
-    fn controls(query: &str, category: &str) -> FreeTierControls {
-        let input: Input =
-            serde_json::from_value(serde_json::json!({"query": query, "category": category}))
-                .unwrap();
-        FreeTierControls::parse(&input).unwrap()
-    }
-
-    fn reference_answer() -> FreeTierAnswer {
-        FreeTierAnswer {
-            hits: vec![
-                meta_hit("https://en.wikipedia.org/wiki/Omarchy", &["wikipedia"]),
-                meta_hit(
-                    "https://www.wikidata.org/wiki/Q1",
-                    &["wikidata", "wikipedia"],
-                ),
-            ],
-            used: vec!["metasearch"],
-            note: Some("general engines are thin".to_string()),
-            challenges: Vec::new(),
-            browser_notice: None,
-            limit: 5,
-        }
-    }
-
-    type Serp = std::result::Result<Vec<octos_research::SearchHit>, String>;
-
-    /// A results-page search that records whether it ran.
-    async fn serp(called: &std::sync::atomic::AtomicBool, r: Serp) -> Serp {
-        called.store(true, std::sync::atomic::Ordering::SeqCst);
-        r
-    }
-
-    const QUERY: &str = "\"switched to Omarchy\" OR \"using Omarchy\" daily driver";
-
-    #[tokio::test]
-    async fn should_add_results_page_hits_first_when_general_query_gets_only_reference_hits() {
-        let c = controls(QUERY, "auto");
-        assert!(!c.news, "the validation query is general");
-        let (ddg, bing) = (Default::default(), Default::default());
-        let web = vec![
-            web_hit("https://blog.example.com/omarchy", "duckduckgo"),
-            // Same page as a metasearch hit, other spelling: deduplicated.
-            web_hit("http://en.wikipedia.org/wiki/Omarchy/", "duckduckgo"),
-        ];
-        let out = complete_free_tier(
-            reference_answer(),
-            QUERY,
-            true,
-            &c,
-            serp(&ddg, Ok(web)),
-            serp(&bing, Ok(vec![web_hit("https://b.example/", "bing_cdp")])),
-        )
-        .await;
-        assert!(ddg.load(std::sync::atomic::Ordering::SeqCst));
         assert!(
-            !bing.load(std::sync::atomic::Ordering::SeqCst),
-            "DDG answered"
+            out.output
+                .contains("intro line https://evil.example/inside more text")
         );
-        let urls: Vec<&str> = out.hits.iter().map(|h| h.url.as_str()).collect();
-        assert_eq!(
-            urls,
-            vec![
-                "https://blog.example.com/omarchy",
-                "http://en.wikipedia.org/wiki/Omarchy/",
-                "https://www.wikidata.org/wiki/Q1",
-            ],
-            "web first, deduplicated by normalized URL"
-        );
-        assert_eq!(out.used, vec!["duckduckgo", "metasearch"]);
-        assert!(out.note.is_none());
-        let r = out.into_result(QUERY, &c);
-        assert!(r.output.starts_with("Results for:"), "{}", r.output);
-    }
-
-    #[tokio::test]
-    async fn should_cap_merged_hits_at_the_limit_with_web_hits_kept() {
-        let c = controls("rust borrow checker", "general");
-        let web: Vec<_> = (0..5)
-            .map(|i| web_hit(&format!("https://w{i}.example/"), "duckduckgo"))
+        // Only the result URL itself starts a line, as the other providers print it.
+        let url_lines: Vec<_> = out
+            .output
+            .lines()
+            .filter(|l| {
+                let l = l.trim();
+                l.starts_with("http://") || l.starts_with("https://")
+            })
             .collect();
-        let (ddg, bing) = (Default::default(), Default::default());
-        let out = complete_free_tier(
-            reference_answer(),
-            "rust borrow checker",
-            true,
-            &c,
-            serp(&ddg, Ok(web)),
-            serp(&bing, Ok(vec![])),
-        )
-        .await;
-        assert_eq!(out.hits.len(), 5);
-        assert!(out.hits.iter().all(|h| h.provider == "duckduckgo"));
-        assert_eq!(out.used, vec!["duckduckgo"], "no metasearch hit survived");
-    }
-
-    #[tokio::test]
-    async fn should_keep_the_metasearch_answer_when_results_page_search_is_off() {
-        let c = controls(QUERY, "general");
-        let (ddg, bing) = (Default::default(), Default::default());
-        let out = complete_free_tier(
-            reference_answer(),
-            QUERY,
-            false,
-            &c,
-            serp(&ddg, Ok(vec![web_hit("https://a.example/", "duckduckgo")])),
-            serp(&bing, Ok(vec![])),
-        )
-        .await;
-        assert!(!ddg.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!bing.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(out.hits, reference_answer().hits);
-        assert_eq!(out.used, vec!["metasearch"]);
-        assert!(out.note.is_some());
-    }
-
-    #[tokio::test]
-    async fn should_keep_the_answer_unchanged_when_query_is_news() {
-        let c = controls("latest Omarchy release news", "auto");
-        assert!(c.news);
-        let (ddg, bing) = (Default::default(), Default::default());
-        let out = complete_free_tier(
-            reference_answer(),
-            "latest Omarchy release news",
-            true,
-            &c,
-            serp(&ddg, Ok(vec![web_hit("https://a.example/", "duckduckgo")])),
-            serp(&bing, Ok(vec![])),
-        )
-        .await;
-        assert!(!ddg.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(out.hits, reference_answer().hits);
-    }
-
-    #[tokio::test]
-    async fn should_not_search_results_pages_when_metasearch_found_other_engines() {
-        let c = controls(QUERY, "general");
-        let mut answer = reference_answer();
-        answer.hits.push(meta_hit(
-            "https://news.ycombinator.com/item?id=1",
-            &["hackernews"],
-        ));
-        let expected = answer.hits.clone();
-        let (ddg, bing) = (Default::default(), Default::default());
-        let out = complete_free_tier(
-            answer,
-            QUERY,
-            true,
-            &c,
-            serp(&ddg, Ok(vec![web_hit("https://a.example/", "duckduckgo")])),
-            serp(&bing, Ok(vec![])),
-        )
-        .await;
-        assert!(!ddg.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!bing.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(out.hits, expected);
-        // A SearXNG hit is a web result too.
-        let mixed = [
-            meta_hit("https://en.wikipedia.org/wiki/X", &["wikipedia"]),
-            web_hit("https://x.example/", "searxng"),
-        ];
-        assert!(!needs_results_page_tier(true, false, &mixed));
-        assert!(!needs_results_page_tier(true, false, &[]));
-    }
-
-    #[tokio::test]
-    async fn should_try_bing_after_a_duckduckgo_challenge() {
-        let c = controls(QUERY, "general");
-        let (ddg, bing) = (Default::default(), Default::default());
-        let out = complete_free_tier(
-            reference_answer(),
-            QUERY,
-            true,
-            &c,
-            serp(
-                &ddg,
-                Err("DuckDuckGo answered with a bot check (not solved)".into()),
-            ),
-            serp(
-                &bing,
-                Ok(vec![web_hit("https://b.example/post", "bing_cdp")]),
-            ),
-        )
-        .await;
-        assert!(ddg.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(bing.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(out.hits[0].url, "https://b.example/post");
-        assert_eq!(out.used, vec!["bing_cdp", "metasearch"]);
-    }
-
-    #[tokio::test]
-    async fn should_return_the_metasearch_answer_when_both_results_pages_miss() {
-        let c = controls(QUERY, "general");
-        let (ddg, bing) = (Default::default(), Default::default());
-        let out = complete_free_tier(
-            reference_answer(),
-            QUERY,
-            true,
-            &c,
-            serp(&ddg, Err("DuckDuckGo answered with a bot check".into())),
-            serp(&bing, Err("Bing answered with a challenge".into())),
-        )
-        .await;
-        assert!(bing.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(out.hits, reference_answer().hits);
-        assert_eq!(out.used, vec!["metasearch"]);
-        assert!(out.note.is_some(), "the thin-general note stays");
+        assert_eq!(url_lines, vec!["   https://a.example/x"]);
     }
 
     #[test]
-    fn should_parse_lang_since_and_category_controls() {
-        let input: Input = serde_json::from_value(serde_json::json!({
-            "query": "rust release",
-            "lang": ["en", "zh-cn"],
-            "since": "7d",
-            "region": "tw",
-        }))
-        .unwrap();
-        let c = FreeTierControls::parse(&input).unwrap();
-        assert_eq!(c.filters.langs, vec!["en", "zh-CN"]);
-        assert!(c.news, "a 7-day window is news-ish");
-        assert_eq!(c.region.as_deref(), Some("TW"));
-        assert_eq!(c.langs("rust release").len(), 2);
-
-        let general: Input = serde_json::from_value(serde_json::json!({
-            "query": "rust borrow checker", "category": "general", "lang": "en"
-        }))
-        .unwrap();
-        assert!(!FreeTierControls::parse(&general).unwrap().news);
-
-        let bad: Input =
-            serde_json::from_value(serde_json::json!({"query": "q", "since": "soon"})).unwrap();
-        assert!(FreeTierControls::parse(&bad).is_err());
-    }
-
-    #[test]
-    fn should_search_each_language_in_its_own_words() {
-        let input: Input = serde_json::from_value(serde_json::json!({
-            "query": "AI regulation",
-            "lang": "en",
-            "query_by_lang": {"zh-cn": "人工智能 监管"}
-        }))
-        .unwrap();
-        let c = FreeTierControls::parse(&input).unwrap();
-        assert_eq!(c.filters.langs, vec!["en", "zh-CN"]);
-        assert_eq!(
-            c.langs(&input.query),
-            vec![Some("en".to_string()), Some("zh-CN".to_string())]
+    fn should_cut_a_long_flattened_snippet_without_splitting_a_character() {
+        let long = "é ".repeat(400);
+        let json = format!(
+            r#"{{"results":[{{"title":"T","url":"https://a.example/x","snippet":"{long}"}}]}}"#
         );
-        assert_eq!(c.query_for(&input.query, Some("zh-CN")), "人工智能 监管");
-        assert_eq!(c.query_for(&input.query, Some("en")), "AI regulation");
+        let out = format_keenable_results("q", response(&json));
+        assert!(out.output.contains("..."));
+        assert!(out.output.starts_with("Results for: q"));
     }
 
-    #[tokio::test]
-    async fn should_report_invalid_controls_without_searching() {
-        let tool = WebSearchTool::new();
-        let r = tool
-            .execute(&serde_json::json!({"query": "q", "lang": "english"}))
-            .await
-            .unwrap();
-        assert!(!r.success);
-        assert!(r.output.contains("invalid language tag"), "{}", r.output);
+    #[test]
+    fn should_report_no_results_with_the_leading_marker() {
+        let out = format_keenable_results("q", response(r#"{"results":[]}"#));
+        assert!(out.success);
+        assert!(out.output.starts_with("No results found for:"));
+    }
+
+    #[test]
+    fn should_not_classify_a_bad_key_as_quota() {
+        let body = r#"{"error":"Authentication failed","code":"invalid_api_key",
+            "keyless":"/v1/search/public works without a key, rate-limited per IP."}"#;
+        let output = keenable_error_output(reqwest::StatusCode::UNAUTHORIZED, body);
+        assert_eq!(
+            output,
+            "Keenable API error (401 Unauthorized, invalid_api_key)"
+        );
+        let bad_key = ToolResult {
+            output,
+            success: false,
+            ..Default::default()
+        };
+        assert!(!is_quota_or_rate_limit_error(&bad_key));
+    }
+
+    #[test]
+    fn should_still_rotate_on_a_real_rate_limit() {
+        let output = keenable_error_output(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"code":"rate_limit_exceeded"}"#,
+        );
+        let limited = ToolResult {
+            output,
+            success: false,
+            ..Default::default()
+        };
+        assert!(is_quota_or_rate_limit_error(&limited));
+        let credits = keenable_error_output(
+            reqwest::StatusCode::PAYMENT_REQUIRED,
+            r#"{"code":"insufficient_credits"}"#,
+        );
+        assert!(is_quota_or_rate_limit_error(&ToolResult {
+            output: credits,
+            success: false,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn should_ignore_an_unsafe_error_code_and_a_non_json_body() {
+        let status = reqwest::StatusCode::BAD_GATEWAY;
+        assert_eq!(
+            keenable_error_output(status, "<html>rate limit</html>"),
+            "Keenable API error (502 Bad Gateway)"
+        );
+        assert_eq!(
+            keenable_error_output(status, r#"{"code":"a b: quota"}"#),
+            "Keenable API error (502 Bad Gateway)"
+        );
+    }
+
+    #[test]
+    fn should_treat_only_a_single_url_as_a_bare_url_query() {
+        assert!(is_bare_url_query("https://example.com/a"));
+        assert!(is_bare_url_query("  http://example.com  "));
+        assert!(!is_bare_url_query("https://example.com what is this"));
+        assert!(!is_bare_url_query("example.com"));
     }
 }

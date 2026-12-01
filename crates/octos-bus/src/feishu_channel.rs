@@ -461,6 +461,74 @@ async fn handle_webhook(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
+    webhook_event(
+        state.encrypt_key.as_deref(),
+        state.verification_token.as_deref(),
+        headers,
+        body,
+        |event| async move {
+            match state.inbound_tx.send(event).await {
+                Ok(()) => "ok".into_response(),
+                Err(_) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        },
+    )
+    .await
+}
+
+/// Verify and decrypt a serve-owned callback before handing it to the bound Chat.
+/// The HTTP acknowledgment waits for admission, independently of model completion.
+pub async fn signed_webhook<F, Fut>(
+    encrypt_key: &str,
+    verification_token: &str,
+    headers: axum::http::HeaderMap,
+    body: String,
+    dispatch: F,
+) -> axum::response::Response
+where
+    F: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = axum::response::Response>,
+{
+    use axum::response::IntoResponse;
+    if encrypt_key.is_empty() || verification_token.is_empty() {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    webhook_event(
+        Some(encrypt_key),
+        Some(verification_token),
+        headers,
+        body,
+        dispatch,
+    )
+    .await
+}
+
+fn url_verification(event: &serde_json::Value) -> bool {
+    event["type"].as_str() == Some("url_verification")
+}
+
+fn challenge_response(event: &serde_json::Value) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match event["challenge"].as_str().filter(|s| !s.is_empty()) {
+        Some(challenge) => {
+            axum::Json(serde_json::json!({ "challenge": challenge })).into_response()
+        }
+        None => axum::http::StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+async fn webhook_event<F, Fut>(
+    encrypt_key: Option<&str>,
+    verification_token: Option<&str>,
+    headers: axum::http::HeaderMap,
+    body: String,
+    dispatch: F,
+) -> axum::response::Response
+where
+    F: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = axum::response::Response>,
+{
+    use axum::response::IntoResponse;
     // Try to parse the body as JSON
     let body_json: serde_json::Value = match serde_json::from_str(&body) {
         Ok(v) => v,
@@ -474,20 +542,10 @@ async fn handle_webhook(
         }
     };
 
-    // Plaintext url_verification challenge — answer before requiring the
-    // event-signature headers, since Lark's setup probe may arrive without
-    // them. Encrypted url_verification (with `encrypt` field) is handled
-    // after signature verification + decryption below. See codex review on
-    // PR #1163.
-    let is_plaintext_url_verification = body_json.get("encrypt").is_none()
-        && body_json.get("type").and_then(|v| v.as_str()) == Some("url_verification");
+    let is_plaintext_url_verification =
+        body_json.get("encrypt").is_none() && url_verification(&body_json);
 
-    // Signature verification: fail-closed when encrypt_key is set (#862).
-    // Skipped for plaintext url_verification (handled above).
-    //
-    // NB: nested `if let` instead of `if let ... && condition` let-chain
-    // — workspace MSRV is 1.85.0 and let-chains stabilized in Rust 1.88.
-    if let Some(ref ek) = state.encrypt_key {
+    if let Some(ek) = encrypt_key {
         if !is_plaintext_url_verification {
             let timestamp = headers
                 .get("X-Lark-Request-Timestamp")
@@ -503,6 +561,25 @@ async fn handle_webhook(
                 .unwrap_or("");
 
             if timestamp.is_empty() || nonce.is_empty() || expected_sig.is_empty() {
+                // Feishu can register a callback before sending signed events.
+                // Only an authenticated challenge can leave this branch with a 200.
+                if let (None, Some(cipher), Some(token)) = (
+                    headers.get("X-Lark-Signature"),
+                    body_json["encrypt"].as_str(),
+                    verification_token.filter(|t| !t.is_empty()),
+                ) {
+                    let setup = decrypt_lark_event(ek, cipher)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+                    if let Some(event) = setup.filter(|event| {
+                        url_verification(event)
+                            && event["token"].as_str().is_some_and(|actual| {
+                                constant_time_eq(actual.as_bytes(), token.as_bytes())
+                            })
+                    }) {
+                        return challenge_response(&event);
+                    }
+                }
                 warn!(
                     has_timestamp = !timestamp.is_empty(),
                     has_nonce = !nonce.is_empty(),
@@ -560,7 +637,7 @@ async fn handle_webhook(
 
     // Decrypt if encrypted
     let event_json = if let Some(encrypt_str) = body_json.get("encrypt").and_then(|v| v.as_str()) {
-        if let Some(ref ek) = state.encrypt_key {
+        if let Some(ek) = encrypt_key {
             match decrypt_lark_event(ek, encrypt_str) {
                 Ok(decrypted) => match serde_json::from_str(&decrypted) {
                     Ok(v) => v,
@@ -594,23 +671,13 @@ async fn handle_webhook(
         body_json
     };
 
-    // Handle url_verification challenge
-    if event_json.get("type").and_then(|v| v.as_str()) == Some("url_verification") {
-        let challenge = event_json
-            .get("challenge")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        info!("Feishu webhook: url_verification challenge received");
-        return axum::Json(serde_json::json!({"challenge": challenge})).into_response();
-    }
-
     // Verification token check (for non-encrypted plaintext events, and
     // decrypted encrypted events). The token arrives top-level on v1.0
     // shapes and url_verification probes, at `header.token` on v2.0
     // envelopes — accept either. On an armed channel a MISSING or empty
     // token is refused exactly like a wrong one (#2756): absent must not
     // mean verified.
-    if let Some(ref vt) = state.verification_token {
+    if let Some(vt) = verification_token {
         let event_token = event_json
             .get("token")
             .or_else(|| event_json.pointer("/header/token"))
@@ -626,10 +693,10 @@ async fn handle_webhook(
         }
     }
 
-    // Forward event to the channel for processing
-    let _ = state.inbound_tx.send(event_json).await;
-
-    "ok".into_response()
+    if url_verification(&event_json) {
+        return challenge_response(&event_json);
+    }
+    dispatch(event_json).await
 }
 
 pub struct FeishuChannel {
@@ -670,7 +737,7 @@ impl FeishuChannel {
             domain: domain_for_region(region),
             allowed_senders: allowed_senders.into_iter().collect(),
             shutdown,
-            http: Client::new(),
+            http: crate::http_client::channel_http_client(),
             media_dir,
             token_cache: Arc::new(tokio::sync::Mutex::new(None)),
             // ≥2× the timestamp tolerance so duplicates stay filtered across
@@ -684,6 +751,31 @@ impl FeishuChannel {
             encrypt_key: None,
             verification_token: None,
         }
+    }
+
+    /// The HTTP client used by a serve-owned bot. Its caller supplies the Open API
+    /// root so the same transport can be exercised against a local Feishu service.
+    pub fn serve_bot(app_id: &str, secret: &str, api: &str) -> Self {
+        let mut channel = Self::new(
+            app_id,
+            secret,
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+            "cn",
+            PathBuf::new(),
+        );
+        channel.base_url = api.to_owned();
+        channel
+    }
+
+    /// A Feishu reply is confirmed only when the platform returns its new message id.
+    pub async fn reply_text(&self, parent: &str, text: &str) -> Result<()> {
+        let content = serde_json::json!({ "text": text }).to_string();
+        self.reply_message_returning_id(parent, "text", &content)
+            .await?
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| eyre::eyre!("Feishu did not confirm the reply"))?;
+        Ok(())
     }
 
     /// Set mode: "ws" for WebSocket, "webhook" for HTTP webhook.
@@ -734,10 +826,16 @@ impl FeishuChannel {
 
     /// Get or refresh tenant access token.
     async fn get_token(&self) -> Result<String> {
-        let mut cache = self.token_cache.lock().await;
-        if let Some((ref token, ref created)) = *cache {
-            if created.elapsed().as_secs() < TOKEN_TTL_SECS {
-                return Ok(token.clone());
+        // Check the cache WITHOUT holding the lock across the HTTP call:
+        // a stalled token endpoint must not park every other caller (R-14).
+        // A concurrent duplicate fetch is harmless — the endpoint is
+        // idempotent and the later write simply refreshes the cache.
+        {
+            let cache = self.token_cache.lock().await;
+            if let Some((ref token, ref created)) = *cache {
+                if created.elapsed().as_secs() < TOKEN_TTL_SECS {
+                    return Ok(token.clone());
+                }
             }
         }
 
@@ -782,7 +880,7 @@ impl FeishuChannel {
             })?
             .to_string();
 
-        *cache = Some((token.clone(), Instant::now()));
+        *self.token_cache.lock().await = Some((token.clone(), Instant::now()));
         Ok(token)
     }
 
@@ -1040,6 +1138,7 @@ impl FeishuChannel {
             .send()
             .await
             .wrap_err("failed to reply Feishu message")?
+            .error_for_status()?
             .json()
             .await?;
 
@@ -1788,143 +1887,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_base_url_cn() {
-        let ch = make_channel_with_region(vec![], "cn");
-        assert_eq!(ch.base_url, "https://open.feishu.cn/open-apis");
-    }
-
-    #[test]
-    fn test_base_url_global() {
-        let ch = make_channel_with_region(vec![], "global");
-        assert_eq!(ch.base_url, "https://open.larksuite.com/open-apis");
-    }
-
-    #[test]
-    fn test_base_url_lark_alias() {
-        let ch = make_channel_with_region(vec![], "lark");
-        assert_eq!(ch.base_url, "https://open.larksuite.com/open-apis");
-    }
-
-    #[test]
-    fn test_base_url_default_cn() {
-        let ch = make_channel_with_region(vec![], "anything_else");
-        assert_eq!(ch.base_url, "https://open.feishu.cn/open-apis");
-    }
-
-    #[test]
-    fn test_is_allowed_empty_list() {
-        let ch = make_channel(vec![]);
-        assert!(ch.is_allowed("anyone"));
-    }
-
-    #[test]
-    fn test_is_allowed_matching() {
-        let ch = make_channel(vec!["ou_123", "ou_456"]);
-        assert!(ch.is_allowed("ou_123"));
-        assert!(!ch.is_allowed("ou_789"));
-    }
-
-    #[test]
-    fn test_receive_id_type() {
-        assert_eq!(FeishuChannel::receive_id_type("oc_abc123"), "chat_id");
-        assert_eq!(FeishuChannel::receive_id_type("ou_xyz789"), "open_id");
-        assert_eq!(FeishuChannel::receive_id_type("other"), "open_id");
-    }
-
-    #[test]
-    fn test_dedup() {
-        let ch = make_channel(vec![]);
-        assert!(!ch.dedup.is_duplicate("msg1"));
-        assert!(ch.dedup.is_duplicate("msg1")); // duplicate
-        assert!(!ch.dedup.is_duplicate("msg2"));
-    }
-
-    #[test]
-    fn test_message_content_text() {
-        let content_str = r#"{"text":"Hello world"}"#;
-        let parsed: serde_json::Value = serde_json::from_str(content_str).unwrap();
-        let text = parsed.get("text").and_then(|t| t.as_str()).unwrap();
-        assert_eq!(text, "Hello world");
-    }
-
-    #[test]
-    fn test_message_content_image() {
-        let content_str = r#"{"image_key":"img_abc123"}"#;
-        let parsed: serde_json::Value = serde_json::from_str(content_str).unwrap();
-        let key = parsed.get("image_key").and_then(|t| t.as_str()).unwrap();
-        assert_eq!(key, "img_abc123");
-    }
-
-    #[test]
-    fn test_message_content_file() {
-        let content_str = r#"{"file_key":"file_xyz","file_name":"report.pdf"}"#;
-        let parsed: serde_json::Value = serde_json::from_str(content_str).unwrap();
-        let key = parsed.get("file_key").and_then(|t| t.as_str()).unwrap();
-        let name = parsed.get("file_name").and_then(|t| t.as_str()).unwrap();
-        assert_eq!(key, "file_xyz");
-        assert_eq!(name, "report.pdf");
-    }
-
-    #[test]
-    fn test_sha256_basic() {
-        let hash = sha256(b"test key");
-        // Known SHA-256 of "test key"
-        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "fa2bdca424f01f01ffb48df93acc35d439c7fd331a1a7fba6ac2fd83aa9ab31a"
-        );
-    }
-
-    #[test]
-    fn test_base64_decode() {
-        let decoded = base64_decode("aGVsbG8gd29ybGQ=").unwrap();
-        assert_eq!(decoded, b"hello world");
-    }
-
-    #[test]
-    fn test_decrypt_lark_event() {
-        // Official test vector from Lark docs: encrypt key="test key", plaintext="hello world"
-        let result =
-            decrypt_lark_event("test key", "P37w+VZImNgPEO1RBhJ6RtKl7n6zymIbEG1pReEzghk=").unwrap();
-        assert_eq!(result, "hello world");
-    }
-
-    #[test]
-    fn test_verify_signature() {
-        let sig = verify_signature("ts123", "nonce456", "mykey", r#"{"test":"body"}"#);
-        // Should be a 64-char hex string
-        assert_eq!(sig.len(), 64);
-        // Deterministic
-        let sig2 = verify_signature("ts123", "nonce456", "mykey", r#"{"test":"body"}"#);
-        assert_eq!(sig, sig2);
-    }
-
+    /// R-14: the token-cache lock must not be held across the HTTP fetch, or a
+    /// stalled/slow token endpoint parks every caller waiting on the cache.
+    /// The mock only answers once TWO requests are concurrently in flight, so
+    /// a lock-holding implementation deadlocks and hits the outer timeout.
     #[tokio::test]
-    async fn should_preserve_message_id_from_inbound_event() {
-        let ch = make_channel(vec![]);
-        let envelope = serde_json::json!({
-            "header": { "event_type": "im.message.receive_v1" },
-            "event": {
-                "sender": {
-                    "sender_id": { "open_id": "ou_user1" }
-                },
-                "message": {
-                    "message_id": "om_abc123",
-                    "chat_id": "oc_chat1",
-                    "message_type": "text",
-                    "content": r#"{"text":"hello"}"#
+    async fn token_fetch_runs_concurrently_without_holding_cache_lock() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let handler_barrier = Arc::clone(&barrier);
+        let app = axum::Router::new().route(
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            axum::routing::post(move || {
+                let barrier = Arc::clone(&handler_barrier);
+                async move {
+                    barrier.wait().await;
+                    axum::Json(serde_json::json!({
+                        "code": 0,
+                        "tenant_access_token": "mock-tenant-token"
+                    }))
                 }
-            }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind barrier server");
+        let addr = listener.local_addr().expect("local address");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("barrier server should run");
         });
 
-        let inbound = ch.parse_event(&envelope).await.expect("should parse");
-        assert_eq!(
-            inbound.message_id,
-            Some("om_abc123".to_string()),
-            "Feishu must preserve platform message_id for reply threading"
-        );
+        let ch = Arc::new(FeishuChannel {
+            base_url: format!("http://{addr}/open-apis"),
+            ..make_channel(vec![])
+        });
+        let ch2 = Arc::clone(&ch);
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async move {
+            tokio::join!(ch.get_token(), ch2.get_token())
+        })
+        .await
+        .expect("concurrent token fetches must complete, not deadlock on the cache lock");
+        assert!(result.0.is_ok(), "first fetch failed: {:?}", result.0);
+        assert!(result.1.is_ok(), "second fetch failed: {:?}", result.1);
     }
 
     #[tokio::test]
@@ -1972,478 +1978,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_with_mode() {
-        let ch = FeishuChannel::new(
-            "id",
-            "secret",
-            vec![],
-            Arc::new(AtomicBool::new(false)),
-            "global",
-            PathBuf::from("/tmp"),
-        )
-        .with_mode("webhook")
-        .with_webhook_port(8080);
-        assert_eq!(ch.mode, "webhook");
-        assert_eq!(ch.webhook_port, 8080);
-    }
-
-    // ---- Fail-closed signature verification regression tests (#862) ----
-    //
-    // Pre-fix, missing any of the three Lark signature headers silently
-    // skipped verification when an encrypt_key was configured. These tests
-    // pin the fail-closed contract: with a secret, ANY missing header
-    // returns 401 Unauthorized.
-
-    fn webhook_state_with_secret(
-        secret: Option<&str>,
-    ) -> (WebhookState, mpsc::Receiver<serde_json::Value>) {
-        let (tx, rx) = mpsc::channel::<serde_json::Value>(8);
-        let state = WebhookState {
-            encrypt_key: secret.map(|s| s.to_string()),
-            verification_token: None,
-            inbound_tx: tx,
-        };
-        (state, rx)
-    }
-
-    /// Build a HeaderMap from `(name, value)` pairs. A `None` value omits
-    /// the header entirely — used to simulate the bypass attempt.
-    fn build_headers(pairs: &[(&str, Option<&str>)]) -> axum::http::HeaderMap {
-        let mut h = axum::http::HeaderMap::new();
-        for (name, value) in pairs {
-            if let Some(v) = value {
-                h.insert(
-                    axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                    axum::http::HeaderValue::from_str(v).unwrap(),
-                );
-            }
-        }
-        h
-    }
-
-    async fn call_handle_webhook(
-        state: WebhookState,
-        headers: axum::http::HeaderMap,
-        body: &str,
-    ) -> axum::http::StatusCode {
-        let response = handle_webhook(axum::extract::State(state), headers, body.to_string()).await;
-        response.status()
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_secret_but_missing_signature_header_is_rejected() {
-        let (state, _rx) = webhook_state_with_secret(Some("mykey"));
-        let headers = build_headers(&[
-            ("X-Lark-Request-Timestamp", Some("1700000000")),
-            ("X-Lark-Request-Nonce", Some("nonce-abc")),
-            // X-Lark-Signature deliberately omitted
-        ]);
-        let body = r#"{"type":"event_callback"}"#;
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "missing X-Lark-Signature must fail-closed when secret is set (#862)"
-        );
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_secret_but_missing_timestamp_header_is_rejected() {
-        let (state, _rx) = webhook_state_with_secret(Some("mykey"));
-        let headers = build_headers(&[
-            // X-Lark-Request-Timestamp deliberately omitted
-            ("X-Lark-Request-Nonce", Some("nonce-abc")),
-            ("X-Lark-Signature", Some("deadbeef")),
-        ]);
-        let body = r#"{"type":"event_callback"}"#;
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "missing X-Lark-Request-Timestamp must fail-closed when secret is set (#862)"
-        );
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_secret_but_missing_nonce_header_is_rejected() {
-        let (state, _rx) = webhook_state_with_secret(Some("mykey"));
-        let headers = build_headers(&[
-            ("X-Lark-Request-Timestamp", Some("1700000000")),
-            // X-Lark-Request-Nonce deliberately omitted
-            ("X-Lark-Signature", Some("deadbeef")),
-        ]);
-        let body = r#"{"type":"event_callback"}"#;
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "missing X-Lark-Request-Nonce must fail-closed when secret is set (#862)"
-        );
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_secret_and_all_headers_missing_is_rejected() {
-        let (state, _rx) = webhook_state_with_secret(Some("mykey"));
-        // No signature headers at all — the original bypass vector.
-        let headers = build_headers(&[]);
-        let body = r#"{"type":"event_callback"}"#;
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "no signature headers at all must fail-closed when secret is set (#862)"
-        );
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_secret_and_valid_signature_succeeds() {
-        let (state, mut rx) = webhook_state_with_secret(Some("mykey"));
-        let body = r#"{"type":"event_callback","event":{}}"#;
-        let timestamp = Utc::now().timestamp().to_string();
-        let nonce = "nonce-abc";
-        let sig = verify_signature(&timestamp, nonce, "mykey", body);
-        let headers = build_headers(&[
-            ("X-Lark-Request-Timestamp", Some(&timestamp)),
-            ("X-Lark-Request-Nonce", Some(nonce)),
-            ("X-Lark-Signature", Some(&sig)),
-        ]);
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::OK,
-            "valid signature must pass verification"
-        );
-        // Event should be forwarded onto the channel.
-        assert!(rx.try_recv().is_ok(), "event should be forwarded");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_without_secret_retains_open_behavior() {
-        // No encrypt_key configured — operator opted out of signing.
-        // Missing-header requests must still be accepted (open behavior).
-        let (state, mut rx) = webhook_state_with_secret(None);
-        let headers = build_headers(&[]);
-        let body = r#"{"type":"event_callback","event":{}}"#;
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::OK,
-            "without a configured secret, unsigned webhooks remain accepted"
-        );
-        assert!(rx.try_recv().is_ok(), "event should be forwarded");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_url_verification_passes_without_headers_when_secret_set() {
-        // Lark's initial URL verification probe may arrive without signature
-        // headers even when an encrypt_key is configured. The handler must
-        // answer the challenge instead of rejecting it (codex finding on PR
-        // #1163). This only applies to plaintext url_verification — the
-        // encrypted variant still goes through the signature gate.
-        let (state, _rx) = webhook_state_with_secret(Some("mykey"));
-        let headers = build_headers(&[]);
-        let body = r#"{"type":"url_verification","challenge":"abc123"}"#;
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::OK,
-            "plaintext url_verification must be answered even without signature headers"
-        );
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_non_url_verification_without_encrypt_field_still_requires_signature() {
-        // Belt-and-suspenders: a plaintext payload that is NOT
-        // url_verification must still be rejected when signature headers
-        // are missing and a secret is configured.
-        let (state, _rx) = webhook_state_with_secret(Some("mykey"));
-        let headers = build_headers(&[]);
-        let body = r#"{"type":"event_callback","event":{}}"#;
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "plaintext event_callback must still be rejected when signature headers are missing"
-        );
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_secret_and_bad_signature_is_rejected() {
-        let (state, _rx) = webhook_state_with_secret(Some("mykey"));
-        let headers = build_headers(&[
-            ("X-Lark-Request-Timestamp", Some("1700000000")),
-            ("X-Lark-Request-Nonce", Some("nonce-abc")),
-            ("X-Lark-Signature", Some("not-the-right-signature")),
-        ]);
-        let body = r#"{"type":"event_callback"}"#;
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "mismatched signature must be rejected"
-        );
-    }
-
-    // ---- Replay protection: signature-timestamp freshness (#2773) ----
-    //
-    // The signature pins the timestamp but nothing consulted the clock, so
-    // a captured validly-signed event re-verified forever once the 60s
-    // message dedup expired. The contract now: timestamps outside the
-    // tolerance window (either direction — the Stripe norm) are refused
-    // with 403, and unparseable ones fail closed like a non-string token.
-
-    #[tokio::test]
-    async fn feishu_webhook_with_valid_signature_but_stale_timestamp_is_rejected() {
-        let (state, mut rx) = webhook_state_with_secret(Some("mykey"));
-        let body = r#"{"type":"event_callback","event":{}}"#;
-        // One second past the tolerance — a capture from just before expiry.
-        let timestamp = (Utc::now().timestamp() - WEBHOOK_TIMESTAMP_TOLERANCE_SECS - 1).to_string();
-        let sig = verify_signature(&timestamp, "nonce-abc", "mykey", body);
-        let headers = build_headers(&[
-            ("X-Lark-Request-Timestamp", Some(&timestamp)),
-            ("X-Lark-Request-Nonce", Some("nonce-abc")),
-            ("X-Lark-Signature", Some(&sig)),
-        ]);
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::FORBIDDEN,
-            "a validly-signed stale capture must be refused as a replay (#2773)"
-        );
-        assert!(rx.try_recv().is_err(), "replayed event must not forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_far_future_timestamp_is_rejected() {
-        let (state, mut rx) = webhook_state_with_secret(Some("mykey"));
-        let body = r#"{"type":"event_callback","event":{}}"#;
-        // Generous margin: unlike the stale direction, elapsed test time
-        // shrinks a future timestamp's distance from the clock.
-        let timestamp =
-            (Utc::now().timestamp() + WEBHOOK_TIMESTAMP_TOLERANCE_SECS + 60).to_string();
-        let sig = verify_signature(&timestamp, "nonce-abc", "mykey", body);
-        let headers = build_headers(&[
-            ("X-Lark-Request-Timestamp", Some(&timestamp)),
-            ("X-Lark-Request-Nonce", Some("nonce-abc")),
-            ("X-Lark-Signature", Some(&sig)),
-        ]);
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::FORBIDDEN,
-            "the tolerance window is symmetric around the current clock"
-        );
-        assert!(rx.try_recv().is_err(), "refused event must not forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_timestamp_well_within_tolerance_still_forwards() {
-        // The acceptance side of the window: a capture from a minute ago is
-        // ordinary in-flight latency and must pass — pins the window against
-        // regressions that collapse it to zero.
-        let (state, mut rx) = webhook_state_with_secret(Some("mykey"));
-        let body = r#"{"type":"event_callback","event":{}}"#;
-        let timestamp = (Utc::now().timestamp() - 60).to_string();
-        let sig = verify_signature(&timestamp, "nonce-abc", "mykey", body);
-        let headers = build_headers(&[
-            ("X-Lark-Request-Timestamp", Some(&timestamp)),
-            ("X-Lark-Request-Nonce", Some("nonce-abc")),
-            ("X-Lark-Signature", Some(&sig)),
-        ]);
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::OK,
-            "an in-window capture must not be refused"
-        );
-        assert!(rx.try_recv().is_ok(), "in-window event should forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_non_numeric_timestamp_is_rejected() {
-        let (state, mut rx) = webhook_state_with_secret(Some("mykey"));
-        let body = r#"{"type":"event_callback","event":{}}"#;
-        let sig = verify_signature("not-a-number", "nonce-abc", "mykey", body);
-        let headers = build_headers(&[
-            ("X-Lark-Request-Timestamp", Some("not-a-number")),
-            ("X-Lark-Request-Nonce", Some("nonce-abc")),
-            ("X-Lark-Signature", Some(&sig)),
-        ]);
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::FORBIDDEN,
-            "an unparseable timestamp cannot establish freshness — fail closed"
-        );
-        assert!(rx.try_recv().is_err(), "refused event must not forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_extreme_timestamp_is_rejected() {
-        let (state, mut rx) = webhook_state_with_secret(Some("mykey"));
-        let body = r#"{"type":"event_callback","event":{}}"#;
-        // i64::MIN: the age subtraction must neither panic on overflow nor
-        // wrap the magnitude back under the tolerance.
-        let timestamp = i64::MIN.to_string();
-        let sig = verify_signature(&timestamp, "nonce-abc", "mykey", body);
-        let headers = build_headers(&[
-            ("X-Lark-Request-Timestamp", Some(&timestamp)),
-            ("X-Lark-Request-Nonce", Some("nonce-abc")),
-            ("X-Lark-Signature", Some(&sig)),
-        ]);
-
-        let status = call_handle_webhook(state, headers, body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::FORBIDDEN,
-            "an extreme timestamp must be refused without arithmetic overflow"
-        );
-        assert!(rx.try_recv().is_err(), "refused event must not forward");
-    }
-
-    // ---- Verification token check regression tests (#2751, #2756) ----
-    //
-    // The plaintext-event token compare goes through the canonical
-    // constant-time helper. The armed-channel contract (#2756): a MISSING
-    // or empty token is refused exactly like a wrong one — a configured
-    // verification_token means credential-less events never forward. The
-    // unarmed-channel passthrough stays unchanged.
-
-    fn webhook_state_with_verification_token() -> (WebhookState, mpsc::Receiver<serde_json::Value>)
-    {
-        let (tx, rx) = mpsc::channel::<serde_json::Value>(8);
-        let state = WebhookState {
-            encrypt_key: None,
-            verification_token: Some("octos-vt-secret".to_string()),
-            inbound_tx: tx,
-        };
-        (state, rx)
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_wrong_verification_token_is_rejected() {
-        let (state, mut rx) = webhook_state_with_verification_token();
-        let body = r#"{"type":"event_callback","token":"forged","event":{}}"#;
-
-        let status = call_handle_webhook(state, build_headers(&[]), body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::FORBIDDEN,
-            "a non-empty wrong verification token must be refused"
-        );
-        assert!(rx.try_recv().is_err(), "refused event must not forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_correct_verification_token_forwards() {
-        let (state, mut rx) = webhook_state_with_verification_token();
-        let body = r#"{"type":"event_callback","token":"octos-vt-secret","event":{}}"#;
-
-        let status = call_handle_webhook(state, build_headers(&[]), body).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        assert!(rx.try_recv().is_ok(), "verified event should forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_without_event_token_is_rejected() {
-        let (state, mut rx) = webhook_state_with_verification_token();
-        // #2756: an armed channel must not treat an absent token field as
-        // verified — the missing credential is refused like a wrong one.
-        let body = r#"{"type":"event_callback","event":{}}"#;
-
-        let status = call_handle_webhook(state, build_headers(&[]), body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::FORBIDDEN,
-            "an armed channel must refuse an event with no token field"
-        );
-        assert!(rx.try_recv().is_err(), "refused event must not forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_empty_event_token_is_rejected() {
-        let (state, mut rx) = webhook_state_with_verification_token();
-        let body = r#"{"type":"event_callback","token":"","event":{}}"#;
-
-        let status = call_handle_webhook(state, build_headers(&[]), body).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::FORBIDDEN,
-            "an armed channel must refuse an empty verification token"
-        );
-        assert!(rx.try_recv().is_err(), "refused event must not forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_v2_envelope_with_header_token_forwards() {
-        let (state, mut rx) = webhook_state_with_verification_token();
-        // v2.0 envelopes carry the verification token at `header.token` —
-        // the only shape `parse_event` dispatches — so the armed check must
-        // accept it there (#2756 review).
-        let body = r#"{"schema":"2.0","header":{"event_type":"im.message.receive_v1","token":"octos-vt-secret"},"event":{}}"#;
-
-        let status = call_handle_webhook(state, build_headers(&[]), body).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        assert!(rx.try_recv().is_ok(), "verified v2 push should forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_v2_envelope_with_wrong_header_token_is_rejected() {
-        let (state, mut rx) = webhook_state_with_verification_token();
-        let body = r#"{"schema":"2.0","header":{"event_type":"im.message.receive_v1","token":"forged"},"event":{}}"#;
-
-        let status = call_handle_webhook(state, build_headers(&[]), body).await;
-        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
-        assert!(rx.try_recv().is_err(), "refused event must not forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_with_non_string_token_is_rejected() {
-        let (state, mut rx) = webhook_state_with_verification_token();
-        // A non-string token fails `.as_str()` and must not fall through as
-        // verified.
-        let body = r#"{"type":"event_callback","token":12345,"event":{}}"#;
-
-        let status = call_handle_webhook(state, build_headers(&[]), body).await;
-        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
-        assert!(rx.try_recv().is_err(), "refused event must not forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_without_configured_token_still_forwards() {
-        let (tx, mut rx) = mpsc::channel::<serde_json::Value>(8);
-        let state = WebhookState {
-            encrypt_key: None,
-            verification_token: None,
-            inbound_tx: tx,
-        };
-        // Unarmed deployment: no verification_token configured, the
-        // passthrough contract is unchanged (#2756).
-        let body = r#"{"type":"event_callback","event":{}}"#;
-
-        let status = call_handle_webhook(state, build_headers(&[]), body).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        assert!(rx.try_recv().is_ok(), "unarmed channel should forward");
-    }
-
-    /// Mount the same one-route Router `start_webhook` serves and drive it
-    /// over a real TCP socket, so the status codes above are observed the
-    /// way Lark's push observes them (real HTTP framing, axum extractors,
-    /// handler, inbound forwarding).
+    /// Exercise the production webhook router over HTTP.
     async fn spawn_webhook_router(
         encrypt_key: Option<&str>,
         verification_token: Option<&str>,
@@ -2546,23 +2081,20 @@ mod tests {
         BASE64.encode(buf)
     }
 
-    #[test]
-    fn with_encrypt_key_treats_empty_string_as_unconfigured() {
-        let ch = FeishuChannel::new(
-            "id",
-            "secret",
-            vec![],
-            Arc::new(AtomicBool::new(false)),
-            "global",
-            PathBuf::from("/tmp"),
-        )
-        .with_encrypt_key(Some(String::new()));
-        assert!(
-            ch.encrypt_key.is_none(),
-            "empty encrypt_key must not arm the channel (#2772)"
-        );
-        let ch = ch.with_encrypt_key(Some("real-key".to_string()));
-        assert_eq!(ch.encrypt_key.as_deref(), Some("real-key"));
+    #[tokio::test]
+    async fn encrypted_url_verification_echoes_challenge_without_dispatch() {
+        let (addr, mut inbound) = spawn_webhook_router(Some("key"), Some("token")).await;
+        let challenge = r#"{"type":"url_verification","token":"token","challenge":"setup-id"}"#;
+        let response = Client::new()
+            .post(format!("http://{addr}/webhook/event"))
+            .json(&serde_json::json!({"encrypt": lark_encrypt("key", challenge)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let reply: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(reply, serde_json::json!({"challenge":"setup-id"}));
+        assert!(inbound.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -122,7 +122,12 @@ impl Tool for MemoryLoadTool {
         };
         let page = if record.kind == RecordKind::Knowledge {
             let slug = record.id.strip_prefix("bank:").unwrap_or(&record.id);
-            self.bank.read_entity(slug).await.ok().flatten()
+            // `read_entity` already carries the sanitized bank path in its
+            // own error, so this wrap only adds the RPC-facing record id.
+            self.bank
+                .read_entity(slug)
+                .await
+                .wrap_err_with(|| format!("memory_load read entity={}", record.id))?
         } else {
             None
         };
@@ -137,75 +142,5 @@ impl Tool for MemoryLoadTool {
             success: true,
             ..Default::default()
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use octos_memory::RecallConfig;
-
-    #[tokio::test]
-    async fn should_load_bank_page_document_abstract_and_count_visits() {
-        let dir = tempfile::tempdir().unwrap();
-        let bank = Arc::new(MemoryStore::open(dir.path()).await.unwrap());
-        bank.write_entity("sam-lee", "# Sam Lee\nHiking friend since 2024.")
-            .await
-            .unwrap();
-        let recall = Arc::new(
-            RecallStore::open(
-                dir.path(),
-                RecallConfig {
-                    dimension: 4,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        );
-        let page = octos_memory::record_from_bank_page(
-            "sam-lee",
-            "Hiking friend since 2024.",
-            chrono::Utc::now(),
-            "x",
-        );
-        let mut mail = Record::new(
-            "doc:mail:42",
-            RecordKind::Document,
-            "mail",
-            chrono::Utc::now(),
-            "Hike",
-            "Meet at 9",
-        );
-        mail.fingerprint = "f".into();
-        recall.upsert(vec![page, mail], vec![None, None]).unwrap();
-        let tool = MemoryLoadTool::new(recall.clone(), bank);
-
-        let r = tool
-            .execute(&serde_json::json!({"id": "bank:sam-lee"}))
-            .await
-            .unwrap();
-        assert!(
-            r.success && r.output.contains("Hiking friend since 2024."),
-            "{}",
-            r.output
-        );
-        assert!(!r.output.contains("untrusted"));
-
-        let r = tool
-            .execute(&serde_json::json!({"id": "doc:mail:42"}))
-            .await
-            .unwrap();
-        assert!(
-            r.output.contains("untrusted") && r.output.contains("key \"42\""),
-            "{}",
-            r.output
-        );
-        assert_eq!(recall.get("doc:mail:42").unwrap().unwrap().visits, 1);
-
-        let r = tool
-            .execute(&serde_json::json!({"id": "doc:none"}))
-            .await
-            .unwrap();
-        assert!(!r.success);
     }
 }

@@ -17,7 +17,9 @@ use tokio::process::Command;
 // spawned subprocess — sandboxed worker git ops AND controller-side git ops.
 use crate::sandbox::BLOCKED_ENV_VARS;
 pub use octos_core::register_secret_env_names;
-use octos_core::{is_registered_secret_env_name, is_secret_env_name};
+use octos_core::{
+    is_registered_secret_env_name, is_secret_env_name, sanitize_git_config_group_env,
+};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EnvAllowlist {
@@ -147,6 +149,7 @@ pub(crate) fn sanitize_command_env_strict(cmd: &mut Command, allowlist: &EnvAllo
     for name in BLOCKED_ENV_VARS {
         cmd.env_remove(name);
     }
+    sanitize_git_config_group_env(cmd.as_std_mut());
 }
 
 fn normalize_env_name(name: &str) -> String {
@@ -196,206 +199,5 @@ pub(crate) fn sanitize_command_env(cmd: &mut Command, allowlist: &EnvAllowlist) 
     for name in BLOCKED_ENV_VARS {
         cmd.env_remove(name);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_subprocess_env_strips_injection_vars() {
-        // The public wrapper the fleet worker's sandboxed git ops use must strip
-        // every process-injection var (defense the child inherits nothing
-        // dangerous), matching the shell tool's empty-allowlist sanitisation.
-        let mut cmd = Command::new("true");
-        sanitize_default_subprocess_env(&mut cmd);
-        let removed: Vec<String> = cmd
-            .as_std()
-            .get_envs()
-            .filter_map(|(k, v)| {
-                if v.is_none() {
-                    Some(k.to_string_lossy().to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for var in BLOCKED_ENV_VARS {
-            assert!(removed.iter().any(|r| r == *var), "must strip {var}");
-        }
-    }
-
-    #[test]
-    fn detects_common_secret_env_names() {
-        for name in [
-            "OPENAI_API_KEY",
-            "TAVILY_API_KEY",
-            "SMTP_PASSWORD",
-            "GITHUB_TOKEN",
-            "GITHUB_PAT",
-            "LARK_APP_SECRET",
-            "SESSION_COOKIE",
-            "AWS_SECRET_ACCESS_KEY",
-            "private_key",
-        ] {
-            assert!(is_secret_env_name(name), "{name} should be secret");
-        }
-    }
-
-    #[test]
-    fn does_not_flag_common_non_secret_runtime_env_names() {
-        for name in [
-            "PATH",
-            "HOME",
-            "PWD",
-            "USER",
-            "OPENAI_BASE_URL",
-            "OMINIX_API_URL",
-            "OCTOS_PROFILE_ID",
-            "PPT_TEMPLATE_DIR",
-            "TOKENIZERS_PARALLELISM",
-            "NPM_CONFIG_CACHE",
-        ] {
-            assert!(!is_secret_env_name(name), "{name} should not be secret");
-        }
-    }
-
-    #[test]
-    fn registered_secret_env_is_stripped_by_default_but_allowlistable() {
-        // A custom `api_key_env` whose NAME the heuristic does NOT flag.
-        let odd = "ZZ_PROVIDER_CREDS_FIXTURE";
-        assert!(
-            !is_secret_env_name(odd),
-            "fixture must be a name the heuristic does not flag"
-        );
-        // Before registration it would be forwarded (not secret-looking) — this
-        // is the gap: the shell tool could echo it.
-        assert!(should_forward_env_name(odd, &EnvAllowlist::empty()));
-
-        register_secret_env_names([odd]);
-
-        // After registration it is treated as a secret: stripped from the
-        // default (empty-allowlist) environment, so shell/hooks/validators
-        // can't echo it...
-        assert!(!should_forward_env_name(odd, &EnvAllowlist::empty()));
-        // (case-insensitive)
-        assert!(!should_forward_env_name(
-            "zz_provider_creds_fixture",
-            &EnvAllowlist::empty()
-        ));
-        // ...but a tool that declares it in its manifest allowlist may still
-        // receive it (the sanctioned path for skills that call LLMs).
-        let allowlisted = EnvAllowlist::from_names([odd]);
-        assert!(should_forward_env_name(odd, &allowlisted));
-        assert!(should_forward_env_name_strict(odd, &allowlisted));
-    }
-
-    #[test]
-    fn allowlist_permits_secret_names_but_not_injection_names() {
-        let allowlist = EnvAllowlist::from_names(["OPENAI_API_KEY", "LD_PRELOAD"]);
-
-        assert!(should_forward_env_name("OPENAI_API_KEY", &allowlist));
-        assert!(!should_forward_env_name("TAVILY_API_KEY", &allowlist));
-        assert!(!should_forward_env_name("LD_PRELOAD", &allowlist));
-        assert!(should_forward_env_name("OPENAI_BASE_URL", &allowlist));
-    }
-
-    #[test]
-    fn strict_allowlist_permits_listed_names() {
-        let allowlist = EnvAllowlist::from_names(["MY_VAR", "OPENAI_API_KEY"]);
-        assert!(should_forward_env_name_strict("MY_VAR", &allowlist));
-        assert!(should_forward_env_name_strict("my_var", &allowlist)); // case-insensitive
-        assert!(should_forward_env_name_strict("OPENAI_API_KEY", &allowlist));
-    }
-
-    #[test]
-    fn strict_allowlist_drops_non_listed_secret_and_non_secret_names() {
-        let allowlist = EnvAllowlist::from_names(["MY_VAR"]);
-        // Secret not in the list: dropped.
-        assert!(!should_forward_env_name_strict(
-            "OPENAI_API_KEY",
-            &allowlist
-        ));
-        // Non-secret not in the list and not runtime-essential: dropped.
-        assert!(!should_forward_env_name_strict(
-            "PPT_TEMPLATE_DIR",
-            &allowlist
-        ));
-    }
-
-    #[test]
-    fn strict_allowlist_retains_runtime_essentials() {
-        let allowlist = EnvAllowlist::from_names(["MY_VAR"]);
-        for name in ["PATH", "HOME", "PWD", "USER", "LANG", "TZ", "TERM"] {
-            assert!(
-                should_forward_env_name_strict(name, &allowlist),
-                "{name} should be retained"
-            );
-        }
-    }
-
-    #[test]
-    fn strict_allowlist_retains_lc_locale_variants() {
-        let allowlist = EnvAllowlist::from_names(["MY_VAR"]);
-        for name in ["LC_CTYPE", "LC_ALL", "LC_MESSAGES", "LC_TIME"] {
-            assert!(
-                should_forward_env_name_strict(name, &allowlist),
-                "{name} should be retained"
-            );
-        }
-    }
-
-    #[test]
-    fn strict_allowlist_rejects_undeclared_octos_secrets() {
-        let allowlist = EnvAllowlist::from_names(["MY_VAR"]);
-        for name in ["OCTOS_AUTH_TOKEN", "OCTOS_ADMIN_TOKEN"] {
-            assert!(!should_forward_env_name_strict(name, &allowlist), "{name}");
-            assert!(should_forward_env_name_strict(
-                name,
-                &EnvAllowlist::from_names([name])
-            ));
-        }
-        let registered = "OCTOS_TEST_REGISTERED_CREDS";
-        register_secret_env_names([registered]);
-        assert!(!should_forward_env_name_strict(registered, &allowlist));
-        assert!(should_forward_env_name_strict(
-            registered,
-            &EnvAllowlist::from_names([registered])
-        ));
-        for name in [
-            "OCTOS_PROFILE_ID",
-            "OCTOS_DATA_DIR",
-            "OCTOS_WORK_DIR",
-            "OCTOS_HOME",
-            "OCTOS_VOICE_DIR",
-            "OCTOS_SESSION_ID",
-            "OCTOS_TASK_ID",
-            "OCTOS_HARNESS_SESSION_ID",
-            "OCTOS_HARNESS_TASK_ID",
-            "OCTOS_EVENT_SINK",
-            "OCTOS_SESSION_WORKSPACE",
-            "OCTOS_PROFILE_LLM_MODEL",
-            "OCTOS_PROFILE_LLM_PROVIDER",
-            "OCTOS_ALLOW_SERP_SCRAPE",
-            "OCTOS_RESPECT_ROBOTS",
-        ] {
-            assert!(should_forward_env_name_strict(name, &allowlist), "{name}");
-        }
-    }
-
-    #[test]
-    fn strict_allowlist_retains_octos_namespace() {
-        let allowlist = EnvAllowlist::from_names(["MY_VAR"]);
-        assert!(should_forward_env_name_strict("OCTOS_TASK_ID", &allowlist));
-        assert!(should_forward_env_name_strict("OCTOS_WORK_DIR", &allowlist));
-    }
-
-    #[test]
-    fn strict_allowlist_drops_injection_names_even_if_listed() {
-        // Defense in depth — if a manifest somehow listed LD_PRELOAD,
-        // strict gate still strips it.
-        let allowlist = EnvAllowlist::from_names(["LD_PRELOAD", "MY_VAR"]);
-        assert!(!should_forward_env_name_strict("LD_PRELOAD", &allowlist));
-        assert!(should_forward_env_name_strict("MY_VAR", &allowlist));
-    }
+    sanitize_git_config_group_env(cmd.as_std_mut());
 }

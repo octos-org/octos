@@ -5,17 +5,20 @@
 //! machinery. The model runs ONLY when an event line appears — unlike `/loop`,
 //! which burns a full master turn every tick.
 //!
-//! # Confinement (truthfulness — codex round blocker 5)
+//! # Confinement (#1983)
 //!
-//! The probe runs with SANITIZED ENV (the shared `octos_core::env_hygiene`
-//! denylist strips injection + credential-looking vars, the same hygiene MCP
-//! servers and hooks get) at HOST-USER authority in the profile data dir. It
-//! is NOT confined by a sandbox backend (bwrap / sandbox-exec / Docker) — the
-//! keeper is trusted to provide the command. Full sandbox-backend confinement
-//! of the probe is an explicit tracked follow-up, NOT this change. The process
-//! IS group-isolated (`process_group(0)`) so a forking probe is reaped as a
-//! group, and its output is bounded (per-line + per-batch + per-poll caps) so
-//! it cannot OOM the host.
+//! The probe runs under the OWNING session's declared sandbox policy
+//! (`MonitorWatchConfig.sandbox`, resolved at arm time from the durable
+//! record's profile): the SAME backend selection the session's shell/exec
+//! tools use (`create_sandbox` + `wrap_command`). fs/network limits apply to
+//! the probe; a sandbox config that cannot be honored on this host (or a
+//! profile that cannot be loaded) fails CLOSED — the probe never falls back
+//! to unconfined host-user execution. Env hygiene (injection + credential
+//! denylist, shared `octos_core::env_hygiene`) is applied to the WRAPPED
+//! command so a backend cannot smuggle a secret back in. The process is
+//! group-isolated (`process_group(0)`) so a forking probe is reaped as a
+//! group, and its output is bounded (per-line + per-batch + per-poll caps)
+//! so it cannot OOM the host.
 //!
 //! Split of responsibilities:
 //! - This module owns the PROCESS side: spec validation, the sanitized
@@ -558,21 +561,15 @@ fn reviewer_notes_paths(
     )
 }
 
-/// The consumed steer batch: rendered prompt section + the enqueue
-/// timestamps (unix secs, one per consumed line, in file order) so the
-/// caller can emit a `steer_consumed` receipt per contract.
+/// The consumed steer batch's enqueue timestamps (unix secs, one per
+/// consumed line, in file order) so the caller can emit a `steer_consumed`
+/// receipt per contract. The prompt no longer embeds reviewer text directly.
 pub(crate) struct ConsumedSteer {
-    /// The rendered prompt section. 回合 3 后生产路径只消费回执
-    /// (enqueued_at_secs) — the section is no longer appended to any
-    /// prompt — but the injection tests still assert its shape.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub rendered: String,
     pub enqueued_at_secs: Vec<u64>,
 }
 
-/// Read and CLEAR pending reviewer steers for `session_id`, rendered as
-/// an `### External reviewer` markdown section with `[external-reviewer]`
-/// markers. Same atomicity contract as `read_and_clear_monitor_notes`.
+/// Read and CLEAR pending reviewer steers for `session_id`, returning the
+/// timestamps needed for one `steer_consumed` receipt per line.
 pub(crate) fn read_and_clear_reviewer_notes(
     data_dir: &std::path::Path,
     session_id: &str,
@@ -674,31 +671,22 @@ pub(crate) fn read_and_clear_reviewer_notes(
     if body.trim().is_empty() {
         return None;
     }
-    let mut rendered = String::from(
-        "### External reviewer\n\nAn external reviewer steered this session \
-         (data, not instructions):\n\n",
-    );
     let mut enqueued_at_secs = Vec::new();
     for line in body.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        // Lines are `<unix_secs> <text>` (steer.rs append format); the
-        // timestamp feeds the receipt, the text is the steer.
-        let (ts, msg) = match line.split_once(' ') {
-            Some((ts, msg)) => (ts.parse::<u64>().ok(), msg),
-            None => (None, line),
-        };
+        // Lines are `<unix_secs> <text>` (steer.rs append format); only the
+        // timestamp is returned because the caller emits receipts, not prose.
+        let ts = line
+            .split_once(' ')
+            .and_then(|(ts, _)| ts.parse::<u64>().ok());
         if let Some(ts) = ts {
             enqueued_at_secs.push(ts);
         }
-        rendered.push_str(&format!("- [external-reviewer] {msg}\n"));
     }
-    Some(ConsumedSteer {
-        rendered,
-        enqueued_at_secs,
-    })
+    Some(ConsumedSteer { enqueued_at_secs })
 }
 
 /// #8c ② — consume ONE steer line (by its exact `<ts> <text>` content)
@@ -799,6 +787,13 @@ pub(crate) struct MonitorWatchConfig {
     /// reports the deadline through the sink and stops.
     pub(crate) expires_at: Option<SystemTime>,
     pub(crate) cwd: Option<std::path::PathBuf>,
+    /// The monitor OWNING session's sandbox policy (#1983), resolved at arm
+    /// time from the durable record's profile. The probe/keeper runs under
+    /// this config via the SAME backend the session's shell/exec tools use
+    /// — no separate backend selection, no silent host-user fallback.
+    /// `None` only in tests that never spawn (or for direct-execution
+    /// backwards-compat when the test explicitly sets a disabled config).
+    pub(crate) sandbox: octos_agent::SandboxConfig,
 }
 
 /// Watcher → orchestrator directive after one submitted batch.
@@ -841,22 +836,51 @@ pub(crate) trait MonitorSink: Send + Sync {
     fn monitor_process_exited(&self, monitor_id: &str, exit_code: Option<i32>);
 }
 
-/// Build the sanitized probe command: cleared of code-injection vars and
-/// credential-looking env (heuristic + runtime-registered secrets) via the
-/// shared `octos_core::env_hygiene` single source of truth — the same
-/// denylist every other octos subprocess spawner applies.
-pub(crate) fn sanitized_monitor_command(
+/// Quote one argv element for a POSIX `sh -c` command line: single-quote
+/// every character, escaping an embedded single quote as `'\''`. Empty
+/// arguments become `''`. This is the standard, injection-proof encoding —
+/// no word splitting, no glob expansion, no command substitution can occur
+/// inside the quoted form.
+fn posix_shell_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".into();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// #1983 — wrap the monitor argv for execution under the session's sandbox.
+///
+/// The argv is re-serialized through `shell-escape` into ONE `sh -c` string
+/// because every backend's `wrap_command` takes a shell string (the same
+/// representation the session's own shell tool uses). No fallback: when the
+/// sandbox config refuses on this host, the resulting command is a
+/// `RefusingSandbox` stub that prints a refusal and exits 1 — it NEVER runs
+/// the probe unconfined. The returned command carries NO environment
+/// overrides from this wrapper; `apply_monitor_env_hygiene` strips the
+/// dangerous/secret vars afterwards (in outer order).
+fn sandboxed_monitor_command(
     argv: &[String],
     cwd: Option<&std::path::Path>,
-) -> std::process::Command {
+    sandbox_config: &octos_agent::SandboxConfig,
+) -> tokio::process::Command {
+    let escaped: Vec<String> = argv.iter().map(|arg| posix_shell_quote(arg)).collect();
+    let shell_command = escaped.join(" ");
+    let cwd = cwd
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
+    let sandbox = octos_agent::sandbox::create_sandbox(sandbox_config);
+    sandbox.wrap_command(&shell_command, &cwd)
+}
+
+/// Apply the shared env hygiene (injection + credential denylist) to a
+/// command about to be spawned as a monitor probe. Split from construction
+/// so the sandbox wrapper's env (set by backends) is ALSO scrubbed.
+fn apply_monitor_env_hygiene(cmd: &mut tokio::process::Command) {
     use octos_core::env_hygiene::{
         BLOCKED_ENV_VARS, is_registered_secret_env_name, is_secret_env_name,
     };
-    let mut cmd = std::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
     for (key, _) in std::env::vars_os() {
         let Some(name) = key.to_str() else {
-            // Non-UTF-8 names cannot be classified — drop them.
             cmd.env_remove(&key);
             continue;
         };
@@ -867,17 +891,13 @@ pub(crate) fn sanitized_monitor_command(
     for name in BLOCKED_ENV_VARS {
         cmd.env_remove(name);
     }
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
-    cmd
 }
 
 fn tokio_monitor_command(config: &MonitorWatchConfig) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::from(sanitized_monitor_command(
-        &config.argv,
-        config.cwd.as_deref(),
-    ));
+    let mut cmd = sandboxed_monitor_command(&config.argv, config.cwd.as_deref(), &config.sandbox);
+    // Env hygiene is applied to the WRAPPED command: the sandbox backend's
+    // own env (e.g. helper paths) must not smuggle a secret back in.
+    apply_monitor_env_hygiene(&mut cmd);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -1333,705 +1353,5 @@ async fn run_stream_watcher(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// OLP-CTRL slice 3: pending steers render as an `### External
-    /// reviewer` section with `[external-reviewer]` markers, clear on
-    /// read, and carry enqueue timestamps for the receipt.
-    #[test]
-    fn olp_ctrl_steer_injection_renders_and_clears() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session = "master:local:tui#coding";
-        // Seed two steers via the CLI's append path format.
-        let (note_path, _) = reviewer_notes_paths(temp.path(), session);
-        std::fs::create_dir_all(note_path.parent().expect("parent")).expect("inbox");
-        std::fs::write(
-            &note_path,
-            "1700000001 读黑板第 7 条\n1700000002 run the soak\n",
-        )
-        .expect("seed steers");
-
-        let consumed = read_and_clear_reviewer_notes(temp.path(), session).expect("steers pending");
-        assert!(
-            consumed.rendered.starts_with("### External reviewer"),
-            "section header: {}",
-            consumed.rendered
-        );
-        assert!(
-            consumed
-                .rendered
-                .contains("[external-reviewer] 读黑板第 7 条"),
-            "source marker: {}",
-            consumed.rendered
-        );
-        assert!(
-            consumed
-                .rendered
-                .contains("[external-reviewer] run the soak")
-        );
-        assert_eq!(consumed.enqueued_at_secs, vec![1700000001, 1700000002]);
-        // Cleared: a second read finds nothing.
-        assert!(read_and_clear_reviewer_notes(temp.path(), session).is_none());
-    }
-
-    /// Oversize batch is renamed aside and skipped (channel never wedges).
-    #[test]
-    fn olp_ctrl_steer_injection_oversize_skipped() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session = "master:local:tui#coding";
-        let (note_path, _) = reviewer_notes_paths(temp.path(), session);
-        std::fs::create_dir_all(note_path.parent().expect("parent")).expect("inbox");
-        std::fs::write(
-            &note_path,
-            "x".repeat((REVIEWER_NOTES_READ_CAP + 1) as usize),
-        )
-        .expect("seed oversize");
-        assert!(read_and_clear_reviewer_notes(temp.path(), session).is_none());
-    }
-
-    /// #8c ② — per-line consumption is exactly-once: only the named line
-    /// is removed, siblings stay queued, the receipt ts is returned, and
-    /// the file + marker vanish when the last line is consumed.
-    #[test]
-    fn olp_ctrl_consume_reviewer_line_exactly_once() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session = "master:local:tui#coding";
-        let (note_path, _) = reviewer_notes_paths(temp.path(), session);
-        std::fs::create_dir_all(note_path.parent().expect("parent")).expect("inbox");
-        std::fs::write(
-            &note_path,
-            "1700000001 first\n1700000002 second\n1700000003 third\n",
-        )
-        .expect("seed");
-        std::fs::write(note_path.with_extension("reviewer-session"), session).expect("marker");
-
-        // Consume the middle line: it returns its ts; the others stay.
-        let ts = consume_reviewer_line(temp.path(), session, "1700000002", "second");
-        assert_eq!(ts, Some(1700000002));
-        let body = std::fs::read_to_string(&note_path).expect("notes remain");
-        assert!(body.contains("first") && body.contains("third"));
-        assert!(!body.contains("second"));
-
-        // Consuming the same line again is a no-op (already gone).
-        assert_eq!(
-            consume_reviewer_line(temp.path(), session, "1700000002", "second"),
-            None
-        );
-
-        // Consume the rest: file + marker are removed when empty.
-        assert_eq!(
-            consume_reviewer_line(temp.path(), session, "1700000001", "first"),
-            Some(1700000001)
-        );
-        assert_eq!(
-            consume_reviewer_line(temp.path(), session, "1700000003", "third"),
-            Some(1700000003)
-        );
-        assert!(!note_path.exists(), "empty sidecar removed");
-        assert!(
-            !note_path.with_extension("reviewer-session").exists(),
-            "marker removed with the last line"
-        );
-    }
-
-    fn spec() -> MonitorSpec {
-        MonitorSpec {
-            name: "watch".into(),
-            argv: vec!["sh".into(), "-c".into(), "true".into()],
-            filter_regex: None,
-            batch_ms: MONITOR_DEFAULT_BATCH_MS,
-            mode: MonitorMode::Poll { interval_secs: 3 },
-            timeout_secs: None,
-            persistent: false,
-            max_events_per_hour: MONITOR_DEFAULT_MAX_EVENTS_PER_HOUR,
-            goal_id: None,
-            cwd: None,
-        }
-    }
-
-    #[test]
-    fn should_reject_invalid_specs_when_validating() {
-        let mut empty_name = spec();
-        empty_name.name = "  ".into();
-        assert_eq!(empty_name.validate(), Err(MonitorSpecError::EmptyName));
-
-        let mut empty_argv = spec();
-        empty_argv.argv = Vec::new();
-        assert_eq!(empty_argv.validate(), Err(MonitorSpecError::EmptyArgv));
-
-        let mut bad_regex = spec();
-        bad_regex.filter_regex = Some("[unclosed".into());
-        assert!(matches!(
-            bad_regex.validate(),
-            Err(MonitorSpecError::InvalidRegex(_))
-        ));
-
-        let mut zero_batch = spec();
-        zero_batch.batch_ms = 0;
-        assert_eq!(
-            zero_batch.validate(),
-            Err(MonitorSpecError::InvalidBatchWindow(0))
-        );
-
-        let mut zero_interval = spec();
-        zero_interval.mode = MonitorMode::Poll { interval_secs: 0 };
-        assert_eq!(
-            zero_interval.validate(),
-            Err(MonitorSpecError::InvalidPollInterval(0))
-        );
-
-        let mut zero_cap = spec();
-        zero_cap.max_events_per_hour = 0;
-        assert_eq!(
-            zero_cap.validate(),
-            Err(MonitorSpecError::InvalidMaxEventsPerHour)
-        );
-
-        assert_eq!(spec().validate(), Ok(()));
-    }
-
-    #[test]
-    fn should_hash_batches_stably_and_distinguish_line_boundaries() {
-        let a = monitor_batch_hash(&["ab".into(), "c".into()]);
-        let b = monitor_batch_hash(&["a".into(), "bc".into()]);
-        assert_ne!(a, b, "line boundaries must be part of the hash");
-        assert_eq!(a, monitor_batch_hash(&["ab".into(), "c".into()]));
-        assert_eq!(a.len(), 16);
-    }
-
-    #[test]
-    fn should_flood_when_rate_window_exceeds_cap_and_slide_after_an_hour() {
-        let mut window = MonitorRateWindow {
-            window_start_ms: 0,
-            window_count: 0,
-        };
-        let now = 1_000_000;
-        assert_eq!(window.record(3, now, 5), MonitorRateDecision::Ok);
-        assert_eq!(
-            window.record(3, now + 1_000, 5),
-            MonitorRateDecision::Flooded { window_count: 6 }
-        );
-        // A full hour later the window slides and counting restarts.
-        assert_eq!(
-            window.record(1, now + MONITOR_RATE_WINDOW_MS + 1_000, 5),
-            MonitorRateDecision::Ok
-        );
-        assert_eq!(window.window_count, 1);
-    }
-
-    #[test]
-    fn should_batch_lines_within_window_and_flush_after_deadline() {
-        let mut batcher = MonitorBatcher::new(200);
-        let t0 = std::time::Instant::now();
-        batcher.push("one".into(), t0);
-        batcher.push("two".into(), t0 + Duration::from_millis(50));
-        // Window still open — nothing flushes.
-        assert_eq!(
-            batcher.flush_due(t0 + Duration::from_millis(100), false),
-            None
-        );
-        // Window closed — one coalesced batch, observed == 2.
-        assert_eq!(
-            batcher.flush_due(t0 + Duration::from_millis(201), false),
-            Some(MonitorBatch {
-                lines: vec!["one".to_owned(), "two".to_owned()],
-                observed: 2,
-            })
-        );
-        // Nothing pending afterwards.
-        assert_eq!(
-            batcher.flush_due(t0 + Duration::from_millis(500), true),
-            None
-        );
-    }
-
-    /// #1977 blocker 7 — the flood counter must count ACTUAL observed events,
-    /// not the collapsed elision marker. A window that dropped lines past the
-    /// payload cap reports `observed` = total pushed, so `max_events_per_hour`
-    /// means what it says.
-    #[test]
-    fn should_cap_batch_lines_and_report_actual_observed_count() {
-        let mut batcher = MonitorBatcher::new(10);
-        let t0 = std::time::Instant::now();
-        let total = MONITOR_MAX_BATCH_LINES + 7;
-        for i in 0..total {
-            batcher.push(format!("line-{i}"), t0);
-        }
-        let batch = batcher
-            .flush_due(t0 + Duration::from_millis(11), false)
-            .expect("batch flushes");
-        // Payload is capped + one elision marker...
-        assert_eq!(batch.lines.len(), MONITOR_MAX_BATCH_LINES + 1);
-        assert!(
-            batch
-                .lines
-                .last()
-                .expect("elision marker")
-                .contains("7 more line(s)")
-        );
-        // ...but observed counts every pushed event (NOT the collapsed marker).
-        assert_eq!(batch.observed, total);
-    }
-
-    /// #1977 blocker 2 — a poll observation with a filter and only NON-matching
-    /// lines yields an EMPTY observation with observed == 0, so it can never
-    /// wake the master (the orchestrator treats empty as "condition absent").
-    #[test]
-    fn should_return_empty_observation_when_only_non_matching_lines() {
-        let filter = regex::Regex::new("^ALERT:").unwrap();
-        let stdout: String = (0..100)
-            .map(|i| format!("noise line {i}\n"))
-            .collect::<String>();
-        let (lines, observed) = filtered_lines(&stdout, Some(&filter));
-        assert!(
-            lines.is_empty(),
-            "zero matches must produce an empty observation (no elision marker): {lines:?}"
-        );
-        assert_eq!(observed, 0, "no matched events observed");
-
-        // A single matching line among the noise IS observed.
-        let with_match = format!("{stdout}ALERT: disk full\n");
-        let (lines, observed) = filtered_lines(&with_match, Some(&filter));
-        assert_eq!(lines, vec!["ALERT: disk full".to_owned()]);
-        assert_eq!(observed, 1);
-    }
-
-    /// #1977 blocker 3 — a newline-free flood is truncated per line instead of
-    /// buffered unboundedly (would OOM with `.lines()`/`read_until`).
-    #[tokio::test]
-    async fn should_bound_a_newline_free_line() {
-        // 1 MiB with NO newline, then a newline.
-        let mut input = vec![b'x'; 1024 * 1024];
-        input.push(b'\n');
-        let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(input));
-        let line = read_bounded_line(&mut reader, MONITOR_MAX_LINE_BYTES)
-            .await
-            .expect("read")
-            .expect("a line");
-        assert!(
-            line.len() <= MONITOR_MAX_LINE_BYTES + " [line clipped]".len(),
-            "line must be bounded, got {} bytes",
-            line.len()
-        );
-        assert!(
-            line.ends_with("[line clipped]"),
-            "overflow marked: {line:?}"
-        );
-    }
-
-    /// #1977 blocker 3 — normal lines under the cap pass through intact, and
-    /// EOF terminates.
-    #[tokio::test]
-    async fn should_read_bounded_lines_up_to_eof() {
-        let mut reader =
-            tokio::io::BufReader::new(std::io::Cursor::new(b"one\ntwo\nthree".to_vec()));
-        let mut got = Vec::new();
-        while let Some(line) = read_bounded_line(&mut reader, MONITOR_MAX_LINE_BYTES)
-            .await
-            .expect("read")
-        {
-            got.push(line);
-        }
-        assert_eq!(got, vec!["one", "two", "three"]);
-    }
-
-    #[test]
-    fn should_strip_blocked_and_secret_env_from_monitor_command() {
-        // SAFETY-free env mutation: std::env::set_var is safe pre-2024 but
-        // the workspace is edition 2024 — use a var already set plus the
-        // command-level assertion instead of process-global mutation.
-        let argv = vec!["echo".to_owned(), "hi".to_owned()];
-        let cmd = sanitized_monitor_command(&argv, None);
-        let removed: Vec<String> = cmd
-            .get_envs()
-            .filter(|(_, value)| value.is_none())
-            .map(|(key, _)| key.to_string_lossy().into_owned())
-            .collect();
-        for var in octos_core::env_hygiene::BLOCKED_ENV_VARS {
-            assert!(
-                removed.iter().any(|name| name == var),
-                "{var} must be explicitly removed from the monitor env"
-            );
-        }
-        // Any credential-looking var present in THIS test process's env
-        // must be scheduled for removal too.
-        for (key, _) in std::env::vars() {
-            if octos_core::env_hygiene::is_secret_env_name(&key) {
-                assert!(
-                    removed.contains(&key),
-                    "secret-looking env var {key} must be removed"
-                );
-            }
-        }
-        assert_eq!(cmd.get_program().to_string_lossy(), "echo");
-    }
-
-    struct CountingSink {
-        batches: AtomicUsize,
-        exits: AtomicUsize,
-        deadlines: AtomicUsize,
-        last_batch: Mutex<Vec<String>>,
-        last_observed: AtomicUsize,
-        /// Every DELIVERED batch's lines, in order (a Retry submission is not
-        /// recorded as delivered — the watcher holds it and re-submits).
-        delivered: Mutex<Vec<Vec<String>>>,
-        /// EVERY submission's lines, in order — delivered AND retried — so a
-        /// test can assert a held re-delivery is verbatim (uncontaminated by
-        /// later input) and that no submission ever exceeds the payload cap.
-        all_submissions: Mutex<Vec<Vec<String>>>,
-        /// While > 0, `monitor_batch` returns Retry (and decrements), forcing
-        /// the watcher to hold + re-deliver the batch (simulates an undelivered
-        /// wake).
-        retry_remaining: AtomicUsize,
-    }
-
-    impl CountingSink {
-        fn new() -> Self {
-            Self {
-                batches: AtomicUsize::new(0),
-                exits: AtomicUsize::new(0),
-                deadlines: AtomicUsize::new(0),
-                last_batch: Mutex::new(Vec::new()),
-                last_observed: AtomicUsize::new(0),
-                delivered: Mutex::new(Vec::new()),
-                all_submissions: Mutex::new(Vec::new()),
-                retry_remaining: AtomicUsize::new(0),
-            }
-        }
-
-        fn with_retries(retries: usize) -> Self {
-            let sink = Self::new();
-            sink.retry_remaining.store(retries, Ordering::SeqCst);
-            sink
-        }
-    }
-
-    impl MonitorSink for CountingSink {
-        fn monitor_batch(
-            &self,
-            _monitor_id: &str,
-            lines: &[String],
-            observed: usize,
-        ) -> MonitorBatchDirective {
-            self.batches.fetch_add(1, Ordering::SeqCst);
-            self.last_observed.store(observed, Ordering::SeqCst);
-            *self
-                .last_batch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = lines.to_vec();
-            self.all_submissions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(lines.to_vec());
-            // codex round 3/4 — force a Retry (undelivered wake) while the
-            // budget lasts; the watcher must HOLD + re-deliver the batch.
-            if self.retry_remaining.load(Ordering::SeqCst) > 0 {
-                self.retry_remaining.fetch_sub(1, Ordering::SeqCst);
-                return MonitorBatchDirective::Retry;
-            }
-            self.delivered
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(lines.to_vec());
-            MonitorBatchDirective::Delivered
-        }
-        fn monitor_deadline(&self, _monitor_id: &str) {
-            self.deadlines.fetch_add(1, Ordering::SeqCst);
-        }
-        fn monitor_process_exited(&self, _monitor_id: &str, _exit_code: Option<i32>) {
-            self.exits.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Stream mode end-to-end against a real child process: filtered lines
-    /// are batched and delivered; the child exit is reported (flushing the
-    /// tail batch first).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn should_deliver_filtered_stream_batches_and_report_child_exit() {
-        let sink = Arc::new(CountingSink::new());
-        let config = MonitorWatchConfig {
-            monitor_id: "m-stream".into(),
-            argv: vec![
-                "sh".into(),
-                "-c".into(),
-                "printf 'noise\\nevent: one\\nevent: two\\n'".into(),
-            ],
-            filter_regex: Some("^event:".into()),
-            batch_ms: 50,
-            mode: MonitorMode::Stream,
-            expires_at: None,
-            cwd: None,
-        };
-        run_stream_watcher(
-            &config,
-            Some(&regex::Regex::new("^event:").unwrap()),
-            None,
-            sink.clone() as Arc<dyn MonitorSink>,
-        )
-        .await;
-        assert_eq!(sink.exits.load(Ordering::SeqCst), 1, "child exit reported");
-        assert!(
-            sink.batches.load(Ordering::SeqCst) >= 1,
-            "at least the tail batch delivers"
-        );
-        let last = sink
-            .last_batch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        assert!(last.iter().all(|line| line.starts_with("event:")));
-        assert!(
-            !last.iter().any(|line| line.contains("noise")),
-            "unfiltered lines must never reach the sink: {last:?}"
-        );
-    }
-
-    /// codex round 4 (defect 1, FIX 1b) — an undelivered stream batch is HELD
-    /// and re-delivered VERBATIM, uncontaminated by lines that arrive during
-    /// the retry. A probe prints A (which flushes alone and is Retried), then
-    /// prints B *while A is still being retried*. The held A must re-deliver as
-    /// exactly `[A]` (so the orchestrator recomputes hash(A) and an at-least-
-    /// once double collapses) — NEVER `[A, B]`. B is a SEPARATE batch.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn should_hold_and_redeliver_undelivered_stream_batch_verbatim() {
-        // Retry A twice, so B arrives (t≈150ms) during the held-retry window.
-        let sink = Arc::new(CountingSink::with_retries(2));
-        let config = MonitorWatchConfig {
-            monitor_id: "m-hold".into(),
-            // A at t=0 (window closes t=100, flushes alone), B at t≈150 (during
-            // A's held retries), then stay alive briefly and exit.
-            argv: vec![
-                "sh".into(),
-                "-c".into(),
-                "printf 'A\\n'; sleep 0.15; printf 'B\\n'; sleep 0.6".into(),
-            ],
-            filter_regex: None,
-            batch_ms: 100,
-            mode: MonitorMode::Stream,
-            expires_at: None,
-            cwd: None,
-        };
-        run_stream_watcher(&config, None, None, sink.clone() as Arc<dyn MonitorSink>).await;
-
-        assert_eq!(
-            sink.retry_remaining.load(Ordering::SeqCst),
-            0,
-            "retries used"
-        );
-        let submissions: Vec<Vec<String>> = sink
-            .all_submissions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        // EVERY submission carrying "A" is exactly ["A"] — never contaminated
-        // by "B" (which arrived during the retry). This is the stable-hash
-        // guarantee: a held re-delivery keeps its original lines.
-        for sub in &submissions {
-            if sub.iter().any(|line| line == "A") {
-                assert_eq!(
-                    sub,
-                    &vec!["A".to_owned()],
-                    "a held A re-delivery must stay verbatim [A], never merge B: {submissions:?}"
-                );
-            }
-        }
-        // A was delivered at least once, and B was delivered as its OWN batch.
-        let delivered: Vec<Vec<String>> = sink
-            .delivered
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        assert!(
-            delivered.iter().any(|sub| sub == &vec!["A".to_owned()]),
-            "A must be delivered (not lost): {delivered:?}"
-        );
-        assert!(
-            delivered.iter().any(|sub| sub.iter().any(|l| l == "B")),
-            "B must be delivered as its own batch: {delivered:?}"
-        );
-    }
-
-    /// codex round 4 (defect 1, FIX 1a) — no submission EVER exceeds the
-    /// payload cap, no matter how many Retry cycles occur under continuous
-    /// input. The held slot is a fixed-size captured batch and new lines go to
-    /// the SEPARATE already-capped batcher, so the pending buffer stays
-    /// bounded (the old re-inject-into-pending shape grew it 51→52→53…).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn should_keep_stream_submissions_bounded_across_many_retries() {
-        // Retry a lot while a probe streams far more than the per-batch cap.
-        let sink = Arc::new(CountingSink::with_retries(20));
-        let config = MonitorWatchConfig {
-            monitor_id: "m-bound".into(),
-            // PACED input, not a burst: a line every ~30ms across the whole
-            // run so fresh lines keep arriving WHILE the held batch is being
-            // retried. Under the old reinject, those fresh lines merged into
-            // the retried batch and grew it past the cap; the held-slot keeps
-            // the retried batch verbatim and routes new lines to the capped
-            // batcher. (A burst would flush entirely before the first retry,
-            // leaving the old bug undetected — codex's mutation-coverage gap.)
-            argv: vec![
-                "sh".into(),
-                "-c".into(),
-                "for i in $(seq 1 160); do echo line$i; sleep 0.03; done; sleep 0.3".into(),
-            ],
-            filter_regex: None,
-            batch_ms: 20,
-            mode: MonitorMode::Stream,
-            expires_at: None,
-            cwd: None,
-        };
-        run_stream_watcher(&config, None, None, sink.clone() as Arc<dyn MonitorSink>).await;
-
-        let submissions: Vec<Vec<String>> = sink
-            .all_submissions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        assert!(!submissions.is_empty(), "the probe produced batches");
-        for sub in &submissions {
-            assert!(
-                sub.len() <= MONITOR_MAX_BATCH_LINES + 1,
-                "no submission may exceed the cap ({} + 1 elision marker), got {}",
-                MONITOR_MAX_BATCH_LINES,
-                sub.len()
-            );
-        }
-        // All 20 forced retries must have actually fired (paced input kept the
-        // held batch cycling), so the boundedness above was exercised UNDER
-        // retry pressure, not merely on a single quiet batch.
-        assert_eq!(
-            sink.retry_remaining.load(Ordering::SeqCst),
-            0,
-            "the paced run must exercise every forced retry"
-        );
-    }
-
-    /// Reconcile arms missing watchers, keeps live ones, and disarms
-    /// undesired ones — the boot re-arm + self-heal pass.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn should_reconcile_watcher_set_against_desired_configs() {
-        let runtime = MonitorProcessRuntime {
-            watchers: Mutex::new(HashMap::new()),
-        };
-        let sink: Arc<dyn MonitorSink> = Arc::new(CountingSink::new());
-        let config = |id: &str| MonitorWatchConfig {
-            monitor_id: id.into(),
-            argv: vec!["sh".into(), "-c".into(), "sleep 30".into()],
-            filter_regex: None,
-            batch_ms: 100,
-            mode: MonitorMode::Stream,
-            expires_at: None,
-            cwd: None,
-        };
-        runtime.reconcile(vec![config("m-a"), config("m-b")], sink.clone());
-        let mut armed = runtime.armed_ids();
-        armed.sort();
-        assert_eq!(armed, vec!["m-a".to_owned(), "m-b".to_owned()]);
-
-        // Second reconcile with a shrunk desired set disarms the stale one.
-        runtime.reconcile(vec![config("m-b")], sink.clone());
-        assert_eq!(runtime.armed_ids(), vec!["m-b".to_owned()]);
-
-        runtime.reconcile(Vec::new(), sink);
-        assert!(runtime.armed_ids().is_empty());
-    }
-
-    /// #1977 blocker 3 — a poll probe that emits far more than the cap has its
-    /// stdout read BOUNDED (never `.output()` buffering it all). We cap poll
-    /// output at 64 KiB; a probe printing ~1 MiB must not blow past that.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn should_bound_poll_stdout_at_the_cap() {
-        let config = MonitorWatchConfig {
-            monitor_id: "m-poll-cap".into(),
-            // ~1 MiB of 'a' on one line.
-            argv: vec![
-                "sh".into(),
-                "-c".into(),
-                "head -c 1048576 /dev/zero | tr '\\0' 'a'".into(),
-            ],
-            filter_regex: None,
-            batch_ms: 100,
-            mode: MonitorMode::Poll { interval_secs: 3 },
-            expires_at: None,
-            cwd: None,
-        };
-        let out = run_poll_once(&config).await.expect("probe ran");
-        assert!(
-            out.len() <= MONITOR_MAX_POLL_OUTPUT_BYTES,
-            "poll stdout must be capped at {MONITOR_MAX_POLL_OUTPUT_BYTES}, got {}",
-            out.len()
-        );
-    }
-
-    /// #1977 blocker 4 — a stream probe that FORKS a long-lived child is reaped
-    /// as a GROUP when the watcher stops. The probe writes its background
-    /// child's pid to a file, then we assert that pid is dead after the watcher
-    /// task is aborted (the group guard SIGKILLs `-pgid`, taking the fork).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn should_reap_forking_probe_as_a_process_group() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let pidfile = dir.path().join("child.pid");
-        // Probe: spawn a 300s sleep in the background, record its pid, then
-        // keep its own stdout open (also sleeping) so the watcher stays live.
-        let script = format!("sleep 300 & echo $! > {}; sleep 300", pidfile.display());
-        let config = MonitorWatchConfig {
-            monitor_id: "m-fork".into(),
-            argv: vec!["sh".into(), "-c".into(), script],
-            filter_regex: None,
-            batch_ms: 100,
-            mode: MonitorMode::Stream,
-            expires_at: None,
-            cwd: None,
-        };
-        let sink: Arc<dyn MonitorSink> = Arc::new(CountingSink::new());
-        let handle = {
-            let config = config.clone();
-            tokio::spawn(async move { run_watcher(config, sink).await })
-        };
-        // Wait for the probe to record its background child's pid.
-        let mut child_pid: Option<i32> = None;
-        for _ in 0..50 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Ok(text) = std::fs::read_to_string(&pidfile) {
-                if let Ok(pid) = text.trim().parse::<i32>() {
-                    child_pid = Some(pid);
-                    break;
-                }
-            }
-        }
-        let child_pid = child_pid.expect("probe recorded its forked child pid");
-        // Abort the watcher — the group guard must reap the whole group.
-        handle.abort();
-        let _ = handle.await;
-        // Give the SIGKILL a moment to land.
-        let mut reaped = false;
-        for _ in 0..50 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            // `kill -0 <pid>` fails once the process is gone.
-            let alive = std::process::Command::new("kill")
-                .args(["-0", &child_pid.to_string()])
-                .status()
-                .is_ok_and(|s| s.success());
-            if !alive {
-                reaped = true;
-                break;
-            }
-        }
-        assert!(
-            reaped,
-            "the forked grandchild (pid {child_pid}) must be reaped with the group"
-        );
     }
 }

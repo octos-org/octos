@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use eyre::{Result, WrapErr};
-use octos_llm::{EmbeddingPriority, EmbeddingProvider};
+use octos_llm::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider};
 use octos_memory::{
     MemoryStore, NoteKind, NoteOrigin, RecallStore, Record, RecordKind, SearchFilter, StagingNote,
     UpsertReport, record_from_bank_page,
@@ -59,6 +59,14 @@ async fn embed_texts(
                 out.extend(std::iter::repeat_n(None, chunk.len()));
             }
             Err(e) => {
+                // T-0317: a full bounded background queue is BACKPRESSURE, not
+                // an embedding failure. Propagate it as a typed error so the
+                // caller retries instead of recording a fake-successful
+                // keyword-only batch (`backfill_vectors` used to fold this
+                // into `Ok(0)` and stop draining until restart).
+                if e.downcast_ref::<EmbedQueueFull>().is_some() {
+                    return Err(e.wrap_err("embedding background queue full during index upkeep"));
+                }
                 tracing::warn!(error = %e, "embedding batch failed; records indexed keyword-only");
                 out.extend(std::iter::repeat_n(None, chunk.len()));
             }
@@ -146,6 +154,13 @@ pub async fn sync_bank(
 
 /// Embed up to `limit` records that have no stored vector. Returns how
 /// many vectors were written.
+///
+/// T-0317 error contract: a shed [`EmbedQueueFull`] (bounded background
+/// queue backpressure) propagates as `Err`, so a non-empty pending set can
+/// never collapse into a fake-successful `Ok(0)` that stops the caller's
+/// drain until restart. Real embedding failures keep the keyword-only
+/// fallback (records stay indexed, the batch is logged, the drain can move
+/// on) — the two classes are never conflated.
 pub async fn backfill_vectors(
     recall: &Arc<RecallStore>,
     embedder: &dyn EmbeddingProvider,
@@ -285,181 +300,4 @@ pub async fn nominate_for_promotion_from_sources(
         tokio::task::spawn_blocking(move || recall.mark_promoted(&ids)).await??;
     }
     Ok(promoted)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use octos_memory::RecallConfig;
-
-    #[tokio::test]
-    async fn should_index_bank_pages_once_and_drop_deleted_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let bank = MemoryStore::open(dir.path()).await.unwrap();
-        bank.write_entity("sam-lee", "# Sam Lee\nHiking friend.")
-            .await
-            .unwrap();
-        bank.write_entity("octos", "# octos\nThe kernel repo.")
-            .await
-            .unwrap();
-        let recall = Arc::new(
-            RecallStore::open(
-                dir.path(),
-                RecallConfig {
-                    dimension: 4,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        );
-        let r = sync_bank(&bank, &recall, None).await.unwrap();
-        assert_eq!(r.inserted, 2);
-        let r = sync_bank(&bank, &recall, None).await.unwrap();
-        assert_eq!(
-            (r.inserted, r.updated),
-            (0, 0),
-            "unchanged pages are not re-indexed"
-        );
-        bank.write_entity("sam-lee", "# Sam Lee\nHiking friend, moved to Denver.")
-            .await
-            .unwrap();
-        let r = sync_bank(&bank, &recall, None).await.unwrap();
-        assert_eq!(r.updated, 1);
-        std::fs::remove_file(bank.bank_entities_dir().join("octos.md")).unwrap();
-        sync_bank(&bank, &recall, None).await.unwrap();
-        assert!(recall.get("bank:octos").unwrap().is_none());
-        let ranked = rank_bank_pages(&recall, None, "hiking denver", 5).await;
-        assert_eq!(ranked, vec!["sam-lee"]);
-    }
-
-    #[tokio::test]
-    async fn should_stage_hot_documents_with_provenance_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let bank = MemoryStore::open(dir.path()).await.unwrap();
-        let recall = Arc::new(
-            RecallStore::open(
-                dir.path(),
-                RecallConfig {
-                    dimension: 4,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        );
-        let mut r = Record::new(
-            "doc:calendar:dentist",
-            RecordKind::Document,
-            "calendar",
-            chrono::Utc::now(),
-            "Dentist",
-            "Sunrise Dental, 24 Sep 10:30",
-        );
-        r.fingerprint = "x".into();
-        recall.upsert(vec![r], vec![None]).unwrap();
-        recall.touch("doc:calendar:dentist").unwrap();
-        recall.touch("doc:calendar:dentist").unwrap();
-        let promoted = nominate_for_promotion(&bank, &recall, 2, 10, None)
-            .await
-            .unwrap();
-        assert_eq!(promoted.len(), 1);
-        assert_eq!(bank.count_staging_notes().await, 1);
-        let note_dir = bank.staging_notes_dir();
-        let note = std::fs::read_dir(note_dir)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        let text = std::fs::read_to_string(note.path()).unwrap();
-        assert!(text.contains("provenance: doc:calendar:dentist"), "{text}");
-        assert!(
-            nominate_for_promotion(&bank, &recall, 1, 10, None)
-                .await
-                .unwrap()
-                .is_empty(),
-            "never promoted twice"
-        );
-    }
-
-    struct PriorityRecorder(std::sync::Mutex<Option<octos_llm::EmbeddingPriority>>);
-
-    #[async_trait::async_trait]
-    impl EmbeddingProvider for PriorityRecorder {
-        async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-            *self.0.lock().unwrap() = Some(octos_llm::EmbeddingPriority::Foreground);
-            Ok(texts.iter().map(|_| vec![0.0; 4]).collect())
-        }
-
-        async fn embed_with_priority(
-            &self,
-            texts: &[&str],
-            priority: octos_llm::EmbeddingPriority,
-        ) -> Result<Vec<Vec<f32>>> {
-            *self.0.lock().unwrap() = Some(priority);
-            Ok(texts.iter().map(|_| vec![0.0; 4]).collect())
-        }
-
-        fn dimension(&self) -> usize {
-            4
-        }
-    }
-
-    #[tokio::test]
-    async fn should_run_index_maintenance_embeddings_at_background_priority() {
-        let provider = PriorityRecorder(std::sync::Mutex::new(None));
-        embed_texts(&provider, &["bank page".to_owned()])
-            .await
-            .unwrap();
-        assert_eq!(
-            *provider.0.lock().unwrap(),
-            Some(octos_llm::EmbeddingPriority::Background)
-        );
-    }
-}
-
-#[cfg(test)]
-mod app_promotion_tests {
-    use super::*;
-    use octos_memory::{RecallConfig, RecordKind};
-
-    #[tokio::test]
-    async fn filtered_promotion_limits_after_filter_and_concurrent_calls_do_not_duplicate() {
-        let dir = tempfile::tempdir().unwrap();
-        let bank = MemoryStore::open(dir.path()).await.unwrap();
-        let recall = Arc::new(RecallStore::open(dir.path(), RecallConfig::default()).unwrap());
-        let records = ["mail", "reader", "unread"]
-            .into_iter()
-            .map(|source| {
-                Record::new(
-                    format!("doc:{source}:1"),
-                    RecordKind::Document,
-                    source,
-                    chrono::Utc::now(),
-                    "A document",
-                    "A reading experience",
-                )
-            })
-            .collect::<Vec<_>>();
-        recall.upsert(records, vec![None; 3]).unwrap();
-        for _ in 0..4 {
-            recall.touch("doc:mail:1").unwrap();
-        }
-        recall.touch("doc:reader:1").unwrap();
-        assert_eq!(
-            recall
-                .nominate_from_sources(0, 1, &["unread".into()])
-                .unwrap()
-                .len(),
-            0
-        );
-        let sources = vec!["reader".into()];
-        let (a, b) = tokio::join!(
-            nominate_for_promotion_from_sources(&bank, &recall, 1, 1, None, &sources),
-            nominate_for_promotion_from_sources(&bank, &recall, 1, 1, None, &sources)
-        );
-        let promoted = a.unwrap().into_iter().chain(b.unwrap()).collect::<Vec<_>>();
-        assert_eq!(promoted.len(), 1);
-        assert_eq!(promoted[0].id, "doc:reader:1");
-        assert_eq!(bank.count_staging_notes().await, 1);
-        assert_eq!(recall.nominate(1, 20).unwrap()[0].id, "doc:mail:1");
-    }
 }

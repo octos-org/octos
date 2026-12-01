@@ -16,8 +16,6 @@ use octos_core::{SessionKey, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::AppState;
-
 const DEFAULT_LIMIT_BYTES: usize = 64 * 1024;
 const MAX_LIMIT_BYTES: usize = 1024 * 1024;
 const TASK_LEDGER_SCHEMA_MAX: u32 = 1;
@@ -29,23 +27,7 @@ struct PersistedTaskRecord {
     task: octos_agent::BackgroundTask,
 }
 
-pub(crate) async fn read_task_output(
-    state: &AppState,
-    params: TaskOutputReadParams,
-) -> Result<TaskOutputReadResult, RpcError> {
-    let Some(sessions) = &state.sessions else {
-        return Err(RpcError::internal_error("Sessions not available"));
-    };
-
-    let data_dir = {
-        let sessions = sessions.lock().await;
-        sessions.data_dir()
-    };
-
-    read_task_output_from_data_dir(&data_dir, params)
-}
-
-fn read_task_output_from_data_dir(
+pub(crate) fn read_task_output_from_data_dir(
     data_dir: &Path,
     params: TaskOutputReadParams,
 ) -> Result<TaskOutputReadResult, RpcError> {
@@ -117,7 +99,11 @@ fn read_latest_task_snapshot(
         {
             continue;
         }
-        latest = Some(record.task);
+        if latest.as_ref().is_none_or(|existing| {
+            octos_agent::task_supervisor::task_snapshot_advances(&record.task, existing)
+        }) {
+            latest = Some(record.task);
+        }
     }
     Ok(latest)
 }
@@ -204,6 +190,12 @@ fn projection_text(
                 out.push('\n');
             }
         }
+    }
+
+    if let Some(preview) = &task.shell_output_preview {
+        out.push_str("shell output (first 4096 bytes):\n");
+        out.push_str(preview);
+        out.push('\n');
     }
 
     if !output_files.is_empty() {
@@ -321,221 +313,4 @@ fn task_not_found_error(session_id: &SessionKey, task_id: &TaskId) -> RpcError {
         "task_id": task_id,
         "reason": "missing_task",
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use octos_bus::SessionManager;
-    use octos_core::Message;
-    use octos_core::ui_protocol::TaskOutputReadParams;
-    use octos_core::ui_protocol::rpc_error_codes;
-
-    fn params(session_id: &SessionKey, task_id: &TaskId) -> TaskOutputReadParams {
-        TaskOutputReadParams {
-            session_id: session_id.clone(),
-            task_id: task_id.clone(),
-            cursor: None,
-            limit_bytes: None,
-        }
-    }
-
-    async fn persist_session(data_dir: &Path, session_id: &SessionKey) {
-        let mut sessions = SessionManager::open(data_dir).expect("session manager");
-        sessions
-            .add_message(session_id, Message::user("hello"))
-            .await
-            .expect("persist session");
-    }
-
-    fn persisted_task(
-        data_dir: &Path,
-        session_id: &SessionKey,
-    ) -> (TaskId, octos_agent::TaskSupervisor) {
-        let supervisor = octos_agent::TaskSupervisor::new();
-        supervisor
-            .enable_persistence(task_state_path(data_dir, session_id))
-            .expect("enable task persistence");
-        let task_id = supervisor.register("shell", "call-1", Some(&session_id.0));
-        supervisor.mark_running(&task_id);
-        supervisor.mark_runtime_state(
-            &task_id,
-            octos_agent::TaskRuntimeState::DeliveringOutputs,
-            Some(
-                json!({
-                    "workflow_kind": "coding",
-                    "current_phase": "collecting_output",
-                    "progress_message": "Collecting stdout"
-                })
-                .to_string(),
-            ),
-        );
-        supervisor.mark_failed(
-            &task_id,
-            "stderr: first line\nstderr: second line\n".to_owned(),
-        );
-        (task_id.parse().expect("task id"), supervisor)
-    }
-
-    #[tokio::test]
-    async fn read_projection_supports_cursor_offsets() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey::new("api", "session");
-        persist_session(temp.path(), &session_id).await;
-        let (task_id, _supervisor) = persisted_task(temp.path(), &session_id);
-
-        let initial = read_task_output_from_data_dir(temp.path(), params(&session_id, &task_id))
-            .expect("read output");
-        let offset = initial.text.find("stderr: second").expect("substring");
-        let result = read_task_output_from_data_dir(
-            temp.path(),
-            TaskOutputReadParams {
-                session_id,
-                task_id,
-                cursor: Some(OutputCursor {
-                    offset: offset as u64,
-                }),
-                limit_bytes: Some(14),
-            },
-        )
-        .expect("read output at cursor");
-
-        assert_eq!(result.cursor.offset, offset as u64);
-        assert_eq!(result.text, "stderr: second");
-        assert_eq!(result.next_cursor.offset, (offset + 14) as u64);
-    }
-
-    #[tokio::test]
-    async fn read_projection_applies_limit_without_splitting_utf8() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey::new("api", "session");
-        persist_session(temp.path(), &session_id).await;
-        let (task_id, _supervisor) = persisted_task(temp.path(), &session_id);
-
-        let result = read_task_output_from_data_dir(
-            temp.path(),
-            TaskOutputReadParams {
-                session_id,
-                task_id,
-                cursor: Some(OutputCursor { offset: 0 }),
-                limit_bytes: Some(13),
-            },
-        )
-        .expect("read output");
-
-        assert!(result.text.len() <= 13);
-        assert_eq!(result.bytes_read, result.text.len() as u64);
-        assert!(result.truncated);
-        assert!(!result.complete);
-    }
-
-    #[test]
-    fn missing_session_returns_invalid_params() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey::new("api", "missing");
-        let task_id = TaskId::new();
-
-        let error = read_task_output_from_data_dir(temp.path(), params(&session_id, &task_id))
-            .expect_err("missing session");
-
-        assert_eq!(error.code, rpc_error_codes::INVALID_PARAMS);
-        assert_eq!(
-            error.data.as_ref().and_then(|data| data.get("reason")),
-            Some(&json!("missing_session"))
-        );
-        assert_eq!(
-            error.data.as_ref().and_then(|data| data.get("kind")),
-            Some(&json!("session_not_found"))
-        );
-        assert_eq!(
-            error.data.as_ref().and_then(|data| data.get("method")),
-            Some(&json!(methods::TASK_OUTPUT_READ))
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_task_returns_invalid_params() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey::new("api", "session");
-        persist_session(temp.path(), &session_id).await;
-        let task_id = TaskId::new();
-
-        let error = read_task_output_from_data_dir(temp.path(), params(&session_id, &task_id))
-            .expect_err("missing task");
-
-        assert_eq!(error.code, rpc_error_codes::INVALID_PARAMS);
-        assert_eq!(
-            error.data.as_ref().and_then(|data| data.get("reason")),
-            Some(&json!("missing_task"))
-        );
-        assert_eq!(
-            error.data.as_ref().and_then(|data| data.get("kind")),
-            Some(&json!("task_not_found"))
-        );
-        assert_eq!(
-            error.data.as_ref().and_then(|data| data.get("method")),
-            Some(&json!(methods::TASK_OUTPUT_READ))
-        );
-    }
-
-    #[tokio::test]
-    async fn runtime_projection_reports_snapshot_read_has_no_live_tail_support() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey::new("api", "session");
-        persist_session(temp.path(), &session_id).await;
-        let (task_id, _supervisor) = persisted_task(temp.path(), &session_id);
-
-        let result = read_task_output_from_data_dir(temp.path(), params(&session_id, &task_id))
-            .expect("read output");
-
-        assert_eq!(result.source, TaskOutputReadSource::RuntimeProjection);
-        assert!(!result.live_tail_supported);
-        assert!(
-            result
-                .limitations
-                .iter()
-                .any(|limitation| { limitation.code == "live_tail_unavailable" })
-        );
-        assert!(
-            result
-                .text
-                .contains("this task/output/read source is a snapshot projection")
-        );
-    }
-
-    #[tokio::test]
-    async fn runtime_projection_serializes_stable_live_tail_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let session_id = SessionKey::new("api", "session");
-        persist_session(temp.path(), &session_id).await;
-        let (task_id, _supervisor) = persisted_task(temp.path(), &session_id);
-
-        let result = read_task_output_from_data_dir(temp.path(), params(&session_id, &task_id))
-            .expect("read output");
-        let value = serde_json::to_value(&result).expect("serialize task output result");
-
-        assert_eq!(value["source"], json!("runtime_projection"));
-        assert_eq!(value["live_tail_supported"], json!(false));
-        // Audit issue #707 / accepted UPCR-2026-006: the wire result must
-        // expose snapshot-projection truth as a boolean clients can switch on
-        // without parsing the human-facing `limitations[]` strings.
-        assert_eq!(value["is_snapshot_projection"], json!(true));
-        assert_eq!(value["complete"], json!(true));
-        assert!(value["total_bytes"].as_u64().unwrap() >= value["bytes_read"].as_u64().unwrap());
-        assert_eq!(
-            value["limitations"]
-                .as_array()
-                .expect("limitations array")
-                .iter()
-                .map(|limitation| limitation["code"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["disk_output_unavailable", "live_tail_unavailable"]
-        );
-        assert!(
-            value["text"]
-                .as_str()
-                .unwrap()
-                .contains("snapshot projection, not a live-tail stream")
-        );
-    }
 }

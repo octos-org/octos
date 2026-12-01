@@ -10,6 +10,8 @@ pub mod abort;
 pub mod agent_repo_git;
 pub mod app_ui;
 pub mod app_ui_codec;
+pub mod autonomy_rpc;
+pub mod bounded_read;
 pub mod env_hygiene;
 mod error;
 pub mod file_handle;
@@ -21,6 +23,9 @@ pub mod resume;
 pub mod secret_redaction;
 pub mod session_scope;
 mod task;
+pub mod task_inputs;
+#[cfg(feature = "test-tracing")]
+pub mod test_tracing;
 mod types;
 pub mod ui_protocol;
 mod utils;
@@ -28,19 +33,22 @@ mod utils;
 pub use abort::{abort_response, is_abort_trigger};
 pub use env_hygiene::{
     BLOCKED_ENV_VARS, is_registered_secret_env_name, is_secret_env_name, register_secret_env_names,
-    sanitize_git_command_env,
+    sanitize_git_command_env, sanitize_git_config_group_env,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use gateway::{InboundMessage, METADATA_SENDER_USER_ID, MessageOrigin, OutboundMessage};
 pub use git_worktree::{
-    PreparedWorktree, branch_advanced_past, clear_worktree_admin_entry, deliverable_commit_command,
-    git_ref_exists, is_git_repo, prepare_fleet_worktree, probe_git_repo,
-    remove_checkout_keep_branch, worktree_populate_command,
+    PreparedWorktree, RecordedCheckout, branch_commit_and_tree, clean_checkout_command,
+    clean_checkout_path, clear_worktree_admin_entry, commit_has_regular_file,
+    deliverable_commit_command, git_ref_exists, inspect_recorded_checkout, is_git_repo,
+    is_work_checkout, new_work_checkout, prepare_clean_checkout_dir, prepare_fleet_worktree,
+    probe_git_repo, recovery_snapshot_command, remove_checkout_keep_branch, sweep_task_checkouts,
+    worktree_populate_command,
 };
 pub use message::AgentMessage;
 pub use resume::{ReplacementStateRef, SanitizeError, SanitizeOutcome, SessionSanitizeReport};
 pub use session_scope::{
-    DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES, MULTI_TENANT_USERS_DIR_NAME,
+    DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES, HiddenFolders, MULTI_TENANT_USERS_DIR_NAME,
     MULTI_TENANT_WORKSPACE_DIR_NAME, PathClassification, ReadOnlyView,
     SESSION_SCOPE_SCHEMA_VERSION, ScopeMode, SessionScope, SessionScopeError, canonical_root_lossy,
     canonicalize_lossy, canonicalize_skill_read_zones, is_safe_session_id,

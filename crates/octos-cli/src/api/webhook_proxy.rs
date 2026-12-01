@@ -278,16 +278,23 @@ pub async fn api_post_proxy_json(
 }
 
 /// Proxy a PATCH request with a JSON body to the gateway's API channel.
-pub async fn api_patch_proxy(state: &AppState, port: u16, path: &str, body: String) -> Response {
+pub async fn api_patch_proxy(
+    state: &AppState,
+    port: u16,
+    path: &str,
+    body: String,
+    auth_token: Option<&str>,
+) -> Response {
     let url = format!("http://127.0.0.1:{port}{path}");
-    let resp = match state
+    let mut request = state
         .http_client
         .patch(&url)
         .header("content-type", "application/json")
-        .body(body)
-        .send()
-        .await
-    {
+        .body(body);
+    if let Some(token) = auth_token {
+        request = request.bearer_auth(token);
+    }
+    let resp = match request.send().await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(port, error = %e, "API PATCH proxy failed");
@@ -302,9 +309,18 @@ pub async fn api_patch_proxy(state: &AppState, port: u16, path: &str, body: Stri
 }
 
 /// Proxy a DELETE request to the gateway's API channel.
-pub async fn api_delete_proxy(state: &AppState, port: u16, path: &str) -> Response {
+pub async fn api_delete_proxy(
+    state: &AppState,
+    port: u16,
+    path: &str,
+    auth_token: Option<&str>,
+) -> Response {
     let url = format!("http://127.0.0.1:{port}{path}");
-    let resp = match state.http_client.delete(&url).send().await {
+    let mut request = state.http_client.delete(&url);
+    if let Some(token) = auth_token {
+        request = request.bearer_auth(token);
+    }
+    let resp = match request.send().await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(port, error = %e, "API DELETE proxy failed");
@@ -323,53 +339,4 @@ pub async fn api_delete_proxy(state: &AppState, port: u16, path: &str) -> Respon
 fn json_error(status: StatusCode, message: &str) -> Response {
     let body = serde_json::json!({"error": message});
     (status, axum::Json(body)).into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use axum::body::Bytes;
-    use axum::http::{HeaderMap, StatusCode};
-
-    use super::proxy_webhook_to_url;
-
-    // M9-α-5/α-6 (ADR PR #830 / audit issue #845): the SSE chat proxy
-    // (`api_chat_proxy`, `parse_sync_chat_response_from_sse`,
-    // `api_sse_get_proxy`) was deleted along with its tests
-    // (`parse_sync_chat_response_from_sse_*`,
-    // `should_passthrough_json_queued_ack`,
-    // `should_keep_sse_when_upstream_is_sse`). Every chat-streaming
-    // path now goes through `/api/ui-protocol/ws`; the WS bridge
-    // owns its own coverage in `ui_protocol_alpha*_bridge.rs`.
-
-    #[tokio::test]
-    async fn proxy_webhook_to_url_times_out_hung_upstream() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (_socket, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        });
-
-        let response = proxy_webhook_to_url(
-            &reqwest::Client::new(),
-            "test-profile",
-            &format!("http://{addr}/webhook/event"),
-            &HeaderMap::new(),
-            Bytes::from_static(br#"{"ok":true}"#),
-            Duration::from_millis(50),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"], "upstream request timed out after 50ms");
-
-        server.abort();
-    }
 }

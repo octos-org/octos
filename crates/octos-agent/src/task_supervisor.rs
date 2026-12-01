@@ -21,6 +21,7 @@ use metrics::counter;
 use octos_core::TaskId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::time::Instant;
 
 use crate::harness_events::{HarnessEvent, HarnessEventPayload};
 use crate::progress::{ProgressEvent, ProgressReporter};
@@ -315,6 +316,9 @@ pub struct BackgroundTask {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_output: Option<String>,
+    /// Bounded stdout/stderr prefix captured by the supervised shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_output_preview: Option<String>,
     /// True when the current `Failed` status came from an OBSERVER — such as
     /// older harness-event bridges classifying a mid-run error as fatal —
     /// rather than from the task's owner (the spawn join /
@@ -439,6 +443,8 @@ impl BackgroundTask {
 }
 
 /// Callback invoked when a task's status changes.
+type OnInheritedCallback = Arc<dyn Fn(&Arc<TaskSupervisor>) + Send + Sync>;
+
 type OnChangeCallback = Arc<dyn Fn(&BackgroundTask) + Send + Sync>;
 
 /// #2055 — callback invoked once per SUCCESSFUL registration, with the
@@ -807,9 +813,9 @@ struct PersistedTaskRecord {
     task: BackgroundTask,
 }
 
-// Wall-clock order remains authoritative across supervisors. On an exact
-// tie, accept only lifecycle progress supported by the live transition rules.
-fn task_snapshot_advances(candidate: &BackgroundTask, existing: &BackgroundTask) -> bool {
+/// Compare snapshots from supervisors that can concurrently append to one task ledger.
+/// On a timestamp tie, accept only lifecycle progress supported by the live transition rules.
+pub fn task_snapshot_advances(candidate: &BackgroundTask, existing: &BackgroundTask) -> bool {
     match candidate.updated_at.cmp(&existing.updated_at) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
@@ -1044,6 +1050,7 @@ pub struct TaskSupervisor {
     on_change: Arc<Mutex<Option<OnChangeCallback>>>,
     /// Named observers supplement (and never replace) the primary callback.
     on_change_listeners: Arc<Mutex<HashMap<String, OnChangeCallback>>>,
+    on_inherited: Arc<Mutex<Option<OnInheritedCallback>>>,
     on_failure: Arc<Mutex<Option<OnFailureCallback>>>,
     /// Gap-1 unification: single terminal-transition sink. Fired from
     /// every terminal path alongside the legacy `on_change` / `on_failure`
@@ -1120,6 +1127,11 @@ pub struct TaskSupervisor {
     /// [`TaskSupervisor::start_reaper`] idempotent (the supervisor is
     /// `Clone`, and every clone shares this flag).
     reaper_started: Arc<AtomicBool>,
+    /// Monotonic liveness timestamps, deliberately separate from the persisted
+    /// displayed `BackgroundTask::updated_at` wall clock. A UTC correction can
+    /// therefore never make healthy work look stale or grant a dead worker
+    /// immunity. Entries are removed when a task reaches a terminal state.
+    heartbeats: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 /// Default heartbeat-reaper sweep interval. One minute is far below any
@@ -1403,6 +1415,7 @@ impl TaskSupervisor {
             poisoned_parents: Arc::new(Mutex::new(HashSet::new())),
             on_change: Arc::new(Mutex::new(None)),
             on_change_listeners: Arc::new(Mutex::new(HashMap::new())),
+            on_inherited: Arc::new(Mutex::new(None)),
             on_failure: Arc::new(Mutex::new(None)),
             on_terminal: Arc::new(Mutex::new(None)),
             on_register: Arc::new(Mutex::new(None)),
@@ -1417,6 +1430,7 @@ impl TaskSupervisor {
             reap_interval: Arc::new(Mutex::new(DEFAULT_REAP_INTERVAL)),
             stuck_timeout: Arc::new(Mutex::new(DEFAULT_STUCK_TIMEOUT)),
             reaper_started: Arc::new(AtomicBool::new(false)),
+            heartbeats: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1495,6 +1509,19 @@ impl TaskSupervisor {
     /// every request over the shared session supervisor, and each such call
     /// used to rewrite the whole ledger (#1906). A repeat returns the live
     /// task total, exactly what a full run would report.
+    ///
+    /// Two callers racing the FIRST same-path enable both pass the guard above
+    /// before either installs the path (filesystem replay happens in between),
+    /// so `on_restore` is **at-least-once**, not exactly-once. The goal task-row
+    /// reconcile consumer is safe under that delivery: its SQL candidate set is
+    /// `authority < 1`, and each settle is admitted only by a strictly-greater
+    /// authority rank. A later pass sees the candidate set emptied by the
+    /// first; an overlapping redelivery that already snapshotted the row may
+    /// still attempt the ranked UPDATE, but it changes no state twice.
+    /// Separately, `set_on_restore`'s deferred delivery takes the pending flag
+    /// with `std::mem::replace` while holding the same observer-slot mutex as
+    /// installation, so that path remains exactly-once under concurrent
+    /// installers.
     ///
     /// At the end of replay, sweeps the in-memory map for any task whose
     /// `runtime_state` is non-terminal (anything other than `Completed`,
@@ -1788,16 +1815,6 @@ impl TaskSupervisor {
         }
     }
 
-    /// Install a missed-restore hook for tests. See
-    /// [`Self::run_restore_notify_hook`].
-    #[cfg(test)]
-    pub(crate) fn set_restore_notify_hook_for_test(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *self
-            .restore_notify_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
-    }
-
     /// #2353 — liveness probe for the SHARED `on_restore` slot, so a test can
     /// assert the supervisor's inner state is actually reclaimed once every
     /// external owner drops (i.e. no observer callback is pinning it through
@@ -1979,6 +1996,30 @@ impl TaskSupervisor {
             for (key, callback) in parent_listeners {
                 guard.insert(key, callback);
             }
+        }
+    }
+
+    /// Observe each private child supervisor before it can register work.
+    /// The callback must not retain a strong reference to the supervisor.
+    pub fn set_on_inherited(
+        &self,
+        callback: impl Fn(&Arc<TaskSupervisor>) + Send + Sync + 'static,
+    ) {
+        *self.on_inherited.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(callback));
+    }
+
+    /// Inherit runtime observers and bind cancellation to this child's own
+    /// task table. Unlike ordinary change observers, this callback must be
+    /// rebound at every level, rather than copied with its parent's receiver.
+    pub fn inherit_child_observers(self: &Arc<Self>, parent: &TaskSupervisor) {
+        self.inherit_registration_observers(parent);
+        let callback = parent
+            .on_inherited
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            callback(self);
         }
     }
 
@@ -2744,6 +2785,7 @@ impl TaskSupervisor {
             output_files: Vec::new(),
             error: None,
             final_output: None,
+            shell_output_preview: None,
             failed_by_observer: false,
             session_key: session_key.map(|s| s.to_string()),
             tool_input,
@@ -2820,6 +2862,7 @@ impl TaskSupervisor {
         }
         tasks.insert(id.clone(), task);
         drop(tasks);
+        self.heartbeat(&id);
         if !require_persistence {
             self.persist_snapshot_by_id(&id);
         }
@@ -3163,6 +3206,22 @@ impl TaskSupervisor {
             // tool_call_id.
             self.drain_pending_failure_for_task(&task.id);
         }
+    }
+
+    pub(crate) fn record_shell_output_preview(&self, task_id: &str, bytes: &[u8]) {
+        let snapshot = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(task) = tasks.get_mut(task_id) else {
+                return;
+            };
+            if task.status.is_terminal() {
+                return;
+            }
+            task.shell_output_preview = Some(String::from_utf8_lossy(bytes).into_owned());
+            task.updated_at = Utc::now();
+            task.clone()
+        };
+        self.persist_snapshot(&snapshot);
     }
 
     /// Record the worker's full final output text on the task, capped at
@@ -4003,6 +4062,9 @@ impl TaskSupervisor {
     /// outside their mutexes before invocation so observers may safely update
     /// their own registration.
     fn notify_change(&self, task: &BackgroundTask) {
+        // Every existing progress transition funnels through this callback;
+        // refresh monotonic liveness before observers can re-enter the store.
+        self.heartbeat(&task.id);
         let primary = self
             .on_change
             .lock()
@@ -4169,6 +4231,37 @@ impl TaskSupervisor {
         *self.stuck_timeout.lock().unwrap_or_else(|e| e.into_inner()) = timeout;
     }
 
+    /// Refresh a live task's monotonic heartbeat without rewriting the
+    /// persisted/displayed UTC timestamp or emitting a change notification.
+    /// This is the dedicated high-frequency path for child transcript events
+    /// and eventless long-running workers. Unknown and terminal tasks cannot
+    /// acquire or retain liveness through this API.
+    pub fn heartbeat(&self, task_id: &str) {
+        // Keep the task and heartbeat locks in one order so a terminal
+        // transition cannot slip between the active check and map update.
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let active = tasks
+            .get(task_id)
+            .is_some_and(|task| task.status.is_active());
+        let mut heartbeats = self.heartbeats.lock().unwrap_or_else(|e| e.into_inner());
+        if active {
+            heartbeats.insert(task_id.to_string(), Instant::now());
+        } else {
+            heartbeats.remove(task_id);
+        }
+    }
+
+    /// Cadence for the spawn-child heartbeat guard. It is always comfortably
+    /// below the configured silence window and capped at one minute for the
+    /// production 30-minute default. Deriving the test-scale interval from the
+    /// same timeout lets paused-clock tests prove progress without real sleeps.
+    pub(crate) fn spawn_heartbeat_interval(&self) -> Duration {
+        let timeout = *self.stuck_timeout.lock().unwrap_or_else(|e| e.into_inner());
+        (timeout / 3)
+            .min(Duration::from_secs(60))
+            .max(Duration::from_millis(1))
+    }
+
     /// Start the heartbeat-based in-flight orphan reaper (issue #1920).
     ///
     /// The startup sweep in [`Self::enable_persistence`] only covers
@@ -4190,14 +4283,13 @@ impl TaskSupervisor {
     ///    [`TaskTerminalGuard`]'s `Drop` already handles, so reaping it
     ///    here would double-fire failure callbacks; and
     /// 2. has produced NO progress signal for longer than
-    ///    [`Self::stuck_timeout`], measured via `updated_at`.
+    ///    [`Self::stuck_timeout`], measured via the monotonic heartbeat map.
     ///
-    /// `updated_at` is the heartbeat: it is stamped by every progress
-    /// path a healthy worker drives — `mark_running` (worker start),
-    /// `mark_runtime_state` (harness/runtime progress events), the
-    /// projection-field updater, `mark_completed` / `mark_failed` /
-    /// `cancel` (terminal transitions), `record_final_output`, and
-    /// `mark_child_session_outcome`. A long-but-progressing task (e.g. a
+    /// The map is stamped by [`Self::heartbeat`] at registration, by every
+    /// existing progress transition through `notify_change`, and by the spawn
+    /// child's transcript/eventless-worker heartbeat guard. UTC `updated_at`
+    /// remains a persisted/display timestamp only, so wall-clock corrections
+    /// cannot affect reaping. A long-but-progressing task (e.g. a
     /// `deep_research` pipeline streaming phase events) therefore keeps
     /// its heartbeat fresh and is NEVER reaped; only genuinely silent
     /// workers are. The default 30-min timeout additionally matches the
@@ -4245,7 +4337,7 @@ impl TaskSupervisor {
                     .stuck_timeout
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                strong.reap_stuck_tasks(Utc::now(), timeout);
+                strong.reap_stuck_tasks(Instant::now(), timeout);
             }
         });
     }
@@ -4257,35 +4349,37 @@ impl TaskSupervisor {
     ///
     /// Returns the ids of reaped tasks. See [`Self::start_reaper`] for
     /// the full reaping contract.
-    pub fn reap_stuck_tasks(&self, now: DateTime<Utc>, stuck_timeout: Duration) -> Vec<String> {
-        let candidates: Vec<String> = {
+    pub fn reap_stuck_tasks(&self, now: Instant, stuck_timeout: Duration) -> Vec<String> {
+        let active_live: Vec<String> = {
             let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks
                 .values()
                 .filter(|task| {
-                    // Terminal rows are already resolved — never touch.
-                    if !task.status.is_active() {
-                        return false;
-                    }
-                    // A NON-live active task is the dropped-worker case:
-                    // its TaskTerminalGuard::drop fires mark_failed
-                    // ("worker dropped before reaching terminal state")
-                    // on every exit path, so reaping here would
-                    // double-fire failure callbacks / ledger entries.
-                    // The startup sweep owns cross-process orphans.
-                    if !is_task_live(&task.id) {
-                        return false;
-                    }
-                    // The heartbeat gate: `now - updated_at > timeout`.
-                    // `signed_duration_since` (not `signed_duration_from`)
-                    // handles a clock-skewed FUTURE updated_at by yielding
-                    // a negative age, which never exceeds the timeout.
-                    now.signed_duration_since(task.updated_at)
-                        .to_std()
-                        .map(|age| age > stuck_timeout)
-                        .unwrap_or(false)
+                    // Terminal rows are already resolved — never touch. A
+                    // non-live active task belongs to TaskTerminalGuard::drop,
+                    // not this liveness reaper.
+                    task.status.is_active() && is_task_live(&task.id)
                 })
                 .map(|task| task.id.clone())
+                .collect()
+        };
+        let candidates: Vec<String> = {
+            let mut heartbeats = self.heartbeats.lock().unwrap_or_else(|e| e.into_inner());
+            active_live
+                .into_iter()
+                .filter_map(|id| {
+                    let Some(last) = heartbeats.get(&id).copied() else {
+                        // A restored supervisor has no monotonic history for
+                        // this row. Seed a first-seen grace period instead of
+                        // killing a worker that is live in this process. If it
+                        // never heartbeats, the next timed-out sweep still reaps.
+                        heartbeats.insert(id.clone(), now);
+                        return None;
+                    };
+                    now.checked_duration_since(last)
+                        .filter(|age| *age > stuck_timeout)
+                        .map(|_| id)
+                })
                 .collect()
         };
 

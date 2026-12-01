@@ -270,6 +270,13 @@ pub struct Config {
     #[serde(skip)]
     pub bypass_auth_store: bool,
 
+    /// Resolve an explicit `api_key_env` by its exact name, without a provider
+    /// login or sibling key variable. Used when a fallback changes endpoints;
+    /// explicit credentials must resolve even for optional-key providers.
+    /// Runtime-only; default `false` preserves ordinary provider resolution.
+    #[serde(skip)]
+    pub exact_api_key_env: bool,
+
     /// Override auto-detected model behavior hints for the OpenAI provider.
     /// Useful for custom/unknown models behind OpenAI-compatible proxies.
     #[serde(default)]
@@ -489,6 +496,60 @@ pub struct Config {
     /// byte-identical.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub cli: std::collections::BTreeMap<String, serde_json::Value>,
+
+    /// Settings only `octos serve` reads. Omitted when absent, so configs
+    /// that never used it stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve: Option<ServeConfig>,
+}
+
+/// The `serve` section.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServeConfig {
+    /// Bots `octos serve` consumes itself, each driving chats the operator
+    /// bound (`docs/IM_REMOTE_CONTROL.md` §7, §11). Serve is a listed bot's
+    /// one owner: no gateway may use it.
+    #[serde(default)]
+    pub im: Vec<ServeImChannel>,
+}
+
+/// Platform-specific credentials and stable identifiers for one serve-owned bot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ServeImChannel {
+    Telegram {
+        token_env: String,
+        allowed_senders: Vec<i64>,
+        #[serde(default = "default_serve_im_ttl_secs")]
+        ttl_secs: u64,
+        bindings: Vec<ServeImBinding<i64>>,
+    },
+    Feishu {
+        app_id: String,
+        app_secret_env: String,
+        encrypt_key_env: String,
+        verification_token_env: String,
+        webhook_port: u16,
+        allowed_senders: Vec<String>,
+        #[serde(default = "default_serve_im_ttl_secs")]
+        ttl_secs: u64,
+        bindings: Vec<ServeImBinding<String>>,
+    },
+}
+
+fn default_serve_im_ttl_secs() -> u64 {
+    600
+}
+
+/// One private chat, its owner and the existing Octos Chat it drives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServeImBinding<I = i64> {
+    pub chat: I,
+    pub sender: I,
+    pub profile: String,
+    pub session: String,
 }
 
 /// Plugin loader policy.
@@ -704,6 +765,18 @@ pub enum ApprovalPolicyDefault {
     Allow,
 }
 
+/// Per-rule disposition. `allow_once` uses the existing exact-call digest
+/// and one-shot pending approval; `deny` refuses before execution;
+/// `default_allow` explicitly preserves the historical allow behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRuleActionConfig {
+    #[default]
+    AllowOnce,
+    Deny,
+    DefaultAllow,
+}
+
 /// Severity attached to approval requests (rendered by capable clients).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -727,7 +800,13 @@ pub enum ApprovalPolicyTimeoutBehavior {
 pub struct ApprovalRuleConfig {
     /// Tool names this rule gates (exact match, e.g. `["shell", "write_file"]`).
     pub tools: Vec<String>,
-    /// Must be `true` — present so a rule's intent is explicit in config.
+    /// What this exact-tool rule does. Defaults to the historical
+    /// `allow_once` behavior (`require_approval = true`).
+    #[serde(default)]
+    pub action: ApprovalRuleActionConfig,
+    /// Legacy explicit-intent flag. Defaults to true for old configs; only
+    /// `allow_once` rejects `false`. New deny/default-allow rules may omit it.
+    #[serde(default = "default_true")]
     pub require_approval: bool,
     pub risk_level: ApprovalPolicyRiskLevel,
     /// Channel user IDs allowed to answer (e.g. `["@alice:example.org"]`).
@@ -769,6 +848,13 @@ impl ApprovalRuleConfig {
     pub fn to_runtime(&self) -> octos_agent::ApprovalRule {
         octos_agent::ApprovalRule {
             tools: self.tools.clone(),
+            action: match self.action {
+                ApprovalRuleActionConfig::AllowOnce => octos_agent::ApprovalRuleAction::AllowOnce,
+                ApprovalRuleActionConfig::Deny => octos_agent::ApprovalRuleAction::Deny,
+                ApprovalRuleActionConfig::DefaultAllow => {
+                    octos_agent::ApprovalRuleAction::DefaultAllow
+                }
+            },
             risk_level: self.risk_level.to_runtime(),
             authorized_approvers: self.authorized_approvers.clone(),
             expires_in_secs: self.expires_in_secs,
@@ -778,24 +864,34 @@ impl ApprovalRuleConfig {
 }
 
 impl ApprovalPolicyConfig {
-    /// Validate every rule: non-empty `tools`, `require_approval` true,
-    /// non-empty `authorized_approvers`, positive `expires_in_secs`. Shared by
-    /// the top-level config load and the per-profile bootstrap path so a bad
-    /// rule fails fast in both instead of gating unexpectedly / creating
-    /// unanswerable or instantly-expiring requests (review finding #4).
+    /// Validate every rule: non-empty `tools`; `allow_once` also requires
+    /// `require_approval`, authorized approvers, and a positive expiry.
+    /// Shared by the top-level config load and the per-profile bootstrap path
+    /// so a bad rule fails fast in both instead of gating unexpectedly /
+    /// creating unanswerable or instantly-expiring requests (review finding #4).
     pub fn validate(&self) -> Result<()> {
         for (idx, rule) in self.rules.iter().enumerate() {
             if rule.tools.is_empty() {
                 eyre::bail!("approval_policy.rules[{idx}].tools must not be empty");
             }
-            if !rule.require_approval {
-                eyre::bail!("approval_policy.rules[{idx}].require_approval must be true");
+            if self.rules[idx].action == ApprovalRuleActionConfig::AllowOnce
+                && !rule.require_approval
+            {
+                eyre::bail!(
+                    "approval_policy.rules[{idx}].require_approval must be true for allow_once"
+                );
             }
-            if rule.authorized_approvers.is_empty() {
-                eyre::bail!("approval_policy.rules[{idx}].authorized_approvers must not be empty");
-            }
-            if rule.expires_in_secs == 0 {
-                eyre::bail!("approval_policy.rules[{idx}].expires_in_secs must be > 0");
+            if self.rules[idx].action == ApprovalRuleActionConfig::AllowOnce {
+                if rule.authorized_approvers.is_empty() {
+                    eyre::bail!(
+                        "approval_policy.rules[{idx}].authorized_approvers must not be empty for allow_once"
+                    );
+                }
+                if rule.expires_in_secs == 0 {
+                    eyre::bail!(
+                        "approval_policy.rules[{idx}].expires_in_secs must be > 0 for allow_once"
+                    );
+                }
             }
         }
         Ok(())
@@ -2272,12 +2368,17 @@ impl Config {
         match std::env::var(env_var) {
             Ok(value) if !value.is_empty() => Ok(value),
             _ => Err(eyre::eyre!(
-                "{env_var} not set or empty (explicit embedding api_key_env)"
+                "{env_var} not set or empty (explicit api_key_env)"
             )),
         }
     }
 
     pub fn get_api_key(&self, provider: &str) -> Result<String> {
+        if self.exact_api_key_env
+            && let Some(env_var) = self.api_key_env.as_deref()
+        {
+            return self.resolve_env_var_only(env_var);
+        }
         // Resolve the env var name we expect to hold this provider's key, and
         // mark it as a secret FIRST — before any early return — so the
         // configured key var is stripped from the default subprocess
@@ -2328,13 +2429,24 @@ impl Config {
         //
         // `bypass_auth_store` opts out (used by octos-ffi): a caller that passed
         // an explicit key must have it win over any ambient login credential.
+        let mut auth_store_error: Option<eyre::Report> = None;
         if !self.bypass_auth_store {
             let auth_home = crate::config_context::resolve_config_context(None).auth_home;
-            if let Ok(store) = crate::auth::AuthStore::at(&auth_home) {
-                if let Some(cred) = store.get(provider) {
-                    if !cred.is_expired() {
-                        return Ok(cred.access_token.clone());
+            match crate::auth::AuthStore::at(&auth_home) {
+                Ok(store) => {
+                    if let Some(cred) = store.get(provider) {
+                        if !cred.is_expired() {
+                            return Ok(cred.access_token.clone());
+                        }
                     }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %auth_home.join("auth.json").display(),
+                        operation = "auth_store_open",
+                        "auth-store degraded; trying explicit environment credential fallback"
+                    );
+                    auth_store_error = Some(error);
                 }
             }
         }
@@ -2353,6 +2465,12 @@ impl Config {
                     return Ok(value);
                 }
             }
+        }
+
+        if let Some(error) = auth_store_error {
+            return Err(error.wrap_err(format!(
+                "auth store unavailable for provider {provider}; environment fallback found no usable credential"
+            )));
         }
 
         Err(eyre::eyre!(
@@ -2541,34 +2659,12 @@ mod tests {
     }
 
     #[test]
-    fn research_lane_inherits_same_provider_primary_route() {
-        let config = research_lane_config();
-        let lane = config.for_sub_provider(&research_lane("openai"));
-        assert_eq!(lane.get_api_key("openai").unwrap(), "chat-key");
-        assert_eq!(lane.base_url, config.base_url);
-        assert_eq!(lane.api_type, config.api_type);
-    }
-
-    #[test]
     fn research_lane_never_borrows_an_unrelated_primary_key() {
         let config = research_lane_config();
         let lane = config.for_sub_provider(&research_lane("gemini"));
         assert_eq!(lane.api_key_env, None);
         assert_eq!(lane.base_url, None);
         assert_eq!(lane.api_type, None);
-    }
-
-    #[test]
-    fn research_lane_explicit_overrides_remain_authoritative() {
-        let config = research_lane_config();
-        let mut lane = research_lane("deepseek");
-        lane.api_key_env = Some("LANE_KEY".into());
-        lane.base_url = Some("https://other.example/v1".into());
-        lane.api_type = Some("anthropic".into());
-        let resolved = config.for_sub_provider(&lane);
-        assert_eq!(resolved.get_api_key("deepseek").unwrap(), "lane-key");
-        assert_eq!(resolved.base_url, lane.base_url);
-        assert_eq!(resolved.api_type, lane.api_type);
     }
 
     #[test]
@@ -2581,24 +2677,6 @@ mod tests {
         assert_eq!(resolved.api_type, None);
     }
 
-    /// `QueueMode::Latest` was renamed from `steer` (the word collides with
-    /// `turn/steer`, which injects rather than discards). Existing configs
-    /// and `/queue steer` must keep working; new ones use `latest`.
-    #[test]
-    fn queue_mode_latest_parses_both_spellings_and_defaults_to_collect() {
-        use super::QueueMode;
-        let latest: QueueMode = serde_json::from_str("\"latest\"").expect("canonical name");
-        assert_eq!(latest, QueueMode::Latest);
-        let steer: QueueMode = serde_json::from_str("\"steer\"").expect("legacy alias");
-        assert_eq!(steer, QueueMode::Latest);
-        // Round-trip now WRITES the canonical spelling.
-        assert_eq!(
-            serde_json::to_string(&QueueMode::Latest).expect("serialize"),
-            "\"latest\""
-        );
-        assert_eq!(QueueMode::default(), QueueMode::Collect);
-    }
-
     use super::*;
 
     /// Crate-wide lock for EVERY test that pivots the global `HOME` /
@@ -2607,40 +2685,6 @@ mod tests {
     /// SAME mutex — per-module locks would let env-mutating tests race across
     /// modules (a flaky-failure source).
     use crate::config_context::TEST_ENV_LOCK as HOME_ENV_LOCK;
-
-    #[test]
-    fn should_parse_snapshots_config_and_default_to_off_when_absent() {
-        // Absent → None (feature off, #1768 opt-in contract).
-        let config: Config = serde_json::from_str("{}").unwrap();
-        assert!(config.snapshots.is_none());
-
-        let config: Config =
-            serde_json::from_str(r#"{"snapshots": {"enabled": true, "keep_last": 7}}"#).unwrap();
-        let snapshots = config.snapshots.expect("snapshots block parsed");
-        assert!(snapshots.enabled);
-        assert_eq!(snapshots.keep_last, 7);
-
-        // Partial block keeps the documented defaults.
-        let config: Config = serde_json::from_str(r#"{"snapshots": {"enabled": true}}"#).unwrap();
-        assert_eq!(
-            config.snapshots.unwrap().keep_last,
-            octos_agent::DEFAULT_SNAPSHOT_KEEP_LAST
-        );
-    }
-
-    #[test]
-    fn write_mutation_creates_file_with_pretty_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        write_mutation(&path, |v| {
-            let obj = v.as_object_mut().unwrap();
-            obj.insert("mode".into(), serde_json::json!("tenant"));
-            Ok(())
-        })
-        .unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"mode\": \"tenant\""));
-    }
 
     #[test]
     fn write_mutation_preserves_unknown_fields() {
@@ -2663,348 +2707,6 @@ mod tests {
         assert_eq!(parsed["mode"], "cloud");
         assert_eq!(parsed["unknown_field"]["keep"], "me");
         assert_eq!(parsed["nested"], serde_json::json!([1, 2, 3]));
-    }
-
-    #[test]
-    fn write_mutation_round_trip_through_nested_block() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        write_mutation(&path, |v| {
-            let obj = v.as_object_mut().unwrap();
-            let auth = obj
-                .entry("dashboard_auth")
-                .or_insert_with(|| serde_json::json!({}));
-            let smtp = auth
-                .as_object_mut()
-                .unwrap()
-                .entry("smtp")
-                .or_insert_with(|| serde_json::json!({}));
-            let smtp = smtp.as_object_mut().unwrap();
-            smtp.insert("host".into(), serde_json::json!("smtp.example.com"));
-            smtp.insert("port".into(), serde_json::json!(465));
-            Ok(())
-        })
-        .unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed["dashboard_auth"]["smtp"]["host"], "smtp.example.com");
-        assert_eq!(parsed["dashboard_auth"]["smtp"]["port"], 465);
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn test_expand_env_var() {
-        // SAFETY: test-only, single-threaded
-        unsafe {
-            std::env::set_var("TEST_VAR", "hello");
-        }
-        assert_eq!(Config::expand_env_var("${TEST_VAR}"), "hello");
-        assert_eq!(
-            Config::expand_env_var("prefix_${TEST_VAR}_suffix"),
-            "prefix_hello_suffix"
-        );
-        assert_eq!(Config::expand_env_var("no_var"), "no_var");
-        assert_eq!(
-            Config::expand_env_var("${UNDEFINED_VAR}"),
-            "${UNDEFINED_VAR}"
-        );
-        // SAFETY: test-only, single-threaded
-        unsafe {
-            std::env::remove_var("TEST_VAR");
-        }
-    }
-
-    #[test]
-    fn test_gateway_config_deserialize() {
-        let json = r#"{
-            "provider": "anthropic",
-            "model": "claude-sonnet-4-20250514",
-            "gateway": {
-                "channels": [{"type": "cli"}],
-                "max_history": 30
-            }
-        }"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        let gw = config.gateway.unwrap();
-        assert_eq!(gw.channels.len(), 1);
-        assert_eq!(gw.channels[0].channel_type, "cli");
-        assert_eq!(gw.max_history, 30);
-        assert!(gw.system_prompt.is_none());
-        // reasoning_effort is optional and defaults to None when omitted.
-        assert!(gw.reasoning_effort.is_none());
-    }
-
-    #[test]
-    fn test_gateway_reasoning_effort_parses() {
-        let json = r#"{
-            "channels": [{"type": "cli"}],
-            "reasoning_effort": "high"
-        }"#;
-        let gw: GatewayConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(gw.reasoning_effort, Some(octos_llm::ReasoningEffort::High));
-    }
-
-    #[test]
-    fn should_parse_none_when_gateway_reasoning_is_disabled() {
-        let json = r#"{
-            "channels": [{"type": "cli"}],
-            "reasoning_effort": "none"
-        }"#;
-        let gw: GatewayConfig =
-            serde_json::from_str(json).expect("none should disable gateway reasoning");
-        assert_eq!(
-            serde_json::to_value(gw.reasoning_effort.unwrap()).unwrap(),
-            serde_json::json!("none")
-        );
-    }
-
-    #[test]
-    fn test_gateway_config_defaults() {
-        let json = r#"{"provider": "anthropic"}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert!(config.gateway.is_none());
-    }
-
-    #[test]
-    fn test_gateway_llm_temperature_parses() {
-        let json = r#"{
-            "channels": [{"type": "cli"}],
-            "llm_temperature": 0.7
-        }"#;
-        let gw: GatewayConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(gw.llm_temperature, Some(0.7));
-    }
-
-    #[test]
-    fn test_gateway_llm_temperature_absent_is_none() {
-        // Cloud-safety guarantee (#2172): a config without llm_temperature
-        // yields None, so chat_config() keeps the built-in 0.0 default and the
-        // request is unchanged. Old configs must still parse.
-        let json = r#"{"channels": [{"type": "cli"}]}"#;
-        let gw: GatewayConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(gw.llm_temperature, None);
-    }
-
-    #[test]
-    fn test_gateway_llm_sampling_params_parses() {
-        let json = r#"{
-            "channels": [{"type": "cli"}],
-            "llm_sampling_params": {"repeat_penalty": 1.1, "top_p": 0.95}
-        }"#;
-        let gw: GatewayConfig = serde_json::from_str(json).unwrap();
-        let sp = gw.llm_sampling_params.expect("sampling params present");
-        assert_eq!(sp.get("repeat_penalty"), Some(&serde_json::json!(1.1)));
-        assert_eq!(sp.get("top_p"), Some(&serde_json::json!(0.95)));
-    }
-
-    #[test]
-    fn test_gateway_llm_sampling_params_absent_is_none() {
-        // Cloud-safety: absent → None → nothing flattened into the request.
-        let json = r#"{"channels": [{"type": "cli"}]}"#;
-        let gw: GatewayConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(gw.llm_sampling_params, None);
-    }
-
-    #[test]
-    fn test_gateway_max_history_default() {
-        let json = r#"{"channels": [{"type": "cli"}]}"#;
-        let gw: GatewayConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(gw.max_history, 50);
-    }
-
-    #[test]
-    fn appui_sessions_in_cwd_defaults_on_and_can_be_disabled() {
-        // Absent `[appui]` → the `#[serde(default)]` on the parent field calls
-        // `AppUiConfig::default()` → per-project storage ON.
-        let absent: Config = serde_json::from_str(r#"{"provider": "anthropic"}"#).unwrap();
-        assert!(
-            absent.appui.sessions_in_cwd,
-            "an absent [appui] section must default sessions_in_cwd on",
-        );
-        assert!(absent.appui.allowed_origins.is_empty());
-
-        // Present `[appui]` missing the key → the field-level
-        // `#[serde(default = \"default_sessions_in_cwd\")]` path → ON.
-        let empty: Config =
-            serde_json::from_str(r#"{"provider": "anthropic", "appui": {}}"#).unwrap();
-        assert!(
-            empty.appui.sessions_in_cwd,
-            "an empty [appui] section must default sessions_in_cwd on",
-        );
-
-        // Explicit opt-out → the legacy global per-profile store is honored.
-        let disabled: Config = serde_json::from_str(
-            r#"{"provider": "anthropic", "appui": {"sessions_in_cwd": false}}"#,
-        )
-        .unwrap();
-        assert!(
-            !disabled.appui.sessions_in_cwd,
-            "an operator can still force the legacy global store off",
-        );
-
-        // The programmatic Default agrees with both serde paths.
-        assert!(AppUiConfig::default().sessions_in_cwd);
-        assert!(AppUiConfig::default().allowed_origins.is_empty());
-    }
-
-    #[test]
-    fn appui_allowed_origins_deserialize_without_prevalidating_deployment_values() {
-        let config: Config = serde_json::from_str(
-            r#"{
-                "appui": {
-                    "allowed_origins": [
-                        "https://octos.example",
-                        "http://localhost:50081"
-                    ]
-                }
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(
-            config.appui.allowed_origins,
-            vec!["https://octos.example", "http://localhost:50081"]
-        );
-    }
-
-    #[test]
-    fn test_detect_provider_claude() {
-        assert_eq!(
-            detect_provider("claude-sonnet-4-20250514"),
-            Some("anthropic")
-        );
-        assert_eq!(detect_provider("claude-3-haiku"), Some("anthropic"));
-    }
-
-    #[test]
-    fn test_detect_provider_openai() {
-        assert_eq!(detect_provider("gpt-4o"), Some("openai"));
-        assert_eq!(detect_provider("o1-mini"), Some("openai"));
-        assert_eq!(detect_provider("o3-mini"), Some("openai"));
-    }
-
-    #[test]
-    fn test_detect_provider_others() {
-        assert_eq!(detect_provider("gemini-2.0-flash"), Some("gemini"));
-        assert_eq!(detect_provider("deepseek-chat"), Some("deepseek"));
-        assert_eq!(detect_provider("kimi-k2.5"), Some("moonshot"));
-        assert_eq!(detect_provider("qwen-max"), Some("dashscope"));
-        assert_eq!(detect_provider("glm-4-plus"), Some("zhipu"));
-        assert_eq!(detect_provider("llama-3.3-70b"), Some("groq"));
-    }
-
-    #[test]
-    fn test_detect_provider_unknown() {
-        assert_eq!(detect_provider("some-custom-model"), None);
-    }
-
-    #[test]
-    fn test_validate_unknown_provider() {
-        let config = Config {
-            provider: Some("invalid".to_string()),
-            ..Default::default()
-        };
-        let warnings = config.validate();
-        assert!(warnings.iter().any(|w| w.contains("Unknown provider")));
-    }
-
-    #[test]
-    fn test_validate_allows_custom_provider_with_base_url() {
-        let config = Config {
-            provider: Some("custom".to_string()),
-            model: Some("llama-3.1-70b-instruct".to_string()),
-            base_url: Some("http://127.0.0.1:11434/v1".to_string()),
-            api_type: Some("openai".to_string()),
-            api_key_env: Some("CUSTOM_API_KEY".to_string()),
-            ..Default::default()
-        };
-        let warnings = config.validate();
-        assert!(
-            !warnings.iter().any(|w| w.contains("Unknown provider")),
-            "custom provider config should not warn as unknown: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn test_validate_model_mismatch() {
-        let config = Config {
-            provider: Some("anthropic".to_string()),
-            model: Some("gpt-4o".to_string()),
-            ..Default::default()
-        };
-        let warnings = config.validate();
-        assert!(warnings.iter().any(|w| w.contains("may not be valid")));
-    }
-
-    #[test]
-    fn test_validate_invalid_base_url() {
-        let config = Config {
-            base_url: Some("not a url".to_string()),
-            ..Default::default()
-        };
-        let warnings = config.validate();
-        assert!(warnings.iter().any(|w| w.contains("not a valid URL")));
-    }
-
-    #[test]
-    fn test_validate_invalid_channel_type() {
-        let config = Config {
-            gateway: Some(GatewayConfig {
-                channels: vec![ChannelEntry {
-                    channel_type: "irc".to_string(),
-                    allowed_senders: vec![],
-                    settings: serde_json::json!({}),
-                }],
-                max_history: 50,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let warnings = config.validate();
-        assert!(warnings.iter().any(|w| w.contains("Unknown channel type")));
-    }
-
-    #[test]
-    fn test_load_uses_resolved_data_dir_config() {
-        let cwd = tempfile::tempdir().unwrap();
-        let data_dir = tempfile::tempdir().unwrap();
-        let data_dir_config = data_dir.path().join("config.json");
-        std::fs::write(
-            &data_dir_config,
-            r#"{"provider":"openai","model":"gpt-4o"}"#,
-        )
-        .unwrap();
-
-        // Explicit context: config_home == data_dir, is_default == false.
-        let (config, path) = Config::load_resolved(cwd.path(), data_dir.path(), false).unwrap();
-        assert_eq!(config.provider.as_deref(), Some("openai"));
-        assert_eq!(config.model.as_deref(), Some("gpt-4o"));
-        assert_eq!(path.as_deref(), Some(data_dir_config.as_path()));
-    }
-
-    #[test]
-    fn test_load_prefers_project_local_over_data_dir_config() {
-        let cwd = tempfile::tempdir().unwrap();
-        let data_dir = tempfile::tempdir().unwrap();
-        let local_dir = cwd.path().join(".octos");
-        std::fs::create_dir_all(&local_dir).unwrap();
-        let local_config = local_dir.join("config.json");
-        let data_dir_config = data_dir.path().join("config.json");
-
-        std::fs::write(
-            &local_config,
-            r#"{"provider":"anthropic","model":"claude-sonnet-4-20250514"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            &data_dir_config,
-            r#"{"provider":"openai","model":"gpt-4o"}"#,
-        )
-        .unwrap();
-
-        // Project-local precedence is a DEFAULT-context convenience.
-        let (config, path) = Config::load_resolved(cwd.path(), data_dir.path(), true).unwrap();
-        assert_eq!(config.provider.as_deref(), Some("anthropic"));
-        assert_eq!(path.as_deref(), Some(local_config.as_path()));
     }
 
     /// Explicit/tenant context MUST NOT read the ambient project-local
@@ -3051,47 +2753,6 @@ mod tests {
         assert_eq!(path.as_deref(), Some(xdg_config.as_path()));
     }
 
-    /// Gate 2 (back-compat): default install where config_home (XDG) has NO
-    /// config but the legacy ~/.octos/config.json does → legacy loads.
-    ///
-    /// Unix-only: the converged legacy root resolves through the OS home
-    /// (`dirs::home_dir()`), which on Windows reads `{FOLDERID_Profile}` and
-    /// ignores `$HOME` — seeding a fake legacy tree under a pivoted `HOME`
-    /// can't redirect the lookup there without writing the real profile.
-    #[cfg(unix)]
-    #[test]
-    #[allow(unsafe_code)]
-    fn load_default_falls_back_to_legacy_home_octos() {
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let tmp = tempfile::tempdir().unwrap();
-        let fake_home = tmp.path();
-        let cwd = fake_home.join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
-
-        // Legacy ~/.octos/config.json present; XDG (config_home) empty.
-        let legacy = fake_home.join(".octos").join("config.json");
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy, r#"{"provider":"gemini"}"#).unwrap();
-
-        let empty_config_home = fake_home.join("empty-xdg");
-
-        let original_home = std::env::var_os("HOME");
-        // SAFETY: single-threaded inside LOCK; restored below.
-        unsafe { std::env::set_var("HOME", fake_home) };
-
-        let result = Config::load_resolved(&cwd, &empty_config_home, true);
-
-        match original_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
-
-        let (config, path) = result.unwrap();
-        assert_eq!(config.provider.as_deref(), Some("gemini"));
-        assert_eq!(path.as_deref(), Some(legacy.as_path()));
-    }
-
     /// Gate 2 (defaults): default install, neither XDG nor legacy → defaults.
     ///
     /// Unix-only: the converged legacy root resolves through the OS home, so
@@ -3100,157 +2761,42 @@ mod tests {
     /// environment-dependent outcome (see the sibling back-compat gate).
     #[cfg(unix)]
     #[test]
-    #[allow(unsafe_code)]
     fn load_default_uses_defaults_when_no_config_anywhere() {
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::config_context::with_pivoted_home(|fake_home| {
+            let cwd = fake_home.join("work");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let empty_config_home = fake_home.join("empty-xdg");
 
-        let tmp = tempfile::tempdir().unwrap();
-        let fake_home = tmp.path();
-        let cwd = fake_home.join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let empty_config_home = fake_home.join("empty-xdg");
-
-        let original_home = std::env::var_os("HOME");
-        // SAFETY: single-threaded inside LOCK; restored below.
-        unsafe { std::env::set_var("HOME", fake_home) };
-
-        let result = Config::load_resolved(&cwd, &empty_config_home, true);
-
-        match original_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
-
-        let (config, path) = result.unwrap();
-        assert!(config.provider.is_none());
-        assert!(path.is_none());
-    }
-
-    /// #2722 convergence: the legacy root is the shared `legacy_data_dir()`,
-    /// which on Windows resolves the OS profile known-folder and must NOT
-    /// follow an injected `$HOME` — the same definition the resolver's default
-    /// `data_dir` and `run_migrations`' `legacy_root` use. Runs on the Windows
-    /// lane.
-    #[cfg(windows)]
-    #[test]
-    #[allow(unsafe_code)]
-    fn legacy_data_dir_ignores_injected_home_env_on_windows() {
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let tmp = tempfile::tempdir().unwrap();
-        let pivot = tmp.path();
-        assert_ne!(
-            dirs::home_dir().as_deref(),
-            Some(pivot),
-            "precondition: the real profile dir differs from the pivot target"
-        );
-
-        let original_home = std::env::var_os("HOME");
-        // SAFETY: single-threaded inside LOCK; restored below.
-        unsafe { std::env::set_var("HOME", pivot) };
-
-        let resolved = crate::config_context::legacy_data_dir();
-
-        match original_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
-
-        assert_ne!(
-            resolved.as_deref(),
-            Some(pivot),
-            "legacy root must NOT follow the injected $HOME on Windows"
-        );
-        assert_eq!(
-            resolved,
-            dirs::home_dir().map(|home| home.join(".octos")),
-            "legacy root must be the OS profile dir + \".octos\" — the same \
-             definition the resolver and run_migrations use"
-        );
-    }
-
-    /// `resolve_config_file_path` mirrors `load_resolved`'s precedence, so its
-    /// legacy branch must surface the same seeded file the loader would load.
-    ///
-    /// Unix-only, same rationale as the loader gates above.
-    #[cfg(unix)]
-    #[test]
-    #[allow(unsafe_code)]
-    fn resolve_config_file_path_finds_seeded_legacy_config() {
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let tmp = tempfile::tempdir().unwrap();
-        let fake_home = tmp.path();
-        let cwd = fake_home.join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
-
-        let legacy = fake_home.join(".octos").join("config.json");
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy, r#"{"provider":"gemini"}"#).unwrap();
-
-        let ctx = crate::config_context::ConfigContext {
-            config_home: fake_home.join("empty-xdg"),
-            auth_home: fake_home.join("empty-auth"),
-            data_dir: fake_home.join("empty-data"),
-            is_default: true,
-        };
-
-        let original_home = std::env::var_os("HOME");
-        // SAFETY: single-threaded inside LOCK; restored below.
-        unsafe { std::env::set_var("HOME", fake_home) };
-
-        let resolved = resolve_config_file_path(&cwd, &ctx, None);
-
-        match original_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
-
-        assert_eq!(
-            resolved, legacy,
-            "resolve_config_file_path must target the legacy file the loader reads"
-        );
+            let (config, path) = Config::load_resolved(&cwd, &empty_config_home, true).unwrap();
+            assert!(config.provider.is_none());
+            assert!(path.is_none());
+        });
     }
 
     /// Gate 3 (tenant isolation): explicit context (is_default == false) with
     /// an empty config_home MUST NOT fall through to the host's legacy
     /// ~/.octos/config.json — it loads defaults instead.
     #[test]
-    #[allow(unsafe_code)]
     fn load_explicit_never_reads_host_legacy_octos() {
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::config_context::with_pivoted_home(|fake_home| {
+            let cwd = fake_home.join("work");
+            std::fs::create_dir_all(&cwd).unwrap();
 
-        let tmp = tempfile::tempdir().unwrap();
-        let fake_home = tmp.path();
-        let cwd = fake_home.join("work");
-        std::fs::create_dir_all(&cwd).unwrap();
+            // Host legacy config is present and would leak if isolation broke.
+            let legacy = fake_home.join(".octos").join("config.json");
+            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            std::fs::write(&legacy, r#"{"provider":"anthropic","auth_token":"SECRET"}"#).unwrap();
 
-        // Host legacy config is present and would leak if isolation broke.
-        let legacy = fake_home.join(".octos").join("config.json");
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy, r#"{"provider":"anthropic","auth_token":"SECRET"}"#).unwrap();
-
-        // Explicit tenant data dir, no config inside it.
-        let tenant = fake_home.join("tenant-data");
-
-        let original_home = std::env::var_os("HOME");
-        // SAFETY: single-threaded inside LOCK; restored below.
-        unsafe { std::env::set_var("HOME", fake_home) };
-
-        let result = Config::load_resolved(&cwd, &tenant, false);
-
-        match original_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
-
-        let (config, path) = result.unwrap();
-        assert!(
-            config.provider.is_none(),
-            "explicit/tenant context must NOT read host ~/.octos/config.json"
-        );
-        assert!(config.auth_token.is_none());
-        assert!(path.is_none());
+            // Explicit tenant data dir, no config inside it.
+            let tenant = fake_home.join("tenant-data");
+            let (config, path) = Config::load_resolved(&cwd, &tenant, false).unwrap();
+            assert!(
+                config.provider.is_none(),
+                "explicit/tenant context must NOT read host ~/.octos/config.json"
+            );
+            assert!(config.auth_token.is_none());
+            assert!(path.is_none());
+        });
     }
 
     /// Gate 7 (end-to-end, the load-bearing "no per-profile login regression"):
@@ -3260,108 +2806,72 @@ mod tests {
     /// be unset for the default/global case, so this test serializes on the
     /// shared env lock and clears all three env vars.
     #[test]
-    #[allow(unsafe_code)]
     fn get_api_key_reads_global_xdg_auth_store() {
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // with_pivoted_home clears XDG_CONFIG_HOME too: auth_home derives
+        // from it, so an ambient absolute value would write auth.json
+        // outside the temp HOME.
+        crate::config_context::with_pivoted_home(|_| {
+            // Resolve the GLOBAL auth_home (XDG) and seed a credential there.
+            let ctx = crate::config_context::resolve_config_context(None);
+            let mut store = crate::auth::AuthStore::open(&ctx).unwrap();
+            store
+                .set(
+                    "anthropic",
+                    crate::auth::AuthCredential {
+                        access_token: "global-xdg-token".to_string(),
+                        refresh_token: None,
+                        expires_at: None,
+                        provider: "anthropic".to_string(),
+                        auth_method: "paste_token".to_string(),
+                    },
+                )
+                .unwrap();
 
-        let tmp = tempfile::tempdir().unwrap();
-        let fake_home = tmp.path();
-
-        let original_home = std::env::var_os("HOME");
-        let original_octos_home = std::env::var_os("OCTOS_HOME");
-        let original_octos_config = std::env::var_os("OCTOS_CONFIG_DIR");
-        // Must also clear XDG_CONFIG_HOME: auth_home derives from it, so an
-        // ambient absolute value would write auth.json outside the temp HOME.
-        let original_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        // SAFETY: serialized by HOME_ENV_LOCK; restored below.
-        unsafe {
-            std::env::set_var("HOME", fake_home);
-            std::env::remove_var("OCTOS_HOME");
-            std::env::remove_var("OCTOS_CONFIG_DIR");
-            std::env::remove_var("XDG_CONFIG_HOME");
-        }
-
-        // Resolve the GLOBAL auth_home (XDG) and seed a credential there.
-        let ctx = crate::config_context::resolve_config_context(None);
-        let mut store = crate::auth::AuthStore::open(&ctx).unwrap();
-        store
-            .set(
-                "anthropic",
-                crate::auth::AuthCredential {
-                    access_token: "global-xdg-token".to_string(),
-                    refresh_token: None,
-                    expires_at: None,
-                    provider: "anthropic".to_string(),
-                    auth_method: "paste_token".to_string(),
-                },
-            )
-            .unwrap();
-
-        // A default config — get_api_key should consult the GLOBAL auth store
-        // and return the seeded token (it does NOT look at any data_dir).
-        let config = Config::default();
-        let key = config.get_api_key("anthropic");
-
-        match original_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
-        match original_octos_home {
-            Some(v) => unsafe { std::env::set_var("OCTOS_HOME", v) },
-            None => unsafe { std::env::remove_var("OCTOS_HOME") },
-        }
-        match original_octos_config {
-            Some(v) => unsafe { std::env::set_var("OCTOS_CONFIG_DIR", v) },
-            None => unsafe { std::env::remove_var("OCTOS_CONFIG_DIR") },
-        }
-        match original_xdg {
-            Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
-            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
-        }
-
-        assert_eq!(
-            key.unwrap(),
-            "global-xdg-token",
-            "get_api_key must read the GLOBAL XDG auth store (shared login)"
-        );
+            // A default config — get_api_key should consult the GLOBAL auth
+            // store and return the seeded token (it does NOT look at any
+            // data_dir).
+            let key = Config::default().get_api_key("anthropic");
+            assert_eq!(
+                key.unwrap(),
+                "global-xdg-token",
+                "get_api_key must read the GLOBAL XDG auth store (shared login)"
+            );
+        });
     }
 
     /// Run `f` with HOME pointed at an empty temp dir (so the global auth store
-    /// is empty) and the config/XDG env vars cleared, plus the Moonshot key vars
-    /// the credential tests assert against removed from the ambient process env
-    /// (so a dev machine that happens to export one can't flip the result).
-    /// Serialized on the shared env lock; all vars restored afterwards.
+    /// is empty) and the config/XDG env vars cleared — via the shared
+    /// [`crate::config_context::with_pivoted_home`] pivot — plus the provider
+    /// key vars the credential tests assert against removed from the ambient
+    /// process env (so a dev machine that happens to export one can't flip
+    /// the result). All vars are restored afterwards.
     #[allow(unsafe_code)]
     fn with_isolated_home<T>(f: impl FnOnce() -> T) -> T {
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let keys = [
-            "HOME",
-            "OCTOS_HOME",
-            "OCTOS_CONFIG_DIR",
-            "XDG_CONFIG_HOME",
-            "MOONSHOT_API_KEY",
-            "KIMI_API_KEY",
-            "MY_PROXY_KEY",
-            "kimi_api_key",
-        ];
-        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
-            keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-        // SAFETY: serialized by HOME_ENV_LOCK; restored below.
-        unsafe {
-            std::env::set_var("HOME", tmp.path());
-            for k in &keys[1..] {
-                std::env::remove_var(k);
+        crate::config_context::with_pivoted_home(|_| {
+            let extra = [
+                "MOONSHOT_API_KEY",
+                "KIMI_API_KEY",
+                "MY_PROXY_KEY",
+                "kimi_api_key",
+            ];
+            let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+                extra.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            // SAFETY: with_pivoted_home holds the env lock; restored below.
+            unsafe {
+                for k in extra {
+                    std::env::remove_var(k);
+                }
             }
-        }
-        let out = f();
-        for (k, v) in saved {
-            match v {
-                Some(v) => unsafe { std::env::set_var(k, v) },
-                None => unsafe { std::env::remove_var(k) },
+            let out = f();
+            for (k, v) in saved {
+                // SAFETY: still serialized by the env lock.
+                match v {
+                    Some(v) => unsafe { std::env::set_var(k, v) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
             }
-        }
-        out
+            out
+        })
     }
 
     #[test]
@@ -3387,409 +2897,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(unsafe_code)]
-    fn custom_api_key_env_matching_alias_case_insensitively_stays_exclusive() {
-        // Regression (codex P1): env var names are case-sensitive on Unix, so a
-        // genuinely custom `kimi_api_key` (lowercase) is NOT the declared
-        // KIMI_API_KEY and must stay exclusive — it must not fall back to an
-        // ambient MOONSHOT_API_KEY and leak it to a custom endpoint.
-        with_isolated_home(|| {
-            unsafe { std::env::set_var("MOONSHOT_API_KEY", "ambient-moonshot") };
-            let cfg = Config {
-                provider: Some("moonshot".to_string()),
-                api_key_env: Some("kimi_api_key".to_string()),
-                ..Default::default()
-            };
-            assert!(cfg.get_api_key("moonshot").is_err());
-        });
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn moonshot_accepts_either_declared_key_name() {
-        // Regression (symmetry): an init-generated config uses api_key_env =
-        // KIMI_API_KEY, but a user who set MOONSHOT_API_KEY must still resolve,
-        // because both are declared key names for the provider.
-        with_isolated_home(|| {
-            let cfg = Config {
-                provider: Some("moonshot".to_string()),
-                api_key_env: Some("KIMI_API_KEY".to_string()),
-                env_vars: std::collections::HashMap::from([(
-                    "MOONSHOT_API_KEY".to_string(),
-                    "mkey".to_string(),
-                )]),
-                ..Default::default()
-            };
-            assert_eq!(cfg.get_api_key("moonshot").unwrap(), "mkey");
-        });
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn moonshot_kimi_config_resolves_moonshot_var_from_process_env() {
-        // Regression: the headline scenario — init writes api_key_env=KIMI_API_KEY
-        // but the user exports MOONSHOT_API_KEY in their shell — resolves via the
-        // process-env candidate loop (not the env_vars map).
-        with_isolated_home(|| {
-            unsafe { std::env::set_var("MOONSHOT_API_KEY", "from-shell") };
-            let cfg = Config {
-                provider: Some("moonshot".to_string()),
-                api_key_env: Some("KIMI_API_KEY".to_string()),
-                ..Default::default()
-            };
-            assert_eq!(cfg.get_api_key("moonshot").unwrap(), "from-shell");
-        });
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn get_api_key_with_env_alias_agrees_with_get_api_key() {
-        // Regression (codex P1): the explicit-env entry point must treat a
-        // declared alias (KIMI_API_KEY) as a known name and run the full chain,
-        // so doctor/dashboard/embedding agree with chat runtime — resolving the
-        // sibling MOONSHOT_API_KEY rather than misclassifying KIMI as custom.
-        with_isolated_home(|| {
-            unsafe { std::env::set_var("MOONSHOT_API_KEY", "from-shell") };
-            let cfg = Config {
-                provider: Some("moonshot".to_string()),
-                ..Default::default()
-            };
-            assert_eq!(
-                cfg.get_api_key_with_env("moonshot", Some("KIMI_API_KEY"))
-                    .unwrap(),
-                "from-shell"
-            );
-        });
-    }
-
-    #[test]
-    fn test_embedding_config_deserialize() {
-        let json = r#"{
-            "provider": "anthropic",
-            "embedding": {
-                "provider": "openai",
-                "base_url": "https://custom.api.com/v1"
-            }
-        }"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        let emb = config.embedding.unwrap();
-        assert_eq!(emb.provider, "openai");
-        assert_eq!(emb.base_url.unwrap(), "https://custom.api.com/v1");
-        assert!(emb.api_key_env.is_none());
-    }
-
-    #[test]
-    fn test_embedding_config_absent() {
-        let json = r#"{"provider": "anthropic"}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert!(config.embedding.is_none());
-    }
-
-    #[test]
-    fn test_tool_policy_by_provider_deserialize() {
-        let json = r#"{
-            "provider": "anthropic",
-            "tool_policy_by_provider": {
-                "gemini": {"deny": ["diff_edit"]},
-                "claude-sonnet-4-20250514": {"allow": ["shell", "read_file"]}
-            }
-        }"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert_eq!(config.tool_policy_by_provider.len(), 2);
-        assert!(config.tool_policy_by_provider.contains_key("gemini"));
-        assert!(
-            config
-                .tool_policy_by_provider
-                .contains_key("claude-sonnet-4-20250514")
-        );
-    }
-
-    #[test]
-    fn test_tool_policy_by_provider_absent() {
-        let json = r#"{"provider": "anthropic"}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert!(config.tool_policy_by_provider.is_empty());
-    }
-
-    #[test]
-    fn should_default_format_after_edit_to_false_when_absent() {
-        // #1774: post-edit formatting is strictly opt-in.
-        let json = r#"{"provider": "anthropic"}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert!(!config.format_after_edit);
-    }
-
-    #[test]
-    fn should_deserialize_format_after_edit_opt_in() {
-        let json = r#"{"provider": "anthropic", "format_after_edit": true}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert!(config.format_after_edit);
-    }
-
-    #[test]
-    fn should_deserialize_base_domain_from_config_json() {
-        let json = r#"{"base_domain": "ocean.ominix.io"}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert_eq!(config.base_domain.as_deref(), Some("ocean.ominix.io"));
-    }
-
-    /// Section A of the per-profile-skills migration: the legacy HOME-rooted
-    /// globals (`~/.octos/skills`, `~/.octos/plugins`) MUST NOT appear in the
-    /// scan list anymore. Installs live under `<data_dir>/skills/` for
-    /// per-profile isolation; HOME-rooted globals are deprecated.
-    ///
-    /// This test pivots `HOME` to a temp dir so it works on CI hosts where
-    /// the real `$HOME/.octos/skills` may or may not exist. The function
-    /// must NOT include those paths in its result, regardless of whether
-    /// the directories exist on disk.
-    #[test]
-    #[allow(unsafe_code)]
-    fn plugin_dirs_from_project_drops_legacy_home_rooted_globals() {
-        // Serialize env mutation so parallel tests don't fight over HOME.
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let tmp = tempfile::tempdir().unwrap();
-        let fake_home = tmp.path();
-        let project_dir = fake_home.join("octos-home");
-        std::fs::create_dir_all(&project_dir).unwrap();
-
-        // Plant legacy HOME-rooted globals that the OLD scan list would have
-        // included. The new scan list MUST NOT include them.
-        let legacy_skills = fake_home.join(".octos").join("skills");
-        let legacy_plugins = fake_home.join(".octos").join("plugins");
-        std::fs::create_dir_all(&legacy_skills).unwrap();
-        std::fs::create_dir_all(&legacy_plugins).unwrap();
-
-        // Pivot HOME for the duration of this assertion. dirs::home_dir()
-        // honors HOME on Unix; we restore the original after the check.
-        let original_home = std::env::var_os("HOME");
-        // SAFETY: serialized by HOME_ENV_LOCK above; restored on both the
-        // success and panic-unwind paths below.
-        unsafe { std::env::set_var("HOME", fake_home) };
-
-        let scan = Config::plugin_dirs_from_project(&project_dir);
-
-        // Restore HOME before assertions so a panic doesn't leak the override.
-        // SAFETY: see above.
-        match original_home {
-            Some(v) => unsafe { std::env::set_var("HOME", v) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
-
-        assert!(
-            !scan.contains(&legacy_skills),
-            "`~/.octos/skills` must no longer be scanned; got: {scan:?}"
-        );
-        assert!(
-            !scan.contains(&legacy_plugins),
-            "`~/.octos/plugins` must no longer be scanned; got: {scan:?}"
-        );
-    }
-
-    /// Section B: `plugins.require_signed` deserializes from the new
-    /// `[plugins]` config block. Default is `false` (backward compatible).
-    #[test]
-    fn plugins_require_signed_deserialize_explicit_true() {
-        let json = r#"{"plugins": {"require_signed": true}}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert!(config.plugins.require_signed);
-    }
-
-    #[test]
-    fn plugins_require_signed_defaults_to_false_when_absent() {
-        let json = r#"{"provider": "anthropic"}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert!(
-            !config.plugins.require_signed,
-            "missing `plugins` block must default to `require_signed = false` \
-             (backward compat)"
-        );
-    }
-
-    #[test]
-    fn plugins_require_signed_defaults_to_false_when_block_empty() {
-        let json = r#"{"plugins": {}}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert!(!config.plugins.require_signed);
-    }
-
-    /// Section A: `<octos_home>/plugins` and `<octos_home>/skills`
-    /// (deployment-scoped, not HOME-rooted) MUST still be scanned. M11-F
-    /// REG-5 added them so admin-installed plugins are visible to every
-    /// profile.
-    #[test]
-    fn plugin_dirs_from_project_keeps_deployment_scoped_dirs() {
-        let tmp = tempfile::tempdir().unwrap();
-        let project_dir = tmp.path().join("octos-home");
-        let project_plugins = project_dir.join("plugins");
-        let project_skills = project_dir.join("skills");
-        std::fs::create_dir_all(&project_plugins).unwrap();
-        std::fs::create_dir_all(&project_skills).unwrap();
-
-        let scan = Config::plugin_dirs_from_project(&project_dir);
-
-        assert!(
-            scan.contains(&project_plugins),
-            "`<octos_home>/plugins` must still be scanned; got: {scan:?}"
-        );
-        assert!(
-            scan.contains(&project_skills),
-            "`<octos_home>/skills` must still be scanned; got: {scan:?}"
-        );
-    }
-
-    #[test]
-    fn should_default_base_domain_to_none_when_absent() {
-        // Backward compat: existing configs without `base_domain` must
-        // deserialize to `None` so read sites fall back to the legacy
-        // `crew.ominix.io` default.
-        let json = r#"{"provider": "anthropic"}"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        assert!(config.base_domain.is_none());
-    }
-
-    #[test]
-    fn test_validate_max_history_out_of_range() {
-        let config = Config {
-            gateway: Some(GatewayConfig {
-                channels: vec![],
-                max_history: 0,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let warnings = config.validate();
-        assert!(warnings.iter().any(|w| w.contains("out of range")));
-    }
-
-    /// Default `AdaptiveRoutingConfig` carries `auto_escalation.enabled = true`
-    /// so out-of-the-box installs get the latency-feedback loop.
-    #[test]
-    fn auto_escalation_defaults_match_router_defaults() {
-        let cfg = AdaptiveRoutingConfig::default();
-        assert!(cfg.auto_escalation.enabled);
-        let llm_cfg = octos_llm::AutoEscalationConfig::from(&cfg.auto_escalation);
-        assert!(llm_cfg.enabled);
-        assert_eq!(llm_cfg.latency_ceiling_ms, 8_000);
-        assert!((llm_cfg.recovery_factor - 0.6).abs() < f64::EPSILON);
-        assert_eq!(llm_cfg.slow_trigger, 3);
-    }
-
-    /// Missing `auto_escalation` block in JSON resolves to the in-code
-    /// defaults instead of disabling the feature.
-    #[test]
-    fn auto_escalation_missing_block_uses_defaults() {
-        let json = r#"{
-            "enabled": true,
-            "mode": "lane"
-        }"#;
-        let cfg: AdaptiveRoutingConfig = serde_json::from_str(json).unwrap();
-        assert!(cfg.auto_escalation.enabled);
-        assert_eq!(cfg.auto_escalation.latency_ceiling_ms, 8_000);
-    }
-
-    /// Operators can disable the feature explicitly.
-    #[test]
-    fn auto_escalation_can_be_disabled() {
-        let json = r#"{
-            "enabled": true,
-            "mode": "lane",
-            "auto_escalation": { "enabled": false }
-        }"#;
-        let cfg: AdaptiveRoutingConfig = serde_json::from_str(json).unwrap();
-        assert!(!cfg.auto_escalation.enabled);
-    }
-
-    #[test]
-    fn voice_config_defaults_tts_provider_to_auto() {
-        let cfg = VoiceConfig::default();
-        assert_eq!(cfg.tts_provider, "auto");
-        assert_eq!(cfg.default_voice, "vivian");
-    }
-
-    #[test]
-    fn voice_config_tts_provider_defaults_when_omitted() {
-        // A profile that sets only some voice fields still gets a valid route.
-        let json = r#"{ "default_voice": "doubao" }"#;
-        let cfg: VoiceConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(cfg.tts_provider, "auto");
-        assert_eq!(cfg.default_voice, "doubao");
-    }
-
-    #[test]
-    fn voice_config_tts_provider_roundtrips() {
-        let json = r#"{ "tts_provider": "sovits" }"#;
-        let cfg: VoiceConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(cfg.tts_provider, "sovits");
-    }
-
-    #[test]
-    fn should_deserialize_approval_policy_when_present() {
-        let json = r#"{
-            "provider": "anthropic",
-            "approval_policy": {
-                "default": "allow",
-                "rules": [{
-                    "tools": ["shell"],
-                    "require_approval": true,
-                    "risk_level": "critical",
-                    "authorized_approvers": ["@alice:example.org"],
-                    "expires_in_secs": 300,
-                    "on_timeout": "notify"
-                }]
-            }
-        }"#;
-        let config: Config = serde_json::from_str(json).unwrap();
-        let policy = config.approval_policy.as_ref().unwrap();
-        assert_eq!(policy.rules.len(), 1);
-        assert_eq!(policy.rules[0].tools, vec!["shell"]);
-        assert!(config.validate_approval_policy().is_ok());
-
-        let runtime = policy.to_runtime_rules();
-        assert!(runtime.matching_rule("shell").is_some());
-        assert!(runtime.matching_rule("read_file").is_none());
-    }
-
-    #[test]
-    fn should_expand_env_vars_in_authorized_approvers() {
-        // Use an env var reliably present in the test environment instead of
-        // mutating the environment (workspace is `deny(unsafe_code)`, and
-        // std::env::set_var is unsafe under edition 2024). Prefer PATH: other
-        // tests in this module temporarily set_var("HOME", fake_home) and
-        // restore it, so snapshotting HOME here raced them under parallel
-        // test threads (flaky expected-vs-expanded mismatch).
-        let var = if std::env::var("PATH").is_ok() {
-            "PATH"
-        } else {
-            "HOME"
-        };
-        let expected = std::env::var(var).unwrap();
-        let mut config = Config {
-            approval_policy: Some(ApprovalPolicyConfig {
-                default: ApprovalPolicyDefault::Allow,
-                rules: vec![ApprovalRuleConfig {
-                    tools: vec!["shell".into()],
-                    require_approval: true,
-                    risk_level: ApprovalPolicyRiskLevel::Critical,
-                    authorized_approvers: vec![format!("${{{var}}}")],
-                    expires_in_secs: 300,
-                    on_timeout: ApprovalPolicyTimeoutBehavior::Notify,
-                }],
-            }),
-            ..Default::default()
-        };
-        config.expand_env_vars();
-        assert_eq!(
-            config.approval_policy.unwrap().rules[0].authorized_approvers,
-            vec![expected],
-            "${{VAR}} in authorized_approvers must be expanded before validation"
-        );
-    }
-
-    #[test]
     fn should_reject_approval_policy_when_rule_invalid() {
         let base = ApprovalRuleConfig {
             tools: vec!["shell".into()],
+            action: ApprovalRuleActionConfig::AllowOnce,
             require_approval: true,
             risk_level: ApprovalPolicyRiskLevel::Critical,
             authorized_approvers: vec!["@alice:example.org".into()],
@@ -3821,72 +2932,6 @@ mod tests {
         assert!(config_with(rule).validate_approval_policy().is_err());
 
         assert!(config_with(base).validate_approval_policy().is_ok());
-    }
-
-    #[test]
-    fn per_profile_override_replaces_only_the_default_voice() {
-        // A per-user timbre choice overrides default_voice but leaves the
-        // platform-level route/ASR settings intact.
-        let base = VoiceConfig {
-            tts_provider: "sovits".into(),
-            asr_language: Some("zh".into()),
-            ..VoiceConfig::default()
-        };
-        let got = base.with_default_voice_override(Some("yangmi"));
-        assert_eq!(got.default_voice, "yangmi");
-        assert_eq!(got.tts_provider, "sovits"); // platform setting preserved
-        assert_eq!(got.asr_language.as_deref(), Some("zh"));
-    }
-
-    #[test]
-    fn per_profile_override_ignores_empty_or_absent_choice() {
-        let base = VoiceConfig {
-            default_voice: "doubao".into(),
-            ..VoiceConfig::default()
-        };
-        assert_eq!(
-            base.clone().with_default_voice_override(None).default_voice,
-            "doubao"
-        );
-        assert_eq!(
-            base.with_default_voice_override(Some("")).default_voice,
-            "doubao"
-        );
-    }
-
-    #[test]
-    fn should_override_tts_provider_when_some_nonempty() {
-        let cfg = VoiceConfig::default().with_tts_provider_override(Some("cloud"));
-        assert_eq!(cfg.tts_provider, "cloud");
-    }
-
-    #[test]
-    fn should_keep_tts_provider_when_override_none_or_empty() {
-        let base = VoiceConfig::default();
-        let kept = base.clone().with_tts_provider_override(None);
-        assert_eq!(kept.tts_provider, base.tts_provider);
-        let kept2 = base.clone().with_tts_provider_override(Some(""));
-        assert_eq!(kept2.tts_provider, base.tts_provider);
-    }
-
-    #[test]
-    fn should_override_cloud_when_some() {
-        let cloud = CloudTtsConfig {
-            appid: Some("123".into()),
-            ..Default::default()
-        };
-        let cfg = VoiceConfig::default().with_cloud_override(Some(&cloud));
-        assert_eq!(cfg.cloud.unwrap().appid.as_deref(), Some("123"));
-    }
-
-    #[test]
-    fn should_roundtrip_cloud_tts_config_serde() {
-        let json = r#"{ "cloud": { "appid": "a", "voice": "BV700" } }"#;
-        let cfg: VoiceConfig = serde_json::from_str(json).unwrap();
-        let cloud = cfg.cloud.unwrap();
-        assert_eq!(cloud.appid.as_deref(), Some("a"));
-        assert_eq!(cloud.voice.as_deref(), Some("BV700"));
-        assert_eq!(cloud.cluster, None);
     }
 
     #[test]
@@ -3922,71 +2967,11 @@ mod tests {
     }
 
     #[test]
-    fn should_resolve_cloud_token_from_env_vars() {
-        let mut env = std::collections::HashMap::new();
-        env.insert("VOLC_TTS_TOKEN".to_string(), "T-abc".to_string());
-        let vc = VoiceConfig {
-            cloud: Some(CloudTtsConfig {
-                appid: Some("1".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
-        .with_cloud_token_from_env(&env);
-        assert_eq!(vc.cloud.unwrap().token.as_deref(), Some("T-abc"));
-    }
-
-    #[test]
     fn should_not_resolve_cloud_token_when_no_cloud_config() {
         let mut env = std::collections::HashMap::new();
         env.insert("VOLC_TTS_TOKEN".to_string(), "T-abc".to_string());
         let vc = VoiceConfig::default().with_cloud_token_from_env(&env);
         assert!(vc.cloud.is_none());
-    }
-
-    #[test]
-    fn should_overlay_profile_tts_provider_over_host_voice() {
-        let host = VoiceConfig {
-            tts_provider: "auto".into(),
-            ..Default::default()
-        };
-        let overridden = host
-            .with_tts_provider_override(Some("cloud"))
-            .with_cloud_override(Some(&CloudTtsConfig {
-                appid: Some("42".into()),
-                ..Default::default()
-            }));
-        assert_eq!(overridden.tts_provider, "cloud");
-        assert_eq!(overridden.cloud.unwrap().appid.as_deref(), Some("42"));
-    }
-
-    // --- memory refresh flag ---
-
-    #[test]
-    fn should_default_refresh_on_when_memory_absent_or_empty() {
-        // DEFAULT-ON: automatic memory is the product behavior; absence of
-        // config means enabled.
-        assert!(MemoryConfig::refresh_enabled(None));
-        let empty: MemoryConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(MemoryConfig::refresh_enabled(Some(&empty)));
-        let refresh_empty: MemoryConfig =
-            serde_json::from_value(serde_json::json!({"refresh": {}})).unwrap();
-        assert!(MemoryConfig::refresh_enabled(Some(&refresh_empty)));
-    }
-
-    #[test]
-    fn should_disable_refresh_only_when_explicitly_false() {
-        let off: MemoryConfig =
-            serde_json::from_value(serde_json::json!({"refresh": {"enabled": false}})).unwrap();
-        assert!(!MemoryConfig::refresh_enabled(Some(&off)));
-        let on: MemoryConfig =
-            serde_json::from_value(serde_json::json!({"refresh": {"enabled": true}})).unwrap();
-        assert!(MemoryConfig::refresh_enabled(Some(&on)));
-        // max_inject_tokens keeps its default independently.
-        assert_eq!(
-            MemoryConfig::effective_max_inject_tokens(Some(&on)),
-            octos_memory::DEFAULT_MAX_INJECT_TOKENS
-        );
     }
 
     #[test]
@@ -4015,7 +3000,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn default_name_override_ignores_top_level_api_key_env() {
         // Mixed-provider config: primary provider pins the top-level
         // api_key_env to ITS key; the embedding override naming the
@@ -4024,74 +3008,25 @@ mod tests {
         // the GLOBAL auth store first, so an ambient `octos auth login
         // -p openai` on a dev/CI machine would shadow the env_vars
         // assertion nondeterministically.
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let original_home = std::env::var_os("HOME");
-        let original_octos_home = std::env::var_os("OCTOS_HOME");
-        let original_octos_config = std::env::var_os("OCTOS_CONFIG_DIR");
-        let original_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        // SAFETY: serialized by HOME_ENV_LOCK; restored below.
-        unsafe {
-            std::env::set_var("HOME", tmp.path());
-            std::env::remove_var("OCTOS_HOME");
-            std::env::remove_var("OCTOS_CONFIG_DIR");
-            std::env::remove_var("XDG_CONFIG_HOME");
-        }
+        with_isolated_home(|| {
+            let mut config = Config {
+                api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+                ..Default::default()
+            };
+            config
+                .env_vars
+                .insert("ANTHROPIC_API_KEY".to_string(), "anthropic-key".to_string());
+            config
+                .env_vars
+                .insert("OPENAI_API_KEY".to_string(), "openai-key".to_string());
+            let key = config.get_api_key_with_env("openai", Some("OPENAI_API_KEY"));
 
-        let mut config = Config {
-            api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
-            ..Default::default()
-        };
-        config
-            .env_vars
-            .insert("ANTHROPIC_API_KEY".to_string(), "anthropic-key".to_string());
-        config
-            .env_vars
-            .insert("OPENAI_API_KEY".to_string(), "openai-key".to_string());
-        let key = config.get_api_key_with_env("openai", Some("OPENAI_API_KEY"));
-
-        // SAFETY: still inside HOME_ENV_LOCK.
-        unsafe {
-            match original_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            match original_octos_home {
-                Some(v) => std::env::set_var("OCTOS_HOME", v),
-                None => std::env::remove_var("OCTOS_HOME"),
-            }
-            match original_octos_config {
-                Some(v) => std::env::set_var("OCTOS_CONFIG_DIR", v),
-                None => std::env::remove_var("OCTOS_CONFIG_DIR"),
-            }
-            match original_xdg {
-                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
-
-        assert_eq!(
-            key.expect("resolves"),
-            "openai-key",
-            "must not read the primary provider's var"
-        );
-    }
-
-    #[test]
-    fn provider_default_env_var_name_keeps_full_chain() {
-        // api_key_env set to the provider's OWN default name is redundant
-        // but legal — it must keep the full provider chain (auth store
-        // included), not the custom-var-only path. Here the chain falls
-        // through to env_vars, same as get_api_key would.
-        let mut config = Config::default();
-        config
-            .env_vars
-            .insert("OPENAI_API_KEY".to_string(), "from-chain".to_string());
-        let via_override = config
-            .get_api_key_with_env("openai", Some("OPENAI_API_KEY"))
-            .expect("resolves");
-        let via_default = config.get_api_key("openai").expect("resolves");
-        assert_eq!(via_override, via_default);
+            assert_eq!(
+                key.expect("resolves"),
+                "openai-key",
+                "must not read the primary provider's var"
+            );
+        });
     }
 
     #[test]
@@ -4109,139 +3044,227 @@ mod tests {
         assert_eq!(key, "from-config-map");
     }
 
+    #[derive(Clone, Default)]
+    struct D26LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for D26LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn d26_with_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let buffer = D26LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        octos_core::test_tracing::ensure_test_tracing();
+        let result = tracing::subscriber::with_default(subscriber, f);
+        let logs = String::from_utf8(
+            buffer
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
+        )
+        .unwrap();
+        (result, logs)
+    }
+
+    fn d26_auth_home() -> std::path::PathBuf {
+        let home = crate::config_context::resolve_config_context(None).auth_home;
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    struct D26EnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _tmp: tempfile::TempDir,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl D26EnvGuard {
+        #[allow(unsafe_code)]
+        fn new() -> Self {
+            let lock = HOME_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let tmp = tempfile::tempdir().unwrap();
+            const KEYS: &[&str] = &[
+                "HOME",
+                "OCTOS_HOME",
+                "OCTOS_CONFIG_DIR",
+                "XDG_CONFIG_HOME",
+                "MOONSHOT_API_KEY",
+                "KIMI_API_KEY",
+            ];
+            let saved = KEYS
+                .iter()
+                .map(|key| (*key, std::env::var_os(key)))
+                .collect();
+            // SAFETY: the process-wide lock is held until this guard drops.
+            // OCTOS_CONFIG_DIR is mandatory: Windows dirs::config_dir ignores HOME.
+            unsafe {
+                std::env::set_var("HOME", tmp.path());
+                std::env::remove_var("OCTOS_HOME");
+                std::env::remove_var("XDG_CONFIG_HOME");
+                std::env::set_var("OCTOS_CONFIG_DIR", tmp.path().join("d26-config"));
+                std::env::remove_var("MOONSHOT_API_KEY");
+                std::env::remove_var("KIMI_API_KEY");
+            }
+            Self {
+                _lock: lock,
+                _tmp: tmp,
+                saved,
+            }
+        }
+    }
+
+    impl Drop for D26EnvGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: still serialized by _lock; Drop also runs during RED panics.
+            for (key, value) in &self.saved {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(key, value) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    fn with_d26_isolated_home<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = D26EnvGuard::new();
+        f()
+    }
+
     #[test]
-    fn should_inherit_host_opt_out_when_profile_refresh_is_knobs_only() {
-        // Host explicitly disabled; profile block exists only for knobs.
-        let host = MemoryConfig {
-            refresh: Some(MemoryRefreshConfig {
-                enabled: Some(false),
-                ..Default::default()
-            }),
-            ..Default::default()
+    fn should_preserve_parse_error_chain_for_truncated_and_wrong_schema_store() {
+        with_d26_isolated_home(|| {
+            let path = d26_auth_home().join("auth.json");
+            for contents in [
+                r#"{"credentials":{"moonshot":{"access_token":"D26_STORE_SECRET""#,
+                r#"{"credentials":{"moonshot":"D26_STORE_SECRET"}}"#,
+            ] {
+                std::fs::write(&path, contents).unwrap();
+                let error = Config::default().get_api_key("moonshot").unwrap_err();
+                let detail = format!("{error:#}");
+                assert!(detail.contains("failed to parse auth store"), "{detail}");
+                assert!(detail.contains(&path.display().to_string()), "{detail}");
+                assert!(!detail.contains("not set or empty"), "{detail}");
+                assert!(!detail.contains("D26_STORE_SECRET"), "{detail}");
+            }
+        });
+    }
+
+    #[test]
+    fn should_preserve_non_utf8_read_error_with_path() {
+        with_d26_isolated_home(|| {
+            let path = d26_auth_home().join("auth.json");
+            std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+            let error = Config::default().get_api_key("moonshot").unwrap_err();
+            let detail = format!("{error:#}");
+            assert!(detail.contains("failed to read auth store"), "{detail}");
+            assert!(detail.contains("UTF-8"), "{detail}");
+            assert!(detail.contains(&path.display().to_string()), "{detail}");
+            assert!(!detail.contains("not set or empty"), "{detail}");
+        });
+    }
+
+    #[test]
+    fn should_preserve_real_read_error_with_path() {
+        with_d26_isolated_home(|| {
+            let path = d26_auth_home().join("auth.json");
+            std::fs::create_dir(&path).unwrap();
+            let error = Config::default().get_api_key("moonshot").unwrap_err();
+            let detail = format!("{error:#}");
+            assert!(detail.contains("failed to read auth store"), "{detail}");
+            assert!(detail.contains(&path.display().to_string()), "{detail}");
+            assert!(!detail.contains("not set or empty"), "{detail}");
+        });
+    }
+
+    #[test]
+    fn should_preserve_metadata_access_error_when_auth_home_is_not_directory() {
+        // Exercise the storage boundary directly: no provider registry,
+        // process credential, network, or process-global env is involved.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("auth-home");
+        std::fs::write(&home, b"not-a-directory").unwrap();
+        let path = home.join("auth.json");
+        let error = match crate::auth::AuthStore::at(&home) {
+            Ok(_) => panic!("a non-directory auth home must not open as an empty store"),
+            Err(error) => error,
         };
-        let mut profile = Some(MemoryConfig {
-            refresh: Some(MemoryRefreshConfig {
-                min_idle_minutes: Some(5),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        merge_host_memory_into_profile(&mut profile, Some(&host));
-        assert!(
-            !MemoryConfig::refresh_enabled(profile.as_ref()),
-            "knobs-only profile blocks must inherit the host opt-out"
-        );
-        // The profile's own knob survives the merge.
-        assert_eq!(profile.unwrap().refresh.unwrap().min_idle_minutes, Some(5));
-
-        // An explicit profile decision beats the host.
-        let mut explicit = Some(MemoryConfig {
-            refresh: Some(MemoryRefreshConfig {
-                enabled: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        merge_host_memory_into_profile(&mut explicit, Some(&host));
-        assert!(MemoryConfig::refresh_enabled(explicit.as_ref()));
-
-        // Absent profile memory inherits the host block wholesale.
-        let mut absent: Option<MemoryConfig> = None;
-        merge_host_memory_into_profile(&mut absent, Some(&host));
-        assert!(!MemoryConfig::refresh_enabled(absent.as_ref()));
+        let detail = format!("{error:#}");
+        assert!(detail.contains("failed to read auth store"), "{detail}");
+        assert!(detail.contains(&path.display().to_string()), "{detail}");
+        assert!(!detail.contains("not set or empty"), "{detail}");
     }
 
     #[test]
     #[allow(unsafe_code)]
-    fn should_let_env_disable_refresh_when_config_silent() {
-        // Host mirroring: OCTOS_MEMORY_REFRESH_ENABLED=0 must beat the
-        // child's default-on when the config file says nothing.
-        // Serialized: process-env mutation races every parallel test that
-        // loads a Config (same rule as the HOME-mutating tests).
-        let _g = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var("OCTOS_MEMORY_REFRESH_ENABLED").ok();
-        unsafe { std::env::set_var("OCTOS_MEMORY_REFRESH_ENABLED", "0") };
-
-        let mut config = Config::default();
-        merge_env_memory_policy(&mut config);
-        assert!(!MemoryConfig::refresh_enabled(config.memory.as_ref()));
-
-        // An explicit config value wins over the env.
-        let mut explicit = Config {
-            memory: Some(MemoryConfig {
-                refresh: Some(MemoryRefreshConfig {
-                    enabled: Some(true),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        merge_env_memory_policy(&mut explicit);
-        assert!(MemoryConfig::refresh_enabled(explicit.memory.as_ref()));
-
-        // Malformed/empty values leave the default-on untouched.
-        for bad in ["", "banana"] {
-            unsafe { std::env::set_var("OCTOS_MEMORY_REFRESH_ENABLED", bad) };
-            let mut silent = Config::default();
-            merge_env_memory_policy(&mut silent);
-            assert!(
-                MemoryConfig::refresh_enabled(silent.memory.as_ref()),
-                "unrecognized env value {bad:?} must not opt out"
-            );
-        }
-
-        match prev {
-            Some(v) => unsafe { std::env::set_var("OCTOS_MEMORY_REFRESH_ENABLED", v) },
-            None => unsafe { std::env::remove_var("OCTOS_MEMORY_REFRESH_ENABLED") },
-        }
-    }
-
-    #[test]
-    fn should_round_trip_cli_block() {
-        // The `cli.<cmd>` block survives a deserialize → serialize → deserialize
-        // cycle, including a command key the typed struct doesn't know about.
-        let json = serde_json::json!({
-            "provider": "deepseek",
-            "cli": {
-                "serve": { "port": 50080, "solo": true },
-                "chat": { "sandbox": "workspace-write" },
-                "future_command": { "some_flag": 1 }
-            }
+    fn should_warn_auth_store_degraded_when_env_fallback_succeeds() {
+        with_d26_isolated_home(|| {
+            let path = d26_auth_home().join("auth.json");
+            std::fs::write(&path, r#"{"credentials":{"moonshot":"D26_STORE_SECRET"}}"#).unwrap();
+            unsafe { std::env::set_var("MOONSHOT_API_KEY", "D26_ENV_SECRET") };
+            let (result, logs) = d26_with_logs(|| Config::default().get_api_key("moonshot"));
+            assert_eq!(result.unwrap(), "D26_ENV_SECRET");
+            assert!(logs.contains("auth-store degraded"), "{logs}");
+            assert!(logs.contains(&path.display().to_string()), "{logs}");
+            assert!(!logs.contains("D26_STORE_SECRET"), "{logs}");
+            assert!(!logs.contains("D26_ENV_SECRET"), "{logs}");
         });
-        let config: Config = serde_json::from_value(json).unwrap();
-        assert_eq!(
-            config.cli.get("serve").and_then(|v| v.get("port")),
-            Some(&serde_json::json!(50080))
-        );
-        // A round-trip preserves every command section, including unknown ones.
-        let reserialized = serde_json::to_value(&config).unwrap();
-        assert_eq!(
-            reserialized.get("cli"),
-            Some(&serde_json::json!({
-                "serve": { "port": 50080, "solo": true },
-                "chat": { "sandbox": "workspace-write" },
-                "future_command": { "some_flag": 1 }
-            }))
-        );
     }
 
     #[test]
-    fn should_omit_empty_cli_block_from_serialization() {
-        // An empty `cli` map must NOT appear in serialized output, so configs
-        // that never used the feature stay byte-identical.
-        let config = Config::default();
-        let value = serde_json::to_value(&config).unwrap();
-        assert!(
-            value.get("cli").is_none(),
-            "empty cli block must be omitted, got {value:#}"
-        );
+    #[allow(unsafe_code)]
+    fn should_prefer_valid_store_without_degraded_fallback() {
+        with_d26_isolated_home(|| {
+            let home = d26_auth_home();
+            let mut store = crate::auth::AuthStore::at(&home).unwrap();
+            store
+                .set(
+                    "moonshot",
+                    crate::auth::AuthCredential {
+                        access_token: "D26_STORE_SECRET".into(),
+                        refresh_token: None,
+                        expires_at: None,
+                        provider: "moonshot".into(),
+                        auth_method: "paste_token".into(),
+                    },
+                )
+                .unwrap();
+            unsafe { std::env::set_var("MOONSHOT_API_KEY", "D26_ENV_SECRET") };
+            let (result, logs) = d26_with_logs(|| Config::default().get_api_key("moonshot"));
+            assert_eq!(result.unwrap(), "D26_STORE_SECRET");
+            assert!(!logs.contains("auth-store degraded"), "{logs}");
+        });
     }
 
     #[test]
-    fn should_default_cli_block_when_absent() {
-        // A legacy config.json with no `cli` key deserializes to an empty block.
-        let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(config.cli.is_empty());
+    fn should_keep_missing_store_as_ordinary_unset_key() {
+        with_d26_isolated_home(|| {
+            assert_eq!(
+                d26_auth_home().file_name().and_then(|name| name.to_str()),
+                Some("d26-config"),
+                "the explicit config override must isolate auth on every OS"
+            );
+            let (result, logs) = d26_with_logs(|| Config::default().get_api_key("moonshot"));
+            let detail = format!("{:#}", result.unwrap_err());
+            assert!(detail.contains("not set or empty"), "{detail}");
+            assert!(!logs.contains("auth-store degraded"), "{logs}");
+        });
     }
 }

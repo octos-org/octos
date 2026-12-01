@@ -14,6 +14,15 @@
 #     `docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_*.md` in the same diff
 #     range. Editing the spec doc alone does NOT satisfy this because the
 #     spec edit may be unrelated (typo fix, broken link, etc.).
+#   * Pure test files are NOT protocol-visible (T-0766): the explicit
+#     filename patterns `ui_protocol_tests.rs`, `ui_protocol_*_tests.rs`,
+#     `ui_protocol_test_support.rs` and `ui_protocol_*_test_support.rs`
+#     under crates/octos-cli/src/api are excluded from the code-level
+#     trigger. The exclusion is only these names — it never skips the
+#     directory or other protocol code.
+#   * Both record shapes satisfy the gate: legacy `..._UPCR_YYYY_NNN_SLUG.md`
+#     and decentralized `..._UPCR_YYYY_RXXXXXXXX_SLUG.md` (T-0328; mint new
+#     ids with scripts/new-upcr.py, never from a shared "next free number").
 #   * If the only protocol-visible change is the spec doc itself, the spec
 #     change is self-coverage.
 #   * `UPCR_ALLOW_NO_DOC=1` is a reviewer-override escape hatch.
@@ -354,6 +363,32 @@ collect_names() {
 code_changes="$(collect_names "$range" trigger "${PROTOCOL_PATHS[@]}" "${PROTOCOL_GLOBS[@]}")"
 spec_changes="$(collect_names "$range" trigger "$SPEC_GLOB")"
 
+# T-0766: pure test files under the api dir are not protocol-visible code
+# (e.g. octos#3384: an approved test-only PR was blocked on this gate).
+# The exclusion is these exact filename patterns, never a directory skip.
+is_protocol_test_file() {
+  case "$1" in
+    crates/octos-cli/src/api/ui_protocol_tests.rs) return 0 ;;
+    crates/octos-cli/src/api/ui_protocol_test_support.rs) return 0 ;;
+    crates/octos-cli/src/api/ui_protocol_*_tests.rs) return 0 ;;
+    crates/octos-cli/src/api/ui_protocol_*_test_support.rs) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+filtered_code_changes=""
+while IFS= read -r name; do
+  [ -z "$name" ] && continue
+  if ! is_protocol_test_file "$name"; then
+    if [ -z "$filtered_code_changes" ]; then
+      filtered_code_changes="$name"
+    else
+      filtered_code_changes="$filtered_code_changes
+$name"
+    fi
+  fi
+done <<<"$code_changes"
+code_changes="$filtered_code_changes"
+
 if [ -z "$code_changes" ] && [ -z "$spec_changes" ]; then
   printf 'ui-protocol-upcr: no protocol-visible edits detected\n'
   exit 0
@@ -419,7 +454,9 @@ EOF
 fi
 cat >&2 <<'EOF'
 
-Add or update docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_*.md in the same
-branch, or set UPCR_ALLOW_NO_DOC=1 only for a documented reviewer override.
+Add or update a record under docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_*.md
+in the same branch — mint a new decentralized id with scripts/new-upcr.py
+(T-0328; no shared numbering table) — or set UPCR_ALLOW_NO_DOC=1 only for a
+documented reviewer override.
 EOF
 exit 1

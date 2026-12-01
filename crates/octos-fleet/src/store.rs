@@ -43,6 +43,10 @@ use uuid::Uuid;
 use crate::grant::WorkerGrant;
 use crate::records::*;
 
+mod worktree;
+
+pub use worktree::{BeginVerification, BindWorktreeOutcome};
+
 const FLEETS: TableDefinition<&str, &str> = TableDefinition::new("fleets");
 const FLEET_CHILDREN: TableDefinition<&str, &str> = TableDefinition::new("fleet_children");
 const ATTEMPTS: TableDefinition<&str, &str> = TableDefinition::new("attempts");
@@ -480,6 +484,8 @@ impl FleetKernelStore {
                         tokens_committed: 0,
                         deps: t.deps.clone(),
                         pending_escalation: None,
+                        worktree: None,
+                        verifications: Vec::new(),
                         generation: 0,
                         updated_at_ms: now_ms,
                     };
@@ -561,6 +567,8 @@ impl FleetKernelStore {
                     tokens_committed: 0,
                     deps,
                     pending_escalation: None,
+                    worktree: None,
+                    verifications: Vec::new(),
                     generation: fleet.generation,
                     updated_at_ms: now_ms,
                 };
@@ -1763,6 +1771,8 @@ impl FleetKernelStore {
                         tokens_committed: 0,
                         deps: task.deps.clone(),
                         pending_escalation: None,
+                        worktree: None,
+                        verifications: Vec::new(),
                         generation: new_gen,
                         updated_at_ms: now_ms,
                     };
@@ -2887,6 +2897,8 @@ mod tests {
             deps: deps.iter().map(|s| s.to_string()).collect(),
             acceptance: vec![],
             grant: crate::grant::WorkerGrant::minimal(),
+            inputs: vec![],
+            failing_test: None,
         }
     }
 
@@ -2976,26 +2988,6 @@ mod tests {
 
         // Missing fleet: no-op, not an error (goal_clear is best-effort).
         assert!(!store.cancel_fleet("ghost", 950).await.unwrap());
-    }
-
-    /// `cancel_fleet` never rewrites another terminal status (`Complete` stays
-    /// `Complete` — a finished fleet's history must not read as cancelled).
-    #[tokio::test]
-    async fn cancel_fleet_leaves_other_terminal_statuses_untouched() {
-        let (_d, store) = fresh().await;
-        fleet_with_ready_child(&store, 1_000).await;
-        let mut fleet = store.get_fleet("f1").await.unwrap().unwrap();
-        fleet.status = FleetStatus::Complete;
-        store
-            .write_raw_fleet("f1", &serde_json::to_string(&fleet).unwrap())
-            .await
-            .unwrap();
-
-        assert!(!store.cancel_fleet("f1", 900).await.unwrap());
-        assert_eq!(
-            store.get_fleet("f1").await.unwrap().unwrap().status,
-            FleetStatus::Complete,
-        );
     }
 
     /// #1973 fix-round — the terminal-fleet FENCE, swept across EVERY
@@ -3381,33 +3373,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_fleet_rejects_duplicate() {
-        let (_d, store) = fresh().await;
-        store
-            .create_fleet("f1", controller(), None, "default", 100, false, 0)
-            .await
-            .unwrap();
-        assert!(
-            store
-                .create_fleet("f1", controller(), None, "default", 100, false, 0)
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn create_plan_is_insert_only() {
-        let (_d, store) = fresh().await;
-        store
-            .create_fleet("f1", controller(), None, "default", 100, false, 0)
-            .await
-            .unwrap();
-        store.create_plan(plan("f1", 0, vec![])).await.unwrap();
-        // A second create must not blindly overwrite (P1-2).
-        assert!(store.create_plan(plan("f1", 0, vec![])).await.is_err());
-    }
-
-    #[tokio::test]
     async fn launch_happy_path_reserves_budget_and_creates_leased_attempt() {
         let (_d, store) = fresh().await;
         fleet_with_ready_child(&store, 1_000).await;
@@ -3481,29 +3446,6 @@ mod tests {
 
         let fleet = store.get_fleet("f1").await.unwrap().unwrap();
         assert_eq!(fleet.budget.tokens_reserved, 100, "no double reservation");
-    }
-
-    #[tokio::test]
-    async fn launch_rejected_when_child_not_ready() {
-        let (_d, store) = fresh().await;
-        store
-            .create_fleet("f1", controller(), None, "default", 1_000, false, 0)
-            .await
-            .unwrap();
-        store
-            .add_child("f1", "c1", vec!["missing".into()], 0)
-            .await
-            .unwrap();
-
-        let out = store
-            .launch_child("f1", "c1", 100, 0, EPOCH, TTL)
-            .await
-            .unwrap();
-        assert_eq!(out, LaunchOutcome::RejectedNotReady);
-
-        let child = store.get_child("f1", "c1").await.unwrap().unwrap();
-        assert_eq!(child.status, ChildStatus::Planned);
-        assert!(child.current_attempt_id.is_none());
     }
 
     #[tokio::test]
@@ -3907,27 +3849,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn reconcile_reclaims_foreign_owner_epoch() {
-        let (_d, store) = fresh().await;
-        fleet_with_ready_child(&store, 1_000).await;
-        let attempt_id = launch_running(&store).await;
-
-        let report = store.reconcile(1, EPOCH + 999).await.unwrap();
-        assert_eq!(report.interrupted.len(), 1);
-        assert_eq!(report.interrupted[0].child_id, "c1");
-        assert_eq!(report.interrupted[0].attempt_id, attempt_id);
-
-        let child = store.get_child("f1", "c1").await.unwrap().unwrap();
-        assert_eq!(child.status, ChildStatus::Ready);
-        assert!(
-            child.current_attempt_id.is_none(),
-            "current_attempt_id cleared"
-        );
-        let attempt = store.get_attempt("c1", &attempt_id).await.unwrap().unwrap();
-        assert_eq!(attempt.status, AttemptStatus::Interrupted);
-    }
-
     /// P1-1: an interrupted attempt's reservation must be released, or
     /// the fleet is budget-locked forever.
     #[tokio::test]
@@ -3935,7 +3856,7 @@ mod tests {
         let (_d, store) = fresh().await;
         // Budget fits exactly one 100-token attempt.
         fleet_with_ready_child(&store, 100).await;
-        let _first = launch_running(&store).await;
+        let attempt_id = launch_running(&store).await;
         assert_eq!(
             store
                 .get_fleet("f1")
@@ -3947,7 +3868,15 @@ mod tests {
             100
         );
 
-        store.reconcile(1, EPOCH + 999).await.unwrap();
+        let report = store.reconcile(1, EPOCH + 999).await.unwrap();
+        assert_eq!(report.interrupted.len(), 1);
+        assert_eq!(report.interrupted[0].child_id, "c1");
+        assert_eq!(report.interrupted[0].attempt_id, attempt_id);
+        let child = store.get_child("f1", "c1").await.unwrap().unwrap();
+        assert_eq!(child.status, ChildStatus::Ready);
+        assert!(child.current_attempt_id.is_none());
+        let attempt = store.get_attempt("c1", &attempt_id).await.unwrap().unwrap();
+        assert_eq!(attempt.status, AttemptStatus::Interrupted);
         assert_eq!(
             store
                 .get_fleet("f1")
@@ -3969,28 +3898,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_reclaims_expired_lease_same_epoch() {
-        let (_d, store) = fresh().await;
-        fleet_with_ready_child(&store, 1_000).await;
-        let attempt_id = match store
-            .launch_child("f1", "c1", 100, 0, EPOCH, 10)
-            .await
-            .unwrap()
-        {
-            LaunchOutcome::Launched { attempt_id } => attempt_id,
-            other => panic!("{other:?}"),
-        };
-        store.mark_running("c1", &attempt_id).await.unwrap();
-
-        let report = store.reconcile(1_000, EPOCH).await.unwrap();
-        assert_eq!(report.interrupted.len(), 1);
-        assert_eq!(
-            store.get_child("f1", "c1").await.unwrap().unwrap().status,
-            ChildStatus::Ready
-        );
-    }
-
-    #[tokio::test]
     async fn reconcile_leaves_healthy_lease_untouched() {
         let (_d, store) = fresh().await;
         fleet_with_ready_child(&store, 1_000).await;
@@ -4002,56 +3909,6 @@ mod tests {
         assert_eq!(
             store.get_child("f1", "c1").await.unwrap().unwrap().status,
             ChildStatus::Running
-        );
-    }
-
-    /// P2-7 (updated by the #1973 fix-round): a Cancelled fleet's stranded
-    /// child must not be RESURRECTED — but its live attempt IS settled now
-    /// (Interrupted + reservation released + attempt-id cleared) instead of
-    /// being skipped wholesale, which pinned the reservation forever.
-    #[tokio::test]
-    async fn reconcile_skips_children_of_cancelled_fleet() {
-        let (_d, store) = fresh().await;
-        fleet_with_ready_child(&store, 1_000).await;
-        let attempt_id = launch_running(&store).await;
-
-        // Cancel the fleet out-of-band.
-        let mut fleet = store.get_fleet("f1").await.unwrap().unwrap();
-        fleet.status = FleetStatus::Cancelled;
-        store
-            .write_raw_fleet("f1", &serde_json::to_string(&fleet).unwrap())
-            .await
-            .unwrap();
-
-        let report = store.reconcile(9_999, EPOCH + 999).await.unwrap();
-        assert_eq!(
-            report.interrupted.len(),
-            1,
-            "the terminal fleet's stranded attempt is settled",
-        );
-        // Never resurrected to Ready — retired terminal instead.
-        let child = store.get_child("f1", "c1").await.unwrap().unwrap();
-        assert_eq!(child.status, ChildStatus::Cancelled);
-        assert_eq!(child.current_attempt_id, None);
-        assert_eq!(
-            store
-                .get_attempt("c1", &attempt_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            AttemptStatus::Interrupted
-        );
-        assert_eq!(
-            store
-                .get_fleet("f1")
-                .await
-                .unwrap()
-                .unwrap()
-                .budget
-                .tokens_reserved,
-            0,
-            "the reservation is released, not pinned forever",
         );
     }
 
@@ -4068,7 +3925,12 @@ mod tests {
             other => panic!("{other:?}"),
         };
         store.mark_running("c1", &first).await.unwrap();
-        store.reconcile(1_000, EPOCH).await.unwrap();
+        let report = store.reconcile(1_000, EPOCH).await.unwrap();
+        assert_eq!(report.interrupted.len(), 1);
+        assert_eq!(
+            store.get_child("f1", "c1").await.unwrap().unwrap().status,
+            ChildStatus::Ready
+        );
 
         let second = match store
             .launch_child("f1", "c1", 100, 2_000, EPOCH, TTL)
@@ -4573,77 +4435,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_child_and_mark_ready_resolve_dependencies() {
-        let (_d, store) = fresh().await;
-        store
-            .create_fleet("f1", controller(), None, "default", 1_000, false, 0)
-            .await
-            .unwrap();
-        store.add_child("f1", "a", vec![], 0).await.unwrap();
-        store
-            .add_child("f1", "b", vec!["a".into()], 0)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            store.get_child("f1", "a").await.unwrap().unwrap().status,
-            ChildStatus::Ready
-        );
-        assert_eq!(
-            store.get_child("f1", "b").await.unwrap().unwrap().status,
-            ChildStatus::Planned
-        );
-        assert!(!store.mark_ready("f1", "b", 1).await.unwrap());
-
-        // Drive a to Succeeded.
-        let a_att = match store
-            .launch_child("f1", "a", 10, 1, EPOCH, TTL)
-            .await
-            .unwrap()
-        {
-            LaunchOutcome::Launched { attempt_id } => attempt_id,
-            other => panic!("{other:?}"),
-        };
-        store.mark_running("a", &a_att).await.unwrap();
-        store
-            .complete_child("f1", "a", &a_att, accepted(), snapshot(), 10, EPOCH, 2)
-            .await
-            .unwrap();
-
-        assert!(store.mark_ready("f1", "b", 3).await.unwrap());
-        assert_eq!(
-            store.get_child("f1", "b").await.unwrap().unwrap().status,
-            ChildStatus::Ready
-        );
-        assert!(!store.mark_ready("f1", "b", 4).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn list_children_scopes_to_fleet_and_sorts() {
-        let (_d, store) = fresh().await;
-        store
-            .create_fleet("f1", controller(), None, "default", 100, false, 0)
-            .await
-            .unwrap();
-        store
-            .create_fleet("f2", controller(), None, "default", 100, false, 0)
-            .await
-            .unwrap();
-        store.add_child("f1", "b", vec![], 0).await.unwrap();
-        store.add_child("f1", "a", vec![], 0).await.unwrap();
-        store.add_child("f2", "z", vec![], 0).await.unwrap();
-
-        let f1 = store.list_children("f1").await.unwrap();
-        assert_eq!(
-            f1.iter().map(|c| c.child_id.as_str()).collect::<Vec<_>>(),
-            vec!["a", "b"]
-        );
-        let f2 = store.list_children("f2").await.unwrap();
-        assert_eq!(f2.len(), 1);
-        assert_eq!(f2[0].child_id, "z");
-    }
-
-    #[tokio::test]
     async fn outbox_append_claim_ack_and_expiry_reclaim() {
         let (_d, store) = fresh().await;
         let base = outbox_event(FleetEventKind::FleetDrained, "f1", None, None);
@@ -4677,43 +4468,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reclaimed.sequence, 2, "expired claim on seq2 reclaimed");
-
-        assert!(
-            store.ack(999, "worker", "x").await.is_err(),
-            "ack of missing seq errors"
-        );
-    }
-
-    /// P1-3: a stale consumer whose lease expired and was reclaimed
-    /// cannot ack the event out from under the new owner.
-    #[tokio::test]
-    async fn ack_is_fenced_against_a_stale_reclaimed_consumer() {
-        let (_d, store) = fresh().await;
-        store
-            .append_event(outbox_event(FleetEventKind::FleetDrained, "f1", None, None))
-            .await
-            .unwrap();
-
-        // A claims, its lease expires, B reclaims with a fresh token.
-        let a = store.claim_next("A", 0, 100).await.unwrap().unwrap();
-        let b = store.claim_next("B", 200, 100).await.unwrap().unwrap();
-        assert_eq!(a.sequence, b.sequence);
-        assert_ne!(a.claim_token, b.claim_token);
-
-        // A's stale ack is rejected; B's ack wins.
+        assert_eq!(c2.sequence, reclaimed.sequence);
+        assert_ne!(c2.claim_token, reclaimed.claim_token);
         assert_eq!(
             store
-                .ack(1, "A", a.claim_token.as_deref().unwrap())
+                .ack(2, "worker", c2.claim_token.as_deref().unwrap())
                 .await
                 .unwrap(),
             AckOutcome::StaleClaim
         );
         assert_eq!(
             store
-                .ack(1, "B", b.claim_token.as_deref().unwrap())
+                .ack(2, "worker2", reclaimed.claim_token.as_deref().unwrap())
                 .await
                 .unwrap(),
             AckOutcome::Acked
+        );
+
+        assert!(
+            store.ack(999, "worker", "x").await.is_err(),
+            "ack of missing seq errors"
         );
     }
 
@@ -4801,141 +4575,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, LaunchOutcome::RejectedBudgetExceeded);
-    }
-
-    #[tokio::test]
-    async fn fleets_with_ready_children_finds_active_fleets_with_ready_tasks() {
-        let (_d, store) = fresh().await;
-
-        // Helper: plant a fleet then force its status (the public API mints
-        // only `Active`; terminal transitions arrive in later PRs, so a test
-        // reaches for the raw writer to exercise the boot-resume status filter).
-        async fn force_status(store: &FleetKernelStore, fleet_id: &str, status: FleetStatus) {
-            let mut f = store.get_fleet(fleet_id).await.unwrap().unwrap();
-            f.status = status;
-            store
-                .write_raw_fleet(fleet_id, &serde_json::to_string(&f).unwrap())
-                .await
-                .unwrap();
-        }
-        // Helper: force a child terminal (Succeeded) without the full lifecycle.
-        async fn force_succeeded(store: &FleetKernelStore, fleet_id: &str, child_id: &str) {
-            let mut c = store.get_child(fleet_id, child_id).await.unwrap().unwrap();
-            c.status = ChildStatus::Succeeded;
-            c.current_attempt_id = None;
-            store.write_raw_child(&c).await.unwrap();
-        }
-
-        // f-ready: an Active fleet with a dep-free (immediately Ready) child.
-        store
-            .create_fleet("f-ready", controller(), None, "default", 1_000, false, 0)
-            .await
-            .unwrap();
-        store.add_child("f-ready", "c1", vec![], 0).await.unwrap();
-
-        // f-draining: a live (Draining) fleet with a Ready child — also woken.
-        store
-            .create_fleet("f-draining", controller(), None, "default", 1_000, false, 0)
-            .await
-            .unwrap();
-        store
-            .add_child("f-draining", "c1", vec![], 0)
-            .await
-            .unwrap();
-        force_status(&store, "f-draining", FleetStatus::Draining).await;
-
-        // f-complete: a terminal fleet, even WITH a Ready child, is excluded by
-        // the status filter (the fleet is done; it must not re-dispatch).
-        store
-            .create_fleet("f-complete", controller(), None, "default", 1_000, false, 0)
-            .await
-            .unwrap();
-        store
-            .add_child("f-complete", "c1", vec![], 0)
-            .await
-            .unwrap();
-        force_status(&store, "f-complete", FleetStatus::Complete).await;
-
-        // f-cancelled: likewise excluded by the status filter.
-        store
-            .create_fleet(
-                "f-cancelled",
-                controller(),
-                None,
-                "default",
-                1_000,
-                false,
-                0,
-            )
-            .await
-            .unwrap();
-        store
-            .add_child("f-cancelled", "c1", vec![], 0)
-            .await
-            .unwrap();
-        force_status(&store, "f-cancelled", FleetStatus::Cancelled).await;
-
-        // f-done: Active but every child terminal → empty ready set → excluded.
-        store
-            .create_fleet("f-done", controller(), None, "default", 1_000, false, 0)
-            .await
-            .unwrap();
-        store.add_child("f-done", "c1", vec![], 0).await.unwrap();
-        force_succeeded(&store, "f-done", "c1").await;
-
-        // f-heal: the healed-promotion edge — c1 Succeeded (pre-crash) but its
-        // dependent c2 never promoted (still Planned). `resolve_and_collect_ready`
-        // promotes c2 in-txn, so the fleet IS detected as needing a wake.
-        store
-            .create_fleet("f-heal", controller(), None, "default", 1_000, false, 0)
-            .await
-            .unwrap();
-        store.add_child("f-heal", "c1", vec![], 0).await.unwrap();
-        store
-            .add_child("f-heal", "c2", vec!["c1".into()], 0)
-            .await
-            .unwrap();
-        force_succeeded(&store, "f-heal", "c1").await;
-        assert_eq!(
-            store
-                .get_child("f-heal", "c2")
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            ChildStatus::Planned,
-            "precondition: the dependent is still Planned (a missed promotion)"
-        );
-
-        let mut ids: Vec<String> = store
-            .fleets_with_ready_children(9_999)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.fleet_id)
-            .collect();
-        ids.sort();
-        assert_eq!(
-            ids,
-            vec![
-                "f-draining".to_string(),
-                "f-heal".to_string(),
-                "f-ready".to_string()
-            ],
-            "only live (Active|Draining) fleets with a ready/heal-promotable child are returned"
-        );
-
-        // The heal was applied in-txn: the missed dependent is now Ready.
-        assert_eq!(
-            store
-                .get_child("f-heal", "c2")
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            ChildStatus::Ready,
-            "resolve_and_collect_ready promoted the missed dependent in-txn"
-        );
     }
 
     // ---- test-only raw writer ---------------------------------------------

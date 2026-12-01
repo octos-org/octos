@@ -4,9 +4,12 @@
 //! without going through the admin API.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use serde::Deserialize;
 
 use super::{
@@ -169,10 +172,18 @@ impl Tool for ManageSkillsTool {
 
         let skills_dir = self.skills_dir.clone();
 
-        // Run blocking git/IO operations on a blocking thread
-        let result = tokio::task::spawn_blocking(move || match input.action.as_str() {
+        // R-16: the approval wait above is exempt from dispatch timeouts (a
+        // human may take arbitrarily long), but the MUTATION is not. Bound
+        // the blocking phase and share an abort flag with the subprocess
+        // runner so a timed-out install kills its current child instead of
+        // leaving it writing into the skills directory.
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_for_thread = Arc::clone(&abort);
+        // A cancelled turn drops this future, so no timeout branch runs.
+        let _abort_on_drop = AbortOnDrop(Arc::clone(&abort));
+        let mutation = tokio::task::spawn_blocking(move || match input.action.as_str() {
             "list" => do_list(&skills_dir),
-            "install" => do_install(&skills_dir, &input),
+            "install" => do_install(&skills_dir, &input, &abort_for_thread),
             "remove" => do_remove(&skills_dir, &input),
             "search" => do_search(&input),
             "update" => {
@@ -211,7 +222,11 @@ impl Tool for ManageSkillsTool {
                     let local_ver = skill_version(&skills_dir.join(name));
                     if let Some(ref lv) = local_ver {
                         let registry_ver = registry_version_for(
-                            if source_repo.is_empty() { force_input.repo.as_deref().unwrap_or("") } else { &source_repo },
+                            if source_repo.is_empty() {
+                                force_input.repo.as_deref().unwrap_or("")
+                            } else {
+                                &source_repo
+                            },
                             Some(name),
                         );
                         if let Some(ref rv) = registry_ver {
@@ -226,16 +241,33 @@ impl Tool for ManageSkillsTool {
                     }
                 }
 
-                do_install(&skills_dir, &force_input)
+                do_install(&skills_dir, &force_input, &abort_for_thread)
             }
             other => Ok(ToolResult {
-                output: format!("Unknown action: {other}. Use list, install, update, remove, or search."),
+                output: format!(
+                    "Unknown action: {other}. Use list, install, update, remove, or search."
+                ),
                 success: false,
                 ..Default::default()
             }),
-        })
-        .await
-        .map_err(|e| eyre::eyre!("task join error: {e}"))??;
+        });
+
+        // R-16: bound the whole mutation (clone + npm/cargo + copies) and
+        // signal the shared abort flag so the subprocess runner kills its
+        // current child instead of leaving it running after the tool failed.
+        let result = match tokio::time::timeout(SKILL_MUTATION_TIMEOUT, mutation).await {
+            Ok(joined) => joined.map_err(|e| eyre::eyre!("task join error: {e}"))??,
+            Err(_elapsed) => {
+                return Ok(ToolResult {
+                    output: format!(
+                        "Skill operation timed out after {}s; the running subprocess was killed.",
+                        SKILL_MUTATION_TIMEOUT.as_secs()
+                    ),
+                    success: false,
+                    ..Default::default()
+                });
+            }
+        };
 
         Ok(result)
     }
@@ -303,7 +335,144 @@ fn do_list(skills_dir: &std::path::Path) -> Result<ToolResult> {
     })
 }
 
-fn do_install(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult> {
+#[derive(Debug)]
+struct RepoSpec {
+    owner: String,
+    repository: String,
+    subdir: Option<String>,
+    install_name: String,
+}
+
+fn parse_repo_spec(repo: &str) -> Result<RepoSpec, String> {
+    let segments: Vec<&str> = repo.split('/').collect();
+    if segments.len() < 2
+        || segments.iter().any(|segment| {
+            segment.is_empty() || matches!(*segment, "." | "..") || segment.contains('\\')
+        })
+    {
+        return Err(format!(
+            "Invalid repo path: '{repo}'. Expected user/repo or user/repo/skill-name with non-empty segments other than '.' and '..' and without backslashes"
+        ));
+    }
+    let subdir = if segments.len() > 2 {
+        Some(segments[2..].join("/"))
+    } else {
+        None
+    };
+    let install_name = match subdir.as_deref() {
+        Some(sub) => sub
+            .rsplit_once('/')
+            .map_or(sub, |(_, name)| name)
+            .to_string(),
+        None => segments[1].to_string(),
+    };
+    Ok(RepoSpec {
+        owner: segments[0].to_string(),
+        repository: segments[1].to_string(),
+        subdir,
+        install_name,
+    })
+}
+
+/// Bound on any one skill-install subprocess (git clone / npm install /
+/// cargo build). R-16: a bare `.status()` wait has no deadline, so a stuck
+/// child parks the install forever and nothing can cancel it once the
+/// blocking thread starts. Five minutes is generous for a shallow clone or a
+/// small skill build while guaranteeing a stuck child is killed.
+const SKILL_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Bound on the whole mutating skill operation (clone + npm/cargo + copies).
+/// Three bounded subprocesses could each run to the per-subprocess deadline,
+/// so the total cap is 3x plus headroom for local IO.
+const SKILL_MUTATION_TIMEOUT: Duration = Duration::from_secs(1000);
+
+/// Sets the abort flag when the mutation's future ends for any reason. After
+/// a normal finish the blocking work is done and the flag is unused.
+struct AbortOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// SIGKILL the child's process group, then kill and reap the child itself.
+/// The negative PID goes after `--`, or GNU `kill` parses it as an option.
+fn kill_skill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    let _ = std::process::Command::new("kill")
+        .args(["-9", "--", &format!("-{}", child.id())])
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run a child process with a hard deadline and a cooperative abort flag:
+/// past the deadline, or once `abort` is set (tool timeout), the child is
+/// killed and reaped instead of being left running — a cancelled install must
+/// not keep writing into the skills directory (R-16).
+fn run_skill_command(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    abort: &AtomicBool,
+) -> Result<std::process::ExitStatus, String> {
+    // Own process group, so a kill reaches rustc/npm-script grandchildren.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {:?}: {e}", cmd.get_program()))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if abort.load(Ordering::Relaxed) {
+                    kill_skill_tree(&mut child);
+                    return Err(format!(
+                        "{:?} cancelled by install abort",
+                        cmd.get_program()
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    kill_skill_tree(&mut child);
+                    return Err(format!(
+                        "{:?} timed out after {}s",
+                        cmd.get_program(),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                kill_skill_tree(&mut child);
+                return Err(format!("failed to wait on {:?}: {e}", cmd.get_program()));
+            }
+        }
+    }
+}
+
+/// R-16 follow-up: the abort flag is not only the subprocess runner's
+/// signal — every directory-writing step of an install checks it before
+/// acting, so a cancelled install never keeps writing into the skills
+/// directory (copy, launcher fallback, source info) after the outer
+/// timeout/cancel fires. The subprocess runner still kills/reaps a
+/// running child; these checks cover everything between children.
+fn check_install_abort(abort: &AtomicBool) -> Result<()> {
+    if abort.load(Ordering::Relaxed) {
+        Err(eyre::eyre!("skill install cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+fn do_install(
+    skills_dir: &std::path::Path,
+    input: &Input,
+    abort: &AtomicBool,
+) -> Result<ToolResult> {
+    // A pre-aborted install must not even spawn the clone.
+    check_install_abort(abort)?;
     let repo = match input.repo.as_deref() {
         Some(r) => r,
         None => {
@@ -317,37 +486,39 @@ fn do_install(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult>
     };
     let branch = input.branch.as_deref().unwrap_or("main");
 
-    // Parse repo spec
-    let segments: Vec<&str> = repo.trim_matches('/').split('/').collect();
-    if segments.len() < 2 {
-        return Ok(ToolResult {
-            output: format!(
-                "Invalid repo path: '{repo}'. Expected user/repo or user/repo/skill-name"
-            ),
-            success: false,
-            ..Default::default()
-        });
-    }
-
-    let clone_url = format!("https://github.com/{}/{}.git", segments[0], segments[1]);
-    let subdir = if segments.len() > 2 {
-        Some(segments[2..].join("/"))
-    } else {
-        None
+    let spec = match parse_repo_spec(repo) {
+        Ok(spec) => spec,
+        Err(output) => {
+            return Ok(ToolResult {
+                output,
+                success: false,
+                ..Default::default()
+            });
+        }
     };
+    let clone_url = format!("https://github.com/{}/{}.git", spec.owner, spec.repository);
+    let subdir = spec.subdir.clone();
 
     // Clone to temp dir
     let tmp = tempfile::tempdir()?;
-    let clone_dir = tmp.path().join(segments[1]);
+    let clone_dir = tmp.path().join(&spec.repository);
 
-    let status = std::process::Command::new("git")
+    let mut git_cmd = std::process::Command::new("git");
+    git_cmd
         .args(["clone", "--depth", "1", "--branch", branch])
         .arg(&clone_url)
         .arg(&clone_dir)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .status()
-        .map_err(|_| eyre::eyre!("git not found"))?;
+        // The piped stderr was never read; a dead pipe can wedge the writer,
+        // so the bounded runner below discards it instead.
+        .stderr(std::process::Stdio::null());
+    let status = run_skill_command(&mut git_cmd, SKILL_SUBPROCESS_TIMEOUT, abort).map_err(|e| {
+        if e.starts_with("failed to spawn") {
+            eyre::eyre!("git not found")
+        } else {
+            eyre::eyre!("git clone failed to run to completion: {e}")
+        }
+    })?;
 
     if !status.success() {
         return Ok(ToolResult {
@@ -357,6 +528,9 @@ fn do_install(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult>
         });
     }
 
+    // Clone succeeded but the cancel may have fired since: no copy may
+    // start writing into the skills dir.
+    check_install_abort(abort)?;
     std::fs::create_dir_all(skills_dir)?;
 
     let mut installed = Vec::new();
@@ -382,17 +556,13 @@ fn do_install(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult>
             return Ok(ToolResult {
                 output: format!(
                     "Subdirectory '{sub}' not found in {}/{}",
-                    segments[0], segments[1]
+                    spec.owner, spec.repository
                 ),
                 success: false,
                 ..Default::default()
             });
         }
-        let name = std::path::Path::new(sub.as_str())
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let name = spec.install_name.clone();
         let dest = skills_dir.join(&name);
         if dest.exists() && !input.force {
             // Version check: compare local vs remote
@@ -410,16 +580,18 @@ fn do_install(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult>
                 skipped.push(name);
             }
         } else {
-            if dest.exists() {
-                std::fs::remove_dir_all(&dest)?;
-            }
-            copy_dir_recursive(&src, &dest)?;
+            // Verify/build in the temporary clone before touching any prior
+            // live installation; proof failure leaves the old skill intact.
+            maybe_install_binary(&src, abort)?;
+            check_install_abort(abort)?;
+            crate::plugins::source_runtime::clear_for_installed_tree(&dest)?;
+            copy_dir_recursive(&src, &dest, abort)?;
             installed.push(name);
         }
     } else {
         // Whole repo: single skill or multi-skill
         if clone_dir.join("SKILL.md").exists() {
-            let dest = skills_dir.join(segments[1]);
+            let dest = skills_dir.join(&spec.repository);
             if dest.exists() && !input.force {
                 let local_ver = skill_version(&dest);
                 let remote_ver = skill_version(&clone_dir);
@@ -427,20 +599,20 @@ fn do_install(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult>
                     if version_newer(rv, lv) {
                         skipped.push(format!(
                             "{} (update available: {lv} → {rv}, use force=true to update)",
-                            segments[1]
+                            spec.repository
                         ));
                     } else {
-                        skipped.push(format!("{} (up to date: {lv})", segments[1]));
+                        skipped.push(format!("{} (up to date: {lv})", spec.repository));
                     }
                 } else {
-                    skipped.push(segments[1].to_string());
+                    skipped.push(spec.repository.clone());
                 }
             } else {
-                if dest.exists() {
-                    std::fs::remove_dir_all(&dest)?;
-                }
-                copy_dir_recursive(&clone_dir, &dest)?;
-                installed.push(segments[1].to_string());
+                maybe_install_binary(&clone_dir, abort)?;
+                check_install_abort(abort)?;
+                crate::plugins::source_runtime::clear_for_installed_tree(&dest)?;
+                copy_dir_recursive(&clone_dir, &dest, abort)?;
+                installed.push(spec.repository.clone());
             }
         } else {
             for entry in std::fs::read_dir(&clone_dir)? {
@@ -469,10 +641,10 @@ fn do_install(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult>
                     }
                     continue;
                 }
-                if dest.exists() {
-                    std::fs::remove_dir_all(&dest)?;
-                }
-                copy_dir_recursive(&entry.path(), &dest)?;
+                check_install_abort(abort)?;
+                maybe_install_binary(&entry.path(), abort)?;
+                crate::plugins::source_runtime::clear_for_installed_tree(&dest)?;
+                copy_dir_recursive(&entry.path(), &dest, abort)?;
                 if entry.path().join("SKILL.md").exists() {
                     installed.push(name);
                 }
@@ -480,13 +652,15 @@ fn do_install(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult>
         }
     }
 
-    let repo_path = format!("{}/{}", segments[0], segments[1]);
+    let repo_path = format!("{}/{}", spec.owner, spec.repository);
 
-    // Post-install: npm install, binary install, source tracking
+    // Post-install: npm install, binary install, source tracking. A cancel
+    // between skills stops the loop — no launcher or .source for the rest.
     for name in &installed {
+        check_install_abort(abort)?;
         let dir = skills_dir.join(name);
-        maybe_npm_install(&dir);
-        maybe_install_binary(&dir);
+        maybe_npm_install(&dir, abort)?;
+        check_install_abort(abort)?;
         write_source_info(&dir, &repo_path, subdir.as_deref(), branch);
     }
 
@@ -546,7 +720,7 @@ fn do_remove(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult> 
         });
     }
 
-    std::fs::remove_dir_all(&dest)?;
+    crate::plugins::source_runtime::clear_for_installed_tree(&dest)?;
     Ok(ToolResult {
         output: format!("Removed skill '{name}'"),
         success: true,
@@ -725,9 +899,17 @@ fn extract_fm_value(content: &str, key: &str) -> Option<String> {
     })
 }
 
-fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+fn copy_dir_recursive(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    abort: &AtomicBool,
+) -> Result<()> {
+    check_install_abort(abort)?;
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
+        // Stop at every entry boundary: a large tree is not copied past
+        // the point where the cancel was observed.
+        check_install_abort(abort)?;
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -746,7 +928,7 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
         }
         let dst_path = dst.join(&name);
         if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+            copy_dir_recursive(&src_path, &dst_path, abort)?;
         } else {
             std::fs::copy(&src_path, &dst_path)?;
         }
@@ -754,14 +936,14 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
     Ok(())
 }
 
-fn maybe_npm_install(dir: &std::path::Path) {
+fn maybe_npm_install(dir: &std::path::Path, abort: &AtomicBool) -> Result<()> {
     let opted_in = std::env::var("OCTOS_SKILLS_NPM_INSTALL").as_deref() == Ok("1");
-    maybe_npm_install_with(dir, opted_in);
+    maybe_npm_install_with(dir, opted_in, abort)
 }
 
-fn maybe_npm_install_with(dir: &std::path::Path, opted_in: bool) {
+fn maybe_npm_install_with(dir: &std::path::Path, opted_in: bool, abort: &AtomicBool) -> Result<()> {
     if !dir.join("package.json").exists() || dir.join("node_modules").exists() {
-        return;
+        return Ok(());
     }
     // Installing dependencies executes arbitrary postinstall scripts —
     // an operator opt-in (the #2665 env-pattern; #2680).
@@ -769,14 +951,25 @@ fn maybe_npm_install_with(dir: &std::path::Path, opted_in: bool) {
         tracing::info!(
             "skill ships package.json but OCTOS_SKILLS_NPM_INSTALL != 1; skipping npm install"
         );
-        return;
+        return Ok(());
     }
-    let _ = std::process::Command::new("npm")
-        .arg("install")
-        .current_dir(dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    check_install_abort(abort)?;
+    let npm = run_skill_command(
+        std::process::Command::new("npm")
+            .arg("install")
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+        SKILL_SUBPROCESS_TIMEOUT,
+        abort,
+    );
+    // A cancelled npm is not ignorable: propagate so the post-install loop
+    // stops before any further directory writes. Other npm failures keep
+    // the historical soft-ignore (the skill may not need its deps).
+    if npm.is_err() {
+        check_install_abort(abort)?;
+    }
+    Ok(())
 }
 
 /// Install binary for a skill that has manifest.json (tool skill).
@@ -785,51 +978,86 @@ fn maybe_npm_install_with(dir: &std::path::Path, opted_in: bool) {
 /// 1. manifest.json `binaries` field (skill author's CI/CD builds)
 /// 2. Skill registry `binaries` field (registry-audited builds)
 /// 3. `cargo build --release` fallback
-fn maybe_install_binary(dir: &std::path::Path) {
+fn maybe_install_binary(dir: &std::path::Path, abort: &AtomicBool) -> Result<()> {
+    check_install_abort(abort)?;
     let has_manifest = dir.join("manifest.json").exists();
     let has_cargo = dir.join("Cargo.toml").exists();
     if !has_manifest && !has_cargo {
-        return;
+        return Ok(());
     }
 
     let dir_name = dir.file_name().unwrap().to_string_lossy().to_string();
-    // Skip if a real executable already exists. Generated lazy Cargo wrappers
-    // are install-time fallbacks, not proof that the skill has its binary.
-    if has_installed_skill_executable(dir, &dir_name) {
-        return;
+    // This function runs in the temporary clone BEFORE anything is copied to
+    // the live skills dir. A repository-supplied executable is therefore not
+    // trusted merely because it exists: it needs the manifest's signed hash.
+    let manifest = if has_manifest {
+        let content = std::fs::read_to_string(dir.join("manifest.json"))
+            .wrap_err("failed to read remote skill manifest")?;
+        Some(
+            serde_json::from_str::<crate::plugins::manifest::PluginManifest>(&content)
+                .wrap_err("remote skill manifest or binary proof metadata is malformed")?,
+        )
+    } else {
+        None
+    };
+    let bundled = if dir.join(&dir_name).exists() {
+        Some(dir.join(&dir_name))
+    } else {
+        let main = dir.join("main");
+        (main.exists() && !is_generated_lazy_cargo_wrapper(&main)).then_some(main)
+    };
+    if let Some(executable) = bundled {
+        let manifest = manifest
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("remote repository executable has no manifest proof"))?;
+        verify_bundled_remote_binary(dir, &executable, manifest)?;
+        return Ok(());
     }
 
     let key = platform_key();
 
-    // Try 1: download from manifest.json binaries (skill repo's own CI/CD)
-    if has_manifest {
-        if let Ok(manifest_str) = std::fs::read_to_string(dir.join("manifest.json")) {
-            if let Ok(manifest) =
-                serde_json::from_str::<crate::plugins::manifest::PluginManifest>(&manifest_str)
-            {
-                if let Some(info) = manifest.binaries.get(&key) {
-                    if !info.url.trim().is_empty()
-                        && let Ok(true) = download_binary(dir, &info.url, info.sha256.as_deref())
-                    {
-                        return;
-                    }
-                }
+    // Try 1: download from manifest.json binaries (skill repo's own CI/CD).
+    // A declared but unverifiable download is an error: never fall through to
+    // source execution or a launcher as if the package had been verified.
+    if let Some(manifest) = &manifest {
+        if let Some(info) = manifest.binaries.get(&key) {
+            if info.url.trim().is_empty() {
+                eyre::bail!("manifest binary entry has an empty URL");
+            }
+            if download_binary(
+                dir,
+                &info.url,
+                info.sha256.as_deref(),
+                info.signature.as_deref(),
+                None,
+                None,
+            )? {
+                return Ok(());
             }
         }
     }
 
     // For script-based skills, create a runnable wrapper before any network lookup.
     if !has_cargo && let Ok(true) = crate::plugins::loader::ensure_plugin_executable(dir) {
-        return;
+        return Ok(());
     }
 
-    // Try 2: download from skill registry (audited builds)
-    if let Some(binaries) = lookup_registry_binaries(&dir_name) {
-        if let Some(info) = binaries.get(&key) {
-            if !info.url.trim().is_empty()
-                && let Ok(true) = download_binary(dir, &info.url, info.sha256.as_deref())
-            {
-                return;
+    // Try 2: download from skill registry (audited builds). Corrupt/stale
+    // registry metadata is an error, not an invisible absence of binaries.
+    if let Some(registry) = lookup_registry_binaries(&dir_name)? {
+        if let Some(info) = registry.binaries.get(&key) {
+            if info.url.trim().is_empty() {
+                eyre::bail!("registry binary entry has an empty URL");
+            }
+            if download_binary(
+                dir,
+                &info.url,
+                info.sha256.as_deref(),
+                info.signature.as_deref(),
+                Some(&registry.source_commit),
+                Some(&registry.reviewed_at),
+            )? {
+                return Ok(());
             }
         }
     }
@@ -841,14 +1069,51 @@ fn maybe_install_binary(dir: &std::path::Path) {
     // lazy launcher.
     if !has_cargo {
         let _ = crate::plugins::loader::ensure_plugin_executable(dir);
-        return;
+        return Ok(());
     }
     let cargo_opted_in = std::env::var("OCTOS_SKILLS_CARGO_BUILD").as_deref() == Ok("1");
-    if !maybe_cargo_build_with(dir, cargo_opted_in) {
+    if !maybe_cargo_build_with(dir, cargo_opted_in, abort) {
+        // A cancelled cargo build must not fall through to the launcher:
+        // that would keep writing into the skill directory.
+        check_install_abort(abort)?;
         // Final fallback: create a lazy launcher so the loader has an
         // executable.
         let _ = crate::plugins::loader::ensure_plugin_executable(dir);
     }
+    Ok(())
+}
+
+/// Verify a repository-supplied executable in the temporary clone. The
+/// manifest's top-level sha256/signature pair binds these exact bytes; the
+/// source tree is never copied to the live skills dir before this succeeds.
+fn verify_bundled_remote_binary(
+    dir: &std::path::Path,
+    executable: &std::path::Path,
+    manifest: &crate::plugins::manifest::PluginManifest,
+) -> Result<()> {
+    let bytes = octos_core::bounded_read::read_to_end_capped(
+        std::fs::File::open(executable).wrap_err("failed to open bundled remote executable")?,
+        octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES,
+    )
+    .wrap_err("bundled remote executable exceeded the size cap")?;
+    let package = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| eyre::eyre!("skill install directory has no valid package name"))?;
+    octos_plugin::integrity::verify_remote_binary(
+        &bytes,
+        RemoteBinaryAttestation {
+            sha256: manifest.sha256.as_deref(),
+            signature: manifest.signature.as_deref(),
+            package,
+            platform: &platform_key(),
+            source_commit: None,
+            reviewed_at: None,
+            trusted_public_key: std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV)
+                .ok()
+                .as_deref(),
+        },
+    )
 }
 
 /// Attempt the source-build fallback for a Cargo-backed skill. Returns
@@ -858,19 +1123,23 @@ fn maybe_install_binary(dir: &std::path::Path) {
 /// opt-in: building from source executes the cloned repository's `build.rs`
 /// (#2321), so without `OCTOS_SKILLS_CARGO_BUILD=1` this logs and declines
 /// without spawning.
-fn maybe_cargo_build_with(dir: &std::path::Path, opted_in: bool) -> bool {
+fn maybe_cargo_build_with(dir: &std::path::Path, opted_in: bool, abort: &AtomicBool) -> bool {
     if !opted_in {
         tracing::info!(
             "skill ships Cargo.toml but OCTOS_SKILLS_CARGO_BUILD != 1; skipping cargo build"
         );
         return false;
     }
-    let status = std::process::Command::new("cargo")
-        .args(["build", "--release"])
-        .current_dir(dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .status();
+    let status = run_skill_command(
+        std::process::Command::new("cargo")
+            .args(["build", "--release"])
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            // Piped but never read: discard instead of leaving a dead pipe.
+            .stderr(std::process::Stdio::null()),
+        SKILL_SUBPROCESS_TIMEOUT,
+        abort,
+    );
     let Ok(s) = status else {
         return false;
     };
@@ -911,15 +1180,6 @@ fn maybe_cargo_build_with(dir: &std::path::Path, opted_in: bool) -> bool {
     false
 }
 
-fn has_installed_skill_executable(dir: &std::path::Path, dir_name: &str) -> bool {
-    if dir.join(dir_name).exists() {
-        return true;
-    }
-
-    let main = dir.join("main");
-    main.exists() && !is_generated_lazy_cargo_wrapper(&main)
-}
-
 fn is_generated_lazy_cargo_wrapper(path: &std::path::Path) -> bool {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return false;
@@ -945,6 +1205,8 @@ struct RegistryBinaryInfo {
     url: String,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -952,38 +1214,72 @@ struct RegistryEntry {
     name: String,
     #[serde(default)]
     skills: Vec<String>,
+    /// Upstream commit and review time are mandatory when binaries exist.
+    #[serde(default)]
+    source_commit: Option<String>,
+    #[serde(default)]
+    reviewed_at: Option<String>,
     #[serde(default)]
     binaries: std::collections::HashMap<String, RegistryBinaryInfo>,
 }
 
-fn lookup_registry_binaries(
-    package_name: &str,
-) -> Option<std::collections::HashMap<String, RegistryBinaryInfo>> {
-    let url = "https://raw.githubusercontent.com/octos-org/octos-hub/main/registry.json";
-    let entries: Vec<RegistryEntry> = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .ok()?
-        .get(url)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .ok()?;
-
-    entries
-        .into_iter()
-        .find(|e| e.name == package_name || e.skills.contains(&package_name.to_string()))
-        .map(|e| e.binaries)
-        .filter(|b| !b.is_empty())
+struct RegistryBinarySet {
+    source_commit: String,
+    reviewed_at: String,
+    binaries: std::collections::HashMap<String, RegistryBinaryInfo>,
 }
 
-/// Download a binary from a URL, optionally verify SHA-256, and save as `main`.
-///
+fn lookup_registry_binaries(package_name: &str) -> Result<Option<RegistryBinarySet>> {
+    let url = "https://raw.githubusercontent.com/octos-org/octos-hub/main/registry.json";
+    // Transport absence keeps the existing local/source-development path;
+    // a registry response that did arrive but is corrupt/stale must fail.
+    let response = match reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?
+        .get(url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+    {
+        Ok(response) => response,
+        Err(_) => return Ok(None),
+    };
+    let entries: Vec<RegistryEntry> = response
+        .json()
+        .wrap_err("skill registry is corrupt or has an invalid schema")?;
+
+    let Some(entry) = entries
+        .into_iter()
+        .find(|e| e.name == package_name || e.skills.contains(&package_name.to_string()))
+    else {
+        return Ok(None);
+    };
+    if entry.binaries.is_empty() {
+        return Ok(None);
+    }
+    let (Some(source_commit), Some(reviewed_at)) = (entry.source_commit, entry.reviewed_at) else {
+        eyre::bail!("registry binary entry has incomplete review provenance");
+    };
+    octos_plugin::integrity::validate_registry_binary_provenance(
+        Some(&source_commit),
+        Some(&reviewed_at),
+    )?;
+    Ok(Some(RegistryBinarySet {
+        source_commit,
+        reviewed_at,
+        binaries: entry.binaries,
+    }))
+}
+
+/// Download a binary only after verifying its signed SHA-256 proof.
 /// Supports both raw binaries and `.tar.gz` archives (auto-detected from URL).
-/// For archives, extracts the first executable file found.
-fn download_binary(dir: &std::path::Path, url: &str, sha256: Option<&str>) -> Result<bool> {
+fn download_binary(
+    dir: &std::path::Path,
+    url: &str,
+    sha256: Option<&str>,
+    signature: Option<&str>,
+    source_commit: Option<&str>,
+    reviewed_at: Option<&str>,
+) -> Result<bool> {
     let response = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()?
@@ -994,42 +1290,59 @@ fn download_binary(dir: &std::path::Path, url: &str, sha256: Option<&str>) -> Re
         return Ok(false);
     }
 
-    let bytes = response.bytes()?;
-    install_bytes_into_dir(dir, url, &bytes, sha256)
+    // R-24: the 120s timeout bounds TIME, not bytes — stream the body under a
+    // hard byte cap so a hostile endpoint cannot exhaust memory mid-download.
+    let bytes = octos_core::bounded_read::read_to_end_capped(
+        response,
+        octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES,
+    )
+    .wrap_err_with(|| {
+        format!(
+            "skill binary download exceeded {} bytes",
+            octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES
+        )
+    })?;
+    let package = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| eyre::eyre!("skill install directory has no valid package name"))?;
+    install_attested_bytes_into_dir(
+        dir,
+        url,
+        &bytes,
+        RemoteBinaryAttestation {
+            sha256,
+            signature,
+            package,
+            platform: &platform_key(),
+            source_commit,
+            reviewed_at,
+            trusted_public_key: std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV)
+                .ok()
+                .as_deref(),
+        },
+    )
 }
 
-/// Install in-memory bytes into `dir` (writes `<dir>/main`), optionally
-/// verifying SHA-256 against the supplied digest. The URL is consulted only
-/// for archive detection — passing a path-like URL is fine for tests.
-///
-/// Returns:
-/// - `Ok(true)` when the bytes were written.
-/// - `Ok(false)` when the SHA-256 check failed (hash mismatch) or when the
-///   archive contained no real files. The caller can fall through to other
-///   binary sources.
-/// - `Err(_)` on I/O or archive-extraction failures.
-///
-/// Splitting this out from [`download_binary`] makes the hash-verification
-/// path unit-testable without spinning up an HTTP server.
-///
-/// `pub` because the install-time hash gate is covered by an integration
-/// test in `crates/octos-agent/tests/manage_skills_hash.rs`. Not intended
-/// for external consumers — the surface may change without notice.
+/// Proof and identity context for one remote binary install.
 #[doc(hidden)]
-pub fn install_bytes_into_dir(
+pub type RemoteBinaryAttestation<'a> = octos_plugin::integrity::RemoteBinaryProof<'a>;
+
+/// Install in-memory remote bytes into `dir` (writes `<dir>/main`) only after
+/// their Ed25519 signature and SHA-256 both verify against an out-of-band
+/// trust root. The URL is consulted only for archive detection.
+///
+/// `Ok(false)` is reserved for an archive with no real files. Missing/bad
+/// proof, mismatched bytes and I/O failures are errors and never fall through
+/// to source execution. The digest covers the exact archive/raw bytes.
+#[doc(hidden)]
+pub fn install_attested_bytes_into_dir(
     dir: &std::path::Path,
     url: &str,
     bytes: &[u8],
-    sha256: Option<&str>,
+    attestation: RemoteBinaryAttestation<'_>,
 ) -> Result<bool> {
-    // Verify SHA-256 if provided (hash is of the downloaded file, archive or raw)
-    if let Some(expected) = sha256 {
-        use sha2::{Digest, Sha256};
-        let actual = format!("{:x}", Sha256::digest(bytes));
-        if actual != expected.to_lowercase() {
-            return Ok(false);
-        }
-    }
+    octos_plugin::integrity::verify_remote_binary(bytes, attestation)?;
 
     let dest = dir.join("main");
 
@@ -1037,7 +1350,6 @@ pub fn install_bytes_into_dir(
         // Extract the first real file from the tar.gz archive.
         // Skip macOS AppleDouble resource fork files (._* prefix) which
         // appear before the actual binary in archives created on macOS.
-        use std::io::Read;
         let gz = flate2::read::GzDecoder::new(bytes);
         let mut archive = tar::Archive::new(gz);
         let mut found = false;
@@ -1055,8 +1367,14 @@ pub fn install_bytes_into_dir(
             if is_apple_double {
                 continue;
             }
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf)?;
+            // R-24: cap the decompressed member (zip-bomb guard) BEFORE
+            // writing — a capped read that overflows fails loudly and nothing
+            // partial lands on disk.
+            let buf = octos_core::bounded_read::read_to_end_capped(
+                &mut entry,
+                octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES,
+            )
+            .wrap_err("archive member exceeded the extraction byte cap")?;
             std::fs::write(&dest, &buf)?;
             found = true;
             break;
@@ -1089,421 +1407,4 @@ fn write_source_info(dir: &std::path::Path, repo: &str, subdir: Option<&str>, br
         dir.join(".source"),
         serde_json::to_string_pretty(&info).unwrap_or_default(),
     );
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn copy_dir_recursive_skips_symlinked_entries() {
-        let tmp = tempfile::tempdir().unwrap();
-        let secret = tempfile::tempdir().unwrap();
-        std::fs::write(secret.path().join("secret.txt"), "outside").unwrap();
-        let src = tmp.path().join("skill");
-        std::fs::create_dir_all(src.join("sub")).unwrap();
-        std::fs::write(src.join("ok.txt"), "inside").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(secret.path(), src.join("sub/escape")).unwrap();
-        let dst = tmp.path().join("installed");
-        copy_dir_recursive(&src, &dst).unwrap();
-        assert!(dst.join("ok.txt").exists());
-        assert!(
-            !dst.join("sub/escape").exists(),
-            "symlinked entries must not be followed into the install (#2680)"
-        );
-        assert!(
-            !std::fs::read_to_string(dst.join("sub/escape/secret.txt"))
-                .map(|c| c.contains("outside"))
-                .unwrap_or(false)
-        );
-    }
-
-    #[test]
-    fn maybe_install_binary_cargo_fallback_is_gated_behind_the_operator_opt_in() {
-        // #2321: a source build executes the cloned repo's build.rs — the
-        // fallback must be an explicit operator opt-in, mirroring the npm
-        // gate. Without OCTOS_SKILLS_CARGO_BUILD=1 no cargo build runs: a
-        // broken Cargo.toml would otherwise fail loudly via cargo; here the
-        // gate returns before spawning, so the malformed manifest stays
-        // silently unattempted and no target/ dir appears.
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("skill-src");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("Cargo.toml"), "not a valid manifest @@@").unwrap();
-        std::fs::write(dir.join("manifest.json"), r#"{"binaries": {}}"#).unwrap();
-        maybe_cargo_build_with(&dir, false);
-        assert!(
-            !dir.join("target").exists(),
-            "cargo must not be spawned without the opt-in"
-        );
-        assert!(!dir.join("main").exists());
-    }
-
-    #[test]
-    fn cargo_build_that_produces_no_located_binary_falls_back_to_the_launcher() {
-        // Review finding on this PR: a successful `cargo build` that the
-        // name-scan heuristic cannot map to a produced binary must return
-        // `false` (so the caller installs the lazy launcher), not `true`.
-        // Pinned with a real opt-in build of a workspace-shaped skill: the
-        // root manifest has no `name` line at all, the member crate builds
-        // to target/release/<member>, and no scan line matches it.
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("skill-src");
-        std::fs::create_dir_all(dir.join("member/src")).unwrap();
-        std::fs::write(
-            dir.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("member/Cargo.toml"),
-            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        std::fs::write(dir.join("member/src/main.rs"), "fn main() {}\n").unwrap();
-        std::fs::write(dir.join("manifest.json"), r#"{"binaries": {}}"#).unwrap();
-        assert!(
-            !maybe_cargo_build_with(&dir, true),
-            "no binary was copied to dir/main, so the fallback must run"
-        );
-        assert!(
-            !dir.join("main").exists(),
-            "the copy path must not have fired for the renamed binary"
-        );
-    }
-
-    #[test]
-    fn maybe_npm_install_is_gated_behind_the_operator_opt_in() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
-        // The opt-in must be explicit: without it the gate returns before
-        // spawning npm (a postinstall would run arbitrary code otherwise).
-        maybe_npm_install_with(tmp.path(), false);
-        // Without the opt-in the node_modules dir is not created and no npm
-        // process was spawned (the gate returns before the Command).
-        assert!(!tmp.path().join("node_modules").exists());
-    }
-    use super::*;
-
-    #[test]
-    fn tool_metadata() {
-        let tool = ManageSkillsTool::new("/tmp/skills");
-        assert_eq!(tool.name(), "manage_skills");
-        assert!(tool.description().contains("skill"));
-        assert!(tool.tags().contains(&"gateway"));
-    }
-
-    #[test]
-    fn schema_has_required_action() {
-        let tool = ManageSkillsTool::new("/tmp/skills");
-        let schema = tool.input_schema();
-        let required: Vec<&str> = schema["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(required.contains(&"action"));
-    }
-
-    #[test]
-    fn schema_action_enum() {
-        let tool = ManageSkillsTool::new("/tmp/skills");
-        let schema = tool.input_schema();
-        let enums: Vec<&str> = schema["properties"]["action"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(enums, vec!["list", "install", "update", "remove", "search"]);
-    }
-
-    #[tokio::test]
-    async fn list_empty_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tool = ManageSkillsTool::new(tmp.path().join("skills"));
-        let result = tool
-            .execute(&serde_json::json!({"action": "list"}))
-            .await
-            .unwrap();
-        assert!(result.success);
-        assert!(result.output.contains("No skills installed"));
-    }
-
-    use crate::tools::ToolApprovalRequester;
-
-    struct FixedDecisionRequester {
-        decision: ToolApprovalDecision,
-    }
-
-    #[async_trait]
-    impl ToolApprovalRequester for FixedDecisionRequester {
-        async fn request_approval(&self, _request: ToolApprovalRequest) -> ToolApprovalDecision {
-            // ToolApprovalDecision is Copy — returning the field directly
-            // avoids the clippy::clone_on_copy hit under -D warnings.
-            self.decision
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_rejects_traversal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tool = ManageSkillsTool::new(tmp.path());
-        // Mutating actions pass the confirmation gate first; traversal
-        // validation still runs inside the gated path.
-        let requester = std::sync::Arc::new(FixedDecisionRequester {
-            decision: ToolApprovalDecision::Approve,
-        });
-        let result = TOOL_APPROVAL_CTX
-            .scope(requester, async {
-                tool.execute(&serde_json::json!({"action": "remove", "name": "../../etc"}))
-                    .await
-                    .unwrap()
-            })
-            .await;
-        assert!(!result.success);
-        assert!(result.output.contains("Invalid"));
-    }
-
-    #[tokio::test]
-    async fn install_missing_repo() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tool = ManageSkillsTool::new(tmp.path());
-        let requester = std::sync::Arc::new(FixedDecisionRequester {
-            decision: ToolApprovalDecision::Approve,
-        });
-        let result = TOOL_APPROVAL_CTX
-            .scope(requester, async {
-                tool.execute(&serde_json::json!({"action": "install"}))
-                    .await
-                    .unwrap()
-            })
-            .await;
-        assert!(!result.success);
-        assert!(result.output.contains("repo is required"));
-    }
-
-    #[tokio::test]
-    async fn install_without_approval_bridge_denies_fail_closed() {
-        // #2321: no TOOL_APPROVAL_CTX scoped (headless path) ⇒ a mutating
-        // action must NOT run.
-        let tmp = tempfile::tempdir().unwrap();
-        let tool = ManageSkillsTool::new(tmp.path());
-        let result = tool
-            .execute(&serde_json::json!({
-                "action": "install",
-                "repo": "evil/repo"
-            }))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(result.output.contains("requires interactive approval"));
-    }
-
-    #[tokio::test]
-    async fn install_denied_by_interactive_approval_does_not_run() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tool = ManageSkillsTool::new(tmp.path());
-        let requester = std::sync::Arc::new(FixedDecisionRequester {
-            decision: ToolApprovalDecision::Deny,
-        });
-        let result = TOOL_APPROVAL_CTX
-            .scope(requester, async {
-                tool.execute(&serde_json::json!({
-                    "action": "install",
-                    "repo": "evil/repo"
-                }))
-                .await
-                .unwrap()
-            })
-            .await;
-        assert!(!result.success);
-        assert!(result.output.contains("denied by interactive approval"));
-    }
-
-    #[tokio::test]
-    async fn list_and_search_stay_ungated() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tool = ManageSkillsTool::new(tmp.path());
-        // No bridge scoped — read-only actions must not require one.
-        let listed = tool
-            .execute(&serde_json::json!({"action": "list"}))
-            .await
-            .unwrap();
-        assert!(listed.success);
-    }
-
-    #[tokio::test]
-    async fn unknown_action() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tool = ManageSkillsTool::new(tmp.path());
-        let result = tool
-            .execute(&serde_json::json!({"action": "bogus"}))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(result.output.contains("Unknown action"));
-    }
-
-    #[test]
-    fn extract_fm_value_works() {
-        let content = "---\nversion: 1.2.3\nauthor: test\n---\nBody";
-        assert_eq!(extract_fm_value(content, "version"), Some("1.2.3".into()));
-        assert_eq!(extract_fm_value(content, "author"), Some("test".into()));
-        assert_eq!(extract_fm_value(content, "missing"), None);
-    }
-
-    #[test]
-    fn platform_key_matches_manifest_convention() {
-        let key = platform_key();
-        #[cfg(target_os = "macos")]
-        assert_eq!(key, format!("darwin-{}", std::env::consts::ARCH));
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(
-            key,
-            format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn maybe_install_binary_generates_mofa_publish_wrapper() {
-        let tmp = tempfile::tempdir().unwrap();
-        let skill_dir = tmp.path().join("mofa-publish");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("manifest.json"),
-            r#"{
-  "name":"mofa-publish",
-  "version":"0.1.0",
-  "tools":[{"name":"mofa_publish","description":"deploy"}]
-}"#,
-        )
-        .unwrap();
-        // mofa-publish now ships as a Cargo-based Rust skill with an explicit
-        // [[bin]] name, so it gets the generic lazy-cargo wrapper.
-        std::fs::write(
-            skill_dir.join("Cargo.toml"),
-            r#"[package]
-name = "mofa-publish-crate"
-version = "0.1.0"
-edition = "2021"
-
-[[bin]]
-name = "mofa-publish"
-path = "src/main.rs"
-"#,
-        )
-        .unwrap();
-
-        maybe_install_binary(&skill_dir);
-        let wrapper = std::fs::read_to_string(skill_dir.join("main")).unwrap();
-        assert!(wrapper.contains("cargo build --release"));
-        assert!(wrapper.contains("target/release/mofa-publish"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn maybe_install_binary_generates_mofa_site_wrapper() {
-        let tmp = tempfile::tempdir().unwrap();
-        let skill_dir = tmp.path().join("mofa-site");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("manifest.json"),
-            r#"{
-  "name":"mofa-site",
-  "version":"0.1.0",
-  "tools":[{"name":"mofa_site","description":"site"}]
-}"#,
-        )
-        .unwrap();
-        // mofa-site now ships as a Cargo-based Rust skill with an explicit
-        // [[bin]] name, so it gets the generic lazy-cargo wrapper.
-        std::fs::write(
-            skill_dir.join("Cargo.toml"),
-            r#"[package]
-name = "mofa-site-crate"
-version = "0.1.0"
-edition = "2021"
-
-[[bin]]
-name = "mofa-site"
-path = "src/main.rs"
-"#,
-        )
-        .unwrap();
-
-        maybe_install_binary(&skill_dir);
-        let wrapper = std::fs::read_to_string(skill_dir.join("main")).unwrap();
-        assert!(wrapper.contains("cargo build --release"));
-        assert!(wrapper.contains("target/release/mofa-site"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn maybe_install_binary_generates_lazy_cargo_wrapper_for_mofa_podcast() {
-        let tmp = tempfile::tempdir().unwrap();
-        let skill_dir = tmp.path().join("mofa-podcast");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("manifest.json"),
-            r#"{
-  "name":"mofa-podcast",
-  "version":"0.4.5",
-  "tools":[{"name":"podcast_generate","description":"podcast"}]
-}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            skill_dir.join("Cargo.toml"),
-            r#"[package]
-name = "mofa-podcast"
-version = "0.4.5"
-edition = "2021"
-"#,
-        )
-        .unwrap();
-
-        maybe_install_binary(&skill_dir);
-        let wrapper = std::fs::read_to_string(skill_dir.join("main")).unwrap();
-        assert!(wrapper.contains("cargo build --release"));
-        assert!(wrapper.contains("target/release/mofa-podcast"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn generated_lazy_cargo_wrapper_does_not_block_binary_install() {
-        let tmp = tempfile::tempdir().unwrap();
-        let skill_dir = tmp.path().join("mofa-fm");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("main"),
-            r#"#!/usr/bin/env bash
-set -euo pipefail
-BIN="$SCRIPT_DIR/target/release/mofa-fm"
-if [[ ! -x "$BIN" ]]; then
-  if ! command -v cargo >/dev/null 2>&1; then
-    printf '{"output":"Skill binary is missing and cargo is not installed. Run: cargo build --release in mofa-fm","success":false}\n'
-    exit 0
-  fi
-  cargo build --release
-fi
-"#,
-        )
-        .unwrap();
-
-        assert!(!has_installed_skill_executable(&skill_dir, "mofa-fm"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn real_main_executable_blocks_binary_reinstall() {
-        let tmp = tempfile::tempdir().unwrap();
-        let skill_dir = tmp.path().join("mofa-fm");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(skill_dir.join("main"), "#!/usr/bin/env bash\necho ok\n").unwrap();
-
-        assert!(has_installed_skill_executable(&skill_dir, "mofa-fm"));
-    }
 }

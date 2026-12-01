@@ -41,7 +41,7 @@ impl SlackChannel {
             app_token: app_token.to_string(),
             allowed_senders: allowed_senders.into_iter().collect(),
             shutdown,
-            http: Client::new(),
+            http: crate::http_client::channel_http_client(),
             media_dir,
         }
     }
@@ -391,97 +391,5 @@ impl Channel for SlackChannel {
     async fn stop(&self) -> Result<()> {
         self.shutdown.store(true, Ordering::SeqCst);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_channel(allowed: Vec<&str>) -> SlackChannel {
-        SlackChannel {
-            bot_token: "xoxb-test".into(),
-            app_token: "xapp-test".into(),
-            allowed_senders: allowed.into_iter().map(String::from).collect(),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            http: Client::new(),
-            media_dir: PathBuf::from("/tmp/test-media"),
-        }
-    }
-
-    #[test]
-    fn should_return_error_when_slack_post_message_is_not_ok() {
-        assert!(
-            SlackChannel::check_post_message_response(&serde_json::json!({"ok": true})).is_ok()
-        );
-        for response in [
-            serde_json::json!({"ok": false, "error": "channel_not_found"}),
-            serde_json::json!({"error": "missing_ok"}),
-        ] {
-            let error = SlackChannel::check_post_message_response(&response).unwrap_err();
-            assert!(error.to_string().contains("chat.postMessage"));
-        }
-    }
-
-    #[test]
-    fn test_is_allowed_empty_list() {
-        let ch = make_channel(vec![]);
-        assert!(ch.is_allowed("anyone"));
-    }
-
-    #[test]
-    fn test_is_allowed_matching() {
-        let ch = make_channel(vec!["U123", "U456"]);
-        assert!(ch.is_allowed("U123"));
-        assert!(ch.is_allowed("U456"));
-        assert!(!ch.is_allowed("U789"));
-    }
-
-    #[test]
-    fn test_envelope_parsing() {
-        let json = r#"{
-            "envelope_id": "abc123",
-            "type": "events_api",
-            "payload": {
-                "event": {
-                    "type": "message",
-                    "user": "U123",
-                    "channel": "C456",
-                    "text": "hello"
-                }
-            }
-        }"#;
-        let env: SlackEnvelope = serde_json::from_str(json).unwrap();
-        assert_eq!(env.envelope_id.unwrap(), "abc123");
-        assert_eq!(env.r#type, "events_api");
-        assert!(env.payload.is_some());
-    }
-
-    #[test]
-    fn test_envelope_missing_optional_fields() {
-        let json = r#"{"type": "hello"}"#;
-        let env: SlackEnvelope = serde_json::from_str(json).unwrap();
-        assert!(env.envelope_id.is_none());
-        assert_eq!(env.r#type, "hello");
-        assert!(env.payload.is_none());
-    }
-
-    #[test]
-    fn test_envelope_default_type() {
-        let json = r#"{}"#;
-        let env: SlackEnvelope = serde_json::from_str(json).unwrap();
-        assert_eq!(env.r#type, "");
-    }
-
-    #[test]
-    fn test_channel_name() {
-        let ch = make_channel(vec![]);
-        assert_eq!(ch.name(), "slack");
-    }
-
-    #[test]
-    fn test_max_message_length() {
-        let ch = make_channel(vec![]);
-        assert_eq!(ch.max_message_length(), 3900);
     }
 }

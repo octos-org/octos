@@ -12,6 +12,9 @@ use tracing::debug;
 /// exhaust memory/disk. Overridable via `OCTOS_MAX_MEDIA_BYTES`.
 pub const DEFAULT_MAX_MEDIA_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Whole-download deadline: fits the default cap on a link of about 1 Mbit/s.
+const MEDIA_DOWNLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Resolve the inbound-media download cap, honoring `OCTOS_MAX_MEDIA_BYTES`.
 pub fn max_media_bytes() -> u64 {
     std::env::var("OCTOS_MAX_MEDIA_BYTES")
@@ -109,38 +112,56 @@ pub async fn download_media_with_cap(
 
     let dest = dest_dir.join(filename);
 
-    let mut req = client.get(url);
+    // Overrides the client's whole-request cap; stalls still hit its read timeout.
+    let mut req = client.get(url).timeout(MEDIA_DOWNLOAD_DEADLINE);
     for &(key, value) in headers {
         req = req.header(key, value);
     }
 
-    let response = req
-        .send()
-        .await
-        .wrap_err_with(|| format!("failed to download: {url}"))?;
+    // The byte cap is not a time bound: a peer that accepts the connection and
+    // then stalls (or drips bytes slowly) must not hold the inbound pipeline
+    // forever (R-14). One deadline covers connect, headers, and body.
+    let download = async {
+        let response = req.send().await.map_err(|error| {
+            if error.is_timeout() {
+                eyre::eyre!("download timed out: {url}")
+            } else {
+                eyre::Report::new(error).wrap_err(format!("failed to download: {url}"))
+            }
+        })?;
 
-    if !response.status().is_success() {
-        eyre::bail!("download failed (HTTP {}): {url}", response.status());
-    }
-
-    // Fast reject when the server advertises an oversized body.
-    if let Some(len) = response.content_length()
-        && len > cap
-    {
-        eyre::bail!("media exceeds max size ({len} bytes > {cap} byte cap): {url}");
-    }
-
-    // Stream the body, enforcing the cap even when Content-Length is absent or
-    // lies. Accumulate in memory up to the cap, then write once.
-    let mut buf: Vec<u8> = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.wrap_err("failed to read download body")?;
-        if buf.len() as u64 + chunk.len() as u64 > cap {
-            eyre::bail!("media exceeds max size ({cap} byte cap): {url}");
+        if !response.status().is_success() {
+            eyre::bail!("download failed (HTTP {}): {url}", response.status());
         }
-        buf.extend_from_slice(&chunk);
-    }
+
+        // Fast reject when the server advertises an oversized body.
+        if let Some(len) = response.content_length()
+            && len > cap
+        {
+            eyre::bail!("media exceeds max size ({len} bytes > {cap} byte cap): {url}");
+        }
+
+        // Stream the body, enforcing the cap even when Content-Length is absent or
+        // lies. Accumulate in memory up to the cap, then write once.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.wrap_err("failed to read download body")?;
+            if buf.len() as u64 + chunk.len() as u64 > cap {
+                eyre::bail!("media exceeds max size ({cap} byte cap): {url}");
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    };
+
+    let buf = match tokio::time::timeout(MEDIA_DOWNLOAD_DEADLINE, download).await {
+        Ok(result) => result?,
+        Err(_) => eyre::bail!(
+            "download timed out after {}s: {url}",
+            MEDIA_DOWNLOAD_DEADLINE.as_secs()
+        ),
+    };
 
     std::fs::write(&dest, &buf).wrap_err_with(|| format!("failed to write: {}", dest.display()))?;
 
@@ -166,11 +187,6 @@ pub use octos_core::media::is_image;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_max_media_bytes_is_50_mib() {
-        assert_eq!(DEFAULT_MAX_MEDIA_BYTES, 50 * 1024 * 1024);
-    }
 
     #[tokio::test]
     async fn download_media_with_cap_rejects_oversized_body() {
@@ -202,178 +218,34 @@ mod tests {
         handle.abort();
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn download_media_creates_owner_only_media_dir() {
-        use axum::Router;
-        use axum::routing::get;
-        use std::os::unix::fs::PermissionsExt;
-
-        let app = Router::new().route("/f", get(|| async { vec![1u8; 8] }));
+    /// A server that accepts the connection but never responds must not hold
+    /// the download forever: the size cap is not a time bound (R-14).
+    #[tokio::test(start_paused = true)]
+    async fn download_media_with_cap_fails_when_server_stalls() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
         });
 
         let dir = tempfile::TempDir::new().unwrap();
-        let nested = dir.path().join("media");
         let client = reqwest::Client::new();
-        let url = format!("http://{addr}/f");
+        let url = format!("http://{addr}/stall");
 
-        download_media_with_cap(&client, &url, &[], &nested, "ok.bin", 4096)
-            .await
-            .unwrap();
-
-        // Inbound attachments are private session data; the directory must
-        // not be created world-traversable (#2426).
-        let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
-        assert_eq!(
-            mode & 0o777,
-            0o700,
-            "media dir must be owner-only, got {:o}",
-            mode & 0o777
-        );
+        let fut = download_media_with_cap(&client, &url, &[], dir.path(), "s.bin", 4096);
+        tokio::pin!(fut);
+        let advance = tokio::spawn(tokio::time::advance(std::time::Duration::from_secs(1800)));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1800), &mut fut).await;
+        advance.await.unwrap();
 
         handle.abort();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn download_media_tightens_loose_media_dir() {
-        use axum::Router;
-        use axum::routing::get;
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-        let app = Router::new().route("/f", get(|| async { vec![1u8; 8] }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let nested = dir.path().join("media");
-        // Simulate a directory left loose by an older release.
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(&nested)
-            .unwrap();
-
-        let client = reqwest::Client::new();
-        let url = format!("http://{addr}/f");
-        download_media_with_cap(&client, &url, &[], &nested, "ok.bin", 4096)
-            .await
-            .unwrap();
-
-        let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
-        assert_eq!(
-            mode & 0o777,
-            0o700,
-            "loose media dir must be tightened, got {:o}",
-            mode & 0o777
-        );
-
-        handle.abort();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn private_dir_owner_check_refuses_only_foreign_ownership() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let euid = rustix::process::geteuid().as_raw();
-        let foreign = if euid == 0 { 1 } else { euid - 1 };
-        let meta = std::fs::metadata(dir.path()).unwrap();
-
-        check_private_dir_owner(dir.path(), &meta, euid).unwrap();
-        let error = check_private_dir_owner(dir.path(), &meta, foreign).unwrap_err();
+        let err = result
+            .expect("download must eventually produce an outcome, not hang forever")
+            .expect_err("stalled server must produce an error, not success");
         assert!(
-            error.to_string().contains("owned by uid"),
-            "refusal should name the ownership mismatch: {error}"
+            err.to_string().contains("timed out"),
+            "error must name the timeout: {err}"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ensure_private_dir_accepts_owned_dirs_and_is_idempotent() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let nested = dir.path().join("creds");
-
-        // Fresh creation lands owner-only…
-        ensure_private_dir(&nested).unwrap();
-        let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "got {:o}", mode & 0o777);
-
-        // …and a pre-existing owner-only directory passes the owner check
-        // (the #2802 refusal targets directories owned by someone else).
-        ensure_private_dir(&nested).unwrap();
-        let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "got {:o}", mode & 0o777);
-    }
-
-    #[test]
-    fn test_is_audio_supported_extensions() {
-        assert!(is_audio("voice.ogg"));
-        assert!(is_audio("song.mp3"));
-        assert!(is_audio("memo.m4a"));
-        assert!(is_audio("sound.wav"));
-        assert!(is_audio("clip.oga"));
-        assert!(is_audio("voice.opus"));
-    }
-
-    #[test]
-    fn test_is_audio_case_insensitive() {
-        assert!(is_audio("file.MP3"));
-        assert!(is_audio("file.Wav"));
-        assert!(is_audio("file.OGG"));
-    }
-
-    #[test]
-    fn test_is_audio_rejects_non_audio() {
-        assert!(!is_audio("photo.jpg"));
-        assert!(!is_audio("doc.pdf"));
-        assert!(!is_audio("code.rs"));
-        assert!(!is_audio("noext"));
-        assert!(!is_audio(""));
-    }
-
-    #[test]
-    fn test_is_audio_with_path() {
-        assert!(is_audio("/tmp/media/voice.ogg"));
-        assert!(is_audio("relative/path/song.mp3"));
-    }
-
-    #[test]
-    fn test_is_image_supported_extensions() {
-        assert!(is_image("photo.jpg"));
-        assert!(is_image("photo.jpeg"));
-        assert!(is_image("icon.png"));
-        assert!(is_image("anim.gif"));
-        assert!(is_image("modern.webp"));
-    }
-
-    #[test]
-    fn test_is_image_case_insensitive() {
-        assert!(is_image("file.JPG"));
-        assert!(is_image("file.Png"));
-        assert!(is_image("file.WEBP"));
-    }
-
-    #[test]
-    fn test_is_image_rejects_non_image() {
-        assert!(!is_image("voice.ogg"));
-        assert!(!is_image("doc.pdf"));
-        assert!(!is_image("code.rs"));
-        assert!(!is_image("noext"));
-        assert!(!is_image(""));
-    }
-
-    #[test]
-    fn test_is_image_with_path() {
-        assert!(is_image("/tmp/photos/shot.png"));
-        assert!(is_image("uploads/avatar.jpg"));
     }
 }

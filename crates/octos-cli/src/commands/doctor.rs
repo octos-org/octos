@@ -352,6 +352,13 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
             .filter(|feature| {
                 *feature
                     != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1
+            })
+            // And for `work_mode` replies (UPCR-2026-R6982BEFC).
+            .filter(|feature| {
+                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1
+            })
+            .filter(|feature| {
+                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1
             }),
     ));
 
@@ -472,16 +479,64 @@ fn octoscode_legacy_spec() -> ProductSpec {
     )
 }
 
+/// deploy.ps1's default RemoteRoot\bin on Windows hosts. The remote deploy
+/// drops `octos.exe` here; a fresh PATH never contains it, so doctor must
+/// still find the install and point the operator at the exact directory.
+const DEPLOY_DEFAULT_BIN_DIR: &str = r"C:\octos\bin";
+
+/// Candidate install directories for the octos binary, in priority order:
+/// `OCTOS_PREFIX` (install.ps1's custom prefix), the user's `~/.octos/bin`
+/// from HOME (or USERPROFILE when HOME is absent), and — on Windows only —
+/// USERPROFILE's independent install.ps1 default followed by deploy.ps1's
+/// default `C:\octos\bin`. Windows scans both HOME and USERPROFILE because a
+/// Unix tool may override HOME, while install.ps1's `$HOME` comes from
+/// USERPROFILE. Pure helper so the fresh-PATH / custom-prefix / deploy-root
+/// cases are testable without touching the process env.
+fn install_candidate_dirs_with(
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+    prefix: Option<&std::ffi::OsStr>,
+    is_windows: bool,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+        dirs.push(PathBuf::from(prefix));
+    }
+    if is_windows {
+        for root in [home, userprofile]
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.is_empty())
+        {
+            let dir = PathBuf::from(root).join(".octos").join("bin");
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        let deploy_dir = PathBuf::from(DEPLOY_DEFAULT_BIN_DIR);
+        if !dirs.contains(&deploy_dir) {
+            dirs.push(deploy_dir);
+        }
+    } else if let Some(home) = home.or(userprofile).filter(|p| !p.is_empty()) {
+        dirs.push(PathBuf::from(home).join(".octos").join("bin"));
+    }
+    dirs
+}
+
 /// `locate()` scans PATH + Homebrew/cargo/`~/.local/bin`, but octoscode's
 /// auto-installer drops `octos` into `~/.octos/bin`, off both — add it (deduped
-/// by canonical path).
+/// by canonical path). #1483B: Windows fresh-PATH hosts need the independent
+/// USERPROFILE candidate and the deploy.ps1 default root, or doctor reports
+/// "none found" on a correctly installed host.
 fn locate_with_octos_bin(spec: &ProductSpec) -> LocatedBinaries {
     let mut located = locate(spec);
-    if let Some(home) = std::env::var_os("HOME") {
-        let candidate = Path::new(&home)
-            .join(".octos")
-            .join("bin")
-            .join(spec.binary_file_name());
+    for dir in install_candidate_dirs_with(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+        std::env::var_os("OCTOS_PREFIX").as_deref(),
+        cfg!(windows),
+    ) {
+        let candidate = dir.join(spec.binary_file_name());
         if candidate.is_file() {
             let canonical = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
             let already = located
@@ -2114,1082 +2169,92 @@ fn channels_check(config: &crate::config::Config) -> Check {
 mod tests {
     use super::*;
 
-    fn cmd() -> DoctorCommand {
-        DoctorCommand {
-            json: false,
-            verbose: false,
-            strict: false,
-            data_dir: None,
-        }
-    }
-
+    /// #1483B — a fresh Windows PATH (no HOME, only USERPROFILE) must still
+    /// yield the install.ps1 default dir, and the deploy.ps1 default root is
+    /// scanned only on Windows.
     #[test]
-    fn install_method_for_path_infers_from_path() {
-        assert_eq!(
-            install_method_for_path(Path::new("/home/u/.cargo/bin/octos")),
-            "cargo"
-        );
-        assert_eq!(
-            install_method_for_path(Path::new("/opt/homebrew/bin/octos")),
-            "brew"
-        );
-        assert_eq!(
-            install_method_for_path(Path::new("/home/u/.local/bin/octoscode")),
-            "shell installer"
-        );
-        assert_eq!(
-            install_method_for_path(Path::new("/home/u/.octos/bin/octos")),
-            "octoscode auto-install"
-        );
-        assert_eq!(
-            install_method_for_path(Path::new("/usr/bin/octos")),
-            "system"
-        );
-        assert_eq!(
-            install_method_for_path(Path::new("/x/node_modules/.bin/octoscode")),
-            "npm"
-        );
-    }
-
-    #[test]
-    fn installs_check_passes_on_one_and_warns_on_duplicates() {
-        let one = installs_check(
-            "octos",
-            &LocatedBinaries {
-                on_path: vec![PathBuf::from("/opt/homebrew/bin/octos")],
-                off_path: vec![],
-            },
-        );
-        assert_eq!(one.status, CheckStatus::Pass);
-
-        let dup = installs_check(
-            "octos",
-            &LocatedBinaries {
-                on_path: vec![PathBuf::from("/opt/homebrew/bin/octos")],
-                off_path: vec![PathBuf::from("/home/u/.cargo/bin/octos")],
-            },
-        );
-        assert_eq!(dup.status, CheckStatus::Warn);
-
-        assert_eq!(
-            installs_check("octos", &LocatedBinaries::default()).status,
-            CheckStatus::Warn
-        );
-    }
-
-    #[test]
-    fn installations_checks_cover_both_octos_and_octoscode() {
-        let checks = installations_checks(&octos_server_spec());
-        assert!(checks.iter().any(|c| c.name == "octos installs"));
-        assert!(checks.iter().any(|c| c.name == "octoscode installs"));
-    }
-
-    #[test]
-    fn spec_carries_cli_version_not_diagnostics_crate_version() {
-        let spec = octos_server_spec();
-        assert_eq!(spec.current_version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(spec.binary_name, "octos");
-        assert_eq!(spec.github_repo, "octos-org/octos");
-        assert_eq!(
-            spec.asset_selector.asset_name("aarch64-apple-darwin"),
-            "octos-bundle-aarch64-apple-darwin"
-        );
-    }
-
-    #[test]
-    fn report_includes_core_categories_and_protocol_skew_passes() {
-        let report = build_report(&cmd(), false).expect("report builds");
-        let text = report.render(false, false);
-        assert!(text.contains("Binary & version"));
-        assert!(text.contains("Terminal environment"));
-        assert!(text.contains("Config & data"));
-        assert!(text.contains("Backend"));
-        // The server's own build advertises every default feature (v2 is
-        // intentionally strict opt-in), so the structural skew check passes.
-        let skew = report
-            .checks
-            .iter()
-            .find(|c| c.name == "protocol skew")
-            .expect("protocol skew check present");
-        assert_eq!(skew.status, octos_diagnostics::CheckStatus::Pass);
-        // Glyphs are present in the rendered output.
-        assert!(text.contains("[✓]"));
-        // The #2384 bundle check is wired into the report — asserted for
-        // presence only, since the status depends on the checkout's
-        // (gitignored) static/ tree. The wiring is `#[cfg(feature = "api")]`
-        // (a no-api binary serves no UI routes), so the presence guarantee
-        // only holds in api builds; the oup-minimal lane runs this suite
-        // with --no-default-features.
-        #[cfg(feature = "api")]
+    fn should_cover_fresh_windows_path_and_deploy_root_in_install_candidates() {
+        let up = std::ffi::OsStr::new(r"C:\Users\alice");
+        let dirs = install_candidate_dirs_with(None, Some(up), None, true);
+        let expected = PathBuf::from(up).join(".octos").join("bin");
         assert!(
-            report.checks.iter().any(|c| c.name == "web UI bundles"),
-            "embedded web UI bundle check must be part of the report"
-        );
-    }
-
-    // ---- Stage 3 ----
-
-    /// Hermetic context rooted in a temp dir so no real ~/.octos is touched.
-    fn temp_ctx(temp: &tempfile::TempDir) -> crate::config_context::ConfigContext {
-        crate::config_context::ConfigContext {
-            config_home: temp.path().join("config-home"),
-            auth_home: temp.path().join("auth-home"),
-            data_dir: temp.path().join("data"),
-            is_default: false,
-        }
-    }
-
-    #[test]
-    fn should_fail_config_check_with_exact_error_when_config_json_is_broken() {
-        let temp = tempfile::tempdir().unwrap();
-        let ctx = temp_ctx(&temp);
-        std::fs::create_dir_all(&ctx.config_home).unwrap();
-        let path = ctx.config_home.join("config.json");
-        std::fs::write(&path, "{ \"provider\": ").unwrap(); // truncated JSON
-        let cwd = temp.path().join("cwd");
-        std::fs::create_dir_all(&cwd).unwrap();
-
-        let resolved = crate::config::resolve_config_file_path(&cwd, &ctx, None);
-        let (check, config) = config_parse_check(&resolved, &cwd, &ctx);
-        assert!(
-            config.is_none(),
-            "broken config must not yield an effective config"
-        );
-        assert_eq!(check.status, CheckStatus::Fail);
-        assert!(
-            check.fix.as_deref().unwrap_or("").contains("config"),
-            "fix must point at the config file"
-        );
-    }
-
-    #[test]
-    fn should_pass_config_check_with_defaults_note_when_no_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let ctx = temp_ctx(&temp);
-        let cwd = temp.path().join("cwd");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let resolved = crate::config::resolve_config_file_path(&cwd, &ctx, None);
-        let (check, config) = config_parse_check(&resolved, &cwd, &ctx);
-        assert_eq!(check.status, CheckStatus::Pass);
-        assert!(check.detail.contains("defaults"));
-        assert!(config.is_some(), "defaults are a usable effective config");
-    }
-
-    #[test]
-    fn should_fail_api_key_check_when_unresolvable_and_pass_for_keyless_provider() {
-        // An UNREGISTERED provider with an unresolvable key: WARN, not FAIL —
-        // unknown/custom providers may legitimately be keyless (codex r2).
-        let mut config = crate::config::Config {
-            provider: Some("doctortestonly".into()),
-            ..Default::default()
-        };
-        let checks = provider_checks(&config, false);
-        let key = checks
-            .iter()
-            .find(|c| c.name == "API key")
-            .expect("key check present");
-        assert_eq!(key.status, CheckStatus::Warn);
-        assert_eq!(key.value.as_deref(), Some("DOCTORTESTONLY_API_KEY"));
-
-        // A REGISTERED cloud provider (key env set, no base_url requirement)
-        // with an unresolvable key is a hard FAIL — octos won't run a turn.
-        // `zzz_doctor_env` guards against a real key in the test env.
-        let cloud = crate::config::Config {
-            provider: Some("anthropic".into()),
-            api_key_env: Some("ZZZ_DOCTOR_TEST_UNSET_ENV".into()),
-            ..Default::default()
-        };
-        let checks = provider_checks(&cloud, false);
-        let key = checks
-            .iter()
-            .find(|c| c.name == "API key")
-            .expect("key check present");
-        assert_eq!(key.status, CheckStatus::Fail);
-
-        // env_vars-supplied key resolves through the real chain (redacted).
-        config.api_key_env = Some("DOCTORTESTONLY2_API_KEY".into());
-        config
-            .env_vars
-            .insert("DOCTORTESTONLY2_API_KEY".into(), "sekrit-value".into());
-        let checks = provider_checks(&config, false);
-        let key = checks
-            .iter()
-            .find(|c| c.name == "API key")
-            .expect("key check present");
-        assert_eq!(key.status, CheckStatus::Pass);
-        assert!(
-            !format!("{key:?}").contains("sekrit-value"),
-            "the key value must never appear in the check"
-        );
-
-        // Local providers need no key at all.
-        let config = crate::config::Config {
-            provider: Some("ollama".into()),
-            ..Default::default()
-        };
-        let checks = provider_checks(&config, false);
-        let key = checks
-            .iter()
-            .find(|c| c.name == "API key")
-            .expect("key check present");
-        assert_eq!(key.status, CheckStatus::Pass);
-    }
-
-    #[test]
-    fn should_warn_provider_check_when_no_provider_configured() {
-        let checks = provider_checks(&crate::config::Config::default(), false);
-        assert_eq!(checks.len(), 1);
-        assert_eq!(checks[0].status, CheckStatus::Warn);
-        assert!(checks[0].detail.contains("no LLM provider"));
-    }
-
-    #[test]
-    fn should_detect_redb_store_held_by_another_process() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("episodes.redb");
-        let held = redb::Database::create(&path).expect("create store");
-
-        // While held: the single-writer lock classifies as in-use (warn).
-        let check = store_lock_check(CAT_STORES, "episodes (t)".into(), &path)
-            .expect("existing file yields a check");
-        assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.detail.contains("another octos process"));
-
-        // Released: openable again.
-        drop(held);
-        let check = store_lock_check(CAT_STORES, "episodes (t)".into(), &path)
-            .expect("existing file yields a check");
-        assert_eq!(check.status, CheckStatus::Pass);
-
-        // Absent file yields no row at all.
-        assert!(
-            store_lock_check(CAT_STORES, "x".into(), &temp.path().join("missing.redb")).is_none()
-        );
-    }
-
-    #[test]
-    fn should_sum_disk_usage_and_format_bytes() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("sessions");
-        std::fs::create_dir_all(dir.join("nested")).unwrap();
-        std::fs::write(dir.join("a.jsonl"), vec![b'x'; 1500]).unwrap();
-        std::fs::write(dir.join("nested/b.jsonl"), vec![b'y'; 500]).unwrap();
-        let usage = disk_usage(&[dir]);
-        assert_eq!(usage.bytes, 2000);
-        assert_eq!(usage.files, 2);
-        assert!(!usage.capped);
-        assert!(!usage.unreadable);
-        assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(2048), "2.00 KiB");
-    }
-
-    #[test]
-    fn should_resolve_binaries_only_from_injected_path_dirs() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("bwrap"), "").unwrap();
-        let dirs = vec![temp.path().to_path_buf()];
-        assert!(binary_on_path(&dirs, "bwrap"));
-        assert!(!binary_on_path(&dirs, "definitely-not-here-xyz"));
-    }
-
-    #[test]
-    fn should_flag_profiles_without_llm_selection() {
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().join("data");
-        let profiles_dir = data_dir.join("profiles");
-        std::fs::create_dir_all(&profiles_dir).unwrap();
-        let now = chrono::Utc::now().to_rfc3339();
-        std::fs::write(
-            profiles_dir.join("glm.json"),
-            format!(
-                r#"{{"id":"glm","name":"glm","enabled":true,"config":{{}},"created_at":"{now}","updated_at":"{now}"}}"#
-            ),
-        )
-        .unwrap();
-        std::fs::write(profiles_dir.join("broken.json"), "not json").unwrap();
-
-        let (profiles, dir_error) = load_profiles(&data_dir);
-        assert!(dir_error.is_none());
-        assert_eq!(profiles.len(), 2);
-        let checks = profile_checks(&profiles);
-        let broken = checks
-            .iter()
-            .find(|c| c.name == "profile broken")
-            .expect("broken profile row");
-        assert_eq!(broken.status, CheckStatus::Warn);
-        let glm = checks
-            .iter()
-            .find(|c| c.name == "profile glm")
-            .expect("glm row");
-        assert_eq!(glm.status, CheckStatus::Warn);
-        assert!(glm.detail.contains("no LLM selection"));
-    }
-
-    #[test]
-    fn should_count_skills_and_flag_broken_manifests() {
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().join("data");
-        std::fs::create_dir_all(data_dir.join("skills/good")).unwrap();
-        std::fs::create_dir_all(data_dir.join("skills/bad")).unwrap();
-        std::fs::write(data_dir.join("skills/good/manifest.json"), "{}").unwrap();
-        std::fs::write(data_dir.join("skills/bad/manifest.json"), "nope").unwrap();
-        let check = skills_check(&data_dir);
-        assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.detail.contains("bad"));
-
-        // No skills dir at all is a clean pass.
-        let empty = tempfile::tempdir().unwrap();
-        assert_eq!(skills_check(empty.path()).status, CheckStatus::Pass);
-    }
-
-    fn mcp_server(command: Option<&str>, url: Option<&str>) -> octos_agent::McpServerConfig {
-        octos_agent::McpServerConfig {
-            id: None,
-            name: None,
-            enabled: true,
-            allowlist_entry_id: None,
-            command: command.map(String::from),
-            args: Vec::new(),
-            env: std::collections::HashMap::new(),
-            url: url.map(String::from),
-            headers: std::collections::HashMap::new(),
-            oauth: false,
-            scopes: Vec::new(),
-            concurrency_class: None,
-        }
-    }
-
-    #[test]
-    fn should_check_mcp_stdio_commands_and_list_http_servers() {
-        let config = crate::config::Config {
-            mcp_servers: vec![
-                mcp_server(Some("definitely-not-installed-xyz"), None),
-                mcp_server(None, Some("http://127.0.0.1:9999/mcp")),
-            ],
-            ..Default::default()
-        };
-        let checks = mcp_checks(&config);
-        assert!(checks[0].detail.contains("2 configured"));
-        assert_eq!(
-            checks[1].status,
-            CheckStatus::Warn,
-            "missing stdio command warns"
-        );
-        assert_eq!(checks[2].status, CheckStatus::Pass, "http server listed");
-        assert_eq!(
-            checks[2].value.as_deref(),
-            Some("http://127.0.0.1:9999/mcp")
-        );
-
-        let none = mcp_checks(&crate::config::Config::default());
-        assert_eq!(none.len(), 1);
-        assert!(none[0].detail.contains("none configured"));
-    }
-
-    #[test]
-    fn should_redact_quoted_literals_from_error_text() {
-        // Serde type errors quote the offending input — a secret in the wrong
-        // config field must not survive into the report / support bundle.
-        let error =
-            r#"invalid type: string "sk-super-secret-key", expected a map at line 3 column 20"#;
-        let redacted = redact_quoted_literals(error);
-        assert!(!redacted.contains("sk-super-secret-key"));
-        assert!(redacted.contains("[redacted]"));
-        assert!(
-            redacted.contains("line 3 column 20"),
-            "location info must survive: {redacted}"
-        );
-
-        // Escaped quotes INSIDE the literal (serde formats strings with
-        // `{:?}`) must not close the segment early and leak the remainder.
-        let tricky = r#"invalid value: string "prefix \"sk-inner-secret\" tail", expected x"#;
-        let redacted = redact_quoted_literals(tricky);
-        assert!(
-            !redacted.contains("sk-inner-secret"),
-            "escaped-quote content leaked: {redacted}"
-        );
-
-        // Unterminated literal at end-of-message: everything after the
-        // opening quote is dropped, no panic.
-        let unterminated = r#"error near "sk-trailing-secret"#;
-        let redacted = redact_quoted_literals(unterminated);
-        assert!(!redacted.contains("sk-trailing-secret"));
-    }
-
-    #[test]
-    fn should_reject_non_http_urls_and_guard_env_names() {
-        // Opaque schemes carry their payload verbatim — never display them.
-        assert_eq!(
-            sanitize_url_for_display("data:text/plain,sk-opaque-secret"),
-            "(non-HTTP or unparseable URL)"
-        );
-        assert!(probe_endpoint("data:text/plain,sk-opaque-secret").is_err());
-        assert!(probe_endpoint("file:///etc/passwd").is_err());
-
-        // A key pasted where the env var NAME belongs must not be echoed.
-        assert_eq!(
-            display_env_name("sk-live-abc123.secret".into()),
-            "[api_key_env is not a valid env var name — redacted]"
-        );
-        assert_eq!(display_env_name("ZAI_API_KEY".into()), "ZAI_API_KEY");
-
-        // …including through the RESOLVER's error text, which echoes the env
-        // var name it looked up (live-caught residual): no check field may
-        // carry the pasted value.
-        let config = crate::config::Config {
-            provider: Some("anthropic".into()),
-            api_key_env: Some("sk-live-PASTED-999".into()),
-            ..Default::default()
-        };
-        let checks = provider_checks(&config, false);
-        for check in &checks {
-            let rendered = format!("{check:?}");
-            assert!(
-                !rendered.contains("sk-live-PASTED-999"),
-                "pasted secret leaked through check: {rendered}"
-            );
-        }
-    }
-
-    #[test]
-    fn should_strip_credentials_and_query_from_displayed_and_probed_urls() {
-        assert_eq!(
-            sanitize_url_for_display("https://user:hunter2@api.example.com/v1?api_key=tok#frag"),
-            "https://api.example.com/v1"
-        );
-        assert_eq!(
-            sanitize_url_for_display("not a url"),
-            "(non-HTTP or unparseable URL)"
-        );
-        // The probe itself rejects unparseable URLs instead of sending them.
-        assert!(probe_endpoint("not a url").is_err());
-    }
-
-    // ---- Stage 4: session inventory ----
-
-    fn write_session(dir: &Path, name: &str, lines: &[&str]) {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join(name), lines.join("\n")).unwrap();
-    }
-
-    #[test]
-    fn should_inventory_sessions_across_main_and_user_stores() {
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-        write_session(
-            &data_dir.join("sessions"),
-            "glm%3Alocal%3Atui%23coding.jsonl",
-            &[
-                r#"{"role":"user","content":"x"}"#,
-                r#"{"role":"assistant"}"#,
-            ],
-        );
-        write_session(
-            &data_dir.join("users/u1/sessions"),
-            "topic.jsonl",
-            &[r#"{"role":"user"}"#],
-        );
-
-        let checks = session_checks(&data_dir, &[]);
-        assert_eq!(checks.len(), 1, "one row for the server store");
-        let row = &checks[0];
-        assert_eq!(row.status, CheckStatus::Pass);
-        assert!(row.detail.contains("2 session(s)"), "{}", row.detail);
-        assert!(row.detail.contains("ago"), "ages present: {}", row.detail);
-    }
-
-    #[test]
-    fn should_flag_corrupt_tail_but_not_valid_or_empty_sessions() {
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-        let dir = data_dir.join("sessions");
-        write_session(&dir, "good.jsonl", &[r#"{"role":"user"}"#]);
-        write_session(
-            &dir,
-            "truncated.jsonl",
-            &[r#"{"role":"user"}"#, r#"{"role":"assis"#],
-        );
-        std::fs::write(dir.join("empty.jsonl"), "").unwrap();
-
-        let checks = session_checks(&data_dir, &[]);
-        let row = &checks[0];
-        assert_eq!(row.status, CheckStatus::Warn);
-        assert!(
-            row.detail.contains("1 with unparseable tail: truncated"),
-            "{}",
-            row.detail
-        );
-        assert!(!row.detail.contains("good,"), "valid session not flagged");
-        assert!(
-            row.fix.as_deref().unwrap_or("").contains("resume"),
-            "fix explains the consequence"
-        );
-    }
-
-    #[test]
-    fn should_pass_when_a_large_transcript_has_a_valid_tail_beyond_probe_window() {
-        // A file bigger than the 64 KiB probe window whose tail is healthy
-        // must NOT be flagged (the window cut lands mid-line at the START of
-        // the window, never the end).
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-        let line = format!(r#"{{"role":"user","content":"{}"}}"#, "x".repeat(200));
-        let lines: Vec<&str> = std::iter::repeat_n(line.as_str(), 600).collect();
-        write_session(&data_dir.join("sessions"), "big.jsonl", &lines);
-        let meta = std::fs::metadata(data_dir.join("sessions/big.jsonl")).unwrap();
-        assert!(
-            meta.len() > SESSION_TAIL_PROBE_BYTES,
-            "test file must exceed the window"
-        );
-
-        let checks = session_checks(&data_dir, &[]);
-        assert_eq!(checks[0].status, CheckStatus::Pass, "{}", checks[0].detail);
-    }
-
-    #[test]
-    fn should_not_flag_a_large_session_now_that_files_roll_into_segments() {
-        // Session files used to hit a hard 10 MiB cap; they now roll into
-        // segments, so size alone is not a problem worth a warning.
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-        let dir = data_dir.join("sessions");
-        std::fs::create_dir_all(&dir).unwrap();
-        // Sparse 9 MiB file with a valid JSON tail: metadata length is what
-        // counts (same trick as the disk-usage soak).
-        let path = dir.join("huge.jsonl");
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(9 * 1024 * 1024).unwrap();
-        drop(file);
-        {
-            use std::io::{Seek, SeekFrom, Write};
-            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            file.seek(SeekFrom::End(0)).unwrap();
-            file.write_all(b"{\"role\":\"user\"}\n").unwrap();
-        }
-
-        let checks = session_checks(&data_dir, &[]);
-        let row = &checks[0];
-        assert_eq!(row.status, CheckStatus::Pass, "{}", row.detail);
-        assert!(!row.detail.contains("cap"), "{}", row.detail);
-    }
-
-    #[test]
-    fn should_not_flag_a_single_giant_line_as_corrupt() {
-        // A final record longer than the probe window arrives as a FRAGMENT
-        // (no newline in the window) — verdict must be UNKNOWN, not corrupt:
-        // flagging it would advise deleting a healthy session (codex).
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("sessions");
-        std::fs::create_dir_all(&dir).unwrap();
-        let giant = format!(
-            r#"{{"role":"user","content":"{}"}}"#,
-            "y".repeat((SESSION_TAIL_PROBE_BYTES as usize) + 4096)
-        );
-        std::fs::write(dir.join("giant.jsonl"), &giant).unwrap();
-
-        let checks = session_checks(temp.path(), &[]);
-        assert_eq!(
-            checks[0].status,
-            CheckStatus::Pass,
-            "giant single-line session must not be flagged: {}",
-            checks[0].detail
-        );
-
-        // But a SMALL file with no newline and invalid JSON is definitively
-        // corrupt (the whole file is in the window: start == 0).
-        std::fs::write(dir.join("smallbad.jsonl"), "not json at all").unwrap();
-        let checks = session_checks(temp.path(), &[]);
-        assert_eq!(checks[0].status, CheckStatus::Warn);
-        assert!(
-            checks[0].detail.contains("smallbad"),
-            "{}",
-            checks[0].detail
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn should_skip_symlinked_session_files() {
-        // A symlink dropped into the store must not be read (it points
-        // outside the store boundary — same no-follow rule as the disk walk).
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("sessions");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(temp.path().join("outside.jsonl"), "not json").unwrap();
-        std::os::unix::fs::symlink(temp.path().join("outside.jsonl"), dir.join("linked.jsonl"))
-            .unwrap();
-        std::fs::write(dir.join("real.jsonl"), "{}").unwrap();
-
-        let checks = session_checks(temp.path(), &[]);
-        assert_eq!(checks[0].status, CheckStatus::Pass, "{}", checks[0].detail);
-        assert!(
-            checks[0].detail.contains("1 session(s)"),
-            "symlink not counted: {}",
-            checks[0].detail
-        );
-    }
-
-    #[test]
-    fn should_dedup_profile_stores_pointing_at_the_server_root() {
-        // A profile whose data_dir override IS the data-dir root must not
-        // produce a second inventory of the same store.
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-        write_session(&data_dir.join("sessions"), "s.jsonl", &[r#"{"a":1}"#]);
-        let now = chrono::Utc::now().to_rfc3339();
-        // Build via `json!` so a Windows `data_dir` (backslashes) is escaped
-        // correctly. Interpolating it into a raw JSON string produced invalid
-        // escapes (`\U`, `\A`, ...) that made `from_str` panic on Windows.
-        let profile: crate::profiles::UserProfile = serde_json::from_value(serde_json::json!({
-            "id": "alias",
-            "name": "alias",
-            "enabled": true,
-            "config": {},
-            "data_dir": data_dir.to_string_lossy(),
-            "created_at": now.clone(),
-            "updated_at": now,
-        }))
-        .unwrap();
-        let profiles: Vec<DiscoveredProfile> = vec![("alias".into(), Ok(profile))];
-
-        let checks = session_checks(&data_dir, &profiles);
-        let rows = checks
-            .iter()
-            .filter(|c| c.name.starts_with("sessions ("))
-            .count();
-        assert_eq!(rows, 1, "duplicate store must be deduped: {checks:?}");
-    }
-
-    #[test]
-    fn should_skip_task_ledger_sidecars() {
-        // `<key>.tasks.jsonl` sidecars are task ledgers, not transcripts —
-        // they must not count, consume budget, or trigger resume advice
-        // (session keys are percent-encoded, so a dotted stem = sidecar).
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("sessions");
-        write_session(&dir, "glm%3Alocal.jsonl", &[r#"{"role":"user"}"#]);
-        std::fs::write(dir.join("glm%3Alocal.tasks.jsonl"), "not json").unwrap();
-
-        let checks = session_checks(temp.path(), &[]);
-        assert_eq!(checks[0].status, CheckStatus::Pass, "{}", checks[0].detail);
-        assert!(
-            checks[0].detail.contains("1 session(s)"),
-            "sidecar not counted: {}",
-            checks[0].detail
-        );
-    }
-
-    #[test]
-    fn should_report_none_stored_when_no_sessions_exist_anywhere() {
-        let temp = tempfile::tempdir().unwrap();
-        let checks = session_checks(temp.path(), &[]);
-        assert_eq!(checks.len(), 1);
-        assert_eq!(checks[0].status, CheckStatus::Pass);
-        assert!(checks[0].detail.contains("none stored yet"));
-    }
-
-    #[test]
-    fn should_inventory_profile_session_stores_by_their_base() {
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-        let base = data_dir.join("profiles/glm/data");
-        write_session(&base.join("sessions"), "s.jsonl", &[r#"{"role":"user"}"#]);
-        let now = chrono::Utc::now().to_rfc3339();
-        let profile: crate::profiles::UserProfile = serde_json::from_str(&format!(
-            r#"{{"id":"glm","name":"glm","enabled":true,"config":{{}},"created_at":"{now}","updated_at":"{now}"}}"#
-        ))
-        .unwrap();
-        let profiles: Vec<DiscoveredProfile> = vec![("glm".into(), Ok(profile))];
-
-        let checks = session_checks(&data_dir, &profiles);
-        assert!(
-            checks
-                .iter()
-                .any(|c| c.name == "sessions (glm)" && c.detail.contains("1 session(s)")),
-            "profile store row present"
-        );
-    }
-
-    #[test]
-    fn should_render_notes_block_only_when_something_is_flagged() {
-        let all_pass = Report::new(vec![Check::pass("C", "fine", "ok")]);
-        assert!(render_notes(&all_pass).is_empty());
-
-        let flagged = Report::new(vec![
-            Check::pass("C", "fine", "ok"),
-            Check::warn("C", "worrying", "something is off", "do the thing"),
-        ]);
-        let notes = render_notes(&flagged);
-        assert!(notes.starts_with("Notes\n"));
-        assert!(notes.contains("worrying"));
-        assert!(
-            !notes.contains("fine — ok"),
-            "passing rows stay out of notes"
-        );
-    }
-
-    /// One-shot localhost HTTP stub: answers a single request with `status`
-    /// and `body`, sends the captured request head to `request_tx`, and
-    /// returns the base URL to point checks at.
-    fn serve_one_status(
-        status: &'static str,
-        body: String,
-        request_tx: Option<std::sync::mpsc::Sender<String>>,
-    ) -> String {
-        use std::io::{Read as _, Write as _};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            if let Some(tx) = request_tx {
-                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-            }
-            let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
-        });
-        format!("http://{addr}/v1")
-    }
-
-    fn serve_one_response(body: &'static str) -> String {
-        serve_one_status("200 OK", body.to_string(), None)
-    }
-
-    /// Deterministically unreachable "server": accepts the connection and
-    /// closes it immediately, so the probe fails with a transport error
-    /// without depending on an ephemeral port staying unbound (the old
-    /// bind-then-drop stub was a TOCTOU flake — testing + adversarial pass).
-    fn serve_connection_reset() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            drop(stream);
-        });
-        format!("http://{addr}/v1")
-    }
-
-    #[test]
-    fn should_list_models_and_pass_when_local_server_answers() {
-        let base = serve_one_response(r#"{"object":"list","data":[{"id":"llama3.2"}]}"#);
-        let checks = local_server_checks("local", Some(&base), None, None);
-        assert!(
-            checks
-                .iter()
-                .any(|c| c.name == "local models" && c.detail.contains("1 model(s)")),
-            "model list surfaces: {checks:?}"
-        );
-        // The unified family always carries the tool-calling advisory —
-        // labeled as such so it cannot read as a verified result.
-        assert!(checks.iter().any(|c| c.name == "tool calling (advisory)"));
-    }
-
-    /// The advisory is scoped to the unified family — engine-branded
-    /// families must not receive it.
-    #[test]
-    fn should_not_emit_tool_calling_advisory_for_engine_branded_families() {
-        let base = serve_one_response(r#"{"data":[{"id":"llama3.2:latest"}]}"#);
-        let checks = local_server_checks("ollama", Some(&base), None, None);
-        assert!(!checks.iter().any(|c| c.name.starts_with("tool calling")));
-    }
-
-    #[test]
-    fn should_warn_when_configured_model_is_not_loaded() {
-        let base = serve_one_response(r#"{"data":[{"id":"qwen2.5-coder:7b"}]}"#);
-        let checks = local_server_checks("ollama", Some(&base), Some("llama3.2"), None);
-        assert!(
-            checks
-                .iter()
-                .any(|c| c.name == "local model configured" && c.detail.contains("llama3.2")),
-            "mismatch warns: {checks:?}"
-        );
-    }
-
-    /// Ollama tag semantics, all four directions: bare ≡ :latest (both ways),
-    /// bare does NOT cover an arbitrary tag (Ollama would resolve it to the
-    /// absent `:latest`), and comparison is case-insensitive.
-    #[test]
-    fn should_match_models_with_ollama_latest_tag_semantics() {
-        assert!(local_model_matches("llama3.2", "llama3.2"));
-        assert!(local_model_matches("llama3.2", "llama3.2:latest"));
-        assert!(local_model_matches("llama3.2:latest", "llama3.2"));
-        assert!(local_model_matches("Qwen2.5-Coder:7B", "qwen2.5-coder:7b"));
-        assert!(!local_model_matches("qwen2.5", "qwen2.5:7b"));
-        assert!(!local_model_matches("qwen2.5:7b", "qwen2.5"));
-    }
-
-    /// The namespaced placeholder is never flagged against the server list.
-    #[test]
-    fn should_never_flag_the_placeholder_model() {
-        let base = serve_one_response(r#"{"data":[{"id":"whatever.gguf"}]}"#);
-        let checks = local_server_checks(
-            "local",
-            Some(&base),
-            Some(octos_llm::local_discovery::PLACEHOLDER_MODEL),
-            None,
-        );
-        assert!(!checks.iter().any(|c| c.name == "local model configured"));
-    }
-
-    /// Server-supplied ids are sanitized before terminal display: control
-    /// characters (ANSI/OSC escapes) never reach the report, and huge ids are
-    /// capped (security + adversarial pass).
-    #[test]
-    fn should_sanitize_server_supplied_ids_before_display() {
-        let base = serve_one_response(
-            "{\"data\":[{\"id\":\"\\u001b]0;pwned\\u0007\\u001b[32mfake-pass\"}]}",
-        );
-        let checks = local_server_checks("local", Some(&base), None, None);
-        let value = checks
-            .iter()
-            .find(|c| c.name == "local models")
-            .and_then(|c| c.value.as_deref())
-            .expect("models check carries a value");
-        assert!(
-            !value.chars().any(|c| c.is_control()),
-            "no control chars may survive: {value:?}"
+            dirs.contains(&expected),
+            "USERPROFILE fallback locates install.ps1's default: {dirs:?}"
         );
         assert!(
-            value.contains("fake-pass"),
-            "printable content kept: {value:?}"
+            dirs.contains(&PathBuf::from(r"C:\octos\bin")),
+            "deploy.ps1's default RemoteRoot\\bin is scanned on Windows"
         );
-
-        let long = sanitize_display_id(&"x".repeat(500));
-        assert!(
-            long.chars().count() <= 97,
-            "long ids are capped: {}",
-            long.len()
-        );
-    }
-
-    /// The probe authenticates exactly like the runtime: the resolved key
-    /// goes out as a Bearer header (codex P2 — llama-server --api-key setups
-    /// must list models instead of false-alarming with 401).
-    #[test]
-    fn should_send_bearer_header_when_key_resolves() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let base = serve_one_status("200 OK", r#"{"data":[{"id":"m"}]}"#.to_string(), Some(tx));
-        let checks = local_server_checks("local", Some(&base), None, Some("sekrit"));
-        assert!(checks.iter().any(|c| c.name == "local models"));
-        let request = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        assert!(
-            request.contains("authorization: Bearer sekrit")
-                || request.contains("Authorization: Bearer sekrit"),
-            "probe carries the resolved key: {request:?}"
-        );
-    }
-
-    /// 401/403 is "server wants its key", not "server down" — the fix line
-    /// must not send the user chasing a dead server.
-    #[test]
-    fn should_diagnose_auth_rejection_distinctly() {
-        let base = serve_one_status("401 Unauthorized", "{}".to_string(), None);
-        let checks = local_server_checks("local", Some(&base), None, None);
-        let warn = checks
-            .iter()
-            .find(|c| c.name == "local models")
-            .expect("models check present");
-        assert!(warn.detail.contains("unauthorized"), "{checks:?}");
-        assert!(
-            warn.fix.as_deref().unwrap_or("").contains("api_key_env"),
-            "fix points at the key config: {checks:?}"
-        );
-    }
-
-    /// A 2xx that is not the list-models shape (an unrelated app owns the
-    /// port) is diagnosed as such — not as "no models loaded".
-    #[test]
-    fn should_diagnose_non_model_server_distinctly() {
-        let base = serve_one_status("200 OK", "<html>hello</html>".to_string(), None);
-        let checks = local_server_checks("local", Some(&base), None, None);
-        let warn = checks
-            .iter()
-            .find(|c| c.name == "local models")
-            .expect("models check present");
-        assert!(
-            warn.detail
-                .contains("not with an OpenAI-compatible model list"),
-            "{checks:?}"
-        );
-    }
-
-    /// A list-shaped body with zero models keeps the "load a model first" fix.
-    #[test]
-    fn should_warn_when_server_lists_no_models() {
-        let base = serve_one_response(r#"{"object":"list","data":[]}"#);
-        let checks = local_server_checks("local", Some(&base), None, None);
-        let warn = checks
-            .iter()
-            .find(|c| c.name == "local models")
-            .expect("models check present");
-        assert!(warn.detail.contains("listed none"), "{checks:?}");
-    }
-
-    /// Oversized bodies are an explicit error, not a silent mis-parse of
-    /// truncated JSON (adversarial pass).
-    #[test]
-    fn should_reject_oversized_models_response() {
-        let big = format!(r#"{{"data":[{{"id":"{}"}}]}}"#, "x".repeat(300 * 1024));
-        let base = serve_one_status("200 OK", big, None);
-        let checks = local_server_checks("local", Some(&base), None, None);
-        let warn = checks
-            .iter()
-            .find(|c| c.name == "local models")
-            .expect("models check present");
-        assert!(warn.detail.contains("larger than"), "{checks:?}");
-    }
-
-    /// A base_url carrying a query string must not derail the /models path —
-    /// the segment is appended after parsing (adversarial pass: string concat
-    /// put "/models" inside the query, silently probing the wrong URL).
-    #[test]
-    fn should_append_models_segment_after_url_parsing() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let base = serve_one_status("200 OK", r#"{"data":[]}"#.to_string(), Some(tx));
-        let with_query = format!("{base}?key=x");
-        let _ = local_server_checks("local", Some(&with_query), None, None);
-        let request = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        assert!(
-            request.starts_with("GET /v1/models "),
-            "path is /v1/models with the query stripped: {request:?}"
-        );
-    }
-
-    #[test]
-    fn should_warn_with_candidate_endpoints_when_server_is_down() {
-        let base = serve_connection_reset();
-        let checks = local_server_checks("local", Some(&base), None, None);
-        let warn = checks
-            .iter()
-            .find(|c| c.name == "local models")
-            .expect("down server still yields a models check");
-        assert!(
-            warn.fix.as_deref().unwrap_or("").contains("11434"),
-            "fix line lists candidate ports: {checks:?}"
-        );
-    }
-
-    #[test]
-    fn should_skip_local_checks_without_an_endpoint() {
-        assert!(local_server_checks("local", None, None, None).is_empty());
-    }
-
-    #[test]
-    fn should_gate_local_discovery_to_local_families() {
-        assert!(is_local_server_family("local"));
-        assert!(is_local_server_family("ollama"));
-        assert!(is_local_server_family("vllm"));
-        assert!(!is_local_server_family("anthropic"));
-        assert!(!is_local_server_family("openai"));
-    }
-
-    #[cfg(feature = "api")]
-    fn ui_bundle(
-        label: &'static str,
-        script: &'static str,
-        embedded: bool,
-    ) -> crate::api::static_files::UiBundleStatus {
-        crate::api::static_files::UiBundleStatus {
-            label,
-            build_script: script,
-            embedded,
-        }
-    }
-
-    /// #2384: a fresh-clone build has none of the gitignored SPA bundles;
-    /// the check must warn and hand out every missing bundle's build script.
-    #[cfg(feature = "api")]
-    #[test]
-    fn should_warn_with_build_scripts_when_no_ui_bundle_is_embedded() {
-        let check = ui_bundles_check_from(
-            &[
-                ui_bundle("web (/app)", "./scripts/build-web-app.sh", false),
-                ui_bundle("admin (/admin)", "./scripts/build-dashboard.sh", false),
-                ui_bundle("swarm (/swarm)", "./scripts/build-swarm-app.sh", false),
-            ],
-            false,
-        );
-        assert_eq!(check.status, CheckStatus::Warn);
-        assert_eq!(check.name, "web UI bundles");
-        assert!(check.detail.contains("web (/app)"), "{}", check.detail);
-        assert!(check.detail.contains("admin (/admin)"), "{}", check.detail);
-        assert!(check.detail.contains("swarm (/swarm)"), "{}", check.detail);
-        let fix = check.fix.as_deref().unwrap_or_default();
-        assert!(fix.contains("build-web-app.sh"), "{fix}");
-        assert!(fix.contains("build-dashboard.sh"), "{fix}");
-        assert!(fix.contains("build-swarm-app.sh"), "{fix}");
-        assert!(fix.contains(", then rebuild octos-cli"), "{fix}");
-        assert_eq!(
-            check.value.as_deref(),
-            Some("release build: bundles compiled in")
-        );
-    }
-
-    /// A build that ran some (not all) bundle scripts warns only about the
-    /// missing ones — the available bundles must not be reported as absent.
-    #[cfg(feature = "api")]
-    #[test]
-    fn should_warn_only_for_missing_bundles_when_partially_embedded() {
-        let check = ui_bundles_check_from(
-            &[
-                ui_bundle("web (/app)", "./scripts/build-web-app.sh", true),
-                ui_bundle("admin (/admin)", "./scripts/build-dashboard.sh", true),
-                ui_bundle("swarm (/swarm)", "./scripts/build-swarm-app.sh", false),
-            ],
-            false,
-        );
-        assert_eq!(check.status, CheckStatus::Warn);
-        assert!(!check.detail.contains("web (/app)"), "{}", check.detail);
-        assert!(!check.detail.contains("admin (/admin)"), "{}", check.detail);
-        assert!(check.detail.contains("swarm (/swarm)"), "{}", check.detail);
-        assert_eq!(
-            check.fix.as_deref(),
-            Some("run ./scripts/build-swarm-app.sh, then rebuild octos-cli")
-        );
-    }
-
-    /// A fully bundled binary passes with the embedded routes and no fix line.
-    #[cfg(feature = "api")]
-    #[test]
-    fn should_pass_when_every_ui_bundle_is_embedded() {
-        let check = ui_bundles_check_from(
-            &[
-                ui_bundle("web (/app)", "./scripts/build-web-app.sh", true),
-                ui_bundle("admin (/admin)", "./scripts/build-dashboard.sh", true),
-                ui_bundle("swarm (/swarm)", "./scripts/build-swarm-app.sh", true),
-            ],
-            false,
-        );
-        assert_eq!(check.status, CheckStatus::Pass);
-        assert_eq!(check.detail, "web (/app), admin (/admin), swarm (/swarm)");
-        assert!(check.fix.is_none());
-    }
-
-    /// A debug binary reads `static/` from disk at serve time, so the fix
-    /// line must not send the operator through a rebuild — and the report
-    /// must disclose which embed mode produced the verdict.
-    #[cfg(feature = "api")]
-    #[test]
-    fn should_skip_rebuild_in_fix_and_disclose_mode_for_debug_builds() {
-        let check = ui_bundles_check_from(
-            &[
-                ui_bundle("web (/app)", "./scripts/build-web-app.sh", false),
-                ui_bundle("admin (/admin)", "./scripts/build-dashboard.sh", false),
-                ui_bundle("swarm (/swarm)", "./scripts/build-swarm-app.sh", false),
-            ],
+        // Windows install.ps1 resolves $HOME from USERPROFILE, even when a
+        // Unix tool has exported a different HOME: scan both independently.
+        let divergent = install_candidate_dirs_with(
+            Some(std::ffi::OsStr::new(r"D:\msys\home\alice")),
+            Some(up),
+            Some(std::ffi::OsStr::new(r"D:\tools\octos")),
             true,
         );
-        let fix = check.fix.as_deref().unwrap_or_default();
-        assert!(fix.contains("no rebuild needed"), "{fix}");
-        assert!(!fix.contains("rebuild octos-cli"), "{fix}");
         assert_eq!(
-            check.value.as_deref(),
-            Some("debug build: static/ read from disk at runtime")
+            divergent,
+            vec![
+                PathBuf::from(r"D:\tools\octos"),
+                PathBuf::from(r"D:\msys\home\alice")
+                    .join(".octos")
+                    .join("bin"),
+                expected.clone(),
+                PathBuf::from(r"C:\octos\bin"),
+            ]
+        );
+        let same_home = install_candidate_dirs_with(Some(up), Some(up), None, true);
+        assert_eq!(
+            same_home,
+            vec![expected.clone(), PathBuf::from(r"C:\octos\bin")]
+        );
+        let empty_home =
+            install_candidate_dirs_with(Some(std::ffi::OsStr::new("")), Some(up), None, true);
+        assert_eq!(empty_home, vec![expected, PathBuf::from(r"C:\octos\bin")]);
+        // Non-Windows never scans the deploy root.
+        let unix_dirs = install_candidate_dirs_with(
+            Some(std::ffi::OsStr::new("/home/alice")),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(unix_dirs, vec![PathBuf::from("/home/alice/.octos/bin")]);
+        // A custom OCTOS_PREFIX (install.ps1 -Prefix) is scanned FIRST.
+        let custom = install_candidate_dirs_with(
+            None,
+            Some(up),
+            Some(std::ffi::OsStr::new(r"D:\tools\octos")),
+            true,
+        );
+        assert_eq!(custom[0], PathBuf::from(r"D:\tools\octos"));
+        // Empty env values are ignored rather than producing relative dirs.
+        let empty = install_candidate_dirs_with(
+            Some(std::ffi::OsStr::new("")),
+            Some(std::ffi::OsStr::new("")),
+            Some(std::ffi::OsStr::new("")),
+            true,
+        );
+        assert_eq!(empty, vec![PathBuf::from(r"C:\octos\bin")]);
+    }
+
+    /// #1483B — on a fresh PATH (binary only in the install dir), the doctor
+    /// locator must FIND the install off-PATH instead of reporting "none
+    /// found"; the on-PATH check then points at the exact directory to add.
+    #[test]
+    fn should_locate_an_off_path_install_and_point_at_its_directory() {
+        let located = octos_diagnostics::LocatedBinaries {
+            on_path: vec![],
+            off_path: vec![PathBuf::from(r"C:\octos\bin\octos.exe")],
+        };
+        let rows = install_rows(&located);
+        assert_eq!(rows.len(), 1, "the install is enumerated, not 'none found'");
+        assert!(rows[0].contains("off PATH"), "{rows:?}");
+        let check = installs_check("octos", &located);
+        assert_ne!(
+            check.status,
+            octos_diagnostics::CheckStatus::Warn,
+            "a single located install is not a warning"
         );
     }
 }

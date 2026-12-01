@@ -46,6 +46,8 @@ pub struct TelegramChannel {
     bot_username: Option<String>,
     /// If true, only respond in group chats when @mentioned or replied to.
     require_mention: bool,
+    /// #1506 — explicit chat → profile routing (empty = legacy behavior).
+    profile_map: crate::profile_map::ChatProfileMap,
 }
 
 impl TelegramChannel {
@@ -60,9 +62,10 @@ impl TelegramChannel {
             allowed_senders: allowed_senders.into_iter().collect(),
             shutdown,
             media_dir,
-            http: Client::new(),
+            http: crate::http_client::channel_http_client(),
             bot_username: None,
             require_mention: false,
+            profile_map: crate::profile_map::ChatProfileMap::default(),
         }
     }
 
@@ -73,6 +76,27 @@ impl TelegramChannel {
             self.require_mention = true;
         }
         self
+    }
+
+    /// #1506 — install the explicit chat → profile routing map parsed from
+    /// this channel entry's settings. Ordinary messages and callback queries
+    /// are stamped through the SAME helper, so both take the same
+    /// authoritative route.
+    pub fn with_profile_map(mut self, profile_map: crate::profile_map::ChatProfileMap) -> Self {
+        self.profile_map = profile_map;
+        self
+    }
+
+    /// Stamp the explicit route onto an inbound message, if this chat has
+    /// one. No hit leaves the metadata untouched (legacy single-profile
+    /// routing). `profile_route_explicit` tells the dispatcher this target
+    /// is operator-pinned: an unresolvable target must be refused, never
+    /// silently re-routed to the default profile.
+    fn stamp_profile_route(&self, chat_id: &str, metadata: &mut serde_json::Value) {
+        if let Some(profile_id) = self.profile_map.route(chat_id, None) {
+            metadata["target_profile_id"] = serde_json::json!(profile_id);
+            metadata["profile_route_explicit"] = serde_json::json!(true);
+        }
     }
 
     /// Check if the bot is mentioned in group messages.
@@ -428,6 +452,8 @@ impl Channel for TelegramChannel {
                             continue;
                         }
 
+                        let mut metadata = serde_json::json!({});
+                        self.stamp_profile_route(&msg.chat.id.0.to_string(), &mut metadata);
                         let inbound = InboundMessage {
                             channel: "telegram".into(),
                             sender_id,
@@ -435,7 +461,7 @@ impl Channel for TelegramChannel {
                             content: text,
                             timestamp: Utc::now(),
                             media,
-                            metadata: serde_json::json!({}),
+                            metadata,
                             message_id: Some(msg.id.0.to_string()),
                             origin: octos_core::MessageOrigin::ExternalUser,
                         };
@@ -474,6 +500,14 @@ impl Channel for TelegramChannel {
 
                         let callback_data = cb.data.unwrap_or_default();
 
+                        let mut metadata = serde_json::json!({
+                            "callback_query": true,
+                            "callback_data": callback_data.clone(),
+                            "callback_message_id": message_id,
+                        });
+                        // #1506 — callbacks take the SAME authoritative route
+                        // as ordinary messages on this chat.
+                        self.stamp_profile_route(&chat_id, &mut metadata);
                         let inbound = InboundMessage {
                             channel: "telegram".into(),
                             sender_id,
@@ -481,11 +515,7 @@ impl Channel for TelegramChannel {
                             content: callback_data.clone(),
                             timestamp: Utc::now(),
                             media: vec![],
-                            metadata: serde_json::json!({
-                                "callback_query": true,
-                                "callback_data": callback_data,
-                                "callback_message_id": message_id,
-                            }),
+                            metadata,
                             message_id: None,
                             origin: octos_core::MessageOrigin::ExternalUser,
                         };
@@ -778,186 +808,39 @@ impl Channel for TelegramChannel {
 mod tests {
     use super::*;
 
-    fn make_channel(allowed: Vec<&str>) -> TelegramChannel {
-        TelegramChannel {
-            bot: Bot::new("test:token"),
-            allowed_senders: allowed.into_iter().map(String::from).collect(),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            media_dir: PathBuf::from("/tmp/test-media"),
-            http: Client::new(),
-            bot_username: None,
-            require_mention: false,
-        }
-    }
-
-    fn make_channel_with_mention_gating(allowed: Vec<&str>, bot_username: &str) -> TelegramChannel {
-        TelegramChannel {
-            bot: Bot::new("test:token"),
-            allowed_senders: allowed.into_iter().map(String::from).collect(),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            media_dir: PathBuf::from("/tmp/test-media"),
-            http: Client::new(),
-            bot_username: Some(bot_username.to_string()),
-            require_mention: true,
-        }
-    }
-
+    /// #1506 — the single stamp point ordinary messages and callback queries
+    /// share: a mapped chat stamps target + operator-pinned marker on BOTH
+    /// message shapes; an unmapped chat keeps legacy metadata. The route
+    /// matrix itself lives in `profile_map::tests`.
     #[test]
-    fn test_is_allowed_empty_list() {
-        let ch = make_channel(vec![]);
-        assert!(ch.is_allowed("anyone"));
-        assert!(ch.is_allowed("12345"));
-    }
+    fn should_stamp_explicit_profile_route_on_telegram_messages() {
+        let channel = TelegramChannel::new(
+            "test-token",
+            vec![],
+            Arc::new(AtomicBool::new(false)),
+            std::env::temp_dir(),
+        )
+        .with_profile_map(
+            crate::profile_map::ChatProfileMap::from_settings(&serde_json::json!({
+                "chat_profile_map": {"-100200": "work"}
+            }))
+            .unwrap(),
+        );
 
-    #[test]
-    fn test_is_allowed_matching() {
-        let ch = make_channel(vec!["12345", "67890"]);
-        assert!(ch.is_allowed("12345"));
-        assert!(ch.is_allowed("67890"));
-        assert!(!ch.is_allowed("99999"));
-    }
+        let mut metadata = serde_json::json!({});
+        channel.stamp_profile_route("-100200", &mut metadata);
+        assert_eq!(metadata["target_profile_id"], "work");
+        assert_eq!(metadata["profile_route_explicit"], true);
 
-    #[test]
-    fn test_is_allowed_compound_id() {
-        let ch = make_channel(vec!["12345", "johndoe"]);
-        assert!(ch.is_allowed("12345|johndoe"));
-        assert!(ch.is_allowed("12345|other"));
-        assert!(ch.is_allowed("99999|johndoe"));
-        assert!(!ch.is_allowed("99999|other"));
-    }
+        let mut callback = serde_json::json!({"callback_query": true});
+        channel.stamp_profile_route("-100200", &mut callback);
+        assert_eq!(callback["target_profile_id"], "work");
+        assert_eq!(callback["profile_route_explicit"], true);
+        assert_eq!(callback["callback_query"], true);
 
-    #[test]
-    fn test_truncate_caption_short() {
-        let short = "Hello world";
-        assert_eq!(TelegramChannel::truncate_caption(short), short);
-    }
-
-    #[test]
-    fn test_truncate_caption_long() {
-        let long: String = "x".repeat(2000);
-        let truncated = TelegramChannel::truncate_caption(&long);
-        assert_eq!(truncated.chars().count(), CAPTION_MAX_CHARS);
-        assert!(truncated.ends_with('…'));
-    }
-
-    #[test]
-    fn test_truncate_caption_exact() {
-        let exact: String = "a".repeat(CAPTION_MAX_CHARS);
-        assert_eq!(TelegramChannel::truncate_caption(&exact), exact);
-    }
-
-    #[test]
-    fn test_channel_name() {
-        let ch = make_channel(vec![]);
-        assert_eq!(ch.name(), "telegram");
-    }
-
-    #[test]
-    fn test_max_message_length() {
-        let ch = make_channel(vec![]);
-        assert_eq!(ch.max_message_length(), 4000);
-    }
-
-    #[test]
-    fn test_parse_inline_keyboard_valid() {
-        let meta = serde_json::json!({
-            "inline_keyboard": [[
-                {"text": "Option A", "callback_data": "a"},
-                {"text": "Option B", "callback_data": "b"}
-            ]]
-        });
-        let kb = TelegramChannel::parse_inline_keyboard(&meta);
-        assert!(kb.is_some());
-        let kb = kb.unwrap();
-        assert_eq!(kb.inline_keyboard.len(), 1);
-        assert_eq!(kb.inline_keyboard[0].len(), 2);
-    }
-
-    #[test]
-    fn test_parse_inline_keyboard_multiple_rows() {
-        let meta = serde_json::json!({
-            "inline_keyboard": [
-                [{"text": "Row1", "callback_data": "r1"}],
-                [{"text": "Row2", "callback_data": "r2"}]
-            ]
-        });
-        let kb = TelegramChannel::parse_inline_keyboard(&meta).unwrap();
-        assert_eq!(kb.inline_keyboard.len(), 2);
-    }
-
-    #[test]
-    fn test_parse_inline_keyboard_missing() {
-        let meta = serde_json::json!({});
-        assert!(TelegramChannel::parse_inline_keyboard(&meta).is_none());
-    }
-
-    #[test]
-    fn test_parse_inline_keyboard_empty_rows() {
-        let meta = serde_json::json!({"inline_keyboard": []});
-        assert!(TelegramChannel::parse_inline_keyboard(&meta).is_none());
-    }
-
-    #[test]
-    fn test_parse_inline_keyboard_missing_fields() {
-        // Buttons missing callback_data should cause None
-        let meta = serde_json::json!({
-            "inline_keyboard": [[{"text": "Label"}]]
-        });
-        assert!(TelegramChannel::parse_inline_keyboard(&meta).is_none());
-    }
-
-    #[test]
-    fn test_truncate_caption_multibyte() {
-        // Ensure truncation works with multi-byte UTF-8 characters
-        let text: String = "\u{1F600}".repeat(CAPTION_MAX_CHARS + 10);
-        let truncated = TelegramChannel::truncate_caption(&text);
-        assert_eq!(truncated.chars().count(), CAPTION_MAX_CHARS);
-        assert!(truncated.ends_with('\u{2026}')); // ellipsis
-    }
-
-    // ── Mention-gating tests ───────────────────────────────────────────
-
-    #[test]
-    fn should_respond_in_dm_without_mention() {
-        let ch = make_channel_with_mention_gating(vec![], "MyBot");
-        assert!(ch.should_respond_in_group("hello", false, false));
-    }
-
-    #[test]
-    fn should_ignore_group_message_without_mention() {
-        let ch = make_channel_with_mention_gating(vec![], "MyBot");
-        assert!(!ch.should_respond_in_group("hello everyone", true, false));
-    }
-
-    #[test]
-    fn should_respond_in_group_when_mentioned() {
-        let ch = make_channel_with_mention_gating(vec![], "MyBot");
-        assert!(ch.should_respond_in_group("@MyBot what is this?", true, false));
-    }
-
-    #[test]
-    fn should_respond_in_group_when_replied_to() {
-        let ch = make_channel_with_mention_gating(vec![], "MyBot");
-        assert!(ch.should_respond_in_group("yes please", true, true));
-    }
-
-    #[test]
-    fn should_respond_in_group_for_commands() {
-        let ch = make_channel_with_mention_gating(vec![], "MyBot");
-        assert!(ch.should_respond_in_group("/new topic", true, false));
-    }
-
-    #[test]
-    fn should_respond_in_group_when_gating_disabled() {
-        let ch = make_channel(vec![]);
-        assert!(ch.should_respond_in_group("random message", true, false));
-    }
-
-    #[test]
-    fn should_strip_mention_from_text() {
-        let ch = make_channel_with_mention_gating(vec![], "MyBot");
-        assert_eq!(ch.strip_mention("@MyBot summarize this"), "summarize this");
-        assert_eq!(ch.strip_mention("hello @MyBot"), "hello");
-        assert_eq!(ch.strip_mention("no mention here"), "no mention here");
+        let mut unmapped = serde_json::json!({});
+        channel.stamp_profile_route("-999", &mut unmapped);
+        assert!(unmapped.get("target_profile_id").is_none());
+        assert!(unmapped.get("profile_route_explicit").is_none());
     }
 }

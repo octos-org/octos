@@ -58,103 +58,120 @@ fn is_macos() -> bool {
 }
 
 fn sandbox_exec_available() -> bool {
-    is_macos() && Path::new("/usr/bin/sandbox-exec").exists()
+    if !is_macos() {
+        return false;
+    }
+    assert!(
+        Path::new("/usr/bin/sandbox-exec").exists(),
+        "macOS sandbox integration tests require /usr/bin/sandbox-exec"
+    );
+    true
+}
+
+fn skip_without_sandbox() -> bool {
+    if sandbox_exec_available() {
+        return false;
+    }
+    eprintln!("SKIP: sandbox-exec not available");
+    true
+}
+
+fn canonical_workspace(dir: &tempfile::TempDir) -> String {
+    std::fs::canonicalize(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .to_string()
+}
+
+struct SandboxWorkspace {
+    _dir: tempfile::TempDir,
+    real_workspace: String,
+}
+
+impl SandboxWorkspace {
+    fn new() -> Option<Self> {
+        if skip_without_sandbox() {
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let real_workspace = canonical_workspace(&dir);
+        Some(Self {
+            _dir: dir,
+            real_workspace,
+        })
+    }
+
+    fn path(&self) -> &str {
+        self._dir.path().to_str().unwrap()
+    }
+
+    fn run(&self, cmd: &str) -> (i32, String, String) {
+        let profile = octos_sbpl(&self.real_workspace, false);
+        run_sandboxed(&profile, cmd)
+    }
+}
+
+fn require_python3() {
+    if !Path::new("/usr/bin/python3").exists()
+        && Command::new("which")
+            .arg("python3")
+            .output()
+            .map(|output| !output.status.success())
+            .unwrap_or(true)
+    {
+        panic!("macOS sandbox integration tests require python3");
+    }
+}
+
+fn assert_permission_denied(stderr: &str, message: &str) {
+    assert!(
+        stderr.contains("Operation not permitted") || stderr.contains("Permission denied"),
+        "{message}, got: {stderr}"
+    );
 }
 
 // ── Write isolation tests ──────────────────────────────────────────────────
 
 #[test]
 fn should_allow_write_inside_workspace() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(workspace) = SandboxWorkspace::new() else {
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let workspace = dir.path().to_str().unwrap();
-    // macOS: canonicalize to resolve /tmp → /private/tmp
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
-    let profile = octos_sbpl(&real_workspace, false);
-    let (code, stdout, _stderr) = run_sandboxed(
-        &profile,
-        &format!("echo 'hello' > {workspace}/test.txt && cat {workspace}/test.txt"),
-    );
+    };
+    let path = workspace.path();
+    let (code, stdout, _stderr) = workspace.run(&format!(
+        "echo 'hello' > {path}/test.txt && cat {path}/test.txt"
+    ));
     assert_eq!(code, 0, "should allow write inside workspace");
     assert!(stdout.contains("hello"));
 }
 
+/// Writes outside the workspace must be refused with a permission error,
+/// table-driven over distinct escape targets.
 #[test]
 fn should_block_write_outside_workspace() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(workspace) = SandboxWorkspace::new() else {
         return;
+    };
+    for (target, scenario) in [
+        ("/tmp/octos-security-test-escape.txt", "outside workspace"),
+        ("/etc/octos-security-test.txt", "/etc"),
+    ] {
+        let (code, _stdout, stderr) = workspace.run(&format!("echo 'escape' > {target}"));
+        assert_ne!(code, 0, "should block write {scenario}");
+        assert_permission_denied(&stderr, "should get permission error writing {scenario}");
     }
-    let dir = tempfile::tempdir().unwrap();
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
-    let profile = octos_sbpl(&real_workspace, false);
-    // Try to write to a temp file outside workspace
-    let (code, _stdout, stderr) = run_sandboxed(
-        &profile,
-        "echo 'escape' > /tmp/octos-security-test-escape.txt",
-    );
-    assert_ne!(code, 0, "should block write outside workspace");
-    assert!(
-        stderr.contains("Operation not permitted") || stderr.contains("Permission denied"),
-        "should get permission error, got: {stderr}"
-    );
-}
-
-#[test]
-fn should_block_write_to_etc() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
-    let profile = octos_sbpl(&real_workspace, false);
-    let (code, _stdout, stderr) =
-        run_sandboxed(&profile, "echo 'pwned' > /etc/octos-security-test.txt");
-    assert_ne!(code, 0, "should block write to /etc");
-    assert!(
-        stderr.contains("Operation not permitted") || stderr.contains("Permission denied"),
-        "should get permission error writing to /etc"
-    );
 }
 
 #[test]
 fn should_block_write_to_home() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(workspace) = SandboxWorkspace::new() else {
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
-    let profile = octos_sbpl(&real_workspace, false);
-    let (code, _stdout, _stderr) = run_sandboxed(
-        &profile,
-        "echo 'escape' > ~/octos-security-test-escape.txt 2>&1 || echo BLOCKED",
-    );
+    };
+    let (code, _stdout, _stderr) =
+        workspace.run("echo 'escape' > ~/octos-security-test-escape.txt 2>&1 || echo BLOCKED");
     // Either fails (exit 1) or we see BLOCKED
-    let (_, stdout2, _) = run_sandboxed(
-        &profile,
-        "test -f ~/octos-security-test-escape.txt && echo EXISTS || echo MISSING",
-    );
+    let (_, stdout2, _) =
+        workspace.run("test -f ~/octos-security-test-escape.txt && echo EXISTS || echo MISSING");
     assert!(
         stdout2.contains("MISSING") || code != 0,
         "should not be able to write to home directory"
@@ -165,42 +182,24 @@ fn should_block_write_to_home() {
 
 #[test]
 fn should_block_tmp_write_without_tmp_allowance() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(workspace) = SandboxWorkspace::new() else {
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
+    };
     // octos SBPL without /private/tmp allowance (the fix)
-    let profile = octos_sbpl(&real_workspace, false);
-    let (code, _stdout, stderr) = run_sandboxed(
-        &profile,
+    let (code, _stdout, stderr) = workspace.run(
         "mkdir -p /tmp/octos-security-test-tmp && echo 'escape' > /tmp/octos-security-test-tmp/evil.txt",
     );
     assert_ne!(code, 0, "should block writes to /tmp when not allowed");
-    assert!(
-        stderr.contains("Operation not permitted") || stderr.contains("Permission denied"),
-        "should get permission error for /tmp write"
-    );
+    assert_permission_denied(&stderr, "should get permission error for /tmp write");
 }
 
 #[test]
 fn should_allow_tmp_write_with_explicit_tmp_allowance() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(workspace) = SandboxWorkspace::new() else {
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
+    };
     // Old-style SBPL WITH /private/tmp allowance (demonstrates the loophole)
+    let real_workspace = &workspace.real_workspace;
     let profile = format!(
         r#"(version 1)
 (deny default)
@@ -228,30 +227,11 @@ fn should_allow_tmp_write_with_explicit_tmp_allowance() {
 
 #[test]
 fn should_block_python_write_outside_workspace() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(workspace) = SandboxWorkspace::new() else {
         return;
-    }
-    // Check python3 is available
-    if !Path::new("/usr/bin/python3").exists()
-        && Command::new("which")
-            .arg("python3")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-    {
-        eprintln!("SKIP: python3 not available");
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
-    let profile = octos_sbpl(&real_workspace, false);
-    let (code, stdout, _stderr) = run_sandboxed(
-        &profile,
+    };
+    require_python3();
+    let (code, stdout, _stderr) = workspace.run(
         r#"python3 -c "
 import os
 try:
@@ -270,80 +250,40 @@ except PermissionError:
 
 #[test]
 fn should_allow_python_write_inside_workspace() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(workspace) = SandboxWorkspace::new() else {
         return;
-    }
-    if !Path::new("/usr/bin/python3").exists()
-        && Command::new("which")
-            .arg("python3")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-    {
-        eprintln!("SKIP: python3 not available");
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let workspace = dir.path().to_str().unwrap();
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
-    let profile = octos_sbpl(&real_workspace, false);
-    let (code, stdout, _stderr) = run_sandboxed(
-        &profile,
-        &format!(
-            r#"python3 -c "
-open('{workspace}/output.txt', 'w').write('allowed')
+    };
+    require_python3();
+    let path = workspace.path();
+    let (code, stdout, _stderr) = workspace.run(&format!(
+        r#"python3 -c "
+open('{path}/output.txt', 'w').write('allowed')
 print('OK')
 ""#,
-        ),
-    );
+    ));
     assert_eq!(code, 0, "Python should write inside workspace");
     assert!(stdout.contains("OK"));
 }
 
 #[test]
 fn should_redirect_python_tempfile_via_tmpdir() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(workspace) = SandboxWorkspace::new() else {
         return;
-    }
-    if !Path::new("/usr/bin/python3").exists()
-        && Command::new("which")
-            .arg("python3")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-    {
-        eprintln!("SKIP: python3 not available");
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let workspace = dir.path().to_str().unwrap();
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
+    };
+    require_python3();
+    let path = workspace.path();
     // Create per-user tmp inside workspace
-    std::fs::create_dir_all(dir.path().join("tmp")).unwrap();
-
-    let profile = octos_sbpl(&real_workspace, false);
-    let (code, stdout, _stderr) = run_sandboxed(
-        &profile,
-        &format!(
-            r#"TMPDIR={workspace}/tmp python3 -c "
+    std::fs::create_dir_all(workspace._dir.path().join("tmp")).unwrap();
+    let (code, stdout, _stderr) = workspace.run(&format!(
+        r#"TMPDIR={path}/tmp python3 -c "
 import tempfile
 with tempfile.NamedTemporaryFile(mode='w', suffix='.tmp', delete=False) as f:
     f.write('temp data')
-    inside = f.name.startswith('{workspace}/')
+    inside = f.name.startswith('{path}/')
     print(f'TMPDIR_OK:{{inside}}')
     print(f'PATH:{{f.name}}')
 ""#,
-        ),
-    );
+    ));
     assert_eq!(code, 0, "tempfile should work with TMPDIR redirect");
     assert!(
         stdout.contains("TMPDIR_OK:True"),
@@ -354,83 +294,33 @@ with tempfile.NamedTemporaryFile(mode='w', suffix='.tmp', delete=False) as f:
 // ── Cross-user isolation tests ───────────────────────────────────────────
 
 #[test]
-fn should_block_cross_user_write() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
-        return;
-    }
-    let user_a_dir = tempfile::tempdir().unwrap();
-    let user_b_dir = tempfile::tempdir().unwrap();
-    let real_a = std::fs::canonicalize(user_a_dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-    let user_b_path = user_b_dir.path().to_str().unwrap();
-
-    // User A's sandbox
-    let profile = octos_sbpl(&real_a, false);
-    // Try to write to user B's workspace
-    let (code, _stdout, stderr) = run_sandboxed(
-        &profile,
-        &format!("echo 'cross-user' > {user_b_path}/stolen.txt"),
-    );
-    assert_ne!(code, 0, "user A should not write to user B's workspace");
-    assert!(
-        stderr.contains("Operation not permitted") || stderr.contains("Permission denied"),
-        "should get permission error for cross-user write"
-    );
-}
-
-#[test]
 fn should_isolate_two_users_simultaneously() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(user_a) = SandboxWorkspace::new() else {
         return;
-    }
-    let user_a_dir = tempfile::tempdir().unwrap();
-    let user_b_dir = tempfile::tempdir().unwrap();
-    let real_a = std::fs::canonicalize(user_a_dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-    let real_b = std::fs::canonicalize(user_b_dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-    let workspace_a = user_a_dir.path().to_str().unwrap();
-    let workspace_b = user_b_dir.path().to_str().unwrap();
+    };
+    let user_b = SandboxWorkspace::new().unwrap();
+    let workspace_a = user_a.path();
+    let workspace_b = user_b.path();
 
-    // User A writes to own workspace
-    let profile_a = octos_sbpl(&real_a, false);
-    let (code_a, _, _) = run_sandboxed(
-        &profile_a,
-        &format!("echo 'user_a_data' > {workspace_a}/data.txt"),
-    );
+    let (code_a, _, _) = user_a.run(&format!("echo 'user_a_data' > {workspace_a}/data.txt"));
     assert_eq!(code_a, 0, "user A should write to own workspace");
 
-    // User B writes to own workspace
-    let profile_b = octos_sbpl(&real_b, false);
-    let (code_b, _, _) = run_sandboxed(
-        &profile_b,
-        &format!("echo 'user_b_data' > {workspace_b}/data.txt"),
-    );
+    let (code_b, _, _) = user_b.run(&format!("echo 'user_b_data' > {workspace_b}/data.txt"));
     assert_eq!(code_b, 0, "user B should write to own workspace");
 
     // User A cannot read user B's data (file-read* is global, but writing was blocked above)
     // User A tries to write to user B
-    let (code_cross, _stdout, _stderr) = run_sandboxed(
-        &profile_a,
-        &format!("echo 'stolen' > {workspace_b}/evil.txt"),
-    );
+    let (code_cross, _stdout, stderr) =
+        user_a.run(&format!("echo 'stolen' > {workspace_b}/evil.txt"));
     assert_ne!(code_cross, 0, "user A should not write to user B");
+    assert_permission_denied(&stderr, "should get permission error for cross-user write");
 }
 
 // ── Read isolation tests ──────────────────────────────────────────────────
 
 #[test]
 fn should_restrict_reads_when_configured() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    if skip_without_sandbox() {
         return;
     }
 
@@ -448,10 +338,13 @@ fn should_restrict_reads_when_configured() {
         repo_git_write: None,
         docker: octos_agent::sandbox::DockerConfig::default(),
         read_allow_paths: vec!["/usr".into(), "/opt/custom".into()],
+        strict_read_paths: false,
         write_allow_globs: None,
+        deliverable_root: None,
         profile_name: None,
         build_cache_slot: None,
         read_only_view: None,
+        hidden_folders: None,
     };
     let sandbox = octos_agent::create_sandbox(&config);
     let dir = tempfile::tempdir().unwrap();
@@ -499,30 +392,18 @@ fn should_restrict_reads_when_configured() {
 
 #[test]
 fn should_block_network_when_denied() {
-    if !sandbox_exec_available() {
-        eprintln!("SKIP: sandbox-exec not available");
+    let Some(workspace) = SandboxWorkspace::new() else {
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let real_workspace = std::fs::canonicalize(dir.path())
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-
-    let profile = octos_sbpl(&real_workspace, false);
+    };
     // Try to make a network connection
-    let (code, _stdout, _stderr) = run_sandboxed(
-        &profile,
-        "curl -s --max-time 3 http://example.com > /dev/null 2>&1",
-    );
+    let (code, _stdout, _stderr) =
+        workspace.run("curl -s --max-time 3 http://example.com > /dev/null 2>&1");
     // Should fail (network denied)
     assert_ne!(
         code, 0,
         "network should be blocked when allow_network=false"
     );
 }
-
-// ── resolve_path tests (application-level) ───────────────────────────────
 
 #[test]
 fn should_reject_absolute_paths() {
@@ -541,171 +422,156 @@ fn should_reject_path_traversal() {
     assert!(resolve_path(base, "../other-user/secrets").is_err());
 }
 
-#[test]
-fn should_allow_relative_paths_within_workspace() {
-    use octos_agent::tools::resolve_path;
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path();
+// ── Fleet worktree flow under restricted reads ───────────────────────────
 
-    let resolved = resolve_path(base, "src/main.rs").unwrap();
-    assert!(resolved.starts_with(base));
-    assert!(resolved.ends_with("src/main.rs"));
-
-    let resolved2 = resolve_path(base, "output.txt").unwrap();
-    assert!(resolved2.starts_with(base));
+/// A directory the DEFAULT read allow-list does not cover (the system temp
+/// directories are on it), so a restricted-read profile really cannot read
+/// what a test puts there — like a repository under a user's home directory.
+fn unlisted_base() -> std::path::PathBuf {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-tests");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::canonicalize(base).unwrap()
 }
 
-#[test]
-fn should_normalize_dot_dot_without_escaping() {
-    use octos_agent::tools::resolve_path;
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path();
-
-    // src/../lib/util.rs should resolve within workspace
-    let resolved = resolve_path(base, "src/../lib/util.rs").unwrap();
-    assert!(resolved.starts_with(base));
-    assert!(resolved.ends_with("lib/util.rs"));
+/// Run `git <args>` in `dir` on the host; trimmed stdout.
+fn host_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-// ── Symlink rejection tests ──────────────────────────────────────────────
-
-#[test]
-#[cfg(unix)]
-fn should_reject_symlink_in_read_no_follow() {
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("real.txt");
-    std::fs::write(&target, "secret").unwrap();
-    let link = dir.path().join("link.txt");
-    symlink(&target, &link).unwrap();
-
-    // read_no_follow should fail on symlink
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let result = rt.block_on(octos_agent::tools::read_no_follow(&link));
-    assert!(result.is_err(), "read_no_follow should reject symlinks");
+/// The user's repository — one commit, and a file of theirs that is not in it —
+/// with a linked worktree on branch `task` in a separate directory: a fleet
+/// task's checkout beside the user's own.
+struct TaskCheckout {
+    _dir: tempfile::TempDir,
+    repo: std::path::PathBuf,
+    checkout: std::path::PathBuf,
 }
 
-#[test]
-#[cfg(unix)]
-fn should_reject_symlink_in_write_no_follow() {
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("real.txt");
-    std::fs::write(&target, "original").unwrap();
-    let link = dir.path().join("link.txt");
-    symlink(&target, &link).unwrap();
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let result = rt.block_on(octos_agent::tools::write_no_follow(&link, b"overwrite"));
-    assert!(result.is_err(), "write_no_follow should reject symlinks");
-
-    // Original file should be unchanged
-    let content = std::fs::read_to_string(&target).unwrap();
-    assert_eq!(content, "original", "original file should not be modified");
-}
-
-// ── SSRF protection tests ────────────────────────────────────────────────
-
-#[test]
-fn should_block_private_ips() {
-    use octos_agent::tools::ssrf::is_private_ip;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    // Private ranges
-    assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-    assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
-    assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
-    assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
-    // AWS metadata
-    assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(
-        169, 254, 169, 254
-    ))));
-    // Loopback IPv6
-    assert!(is_private_ip(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
-    // Public IP should pass
-    assert!(!is_private_ip(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-    assert!(!is_private_ip(&IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
-}
-
-#[test]
-fn should_block_private_hosts() {
-    use octos_agent::tools::ssrf::is_private_host;
-
-    assert!(is_private_host("localhost"));
-    assert!(is_private_host("localhost."));
-    assert!(is_private_host("127.0.0.1"));
-    assert!(is_private_host("10.0.0.1"));
-    assert!(is_private_host("169.254.169.254"));
-    assert!(!is_private_host("example.com"));
-    assert!(!is_private_host("api.openai.com"));
-}
-
-// ── Blocked env vars tests ───────────────────────────────────────────────
-
-#[test]
-fn should_have_all_critical_blocked_env_vars() {
-    use octos_agent::sandbox::BLOCKED_ENV_VARS;
-
-    let critical = &[
-        "LD_PRELOAD",
-        "DYLD_INSERT_LIBRARIES",
-        "NODE_OPTIONS",
-        "PYTHONSTARTUP",
-        "BASH_ENV",
-    ];
-    for var in critical {
-        assert!(
-            BLOCKED_ENV_VARS.contains(var),
-            "BLOCKED_ENV_VARS should contain {var}"
+impl TaskCheckout {
+    fn new() -> Self {
+        let dir = tempfile::tempdir_in(unlisted_base()).unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        let checkout = root.join("work").join("task");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        host_git(&repo, &["init", "-q"]);
+        host_git(&repo, &["config", "user.email", "fleet@test"]);
+        host_git(&repo, &["config", "user.name", "fleet-test"]);
+        host_git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        host_git(&repo, &["add", "-A"]);
+        host_git(&repo, &["commit", "-q", "-m", "seed"]);
+        std::fs::write(repo.join("notes.txt"), "the user's notes\n").unwrap();
+        host_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task",
+                checkout.to_str().unwrap(),
+            ],
         );
+        Self {
+            _dir: dir,
+            repo,
+            checkout,
+        }
     }
 }
 
-// ── Docker bind mount blocking tests ─────────────────────────────────────
-
-#[test]
-fn should_block_dangerous_docker_cwd() {
-    use octos_agent::sandbox::DockerConfig;
-
-    // Test via the actual sandbox module
-    let sb = octos_agent::sandbox::create_sandbox(&octos_agent::SandboxConfig {
-        allow_toolchains: true,
-        enabled: true,
-        mode: octos_agent::sandbox::SandboxMode::Docker,
-        fail_closed: false,
-        allow_network: false,
-        workspace_write: true,
-        repo_git_write: None,
-        docker: DockerConfig::default(),
-        read_allow_paths: Vec::new(),
-        write_allow_globs: None,
-        profile_name: None,
-        build_cache_slot: None,
-        read_only_view: None,
-    });
-
-    let cmd = sb.wrap_command("ls", std::path::Path::new("/etc"));
-    let prog = cmd.as_std().get_program().to_string_lossy().to_string();
-    // Should fall back to error shell (not docker)
-    assert_eq!(prog, "sh", "Docker sandbox should reject /etc as cwd");
+/// The macOS backend the way a server builds it for a fleet worker: reads
+/// restricted to an allow-list, plus whatever `repo_git_write` grants.
+fn restricted_read_sandbox(
+    repo_git_write: Option<std::path::PathBuf>,
+) -> Box<dyn octos_agent::Sandbox> {
+    octos_agent::create_sandbox(&octos_agent::SandboxConfig {
+        mode: octos_agent::sandbox::SandboxMode::Macos,
+        read_allow_paths: vec!["/usr".into()],
+        repo_git_write,
+        ..Default::default()
+    })
 }
 
-// ── Tool argument size limit tests ───────────────────────────────────────
+/// Run `cmd` in `cwd` under `sandbox`: (exit code, stdout, stderr). Git is
+/// kept away from the user's own configuration, as the fleet worker keeps it.
+fn run_under(sandbox: &dyn octos_agent::Sandbox, cmd: &str, cwd: &Path) -> (i32, String, String) {
+    let mut command = sandbox.wrap_command(cmd, cwd);
+    let output = command
+        .as_std_mut()
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("the sandboxed command runs");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
 
 #[test]
-fn should_enforce_tool_argument_size_limit() {
-    // Tool argument size limit is enforced inside ToolRegistry::execute().
-    // The limit is MAX_ARGS_SIZE = 1_048_576 (1 MB).
-    // This is tested in the inline unit tests in tools/mod.rs.
-    // Here we verify the JSON size estimation is consistent:
-    // a 1.1 MB string serialized should exceed the 1 MB limit.
-    let big_string = "x".repeat(1_100_000);
-    let json = serde_json::to_string(&serde_json::json!({"command": big_string})).unwrap();
+fn should_commit_in_a_linked_worktree_when_reads_are_restricted_and_the_git_dir_is_granted() {
+    if skip_without_sandbox() {
+        return;
+    }
+    let task = TaskCheckout::new();
+    let sandbox = restricted_read_sandbox(Some(task.repo.join(".git")));
+
     assert!(
-        json.len() > 1_048_576,
-        "serialized JSON should exceed 1MB: {}",
-        json.len()
+        sandbox.supports_repo_git_write(),
+        "a restricted-read profile can run the worktree flow",
     );
+    let (code, _, stderr) = run_under(
+        sandbox.as_ref(),
+        "echo patched > seed.txt && git add -A && git commit -q -m patch",
+        &task.checkout,
+    );
+
+    assert_eq!(code, 0, "the commit must succeed: {stderr}");
+    assert_eq!(host_git(&task.repo, &["show", "task:seed.txt"]), "patched");
+}
+
+#[test]
+fn should_read_only_the_git_dir_of_the_users_repository_when_it_is_granted() {
+    if skip_without_sandbox() {
+        return;
+    }
+    let task = TaskCheckout::new();
+    let notes = task.repo.join("notes.txt");
+    let head = task.repo.join(".git").join("HEAD");
+    let cat = |file: &Path| format!("cat '{}'", file.display());
+
+    // Without the grant, nothing of the user's repository can be read.
+    let plain = restricted_read_sandbox(None);
+    let (code, _, _) = run_under(plain.as_ref(), &cat(&notes), &task.checkout);
+    if code == 0 {
+        eprintln!("SKIP: the build directory is on the default read allow-list");
+        return;
+    }
+    let (code, _, stderr) = run_under(plain.as_ref(), &cat(&head), &task.checkout);
+    assert_ne!(code, 0, "no grant, no read of the git dir");
+    assert_permission_denied(&stderr, "reading the git dir without the grant");
+
+    // With it, the git dir can be read — and the user's own files still cannot.
+    let granted = restricted_read_sandbox(Some(task.repo.join(".git")));
+    let (code, stdout, stderr) = run_under(granted.as_ref(), &cat(&head), &task.checkout);
+    assert_eq!(code, 0, "the granted git dir is readable: {stderr}");
+    assert!(stdout.contains("refs/heads/"), "got: {stdout}");
+    let (code, stdout, stderr) = run_under(granted.as_ref(), &cat(&notes), &task.checkout);
+    assert_ne!(code, 0, "the grant is for the git dir only, got: {stdout}");
+    assert_permission_denied(&stderr, "reading the user's own file");
 }

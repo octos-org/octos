@@ -21,11 +21,50 @@ concurrency:
   # with the PR event's cancel-in-progress:true policy.
 
 jobs:
+  # T-0808: hosted macOS is the team's bottleneck, so on pull_request the
+  # macOS leg runs only when the diff can affect macOS. The verdict comes
+  # from the SAME rule as ci.yml's scope job (scripts/ci-select-scope.py,
+  # --macos-relevance-only): sandbox/permission surfaces, macOS cfg content,
+  # Cargo.lock/Cargo.toml, workflows, rust-toolchain; uncertain paths count
+  # as "run". This job runs on every event and hands the matrix its OS list:
+  # push and workflow_dispatch always get both legs. A job-level `if:` cannot
+  # read `matrix`, and a gate that only ran on PRs would skip confinement
+  # everywhere else, so the gate shapes the matrix instead.
+  changes:
+    name: macOS relevance gate
+    runs-on: ubuntu-latest
+    outputs:
+      os: ${{ steps.gate.outputs.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          relevant=true
+          if [ "$EVENT_NAME" = pull_request ]; then
+            python3 scripts/ci-select-scope.py --repo . --base "$PR_BASE_SHA" \
+              --macos-relevance-only --out /tmp/octos-macos-gate.json
+            relevant=$(jq -r .macos_relevant /tmp/octos-macos-gate.json)
+          fi
+          # Only an explicit "false" drops the macOS leg.
+          if [ "$relevant" = false ]; then
+            echo 'os=["ubuntu-24.04"]' | tee -a "$GITHUB_OUTPUT"
+          else
+            echo 'os=["ubuntu-24.04","macos-15"]' | tee -a "$GITHUB_OUTPUT"
+          fi
+
   confinement:
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(needs.changes.outputs.os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:

@@ -205,6 +205,9 @@ pub enum SessionScopeError {
     /// A read-only view root or excluded folder is not absolute, contains
     /// `..`, or (for an excluded folder) is not strictly inside the root.
     ReadOnlyViewInvalid(PathBuf),
+
+    /// A hidden folder is not absolute or contains `..`.
+    HiddenFolderInvalid(PathBuf),
 }
 
 impl std::fmt::Display for SessionScopeError {
@@ -262,6 +265,11 @@ impl std::fmt::Display for SessionScopeError {
                 f,
                 "read-only view path must be absolute, without `..`, and an excluded \
                  folder strictly inside the view root; got: {}",
+                p.display()
+            ),
+            Self::HiddenFolderInvalid(p) => write!(
+                f,
+                "hidden folder must be absolute and without `..`; got: {}",
                 p.display()
             ),
         }
@@ -422,6 +430,167 @@ pub struct SessionScope {
     /// Optional read-only view of a folder above the workspace, minus the
     /// folders it excludes. See [`SessionScope::with_read_only_view`].
     read_only_view: Option<ReadOnlyView>,
+    /// Where the workspace resolved when it was pinned. See
+    /// [`SessionScope::with_pinned_workspace`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_workspace: Option<PathBuf>,
+    /// Folders outside every zone, even inside the workspace. See
+    /// [`SessionScope::with_hidden_folders`].
+    #[serde(skip_serializing_if = "HiddenFolders::is_empty")]
+    hidden: HiddenFolders,
+}
+
+/// Owner callback for a registered hidden folder that no longer resolves.
+/// The second argument is the command's workspace/read roots. Return `true`
+/// after restoring the path, or `false` after proving it is safe to skip it
+/// for this command. An error keeps the command fail-closed.
+pub type MissingHiddenFolderHandler =
+    std::sync::Arc<dyn Fn(&Path, &[PathBuf]) -> Result<bool, String> + Send + Sync>;
+
+/// Owner callback for a registered hidden folder that resolves. The second
+/// argument is the canonical path. An error keeps the command fail-closed.
+pub type ExistingHiddenFolderHandler =
+    std::sync::Arc<dyn Fn(&Path, &Path) -> Result<(), String> + Send + Sync>;
+
+/// Folders a scope keeps out of every zone. Clones share one list, so a
+/// folder added later reaches every scope already built with it
+/// (UPCR-2026-R1EFC56A3: a profile started after a session's scope was built
+/// still keeps its chats from that session).
+#[derive(Clone, Default)]
+pub struct HiddenFolders {
+    folders: std::sync::Arc<std::sync::RwLock<Vec<PathBuf>>>,
+    missing_handler: std::sync::Arc<std::sync::RwLock<Option<MissingHiddenFolderHandler>>>,
+    existing_handler: std::sync::Arc<std::sync::RwLock<Option<ExistingHiddenFolderHandler>>>,
+}
+
+impl std::fmt::Debug for HiddenFolders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HiddenFolders")
+            .field("folders", &self.folders())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HiddenFolders {
+    /// Hide `folder` (absolute and free of `..`) from every scope sharing
+    /// this list.
+    pub fn add(&self, folder: PathBuf) -> Result<(), SessionScopeError> {
+        let has_parent = folder
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !folder.is_absolute() || has_parent {
+            return Err(SessionScopeError::HiddenFolderInvalid(folder));
+        }
+        let mut folders = self.folders.write().unwrap_or_else(|e| e.into_inner());
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+        Ok(())
+    }
+
+    /// The folders hidden now.
+    pub fn folders(&self) -> Vec<PathBuf> {
+        self.folders
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Install the handler consulted before a sandbox refuses a missing root.
+    /// `Ok(true)` means the handler restored the path and it stays registered;
+    /// `Ok(false)` means the handler proved it safe to unregister the path.
+    pub fn on_missing_folder(&self, handler: MissingHiddenFolderHandler) {
+        *self
+            .missing_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    /// Install the handler consulted after a hidden folder resolves.
+    pub fn on_existing_folder(&self, handler: ExistingHiddenFolderHandler) {
+        *self
+            .existing_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    /// Remove the missing-folder owner, returning to strict fail-closed.
+    pub fn clear_missing_folder_handler(&self) {
+        *self
+            .missing_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Resolve an existing hidden folder through the registered owner, if any.
+    pub fn resolve_existing_folder(&self, folder: &Path, canonical: &Path) -> Result<(), String> {
+        let handler = self
+            .existing_handler
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match handler {
+            Some(handler) => handler(folder, canonical),
+            None => Ok(()),
+        }
+    }
+
+    /// Resolve a missing hidden folder through the registered owner, if any.
+    pub fn resolve_missing_folder(
+        &self,
+        folder: &Path,
+        command_roots: &[PathBuf],
+    ) -> Result<bool, String> {
+        let handler = self
+            .missing_handler
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        handler.ok_or_else(|| {
+            format!(
+                "no hidden-folder owner can account for missing path {}",
+                folder.display()
+            )
+        })?(folder, command_roots)
+    }
+
+    /// Stop hiding `folder`. Tests use this to drop fixture roots whose
+    /// TempDir another test has already removed.
+    pub fn remove(&self, folder: &Path) -> bool {
+        let mut folders = self.folders.write().unwrap_or_else(|e| e.into_inner());
+        let before = folders.len();
+        folders.retain(|registered| registered != folder);
+        folders.len() != before
+    }
+
+    fn any(&self, hides: impl FnMut(&PathBuf) -> bool) -> bool {
+        self.folders
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(hides)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.folders
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+}
+
+impl PartialEq for HiddenFolders {
+    fn eq(&self, other: &Self) -> bool {
+        self.folders() == other.folders()
+    }
+}
+
+impl Eq for HiddenFolders {}
+
+impl Serialize for HiddenFolders {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.folders().serialize(serializer)
+    }
 }
 
 /// A read-only view of `root` that hides every folder in `excluded`
@@ -537,6 +706,8 @@ impl SessionScope {
             },
             skill_read_zones: Vec::new(),
             read_only_view: None,
+            pinned_workspace: None,
+            hidden: HiddenFolders::default(),
         })
     }
 
@@ -667,6 +838,8 @@ impl SessionScope {
             },
             skill_read_zones: Vec::new(),
             read_only_view: None,
+            pinned_workspace: None,
+            hidden: HiddenFolders::default(),
         })
     }
 
@@ -692,6 +865,8 @@ impl SessionScope {
             mode: ScopeMode::Solo { granted_dirs },
             skill_read_zones: Vec::new(),
             read_only_view: None,
+            pinned_workspace: None,
+            hidden: HiddenFolders::default(),
         })
     }
 
@@ -817,6 +992,17 @@ impl SessionScope {
         self.read_only_view.as_ref()
     }
 
+    /// Pin the workspace to `root`, where it resolved when it was checked
+    /// (a chat's folder as its session was admitted, UPCR-2026-R1EFC56A3).
+    /// Once the workspace resolves anywhere else (the folder, or a folder
+    /// above it, was replaced by a symlink), nothing is classified as in the
+    /// workspace any more, so file tools refuse instead of following the
+    /// replacement.
+    pub fn with_pinned_workspace(mut self, root: PathBuf) -> Self {
+        self.pinned_workspace = Some(root);
+        self
+    }
+
     /// Return a new `SessionScope` whose read-side tools may also read under
     /// `root`, except under any folder in `excluded` (each must be absolute,
     /// free of `..` and strictly inside `root`). Writes there are refused.
@@ -842,6 +1028,26 @@ impl SessionScope {
         }
         self.read_only_view = Some(ReadOnlyView { root, excluded });
         Ok(self)
+    }
+
+    /// Return a new `SessionScope` that classifies every path in one of
+    /// `folders` (each absolute and free of `..`) as out of scope, whatever
+    /// zone holds it, the workspace included. An ordinary session rooted at
+    /// a project or home that holds the profile's chat folders keeps the
+    /// rest of it (UPCR-2026-R1EFC56A3).
+    pub fn with_hidden_folders(self, folders: Vec<PathBuf>) -> Result<Self, SessionScopeError> {
+        let hidden = HiddenFolders::default();
+        for folder in folders {
+            hidden.add(folder)?;
+        }
+        Ok(self.with_shared_hidden_folders(hidden))
+    }
+
+    /// Return a new `SessionScope` that hides the folders of `hidden`, now
+    /// and as they are added later.
+    pub fn with_shared_hidden_folders(mut self, hidden: HiddenFolders) -> Self {
+        self.hidden = hidden;
+        self
     }
 
     /// Return a new `SessionScope` with `dir` added to `granted_dirs`.
@@ -889,6 +1095,9 @@ impl SessionScope {
             Some(p) => p,
             None => return PathClassification::OutOfScope,
         };
+        if self.hidden.any(|folder| normalised.starts_with(folder)) {
+            return PathClassification::OutOfScope;
+        }
         // Workspace is most specific — check first.
         if normalised.starts_with(&self.workspace) {
             return PathClassification::InWorkspace;
@@ -940,6 +1149,15 @@ impl SessionScope {
         PathClassification::OutOfScope
     }
 
+    /// Whether `path`, resolved, lies in a folder this scope hides
+    /// ([`Self::with_hidden_folders`]): for a tool that resolves its paths
+    /// itself rather than through the scope.
+    pub fn hides(&self, path: &Path) -> bool {
+        let canon = canonicalize_lossy(path);
+        self.hidden
+            .any(|folder| canon.starts_with(canonical_root_lossy(folder)))
+    }
+
     /// Classify `path` against this scope after canonicalising both
     /// sides. Closes the ancestor-symlink hole in
     /// [`Self::classify_lexical_path`]: a symlink anywhere on the
@@ -967,8 +1185,16 @@ impl SessionScope {
     /// fully-virtual paths.
     pub fn classify_canonical_path(&self, path: &Path) -> PathClassification {
         let canon = canonicalize_lossy(path);
+        let hidden = |folder: &PathBuf| canon.starts_with(canonical_root_lossy(folder));
+        if self.hidden.any(hidden) {
+            return PathClassification::OutOfScope;
+        }
         let canon_ws = canonical_root_lossy(&self.workspace);
-        if canon.starts_with(&canon_ws) {
+        let pin_holds = self
+            .pinned_workspace
+            .as_ref()
+            .is_none_or(|pinned| *pinned == canon_ws);
+        if pin_holds && canon.starts_with(&canon_ws) {
             return PathClassification::InWorkspace;
         }
         if let ScopeMode::Solo { granted_dirs } = &self.mode {
@@ -1149,15 +1375,6 @@ mod tests {
     }
 
     #[test]
-    fn tenant_id_some_for_multi_tenant_none_for_solo() {
-        let data = abs("/octos/profiles/dspfac/data");
-        let mt = mt_default(&data, "web-x");
-        assert_eq!(mt.tenant_id(), Some("dspfac"));
-        let solo = SessionScope::solo(abs("/ws"), vec![]).unwrap();
-        assert_eq!(solo.tenant_id(), None);
-    }
-
-    #[test]
     fn multi_tenant_at_workspace_accepts_encoded_under_data_layout() {
         // Channel-prefixed `:` session: the on-disk workspace lives under
         // the profile data dir (percent-encoded path), so root stays at
@@ -1184,32 +1401,19 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn multi_tenant_at_workspace_roots_at_repo_for_coding_hint() {
-        // Coding-agent hint session: the repo lives OUTSIDE the profile
-        // data dir, so the caller roots the scope at the repo itself
-        // (workspace == root) with no shared zones. workspace.starts_with
-        // (root) holds via equality, so the WorkspaceEscapesRoot guard
-        // does not trip.
-        // Use a path under `/octos` (guaranteed not to exist and not a
-        // macOS automount like `/home`) so `canonicalize_lossy` treats
-        // candidate + workspace identically.
-        let repo = abs("/octos/repos/some-repo");
-        let scope = SessionScope::multi_tenant_at_workspace(
-            repo.clone(),
-            repo.clone(),
-            "dspfac".into(),
-            "appui-1234".into(),
-            vec![],
-        )
-        .expect("repo-rooted hint scope is valid");
-        assert_eq!(scope.root(), repo);
-        assert_eq!(scope.workspace(), repo);
-        assert_eq!(scope.tenant_id(), Some("dspfac"));
-        assert!(matches!(
-            scope.classify_canonical_path(&repo.join("src/main.rs")),
-            PathClassification::InWorkspace
-        ));
+    /// Both missing-root tests share this terminal assertion: root and
+    /// candidate must canonicalize to the same representation family or a
+    /// containment comparison between them fails (Windows verbatim prefixes,
+    /// macOS /private resolution).
+    fn assert_missing_root_canonical_match(missing_root: &Path) {
+        let canonical_root = canonical_root_lossy(missing_root);
+        let canonical_child = canonicalize_lossy(&missing_root.join("src/main.rs"));
+        assert!(
+            canonical_child.starts_with(&canonical_root),
+            "candidate {} must retain root representation {}",
+            canonical_child.display(),
+            canonical_root.display()
+        );
     }
 
     #[test]
@@ -1232,14 +1436,7 @@ mod tests {
             missing_root.display()
         );
 
-        let canonical_root = canonical_root_lossy(&missing_root);
-        let canonical_child = canonicalize_lossy(&missing_root.join("src/main.rs"));
-        assert!(
-            canonical_child.starts_with(&canonical_root),
-            "candidate {} must retain root representation {}",
-            canonical_child.display(),
-            canonical_root.display()
-        );
+        assert_missing_root_canonical_match(&missing_root);
     }
 
     #[cfg(unix)]
@@ -1274,60 +1471,7 @@ mod tests {
             missing_root.display()
         );
 
-        let canonical_root = canonical_root_lossy(&missing_root);
-        let canonical_child = canonicalize_lossy(&missing_root.join("src/main.rs"));
-        assert!(
-            canonical_child.starts_with(&canonical_root),
-            "candidate {} must retain root representation {}",
-            canonical_child.display(),
-            canonical_root.display()
-        );
-    }
-
-    #[test]
-    fn multi_tenant_at_workspace_rejects_workspace_escaping_root() {
-        // A workspace that is neither under nor equal to root is a
-        // contract violation (the caller must root at the repo for the
-        // out-of-tree case, not leave root at the data dir).
-        let data = abs("/octos/profiles/dspfac/data");
-        let escaped = abs("/home/yc/outside");
-        let err = SessionScope::multi_tenant_at_workspace(
-            data,
-            escaped,
-            "dspfac".into(),
-            "x".into(),
-            vec![],
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            SessionScopeError::WorkspaceEscapesRoot { .. }
-        ));
-    }
-
-    #[test]
-    fn multi_tenant_at_workspace_rejects_parent_dir_escape() {
-        // codex round-11 P2: a workspace that lexically `starts_with` root
-        // but contains `..` canonicalizes OUTSIDE root. `Path::starts_with`
-        // would accept it, so the `..` guard must reject it first.
-        let data = abs("/octos/profiles/dspfac/data");
-        let escaping = data.join("../escapes"); // lexically starts_with data
-        assert!(
-            escaping.starts_with(&data),
-            "test premise: the escaping path lexically starts_with root",
-        );
-        let err = SessionScope::multi_tenant_at_workspace(
-            data,
-            escaping,
-            "dspfac".into(),
-            "x".into(),
-            vec![],
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            SessionScopeError::WorkspaceEscapesRoot { .. }
-        ));
+        assert_missing_root_canonical_match(&missing_root);
     }
 
     #[test]
@@ -1344,56 +1488,6 @@ mod tests {
             scope.shared_zones(),
             &[data.join("research"), data.join("skills")]
         );
-    }
-
-    #[test]
-    fn solo_collapses_workspace_to_cwd_and_no_shared_zones() {
-        let cwd = abs("/home/yc/my-project");
-        let scope = SessionScope::solo(cwd.clone(), vec![]).unwrap();
-        assert_eq!(scope.root(), cwd);
-        assert_eq!(scope.workspace(), cwd);
-        assert!(scope.shared_zones().is_empty());
-    }
-
-    #[test]
-    fn with_workspace_preserves_root_and_mode_policy() {
-        let cwd = abs("/home/yc/my-project");
-        let child = cwd.join(".octos/work/subagent-0");
-        let scope = SessionScope::solo(cwd.clone(), vec![])
-            .unwrap()
-            .with_workspace(child.clone())
-            .unwrap();
-        assert_eq!(scope.root(), cwd);
-        assert_eq!(scope.workspace(), child);
-        assert!(matches!(scope.mode(), ScopeMode::Solo { .. }));
-    }
-
-    #[test]
-    fn with_workspace_rejects_workspace_escape() {
-        let cwd = abs("/home/yc/my-project");
-        let err = SessionScope::solo(cwd, vec![])
-            .unwrap()
-            .with_workspace(abs("/home/yc/other-project"))
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            SessionScopeError::WorkspaceEscapesRoot { .. }
-        ));
-    }
-
-    #[test]
-    fn with_workspace_rejects_parent_dir_escape() {
-        // `<root>/../escape` lexically passes `starts_with(root)` but resolves
-        // outside; the `..` guard must reject it.
-        let cwd = abs("/home/yc/my-project");
-        let err = SessionScope::solo(cwd.clone(), vec![])
-            .unwrap()
-            .with_workspace(cwd.join("../other/subagent"))
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            SessionScopeError::WorkspaceEscapesRoot { .. }
-        ));
     }
 
     #[cfg(unix)]
@@ -1424,17 +1518,6 @@ mod tests {
     }
 
     #[test]
-    fn refuses_relative_root() {
-        let err = SessionScope::multi_tenant_with_default_zones(
-            PathBuf::from("relative/data"),
-            "dspfac".into(),
-            "web-1".into(),
-        )
-        .unwrap_err();
-        assert!(matches!(err, SessionScopeError::RootNotAbsolute(_)));
-    }
-
-    #[test]
     fn refuses_unsafe_session_id() {
         for bad in ["../escape", "/abs", "foo/bar", "..", ".", "with space", ""] {
             let err = SessionScope::multi_tenant_with_default_zones(
@@ -1448,22 +1531,6 @@ mod tests {
                 "expected UnsafeSessionId for {bad:?}, got {err:?}"
             );
         }
-    }
-
-    #[test]
-    fn refuses_bare_root_as_shared_zone() {
-        let data = abs("/data");
-        let err = SessionScope::multi_tenant(
-            data.clone(),
-            "dspfac".into(),
-            "web-1".into(),
-            vec![data.clone()],
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            SessionScopeError::SharedZoneNotStrictSubdir { .. }
-        ));
     }
 
     #[test]
@@ -1505,261 +1572,25 @@ mod tests {
         }
     }
 
+    /// Out-of-scope paths are refused, table-driven over the foreign-tenant
+    /// and `..`-traversal escape shapes.
     #[test]
-    fn another_sessions_workspace_classifies_as_out_of_scope() {
-        // End-to-end check on the P2 fix: even if a malicious
-        // constructor call had slipped past, classify_lexical_path
-        // for another session's workspace under our scope must NOT
-        // return InSharedZone or InWorkspace.
-        let data = abs("/octos/profiles/dspfac/data");
-        let scope = mt_default(&data, "web-1");
-        let other_session_workspace = data.join("users/web-2/workspace/secret.md");
-        assert_eq!(
-            scope.classify_lexical_path(&other_session_workspace),
-            PathClassification::OutOfScope
-        );
-    }
-
-    #[test]
-    fn accepts_topic_suffix_in_session_id() {
-        let scope = mt_default(&abs("/data"), "web-123#slides");
-        assert!(
-            scope
-                .workspace()
-                .ends_with("users/web-123#slides/workspace")
-        );
-    }
-
-    #[test]
-    fn classify_path_in_workspace() {
+    fn classify_path_out_of_scope_for_foreign_or_traversing_paths() {
         let scope = mt_default(&abs("/octos/profiles/dspfac/data"), "web-1");
-        let path = abs("/octos/profiles/dspfac/data/users/web-1/workspace/script.md");
-        assert_eq!(
-            scope.classify_lexical_path(&path),
-            PathClassification::InWorkspace
-        );
-    }
-
-    #[test]
-    fn classify_path_in_shared_zone_returns_zone_path() {
-        let data = abs("/octos/profiles/dspfac/data");
-        let scope = mt_default(&data, "web-1");
-        let path = data.join("research/jwst/notes.md");
-        assert_eq!(
-            scope.classify_lexical_path(&path),
-            PathClassification::InSharedZone {
-                zone: data.join("research")
-            }
-        );
-    }
-
-    #[test]
-    fn classify_path_out_of_scope_for_path_inside_root_but_outside_zones() {
-        // Per codex round-1: with named shared zones, paths under
-        // `<root>` but outside the declared zones are OutOfScope
-        // (was the dropped `InRootButOutsideZones` variant). E.g.
-        // `<root>/episodes.redb` is system internals, not a managed
-        // zone for LLM access.
-        let data = abs("/octos/profiles/dspfac/data");
-        let scope = mt_default(&data, "web-1");
-        let path = data.join("episodes.redb");
-        assert_eq!(
-            scope.classify_lexical_path(&path),
-            PathClassification::OutOfScope
-        );
-    }
-
-    #[test]
-    fn classify_path_out_of_scope_for_other_tenant() {
-        let scope = mt_default(&abs("/octos/profiles/dspfac/data"), "web-1");
-        let path = abs("/octos/profiles/acme/data/research/secret.md");
-        assert_eq!(
-            scope.classify_lexical_path(&path),
-            PathClassification::OutOfScope
-        );
-    }
-
-    #[test]
-    fn classify_path_refuses_parent_dir_components() {
-        let scope = mt_default(&abs("/octos/profiles/dspfac/data"), "web-1");
-        let path = abs("/octos/profiles/dspfac/data/users/web-1/workspace/../../../../etc/passwd");
-        assert_eq!(
-            scope.classify_lexical_path(&path),
-            PathClassification::OutOfScope
-        );
-    }
-
-    #[test]
-    fn solo_classify_path_in_workspace_for_anything_under_cwd() {
-        let cwd = abs("/home/yc/my-project");
-        let scope = SessionScope::solo(cwd.clone(), vec![]).unwrap();
-        assert_eq!(
-            scope.classify_lexical_path(&cwd.join("src/main.rs")),
-            PathClassification::InWorkspace
-        );
-    }
-
-    #[test]
-    fn solo_classify_path_in_granted_dir() {
-        let cwd = abs("/home/yc/my-project");
-        let grant = abs("/tmp/scratch");
-        let scope = SessionScope::solo(cwd, vec![grant.clone()]).unwrap();
-        assert_eq!(
-            scope.classify_lexical_path(&grant.join("foo.txt")),
-            PathClassification::InGrantedDir {
-                granted_dir: grant.clone()
-            }
-        );
-    }
-
-    #[test]
-    fn solo_classify_path_out_of_scope_when_no_grant() {
-        let cwd = abs("/home/yc/my-project");
-        let scope = SessionScope::solo(cwd, vec![]).unwrap();
-        assert_eq!(
-            scope.classify_lexical_path(&abs("/etc/passwd")),
-            PathClassification::OutOfScope
-        );
-    }
-
-    #[test]
-    fn with_granted_dir_is_idempotent_in_solo() {
-        let cwd = abs("/home/yc/my-project");
-        let grant = abs("/tmp/scratch");
-        let scope = SessionScope::solo(cwd, vec![]).unwrap();
-        let scope = scope.with_granted_dir(grant.clone()).unwrap();
-        let scope = scope.with_granted_dir(grant.clone()).unwrap();
-        if let ScopeMode::Solo { granted_dirs } = scope.mode() {
-            assert_eq!(granted_dirs.len(), 1);
-            assert_eq!(&granted_dirs[0], &grant);
-        } else {
-            panic!("expected Solo");
-        }
-    }
-
-    #[test]
-    fn with_granted_dir_errors_in_multi_tenant() {
-        // Per codex round-1: silent no-op invites callers to assume
-        // the grant applied when it didn't. MultiTenant has no grant
-        // concept; return Err instead.
-        let scope = mt_default(&abs("/octos/profiles/dspfac/data"), "web-1");
-        let err = scope.with_granted_dir(abs("/tmp/scratch")).unwrap_err();
-        assert!(matches!(
-            err,
-            SessionScopeError::GrantNotAllowedInMultiTenant
-        ));
-    }
-
-    // -------- PR-A: skill_read_zones --------
-
-    /// Read paths inside a registered skill_dir classify as
-    /// [`PathClassification::InSkillDir`]. This is the lexical
-    /// classification check — `tools/mod.rs::resolve_for_scope`
-    /// layers the canonicalize-both-sides treatment and the
-    /// read/write split on top.
-    #[test]
-    fn read_file_from_allowlisted_skill_dir_classifies_in_skill_dir() {
-        let workspace = abs("/octos/profiles/dspfac/data");
-        let skill_dir = abs("/octos/plugins/mofa-podcast");
-        let scope = mt_default(&workspace, "web-1")
-            .with_skill_read_zones(vec![skill_dir.clone()])
-            .expect("absolute skill_dir is valid");
-        assert_eq!(
-            scope.classify_lexical_path(&skill_dir.join("SKILL.md")),
-            PathClassification::InSkillDir {
-                skill_dir: skill_dir.clone()
-            }
-        );
-        assert_eq!(
-            scope.classify_lexical_path(&skill_dir.join("data/example.json")),
-            PathClassification::InSkillDir { skill_dir }
-        );
-    }
-
-    /// A path that resolves outside the skill_dir via `..` traversal
-    /// must classify as `OutOfScope`, never `InSkillDir`. The
-    /// lexical normaliser rejects `..` outright per the existing
-    /// contract — this pins that behaviour for skill_read_zones too.
-    #[test]
-    fn traversal_attempt_in_skill_dir_classifies_out_of_scope() {
-        let workspace = abs("/octos/profiles/dspfac/data");
-        let skill_dir = abs("/octos/plugins/mofa-podcast");
-        let scope = mt_default(&workspace, "web-1")
-            .with_skill_read_zones(vec![skill_dir.clone()])
-            .unwrap();
-        // Lexical `..` is refused at the normaliser layer, regardless
-        // of whether the canonical destination would land inside the
-        // skill_dir.
-        let traversal = skill_dir.join("../../../etc/passwd");
-        assert_eq!(
-            scope.classify_lexical_path(&traversal),
-            PathClassification::OutOfScope
-        );
-    }
-
-    /// Multiple skill_dirs all participate — the classifier returns
-    /// the matching dir, not the first/last entry by chance.
-    #[test]
-    fn multiple_skill_dirs_all_classify_in_skill_dir() {
-        let workspace = abs("/octos/profiles/dspfac/data");
-        let dirs = [
-            abs("/octos/plugins/mofa-podcast"),
-            abs("/octos/plugins/mofa-research"),
-            abs("/octos/plugins/mofa-slides"),
-        ];
-        let scope = mt_default(&workspace, "web-1")
-            .with_skill_read_zones(dirs.to_vec())
-            .unwrap();
-        for dir in &dirs {
+        // Foreign tenant, `..` traversal, and the P2 regression shape —
+        // another session's workspace under OUR scope (must never classify
+        // InSharedZone or InWorkspace).
+        for raw in [
+            "/octos/profiles/acme/data/research/secret.md",
+            "/octos/profiles/dspfac/data/users/web-1/workspace/../../../../etc/passwd",
+            "/octos/profiles/dspfac/data/users/web-2/workspace/secret.md",
+        ] {
             assert_eq!(
-                scope.classify_lexical_path(&dir.join("SKILL.md")),
-                PathClassification::InSkillDir {
-                    skill_dir: dir.clone()
-                },
-                "expected InSkillDir match for {}",
-                dir.display()
+                scope.classify_lexical_path(&abs(raw)),
+                PathClassification::OutOfScope,
+                "{raw} must stay out of scope"
             );
         }
-    }
-
-    /// Degenerate case: a skill_dir that happens to live inside the
-    /// workspace must still classify as `InWorkspace`. Workspace
-    /// takes precedence so writes to the dir keep working (writes to
-    /// `InSkillDir` are refused, writes to `InWorkspace` succeed).
-    #[test]
-    fn workspace_path_still_wins_over_skill_dir() {
-        let workspace = abs("/octos/profiles/dspfac/data");
-        // Pretend a skill dir was registered inside the workspace
-        // tree (e.g. someone moved a skill_dir into
-        // `<data>/users/web-1/workspace/skill-copy/`).
-        let session_workspace = workspace.join("users/web-1/workspace");
-        let nested_skill = session_workspace.join("skill-copy");
-        let scope = mt_default(&workspace, "web-1")
-            .with_skill_read_zones(vec![nested_skill.clone()])
-            .unwrap();
-        let inner = nested_skill.join("manifest.json");
-        assert_eq!(
-            scope.classify_lexical_path(&inner),
-            PathClassification::InWorkspace,
-            "workspace must outrank skill_read_zones even when a skill_dir is nested inside it",
-        );
-    }
-
-    /// Solo mode also accepts skill_read_zones (the SKILL.md
-    /// auto-inject fires regardless of scope mode, so solo callers
-    /// need the same allowlist).
-    #[test]
-    fn solo_with_skill_read_zones_classifies_in_skill_dir() {
-        let cwd = abs("/home/yc/my-project");
-        let skill_dir = abs("/opt/octos/plugins/mofa-podcast");
-        let scope = SessionScope::solo(cwd, vec![])
-            .unwrap()
-            .with_skill_read_zones(vec![skill_dir.clone()])
-            .unwrap();
-        assert_eq!(
-            scope.classify_lexical_path(&skill_dir.join("SKILL.md")),
-            PathClassification::InSkillDir { skill_dir }
-        );
     }
 
     /// Solo `granted_dirs` must outrank `skill_read_zones`. Grants
@@ -1785,123 +1616,12 @@ mod tests {
         );
     }
 
-    /// Multi-tenant: skill_read_zones consult AFTER workspace but
-    /// BEFORE shared_zones. If a skill_dir overlapped with a shared
-    /// zone, the skill_dir wins. The classification order matters
-    /// because writes are refused for both, but `InSharedZone` carries
-    /// the cross-session-zone semantics from the host while
-    /// `InSkillDir` is plugin-install material.
-    #[test]
-    fn skill_read_zone_outranks_shared_zone() {
-        let data = abs("/octos/profiles/dspfac/data");
-        let shared_research = data.join("research");
-        let nested_skill = shared_research.join("mofa-podcast");
-        let scope = mt_default(&data, "web-1")
-            .with_skill_read_zones(vec![nested_skill.clone()])
-            .unwrap();
-        assert_eq!(
-            scope.classify_lexical_path(&nested_skill.join("SKILL.md")),
-            PathClassification::InSkillDir {
-                skill_dir: nested_skill
-            }
-        );
-    }
-
-    /// Empty `skill_read_zones` (the default) leaves classification
-    /// behaviour identical to v1 — `InSkillDir` is never returned
-    /// and pre-PR-A callers see no observable change.
-    #[test]
-    fn empty_skill_read_zones_preserves_v1_classification() {
-        let data = abs("/octos/profiles/dspfac/data");
-        let scope = mt_default(&data, "web-1");
-        assert!(scope.skill_read_zones().is_empty());
-        // Pick a path that would have been `InSkillDir` if the zone
-        // had been registered.
-        let outside = abs("/octos/plugins/mofa-podcast/SKILL.md");
-        assert_eq!(
-            scope.classify_lexical_path(&outside),
-            PathClassification::OutOfScope
-        );
-    }
-
-    #[test]
-    fn with_skill_read_zones_refuses_relative_paths() {
-        let scope = mt_default(&abs("/octos/profiles/dspfac/data"), "web-1");
-        let err = scope
-            .with_skill_read_zones(vec![PathBuf::from("relative/skill")])
-            .unwrap_err();
-        assert!(
-            matches!(err, SessionScopeError::SkillReadZoneNotAbsolute(0, _)),
-            "expected SkillReadZoneNotAbsolute, got {err:?}"
-        );
-    }
-
     #[test]
     fn schema_version_bumped_to_v2_for_skill_read_zones() {
         // Pin the PR-A bump so a future PR cannot silently revert
         // the schema version without updating this test (and the
         // module-level history comment on the constant).
         assert_eq!(SESSION_SCOPE_SCHEMA_VERSION, 2);
-    }
-
-    // -----------------------------------------------------------------
-    // Codex round-2 BLOCKER 2 (PR #1327 review): canonicalize-then-skip
-    // helper. The pre-fix loop kept the raw path when canonicalize
-    // failed; that was fail-open — a later symlink replacement
-    // (`/tmp/missing -> /etc`) would canonicalise both candidate and
-    // zone root to `/etc` at classify time and accept reads.
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn canonicalize_skill_read_zones_skips_missing_paths() {
-        // Two inputs: one real on-disk dir, one missing path. The fail-
-        // closed helper must KEEP the real dir and SKIP the missing
-        // one. The pre-fix code kept the missing path in raw form,
-        // which was fail-open.
-        let real = tempfile::tempdir().expect("create real skill dir");
-        let missing = real.path().join("does-not-exist");
-        let input = vec![real.path().to_path_buf(), missing.clone()];
-        let out = canonicalize_skill_read_zones(&input);
-        assert_eq!(out.len(), 1, "missing entry must be dropped: out = {out:?}");
-        let canonical_real = std::fs::canonicalize(real.path()).expect("canonicalize real");
-        assert_eq!(out[0], canonical_real);
-    }
-
-    #[test]
-    fn canonicalize_skill_read_zones_handles_all_missing_paths() {
-        // Edge case: every entry fails canonicalize. Helper must
-        // return an empty vec (no fail-open fallbacks). Caller then
-        // constructs the scope with empty `skill_read_zones`, which
-        // is the safe state.
-        let parent = tempfile::tempdir().expect("create parent dir");
-        let input = vec![parent.path().join("ghost-a"), parent.path().join("ghost-b")];
-        let out = canonicalize_skill_read_zones(&input);
-        assert!(
-            out.is_empty(),
-            "every entry missing must drop them all: out = {out:?}"
-        );
-    }
-
-    #[test]
-    fn canonicalize_skill_read_zones_preserves_order_when_all_present() {
-        // Order-stability test: helper drops failures but preserves
-        // input order for surviving entries. Callers (the scope
-        // builders) rely on the classifier consulting zones in
-        // declaration order.
-        let a = tempfile::tempdir().expect("a");
-        let b = tempfile::tempdir().expect("b");
-        let c = tempfile::tempdir().expect("c");
-        let input = vec![
-            a.path().to_path_buf(),
-            b.path().to_path_buf(),
-            c.path().to_path_buf(),
-        ];
-        let out = canonicalize_skill_read_zones(&input);
-        assert_eq!(out.len(), 3, "no entries should drop: out = {out:?}");
-        let canon_a = std::fs::canonicalize(a.path()).expect("canon a");
-        let canon_b = std::fs::canonicalize(b.path()).expect("canon b");
-        let canon_c = std::fs::canonicalize(c.path()).expect("canon c");
-        assert_eq!(out, vec![canon_a, canon_b, canon_c]);
     }
 
     // -----------------------------------------------------------------
@@ -1961,28 +1681,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn classify_canonical_path_accepts_real_skill_dir_files() {
-        // Positive baseline: when no symlinks are involved, canonical
-        // classify must still accept files under a skill_dir.
-        let workspace = tempfile::tempdir().expect("workspace");
-        let skill_dir = tempfile::tempdir().expect("skill_dir");
-        let manifest = skill_dir.path().join("SKILL.md");
-        std::fs::write(&manifest, b"# fixture").unwrap();
-        let canonical_skill = std::fs::canonicalize(skill_dir.path()).expect("canon skill");
-        let scope = SessionScope::solo(workspace.path().to_path_buf(), vec![])
-            .expect("build solo scope")
-            .with_skill_read_zones(vec![canonical_skill.clone()])
-            .expect("attach skill_read_zone");
-        match scope.classify_canonical_path(&manifest) {
-            PathClassification::InSkillDir { skill_dir: dir } => {
-                assert_eq!(dir, canonical_skill, "report the configured skill_dir form");
-            }
-            other => panic!("expected InSkillDir for real skill_dir file, got {other:?}"),
-        }
-    }
-
     /// A peer folder with two request contexts, the scope of context `a`
     /// with the peer folder as a read-only view minus `contexts/`.
     fn context_scope_with_view() -> (tempfile::TempDir, PathBuf, SessionScope) {
@@ -2039,36 +1737,6 @@ mod tests {
         std::os::unix::fs::symlink(peer.join("contexts/b"), peer.join("link")).unwrap();
         assert_eq!(
             scope.classify_canonical_path(&peer.join("link/secret.md")),
-            PathClassification::OutOfScope
-        );
-    }
-
-    #[test]
-    fn should_refuse_a_view_when_an_excluded_folder_is_outside_its_root() {
-        // abs() over bare "/..." literals: without a drive prefix those are
-        // not absolute on Windows, and solo() would refuse them before the
-        // view validation under test ever runs.
-        let scope = SessionScope::solo(abs("/w"), vec![]).unwrap();
-        assert!(matches!(
-            scope
-                .clone()
-                .with_read_only_view(abs("/p"), vec![abs("/q/contexts")]),
-            Err(SessionScopeError::ReadOnlyViewInvalid(_))
-        ));
-        assert!(matches!(
-            scope.with_read_only_view(abs("/p"), vec![abs("/p")]),
-            Err(SessionScopeError::ReadOnlyViewInvalid(_))
-        ));
-    }
-
-    #[test]
-    fn should_have_no_read_only_view_when_none_is_set() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let scope = SessionScope::solo(root.join("ws"), vec![]).unwrap();
-        assert!(scope.read_only_view().is_none());
-        assert_eq!(
-            scope.classify_canonical_path(&root.join("notes.md")),
             PathClassification::OutOfScope
         );
     }

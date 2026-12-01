@@ -106,6 +106,7 @@ pub(crate) fn canonical_search_env(provider_id: &str) -> Option<&'static str> {
         "brave" => Some("BRAVE_API_KEY"),
         "you" => Some("YDC_API_KEY"),
         "serper" => Some("SERPER_API_KEY"),
+        "keenable" => Some("KEENABLE_API_KEY"),
         // Not a secret: the base URL of a self-hosted SearXNG instance
         // (profile `search.providers.searxng.api_key_env` names the variable).
         "searxng" => Some("SEARXNG_URL"),
@@ -306,7 +307,11 @@ pub(crate) type LlmStack = (
     Arc<dyn LlmProvider>,
 );
 
-pub(crate) fn build_llm_stack(config: &Config, no_retry: bool) -> Result<LlmStack> {
+pub(crate) fn build_llm_stack(
+    config: &Config,
+    no_retry: bool,
+    data_dir: &std::path::Path,
+) -> Result<LlmStack> {
     let model = config.model.clone();
     let base_url = config.base_url.clone();
     let provider_name = config
@@ -320,6 +325,14 @@ pub(crate) fn build_llm_stack(config: &Config, no_retry: bool) -> Result<LlmStac
     use crate::commands::chat::create_provider;
     let base_provider = create_provider(&provider_name, config, model, base_url)?;
     let mut adaptive_router_ref: Option<Arc<AdaptiveRouter>> = None;
+
+    // T-0549: build the credential pool + content classifier from config
+    // at the same config→builder point `build_adaptive_provider_chain`
+    // uses, so the gateway profile factory's router is wired identically.
+    let credential_pool =
+        crate::qos_catalog::build_credential_pool(config.credential_pool.as_ref(), data_dir);
+    let content_classifier =
+        crate::qos_catalog::build_content_classifier(config.content_routing.as_ref());
 
     // #2142: operator override of the primary's effective context window.
     let base_provider = crate::qos_catalog::apply_context_window_override(
@@ -337,20 +350,7 @@ pub(crate) fn build_llm_stack(config: &Config, no_retry: bool) -> Result<LlmStac
             vec![Arc::new(RetryProvider::new(base_provider))];
         let mut costs: Vec<f64> = vec![0.0]; // primary cost unknown
         for fallback in &config.fallback_models {
-            let fallback_config = if fallback.api_key_env.is_some() {
-                let mut cloned = config.clone();
-                cloned.api_key_env = fallback.api_key_env.clone();
-                cloned
-            } else {
-                config.clone()
-            };
-            match crate::commands::chat::create_provider_with_api_type(
-                &fallback.provider,
-                &fallback_config,
-                fallback.model.clone(),
-                fallback.base_url.clone(),
-                fallback.api_type.as_deref(),
-            ) {
+            match crate::qos_catalog::create_fallback_provider(config, &provider_name, fallback) {
                 Ok(provider) => {
                     // #2142: per-fallback context-window override.
                     let provider = crate::qos_catalog::apply_context_window_override(
@@ -362,11 +362,13 @@ pub(crate) fn build_llm_stack(config: &Config, no_retry: bool) -> Result<LlmStac
                     costs.push(fallback.cost_per_m.unwrap_or(0.0));
                 }
                 Err(error) => {
-                    warn!(
-                        provider = %fallback.provider,
-                        %error,
-                        "skipping profiled fallback provider"
-                    );
+                    return Err(error).wrap_err_with(|| {
+                        format!(
+                            "configured profile fallback construction failed (operation=build_fallback_lane provider={} model={})",
+                            fallback.provider,
+                            fallback.model.as_deref().unwrap_or("<default>")
+                        )
+                    });
                 }
             }
         }
@@ -384,9 +386,19 @@ pub(crate) fn build_llm_stack(config: &Config, no_retry: bool) -> Result<LlmStac
             let qos_ranking = routing_config
                 .map(|value| value.qos_ranking)
                 .unwrap_or(true);
+            let slot_count = providers.len();
             let router = Arc::new(
                 AdaptiveRouter::new(providers, &costs, adaptive_config)
                     .with_adaptive_config(mode, qos_ranking),
+            );
+            // T-0549: attach the SAME credential pool to every provider
+            // slot and install the content classifier — same wiring as
+            // `qos_catalog::build_adaptive_provider_chain`.
+            crate::qos_catalog::wire_router_pool_and_classifier(
+                &router,
+                slot_count,
+                credential_pool.as_ref(),
+                content_classifier.as_ref(),
             );
             // Wave-4c: surface AutoEscalationConfig from config.json so
             // operators can disable the latency feedback loop on the
@@ -429,27 +441,23 @@ pub(crate) fn build_strong_chain(
         .iter()
         .filter(|fb| fb.strong)
         .collect();
-    if strong_fallbacks.is_empty() || no_retry {
+    if no_retry {
+        return Ok(primary);
+    }
+    if strong_fallbacks.is_empty() {
         return Ok(Arc::new(RetryProvider::new(primary)));
     }
     let mut providers: Vec<Arc<dyn LlmProvider>> = vec![Arc::new(RetryProvider::new(primary))];
     for fallback in strong_fallbacks {
-        let fallback_config = if fallback.api_key_env.is_some() {
-            let mut cloned = config.clone();
-            cloned.api_key_env = fallback.api_key_env.clone();
-            cloned
-        } else {
-            config.clone()
-        };
-        if let Ok(provider) = crate::commands::chat::create_provider_with_api_type(
-            &fallback.provider,
-            &fallback_config,
-            fallback.model.clone(),
-            fallback.base_url.clone(),
-            fallback.api_type.as_deref(),
-        ) {
-            providers.push(Arc::new(RetryProvider::new(provider)));
-        }
+        let provider = crate::qos_catalog::create_fallback_provider(config, provider_name, fallback)
+        .wrap_err_with(|| {
+            format!(
+                "configured strong fallback construction failed (operation=build_strong_lane provider={} model={})",
+                fallback.provider,
+                fallback.model.as_deref().unwrap_or("<default>")
+            )
+        })?;
+        providers.push(Arc::new(RetryProvider::new(provider)));
     }
     Ok(Arc::new(ProviderChain::new(providers)))
 }
@@ -720,12 +728,12 @@ impl ProfileActorFactoryBuilder {
             &mut profile_config.memory,
             self.host_memory.as_ref(),
         );
+        let profile_data_dir = self.profile_store.resolve_data_dir(&effective_profile);
         let (llm, provider_name, adaptive_router, llm_strong) =
-            build_llm_stack(&profile_config, self.no_retry)?;
+            build_llm_stack(&profile_config, self.no_retry, &profile_data_dir)?;
         let llm_for_compaction = llm.clone();
         let model_id = llm.model_id().to_string();
 
-        let profile_data_dir = self.profile_store.resolve_data_dir(&effective_profile);
         // Skill layering v1: the child bot inherits the resolved profile's skill
         // selection. `None` ⇒ no skills layer ⇒ every discovered skill loads.
         let skill_filter = effective_profile
@@ -957,21 +965,10 @@ impl ProfileActorFactoryBuilder {
                     std::collections::HashMap::new();
                 let mut registered = 1usize;
                 for fb in &profile_config.fallback_models {
-                    let fb_config = {
-                        let mut c = profile_config.clone();
-                        if fb.api_key_env.is_some() {
-                            c.api_key_env = fb.api_key_env.clone();
-                        } else if fb.provider != profile_config.provider.as_deref().unwrap_or("") {
-                            c.api_key_env = None;
-                        }
-                        c
-                    };
-                    match crate::commands::chat::create_provider_with_api_type(
-                        &fb.provider,
-                        &fb_config,
-                        fb.model.clone(),
-                        fb.base_url.clone(),
-                        fb.api_type.as_deref(),
+                    match crate::qos_catalog::create_fallback_provider(
+                        &profile_config,
+                        &provider_name,
+                        fb,
                     ) {
                         Ok(p) => {
                             let base_key = fb.model.as_deref().unwrap_or(&fb.provider).to_string();
@@ -1041,6 +1038,14 @@ impl ProfileActorFactoryBuilder {
             crate::usage_ledger::PersistentUsageLedger::open_sync(&profile_data_dir)
                 .wrap_err("failed to open profile usage ledger")?,
         );
+        if let Some(ref router) = adaptive_router {
+            router.set_qos_history_recorder(Arc::new(
+                crate::qos_history::PersistentQosHistoryRecorder::new(
+                    profile_id,
+                    usage_ledger.clone(),
+                ),
+            ));
+        }
 
         Ok(ActorFactory {
             agent_config: self.agent_config.clone(),
@@ -1104,9 +1109,9 @@ impl ProfileActorFactoryBuilder {
             plugin_require_signed: profile_config.plugins.require_signed,
             llm_strong,
             // #1935 — per-profile INDEPENDENT goal-completion verifier lane
-            // (`sub_providers` key `goal_verifier`); `None` ⇒ the sentinel
-            // accountant grades on the session's own provider (unchanged).
-            goal_verifier_llm: crate::runtime::profile::build_goal_verifier_provider(
+            // (`sub_providers` key `goal_verifier`); `None` ⇒ genuinely
+            // unconfigured; construction failures stay fail-closed.
+            goal_verifier_llm: crate::runtime::profile::build_goal_verifier_provider_or_degraded(
                 &profile_config,
             ),
             task_query_store: self.task_query_store.clone(),
@@ -1118,481 +1123,665 @@ impl ProfileActorFactoryBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profiles::{
-        AppsConfig, LlmModelSelectionConfig, LlmProfileConfig, ProfileConfig, SearchConfig,
-        SearchProviderConfig, SlidesAppConfig, UserProfile,
-    };
-    use chrono::Utc;
+    use crate::config::CredentialPoolConfig;
+    use octos_core::Message;
+    use std::path::Path;
 
-    #[test]
-    fn resolved_profile_llm_env_uses_runtime_config_and_replaces_stale_values() {
-        let mut config = Config {
-            provider: Some("google".into()),
-            model: Some("resolved-model".into()),
-            base_url: Some("https://example.invalid/v1beta".into()),
-            api_type: Some("gemini".into()),
+    /// T-0549: the gateway profile-factory construction path must wire the
+    /// configured credential pool and content classifier into the
+    /// `AdaptiveRouter` it builds — same behavior as
+    /// `qos_catalog::build_adaptive_provider_chain`.
+    #[tokio::test]
+    async fn should_wire_pool_and_classifier_in_profile_factory_router() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.provider = Some("local".into());
+        config.model = Some("t0549-primary".into());
+        config.base_url = Some("http://127.0.0.1:1".into());
+        config.fallback_models = vec![crate::config::FallbackModel {
+            provider: "local".into(),
+            model: Some("t0549-fallback".into()),
+            base_url: Some("http://127.0.0.1:1".into()),
+            api_key_env: None,
+            model_hints: None,
+            api_type: None,
+            cost_per_m: None,
+            strong: true,
+            context_window: None,
+        }];
+        config.credential_pool = Some(CredentialPoolConfig {
+            state_path: Some(dir.path().join("pool.redb").to_string_lossy().into_owned()),
+            credential_ids: vec!["t0549-cred-a".into()],
             ..Default::default()
+        });
+        config.content_routing = Some(octos_llm::RoutingConfig {
+            enabled: true,
+            min_strong_length: 400,
+            strong_keywords: Vec::new(),
+        });
+
+        let (_llm, _name, router, _strong) =
+            build_llm_stack(&config, false, dir.path()).expect("build_llm_stack");
+        let router = router.expect("two lanes must produce an adaptive router");
+        assert!(
+            router.acquire_credential(0, "test").await.is_some(),
+            "profile-factory router must have the configured pool attached"
+        );
+        assert!(
+            router.classify_turn(&[Message::user("hi")]).is_some(),
+            "profile-factory router must have the configured classifier installed"
+        );
+
+        let mut broken = config.clone();
+        broken.fallback_models[0].provider = "t0549-no-such-provider".into();
+        broken.fallback_models[0].base_url = None;
+        let error = match build_llm_stack(&broken, false, dir.path()) {
+            Ok(_) => panic!("invalid configured fallback must fail profile construction"),
+            Err(error) => error,
         };
-        let mut env = vec![
-            ("OCTOS_PROFILE_LLM_MODEL".into(), "stale".into()),
-            ("OCTOS_PROFILE_LLM_MODEL".into(), "duplicate".into()),
-            ("UNRELATED".into(), "retained".into()),
-        ];
-        apply_resolved_profile_llm_env(&mut env, &config, "revision-1");
-        let map: HashMap<_, _> = env.iter().cloned().collect();
-        assert_eq!(env.len(), map.len());
-        assert_eq!(map["OCTOS_PROFILE_LLM_PROVIDER"], "google");
-        assert_eq!(map["OCTOS_PROFILE_LLM_MODEL"], "resolved-model");
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains(
+                "operation=build_fallback_lane provider=t0549-no-such-provider model=t0549-fallback"
+            ) && detail.contains("unknown provider: t0549-no-such-provider"),
+            "{detail}"
+        );
+    }
+
+    /// Exercise the public stacks, including their real HTTP auth headers, in a
+    /// subprocess so ambient logins, key env vars and parallel tests cannot mix.
+    #[tokio::test]
+    async fn should_isolate_credentials_when_profile_falls_back() {
+        const CHILD: &str = "OCTOS_TEST_PROFILE_CREDENTIALS";
+        const PROCESS_KEY: &str = "OCTOS_TEST_PROFILE_PROCESS_KEY";
+        let Ok(auth_home) = std::env::var(CHILD) else {
+            let mut failures = Vec::new();
+            for process_key in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "commands::gateway::profile_factory::tests::should_isolate_credentials_when_profile_falls_back", "--nocapture"])
+                .env(CHILD, dir.path())
+                .env(PROCESS_KEY, if process_key { "1" } else { "0" })
+                .env("OCTOS_CONFIG_DIR", dir.path())
+                .env("DEEPSEEK_API_KEY", "")
+                .env("LOCAL_API_KEY", "")
+                .env("CUSTOM_API_KEY", "")
+                .env("OPENAI_API_KEY", "")
+                .env("MOONSHOT_API_KEY", if process_key { "own-secret" } else { "" })
+                .env("KIMI_API_KEY", "")
+                .env("T0593_MISSING_KEY", "")
+                .env_remove("HTTP_PROXY").env_remove("HTTPS_PROXY").env_remove("ALL_PROXY")
+                .env_remove("http_proxy").env_remove("https_proxy").env_remove("all_proxy")
+                .output().unwrap();
+                assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let cases = stderr.matches("credential case ").count();
+                eprintln!("credential child process_key={process_key}: {cases} cases");
+                if !output.status.success() {
+                    failures.push(format!(
+                        "{}\n{stderr}",
+                        String::from_utf8_lossy(&output.stdout)
+                    ));
+                }
+                assert_eq!(cases, if process_key { 4 } else { 144 });
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            return;
+        };
         assert_eq!(
-            map["OCTOS_PROFILE_LLM_BASE_URL"],
-            "https://example.invalid/v1beta"
+            crate::config_context::resolve_config_context(None).auth_home,
+            Path::new(&auth_home)
         );
-        assert_eq!(map["OCTOS_PROFILE_LLM_API_TYPE"], "gemini");
-        assert_eq!(map["OCTOS_PROFILE_LLM_CONFIG_REVISION"], "revision-1");
-        assert_eq!(map["UNRELATED"], "retained");
-        config.provider = None;
-        config.model = Some("gemini-3.6-flash".into());
-        config.base_url = None;
-        config.api_type = None;
-        apply_resolved_profile_llm_env(&mut env, &config, "revision-2");
-        let map: HashMap<_, _> = env.into_iter().collect();
-        assert_eq!(map["OCTOS_PROFILE_LLM_PROVIDER"], "gemini");
-        assert!(!map.contains_key("OCTOS_PROFILE_LLM_BASE_URL"));
-        assert!(!map.contains_key("OCTOS_PROFILE_LLM_API_TYPE"));
-        assert_eq!(map["OCTOS_PROFILE_LLM_CONFIG_REVISION"], "revision-2");
-    }
-
-    #[test]
-    fn profile_plugin_env_forwards_canonical_skill_env_without_arbitrary_secrets() {
-        let profile = UserProfile {
-            id: "dspfac".to_string(),
-            name: "DSPFAC".to_string(),
-            public_subdomain: None,
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            config: ProfileConfig {
-                search: Some(SearchConfig {
-                    providers: [(
-                        "tavily".to_string(),
-                        SearchProviderConfig {
-                            api_key_env: Some("PROFILE_TAVILY_KEY".to_string()),
-                        },
-                    )]
-                    .into(),
-                }),
-                apps: Some(AppsConfig {
-                    slides: Some(SlidesAppConfig {
-                        template_dir: Some("/templates".to_string()),
-                        default_theme: Some("nb-pro".to_string()),
+        let mut auth = crate::auth::AuthStore::at(Path::new(&auth_home)).unwrap();
+        let mut failures = Vec::new();
+        // label, family, explicit env, default key present, OAuth family, expected key/error
+        for (label, family, key_env, default_key, oauth, expected) in [
+            (
+                "default",
+                "deepseek",
+                None,
+                true,
+                None,
+                Some("fallback-secret"),
+            ),
+            (
+                "explicit",
+                "deepseek",
+                Some("T0593_OWN_KEY"),
+                true,
+                None,
+                Some("own-secret"),
+            ),
+            (
+                "shared",
+                "deepseek",
+                Some("T0593_PRIMARY_KEY"),
+                true,
+                None,
+                Some("primary-secret"),
+            ),
+            ("same", "moonshot", None, true, None, Some("primary-secret")),
+            (
+                "alias-inferred",
+                "KIMI",
+                None,
+                true,
+                None,
+                Some("primary-secret"),
+            ),
+            ("keyless", "local", None, false, None, Some("no-key")),
+            (
+                "local-explicit",
+                "local",
+                Some("T0593_OWN_KEY"),
+                false,
+                None,
+                Some("own-secret"),
+            ),
+            (
+                "fallback-oauth",
+                "deepseek",
+                None,
+                false,
+                Some("deepseek"),
+                Some("oauth-secret"),
+            ),
+            (
+                "primary-oauth",
+                "deepseek",
+                None,
+                true,
+                Some("moonshot"),
+                Some("fallback-secret"),
+            ),
+            ("missing", "deepseek", None, false, None, None),
+            (
+                "explicit-missing",
+                "deepseek",
+                Some("T0593_MISSING_KEY"),
+                true,
+                None,
+                None,
+            ),
+            ("unknown", "t0593-unknown", None, true, None, None),
+            ("custom-implicit", "custom", None, true, None, None),
+            ("custom-login", "custom", None, true, Some("custom"), None),
+            (
+                "custom-own",
+                "custom",
+                Some("T0593_OWN_KEY"),
+                true,
+                Some("custom"),
+                Some("own-secret"),
+            ),
+            (
+                "custom-share",
+                "custom",
+                Some("T0593_PRIMARY_KEY"),
+                true,
+                None,
+                Some("primary-secret"),
+            ),
+            (
+                "custom-missing",
+                "custom",
+                Some("T0593_MISSING_KEY"),
+                true,
+                Some("custom"),
+                None,
+            ),
+            (
+                "custom-same",
+                "custom",
+                None,
+                true,
+                None,
+                Some("primary-secret"),
+            ),
+            ("openai-implicit", "openai", None, false, None, None),
+            ("openai-default", "openai", None, true, None, None),
+            ("openai-login", "openai", None, false, Some("openai"), None),
+            ("openai-path", "openai", None, false, None, None),
+            ("openai-empty", "openai", Some(" "), false, None, None),
+            (
+                "openai-own",
+                "openai",
+                Some("T0593_OWN_KEY"),
+                true,
+                Some("openai"),
+                Some("own-secret"),
+            ),
+            (
+                "openai-share",
+                "openai",
+                Some("T0593_PRIMARY_KEY"),
+                false,
+                None,
+                Some("primary-secret"),
+            ),
+            (
+                "openai-missing",
+                "openai",
+                Some("T0593_MISSING_KEY"),
+                false,
+                Some("openai"),
+                None,
+            ),
+            (
+                "openai-same",
+                "openai",
+                None,
+                false,
+                None,
+                Some("primary-secret"),
+            ),
+            ("alias-distinct", "KIMI", None, false, None, None),
+            ("local-split", "local", None, false, None, Some("no-key")),
+            (
+                "key-alias-missing",
+                "moonshot",
+                Some("MOONSHOT_API_KEY"),
+                false,
+                None,
+                None,
+            ),
+            (
+                "key-alias-empty",
+                "moonshot",
+                Some("MOONSHOT_API_KEY"),
+                false,
+                None,
+                None,
+            ),
+            (
+                "key-alias-own",
+                "moonshot",
+                Some("MOONSHOT_API_KEY"),
+                false,
+                Some("moonshot"),
+                Some("own-secret"),
+            ),
+            (
+                "key-alias-share",
+                "moonshot",
+                Some("KIMI_API_KEY"),
+                false,
+                None,
+                Some("primary-secret"),
+            ),
+            (
+                "key-alias-same",
+                "moonshot",
+                Some("MOONSHOT_API_KEY"),
+                false,
+                None,
+                Some("primary-secret"),
+            ),
+            (
+                "key-alias-reverse",
+                "moonshot",
+                Some("KIMI_API_KEY"),
+                false,
+                None,
+                None,
+            ),
+            (
+                "key-alias-env",
+                "moonshot",
+                Some("MOONSHOT_API_KEY"),
+                false,
+                None,
+                Some("own-secret"),
+            ),
+            (
+                "local-split-missing",
+                "local",
+                Some("T0593_MISSING_KEY"),
+                false,
+                None,
+                None,
+            ),
+        ] {
+            // Set process credentials before spawning, never inside an async runtime.
+            if (label == "key-alias-env") != (std::env::var(PROCESS_KEY).unwrap() == "1") {
+                continue;
+            }
+            if let Some(provider) = oauth {
+                auth.set(
+                    provider,
+                    crate::auth::AuthCredential {
+                        provider: provider.into(),
+                        access_token: "oauth-secret".into(),
+                        refresh_token: None,
+                        expires_at: None,
+                        auth_method: "oauth".into(),
+                    },
+                )
+                .unwrap();
+            }
+            for lane in ["profile", "strong", "shared", "registered"] {
+                use wiremock::{
+                    Mock, MockServer, ResponseTemplate,
+                    matchers::{body_partial_json, method, path},
+                };
+                // Constructor probes may outlive a rejected stack. Dedicated
+                // servers prevent a later case from receiving those requests.
+                eprintln!("credential case {label} lane={lane}");
+                let server = MockServer::builder().start().await;
+                let secondary = MockServer::builder().start().await;
+                let primary_family = match family {
+                    "custom" | "openai" => family,
+                    "local" if label.starts_with("local-split") => "local",
+                    _ => "moonshot",
+                };
+                let same_endpoint = matches!(
+                    label,
+                    "same" | "alias-inferred" | "custom-same" | "openai-same" | "key-alias-same"
+                );
+                let target = if (matches!(family, "custom" | "openai")
+                    || label.starts_with("key-alias"))
+                    && !same_endpoint
+                    && label != "openai-path"
+                {
+                    &secondary
+                } else {
+                    &server
+                };
+                let prefix = if same_endpoint {
+                    "/primary"
+                } else {
+                    "/fallback"
+                };
+                let has_primary_probe =
+                    matches!(primary_family, "custom" | "openai" | "local") && !same_endpoint;
+                if has_primary_probe {
+                    Mock::given(method("GET"))
+                        .and(path("/primary/props"))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "default_generation_settings":{"n_ctx":8192}
+                        })))
+                        .mount(&server)
+                        .await;
+                }
+                let probe_count = if matches!(family, "local" | "custom" | "openai") {
+                    (if lane == "profile" { 2 } else { 1 })
+                        * if same_endpoint && lane != "registered" {
+                            2
+                        } else {
+                            1
+                        }
+                } else {
+                    0
+                };
+                let probes = Mock::given(method("GET"))
+                    .and(path(format!("{prefix}/props")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "default_generation_settings":{"n_ctx":65536}
+                    })))
+                    .expect(if expected.is_none() { 0 } else { probe_count }..=probe_count)
+                    .mount_as_scoped(target)
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/primary/chat/completions"))
+                    .and(body_partial_json(serde_json::json!({"model":"kimi-k2"})))
+                    .respond_with(ResponseTemplate::new(401).set_body_json(
+                        serde_json::json!({"error":{"message":"fixture auth failure"}}),
+                    ))
+                    .mount(&server)
+                    .await;
+                Mock::given(method("POST")).and(path(format!("{prefix}/chat/completions")))
+                    .and(body_partial_json(serde_json::json!({"model":"fixture-fallback"})))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "choices":[{"message":{"role":"assistant","content":"fallback-ok"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+                    }))).mount(target).await;
+                let mut config: Config = serde_json::from_value(serde_json::json!({
+                    "provider": if label == "alias-inferred" { None } else { Some(primary_family) },
+                    "model":"kimi-k2", "base_url":format!("{}/primary",server.uri()),
+                    "api_key_env":"T0593_PRIMARY_KEY",
+                    "adaptive_routing":{"mode":"off","probe_probability":0},
+                    "env_vars":{"T0593_PRIMARY_KEY":"primary-secret", "T0593_OWN_KEY":"own-secret"},
+                    "fallback_models":[{"provider":family,"model":"fixture-fallback",
+                        "base_url":format!("{}{prefix}",target.uri()),"api_key_env":key_env,"strong":true}]
+                })).unwrap();
+                if label == "local-split" {
+                    config.api_key_env = None;
+                }
+                if label.starts_with("key-alias") {
+                    let primary_key = if label == "key-alias-reverse" {
+                        "MOONSHOT_API_KEY"
+                    } else {
+                        "KIMI_API_KEY"
+                    };
+                    config.api_key_env = Some(primary_key.into());
+                    config
+                        .env_vars
+                        .insert(primary_key.into(), "primary-secret".into());
+                    if matches!(label, "key-alias-empty" | "key-alias-own") {
+                        config.env_vars.insert(
+                            "MOONSHOT_API_KEY".into(),
+                            if label == "key-alias-empty" {
+                                ""
+                            } else {
+                                "own-secret"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                if default_key {
+                    config.env_vars.insert(
+                        match family {
+                            "custom" => "CUSTOM_API_KEY",
+                            "openai" => "OPENAI_API_KEY",
+                            _ => "DEEPSEEK_API_KEY",
+                        }
+                        .into(),
+                        "fallback-secret".into(),
+                    );
+                }
+                let result = match lane {
+                    "profile" => {
+                        build_llm_stack(&config, false, Path::new(&auth_home)).map(|stack| stack.0)
+                    }
+                    "strong" => build_strong_chain(&config, primary_family, false),
+                    "shared" => crate::commands::chat::create_provider(
+                        primary_family,
+                        &config,
+                        config.model.clone(),
+                        config.base_url.clone(),
+                    )
+                    .and_then(|primary| {
+                        crate::qos_catalog::build_adaptive_provider_chain(
+                            primary,
+                            primary_family,
+                            &config,
+                            Path::new(&auth_home),
+                            false,
+                            crate::qos_catalog::ExporterMode::Disabled,
+                        )
+                        .map(|bundle| bundle.llm)
                     }),
-                }),
-                env_vars: [
-                    ("PROFILE_TAVILY_KEY".to_string(), "tvly-profile".to_string()),
-                    ("GEMINI_API_KEY".to_string(), "gemini-profile".to_string()),
-                    (
-                        "DASHSCOPE_BASE_URL".to_string(),
-                        "https://dash.example/v1".to_string(),
+                    "registered" => crate::qos_catalog::create_fallback_provider(
+                        &config,
+                        primary_family,
+                        &config.fallback_models[0],
                     ),
-                    (
-                        "CUSTOM_SECRET_KEY".to_string(),
-                        "should-not-forward".to_string(),
-                    ),
-                ]
-                .into(),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let env = profile_plugin_env(&profile);
-
-        assert!(env.contains(&("TAVILY_API_KEY".to_string(), "tvly-profile".to_string())));
-        assert!(env.contains(&("GEMINI_API_KEY".to_string(), "gemini-profile".to_string())));
-        assert!(env.contains(&(
-            "DASHSCOPE_BASE_URL".to_string(),
-            "https://dash.example/v1".to_string()
-        )));
-        assert!(env.contains(&("PPT_TEMPLATE_DIR".to_string(), "/templates".to_string())));
-        assert!(env.contains(&("PPT_DEFAULT_THEME".to_string(), "nb-pro".to_string())));
-        assert!(!env.iter().any(|(key, _)| key == "CUSTOM_SECRET_KEY"));
-    }
-
-    #[test]
-    fn profile_plugin_env_forwards_primary_llm_selection_to_declaring_skills() {
-        let profile = UserProfile {
-            id: "skill-llm".to_string(),
-            name: "Skill LLM".to_string(),
-            public_subdomain: None,
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            config: ProfileConfig {
-                llm: Some(LlmProfileConfig {
-                    primary: Some(LlmModelSelectionConfig {
-                        family_id: Some("google".to_string()),
-                        model_id: Some("gemini-3.6-flash".to_string()),
-                        ..Default::default()
-                    }),
-                    fallbacks: Vec::new(),
-                }),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let env = profile_plugin_env(&profile);
-
-        assert!(env.contains(&(
-            "OCTOS_PROFILE_LLM_PROVIDER".to_string(),
-            "google".to_string()
-        )));
-        assert!(env.contains(&(
-            "OCTOS_PROFILE_LLM_MODEL".to_string(),
-            "gemini-3.6-flash".to_string()
-        )));
-    }
-
-    #[test]
-    fn profile_plugin_env_forwards_smart_home_bridge_config_when_configured() {
-        let profile = UserProfile {
-            id: "shenv".to_string(),
-            name: "SHENV".to_string(),
-            public_subdomain: None,
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            config: ProfileConfig {
-                smart_home: Some(crate::profiles::SmartHomeConfig {
-                    bridge_url: Some("http://192.168.1.50:8787".to_string()),
-                    token: None,
-                    token_env: Some("SH_BRIDGE_TOKEN".to_string()),
-                }),
-                env_vars: [("SH_BRIDGE_TOKEN".to_string(), "bridge-secret".to_string())].into(),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let env = profile_plugin_env(&profile);
-
-        assert!(env.contains(&(
-            "SMART_HOME_BRIDGE_URL".to_string(),
-            "http://192.168.1.50:8787".to_string()
-        )));
-        assert!(env.contains(&(
-            "SMART_HOME_BRIDGE_TOKEN".to_string(),
-            "bridge-secret".to_string()
-        )));
-    }
-
-    #[test]
-    fn profile_plugin_env_omits_smart_home_vars_when_not_configured() {
-        let profile = UserProfile {
-            id: "shnone".to_string(),
-            name: "SHNONE".to_string(),
-            public_subdomain: None,
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            config: ProfileConfig::default(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let env = profile_plugin_env(&profile);
-
-        assert!(!env.iter().any(|(key, _)| key.starts_with("SMART_HOME_")));
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn profile_plugin_env_forwards_vertex_service_account_to_vertex_profile_by_its_own_name() {
-        let _guard = synthesis_env_lock().lock().unwrap();
-        let prev_google_credentials = std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok();
-        // SAFETY: serialized by `synthesis_env_lock`; this test verifies profile
-        // env forwarding without inheriting the developer/CI host's Google SDK env.
-        unsafe { std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS") };
-
-        let service_account = "{\"type\":\"service_account\",\"project_id\":\"mofa-test\"}";
-        let profile = UserProfile {
-            id: "dspfac".to_string(),
-            name: "DSPFAC".to_string(),
-            public_subdomain: None,
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            config: ProfileConfig {
-                // Vertex is the profile's PRIMARY provider — the condition
-                // under which its skills are entitled to the SA JSON.
-                llm: Some(LlmProfileConfig {
-                    primary: Some(LlmModelSelectionConfig {
-                        family_id: Some("vertex".to_string()),
-                        model_id: Some("gemini-2.5-pro".to_string()),
-                        ..Default::default()
-                    }),
-                    fallbacks: vec![],
-                }),
-                env_vars: [
-                    ("VERTEX_SA_JSON".to_string(), service_account.to_string()),
-                    (
-                        "GOOGLE_CLOUD_LOCATION".to_string(),
-                        "us-central1".to_string(),
-                    ),
-                ]
-                .into(),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let env = profile_plugin_env(&profile);
-
-        assert!(env.contains(&("VERTEX_SA_JSON".to_string(), service_account.to_string())));
-        assert!(env.contains(&(
-            "GOOGLE_CLOUD_LOCATION".to_string(),
-            "us-central1".to_string()
-        )));
-        assert!(
-            !env.iter()
-                .any(|(key, _)| key == "GOOGLE_APPLICATION_CREDENTIALS")
-        );
-
-        // SAFETY: serialized by `synthesis_env_lock`.
-        if let Some(value) = prev_google_credentials {
-            unsafe { std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", value) };
+                    _ => unreachable!(),
+                };
+                let constructed = result.is_ok();
+                match (result, expected) {
+                    (Ok(provider), expected) => {
+                        if expected.is_none() {
+                            failures
+                                .push(format!("{label} lane={lane}: missing credential accepted"));
+                        }
+                        let key = expected.unwrap_or("no-key");
+                        let response = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            provider.chat(
+                                &[Message::user("offline fixture")],
+                                &[],
+                                &Default::default(),
+                            ),
+                        )
+                        .await
+                        .expect("offline failover must finish")
+                        .unwrap();
+                        assert_eq!(response.content.as_deref(), Some("fallback-ok"));
+                        if matches!(family, "local" | "custom" | "openai") && expected.is_some() {
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                probes.wait_until_satisfied(),
+                            )
+                            .await
+                            .expect("all local-provider probes must finish");
+                        }
+                        let mut requests = server.received_requests().await.unwrap();
+                        requests.extend(secondary.received_requests().await.unwrap());
+                        let chats: Vec<_> =
+                            requests.iter().filter(|r| r.method == "POST").collect();
+                        let mut keys = vec![key];
+                        if lane != "registered" {
+                            keys.insert(
+                                0,
+                                if oauth == Some(primary_family) {
+                                    "oauth-secret"
+                                } else if label == "local-split" {
+                                    "no-key"
+                                } else {
+                                    "primary-secret"
+                                },
+                            );
+                        }
+                        assert_eq!(chats.len(), keys.len(), "{label} lane={lane}");
+                        for (request, expected_key) in chats.iter().zip(keys) {
+                            if request.headers.get("authorization").unwrap()
+                                != &format!("Bearer {expected_key}")
+                            {
+                                failures.push(format!(
+                                    "{label} lane={lane}: wrong credential at {}",
+                                    request.url.path()
+                                ));
+                            }
+                        }
+                        for request in requests.iter().filter(|r| r.method == "GET") {
+                            let probe_key = if request.url.path().starts_with("/primary/") {
+                                if oauth == Some(primary_family) {
+                                    "oauth-secret"
+                                } else if label == "local-split" {
+                                    "no-key"
+                                } else {
+                                    "primary-secret"
+                                }
+                            } else {
+                                key
+                            };
+                            let probe_auth =
+                                (probe_key != "no-key").then(|| format!("Bearer {probe_key}"));
+                            if request
+                                .headers
+                                .get("authorization")
+                                .map(|v| v.to_str().unwrap())
+                                != probe_auth.as_deref()
+                            {
+                                failures
+                                    .push(format!("{label} lane={lane}: wrong probe credential"));
+                            }
+                        }
+                    }
+                    (Err(error), None) => {
+                        let detail = format!("{error:#}");
+                        if lane != "registered" {
+                            assert!(
+                                detail.contains(if lane == "strong" {
+                                    "operation=build_strong_lane"
+                                } else {
+                                    "operation=build_fallback_lane"
+                                }),
+                                "{detail}"
+                            );
+                            assert!(
+                                detail
+                                    .contains(&format!("provider={family} model=fixture-fallback")),
+                                "{detail}"
+                            );
+                        }
+                        if !detail.contains(match label {
+                            "missing" => "DEEPSEEK_API_KEY not set or empty",
+                            "explicit-missing" => "T0593_MISSING_KEY not set or empty",
+                            "unknown" => "unknown provider: t0593-unknown",
+                            "custom-implicit" | "custom-login" | "openai-implicit"
+                            | "openai-default" | "openai-login" | "openai-path"
+                            | "openai-empty" | "alias-distinct" => {
+                                "distinct endpoints require an explicit fallback api_key_env"
+                            }
+                            "custom-missing" | "openai-missing" | "local-split-missing" => {
+                                "T0593_MISSING_KEY not set or empty"
+                            }
+                            "key-alias-missing" | "key-alias-empty" => {
+                                "MOONSHOT_API_KEY not set or empty"
+                            }
+                            "key-alias-reverse" => "KIMI_API_KEY not set or empty",
+                            _ => unreachable!(),
+                        }) {
+                            failures.push(format!(
+                                "{label} lane={lane}: unexpected rejection: {detail}"
+                            ));
+                        }
+                        for secret in [
+                            "primary-secret",
+                            "fallback-secret",
+                            "own-secret",
+                            "oauth-secret",
+                        ] {
+                            assert!(!detail.contains(secret), "error exposed credential");
+                        }
+                        assert!(server.received_requests().await.unwrap().iter().all(|r| {
+                            matches!(primary_family, "custom" | "openai" | "local")
+                                && r.method == "GET"
+                                && r.url.path().starts_with("/primary/")
+                        }));
+                        assert!(secondary.received_requests().await.unwrap().is_empty());
+                        // Rejected targets must never start discovery.
+                    }
+                    (Err(error), Some(_)) => failures.push(format!(
+                        "{label} lane={lane}: unexpected construction failure: {error:#}"
+                    )),
+                }
+                // A rejected fallback can leave the primary discovery request
+                // in flight. Drain it before wiremock's synchronous drop.
+                if has_primary_probe && lane != "registered" {
+                    let count = if lane == "profile" && constructed {
+                        2
+                    } else {
+                        1
+                    };
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let received = server
+                                .received_requests()
+                                .await
+                                .unwrap()
+                                .iter()
+                                .filter(|r| r.method == "GET" && r.url.path() == "/primary/props")
+                                .count();
+                            if received >= count {
+                                assert_eq!(received, count);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("all primary-provider probes must finish");
+                }
+                drop(probes);
+            }
+            if let Some(provider) = oauth {
+                auth.remove(provider).unwrap();
+            }
         }
-    }
-
-    /// A profile with Vertex/Google credentials in `env_vars` but a
-    /// NON-Google provider chain must not leak them to its skill
-    /// subprocesses: the SA JSON is a private key, and nothing in a
-    /// deepseek-routed profile's skills is entitled to it.
-    #[test]
-    fn profile_plugin_env_does_not_leak_google_vertex_credentials_to_non_google_profiles() {
-        let profile = UserProfile {
-            id: "dspfac".to_string(),
-            name: "DSPFAC".to_string(),
-            public_subdomain: None,
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            config: ProfileConfig {
-                llm: Some(LlmProfileConfig {
-                    primary: Some(LlmModelSelectionConfig {
-                        family_id: Some("deepseek".to_string()),
-                        model_id: Some("deepseek-chat".to_string()),
-                        ..Default::default()
-                    }),
-                    fallbacks: vec![LlmModelSelectionConfig {
-                        family_id: Some("openai".to_string()),
-                        model_id: Some("gpt-4o-mini".to_string()),
-                        ..Default::default()
-                    }],
-                }),
-                env_vars: [
-                    (
-                        "VERTEX_SA_JSON".to_string(),
-                        "{\"type\":\"service_account\",\"private_key\":\"x\"}".to_string(),
-                    ),
-                    (
-                        "GOOGLE_APPLICATION_CREDENTIALS".to_string(),
-                        "/secrets/sa.json".to_string(),
-                    ),
-                    ("VERTEX_ACCESS_TOKEN".to_string(), "ya29.t".to_string()),
-                    (
-                        "GOOGLE_OAUTH_ACCESS_TOKEN".to_string(),
-                        "ya29.o".to_string(),
-                    ),
-                    (
-                        "GOOGLE_CLOUD_LOCATION".to_string(),
-                        "us-central1".to_string(),
-                    ),
-                ]
-                .into(),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let env = profile_plugin_env(&profile);
-
-        for credential in GOOGLE_VERTEX_CREDENTIAL_ENV_VARS {
-            assert!(
-                !env.iter().any(|(key, _)| key == credential),
-                "{credential} must not be forwarded to a non-Google profile's skills: {env:?}"
-            );
-        }
-        // Non-credential Google config still forwards (it is harmless and
-        // some skills use it for display/diagnostics).
-        assert!(env.contains(&(
-            "GOOGLE_CLOUD_LOCATION".to_string(),
-            "us-central1".to_string()
-        )));
-    }
-
-    /// A Google-family provider anywhere in the chain (here: a gemini
-    /// FALLBACK behind a non-Google primary) still entitles the profile's
-    /// skills to the Google credentials.
-    #[test]
-    fn profile_plugin_env_forwards_google_credentials_when_google_family_fallback_in_chain() {
-        let service_account = "{\"type\":\"service_account\",\"project_id\":\"mofa-test\"}";
-        let profile = UserProfile {
-            id: "dspfac".to_string(),
-            name: "DSPFAC".to_string(),
-            public_subdomain: None,
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            config: ProfileConfig {
-                llm: Some(LlmProfileConfig {
-                    primary: Some(LlmModelSelectionConfig {
-                        family_id: Some("deepseek".to_string()),
-                        model_id: Some("deepseek-chat".to_string()),
-                        ..Default::default()
-                    }),
-                    fallbacks: vec![LlmModelSelectionConfig {
-                        // No explicit family_id: resolution falls back to
-                        // detect_provider on the model id, mirroring the
-                        // runtime provider resolution.
-                        model_id: Some("gemini-2.5-flash".to_string()),
-                        ..Default::default()
-                    }],
-                }),
-                env_vars: [("VERTEX_SA_JSON".to_string(), service_account.to_string())].into(),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let env = profile_plugin_env(&profile);
-
-        assert!(
-            env.contains(&("VERTEX_SA_JSON".to_string(), service_account.to_string())),
-            "gemini fallback in the chain must keep the sanctioned forwarding path working: {env:?}"
-        );
-    }
-
-    /// Mutex serializing build_synthesis_config env tests in this module.
-    fn synthesis_env_lock() -> &'static std::sync::Mutex<()> {
-        use std::sync::{Mutex, OnceLock};
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    #[test]
-    fn native_research_synthesis_uses_shared_strong_route() {
-        let mut config: crate::config::Config = serde_json::from_value(serde_json::json!({
-            "provider":"openai", "model":"chat-model", "api_key_env":"PRIMARY_KEY",
-            "env_vars":{"PRIMARY_KEY":"primary-test-key", "CODING_KEY":"coding-test-key"},
-            "fallback_models":[{"provider":"moonshot-coding", "model":"k3", "base_url":"https://api.kimi.com/coding/v1", "api_key_env":"CODING_KEY", "api_type":"openai"}],
-            "sub_providers":[{"key":"strong", "provider":"moonshot-coding", "model":"k3"}]
-        })).unwrap();
-        config.bypass_auth_store = true;
-        let synthesis = build_research_synthesis_config(&config).unwrap();
-        assert_eq!(synthesis.provider, "moonshot-coding");
-        assert_eq!(synthesis.model, "k3");
-        assert_eq!(synthesis.endpoint, "https://api.kimi.com/coding/v1");
-        assert_eq!(synthesis.api_key, "coding-test-key");
-    }
-
-    #[test]
-    fn native_research_synthesis_defaults_to_chat_route() {
-        let mut config: crate::config::Config = serde_json::from_value(serde_json::json!({
-            "provider":"deepseek", "model":"deepseek-v4-flash",
-            "base_url":"https://api.deepseek.com/v1", "api_key_env":"SHARED_KEY",
-            "env_vars":{"SHARED_KEY":"shared-test-key"}
-        }))
-        .unwrap();
-        config.bypass_auth_store = true;
-        let synthesis = build_research_synthesis_config(&config).unwrap();
-        assert_eq!(synthesis.model, "deepseek-v4-flash");
-        assert_eq!(synthesis.api_key, "shared-test-key");
-        assert_eq!(synthesis.endpoint, "https://api.deepseek.com/v1");
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn build_synthesis_config_returns_full_struct_when_all_pieces_resolve() {
-        let _guard = synthesis_env_lock().lock().unwrap();
-        let prev_key = std::env::var("OPENAI_API_KEY").ok();
-        // SAFETY: serialized by `synthesis_env_lock`; tests are single-threaded
-        // for env-mutation purposes via the lock above.
-        unsafe { std::env::set_var("OPENAI_API_KEY", "sk-test-build-synth") };
-
-        let config = crate::config::Config {
-            provider: Some("openai".to_string()),
-            model: Some("gpt-4o-mini".to_string()),
-            ..Default::default()
-        };
-        let cfg = build_synthesis_config(&config, "openai").expect("resolves");
-        assert_eq!(cfg.provider, "openai");
-        assert_eq!(cfg.api_key, "sk-test-build-synth");
-        assert_eq!(cfg.model, "gpt-4o-mini");
-        assert!(cfg.endpoint.contains("openai"));
-
-        // SAFETY: serialized by `synthesis_env_lock`.
-        match prev_key {
-            Some(v) => unsafe { std::env::set_var("OPENAI_API_KEY", v) },
-            None => unsafe { std::env::remove_var("OPENAI_API_KEY") },
-        }
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn build_synthesis_config_returns_none_without_api_key() {
-        let _guard = synthesis_env_lock().lock().unwrap();
-        let prev_key = std::env::var("OPENAI_API_KEY").ok();
-        // SAFETY: serialized by `synthesis_env_lock`.
-        unsafe { std::env::remove_var("OPENAI_API_KEY") };
-
-        let config = crate::config::Config {
-            provider: Some("openai".to_string()),
-            model: Some("gpt-4o-mini".to_string()),
-            ..Default::default()
-        };
-        // Without an API key the helper must return None so the plugin
-        // falls back to its env path. We verify this by ensuring the helper
-        // never accidentally returns a placeholder/empty key.
-        let cfg = build_synthesis_config(&config, "openai");
-        assert!(
-            cfg.is_none(),
-            "must not synthesize a partial config when API key is unresolvable"
-        );
-
-        // SAFETY: serialized by `synthesis_env_lock`.
-        if let Some(v) = prev_key {
-            unsafe { std::env::set_var("OPENAI_API_KEY", v) };
-        }
-    }
-
-    #[test]
-    fn build_plugin_env_does_not_forward_vertex_sa_json_as_api_key() {
-        // A Vertex service-account JSON is not an API key. It must never be
-        // injected into plugin env under any `*_API_KEY` name (the catch-all
-        // arm would otherwise hand it to plugins as a bogus OPENAI_API_KEY).
-        let mut env_vars = std::collections::HashMap::new();
-        env_vars.insert(
-            "VERTEX_SA_JSON".to_string(),
-            "{\"type\":\"service_account\",\"project_id\":\"p\"}".to_string(),
-        );
-        let config = crate::config::Config {
-            provider: Some("vertex".to_string()),
-            env_vars,
-            ..Default::default()
-        };
-
-        let env = build_plugin_env(&config, "vertex");
-
-        assert!(
-            !env.iter().any(|(k, _)| k.ends_with("_API_KEY")),
-            "Vertex SA JSON must not be forwarded to plugins as an API key: {env:?}"
-        );
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

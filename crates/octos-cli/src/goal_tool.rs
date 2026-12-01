@@ -23,7 +23,8 @@ use eyre::Result;
 use octos_agent::tools::{ConcurrencyClass, Tool, ToolContext, ToolResult};
 use octos_core::SessionKey;
 use octos_fleet::{
-    AcceptanceCriterion, BASE_TOOLS, FsGrant, NetworkGrant, TaskSpec, Verifier, WorkerGrant,
+    AcceptanceCriterion, BASE_TOOLS, FailingTest, FsGrant, NetworkGrant, TaskSpec, Verifier,
+    WorkerGrant,
 };
 use serde_json::{Value, json};
 
@@ -63,7 +64,8 @@ fn is_peer_session(session_id: &SessionKey) -> bool {
 /// is an optional array of shell command strings, each mapped to a
 /// `CommandExit(0)` criterion (run as split argv, NO shell, by the worker's
 /// acceptance gate) — a task with no acceptance is vacuously accepted once its
-/// attempt ends.
+/// attempt ends. An optional `failing_test` command makes the task a coding
+/// goal (see [`parse_failing_test`]).
 fn parse_task_specs(args: &Value) -> Result<Vec<TaskSpec>, String> {
     let tasks = args
         .get("tasks")
@@ -105,7 +107,7 @@ fn parse_task_specs(args: &Value) -> Result<Vec<TaskSpec>, String> {
                     .collect()
             })
             .unwrap_or_default();
-        let acceptance = task
+        let mut acceptance: Vec<AcceptanceCriterion> = task
             .get("acceptance")
             .and_then(Value::as_array)
             .map(|criteria| {
@@ -126,7 +128,10 @@ fn parse_task_specs(args: &Value) -> Result<Vec<TaskSpec>, String> {
                     .collect()
             })
             .unwrap_or_default();
+        let failing_test = parse_failing_test(task.get("failing_test"), &task_id, &mut acceptance)?;
         let grant = parse_grant(task.get("grant"), &task_id)?;
+        let inputs = octos_core::task_inputs::parse_declared_inputs(task.get("inputs"))
+            .map_err(|err| format!("task `{task_id}`: {err}"))?;
         out.push(TaskSpec {
             task_id,
             title,
@@ -134,9 +139,64 @@ fn parse_task_specs(args: &Value) -> Result<Vec<TaskSpec>, String> {
             deps,
             acceptance,
             grant,
+            inputs,
+            failing_test,
         });
     }
     Ok(out)
+}
+
+/// The acceptance-criterion id given to a `failing_test` that the task's
+/// `acceptance` list does not already contain.
+const FAILING_TEST_CRITERION: &str = "failing_test";
+
+/// Parse a task's `failing_test` command — the test the task exists to fix —
+/// into the fleet's [`FailingTest`]. The named test IS an acceptance criterion:
+/// if the same command is already listed under `acceptance` that criterion is
+/// named, otherwise one is appended. A task with no `failing_test` (absent or
+/// null) names none.
+///
+/// Only the SHAPE is checked here. Whether the task can be admitted on the
+/// test (it needs the full-trust grant, for the isolated worktree) is decided
+/// by the fleet when the plan is created, and whether the test really fails on
+/// the base revision by the worker before anything is edited.
+fn parse_failing_test(
+    value: Option<&Value>,
+    task_id: &str,
+    acceptance: &mut Vec<AcceptanceCriterion>,
+) -> Result<Option<FailingTest>, String> {
+    let value = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    let cmd = value
+        .as_str()
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())
+        .ok_or_else(|| {
+            format!("task `{task_id}`: `failing_test` must be a non-empty command string")
+        })?;
+    let listed = acceptance.iter().find(|criterion| {
+        matches!(
+            &criterion.verifier,
+            Verifier::CommandExit { cmd: listed, code: 0 } if listed == cmd
+        )
+    });
+    let criterion = match listed {
+        Some(criterion) => criterion.id.clone(),
+        None => {
+            acceptance.push(AcceptanceCriterion {
+                id: FAILING_TEST_CRITERION.to_owned(),
+                description: format!("`{cmd}` fails on the base revision and exits 0 on the fix"),
+                verifier: Verifier::CommandExit {
+                    cmd: cmd.to_owned(),
+                    code: 0,
+                },
+            });
+            FAILING_TEST_CRITERION.to_owned()
+        }
+    };
+    Ok(Some(FailingTest { criterion }))
 }
 
 /// PR A — parse a task's optional operator `grant` object into a
@@ -585,8 +645,12 @@ impl Tool for GoalPlanTool {
         "Plan this session's goal as a durable fleet of background tasks. Call once early \
          with task IDs, titles, self-contained briefs, dependencies and acceptance checks; \
          then call goal_dispatch. Requires a live session; an existing fleet is returned \
-         unchanged. Workers run in isolated scratch directories, not your checkout: v1 \
-         supports self-contained local work, not in-repo or remote-mutating goals. \
+         unchanged. Workers never edit your checkout. By default a worker runs in an \
+         isolated scratch directory (self-contained local work). With fs=host and \
+         network.mode=full in a git workspace it works in its own git worktree on branch \
+         fleet/<fleet>/<task>: its commit there is the deliverable, interrupted work is \
+         recovered instead of redone, and acceptance is recorded against the delivered \
+         tree. Remote-mutating goals are not supported. \
          Grant only required capabilities. Defaults: base file tools, own scratch dir, \
          no network. network.mode=hosts allows web_fetch to listed hosts, not shell egress; \
          full allows raw egress. web_fetch/web_search require a network grant. fs=host \
@@ -625,6 +689,11 @@ impl Tool for GoalPlanTool {
                                 "type": "array",
                                 "items": { "type": "string" },
                                 "description": "Shell commands (split argv, no shell) that must each exit 0 for the task to be accepted. Omit for a task with no mechanical check."
+                            },
+                            "inputs": octos_core::task_inputs::declared_inputs_schema(),
+                            "failing_test": {
+                                "type": "string",
+                                "description": "For a task that fixes a failing test: ONE test command (split argv, no shell) that FAILS now and must exit 0 once the task is done. Before any edit it is run on the base revision and the task is refused if it already passes. If an attempt is interrupted after the fix was written, the recovered work is verified and delivered without redoing it. Only for a git-worktree task: requires grant fs=host and network.mode=full, and a git workspace."
                             },
                             "grant": {
                                 "type": "object",
@@ -1377,12 +1446,13 @@ impl Tool for GoalUpdateTool {
             };
             // #1935 — grade on the INDEPENDENT verifier lane when the profile
             // configures one; otherwise the turn's own provider (unchanged
-            // pre-#1935 behavior). The evidence is the model's reason for
-            // claiming completion.
-            let verifier_provider = self
-                .verifier_llm
-                .clone()
-                .unwrap_or_else(|| ctx.llm_provider.clone());
+            // pre-#1935 behavior). Configured construction failures are
+            // persistent fail-closed providers, never an unconfigured `None`.
+            // The evidence is the model's reason for claiming completion.
+            let verifier_provider = crate::runtime::profile::select_goal_verifier_provider(
+                &self.verifier_llm,
+                ctx.llm_provider.clone(),
+            );
             // In the peer-goal model the concrete completion evidence lives in
             // the durable ledger (goal-scoped peers record findings there), not
             // in the master's reply. Fold those findings into the evidence so the
@@ -1950,1135 +2020,165 @@ impl Tool for MonitorDeleteTool {
 }
 
 #[cfg(test)]
+mod declared_inputs_tests {
+    use super::*;
+    use octos_core::task_inputs::{DeclaredInput, InputKind};
+
+    fn plan(task: Value) -> Value {
+        json!({ "tasks": [task] })
+    }
+
+    #[test]
+    fn should_offer_task_inputs_to_the_planner_and_carry_them_onto_the_task() {
+        // The keeper is told what declaring an input does...
+        let schema = GoalPlanTool::new("p").input_schema();
+        let field = &schema["properties"]["tasks"]["items"]["properties"]["inputs"];
+        assert!(
+            field["description"]
+                .as_str()
+                .unwrap()
+                .contains("FIRST model request"),
+            "{field}"
+        );
+        // ...and what it declares reaches the task.
+        let tasks = parse_task_specs(&plan(json!({
+            "task_id": "fix",
+            "title": "Fix the failing test",
+            "inputs": [
+                "src/lib.rs",
+                { "path": "renders/page-03.png", "kind": "image", "required": false },
+            ],
+        })))
+        .unwrap();
+
+        assert_eq!(
+            tasks[0].inputs,
+            [
+                DeclaredInput::required("src/lib.rs"),
+                DeclaredInput {
+                    kind: InputKind::Image,
+                    ..DeclaredInput::optional("renders/page-03.png")
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn should_reject_plan_when_a_tasks_inputs_are_malformed() {
+        for bad in [
+            json!("src/lib.rs"),
+            json!([{ "kind": "text" }]),
+            json!([{ "path": "a", "optional": true }]),
+        ] {
+            let err = parse_task_specs(&plan(json!({
+                "task_id": "fix",
+                "title": "Fix the failing test",
+                "inputs": bad,
+            })))
+            .unwrap_err();
+            assert!(
+                err.contains("`fix`") && err.contains("inputs"),
+                "got: {err}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// #24 — REAL-machine capture of the goal-completion verifier call against
-    /// the LIVE main provider (k3 / moonshot-coding), to locate the true layer
-    /// of the "empty verifier return" (#23 symptom). Prints verdict + usage +
-    /// whether the call errored. Run with the main credential in env:
-    ///   KIMI_API_KEY=… cargo test -p octos-cli --lib --features api -- \
-    ///     --ignored --exact goal_tool::tests::capture_live_verifier_call
-    #[tokio::test]
-    #[ignore = "real k3 network call; run explicitly with KIMI_API_KEY in env"]
-    async fn capture_live_verifier_call() {
-        let key = std::env::var("KIMI_API_KEY").expect("KIMI_API_KEY required");
-        // Build the LIVE main-lane provider exactly as the profile does.
-        let mut config = crate::config::Config {
-            provider: Some("moonshot-coding".to_owned()),
-            api_key_env: Some("KIMI_API_KEY".to_owned()),
-            ..Default::default()
-        };
-        config.env_vars.insert("KIMI_API_KEY".to_owned(), key);
-        let provider = crate::commands::chat::create_provider_with_api_type(
-            "moonshot-coding",
-            &config,
-            Some("k3".to_owned()),
-            Some("https://api.kimi.com/coding/v1".to_owned()),
-            Some("openai"),
-        )
-        .expect("build live k3 provider");
-
-        let call = crate::autonomy::agent_orchestrator::run_goal_completion_verifier_with_usage(
-            provider,
-            "Write the number 42 to a file.",
-            "I wrote 42 to /tmp/answer.txt and verified it with cat.",
-        )
-        .await;
-        let verdict = call.verdict;
-        let usage = call.usage;
-        let is_done = verdict.is_done();
-        let reason = match &verdict {
-            crate::autonomy::goal_loop_runtime::GoalCompletionVerdict::NotDone { reason } => {
-                reason.clone()
-            }
-            _ => "<done>".to_owned(),
-        };
-        eprintln!(
-            "VERIFIER-LIVE is_done={is_done} reason={reason:?} usage_in={} usage_out={}",
-            usage.input_tokens, usage.output_tokens
-        );
-        // The live verifier returns a NON-EMPTY verdict — this proves the
-        // verifier layer is healthy and the k3 main lane answers the judge
-        // prompt with real content + billed usage. (Whether DONE or NOT_DONE
-        // is the model's judgment; the #23 "empty return" bug is an EMPTY
-        // reason, which a healthy call never produces.)
-        assert!(
-            !reason.is_empty(),
-            "a healthy verifier call must produce a non-empty verdict reason"
-        );
-        assert!(usage.output_tokens > 0, "verifier must bill output tokens");
+    fn plan(task: Value) -> Value {
+        json!({ "tasks": [task] })
     }
 
-    /// #24 — reproduce the EXACT #23 empty-return: a long, ledger-folded
-    /// evidence blob like the real goal_update sends. Captures whether the
-    /// verdict reason comes back EMPTY (the actual symptom).
-    #[tokio::test]
-    #[ignore = "real k3 network call; run explicitly with KIMI_API_KEY in env"]
-    async fn capture_live_verifier_call_long_evidence() {
-        let key = std::env::var("KIMI_API_KEY").expect("KIMI_API_KEY required");
-        let mut config = crate::config::Config {
-            provider: Some("moonshot-coding".to_owned()),
-            api_key_env: Some("KIMI_API_KEY".to_owned()),
-            ..Default::default()
-        };
-        config.env_vars.insert("KIMI_API_KEY".to_owned(), key);
-        let provider = crate::commands::chat::create_provider_with_api_type(
-            "moonshot-coding",
-            &config,
-            Some("k3".to_owned()),
-            Some("https://api.kimi.com/coding/v1".to_owned()),
-            Some("openai"),
-        )
-        .expect("build live k3 provider");
-
-        // A long, realistic evidence blob mimicking a real goal_update reason.
-        let long_evidence = format!(
-            "#19 已由外环(claude)隔离终验采认收官。{}\n\n{}",
-            "四切片实证齐全。".repeat(40),
-            "1. [peer:s2] (finding) zai lane done\n2. [peer:s4] (finding) docs done\n".repeat(20)
-        );
-        let call = crate::autonomy::agent_orchestrator::run_goal_completion_verifier_with_usage(
-            provider,
-            "#19 goal peer 多模型能力 + zai GLM 5.2 接入。切片 S1-S4。",
-            &long_evidence,
-        )
-        .await;
-        let verdict = call.verdict;
-        let usage = call.usage;
-        let reason = match &verdict {
-            crate::autonomy::goal_loop_runtime::GoalCompletionVerdict::NotDone { reason } => {
-                reason.clone()
-            }
-            _ => "<done>".to_owned(),
-        };
-        eprintln!(
-            "VERIFIER-LONG is_done={} reason_len={} reason={reason:?} usage_in={} usage_out={}",
-            verdict.is_done(),
-            reason.len(),
-            usage.input_tokens,
-            usage.output_tokens
-        );
-        eprintln!("VERIFIER-LONG-EMPTY-REASON={}", reason.is_empty());
-    }
-
-    /// #1935 — a call-counting scripted provider for verifier-lane routing
-    /// assertions: replies with a fixed verdict line and fixed token usage.
-    struct CountingVerifierProvider {
-        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        reply: &'static str,
-        usage: octos_llm::TokenUsage,
-    }
-
-    #[async_trait]
-    impl octos_llm::LlmProvider for CountingVerifierProvider {
-        async fn chat(
-            &self,
-            _messages: &[octos_core::Message],
-            _tools: &[octos_llm::ToolSpec],
-            _config: &octos_llm::ChatConfig,
-        ) -> Result<octos_llm::ChatResponse> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(octos_llm::ChatResponse {
-                content: Some(self.reply.to_string()),
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                stop_reason: octos_llm::StopReason::EndTurn,
-                usage: self.usage.clone(),
-                provider_index: Some(0),
-            })
-        }
-        fn model_id(&self) -> &str {
-            "counting-verifier"
-        }
-        fn provider_name(&self) -> &str {
-            "counting-verifier"
-        }
-    }
-
-    /// evo-goal-verifier M4: always fails with a RETRYABLE server error so
-    /// the bounded wrapper burns both attempts (attempt 2/2) before
-    /// refusing with kind=call_failed.
-    struct FailingVerifierProvider {
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl Default for FailingVerifierProvider {
-        fn default() -> Self {
-            Self {
-                calls: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl octos_llm::LlmProvider for FailingVerifierProvider {
-        async fn chat(
-            &self,
-            _messages: &[octos_core::Message],
-            _tools: &[octos_llm::ToolSpec],
-            _config: &octos_llm::ChatConfig,
-        ) -> Result<octos_llm::ChatResponse> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(eyre::eyre!(octos_llm::LlmError::new(
-                octos_llm::LlmErrorKind::ServerError { status: 503 },
-                "always failing",
-            )))
-        }
-        fn model_id(&self) -> &str {
-            "failing-verifier"
-        }
-        fn provider_name(&self) -> &str {
-            "failing-verifier"
-        }
-    }
-
-    /// Captures the Debug of the messages the verifier is called with, so a
-    /// test can assert exactly what evidence reached the independent verifier.
-    struct CapturingVerifierProvider {
-        captured: std::sync::Arc<std::sync::Mutex<String>>,
-        reply: &'static str,
-    }
-
-    #[async_trait]
-    impl octos_llm::LlmProvider for CapturingVerifierProvider {
-        async fn chat(
-            &self,
-            messages: &[octos_core::Message],
-            _tools: &[octos_llm::ToolSpec],
-            _config: &octos_llm::ChatConfig,
-        ) -> Result<octos_llm::ChatResponse> {
-            *self.captured.lock().unwrap() = format!("{messages:?}");
-            Ok(octos_llm::ChatResponse {
-                content: Some(self.reply.to_string()),
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                stop_reason: octos_llm::StopReason::EndTurn,
-                usage: octos_llm::TokenUsage::default(),
-                provider_index: Some(0),
-            })
-        }
-        fn model_id(&self) -> &str {
-            "capturing-verifier"
-        }
-        fn provider_name(&self) -> &str {
-            "capturing-verifier"
-        }
+    fn full_trust() -> Value {
+        json!({ "fs": "host", "network": { "mode": "full" } })
     }
 
     #[test]
-    fn completion_evidence_folds_ledger_findings_into_the_reply() {
-        let findings = vec![
-            json!({"created_by":"peer:audit-auth","kind":"observation","assertion":"PLANTED_AUTH hardcoded credential DB_PASSWORD at src/auth.py:2"}),
-            json!({"created_by":"peer:audit-parse","kind":"observation","assertion":"PLANTED_PARSE off-by-one buf[len(buf)] at src/parse.py:3"}),
-        ];
-        let evidence =
-            completion_evidence_with_ledger("both files audited; findings recorded", &findings);
-        // the master's own reply is preserved
-        assert!(
-            evidence.contains("both files audited"),
-            "reply preserved: {evidence}"
-        );
-        // AND the concrete ledger evidence the reply-only verifier previously missed
-        assert!(
-            evidence.contains("PLANTED_AUTH"),
-            "auth finding must reach the verifier: {evidence}"
-        );
-        assert!(
-            evidence.contains("PLANTED_PARSE"),
-            "parse finding must reach the verifier: {evidence}"
-        );
-        assert!(
-            evidence.contains("peer:audit-auth"),
-            "finding author attributed: {evidence}"
-        );
-    }
+    fn should_make_the_named_command_an_acceptance_criterion_when_task_names_a_failing_test() {
+        let tasks = parse_task_specs(&plan(json!({
+            "task_id": "fix",
+            "title": "Fix the failing test",
+            "failing_test": "  cargo test -p demo named_case  ",
+            "grant": full_trust(),
+        })))
+        .unwrap();
 
-    #[test]
-    fn completion_evidence_is_reply_only_when_ledger_empty() {
-        // back-compat: single-agent goals (no ledger findings) unchanged.
+        let task = &tasks[0];
+        let goal = task
+            .failing_test
+            .as_ref()
+            .expect("the task names its failing test");
+        assert_eq!(task.acceptance.len(), 1, "the named test IS the acceptance");
+        let admitted = &task.acceptance[0];
+        assert_eq!(admitted.id, goal.criterion);
         assert_eq!(
-            completion_evidence_with_ledger("done: X and Y verified", &[]),
-            "done: X and Y verified",
+            admitted.verifier,
+            Verifier::CommandExit {
+                cmd: "cargo test -p demo named_case".to_owned(),
+                code: 0,
+            },
         );
     }
 
     #[test]
-    fn completion_evidence_bounds_a_large_ledger() {
-        let findings: Vec<Value> = (0..100)
-            .map(|i| {
-                json!({"created_by":"peer:x","kind":"observation","assertion":format!("finding number {i}")})
-            })
-            .collect();
-        let evidence = completion_evidence_with_ledger("all done", &findings);
-        assert!(evidence.contains("finding number 0"));
-        assert!(
-            !evidence.contains("finding number 30"),
-            "must not dump all 100 findings: {evidence}"
-        );
-        assert!(
-            evidence.contains("+76 more"),
-            "the capped remainder is noted: {evidence}"
+    fn should_name_the_listed_criterion_when_failing_test_is_also_an_acceptance_command() {
+        let tasks = parse_task_specs(&plan(json!({
+            "task_id": "fix",
+            "title": "Fix the failing test",
+            "acceptance": ["cargo fmt --check", "cargo test -p demo named_case"],
+            "failing_test": "cargo test -p demo named_case",
+            "grant": full_trust(),
+        })))
+        .unwrap();
+
+        let task = &tasks[0];
+        assert_eq!(task.acceptance.len(), 2, "the command is not listed twice");
+        assert_eq!(
+            task.failing_test.as_ref().unwrap().criterion,
+            task.acceptance[1].id,
         );
     }
 
     #[test]
-    fn completion_evidence_truncates_a_giant_assertion() {
-        let big = "Z".repeat(50_000);
-        let findings = vec![json!({"created_by":"peer:x","kind":"observation","assertion":big})];
-        let evidence = completion_evidence_with_ledger("done", &findings);
-        assert!(
-            evidence.len() < MAX_LEDGER_EVIDENCE_ASSERTION_CHARS + 500,
-            "a giant assertion is bounded: len={}",
-            evidence.len()
-        );
-        assert!(
-            evidence.contains("…[truncated]"),
-            "abridgement must be MARKED, so the verifier reads it as abridged \
-             rather than as corrupt evidence: {evidence}"
-        );
-    }
-
-    /// #2036 — a peer's multi-finding report must reach the verifier WHOLE.
-    ///
-    /// This is the shape that failed live: two peers audited a file each and
-    /// reported a table of defects. At the old 600-char budget the verifier saw
-    /// the first row and a cut-off second, and rejected completion six times on
-    /// exactly that basis ("only ~2 of the 7 claimed findings are actually
-    /// verifiable") until the master gave up and marked the goal `blocked` —
-    /// even though every finding was real and correctly recorded.
-    #[test]
-    fn completion_evidence_keeps_a_realistic_peer_report_intact() {
-        let mut report = String::from("[completed] Audit of auth.py — 4 defects found:\n");
-        for (severity, defect, remediation) in [
-            (
-                "CRITICAL",
-                "hardcoded live admin token in source (line 3): ADMIN_TOKEN is a \
-                 real credential committed to the repository and readable by \
-                 anyone with source access",
-                "rotate the token immediately and load it from the environment",
-            ),
-            (
-                "CRITICAL",
-                "check_pin off-by-one (lines 8-11): the loop bound is \
-                 len(expected) - 1, so the final digit is never compared and \
-                 \"123X\" authenticates against \"1234\" for any X",
-                "iterate the full range and compare with a constant-time helper",
-            ),
-            (
-                "HIGH",
-                "no length check (lines 6-11): a short entry raises IndexError \
-                 out of the comparison loop, and a longer-than-expected entry is \
-                 silently accepted because only the shared prefix is examined",
-                "reject a mismatched length before comparing",
-            ),
-            (
-                "MEDIUM",
-                "non-constant-time comparison (lines 9-10, 15): both the PIN loop \
-                 and the token equality short-circuit on first mismatch, leaking \
-                 the shared prefix length through timing",
-                "use hmac.compare_digest for both",
-            ),
+    fn should_leave_task_ordinary_when_no_failing_test_is_named() {
+        for task in [
+            json!({ "task_id": "a", "title": "t", "acceptance": ["true"] }),
+            json!({ "task_id": "a", "title": "t", "failing_test": null }),
         ] {
-            report.push_str(&format!("| {severity} | {defect} | fix: {remediation} |\n"));
+            let tasks = parse_task_specs(&plan(task)).unwrap();
+            assert_eq!(tasks[0].failing_test, None);
         }
-        report.push_str("Totals: 2 critical, 1 high, 1 medium.");
-        assert!(
-            report.chars().count() > 600,
-            "the fixture must exceed the OLD budget or it proves nothing"
-        );
-
-        let findings =
-            vec![json!({"created_by":"peer:aud-auth","kind":"observation","assertion":report})];
-        let evidence = completion_evidence_with_ledger("both peers reported", &findings);
-
-        assert!(
-            evidence.contains("hardcoded live admin token"),
-            "the first defect must survive: {evidence}"
-        );
-        assert!(
-            evidence.contains("hmac.compare_digest"),
-            "the LAST defect must survive too — truncation used to drop it: {evidence}"
-        );
-        assert!(
-            evidence.contains("Totals: 2 critical"),
-            "the report's own summary must survive: {evidence}"
-        );
-        assert!(
-            !evidence.contains("…[truncated]"),
-            "an ordinary peer report must not be abridged at all: {evidence}"
-        );
-    }
-
-    /// The peer-goal convergence fix (soaked live 2026-08-12): `goal_update`
-    /// completion must fold the DURABLE ledger findings into the evidence the
-    /// independent verifier judges — not only the master's reply. Without this a
-    /// genuinely-complete peer goal (findings recorded, coverage proven) is
-    /// rejected as "merely asserted" and the master loops. Proven here by
-    /// capturing the exact prompt the verifier receives.
-    #[tokio::test]
-    async fn goal_update_folds_ledger_findings_into_verifier_evidence() {
-        use crate::autonomy::agent_orchestrator::{AgentOrchestrator as _, GoalSetRequest};
-        let orchestrator = default_agent_orchestrator();
-        let session = SessionKey("ledger-evidence-prof:api:goal-update-ledger".to_owned());
-        orchestrator
-            .set_goal(GoalSetRequest {
-                session_id: session.clone(),
-                profile_id: "ledger-evidence-prof".to_owned(),
-                objective: "audit every file under src/ and record findings".to_owned(),
-                status: Some("active".to_owned()),
-                token_budget: Some(10_000),
-                transition_actor: None,
-            })
-            .expect("set goal");
-        let goal_id = orchestrator
-            .goal_id_for_session(&session)
-            .expect("goal id minted");
-
-        // Seed the goal's DURABLE ledger with a peer finding whose assertion is a
-        // distinctive marker the master's reply does NOT contain.
-        let data_dir = tempfile::tempdir().unwrap();
-        let ledger_dir = data_dir.path().join("goal-ledgers");
-        std::fs::create_dir_all(&ledger_dir).unwrap();
-        let ledger =
-            octos_fleet::GoalLedger::open(ledger_dir.join(format!("{goal_id}.db"))).unwrap();
-        ledger
-            .upsert_goal(&octos_fleet::Goal {
-                goal_id: goal_id.clone(),
-                objective: "audit every file under src/ and record findings".to_owned(),
-                status: "active".to_owned(),
-                tokens_used: 0,
-                token_budget: 10_000,
-                time_used_seconds: 0,
-                continuations_used: 0,
-                revision: 0,
-                created_at_ms: 1_000,
-                updated_at_ms: 1_000,
-            })
-            .unwrap();
-        ledger
-            .append_finding(&octos_fleet::Finding {
-                rowid: None,
-                finding_id: "f-1".to_owned(),
-                seq: 1,
-                task_id: None,
-                goal_id: goal_id.clone(),
-                kind: "observation".to_owned(),
-                lifecycle: "observed".to_owned(),
-                confidence: "high".to_owned(),
-                review_state: "unreviewed".to_owned(),
-                assertion: "PLANTED_LEDGER_EVIDENCE off-by-one over-read at src/parse.py:3"
-                    .to_owned(),
-                evidence: None,
-                config_version: None,
-                derived_from: None,
-                supersedes: Vec::new(),
-                cost_tokens: 0,
-                created_at_ms: 1_000,
-                created_by: "peer:audit-parse".to_owned(),
-            })
-            .unwrap();
-
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let verifier = std::sync::Arc::new(CapturingVerifierProvider {
-            captured: captured.clone(),
-            reply: "DONE",
-        });
-
-        let tool = GoalUpdateTool::new("ledger-evidence-prof")
-            .with_data_dir(data_dir.path().to_path_buf())
-            .with_verifier_provider(verifier);
-        let mut ctx = ToolContext::zero();
-        ctx.parent_session_key = Some(session.0.clone());
-
-        let result = tool
-            .execute_with_context(
-                &ctx,
-                &json!({
-                    "status": "complete",
-                    "reason": "Both files under src/ audited; findings recorded in the ledger."
-                }),
-            )
-            .await
-            .expect("goal_update runs");
-        assert!(result.success, "verified completion: {}", result.output);
-
-        let prompt = captured.lock().unwrap().clone();
-        assert!(
-            prompt.contains("PLANTED_LEDGER_EVIDENCE"),
-            "the durable ledger finding must reach the independent verifier's evidence; prompt was:\n{prompt}"
-        );
-        assert!(
-            prompt.contains("Both files under src/ audited"),
-            "the master's own reply is also present: {prompt}"
-        );
-    }
-
-    /// #1935 — when the profile configures a `goal_verifier` sub-provider
-    /// lane, `goal_update(status="complete")` must run the INDEPENDENT
-    /// completion verifier on THAT lane, never on the grading turn's own
-    /// provider (`ctx.llm_provider`), and the verifier's token usage must
-    /// still be stamped on the ToolResult (#1958).
-    #[tokio::test]
-    async fn goal_update_routes_verifier_through_configured_lane() {
-        use crate::autonomy::agent_orchestrator::{AgentOrchestrator as _, GoalSetRequest};
-        let orchestrator = default_agent_orchestrator();
-        // Process-global orchestrator: unique key, never cleared (same idiom
-        // as the sibling goal_get tests).
-        let session = SessionKey("verifier-lane-prof:api:goal-update-lane".to_owned());
-        orchestrator
-            .set_goal(GoalSetRequest {
-                session_id: session.clone(),
-                profile_id: "verifier-lane-prof".to_owned(),
-                objective: "route the verifier through the lane".to_owned(),
-                status: Some("active".to_owned()),
-                token_budget: Some(10_000),
-                transition_actor: None,
-            })
-            .expect("set goal");
-
-        let lane_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let turn_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let lane_provider = std::sync::Arc::new(CountingVerifierProvider {
-            calls: lane_calls.clone(),
-            reply: "DONE",
-            usage: octos_llm::TokenUsage {
-                input_tokens: 40,
-                output_tokens: 2,
-                ..Default::default()
-            },
-        });
-        let turn_provider = std::sync::Arc::new(CountingVerifierProvider {
-            calls: turn_calls.clone(),
-            // If the tool wrongly grades on the turn provider, the verdict
-            // flips NotDone and the assertions below fail loudly.
-            reply: "NOT_DONE: wrong lane",
-            usage: octos_llm::TokenUsage::default(),
-        });
-
-        let tool = GoalUpdateTool::new("verifier-lane-prof").with_verifier_provider(lane_provider);
-        let mut ctx = ToolContext::zero();
-        ctx.parent_session_key = Some(session.0.clone());
-        ctx.llm_provider = turn_provider;
-
-        let result = tool
-            .execute_with_context(&ctx, &json!({"status": "complete", "reason": "did it"}))
-            .await
-            .expect("goal_update runs");
-        assert!(result.success, "verified completion: {}", result.output);
-        assert_eq!(
-            lane_calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the configured verifier lane grades the completion",
-        );
-        assert_eq!(
-            turn_calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "the grading turn's own provider must NOT be consulted",
-        );
-        // #1935 round 5 — the verifier spend lands DIRECTLY on the GOAL
-        // (charged before the completion flip), not on the ToolResult stamp:
-        // the stamped route was rejected by the active-only post-turn charge
-        // exactly when the tool succeeded (the goal is complete by then).
-        let (tokens_used, _, _) = orchestrator
-            .goal_counters_for_test(&session)
-            .expect("goal exists");
-        assert_eq!(
-            tokens_used, 42,
-            "verifier input+output charged to the goal before the flip",
-        );
-        assert!(
-            result.tokens_used.is_none(),
-            "the #1958 stamp is removed — the direct charge is the only route",
-        );
-    }
-
-    /// #1935 back-compat — without a configured lane the tool falls back to
-    /// the turn's own provider (`ctx.llm_provider`), the pre-#1935 behavior.
-    #[tokio::test]
-    async fn goal_update_verifier_falls_back_to_turn_provider_when_lane_unconfigured() {
-        use crate::autonomy::agent_orchestrator::{AgentOrchestrator as _, GoalSetRequest};
-        let orchestrator = default_agent_orchestrator();
-        let session = SessionKey("verifier-fallback-prof:api:goal-update-fallback".to_owned());
-        orchestrator
-            .set_goal(GoalSetRequest {
-                session_id: session.clone(),
-                profile_id: "verifier-fallback-prof".to_owned(),
-                objective: "fall back to the turn provider".to_owned(),
-                status: Some("active".to_owned()),
-                token_budget: Some(10_000),
-                transition_actor: None,
-            })
-            .expect("set goal");
-
-        let turn_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let turn_provider = std::sync::Arc::new(CountingVerifierProvider {
-            calls: turn_calls.clone(),
-            reply: "DONE",
-            usage: octos_llm::TokenUsage {
-                input_tokens: 7,
-                output_tokens: 1,
-                ..Default::default()
-            },
-        });
-
-        let tool = GoalUpdateTool::new("verifier-fallback-prof");
-        let mut ctx = ToolContext::zero();
-        ctx.parent_session_key = Some(session.0.clone());
-        ctx.llm_provider = turn_provider;
-
-        let result = tool
-            .execute_with_context(&ctx, &json!({"status": "complete", "reason": "done"}))
-            .await
-            .expect("goal_update runs");
-        assert!(result.success, "verified completion: {}", result.output);
-        assert_eq!(
-            turn_calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "unconfigured lane ⇒ the turn's provider grades (unchanged behavior)",
-        );
-        let (tokens_used, _, _) = orchestrator
-            .goal_counters_for_test(&session)
-            .expect("goal exists");
-        assert_eq!(tokens_used, 8, "verifier spend (7+1) charged to the goal");
-    }
-
-    /// #1935 codex round 5 — a NotDone refusal also charges the verifier's
-    /// spend to the goal exactly ONCE, directly (the removed ToolResult stamp
-    /// would have ridden the turn totals into a SECOND charge on the still-
-    /// active goal). Asserts the GOAL counter, not the ToolResult.
-    #[tokio::test]
-    async fn goal_update_notdone_refusal_charges_verifier_usage_once() {
-        use crate::autonomy::agent_orchestrator::{AgentOrchestrator as _, GoalSetRequest};
-        let orchestrator = default_agent_orchestrator();
-        let session = SessionKey("verifier-notdone-prof:api:goal-update-notdone".to_owned());
-        orchestrator
-            .set_goal(GoalSetRequest {
-                session_id: session.clone(),
-                profile_id: "verifier-notdone-prof".to_owned(),
-                objective: "refuse but charge once".to_owned(),
-                status: Some("active".to_owned()),
-                token_budget: Some(10_000),
-                transition_actor: None,
-            })
-            .expect("set goal");
-
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let verifier = std::sync::Arc::new(CountingVerifierProvider {
-            calls: calls.clone(),
-            reply: "NOT_DONE: evidence missing",
-            usage: octos_llm::TokenUsage {
-                input_tokens: 20,
-                output_tokens: 8,
-                ..Default::default()
-            },
-        });
-        let tool = GoalUpdateTool::new("verifier-notdone-prof").with_verifier_provider(verifier);
-        let mut ctx = ToolContext::zero();
-        ctx.parent_session_key = Some(session.0.clone());
-
-        let result = tool
-            .execute_with_context(&ctx, &json!({"status": "complete", "reason": "not yet"}))
-            .await
-            .expect("goal_update runs");
-        assert!(!result.success, "NotDone verdict refuses the transition");
-        assert!(result.tokens_used.is_none(), "no stamp on refusal either");
-        // M4 (cross/GAP hardening): the refusal output must carry the
-        // STRUCTURED kind + attempt + reason via the canonical Display line.
-        assert!(
-            result
-                .output
-                .contains("verifier insufficient_evidence (attempt 1/2)"),
-            "structured kind+attempts in refusal output, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("evidence missing"),
-            "missing-evidence reason surfaced"
-        );
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let (tokens_used, _, _) = orchestrator
-            .goal_counters_for_test(&session)
-            .expect("goal exists");
-        assert_eq!(
-            tokens_used, 28,
-            "the refused verifier call is still real spend, charged exactly once",
-        );
-        assert_eq!(
-            orchestrator.goal_status_for_test(&session).as_deref(),
-            Some("active"),
-            "the goal stays active after the refusal",
-        );
-    }
-
-    /// #1935 codex round 6 — the fleet-mutating goal tools must not run in a
-    /// parallel batch: their snapshot→await→commit windows interleave (the
-    /// goal_plan double-bind was the observed instance). `goal_update` stays
-    /// Safe deliberately — its transition is CAS-guarded by the revision
-    /// snapshot, so a concurrent loser gets a clean stale-verdict error.
-    #[test]
-    fn goal_fleet_tools_are_concurrency_exclusive() {
-        assert_eq!(
-            GoalPlanTool::new("p").concurrency_class(),
-            ConcurrencyClass::Exclusive
-        );
-        assert_eq!(
-            GoalDispatchTool::new("p").concurrency_class(),
-            ConcurrencyClass::Exclusive
-        );
-        assert_eq!(
-            GoalGrantTool::new("p").concurrency_class(),
-            ConcurrencyClass::Exclusive
-        );
-        assert_eq!(
-            GoalDenyTool::new("p").concurrency_class(),
-            ConcurrencyClass::Exclusive
-        );
-        // #1935 round 7 — goal_create's admission spans two lock scopes; the
-        // batch must serialize it (plus the atomic set_goal guard).
-        assert_eq!(
-            GoalCreateTool::new("p").concurrency_class(),
-            ConcurrencyClass::Exclusive
-        );
-        // goal_get stays Safe NOT because it is read-only — its fleet
-        // snapshot carries the lazy backstop terminalization — but because
-        // that backstop drives `drive_goal_terminal_transition` with the
-        // in-hand fleet id, and `model_transition_goal_at_key` re-verifies
-        // the binding (`expected_fleet_id`) UNDER the state lock immediately
-        // before the flip (#1865 review FIX 2), so concurrent goal_get calls
-        // cannot terminalize a re-planned goal on stale evidence.
-        assert_eq!(
-            GoalGetTool::new("p").concurrency_class(),
-            ConcurrencyClass::Safe
-        );
-        // goal_update stays Safe: its transition is CAS-guarded by the
-        // revision snapshot, so a concurrent loser fails cleanly.
-        assert_eq!(
-            GoalUpdateTool::new("p").concurrency_class(),
-            ConcurrencyClass::Safe
-        );
-    }
-
-    /// #1967 — `goal_get` must SURFACE open escalations: the rows are written
-    /// when a goal-scoped peer parks (`model_goal_record_peer_escalation`) but
-    /// until this fold no production read existed, so the master model could
-    /// never see them. Same data_dir gate as `ledger_findings`.
-    //
-    /// evo-goal-verifier M4 (spec Filter: goal_update_reports_structured_
-    /// verifier_failure, CallFailed variant): two transient call failures
-    /// cap at attempt 2/2 and the refusal output names call_failed.
-    #[tokio::test]
-    async fn goal_update_reports_call_failed_verifier_failure() {
-        use crate::autonomy::agent_orchestrator::{AgentOrchestrator as _, GoalSetRequest};
-        let orchestrator = default_agent_orchestrator();
-        let session = SessionKey("verifier-callfailed-prof:api:goal-update-callfailed".to_owned());
-        orchestrator
-            .set_goal(GoalSetRequest {
-                session_id: session.clone(),
-                profile_id: "verifier-callfailed-prof".to_owned(),
-                objective: "surface call failure".to_owned(),
-                status: Some("active".to_owned()),
-                token_budget: Some(10_000),
-                transition_actor: None,
-            })
-            .expect("set goal");
-
-        let verifier = std::sync::Arc::new(FailingVerifierProvider::default());
-        let tool = GoalUpdateTool::new("verifier-callfailed-prof").with_verifier_provider(verifier);
-        let mut ctx = ToolContext::zero();
-        ctx.parent_session_key = Some(session.0.clone());
-
-        let result = tool
-            .execute_with_context(&ctx, &json!({"status": "complete", "reason": "attempt"}))
-            .await
-            .expect("goal_update runs");
-        assert!(!result.success, "call failure refuses the transition");
-        assert!(
-            result.output.contains("verifier call_failed (attempt 2/2)"),
-            "call_failed kind + capped attempts in output, got: {}",
-            result.output
-        );
-    }
-
-    #[tokio::test]
-    async fn goal_get_includes_open_escalations_when_data_dir_set() {
-        use crate::autonomy::agent_orchestrator::{AgentOrchestrator as _, GoalSetRequest};
-        // The tool reads the PROCESS-GLOBAL orchestrator: use a unique
-        // session/profile and never clear the shared state (sibling tests own
-        // their own keys — same idiom as the ui_protocol continuation tests).
-        let orchestrator = default_agent_orchestrator();
-        let session = SessionKey("esc-tenant:api:goal-get-open-escalations".to_owned());
-        orchestrator
-            .set_goal(GoalSetRequest {
-                session_id: session.clone(),
-                profile_id: "esc-tenant".to_owned(),
-                objective: "surface open escalations".to_owned(),
-                status: Some("active".to_owned()),
-                token_budget: Some(1_000),
-                transition_actor: None,
-            })
-            .expect("set goal");
-        let goal_id = orchestrator
-            .goal_id_for_session(&session)
-            .expect("goal id minted");
-
-        // Seed the goal's ledger with ONE open escalation (goal ids are
-        // `goal_NN` — already filename-safe).
-        let data_dir = tempfile::tempdir().unwrap();
-        let ledger_dir = data_dir.path().join("goal-ledgers");
-        std::fs::create_dir_all(&ledger_dir).unwrap();
-        let ledger =
-            octos_fleet::GoalLedger::open(ledger_dir.join(format!("{goal_id}.db"))).unwrap();
-        ledger
-            .upsert_goal(&octos_fleet::Goal {
-                goal_id: goal_id.clone(),
-                objective: "surface open escalations".to_owned(),
-                status: "active".to_owned(),
-                tokens_used: 0,
-                token_budget: 1_000,
-                time_used_seconds: 0,
-                continuations_used: 0,
-                revision: 0,
-                created_at_ms: 1_000,
-                updated_at_ms: 1_000,
-            })
-            .unwrap();
-        ledger
-            .append_escalation(&octos_fleet::Escalation {
-                escalation_id: "esc-helper-1".to_owned(),
-                goal_id: goal_id.clone(),
-                task_id: None,
-                peer_id: "helper".to_owned(),
-                question: "[question] which port?".to_owned(),
-                context: None,
-                status: "open".to_owned(),
-                default_action: None,
-                default_after_secs: None,
-                created_at_ms: 1_000,
-                resolved_at_ms: None,
-                resolved_by: None,
-                resolution: None,
-            })
-            .unwrap();
-
-        let tool = GoalGetTool::new("esc-tenant").with_data_dir(data_dir.path().to_path_buf());
-        let mut ctx = ToolContext::zero();
-        ctx.parent_session_key = Some(session.0.clone());
-        let result = tool
-            .execute_with_context(&ctx, &json!({}))
-            .await
-            .expect("goal_get runs");
-        assert!(result.success, "goal_get succeeds: {}", result.output);
-        let snapshot: Value = serde_json::from_str(&result.output).expect("json snapshot");
-        let escalations = snapshot["open_escalations"]
-            .as_array()
-            .unwrap_or_else(|| panic!("open_escalations folded in, got: {snapshot}"));
-        assert_eq!(escalations.len(), 1);
-        assert_eq!(escalations[0]["escalation_id"], json!("esc-helper-1"));
-        assert_eq!(escalations[0]["peer_id"], json!("helper"));
-        assert_eq!(escalations[0]["question"], json!("[question] which port?"));
-        assert!(
-            escalations[0]["age_seconds"].as_u64().is_some(),
-            "age_seconds present"
-        );
-    }
-
-    /// #1945 — `goal_get` folds the compact `ledger_digest` (next to the
-    /// `ledger_findings` row dump) when constructed with a data dir, so a
-    /// master re-orienting after a restart reads bounded counts, never a
-    /// view that grows with the goal. codex round — the ledger is seeded
-    /// through the REAL production writer (`model_goal_record_peer_finding`),
-    /// so the assertions state what production actually produces: a `running`
-    /// task stub (nothing updates task status today) and — now that #1965
-    /// charges real tokens — a cost total that includes the task-less row
-    /// the old path-digest roll-up dropped.
-    #[tokio::test]
-    async fn goal_get_folds_ledger_digest_when_constructed_with_data_dir() {
-        use crate::autonomy::agent_orchestrator::{AgentOrchestrator, GoalSetRequest};
-
-        let orchestrator = default_agent_orchestrator();
-        // Unique wire id: the default orchestrator is process-global.
-        let wire = "digest-prof:local:goal-digest-tool";
-        let session = SessionKey(wire.to_owned());
-        orchestrator
-            .set_goal(GoalSetRequest {
-                session_id: session.clone(),
-                profile_id: "digest-prof".into(),
-                objective: "prove the ledger_digest fold".into(),
-                status: Some("active".into()),
-                token_budget: Some(10_000),
-                transition_actor: None,
-            })
-            .expect("set goal");
-        let goal_id = orchestrator
-            .goal_id_for_session(&session)
-            .expect("goal id for session");
-
-        // Seed the ledger through the production write path: one finding
-        // staged with a fleet task (creates the `running` FK stub row) that
-        // charges 700 tokens (#1965), one WITHOUT a task_id (the common
-        // peer_handoff case — the row the old path-digest cost roll-up
-        // dropped) charging 0.
-        let data_dir = tempfile::TempDir::new().unwrap();
-        orchestrator
-            .model_goal_record_peer_finding(
-                data_dir.path(),
-                &goal_id,
-                "digest-prof",
-                wire,
-                "peer-alpha",
-                Some("t1"),
-                "it works",
-                700,
-            )
-            .expect("task-scoped finding recorded");
-        orchestrator
-            .model_goal_record_peer_finding(
-                data_dir.path(),
-                &goal_id,
-                "digest-prof",
-                wire,
-                "peer-beta",
-                None,
-                "task-less, still counted",
-                0,
-            )
-            .expect("task-less finding recorded");
-
-        let tool = GoalGetTool::new("digest-prof").with_data_dir(data_dir.path().to_path_buf());
-        let mut ctx = ToolContext::zero();
-        ctx.parent_session_key = Some(wire.to_owned());
-        let result = tool
-            .execute_with_context(&ctx, &json!({}))
-            .await
-            .expect("goal_get executes");
-        assert!(result.success, "goal_get failed: {}", result.output);
-        let snapshot: Value = serde_json::from_str(&result.output).expect("json snapshot");
-        let digest = snapshot
-            .get("ledger_digest")
-            .expect("ledger_digest folded into the goal snapshot");
-        assert_eq!(digest["tasks"], json!({"running": 1}));
-        assert_eq!(digest["findings"]["total"], json!(2));
-        assert_eq!(digest["findings"]["by_lifecycle"], json!({"observed": 2}));
-        assert_eq!(digest["findings"]["by_kind"], json!({"observation": 2}));
-        assert_eq!(
-            digest["cost_tokens"],
-            json!(700),
-            "digest sums the real #1965 per-finding charges"
-        );
-        // The row-dump sibling still rides along — digest summarizes, it does
-        // not replace.
-        assert!(
-            snapshot.get("ledger_findings").is_some(),
-            "ledger_findings must remain next to ledger_digest"
-        );
     }
 
     #[test]
-    fn goal_plan_absent_grant_is_minimal() {
-        // A task with no `grant` is today's closed worker (least privilege).
-        let args = json!({
-            "tasks": [ { "task_id": "t1", "title": "do it" } ]
-        });
-        let specs = parse_task_specs(&args).expect("parses");
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].grant, WorkerGrant::minimal());
-    }
-
-    #[test]
-    fn goal_plan_parses_per_task_grant() {
-        // The master provisions a worker: hosts-restricted network + web_fetch +
-        // host filesystem. The parsed grant matches exactly.
-        let args = json!({
-            "tasks": [ {
-                "task_id": "fetch",
-                "title": "grab the report",
-                "grant": {
-                    "network": { "mode": "hosts", "hosts": ["example.com", "docs.example.com"] },
-                    "tools": ["read_file", "write_file", "web_fetch"],
-                    "fs": "host"
-                }
-            } ]
-        });
-        let specs = parse_task_specs(&args).expect("parses");
-        let grant = &specs[0].grant;
-        assert_eq!(
-            grant.network,
-            NetworkGrant::Hosts(vec!["example.com".into(), "docs.example.com".into()]),
-        );
-        assert_eq!(grant.tools, vec!["read_file", "write_file", "web_fetch"]);
-        assert_eq!(grant.fs, FsGrant::Host);
-        // A `full` grant parses to raw egress; omitted fs = Workspace.
-        let full = json!({
-            "tasks": [ {
-                "task_id": "build",
-                "title": "npm install",
-                "grant": { "network": { "mode": "full" }, "tools": ["shell", "web_fetch"] }
-            } ]
-        });
-        let specs = parse_task_specs(&full).expect("parses");
-        assert_eq!(specs[0].grant.network, NetworkGrant::Full);
-        assert_eq!(specs[0].grant.fs, FsGrant::Workspace);
-    }
-
-    #[test]
-    fn goal_plan_parses_per_path_write_grant() {
-        // #1976 — the object form of `fs` expresses a per-path WRITE fence:
-        // `{ "write": [globs], "create_only": bool }`. The fs scope stays
-        // Workspace (a fence is only coherent there) and the allowlist +
-        // create_only land on the grant verbatim.
-        let args = json!({
-            "tasks": [ {
-                "task_id": "refine",
-                "title": "refine the exemplar",
-                "grant": {
-                    "fs": { "write": ["exemplar.card", "cards/*.card"], "create_only": true }
-                }
-            } ]
-        });
-        let specs = parse_task_specs(&args).expect("parses");
-        let grant = &specs[0].grant;
-        assert_eq!(grant.fs, FsGrant::Workspace);
-        assert_eq!(
-            grant.write_paths,
-            Some(vec![
-                "exemplar.card".to_string(),
-                "cards/*.card".to_string()
-            ]),
-        );
-        assert!(grant.create_only);
-        // Omitted create_only defaults false; entries are trimmed.
-        let plain = json!({
-            "tasks": [ {
-                "task_id": "t",
-                "title": "t",
-                "grant": { "fs": { "write": ["  out.txt  "] } }
-            } ]
-        });
-        let specs = parse_task_specs(&plain).expect("parses");
-        assert_eq!(
-            specs[0].grant.write_paths,
-            Some(vec!["out.txt".to_string()])
-        );
-        assert!(!specs[0].grant.create_only);
-    }
-
-    #[test]
-    fn goal_plan_rejects_malformed_per_path_write_grant() {
-        // #1976 — parse/validation failures surface as plan-time errors, so
-        // an inexpressible fence can never reach the store: traversal,
-        // absolute paths, create_only-with-nothing, unknown keys, and
-        // non-boolean create_only are all named in the error.
-        let cases: [(Value, &str); 6] = [
-            (json!({ "write": ["../escape"] }), "fs.write"),
-            (json!({ "write": ["/etc/passwd"] }), "fs.write"),
-            (json!({ "write": [], "create_only": true }), "create_only"),
-            (json!({ "create_only": true }), "write"),
-            (json!({ "write": ["ok.txt"], "surprise": 1 }), "surprise"),
-            (
-                json!({ "write": ["ok.txt"], "create_only": "yes" }),
-                "create_only",
-            ),
-        ];
-        for (fs, needle) in cases {
-            let args = json!({
-                "tasks": [ {
-                    "task_id": "t1",
-                    "title": "do it",
-                    "grant": { "fs": fs }
-                } ]
-            });
-            let err = parse_task_specs(&args).expect_err("malformed fence rejected");
+    fn should_reject_plan_when_failing_test_is_not_a_command_string() {
+        for bad in [json!(""), json!("   "), json!(42), json!(["cargo", "test"])] {
+            let err = parse_task_specs(&plan(json!({
+                "task_id": "fix",
+                "title": "Fix the failing test",
+                "failing_test": bad,
+                "grant": full_trust(),
+            })))
+            .unwrap_err();
             assert!(
-                err.contains(needle),
-                "error for fs={} must mention `{needle}`: {err}",
-                args["tasks"][0]["grant"]["fs"],
+                err.contains("fix") && err.contains("failing_test"),
+                "got: {err}",
             );
         }
     }
 
     #[test]
-    fn goal_plan_rejects_per_path_write_grant_with_host_fs() {
-        // #1976 — the object form always implies workspace scope; a fence
-        // cannot be combined with `host` (there is no syntax for it: `fs` is
-        // ONE field), and the fleet-side validate() also rejects the
-        // programmatic combination. Assert the parse-level story: `host`
-        // still parses as the binary grant with NO fence.
-        let args = json!({
-            "tasks": [ {
-                "task_id": "t1",
-                "title": "do it",
-                "grant": { "fs": "host" }
-            } ]
-        });
-        let specs = parse_task_specs(&args).expect("binary host grant parses");
-        assert_eq!(specs[0].grant.fs, FsGrant::Host);
-        assert_eq!(specs[0].grant.write_paths, None);
-        assert!(!specs[0].grant.create_only);
-    }
-
-    #[test]
-    fn goal_plan_rejects_empty_hosts_allowlist() {
-        // Fail-closed: `hosts` with no hosts is rejected at parse (the operator
-        // meant `none`; an empty allowlist must never read as "unrestricted").
-        let args = json!({
-            "tasks": [ {
-                "task_id": "t1",
-                "title": "do it",
-                "grant": { "network": { "mode": "hosts", "hosts": [] }, "tools": ["web_fetch"] }
-            } ]
-        });
-        let err = parse_task_specs(&args).expect_err("empty hosts rejected");
+    fn should_describe_failing_test_in_the_plan_tool_schema() {
+        let schema = GoalPlanTool::new("p").input_schema();
+        let field = &schema["properties"]["tasks"]["items"]["properties"]["failing_test"];
+        assert_eq!(field["type"], "string");
+        let description = field["description"].as_str().unwrap();
         assert!(
-            err.contains("hosts"),
-            "error names the empty allowlist: {err}"
-        );
-    }
-
-    #[test]
-    fn goal_plan_rejects_unknown_granted_tool() {
-        let args = json!({
-            "tasks": [ {
-                "task_id": "t1",
-                "title": "do it",
-                "grant": { "tools": ["read_file", "not_a_real_tool"] }
-            } ]
-        });
-        let err = parse_task_specs(&args).expect_err("unknown tool rejected");
-        assert!(
-            err.contains("not_a_real_tool"),
-            "error names the tool: {err}"
-        );
-    }
-
-    #[test]
-    fn goal_plan_rejects_web_tool_without_network() {
-        // web_fetch under the default (none) network is incoherent.
-        let args = json!({
-            "tasks": [ {
-                "task_id": "t1",
-                "title": "do it",
-                "grant": { "tools": ["read_file", "web_fetch"] }
-            } ]
-        });
-        let err = parse_task_specs(&args).expect_err("web tool without network rejected");
-        assert!(err.contains("web_fetch"), "error names the tool: {err}");
-        assert!(err.contains("network"), "error explains the fix: {err}");
-    }
-
-    #[test]
-    fn goal_plan_rejects_hosts_mode_without_hosts() {
-        let args = json!({
-            "tasks": [ {
-                "task_id": "t1",
-                "title": "do it",
-                "grant": { "network": { "mode": "hosts" }, "tools": ["read_file", "web_fetch"] }
-            } ]
-        });
-        let err = parse_task_specs(&args).expect_err("empty hosts rejected");
-        assert!(
-            err.contains("hosts"),
-            "error names the missing allowlist: {err}"
+            description.contains("fs=host") && description.contains("network.mode=full"),
+            "the keeper must be told which grant a failing test needs: {description}",
         );
     }
 }

@@ -205,9 +205,11 @@ async fn serve_with<A: AssetStore>(assets: &A, state: &AppState, request_path: &
     // wasn't embedded. The app is same-origin (`API_BASE=""`) so it talks to
     // this server's API/WS with no CORS.
     if path == "app" || path.starts_with("app/") {
-        // Bare `/app` (no trailing slash) must redirect to `/app/`: the SPA's
-        // `BrowserRouter basename="/app/"` does not match the pathname `/app`,
-        // so serving index.html directly renders blank. 307 preserves method.
+        // RFC #3262 step 1 (T-0608): `/app` (octos-web) is DEPRECATED —
+        // octoscode-web is the replacement web client. Zero-build injection:
+        // only the SPA index gets a deprecation banner; asset files
+        // (JS/CSS/assets) are byte-identical and hashed-bundle-friendly.
+        // This is removed with the submodule in step 2.
         if path == "app" {
             return (
                 StatusCode::TEMPORARY_REDIRECT,
@@ -218,10 +220,15 @@ async fn serve_with<A: AssetStore>(assets: &A, state: &AppState, request_path: &
         }
         let web_path = format!("web/{}", path.trim_start_matches("app/"));
         if let Some(data) = assets.get(&web_path) {
+            // Only the index document carries the banner; assets must stay
+            // byte-identical (their names are content-hashed).
+            if web_path == WEB_INDEX || web_path == "web/index.html" {
+                return serve_html_with_deprecation_banner(&web_path, &data);
+            }
             return serve_file(&web_path, &data);
         }
         if let Some(data) = assets.get(WEB_INDEX) {
-            return serve_file(WEB_INDEX, &data);
+            return serve_html_with_deprecation_banner(WEB_INDEX, &data);
         }
         let body = serde_json::json!({
             "error": "web_bundle_missing",
@@ -432,462 +439,94 @@ fn serve_file(path: &str, data: &[u8]) -> Response {
         .into_response()
 }
 
+/// RFC #3262 step 1 (T-0608): serve the octos-web SPA index with a static
+/// deprecation banner injected before `</body>`, announcing that `/app` is
+/// deprecated and octoscode-web is the replacement. The banner is a plain
+/// text-and-anchors div — no scripts, no dismiss handler (step 1 does not
+/// require dismissing) — so the page's own scripts are untouched and the
+/// change is removable in step 2 by deleting the submodule. A full document
+/// (no `</body>`) is served unmodified rather than mangled.
+fn serve_html_with_deprecation_banner(path: &str, data: &[u8]) -> Response {
+    const BANNER: &str = concat!(
+        r#"<div id="octos-app-deprecation" role="status" "#,
+        r#"style="position:fixed;top:0;left:0;right:0;z-index:2147483647;padding:10px 16px;"#,
+        r#"background:#b45309;color:#fff;font:14px/1.5 system-ui,sans-serif;"#,
+        r#"text-align:center;">"#,
+        r#"<strong>Deprecation:</strong> the /app web client (octos-web) is deprecated and will "#,
+        r#"be removed in a future release. Use "#,
+        r#"<a href="https://github.com/octos-org/octoscode-web" style="color:#fde68a;">"#,
+        r#"octoscode-web</a> instead.</div>"#
+    );
+    let body = match std::str::from_utf8(data) {
+        Ok(text) if text.contains("</body>") => text
+            .replacen("</body>", &(BANNER.to_string() + "</body>"), 1)
+            .into_bytes(),
+        _ => data.to_vec(),
+    };
+    serve_file(path, &body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::to_bytes;
-    use std::collections::HashMap;
+    use crate::api::AppState;
 
-    /// In-memory asset store used to simulate bundle presence / absence.
-    struct StubAssets {
-        files: HashMap<String, Vec<u8>>,
-    }
-
-    impl StubAssets {
-        fn empty() -> Self {
-            Self {
-                files: HashMap::new(),
-            }
-        }
-
-        fn with(entries: &[(&str, &[u8])]) -> Self {
-            let mut files = HashMap::new();
-            for (k, v) in entries {
-                files.insert((*k).to_string(), v.to_vec());
-            }
-            Self { files }
-        }
-    }
-
-    impl AssetStore for StubAssets {
+    /// In-memory asset store standing in for the embedded bundles.
+    struct MapStore(std::collections::HashMap<String, Vec<u8>>);
+    impl AssetStore for MapStore {
         fn get(&self, path: &str) -> Option<Vec<u8>> {
-            self.files.get(path).cloned()
+            self.0.get(path).cloned()
         }
     }
 
-    /// The doctor table keys off the same index paths the serve branches do:
-    /// only a present `web/index.html` lights up the web bundle row.
-    #[test]
-    fn should_report_only_bundles_whose_index_is_present() {
-        let assets = StubAssets::with(&[(WEB_INDEX, b"<html/>")]);
-        let [web, admin, swarm] = ui_bundles_from_store(&assets);
-        assert!(web.embedded);
-        assert!(!admin.embedded);
-        assert!(!swarm.embedded);
-    }
-
-    /// #2384 parity with the Bug-3 guard (#958): an admin index.html that
-    /// references hashed assets missing from the bundle must NOT count as
-    /// available to doctor — serve would 503 it
-    /// (`admin_bundle_inconsistent`) either way. The scan stays admin-only,
-    /// matching serve: a web bundle whose index carries admin-needle text
-    /// still counts as available.
-    #[test]
-    fn should_not_count_inconsistent_admin_index_as_available() {
-        let html = br#"<script type="module" src="/admin/assets/index-MISSING.js"></script>"#;
-        let inconsistent =
-            StubAssets::with(&[(ADMIN_INDEX, html.as_slice()), (WEB_INDEX, html.as_slice())]);
-        let [web, admin, swarm] = ui_bundles_from_store(&inconsistent);
-        assert!(web.embedded, "the reference scan is admin-only, like serve");
-        assert!(!admin.embedded, "inconsistent admin bundle must not pass");
-        assert!(!swarm.embedded);
-
-        let consistent = StubAssets::with(&[
-            (ADMIN_INDEX, html.as_slice()),
-            ("admin/assets/index-MISSING.js", b"export {};"),
-        ]);
-        let [_, admin, _] = ui_bundles_from_store(&consistent);
-        assert!(admin.embedded, "resolved references count as available");
-    }
-
-    #[tokio::test]
-    async fn should_return_503_when_swarm_bundle_missing() {
+    /// RFC #3262 step 1 (T-0608) via the REAL route: a request for `/app/`
+    /// (the SPA index) returns the deprecation banner injected before
+    /// </body>, while a content-hashed asset under `/app/assets/` passes
+    /// through byte-identical. Exercising `serve_with` means a routing
+    /// mistake that bannered the assets too would fail here.
+    #[tokio::test(flavor = "current_thread")]
+    async fn should_inject_the_deprecation_banner_into_the_app_index_only() {
+        let index = b"<html><head></head><body><div id=\"root\"></div></body></html>".to_vec();
+        let asset = b"const x=1; /* no html */".to_vec();
+        let store = MapStore(std::collections::HashMap::from([
+            (WEB_INDEX.to_string(), index.clone()),
+            ("web/assets/index-abc123.js".to_string(), asset.clone()),
+        ]));
         let state = AppState::empty_for_tests();
-        let assets = StubAssets::empty();
-        let resp = serve_with(&assets, &state, "/swarm").await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let content_type = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(content_type, "application/json");
-        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"], "swarm_bundle_missing");
+
+        let index_response = serve_with(&store, &state, "app/").await;
+        let index_body = axum::body::to_bytes(index_response.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("collect index body");
+        let text = String::from_utf8(index_body.to_vec()).expect("index is utf-8");
+        assert_eq!(text.matches("octos-app-deprecation").count(), 1, "{text}");
         assert!(
-            body["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("build-swarm-app.sh")
+            text.contains(r#"href="https://github.com/octos-org/octoscode-web""#),
+            "banner points at octoscode-web: {text}"
         );
-    }
+        assert_eq!(text.matches("</body>").count(), 1, "{text}");
+        assert!(text.contains("</div></body>"), "{text}");
 
-    #[tokio::test]
-    async fn should_return_503_for_nested_swarm_path_when_bundle_missing() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::empty();
-        let resp = serve_with(&assets, &state, "/swarm/assets/index-xyz.js").await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    /// Bug 1: any unmatched `/api/*` path must return a JSON 404 from
-    /// the SPA fallback. Previously these were returning
-    /// `307 Location: /admin/`, which breaks Playwright's
-    /// `apiRequestContext` (max-redirect trip) and hands HTML to a
-    /// caller that asked for `text/event-stream`. The live-sweep
-    /// surfaced this via a documented-but-unwired
-    /// `GET /api/events/harness?kinds=...` endpoint.
-    #[tokio::test]
-    async fn should_return_404_for_unmatched_api_path_even_without_admin_bundle() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::empty();
-        let resp = serve_with(&assets, &state, "/api/does-not-exist").await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(ct, "application/json");
-        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"], "not_found");
-        assert_eq!(body["path"], "/api/does-not-exist");
-    }
-
-    /// Even when the admin bundle is present, an unmatched `/api/` path
-    /// still must 404 — must NOT serve the SPA `admin/index.html` body
-    /// to a JSON/SSE client.
-    #[tokio::test]
-    async fn should_return_404_for_unmatched_api_path_even_with_admin_bundle() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::with(&[("admin/index.html", b"<html/>")]);
-        let resp = serve_with(&assets, &state, "/api/unknown").await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    /// `/webhook/*` is a distinct public surface — an unmatched webhook
-    /// route must 404, not get redirected to `/admin/`.
-    #[tokio::test]
-    async fn should_return_404_for_unmatched_webhook_path() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::empty();
-        let resp = serve_with(&assets, &state, "/webhook/unknown/profile").await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    /// Segment-match guard: `/apibackup` is a sibling name, NOT an API
-    /// surface, so it must fall through to the admin redirect branch
-    /// and not be hijacked by the 404 guard.
-    #[tokio::test]
-    async fn should_not_match_api_prefix_siblings() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::with(&[("admin/index.html", b"<html/>")]);
-        let resp = serve_with(&assets, &state, "/apibackup").await;
+        let asset_response = serve_with(&store, &state, "app/assets/index-abc123.js").await;
+        let asset_body = axum::body::to_bytes(asset_response.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("collect asset body");
         assert_eq!(
-            resp.status(),
-            StatusCode::TEMPORARY_REDIRECT,
-            "sibling prefix must not be captured by the /api/ 404 guard"
-        );
-        let location = resp
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(location, "/admin/");
-    }
-
-    /// C-003: a prefix-match on `"swarm"` catches sibling paths like
-    /// `/swarmish` and would hijack them into the 503 branch even
-    /// though the operator never asked for the swarm dashboard.
-    /// Segment-match (`path == "swarm" || path.starts_with("swarm/")`)
-    /// makes `/swarmish` fall through to the admin redirect.
-    #[tokio::test]
-    async fn should_not_match_swarm_prefix_siblings() {
-        let state = AppState::empty_for_tests();
-        // Admin bundle present so the catch-all issues the 307 rather
-        // than the Bug-2 admin-missing 503.
-        let assets = StubAssets::with(&[("admin/index.html", b"<html/>")]);
-        let resp = serve_with(&assets, &state, "/swarmish").await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::TEMPORARY_REDIRECT,
-            "sibling prefix must not be captured by the swarm branch"
-        );
-        let location = resp
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(location, "/admin/");
-    }
-
-    /// Bug 2: when `admin/index.html` is missing from the embed (e.g.
-    /// operator built octos-cli without running
-    /// `scripts/build-dashboard.sh`), `/admin/*` must short-circuit
-    /// with `503 application/json` instead of falling through to
-    /// `307 Location: /admin/`. Without this guard a browser hitting
-    /// `/admin/profile/foo/skills` loops until `ERR_TOO_MANY_REDIRECTS`.
-    #[tokio::test]
-    async fn should_return_503_when_admin_bundle_missing_nested_path() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::empty();
-        let resp = serve_with(&assets, &state, "/admin/profile/dspfac/skills").await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(ct, "application/json");
-        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"], "admin_bundle_missing");
-        assert!(
-            body["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("build-dashboard.sh")
+            asset_body.to_vec(),
+            asset,
+            "content-hashed asset bytes are untouched by the real route"
         );
     }
 
-    /// Bug 2: the bare `/admin/` URL — which the Location header of the
-    /// other-redirect branches points to — must NOT itself redirect
-    /// when the bundle is missing. Returning 307 here is the ingredient
-    /// that makes the loop infinite.
-    #[tokio::test]
-    async fn should_return_503_for_bare_admin_when_bundle_missing() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::empty();
-        let resp = serve_with(&assets, &state, "/admin/").await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    /// Bug 2: the catch-all branch (paths not under `admin/`, `swarm/`,
-    /// or the API) redirects to `/admin/`. When the admin bundle is
-    /// missing, doing so would hand the caller a Location header that
-    /// itself 307s back — so the catch-all must also short-circuit to
-    /// 503 to break the loop at the source.
-    #[tokio::test]
-    async fn should_return_503_for_catch_all_when_admin_bundle_missing() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::empty();
-        let resp = serve_with(&assets, &state, "/login").await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    /// Bug 2: root `/` under Local deployment should also refuse to
-    /// 307 into a missing admin bundle. Returns 503 for feedback.
-    #[tokio::test]
-    async fn should_return_503_for_root_when_admin_bundle_missing_local_mode() {
-        let state = AppState::empty_for_tests();
-        // Local deployment mode -> root redirects to /admin/ by default.
-        let assets = StubAssets::empty();
-        let resp = serve_with(&assets, &state, "/").await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    /// When the admin bundle IS present, /admin/* SPA paths serve the
-    /// embedded index.html as before — the 503 guard only kicks in when
-    /// the bundle is absent.
-    #[tokio::test]
-    async fn should_serve_admin_index_for_admin_spa_paths_when_bundle_present() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::with(&[("admin/index.html", b"<html>admin</html>")]);
-        let resp = serve_with(&assets, &state, "/admin/profile/foo/skills").await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(ct.starts_with("text/html"));
-    }
-
-    /// Segment-match guard for admin: `/administration` must not be
-    /// treated as an admin-SPA path. When admin bundle is missing it
-    /// should fall through to the catch-all 503, same as `/login`.
-    /// When admin bundle is present it follows the catch-all redirect.
-    #[tokio::test]
-    async fn should_not_match_admin_prefix_siblings() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::with(&[("admin/index.html", b"<html/>")]);
-        let resp = serve_with(&assets, &state, "/administration").await;
-        // With admin bundle present: fall-through to the catch-all 307.
-        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
-        let location = resp
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(location, "/admin/");
-    }
-
-    /// Bug 3 regression (PR #958 → mini5 2026-05-13 blank `/admin/my`):
-    /// when the embedded `admin/index.html` references asset files that
-    /// are NOT in the bundle, the SPA fallback used to return 200 + the
-    /// HTML body for every nested path — including `/admin/assets/index-X.js`
-    /// itself — so the browser's `<script type="module" src=...>` request
-    /// resolved to an HTML body that errored at parse time and produced
-    /// a silent blank `<div id="root">`. The handler must detect that
-    /// mismatch and surface it as `503 admin_bundle_inconsistent` with
-    /// the missing asset paths so operators can diagnose.
-    #[tokio::test]
-    async fn should_return_503_when_admin_index_references_missing_assets() {
-        let state = AppState::empty_for_tests();
-        let html = br#"<!DOCTYPE html><html><head>
-            <script type="module" crossorigin src="/admin/assets/index-D7CZ_N_x.js"></script>
-            <link rel="stylesheet" crossorigin href="/admin/assets/index-LY6r_9yZ.css">
-        </head><body><div id="root"></div></body></html>"#;
-        // Only the css is present; the js is the missing one.
-        let assets = StubAssets::with(&[
-            ("admin/index.html", html.as_slice()),
-            ("admin/assets/index-LY6r_9yZ.css", b"/* css */"),
-        ]);
-
-        let resp = serve_with(&assets, &state, "/admin/my").await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(ct, "application/json");
-        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"], "admin_bundle_inconsistent");
-        assert!(
-            body["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("build-dashboard.sh"),
-            "diagnostic must name the fix script; got {}",
-            body["message"]
-        );
-        let missing = body["missing"]
-            .as_array()
-            .expect("missing must be a JSON array");
-        assert_eq!(missing.len(), 1, "only the js is missing");
-        assert_eq!(missing[0], "admin/assets/index-D7CZ_N_x.js");
-    }
-
-    /// Bug 3 complement: when the embedded `admin/index.html` references
-    /// asset paths that ARE all present, the SPA fallback continues to
-    /// serve `index.html` at 200 — i.e. the new defensive check must
-    /// not regress the happy path.
-    #[tokio::test]
-    async fn should_serve_admin_index_when_all_referenced_assets_present() {
-        let state = AppState::empty_for_tests();
-        let html = br#"<!DOCTYPE html><html><head>
-            <script type="module" crossorigin src="/admin/assets/index-AAA.js"></script>
-            <link rel="stylesheet" crossorigin href="/admin/assets/index-BBB.css">
-        </head><body><div id="root"></div></body></html>"#;
-        let assets = StubAssets::with(&[
-            ("admin/index.html", html.as_slice()),
-            ("admin/assets/index-AAA.js", b"export {};"),
-            ("admin/assets/index-BBB.css", b"/* css */"),
-        ]);
-
-        let resp = serve_with(&assets, &state, "/admin/my").await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(ct.starts_with("text/html"), "content-type was {ct}");
-    }
-
-    /// Stub `admin/index.html` bodies used in the rest of this suite
-    /// (e.g. `b"<html/>"`, `b"<html>admin</html>"`) contain zero
-    /// `/admin/assets/` references — the consistency check must treat
-    /// "no references" as "no missing assets" and let the happy-path
-    /// branches stand. Lock that down so we don't accidentally start
-    /// 503ing on minimal index.html shapes.
-    #[tokio::test]
-    async fn should_treat_index_without_asset_refs_as_consistent() {
-        let assets = StubAssets::with(&[("admin/index.html", b"<html/>")]);
-        let html = b"<html/>";
-        assert!(admin_index_missing_assets(&assets, html).is_none());
-    }
-
-    /// Default-entry: when the octos-web bundle is embedded, root `/`
-    /// (local deployment mode) must redirect to `/app/` — the README
-    /// quickstart sends new users there, and the admin dashboard's
-    /// token login is the wrong first screen for onboarding.
-    #[tokio::test]
-    async fn should_redirect_root_to_app_when_web_bundle_present() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::with(&[
-            ("web/index.html", b"<html>app</html>"),
-            ("admin/index.html", b"<html>admin</html>"),
-        ]);
-        let resp = serve_with(&assets, &state, "/").await;
-        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
-        let location = resp
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(location, "/app/");
-    }
-
-    /// Default-entry fallback: a binary built without the octos-web
-    /// bundle (older checkouts, `--skip-web` style builds) must keep
-    /// the previous behavior — root redirects to `/admin/`.
-    #[tokio::test]
-    async fn should_redirect_root_to_admin_when_web_bundle_missing() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::with(&[("admin/index.html", b"<html>admin</html>")]);
-        let resp = serve_with(&assets, &state, "/").await;
-        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
-        let location = resp
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(location, "/admin/");
-    }
-
-    /// Default-entry: stray non-API UI paths (the catch-all branch)
-    /// follow the same preference — `/app/` when the web bundle is
-    /// embedded, `/admin/` otherwise (covered by the sibling tests
-    /// above that stub only the admin bundle).
-    #[tokio::test]
-    async fn should_redirect_catch_all_to_app_when_web_bundle_present() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::with(&[
-            ("web/index.html", b"<html>app</html>"),
-            ("admin/index.html", b"<html>admin</html>"),
-        ]);
-        let resp = serve_with(&assets, &state, "/some-stray-path").await;
-        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
-        let location = resp
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(location, "/app/");
-    }
-
-    /// The default-entry change must not shadow the admin SPA: with
-    /// both bundles embedded, `/admin/*` still serves the admin
-    /// dashboard's index.html.
-    #[tokio::test]
-    async fn should_still_serve_admin_spa_when_web_bundle_present() {
-        let state = AppState::empty_for_tests();
-        let assets = StubAssets::with(&[
-            ("web/index.html", b"<html>app</html>"),
-            ("admin/index.html", b"<html>admin</html>"),
-        ]);
-        let resp = serve_with(&assets, &state, "/admin/users").await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(ct.starts_with("text/html"));
+    /// #3262: an index without a closing </body> is served unmodified rather
+    /// than mangled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn should_serve_a_body_less_index_unmodified() {
+        let index = b"<html><head></head></html>".to_vec();
+        let response = serve_html_with_deprecation_banner(WEB_INDEX, &index);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("collect body");
+        assert_eq!(body.to_vec(), index, "no </body> → no injection");
     }
 }

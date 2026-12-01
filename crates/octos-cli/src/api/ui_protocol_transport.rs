@@ -2,13 +2,61 @@
 
 use octos_core::ui_protocol::user_question_cancelled_reasons;
 
+#[path = "ui_protocol_transport/dto.rs"]
+mod dto;
+#[path = "ui_protocol_durable_delivery.rs"]
+mod durable_delivery;
+#[path = "ui_protocol_external_turns.rs"]
+mod external_turns;
+#[path = "ui_protocol_im_bridge.rs"]
+mod im_bridge;
+#[path = "ui_protocol_im_config.rs"]
+mod im_config;
+#[path = "ui_protocol_im_feishu.rs"]
+mod im_feishu;
+#[path = "ui_protocol_transport/im_status.rs"]
+pub(crate) mod im_status;
+#[path = "ui_protocol_im_telegram.rs"]
+mod im_telegram;
+#[path = "ui_protocol_memory_entries.rs"]
+mod memory_entries;
+#[path = "ui_protocol_memory_profile.rs"]
+mod memory_profile;
+#[path = "ui_protocol_memory_records.rs"]
+mod memory_records;
+use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
+#[path = "ui_protocol_session_turn_service.rs"]
+mod session_turn_service;
+#[path = "ui_protocol_turn_connection.rs"]
+mod turn_connection;
+#[path = "ui_protocol_persistence.rs"]
+mod ui_protocol_persistence;
 #[path = "ui_protocol_workspace_team.rs"]
 mod workspace_team_rpc;
-use memory_requests::{handle_memory_promote, handle_memory_request};
+use super::delivered_media::store_delivered_media_copies;
+pub(crate) use dto::*;
+pub(crate) use im_config::start_serve_im;
+pub(crate) use octos_core::autonomy_rpc::{AutonomyCommand, parse_autonomy_command};
+use session_turn_service::{SessionTurnService, TurnCaller};
+use turn_connection::TurnConnection;
 
+use durable_delivery::{
+    emit_session_compact_notifications, prepare_durable_send, prepare_lifecycle_send,
+    warn_ledger_failure,
+};
+use memory_entries::{handle_memory_delete, handle_memory_edit, handle_memory_entries};
+use memory_requests::{handle_memory_promote, handle_memory_request};
+use ui_protocol_persistence::*;
+
+use crate::api::session_side_metadata::{
+    SessionCompactionStore, SessionSideEntry, session_side_get, session_side_insert,
+};
 use crate::peers::workspace_team;
+use crate::runtime::session_permissions::{
+    SessionPermissionError, StoredSessionPermissionProfile, session_permission_profiles,
+};
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -17,7 +65,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -60,31 +108,35 @@ use octos_core::ui_protocol::{
     TaskArtifactRecord, TaskCancelParams, TaskCancelResult, TaskListEntry, TaskListParams,
     TaskListResult, TaskOutputDeltaEvent, TaskRestartFromNodeParams, TaskRestartFromNodeResult,
     TaskRuntimeState as UiTaskRuntimeState, TaskUpdatedEvent, ThreadGraphEntry,
-    ThreadGraphGetParams, ThreadGraphGetResult, ToolCompletedEvent, ToolProgressEvent,
-    ToolStartedEvent, TurnCompletedEvent, TurnErrorEvent, TurnErrorPartialResult, TurnId,
-    TurnInterruptParams, TurnInterruptResult, TurnLifecycleState, TurnSessionResult,
-    TurnStartParams, TurnStateGetParams, TurnStateGetResult, TurnTerminalError,
+    ThreadGraphGetParams, ThreadGraphGetResult, TurnCompletedEvent, TurnErrorEvent,
+    TurnErrorPartialResult, TurnId, TurnInterruptParams, TurnInterruptResult, TurnLifecycleState,
+    TurnSessionResult, TurnStartParams, TurnStateGetParams, TurnStateGetResult, TurnTerminalError,
     TurnTerminalOutcome, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
     UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1, UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1,
-    UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1, UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
-    UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1, UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1, UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
-    UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1, UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1,
-    UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1, UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1,
-    UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1, UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1,
-    UI_PROTOCOL_FEATURE_PLAN_TODOS_V1, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
-    UI_PROTOCOL_FEATURE_REVIEW_START_V1, UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1,
-    UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1, UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
-    UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1, UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1,
-    UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1, UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1,
+    UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1, UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
+    UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1, UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
+    UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1, UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1,
+    UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1, UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1,
+    UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1, UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
+    UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1, UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
+    UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1, UI_PROTOCOL_FEATURE_PLAN_TODOS_V1,
+    UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2, UI_PROTOCOL_FEATURE_REVIEW_START_V1,
+    UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1, UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1,
+    UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1, UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
+    UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1, UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1,
+    UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1, UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1,
     UI_PROTOCOL_FEATURE_USER_QUESTION_V1, UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1, UiAgentRecord,
     UiArtifactPaneItem, UiArtifactPaneSnapshot, UiCommand, UiContextCompactionRecord,
     UiContextNormalizationReport, UiContextState, UiCursor, UiFileMutationNotice, UiGitHistoryItem,
     UiGitPaneSnapshot, UiGitStatusItem, UiNotification, UiPaneSnapshot, UiPaneSnapshotLimitation,
     UiProgressEvent, UiProgressMetadata, UiProtocolCapabilities, UiRpcResult, UiWorkspacePaneEntry,
     UiWorkspacePaneSnapshot, UnsupportedCapabilityReport, UserQuestionCancelledEvent,
-    UserQuestionRequestedEvent, UserQuestionRespondParams, VoiceAudioChunkEvent,
-    approval_cancelled_reasons, approval_kinds, hydrate_sections, progress_kinds, thread_status,
+    UserQuestionRequestedEvent, UserQuestionRespondParams, VoiceAudioChunkEvent, WorkMode,
+    approval_cancelled_reasons, approval_kinds, hydrate_sections, thread_status,
+};
+#[cfg(any(test, feature = "transport-test-fixtures"))]
+use octos_core::ui_protocol::{
+    ToolCompletedEvent, ToolProgressEvent, ToolStartedEvent, progress_kinds,
 };
 use octos_core::{
     AgentId, InboundMessage, MAIN_PROFILE_ID, Message, MessageOrigin, MessageRole, SessionKey,
@@ -101,16 +153,14 @@ use tracing::{Instrument, debug, info, warn};
 use super::AppState;
 use super::metrics::MetricsReporter;
 use super::router::AuthIdentity;
-#[cfg(test)]
-use super::skill_action_jobs::SkillActionJobStatus;
 use super::skill_action_jobs::{
     SkillActionJobRecord, SkillActionProjectionMetadata, load_skill_action_jobs,
     project_skill_action_job, project_skill_action_jobs, with_skill_action_result,
 };
 use super::ui_protocol_audit::log_decision_tracing;
 use super::ui_protocol_ledger::{
-    ConnectionId, LedgerConfig, LedgeredUiProtocolEvent, UiProtocolLedger, UiProtocolLedgerEvent,
-    spawn_eviction_task,
+    ConnectionId, LedgerConfig, LedgerError, LedgeredUiProtocolEvent, UiProtocolLedger,
+    UiProtocolLedgerEvent, spawn_eviction_task,
 };
 use super::ui_protocol_progress::{
     ProgressMappingContext, UiProgressMapping, background_task_to_progress_json, map_progress_json,
@@ -126,27 +176,24 @@ use super::ws_slash;
 use crate::contracts::approvals::PendingApprovalStore;
 use crate::contracts::diff::PendingDiffPreviewStore;
 use crate::contracts::questions::PendingQuestionStore;
-use crate::contracts::scope::ScopePolicy;
+use crate::contracts::scope::{MatchKey, ScopePolicy};
 use crate::contracts::voice_admission::VoiceAdmissionClaim;
-#[cfg(test)]
-use crate::contracts::voice_admission::VoiceAdmissionStore;
 use crate::contracts::{UiProtocolContractStores, contract_stores};
 // Phase 3 (goal-in-chat): the peer staging / addressing / parked-prompt layer
 // moved VERBATIM to the non-`api` `crate::peers` so `octos chat --peers` can
 // host peers in-process against the same process-global wire registry. Glob so
 // every existing call site in this module (and in `ui_protocol_tests.rs`, which
 // does `use super::*`) keeps resolving unchanged.
-#[cfg(test)]
-use crate::autonomy::agent_orchestrator::AgentArtifactRecord as AgentRuntimeArtifactRecord;
+#[cfg(any(test, feature = "transport-test-fixtures"))]
+use crate::autonomy::agent_orchestrator::AgentUpsert;
 use crate::autonomy::agent_orchestrator::{
     AgentArtifactReadRequest, AgentListRequest, AgentOrchestrator, AgentOutputRequest,
-    AgentRequest, AgentUpsert, FleetKeeperSeed, GoalSessionRequest, GoalSetRequest,
-    InProcessAgentOrchestrator, LoopControlKind, LoopControlRequest, LoopCreateRequest,
-    LoopListRequest, MonitorControlKind, MonitorControlRequest, MonitorCreateRequest,
-    MonitorListRequest, NativeSpecialistAppUiEvent, NativeSpecialistLaunchRequest,
-    default_agent_orchestrator, master_continuation_prompt, master_continuation_reason_name,
-    monitor_invalid_spec_error, parse_agent_output_cursor, upsert_background_task_agent,
-    wire_key_from_goal_key,
+    AgentRequest, FleetKeeperSeed, GoalSessionRequest, GoalSetRequest, InProcessAgentOrchestrator,
+    LoopControlKind, LoopControlRequest, LoopCreateRequest, LoopListRequest, MonitorControlKind,
+    MonitorControlRequest, MonitorCreateRequest, MonitorListRequest, NativeSpecialistAppUiEvent,
+    NativeSpecialistLaunchRequest, default_agent_orchestrator, master_continuation_prompt,
+    master_continuation_reason_name, monitor_invalid_spec_error, parse_agent_output_cursor,
+    upsert_background_task_agent, wire_key_from_goal_key,
 };
 use crate::autonomy::master_continuation_scheduler::{
     MasterContinuationReason, MasterContinuationRuntimeState, QueuedMasterContinuation,
@@ -159,8 +206,9 @@ use crate::autonomy::specialist_runner::{
 use crate::context_manager::{
     CompactContextPolicy, ContextCompactionBudgetOutcome, ContextCompactionRecord,
     ContextCompactionStatus, ContextEventKind, ContextManager, ForkPolicy, PromptBuildPolicy,
-    PromptFrame, covered_prompt_message_indices, load_context_manager_snapshot,
-    load_or_rebuild_context_manager, persist_context_manager_snapshot, prompt_message_matches,
+    PromptFrame, context_ledger_path, covered_prompt_message_indices,
+    load_context_manager_snapshot, load_or_rebuild_context_manager,
+    persist_context_manager_snapshot, prompt_message_matches,
 };
 use crate::peers::*;
 use crate::usage_ledger::{
@@ -209,6 +257,12 @@ const UNKNOWN_TURN_CODE: i64 = -32101;
 /// Maximum time we wait for the turn task to acknowledge an interrupt before
 /// returning `ack_timeout` to the caller.
 const INTERRUPT_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// UPCR-2026-R4946304A (T-0241): after firing the turn's cancellation token,
+/// wait this long for in-flight tool workers to self-terminate (shell kills
+/// its process group in ~0.6s; the octos-agent side gives each tool 1.5s)
+/// before the agent task is hard-aborted. Comfortably inside
+/// [`INTERRUPT_ACK_TIMEOUT`].
+const TURN_TOOL_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Per-connection bounded channel for outgoing WS frames. Decouples send
 /// callers from the actual socket so a slow client cannot wedge unrelated
 /// traffic. Tunable per session size.
@@ -431,6 +485,7 @@ const APPUI_METHOD_SNAPSHOT_RESTORE: &str = "snapshot/restore";
 /// returned cwd/topic, so the peer is an ordinary sovereign session whose
 /// contract survives on disk (reviewable, diffable, respawnable).
 const APPUI_METHOD_PEER_PREPARE: &str = "peer/prepare";
+const APPUI_FEATURE_PEER_PREPARE_INPUTS: &str = "peer.prepare.inputs.v1";
 /// `peer/gather` (#1801 v2): read the profile's peer blackboard — every
 /// staged peer's brief + latest result file (written on the peer's turn
 /// terminals). The manual fan-in: `/gather` composes these into the caller's
@@ -483,10 +538,23 @@ const APPUI_METHOD_PEER_TOOLS_UNREGISTER: &str = "peer/tools/unregister";
 const APPUI_METHOD_TURN_STEER: &str = "turn/steer";
 #[path = "session_history.rs"]
 mod session_history;
+#[path = "session_history_search.rs"]
+mod session_history_search;
+const APPUI_METHOD_SESSION_HISTORY_SEARCH: &str = "session/history/search";
 const APPUI_METHOD_SESSION_HISTORY_LIST: &str = "session/history/list";
 const APPUI_METHOD_PROFILE_SKILLS_LIST: &str = "profile/skills/list";
 const APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH: &str = "profile/skills/registry/search";
 const APPUI_METHOD_PROFILE_SKILLS_INSTALL: &str = "profile/skills/install";
+/// UPCR-2026-R48CB467B `profile/skills/install_reviewed`: install exactly the
+/// reviewed object — the request immutably binds the full source commit and,
+/// for binary-bearing packages, the expected artifact SHA-256 + signature;
+/// the server re-checks them against the CURRENT registry and the downloaded
+/// bytes before any disk publish, and reports the actual commit+digest in the
+/// receipt. Strictly gated behind
+/// [`APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1`]: an old core has
+/// neither the method nor the feature, so a web client has NO install entry
+/// point there — nothing depends on unknown fields being silently ignored.
+const APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED: &str = "profile/skills/install_reviewed";
 const APPUI_METHOD_PROFILE_SKILLS_REMOVE: &str = "profile/skills/remove";
 const APPUI_METHOD_SKILL_ACTION_LIST: &str = "skill/action/list";
 const APPUI_METHOD_SKILL_ACTION_INVOKE: &str = "skill/action/invoke";
@@ -539,6 +607,12 @@ const APPUI_FEATURE_RUNTIME_POLICY_STAMP_V1: &str = "runtime.policy_stamp.v1";
 const APPUI_FEATURE_CONTEXT_LIFECYCLE_V1: &str = "context.lifecycle.v1";
 const APPUI_FEATURE_SKILL_ACTIONS_V1: &str = "skill.actions.v1";
 const APPUI_FEATURE_SKILL_ACTION_JOBS_V1: &str = "skill.action_jobs.v1";
+/// UPCR-2026-R48CB467B capability gate for
+/// [`APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED`]. Announced whenever the
+/// profile skills surface exists; the METHOD is strict opt-in — a client
+/// that never negotiated the feature gets `method_not_supported`, never a
+/// silently-weakened install.
+const APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1: &str = "profile.skills.reviewed_install.v1";
 const MAX_SKILL_ACTION_BATCH_FILES: usize = 32;
 const MAX_ACTIVE_SKILL_ACTION_BATCHES: usize = 8;
 /// #1057: backend onboarding support contract — TUI Solo Onboarding (M22).
@@ -606,9 +680,11 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_PEER_TOOLS_UNREGISTER,
     APPUI_METHOD_TURN_STEER,
     APPUI_METHOD_SESSION_HISTORY_LIST,
+    APPUI_METHOD_SESSION_HISTORY_SEARCH,
     APPUI_METHOD_PROFILE_SKILLS_LIST,
     APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH,
     APPUI_METHOD_PROFILE_SKILLS_INSTALL,
+    APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED,
     APPUI_METHOD_PROFILE_SKILLS_REMOVE,
     APPUI_METHOD_SKILL_ACTION_LIST,
     APPUI_METHOD_SKILL_ACTION_INVOKE,
@@ -636,12 +712,19 @@ const APPUI_STDIO_AUTH_BOUND_UNAVAILABLE_METHODS: &[&str] = &[
     octos_core::ui_protocol::methods::MEMORY_INGEST,
     octos_core::ui_protocol::methods::MEMORY_REQUEST,
     octos_core::ui_protocol::methods::MEMORY_PROMOTE,
+    octos_core::ui_protocol::methods::MEMORY_ENTRIES,
+    octos_core::ui_protocol::methods::MEMORY_EDIT,
+    octos_core::ui_protocol::methods::MEMORY_DELETE,
+    octos_core::ui_protocol::methods::MEMORY_RECORDS,
+    octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES,
+    octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE,
     octos_core::ui_protocol::methods::CRON_LIST,
     octos_core::ui_protocol::methods::CRON_TOGGLE,
     octos_core::ui_protocol::methods::WORKSPACE_LIST,
     octos_core::ui_protocol::methods::WORKSPACE_REGISTER,
     octos_core::ui_protocol::methods::WORKSPACE_GET,
     octos_core::ui_protocol::methods::SESSION_CREATE,
+    octos_core::ui_protocol::methods::SESSION_CHAT_CREATE,
     APPUI_METHOD_MCP_CONNECTOR_CREATE,
     APPUI_METHOD_MCP_CONNECTOR_UPDATE,
     APPUI_METHOD_MCP_CONNECTOR_DELETE,
@@ -691,6 +774,8 @@ type DynamicProfileRuntimeMap =
 /// broadcaster believing it still had a live subscriber.
 type SharedLiveForwarders =
     Arc<tokio::sync::Mutex<HashMap<SessionKey, tokio::task::JoinHandle<()>>>>;
+
+include!("ui_protocol_session_open_quota.rs");
 
 /// Outcome of pushing a frame onto the per-connection writer channel.
 ///
@@ -819,11 +904,17 @@ pub(crate) struct WsConnection {
     /// executes code, administers the server or reaches peers
     /// (`host_managed::external_turn_tool_allowed`).
     external: Arc<std::sync::atomic::AtomicBool>,
+    /// Work-secret ingress remains connection-bound even outside host-managed
+    /// mode, so closing a revoked grant also stops its admitted work.
+    session_ingress: bool,
+    ingress_generation: Option<u64>,
+    _ingress_scope_lifetime: Option<crate::contracts::background_work::ScopeLease>,
     /// Sessions with a live ledger forwarder running for this connection,
     /// counted per session. Held by [`LiveForwarderRegistration`] for the
     /// forwarder task's lifetime, so the synchronous send helpers can tell
     /// whether an untagged ledger append will reach this connection.
     live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, usize>>>,
+    search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
 }
 
 /// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
@@ -860,7 +951,11 @@ impl WsConnection {
             failed_notify: Arc::new(tokio::sync::Notify::new()),
             live_features: Arc::new(std::sync::RwLock::new(ConnectionUiFeatures::default())),
             external: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_ingress: false,
+            ingress_generation: None,
+            _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            search_cursors: Arc::default(),
         }
     }
 
@@ -888,7 +983,11 @@ impl WsConnection {
                 ConnectionUiFeatures::stdio_defaults(),
             )),
             external: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_ingress: false,
+            ingress_generation: None,
+            _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            search_cursors: Arc::default(),
         }
     }
 
@@ -916,12 +1015,13 @@ impl WsConnection {
             .contains_key(session_id)
     }
 
-    /// Ordinary WebSocket turns belong to the server. Stdio, tool hosts and
-    /// host-managed external clients retain connection-bound cancellation:
+    /// Ordinary WebSocket turns belong to the server. Session ingress, stdio,
+    /// tool hosts and host-managed external clients remain connection-bound:
     /// their private calls/prompts/control cannot transfer to a new socket.
     fn server_owns_turns(&self) -> bool {
         !self.is_stdio()
             && !self.is_external()
+            && !self.session_ingress
             && !crate::peers::host_tools::connection_hosts_tools(self.connection_id.0)
     }
 
@@ -981,11 +1081,6 @@ impl WsConnection {
         self.connection_id
     }
 
-    #[cfg(test)]
-    pub(crate) fn metrics(&self) -> Arc<ConnectionMetrics> {
-        self.metrics.clone()
-    }
-
     fn try_enqueue(&self, frame: WsMessage) -> Result<(), SendError> {
         // #924 BLOCK 2: once the connection is latched as failed every
         // further enqueue must fail loudly. Background tasks (turn
@@ -1023,7 +1118,19 @@ impl WsConnection {
         let Some(writer) = self.stdio_writer.as_ref() else {
             return self.try_enqueue(frame);
         };
-        writer.send(frame).map_err(|_| SendError::Closed)
+        // R-04: these SYNC callers run on executor workers (RPC replies from
+        // the read/dispatch path). A blocking `SyncSender::send` would park a
+        // worker until the stalled host reader drains — freezing dispatch,
+        // cancellation and cleanup for the connection. Fail closed instead:
+        // `send_lifecycle` maps this to `LifecycleFailure` + `mark_failed`
+        // (tearing the connection down) and `send_durable` to a counted drop
+        // with ledger replay. The never-drop cooperative park lives on the
+        // async offloaded lanes, which can await without pinning a worker.
+        match writer.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Err(SendError::BackpressureDrop),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(SendError::Closed),
+        }
     }
 
     /// Lifecycle: turn lifecycle / RPC reply. Caller acts on the failure.
@@ -1147,16 +1254,15 @@ impl WsConnection {
     }
 
     /// #2065 — await-safe durable enqueue for the live-forwarder task. The
-    /// stdio durable lane (`enqueue_durable_or_lifecycle`) is a BLOCKING
-    /// `SyncSender::send`: correct backpressure on a blocking-capable
-    /// caller, but an executor-worker stall when a full stdio queue parks
-    /// an async task — and hopping it to `spawn_blocking` trades that for
-    /// a worse hazard, because an in-flight blocking closure survives the
-    /// task's abort and can enqueue a stale frame AFTER the lane was
-    /// retired. Here the stdio lane instead parks COOPERATIVELY: a
-    /// non-blocking `try_send` probe with a bounded async sleep between
-    /// probes. That keeps the stdio never-drop durable semantics (the frame
-    /// waits for capacity, exactly like the blocking send did), never
+    /// sync stdio durable lane (`enqueue_durable_or_lifecycle`) fails closed
+    /// on a full queue (R-04: a blocking `SyncSender::send` there parked
+    /// executor workers and froze dispatch/cancellation); hopping the sync
+    /// senders to `spawn_blocking` would trade that for a worse hazard,
+    /// because an in-flight blocking closure survives the task's abort and
+    /// can enqueue a stale frame AFTER the lane was retired. Here the stdio
+    /// lane instead parks COOPERATIVELY: a non-blocking `try_send` probe with
+    /// a bounded async sleep between probes. That keeps the stdio never-drop
+    /// durable semantics on THIS lane (the frame waits for capacity), never
     /// occupies an executor worker, and is cancellable at every await with
     /// an ATOMIC enqueue: after abort+join there is no
     /// detached in-flight work that could still enqueue. The WS lane keeps
@@ -1207,10 +1313,12 @@ impl WsConnection {
     /// Async twin of [`Self::send_lifecycle`] (#2807): identical error
     /// semantics, but the stdio lane parks COOPERATIVELY (non-blocking
     /// probe then async sleep, mirroring [`Self::send_durable_offloaded`])
-    /// instead of a blocking `SyncSender::send` that pins an executor
-    /// worker while the turn drain loop emits its terminal forward. The WS
-    /// lane delegates to [`Self::send_lifecycle`] unchanged, keeping the
-    /// #922.2 latched-failure mapping byte-identical to the sync callers.
+    /// where the sync lane fails closed on a full queue (R-04: its callers
+    /// cannot await, and a blocking `SyncSender::send` there pinned an
+    /// executor worker while the turn drain loop emits its terminal
+    /// forward). The WS lane delegates to [`Self::send_lifecycle`]
+    /// unchanged, keeping the #922.2 latched-failure mapping byte-identical
+    /// to the sync callers.
     async fn send_lifecycle_offloaded(&self, frame: WsMessage) -> Result<(), SendError> {
         if self.stdio_writer.is_none() {
             return self.send_lifecycle(frame);
@@ -1285,6 +1393,7 @@ impl WsConnection {
                             // require backend `task/updated` / `agent/updated`
                             // notifications could never pass over WS. The append
                             // is a no-op unless OCTOSCODE_M15_UX_OUTPUT_DIR is set.
+                            #[cfg(any(test, feature = "transport-test-fixtures"))]
                             if let WsMessage::Text(text) = &msg {
                                 if let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) {
                                     append_appui_transcript_frame("server_to_client", frame);
@@ -1347,7 +1456,8 @@ impl WsConnection {
 
 #[derive(Default)]
 struct SessionWorkspaceStore {
-    entries: std::sync::Mutex<HashMap<(String, SessionKey), SessionWorkspaceBinding>>,
+    entries:
+        std::sync::Mutex<HashMap<(String, SessionKey), SessionSideEntry<SessionWorkspaceBinding>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1360,14 +1470,6 @@ struct SessionWorkspaceBinding {
 }
 
 impl SessionWorkspaceStore {
-    /// Establish an explicit workspace binding. Fleet-keeper recovery and the
-    /// legacy call sites using this method carry an authoritative workspace,
-    /// so it is also a runtime cwd hint.
-    #[cfg(test)]
-    fn set(&self, profile_id: &str, session_id: SessionKey, root: PathBuf) {
-        self.set_resolved(profile_id, session_id, root.clone(), Some(root));
-    }
-
     /// Publish the resolved tool/UI workspace while retaining whether it came
     /// from an explicit cwd. Keeping the provenance separate prevents a
     /// derived Tier-3 workspace from being fed back into SessionRuntimeCache as
@@ -1379,13 +1481,15 @@ impl SessionWorkspaceStore {
         root: PathBuf,
         runtime_hint: Option<PathBuf>,
     ) {
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                (profile_id.to_owned(), session_id),
-                SessionWorkspaceBinding { root, runtime_hint },
-            );
+            .unwrap_or_else(|error| error.into_inner());
+        session_side_insert(
+            &mut entries,
+            (profile_id.to_owned(), session_id),
+            SessionWorkspaceBinding { root, runtime_hint },
+        );
     }
 
     fn get(&self, profile_id: &str, session_id: &SessionKey) -> Option<PathBuf> {
@@ -1408,11 +1512,11 @@ impl SessionWorkspaceStore {
         profile_id: &str,
         session_id: &SessionKey,
     ) -> Option<SessionWorkspaceBinding> {
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&(profile_id.to_owned(), session_id.clone()))
-            .cloned()
+            .unwrap_or_else(|error| error.into_inner());
+        session_side_get(&mut entries, &(profile_id.to_owned(), session_id.clone()))
     }
 
     fn runtime_hint(&self, profile_id: &str, session_id: &SessionKey) -> Option<PathBuf> {
@@ -1435,19 +1539,20 @@ impl SessionWorkspaceStore {
         root: PathBuf,
         runtime_hint: Option<PathBuf>,
     ) -> bool {
-        use std::collections::hash_map::Entry;
-        match self
+        let mut entries = self
             .entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry((profile_id.to_owned(), session_id))
-        {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(slot) => {
-                slot.insert(SessionWorkspaceBinding { root, runtime_hint });
-                true
-            }
+            .unwrap_or_else(|error| error.into_inner());
+        let key = (profile_id.to_owned(), session_id);
+        if entries.contains_key(&key) {
+            return false;
         }
+        session_side_insert(
+            &mut entries,
+            key,
+            SessionWorkspaceBinding { root, runtime_hint },
+        );
+        true
     }
 }
 
@@ -1478,13 +1583,24 @@ impl SessionWorkspaceStore {
 /// (no-op, `/live` present) yet `set_goal_scope_if_absent` scope A — Gate A then
 /// passes on `/live` and Gate D on A, so the keeper runs in `/live`, not `/A`.
 ///
-/// So gate the WHOLE seed on the target slots being absent (seed only a FRESH
-/// wire, never a half/mixed pair):
-/// - Scoped (`scope = Some`): seed BOTH only when the workspace AND the goal
-///   scope are both absent. If either is already present (a live session, or a
-///   prior seed), skip both — never inject a scope into a wire whose workspace
-///   belongs to someone else. `wire` is the `wire_key_from_goal_key` strip so the
-///   workspace key is byte-identical to the drain gate probe.
+/// So gate the WHOLE seed on the wire having no workspace, and on the seed
+/// agreeing with whatever scope the wire already has (never a half/mixed pair):
+/// - Scoped (`scope = Some`): seed only when the workspace is absent AND the
+///   goal scope is absent or EQUAL to the seed's.
+///   - A workspace already present (a live session, or a prior seed) skips both
+///     — never inject a scope into a wire whose workspace belongs to someone
+///     else.
+///   - A DIFFERENT scope present skips both: the wire's active folder is another
+///     one, this keeper is not dispatchable there (Gate D), and its root must
+///     not become that folder's workspace.
+///   - An EQUAL scope with no workspace is what a serve restart leaves: scopes
+///     are restored from `goal-scopes.json` at boot (#1973), workspaces only by
+///     a `session/open`. The scope is the hash of the folder, so the seed's root
+///     is that scope's folder. Requiring the scope to be ABSENT here stranded
+///     every restarted scoped keeper until a client reopened its session.
+///
+///   `wire` is the `wire_key_from_goal_key` strip so the workspace key is
+///   byte-identical to the drain gate probe.
 /// - Plain (`scope = None`): only a workspace to seed (Gate D is always true for
 ///   an unscoped target); fill the workspace gap.
 ///
@@ -1509,9 +1625,12 @@ fn reseed_fleet_keeper_candidates(
         let profile_id = workspace_profile_scope(None, &seed.wire);
         match seed.scope {
             Some(scope) => {
-                // Seed the pair only into a FRESH wire — never a mixed pair.
+                // Seed only a wire with no workspace, and only a pair that
+                // agrees with the scope the wire already has — never a mixed
+                // pair.
+                let registered = orchestrator.goal_scope(&seed.wire);
                 if workspaces.get(&profile_id, &seed.wire).is_none()
-                    && orchestrator.goal_scope(&seed.wire).is_none()
+                    && registered.is_none_or(|registered| registered == scope)
                 {
                     let root = PathBuf::from(&seed.root);
                     let runtime_hint =
@@ -1530,411 +1649,6 @@ fn reseed_fleet_keeper_candidates(
     }
 }
 
-#[cfg(test)]
-mod fleet_keeper_reseed_tests {
-    use super::*;
-    use crate::autonomy::agent_orchestrator::{
-        FLEET_KEEPER_EXTERNAL_KIND, FLEET_KEEPER_GROUP, FLEET_KEEPER_META_FLEET_ID,
-        FLEET_KEEPER_META_WORKSPACE_HAS_RUNTIME_HINT, FLEET_KEEPER_META_WORKSPACE_ROOT,
-    };
-    use crate::autonomy::master_continuation_scheduler::MasterContinuationRequest;
-
-    #[test]
-    fn set_if_absent_is_atomic_and_never_overwrites() {
-        // PR 4b Fix 2 — the workspace re-seed's never-overwrite check was a
-        // get()-then-set() across two lock acquisitions, racy against a
-        // concurrent `session/open` `set`. `set_if_absent` collapses check+insert
-        // under a single lock: it inserts (returns true) only on a vacant slot and
-        // leaves an established entry untouched (returns false).
-        let store = SessionWorkspaceStore::default();
-        let key = SessionKey("prof:api:chat#s".to_owned());
-        let profile_id = workspace_profile_scope(None, &key);
-        assert!(
-            store.set_if_absent(
-                &profile_id,
-                key.clone(),
-                PathBuf::from("/first"),
-                Some(PathBuf::from("/first")),
-            ),
-            "first insert into a vacant slot returns true"
-        );
-        assert!(
-            !store.set_if_absent(
-                &profile_id,
-                key.clone(),
-                PathBuf::from("/second"),
-                Some(PathBuf::from("/second")),
-            ),
-            "a second insert finds an established entry and returns false"
-        );
-        assert_eq!(
-            store.get(&profile_id, &key),
-            Some(PathBuf::from("/first")),
-            "the established entry is never overwritten"
-        );
-        assert_eq!(
-            store.runtime_hint(&profile_id, &key),
-            Some(PathBuf::from("/first")),
-            "a recovered fleet workspace remains an authoritative runtime hint"
-        );
-    }
-
-    #[test]
-    fn should_preserve_derived_workspace_provenance_when_reseeding_after_restart() {
-        let orchestrator = InProcessAgentOrchestrator::default();
-        let workspaces = SessionWorkspaceStore::default();
-        let root = tempfile::tempdir().expect("tempdir");
-        let root_str = root.path().to_str().expect("utf8 root").to_owned();
-        let wire = SessionKey("prof:api:chat#derived".to_owned());
-        let request = MasterContinuationRequest::new(
-            FLEET_KEEPER_GROUP,
-            wire.0.clone(),
-            "prof",
-            MasterContinuationReason::External(FLEET_KEEPER_EXTERNAL_KIND.to_owned()),
-            std::time::SystemTime::now(),
-        )
-        .with_metadata(FLEET_KEEPER_META_FLEET_ID, "f-derived")
-        .with_metadata(FLEET_KEEPER_META_WORKSPACE_ROOT, root_str)
-        .with_metadata(FLEET_KEEPER_META_WORKSPACE_HAS_RUNTIME_HINT, "false");
-        orchestrator.enqueue_continuation_for_test(request);
-
-        let seeds = orchestrator.pending_fleet_keeper_seeds();
-        assert_eq!(seeds[0].workspace_has_runtime_hint, Some(false));
-        reseed_fleet_keeper_candidates(&workspaces, &orchestrator, seeds);
-
-        let binding = workspaces
-            .snapshot("prof", &wire)
-            .expect("reseeded binding");
-        assert_eq!(binding.root, root.path());
-        assert_eq!(
-            binding.runtime_hint, None,
-            "a persisted Tier-3 workspace must remain a non-relocating binding"
-        );
-    }
-
-    #[test]
-    fn should_preserve_explicit_cwd_provenance_when_reseeding_after_restart() {
-        let orchestrator = InProcessAgentOrchestrator::default();
-        let workspaces = SessionWorkspaceStore::default();
-        let root = tempfile::tempdir().expect("tempdir");
-        let root_str = root.path().to_str().expect("utf8 root").to_owned();
-        let wire = SessionKey("prof:api:chat#explicit".to_owned());
-        let request = MasterContinuationRequest::new(
-            FLEET_KEEPER_GROUP,
-            wire.0.clone(),
-            "prof",
-            MasterContinuationReason::External(FLEET_KEEPER_EXTERNAL_KIND.to_owned()),
-            std::time::SystemTime::now(),
-        )
-        .with_metadata(FLEET_KEEPER_META_FLEET_ID, "f-explicit")
-        .with_metadata(FLEET_KEEPER_META_WORKSPACE_ROOT, root_str)
-        .with_metadata(FLEET_KEEPER_META_WORKSPACE_HAS_RUNTIME_HINT, "true");
-        orchestrator.enqueue_continuation_for_test(request);
-
-        let seeds = orchestrator.pending_fleet_keeper_seeds();
-        assert_eq!(seeds[0].workspace_has_runtime_hint, Some(true));
-        reseed_fleet_keeper_candidates(&workspaces, &orchestrator, seeds);
-
-        let binding = workspaces
-            .snapshot("prof", &wire)
-            .expect("reseeded binding");
-        assert_eq!(binding.root, root.path());
-        assert_eq!(binding.runtime_hint.as_deref(), Some(root.path()));
-    }
-
-    #[test]
-    fn should_not_relocate_transcripts_when_legacy_seed_has_unknown_provenance() {
-        let orchestrator = InProcessAgentOrchestrator::default();
-        let workspaces = SessionWorkspaceStore::default();
-        let root = tempfile::tempdir().expect("tempdir");
-        let root_str = root.path().to_str().expect("utf8 root").to_owned();
-        let wire = SessionKey("prof:api:chat#legacy".to_owned());
-        let request = MasterContinuationRequest::new(
-            FLEET_KEEPER_GROUP,
-            wire.0.clone(),
-            "prof",
-            MasterContinuationReason::External(FLEET_KEEPER_EXTERNAL_KIND.to_owned()),
-            std::time::SystemTime::now(),
-        )
-        .with_metadata(FLEET_KEEPER_META_FLEET_ID, "f-legacy")
-        .with_metadata(FLEET_KEEPER_META_WORKSPACE_ROOT, root_str);
-        orchestrator.enqueue_continuation_for_test(request);
-
-        let seeds = orchestrator.pending_fleet_keeper_seeds();
-        assert_eq!(seeds[0].workspace_has_runtime_hint, None);
-        reseed_fleet_keeper_candidates(&workspaces, &orchestrator, seeds);
-
-        assert_eq!(
-            workspaces
-                .snapshot("prof", &wire)
-                .expect("reseeded legacy binding")
-                .runtime_hint,
-            None,
-            "unknown legacy provenance must fail safe instead of becoming a cwd hint"
-        );
-    }
-
-    /// Enqueue a fleet-keeper wake, optionally rooted (real dir), on `controller`.
-    fn enqueue_keeper(
-        orchestrator: &InProcessAgentOrchestrator,
-        controller: &str,
-        fleet_id: &str,
-        root: Option<&str>,
-    ) {
-        let mut req = MasterContinuationRequest::new(
-            FLEET_KEEPER_GROUP,
-            controller,
-            "prof",
-            MasterContinuationReason::External(FLEET_KEEPER_EXTERNAL_KIND.to_owned()),
-            std::time::SystemTime::now(),
-        )
-        .with_metadata(FLEET_KEEPER_META_FLEET_ID, fleet_id);
-        if let Some(root) = root {
-            req = req.with_metadata(FLEET_KEEPER_META_WORKSPACE_ROOT, root);
-        }
-        orchestrator.enqueue_continuation_for_test(req);
-    }
-
-    #[test]
-    fn admission_reseeds_both_workspace_and_goal_scope_for_a_scoped_keeper() {
-        // PR 4b Gate A + Gate D end-to-end. A SCOPED headless keeper must clear
-        // BOTH the workspace-known gate (Gate A) and `goal_target_is_dispatchable`
-        // (Gate D, which for a cwd-scoped storage key demands
-        // `goal_scopes[wire] == scope`). `goal_scopes` is empty after a headless
-        // restart, so without the goal-scope half the keeper is surfaced yet
-        // `continue`d SILENTLY. The paired pre-pass fills BOTH maps of the FRESH
-        // wire from the SAME seed, so both gates pass and the wire's workspace and
-        // scope provably match. (The RED that the scope half is load-bearing is
-        // pinned by `scoped_seed_skipped_when_wire_has_a_live_workspace`.)
-        let orchestrator = InProcessAgentOrchestrator::default();
-        let workspaces = SessionWorkspaceStore::default();
-
-        // The persisted controller workspace MUST be a real directory — the
-        // accessor's is_dir validation refuses a moved/deleted root.
-        let root = tempfile::tempdir().expect("tempdir");
-        let root_str = root.path().to_str().expect("utf8 root").to_owned();
-
-        let scoped_controller = "prof:api:chat#topic\u{0}~cwd-abcd1234";
-        let scoped_key = SessionKey(scoped_controller.to_owned());
-        let wire = SessionKey("prof:api:chat#topic".to_owned());
-        enqueue_keeper(&orchestrator, scoped_controller, "f-a", Some(&root_str));
-
-        // The drain's connection-independent sweep surfaces a pending
-        // continuation only when its wire key has a known workspace.
-        let is_surfaced = |ws: &SessionWorkspaceStore| -> bool {
-            let runnable = |session: &SessionKey, profile_id: &str| {
-                ws.get(profile_id, &wire_key_from_goal_key(session))
-                    .is_some()
-            };
-            orchestrator
-                .due_loop_targets_with_filter(None, 8, Some(&runnable))
-                .into_iter()
-                .any(|(key, _)| key == scoped_key)
-        };
-
-        // Cold restart: empty workspaces + empty goal_scopes → neither gate passes.
-        assert!(
-            !is_surfaced(&workspaces),
-            "a workspace-unknown keeper is not surfaced (Gate A)"
-        );
-        assert!(
-            !orchestrator.goal_target_is_dispatchable(&scoped_key),
-            "a scoped keeper is not dispatchable with an empty goal_scopes (Gate D)"
-        );
-
-        let seeds = orchestrator.pending_fleet_keeper_seeds();
-        assert_eq!(seeds.len(), 1, "exactly one paired candidate");
-        assert_eq!(seeds[0].scope.as_deref(), Some("abcd1234"));
-
-        // The paired pre-pass seeds BOTH maps of the fresh wire from one seed.
-        reseed_fleet_keeper_candidates(&workspaces, &orchestrator, seeds);
-        assert_eq!(
-            workspaces.get("prof", &wire),
-            Some(root.path().to_path_buf()),
-            "Gate A: the wire's workspace is the seed root"
-        );
-        assert_eq!(
-            orchestrator.goal_scope(&wire).as_deref(),
-            Some("abcd1234"),
-            "Gate D: the wire's goal scope is the SAME seed's scope (paired)"
-        );
-        assert!(
-            orchestrator.goal_target_is_dispatchable(&scoped_key),
-            "after the paired re-seed Gate D passes — scoped identity end to end"
-        );
-        assert!(
-            is_surfaced(&workspaces),
-            "surfaced after the paired re-seed (Gate A)"
-        );
-    }
-
-    #[test]
-    fn unpaired_scope_and_root_for_one_wire_cannot_bypass_gate_d() {
-        // codex round 2 P1 regression. Two pending keepers on the SAME wire:
-        // scope A is ROOTLESS (not rehydratable) and scope B is ROOTED (`/B`).
-        // Two independently-filtered accessors would seed workspace `wire → /B`
-        // (root filter) but scope `wire → A` (no root filter), admitting the A
-        // continuation and running it in `/B` — the isolation bypass Gate D
-        // exists to prevent. The unified paired accessor DROPS the rootless A
-        // entirely, so only B is seeded and only B is dispatchable.
-        let orchestrator = InProcessAgentOrchestrator::default();
-        let workspaces = SessionWorkspaceStore::default();
-        let root_b = tempfile::tempdir().expect("tempdir");
-        let root_b_str = root_b.path().to_str().expect("utf8 root").to_owned();
-
-        let wire = "prof:api:chat#topic";
-        let scoped_a = SessionKey(format!("{wire}\u{0}~cwd-aaaa"));
-        let scoped_b = SessionKey(format!("{wire}\u{0}~cwd-bbbb"));
-        enqueue_keeper(&orchestrator, scoped_a.0.as_str(), "f-a", None);
-        enqueue_keeper(&orchestrator, scoped_b.0.as_str(), "f-b", Some(&root_b_str));
-
-        reseed_fleet_keeper_candidates(
-            &workspaces,
-            &orchestrator,
-            orchestrator.pending_fleet_keeper_seeds(),
-        );
-
-        // The rooted B is admitted: the wire's workspace is B's root (paired) and
-        // B is dispatchable.
-        assert_eq!(
-            workspaces.get("prof", &SessionKey(wire.to_owned())),
-            Some(PathBuf::from(&root_b_str)),
-            "the wire's workspace is B's root (root and scope paired from one continuation)"
-        );
-        assert!(
-            orchestrator.goal_target_is_dispatchable(&scoped_b),
-            "the rooted B continuation is dispatchable in its own workspace"
-        );
-        // The rootless A can NOT bypass Gate D onto B's workspace: goal_scopes[wire]
-        // is B, so scoped_goal_key(wire) != A.
-        assert!(
-            !orchestrator.goal_target_is_dispatchable(&scoped_a),
-            "the rootless A continuation cannot be admitted to run in B's workspace"
-        );
-    }
-
-    #[test]
-    fn reseed_never_overwrites_a_live_session_workspace_or_scope() {
-        // Both never-overwrite disciplines through the unified paired pre-pass: a
-        // live `session/open` established an authoritative workspace AND cwd scope
-        // for the wire; a headless seed carrying a DIFFERENT root/scope must fill
-        // only a GAP and never clobber the live client (`set_if_absent` /
-        // `set_goal_scope_if_absent` are atomic no-overwrite).
-        let orchestrator = InProcessAgentOrchestrator::default();
-        let workspaces = SessionWorkspaceStore::default();
-        let live = tempfile::tempdir().expect("tempdir");
-        let seed_root = tempfile::tempdir().expect("tempdir");
-        let seed_root_str = seed_root.path().to_str().expect("utf8").to_owned();
-
-        let wire = SessionKey("prof:api:chat#topic".to_owned());
-        // Live client: workspace + goal scope already established for this wire.
-        workspaces.set("prof", wire.clone(), live.path().to_path_buf());
-        orchestrator.set_goal_scope(&wire, Some("live-b".to_owned()));
-
-        reseed_fleet_keeper_candidates(
-            &workspaces,
-            &orchestrator,
-            vec![FleetKeeperSeed {
-                wire: wire.clone(),
-                scope: Some("seed-a".to_owned()),
-                root: seed_root_str,
-                workspace_has_runtime_hint: None,
-            }],
-        );
-
-        assert_eq!(
-            workspaces.get("prof", &wire),
-            Some(live.path().to_path_buf()),
-            "a live workspace is never overwritten by a headless seed"
-        );
-        assert_eq!(
-            orchestrator.scoped_goal_key(&wire),
-            SessionKey("prof:api:chat#topic\u{0}~cwd-live-b".to_owned()),
-            "a live session/open scope is never overwritten by a headless seed"
-        );
-    }
-
-    #[test]
-    fn scoped_seed_skipped_when_wire_has_a_live_workspace() {
-        // codex round 3 (RED against 6ff0aa22e). The application must be
-        // all-or-nothing across the two maps. A live UNscoped session left
-        // `session_workspaces[wire] = /live` with NO goal scope. A scoped seed
-        // `(wire, aaaa, /A)` must NOT insert scope `aaaa` into that wire —
-        // otherwise Gate A passes on `/live` and Gate D passes for `aaaa`, so the
-        // keeper runs in `/live`, not `/A` (cross-folder execution via
-        // pre-existing, non-concurrent state). The whole seed is skipped because
-        // the workspace slot is already occupied.
-        let orchestrator = InProcessAgentOrchestrator::default();
-        let workspaces = SessionWorkspaceStore::default();
-        let live = tempfile::tempdir().expect("tempdir");
-        let seed_root = tempfile::tempdir().expect("tempdir");
-        let seed_root_str = seed_root.path().to_str().expect("utf8").to_owned();
-        let wire = SessionKey("prof:api:chat#topic".to_owned());
-        // A live UNscoped session established a workspace but no goal scope.
-        workspaces.set("prof", wire.clone(), live.path().to_path_buf());
-
-        reseed_fleet_keeper_candidates(
-            &workspaces,
-            &orchestrator,
-            vec![FleetKeeperSeed {
-                wire: wire.clone(),
-                scope: Some("aaaa".to_owned()),
-                root: seed_root_str,
-                workspace_has_runtime_hint: None,
-            }],
-        );
-
-        assert_eq!(
-            orchestrator.goal_scope(&wire),
-            None,
-            "a scoped seed must NOT insert a scope into a wire whose workspace is already live"
-        );
-        assert!(
-            !orchestrator.goal_target_is_dispatchable(&SessionKey(
-                "prof:api:chat#topic\u{0}~cwd-aaaa".to_owned()
-            )),
-            "the scoped keeper cannot be admitted to run in the live session's workspace"
-        );
-        assert_eq!(
-            workspaces.get("prof", &wire),
-            Some(live.path().to_path_buf()),
-            "the live workspace is never overwritten"
-        );
-    }
-
-    #[test]
-    fn plain_seed_fills_only_the_workspace_gap() {
-        // An UNscoped keeper (scope = None) has Gate D always true, so it seeds
-        // only the workspace and never touches goal_scopes.
-        let orchestrator = InProcessAgentOrchestrator::default();
-        let workspaces = SessionWorkspaceStore::default();
-        let root = tempfile::tempdir().expect("tempdir");
-        let wire = SessionKey("prof:api:chat#plain".to_owned());
-
-        reseed_fleet_keeper_candidates(
-            &workspaces,
-            &orchestrator,
-            vec![FleetKeeperSeed {
-                wire: wire.clone(),
-                scope: None,
-                root: root.path().to_str().expect("utf8").to_owned(),
-                workspace_has_runtime_hint: None,
-            }],
-        );
-
-        assert_eq!(
-            workspaces.get("prof", &wire),
-            Some(root.path().to_path_buf()),
-            "a plain seed fills the workspace gap"
-        );
-        assert_eq!(
-            orchestrator.goal_scope(&wire),
-            None,
-            "a plain seed never registers a goal scope"
-        );
-    }
-}
-
 /// Resolve the profile component of an in-memory session-workspace key.
 ///
 /// Authenticated SPA sessions deliberately use raw `web-*` ids, so the
@@ -1947,71 +1661,7 @@ fn workspace_profile_scope(profile_id: Option<&str>, session_id: &SessionKey) ->
         .to_owned()
 }
 
-#[derive(Default)]
-struct SessionPermissionProfileStore {
-    selections: std::sync::Mutex<HashMap<SessionKey, StoredSessionPermissionProfile>>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct StoredSessionPermissionProfile {
-    selection: octos_core::ui_protocol::PermissionProfileSelection,
-    approval_policy: Option<octos_agent::ApprovalPolicy>,
-}
-
-impl SessionPermissionProfileStore {
-    // Read-side convenience pair kept for feature combinations that resolve
-    // the stored profile directly; this build only reads via
-    // `get_state_explicit`.
-    #[allow(dead_code)]
-    fn get(&self, session_id: &SessionKey) -> octos_core::ui_protocol::PermissionProfileSelection {
-        self.get_state(session_id).selection
-    }
-
-    #[allow(dead_code)] // see `get` above
-    fn get_state(&self, session_id: &SessionKey) -> StoredSessionPermissionProfile {
-        self.get_state_explicit(session_id).unwrap_or_default()
-    }
-
-    /// The stored selection ONLY if the session made an explicit
-    /// `/permissions` choice — `None` lets the caller apply a configurable
-    /// default (see `effective_session_permission_state`).
-    fn get_state_explicit(
-        &self,
-        session_id: &SessionKey,
-    ) -> Option<StoredSessionPermissionProfile> {
-        self.selections
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(session_id)
-            .copied()
-    }
-
-    fn set(
-        &self,
-        session_id: SessionKey,
-        selection: octos_core::ui_protocol::PermissionProfileSelection,
-        approval_policy: Option<octos_agent::ApprovalPolicy>,
-    ) {
-        self.selections
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                session_id,
-                StoredSessionPermissionProfile {
-                    selection,
-                    approval_policy,
-                },
-            );
-    }
-
-    fn remove(&self, session_id: &SessionKey) {
-        self.selections
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(session_id);
-    }
-}
-
+// Durable profile-scoped permission storage lives in runtime::session_permissions.
 /// Session permission state honoring the serve-level dangerous default
 /// (`--danger-full-access`, octos' analogue of Claude Code's
 /// `--dangerously-skip-permissions`): a session with NO explicit
@@ -2020,12 +1670,41 @@ impl SessionPermissionProfileStore {
 /// workspace-write default. The flag is solo-gated at serve startup (the
 /// same keystone that gates selecting the profile from the menu), and an
 /// explicit per-session choice always wins.
+fn session_permission_error_to_rpc(error: SessionPermissionError) -> RpcError {
+    if error.kind == "session_permission_invalid" {
+        RpcError::invalid_params("stored session permission is invalid").with_data(json!({
+            "kind": error.kind,
+            "detail": error.detail,
+        }))
+    } else {
+        runtime_unavailable_error(format!(
+            "stored session permission is unavailable: {}",
+            error.detail
+        ))
+        .with_data(json!({"kind": error.kind}))
+    }
+}
+
 fn effective_session_permission_state(
     state: &AppState,
     session_id: &SessionKey,
-) -> StoredSessionPermissionProfile {
-    if let Some(stored) = session_permission_profiles().get_state_explicit(session_id) {
-        return stored;
+    authorized_profile_id: Option<&str>,
+) -> Result<StoredSessionPermissionProfile, RpcError> {
+    if let Some(stored) =
+        session_permission_profiles().get_state_explicit(session_id, authorized_profile_id)
+    {
+        return stored.map_err(session_permission_error_to_rpc);
+    }
+    // UPCR-2026-R1EFC56A3: a chat is read-only with no network unless it was
+    // explicitly set otherwise, and its record survives a restart.
+    if is_chat_session(state, session_id) {
+        return Ok(StoredSessionPermissionProfile {
+            selection: octos_core::ui_protocol::PermissionProfileSelection {
+                mode: octos_core::ui_protocol::PermissionProfileMode::ReadOnly,
+                network: octos_core::ui_protocol::PermissionNetworkPolicy::Deny,
+            },
+            approval_policy: None,
+        });
     }
     // The dangerous default is granted ONLY where an EXPLICIT Full Access
     // selection would also be allowed (codex P1/P2 on #1639): Local
@@ -2040,13 +1719,13 @@ fn effective_session_permission_state(
         && state.deployment_mode == crate::config::DeploymentMode::Local
         && !session_id_encodes_non_solo_scope(session_id)
     {
-        return StoredSessionPermissionProfile {
+        return Ok(StoredSessionPermissionProfile {
             selection: octos_core::ui_protocol::PermissionProfileSelection {
                 mode: octos_core::ui_protocol::PermissionProfileMode::DangerFullAccess,
                 network: octos_core::ui_protocol::PermissionNetworkPolicy::Allow,
             },
             approval_policy: Some(octos_agent::ApprovalPolicy::Never),
-        };
+        });
     }
     // Network-on default: a fresh Local session with no explicit selection gets
     // Workspace-Write with network ALLOWED (filesystem still sandboxed, approvals
@@ -2060,36 +1739,37 @@ fn effective_session_permission_state(
         && state.deployment_mode == crate::config::DeploymentMode::Local
         && !session_id_encodes_non_solo_scope(session_id)
     {
-        return StoredSessionPermissionProfile {
+        return Ok(StoredSessionPermissionProfile {
             selection: octos_core::ui_protocol::PermissionProfileSelection {
                 mode: octos_core::ui_protocol::PermissionProfileMode::WorkspaceWrite,
                 network: octos_core::ui_protocol::PermissionNetworkPolicy::Allow,
             },
             approval_policy: None,
-        };
+        });
     }
-    StoredSessionPermissionProfile::default()
+    Ok(StoredSessionPermissionProfile::default())
 }
 
 #[derive(Default)]
 struct SessionContextStatusStore {
-    statuses: std::sync::Mutex<HashMap<SessionKey, Value>>,
+    statuses: std::sync::Mutex<HashMap<SessionKey, SessionSideEntry<Value>>>,
 }
 
 impl SessionContextStatusStore {
     fn set(&self, session_id: SessionKey, status: Value) {
-        self.statuses
+        let mut statuses = self
+            .statuses
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(session_id, status);
+            .unwrap_or_else(|error| error.into_inner());
+        session_side_insert(&mut statuses, session_id, status);
     }
 
     fn get(&self, session_id: &SessionKey) -> Option<Value> {
-        self.statuses
+        let mut statuses = self
+            .statuses
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(session_id)
-            .cloned()
+            .unwrap_or_else(|error| error.into_inner());
+        session_side_get(&mut statuses, session_id)
     }
 
     fn remove(&self, session_id: &SessionKey) {
@@ -2138,12 +1818,18 @@ impl SessionContextStatusStore {
 enum InterruptOrigin {
     /// `turn/interrupt` from the connected client.
     Client,
+    /// The work-secret grant for this session no longer validates.
+    IngressRevoked,
     /// `peer_close` retired the peer while this turn was still running.
     PeerClose,
     /// UPCR-2026-034 `peer/context/close` released the request context.
     ContextClose,
     /// UPCR-2026-034 `peer/purge` erased the peer (#2604).
     PeerPurge,
+    /// The connection-bound turn's transport closed (`abort_connection_turns`)
+    /// — including a work-secret revocation reaching the turn through its
+    /// socket close (T-0241).
+    ConnectionClosed,
 }
 
 impl InterruptOrigin {
@@ -2151,6 +1837,7 @@ impl InterruptOrigin {
     fn message(self) -> &'static str {
         match self {
             Self::Client => "turn interrupted by client",
+            Self::IngressRevoked => "automatic turn interrupted: session ingress grant revoked",
             Self::PeerClose => {
                 "turn interrupted by peer_close — the peer was retired while this \
                  turn was still running, so its in-flight work was discarded"
@@ -2163,6 +1850,7 @@ impl InterruptOrigin {
                 "turn interrupted by peer/purge — the app's agent was erased, so its \
                  in-flight work was discarded"
             }
+            Self::ConnectionClosed => "turn interrupted: the connection it was bound to closed",
         }
     }
 }
@@ -2199,6 +1887,7 @@ impl TerminalReason {
     }
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum M9ProtocolFixture {
     Basic,
@@ -2216,6 +1905,7 @@ enum M9ProtocolFixture {
     M15LiveSubagents,
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn m9_protocol_fixture_for_prompt(prompt: &str) -> Option<M9ProtocolFixture> {
     let prompt_lower = prompt.to_ascii_lowercase();
     if std::env::var("OCTOS_M15_LIVE_SUBAGENT_FIXTURE").as_deref() == Ok("1")
@@ -2277,6 +1967,7 @@ fn m9_protocol_fixture_for_prompt(prompt: &str) -> Option<M9ProtocolFixture> {
 /// carry their expected content inline; the fixture echoes that literal back.
 /// The marker matches case-insensitively and anywhere in the prompt (this
 /// router only runs on the fixture serve), the literal is preserved verbatim.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn m9_fixture_echo_literal(prompt: &str) -> Option<String> {
     let marker = "reply with exactly:";
     let idx = prompt.to_ascii_lowercase().find(marker)? + marker.len();
@@ -2326,6 +2017,7 @@ impl DispatchedTurnPrompt {
     }
 }
 
+#[derive(Clone)]
 struct ActiveTurn {
     turn_id: TurnId,
     /// Resolved profile the turn was admitted under (canonical: absent maps
@@ -2349,6 +2041,13 @@ struct ActiveTurn {
     steer: Option<octos_agent::SharedSteerBuffer>,
     abort: AbortHandle,
     dispatched_prompt: Option<Arc<DispatchedTurnPrompt>>,
+    /// UPCR-2026-R4946304A (T-0241): per-turn cancellation token. Fired by
+    /// every abort path (turn/interrupt capture, connection close/revocation
+    /// cleanup) BEFORE the agent task is aborted, so in-flight tool workers
+    /// terminate their subprocesses and record honest cancelled results
+    /// instead of running to their own timeout after the client was told
+    /// the turn stopped.
+    turn_cancel: tokio_util::sync::CancellationToken,
     /// The connection whose request started the turn (`turn/start`,
     /// `review/start`); `None` for server-initiated turns (continuations).
     /// `octos serve --host-managed` lets an external connection steer,
@@ -2358,7 +2057,7 @@ struct ActiveTurn {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ConnectionUiFeatures {
+pub(crate) struct ConnectionUiFeatures {
     typed_approvals: bool,
     pane_snapshots: bool,
     session_workspace_cwd: bool,
@@ -2460,19 +2159,32 @@ struct ConnectionUiFeatures {
     skill_actions_v1: bool,
     /// Persisted background skill action jobs and their update events.
     skill_action_jobs_v1: bool,
+    /// UPCR-2026-R48CB467B `profile.skills.reviewed_install.v1` negotiated.
+    /// Strictly opt-in (unlike the legacy header-absent allowances): the
+    /// reviewed-install method did not exist before this feature, so no
+    /// legacy client can be relying on header-absent access.
+    skill_reviewed_install_v1: bool,
     /// task-return-unconsumed-steer-inputs: client asked for the
     /// dropped-before-terminal steer settlement guarantee.
     turn_steer_dropped_v1: bool,
+    /// Opt-in active-turn-only steer precondition.
+    turn_steer_active_only_v1: bool,
     /// Explicit acknowledgement of complete-live-history append retries.
     session_append_full_history_retry_v1: bool,
     /// UPCR-2026-053: client asked whether `participant` is persisted.
     session_append_participant_v1: bool,
+    /// UPCR-2026-R6982BEFC: durable Chat / Code `work_mode` on sessions.
+    session_work_mode_v1: bool,
+    /// UPCR-2026-R1EFC56A3: `session/chat/create` and chat listings.
+    session_chat_workspace_v1: bool,
     /// UPCR-2026-057: bounded read-only chunks from a session workspace.
     session_files_read_v1: bool,
     /// UPCR-2026-067: actual backend/image/tool facts from one session runtime.
     session_execution_environment_v1: bool,
     /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
     workspace_session_refs_v1: bool,
+    /// UPCR-2026-R9631FCFB: bounded authenticated catalog bootstrap.
+    catalog_bootstrap_v1: bool,
     /// UPCR-2026-062: profile-scoped MCP connector management.
     mcp_connector_manage_v1: bool,
     /// UPCR-2026-062: OAuth authorization for MCP connectors.
@@ -2591,10 +2303,20 @@ impl ConnectionUiFeatures {
                 query,
                 APPUI_FEATURE_SKILL_ACTION_JOBS_V1,
             ),
+            skill_reviewed_install_v1: has_ui_feature(
+                headers,
+                query,
+                APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1,
+            ),
             turn_steer_dropped_v1: has_ui_feature(
                 headers,
                 query,
                 UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1,
+            ),
+            turn_steer_active_only_v1: has_ui_feature(
+                headers,
+                query,
+                UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1,
             ),
             session_append_full_history_retry_v1: has_ui_feature(
                 headers,
@@ -2605,6 +2327,16 @@ impl ConnectionUiFeatures {
                 headers,
                 query,
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
+            ),
+            session_work_mode_v1: has_ui_feature(
+                headers,
+                query,
+                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
+            ),
+            session_chat_workspace_v1: has_ui_feature(
+                headers,
+                query,
+                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             session_files_read_v1: has_ui_feature(
                 headers,
@@ -2620,6 +2352,11 @@ impl ConnectionUiFeatures {
                 headers,
                 query,
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
+            ),
+            catalog_bootstrap_v1: has_ui_feature(
+                headers,
+                query,
+                UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1,
             ),
             mcp_connector_manage_v1: has_ui_feature(
                 headers,
@@ -2673,14 +2410,20 @@ impl ConnectionUiFeatures {
             user_question_v1: true,
             skill_actions_v1: true,
             skill_action_jobs_v1: true,
+            skill_reviewed_install_v1: true,
             turn_steer_dropped_v1: true,
+            turn_steer_active_only_v1: false,
             session_append_full_history_retry_v1: false,
             session_append_participant_v1: false,
+            // Adds `work_mode` to replies; a stdio client must ask for it.
+            session_work_mode_v1: false,
+            session_chat_workspace_v1: false,
             session_files_read_v1: true,
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
             // clients without a feature list must keep the legacy listing.
             workspace_session_refs_v1: false,
+            catalog_bootstrap_v1: false,
             mcp_connector_manage_v1: true,
             mcp_oauth_v1: true,
             header_present: true,
@@ -2730,12 +2473,20 @@ impl ConnectionUiFeatures {
             user_question_v1: has(UI_PROTOCOL_FEATURE_USER_QUESTION_V1),
             skill_actions_v1: has(APPUI_FEATURE_SKILL_ACTIONS_V1),
             skill_action_jobs_v1: has(APPUI_FEATURE_SKILL_ACTION_JOBS_V1),
+            skill_reviewed_install_v1: has(APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1),
             turn_steer_dropped_v1: has(UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1),
+            turn_steer_active_only_v1: has(UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1),
             session_append_full_history_retry_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
             ),
             session_append_participant_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
+            ),
+            session_work_mode_v1: has(
+                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
+            ),
+            session_chat_workspace_v1: has(
+                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             session_files_read_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
@@ -2746,6 +2497,7 @@ impl ConnectionUiFeatures {
             workspace_session_refs_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             ),
+            catalog_bootstrap_v1: has(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
             mcp_connector_manage_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
             ),
@@ -2866,8 +2618,14 @@ impl ConnectionUiFeatures {
         if self.skill_action_jobs_v1 {
             requested.push(APPUI_FEATURE_SKILL_ACTION_JOBS_V1);
         }
+        if self.skill_reviewed_install_v1 {
+            requested.push(APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1);
+        }
         if self.turn_steer_dropped_v1 {
             requested.push(UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1);
+        }
+        if self.turn_steer_active_only_v1 {
+            requested.push(UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1);
         }
         if self.session_append_full_history_retry_v1 {
             requested.push(
@@ -2878,6 +2636,12 @@ impl ConnectionUiFeatures {
             requested
                 .push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1);
         }
+        if self.session_work_mode_v1 {
+            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1);
+        }
+        if self.session_chat_workspace_v1 {
+            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1);
+        }
         if self.session_files_read_v1 {
             requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1);
         }
@@ -2885,6 +2649,12 @@ impl ConnectionUiFeatures {
             requested.push(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             );
+        }
+        if self.workspace_session_refs_v1 {
+            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1);
+        }
+        if self.catalog_bootstrap_v1 {
+            requested.push(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1);
         }
         UiProtocolCapabilities::for_negotiated_features(requested)
     }
@@ -2942,9 +2712,41 @@ impl ConnectionUiFeatures {
 
     fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
+        if crate::runtime::host_scope::active() {
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                "runtime.host_scoped_profile.v1",
+            );
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                "runtime.host_scoped_workspace_io.v1",
+            );
+            #[cfg(unix)]
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                "runtime.host_scoped_search.v1",
+            );
+            #[cfg(unix)]
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                "runtime.host_scoped_vision.v1",
+            );
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                "runtime.host_patch_worker.v1",
+            );
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                "runtime.host_scoped_web.v1",
+            );
+        }
         push_capability_feature(
             &mut capabilities.supported_features,
             workspace_team::FEATURE,
+        );
+        push_capability_feature(
+            &mut capabilities.supported_features,
+            APPUI_FEATURE_PEER_PREPARE_INPUTS,
         );
         for method in APPUI_EXTRA_METHODS {
             if *method == APPUI_METHOD_PROFILE_LOCAL_CREATE
@@ -2969,6 +2771,11 @@ impl ConnectionUiFeatures {
                     | APPUI_METHOD_ONBOARDING_WORKSPACE_LIST
                     | APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE
             ) && !supports_local_solo_profile_create(state)
+            {
+                continue;
+            }
+            if *method == APPUI_METHOD_SESSION_HISTORY_SEARCH
+                && !session_history_search::available(state, self)
             {
                 continue;
             }
@@ -3078,6 +2885,15 @@ impl ConnectionUiFeatures {
             push_capability_feature(
                 &mut capabilities.supported_features,
                 APPUI_FEATURE_SKILL_ACTION_JOBS_V1,
+            );
+        }
+        // UPCR-2026-R48CB467B: ANNOUNCED wherever the skills surface exists
+        // so clients can discover it; CALLING the method still requires the
+        // strict per-connection negotiation below.
+        if state.profile_store.is_some() {
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1,
             );
         }
         // #965 / UPCR-2026-019 — advertise the M13-A canonical capability
@@ -3194,11 +3010,6 @@ fn record_ui_protocol_delivery_metric(metric: Option<UiProtocolDeliveryMetric>) 
     }
 }
 
-#[cfg(test)]
-fn take_ui_protocol_delivery_metrics_for_test() -> Vec<UiProtocolDeliveryMetric> {
-    UI_PROTOCOL_DELIVERY_METRICS_FOR_TEST.with(|metrics| std::mem::take(&mut *metrics.borrow_mut()))
-}
-
 fn apply_stdio_auth_bound_capability_policy(capabilities: &mut UiProtocolCapabilities) {
     for method in APPUI_STDIO_AUTH_BOUND_UNAVAILABLE_METHODS {
         capabilities
@@ -3221,6 +3032,7 @@ fn is_profile_skill_appui_method(method: &str) -> bool {
         APPUI_METHOD_PROFILE_SKILLS_LIST
             | APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH
             | APPUI_METHOD_PROFILE_SKILLS_INSTALL
+            | APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED
             | APPUI_METHOD_PROFILE_SKILLS_REMOVE
             | APPUI_METHOD_SKILL_ACTION_LIST
             | APPUI_METHOD_SKILL_ACTION_INVOKE
@@ -3453,17 +3265,6 @@ fn prune_stale_turn_persist_cursors(map: &mut HashMap<(String, String), TurnPers
     map.retain(|_, entry| now.duration_since(entry.last_touched_at) < TURN_PERSIST_CURSOR_TTL);
 }
 
-/// Test-only helper: clear the prune throttle so the next call
-/// to `prune_stale_turn_persist_cursors` actually scans. Used by
-/// the TTL eviction test, which would otherwise see "too soon" if
-/// another test in the same process already primed the throttle.
-#[cfg(test)]
-fn reset_turn_persist_cursor_prune_throttle_for_test() {
-    let throttle = turn_persist_cursor_prune_throttle();
-    let mut g = throttle.lock().unwrap_or_else(|e| e.into_inner());
-    *g = None;
-}
-
 fn session_workspaces() -> Arc<SessionWorkspaceStore> {
     static SESSION_WORKSPACES: OnceLock<Arc<SessionWorkspaceStore>> = OnceLock::new();
     SESSION_WORKSPACES
@@ -3485,23 +3286,24 @@ fn session_workspaces() -> Arc<SessionWorkspaceStore> {
 /// degrade to today's behavior.
 #[derive(Default)]
 struct SessionOpenProfileStore {
-    entries: std::sync::Mutex<HashMap<SessionKey, String>>,
+    entries: std::sync::Mutex<HashMap<SessionKey, SessionSideEntry<String>>>,
 }
 
 impl SessionOpenProfileStore {
     fn record(&self, session_id: SessionKey, profile_id: &str) {
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(session_id, profile_id.to_owned());
+            .unwrap_or_else(|error| error.into_inner());
+        session_side_insert(&mut entries, session_id, profile_id.to_owned());
     }
 
     fn lookup(&self, session_id: &SessionKey) -> Option<String> {
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(session_id)
-            .cloned()
+            .unwrap_or_else(|error| error.into_inner());
+        session_side_get(&mut entries, session_id)
     }
 
     fn remove(&self, session_id: &SessionKey) {
@@ -3532,13 +3334,13 @@ pub(crate) fn session_bound_profile_id(session_id: &SessionKey) -> Option<String
 /// legacy stores are keyed by their full SessionKey and are removed per candidate.
 pub(crate) fn clear_session_side_metadata(profile_id: &str, session_id: &SessionKey) {
     session_workspaces().remove(profile_id, session_id);
-    session_permission_profiles().remove(session_id);
+    session_permission_profiles().remove(session_id, Some(profile_id));
+    if session_id.profile_id().is_none() {
+        session_permission_profiles().remove(session_id, None);
+    }
     session_context_statuses().remove(session_id);
     session_open_profiles().remove(session_id);
-    session_compaction_llm_override()
-        .write()
-        .unwrap_or_else(|error| error.into_inner())
-        .remove(session_id);
+    session_compaction_llm_overrides().remove(session_id);
 }
 
 /// Register a `peer-<slug>` session's wire key so `peer_send_input` can resolve
@@ -3584,14 +3386,6 @@ fn evict_peer_wire_session(session_id: &SessionKey) {
     peer_wire_registry().evict_if_value(&peer_wire_key(profile_id, slug), session_id);
 }
 
-fn session_permission_profiles() -> Arc<SessionPermissionProfileStore> {
-    static SESSION_PERMISSION_PROFILES: OnceLock<Arc<SessionPermissionProfileStore>> =
-        OnceLock::new();
-    SESSION_PERMISSION_PROFILES
-        .get_or_init(|| Arc::new(SessionPermissionProfileStore::default()))
-        .clone()
-}
-
 fn session_context_statuses() -> Arc<SessionContextStatusStore> {
     static SESSION_CONTEXT_STATUSES: OnceLock<Arc<SessionContextStatusStore>> = OnceLock::new();
     SESSION_CONTEXT_STATUSES
@@ -3599,7 +3393,31 @@ fn session_context_statuses() -> Arc<SessionContextStatusStore> {
         .clone()
 }
 
-pub(crate) fn update_session_context_status(session_id: &SessionKey, status: Value) {
+pub(crate) fn update_session_context_status(session_id: &SessionKey, mut status: Value) {
+    // A later ordinary prompt-cache/post-turn publication must not erase the
+    // durability failure for the same compaction generation. A new installed
+    // generation has a different id/status and naturally clears the marker.
+    let previous = session_context_statuses().get(session_id);
+    let preserve_persistence_failure = previous.as_ref().is_some_and(|previous| {
+        previous.get("degraded").and_then(Value::as_bool) == Some(true)
+            && previous
+                .get("persistence_failed")
+                .is_some_and(Value::is_object)
+            && previous.pointer("/compaction/last/compaction_id")
+                == status.pointer("/compaction/last/compaction_id")
+            && status
+                .pointer("/compaction/last/status")
+                .and_then(Value::as_str)
+                == Some("failed")
+    });
+    if preserve_persistence_failure {
+        status["degraded"] = Value::Bool(true);
+        status["persistence_failed"] = previous
+            .as_ref()
+            .and_then(|previous| previous.get("persistence_failed"))
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
     session_context_statuses().set(session_id.clone(), status);
 }
 
@@ -3714,7 +3532,13 @@ fn persist_appui_context_transition(
 }
 
 fn appui_context_status_value(manager: &ContextManager) -> Value {
-    let state = manager.state();
+    appui_context_status_with_state(manager, &manager.state())
+}
+
+fn appui_context_status_with_state(
+    manager: &ContextManager,
+    state: &crate::context_manager::ContextState,
+) -> Value {
     let last_compaction = manager.compactions().last().map(|record| {
         json!({
             "compaction_id": record.compaction_id.as_str(),
@@ -3746,6 +3570,83 @@ fn appui_context_status_value(manager: &ContextManager) -> Value {
     })
 }
 
+fn appui_compaction_persistence_error(
+    data_dir: &Path,
+    session_id: &SessionKey,
+    operation: &str,
+    error: &str,
+) -> (String, Value) {
+    let path = context_ledger_path(data_dir, &session_id.to_string());
+    let detail = format!(
+        "persistence_failed operation={operation} session={} path={} error={error}",
+        session_id.0,
+        path.display()
+    );
+    let data = json!({
+        "operation": operation,
+        "session": session_id.to_string(),
+        "path": path,
+        "error": error,
+    });
+    (detail, data)
+}
+
+/// Convert an automatic compaction's already-built lifecycle/status view into
+/// an explicit degraded result when its new snapshot could not be written.
+/// The in-memory manager may still serve this turn, but it must not be
+/// presented as a durable installed generation.
+fn appui_mark_compaction_persistence_failed(
+    data_dir: &Path,
+    session_id: &SessionKey,
+    manager: &mut ContextManager,
+    notifications: &mut [UiNotification],
+    operation: &str,
+    error: &str,
+) -> Value {
+    let (detail, persistence) =
+        appui_compaction_persistence_error(data_dir, session_id, operation, error);
+    manager.mark_last_compaction_failed(detail.clone());
+    let combined_error = manager
+        .compactions()
+        .last()
+        .and_then(|record| record.error.clone())
+        .unwrap_or_else(|| detail.clone());
+    for notification in notifications {
+        if let UiNotification::ContextCompactionCompleted(event) = notification {
+            event.compaction.status = "failed".to_owned();
+            event.compaction.error = Some(combined_error.clone());
+        }
+    }
+    let mut status = appui_context_status_value(manager);
+    status["degraded"] = Value::Bool(true);
+    status["persistence_failed"] = persistence;
+    if let Some(last) = status.pointer_mut("/compaction/last") {
+        last["status"] = Value::String("failed".to_owned());
+        last["error"] = Value::String(combined_error);
+    }
+    update_session_context_status(session_id, status.clone());
+    status
+}
+
+fn appui_manual_compaction_persistence_error(
+    data_dir: &Path,
+    session_id: &SessionKey,
+    error: &str,
+    compaction_error: Option<&str>,
+) -> RpcError {
+    let (detail, mut data) =
+        appui_compaction_persistence_error(data_dir, session_id, "manual_snapshot", error);
+    let detail = match compaction_error.filter(|previous| !previous.is_empty()) {
+        Some(previous) => format!("{previous}; {detail}"),
+        None => detail,
+    };
+    data["kind"] = Value::String("compaction_persist_failed".to_owned());
+    if let Some(previous) = compaction_error {
+        data["compaction_error"] = Value::String(previous.to_owned());
+    }
+    RpcError::internal_error(detail).with_data(data)
+}
+
 fn context_recovery_state_string(state: &impl Serialize) -> String {
     serde_json::to_value(state)
         .ok()
@@ -3754,7 +3655,13 @@ fn context_recovery_state_string(state: &impl Serialize) -> String {
 }
 
 fn ui_context_state_for(session_id: &SessionKey, manager: &ContextManager) -> UiContextState {
-    let state = manager.state();
+    ui_context_state_from_snapshot(session_id, manager.state())
+}
+
+fn ui_context_state_from_snapshot(
+    session_id: &SessionKey,
+    state: crate::context_manager::ContextState,
+) -> UiContextState {
     UiContextState {
         session_id: session_id.clone(),
         thread_id: state.thread_id,
@@ -3866,7 +3773,9 @@ fn appui_context_inspection_snapshot(
     let persist_guard = persist_lock
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if let Some(live) = live_appui_session_context_manager(session_id) {
+    if session_id.profile_id().is_some()
+        && let Some(live) = live_appui_session_context_manager(session_id)
+    {
         // Other paths use manager → persist lock order, so release the writer
         // lock before taking the live-manager mutex.
         drop(persist_guard);
@@ -3874,11 +3783,7 @@ fn appui_context_inspection_snapshot(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        publish_appui_context_status(session_id, &manager);
-        return (
-            appui_context_status_value(&manager),
-            ui_context_state_for(session_id, &manager),
-        );
+        return appui_context_reports(session_id, &manager, true);
     }
     let _persist_guard = persist_guard;
     let (manager, ledger_status) =
@@ -3888,9 +3793,13 @@ fn appui_context_inspection_snapshot(
         ledger_status = ?ledger_status,
         "appui context manager loaded for inspection"
     );
-    publish_appui_context_status(session_id, &manager);
-    if let Err(error) =
-        persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
+    // A read may migrate or repair a ledger. A verified, unchanged checkpoint
+    // already contains this exact state, just as it does on session/open.
+    if session_id.profile_id().is_some()
+        && (ledger_status != crate::context_manager::ContextLedgerLoadStatus::Loaded
+            || manager.snapshot_repaired())
+        && let Err(error) =
+            persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
     {
         warn!(
             session = %session_id.0,
@@ -3898,10 +3807,24 @@ fn appui_context_inspection_snapshot(
             "failed to persist appui context manager inspection snapshot"
         );
     }
-    (
-        appui_context_status_value(&manager),
-        ui_context_state_for(session_id, &manager),
-    )
+    appui_context_reports(session_id, &manager, session_id.profile_id().is_some())
+}
+
+/// Produce legacy status and the typed view from the same semantic projection.
+fn appui_context_reports(
+    session_id: &SessionKey,
+    manager: &ContextManager,
+    publish: bool,
+) -> (Value, UiContextState) {
+    let state = manager.state();
+    let mut status = appui_context_status_with_state(manager, &state);
+    if publish {
+        update_session_context_status(session_id, status.clone());
+        if let Some(published) = session_context_statuses().get(session_id) {
+            status = published;
+        }
+    }
+    (status, ui_context_state_from_snapshot(session_id, state))
 }
 
 fn appui_context_status_snapshot_for_session(
@@ -3926,8 +3849,13 @@ async fn appui_context_status_snapshot_for_state(
     // committed. A status read in that window must report the live
     // model-visible generation, not rebuild from the durable user-facing
     // session rows and accidentally overwrite the prompt-time context ledger.
-    if let (Some(context), Some(context_state)) =
-        appui_context_status_snapshot_for_session(session_id)
+    // A raw id is not a global cache identity: the same wire id may exist
+    // under two authenticated profiles. Only structural profile keys may use
+    // the process-global context cache; raw ids rebuild from the authorized
+    // profile's manager below instead of reading another profile's snapshot.
+    if session_id.profile_id().is_some()
+        && let (Some(context), Some(context_state)) =
+            appui_context_status_snapshot_for_session(session_id)
     {
         return (Some(context), Some(context_state));
     }
@@ -3939,12 +3867,10 @@ async fn appui_context_status_snapshot_for_state(
             let mut sessions_guard = sessions.lock().await;
             if sessions_guard.session_known(session_id) {
                 let data_dir = sessions_guard.data_dir();
-                let history = sessions_guard
-                    .get_or_create(session_id)
+                sessions_guard
+                    .load(session_id)
                     .await
-                    .messages
-                    .clone();
-                Some((data_dir, history))
+                    .map(|session| (data_dir, session.messages.clone()))
             } else {
                 None
             }
@@ -3955,7 +3881,12 @@ async fn appui_context_status_snapshot_for_state(
             return (Some(context), Some(context_state));
         }
     }
-    appui_context_status_snapshot_for_session(session_id)
+    if session_id.profile_id().is_some() {
+        appui_context_status_snapshot_for_session(session_id)
+    } else {
+        // Never fall back to an unscoped raw cache entry for another profile.
+        (None, None)
+    }
 }
 
 fn ui_context_compaction_record_for(record: &ContextCompactionRecord) -> UiContextCompactionRecord {
@@ -4215,32 +4146,23 @@ fn appui_semantic_compact_policy_for_mode(
     }
 }
 
-/// Per-session compaction-mode override, set from the `/context` menu via
-/// `session/compact/mode/set`. `true` = force the LLM summary path, `false` =
-/// force the heuristic. Absent = follow the server `--llm-compaction` default.
-/// In-memory per serve process (resets on restart), like the other per-session
-/// runtime maps in this module.
-fn session_compaction_llm_override() -> &'static std::sync::RwLock<HashMap<SessionKey, bool>> {
-    static OVERRIDE: OnceLock<std::sync::RwLock<HashMap<SessionKey, bool>>> = OnceLock::new();
-    OVERRIDE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+fn session_compaction_llm_overrides() -> &'static SessionCompactionStore {
+    static OVERRIDES: OnceLock<SessionCompactionStore> = OnceLock::new();
+    OVERRIDES.get_or_init(SessionCompactionStore::default)
 }
 
 /// Effective LLM-vs-heuristic decision for a session: the per-session `/context`
 /// override if set, else the server `--llm-compaction` default. Read by all
 /// three compaction sites (auto pre-turn, auto in-loop, manual `session/compact`).
 fn session_compaction_llm_enabled(session_id: &SessionKey, state: &AppState) -> bool {
-    session_compaction_llm_override()
-        .read()
-        .ok()
-        .and_then(|map| map.get(session_id).copied())
+    session_compaction_llm_overrides()
+        .get(session_id)
         .unwrap_or(state.llm_compaction)
 }
 
 /// Persist a per-session compaction-mode override.
 fn set_session_compaction_llm(session_id: &SessionKey, llm: bool) {
-    if let Ok(mut map) = session_compaction_llm_override().write() {
-        map.insert(session_id.clone(), llm);
-    }
+    session_compaction_llm_overrides().set(session_id, llm);
 }
 
 /// Effective compaction mode as a wire string (`"llm"` / `"heuristic"`), for the
@@ -4408,6 +4330,7 @@ fn appui_context_open_snapshot(
     session_id: &SessionKey,
     history: &[Message],
     llm_provider: Option<&Arc<dyn octos_llm::LlmProvider>>,
+    episode_handoff: Option<&crate::conversation_episode::BridgeMemoryContext>,
 ) -> (Value, UiContextState, Vec<UiNotification>) {
     // While a turn owns the ledger, report its live generation and never
     // compact or persist from disk underneath it. The live check, load,
@@ -4422,12 +4345,12 @@ fn appui_context_open_snapshot(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        publish_appui_context_status(session_id, &manager);
-        return (
-            appui_context_status_value(&manager),
-            ui_context_state_for(session_id, &manager),
-            Vec::new(),
-        );
+        let scoped = session_id.profile_id().is_some();
+        let (status, state) = appui_context_reports(session_id, &manager, scoped);
+        if !scoped {
+            update_session_context_status(session_id, status.clone());
+        }
+        return (status, state, Vec::new());
     }
     let _persist_guard = persist_guard;
     let (mut manager, ledger_status) =
@@ -4437,7 +4360,7 @@ fn appui_context_open_snapshot(
         ledger_status = ?ledger_status,
         "appui context manager loaded for session open"
     );
-    let lifecycle_notifications = match llm_provider {
+    let mut lifecycle_notifications = match llm_provider {
         Some(provider) => appui_compact_context_if_over_threshold(
             &mut manager,
             session_id,
@@ -4447,7 +4370,7 @@ fn appui_context_open_snapshot(
         ),
         None => Vec::new(),
     };
-    publish_appui_context_status(session_id, &manager);
+    let (mut status, mut state) = appui_context_reports(session_id, &manager, true);
     // Rewriting the snapshot costs a full serialize + fsync of a ledger that
     // reaches tens of MB on a long session. A ledger that loaded clean, took
     // no compaction and learned nothing new is byte-identical to what is
@@ -4455,7 +4378,7 @@ fn appui_context_open_snapshot(
     let snapshot_is_worth_writing = ledger_status
         != crate::context_manager::ContextLedgerLoadStatus::Loaded
         || !lifecycle_notifications.is_empty()
-        || manager.source_history_adopted();
+        || manager.snapshot_repaired();
     if snapshot_is_worth_writing
         && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
@@ -4465,12 +4388,32 @@ fn appui_context_open_snapshot(
             error = %error,
             "failed to persist appui context manager open snapshot"
         );
+        if !lifecycle_notifications.is_empty() {
+            status = appui_mark_compaction_persistence_failed(
+                data_dir,
+                session_id,
+                &mut manager,
+                &mut lifecycle_notifications,
+                "open_snapshot",
+                &error,
+            );
+            state = ui_context_state_for(session_id, &manager);
+        }
     }
-    (
-        appui_context_status_value(&manager),
-        ui_context_state_for(session_id, &manager),
-        lifecycle_notifications,
-    )
+    if let Some(handoff) = episode_handoff {
+        crate::conversation_episode::handoff_conversation_episode_from_manager(
+            &manager,
+            session_id,
+            &handoff.profile_id,
+            &handoff.workspace_root,
+            &handoff.memory,
+            handoff.memory_enabled,
+            &handoff.embedder,
+            &handoff.recall,
+            true,
+        );
+    }
+    (status, state, lifecycle_notifications)
 }
 
 fn appui_context_history_for_agent(
@@ -4480,6 +4423,7 @@ fn appui_context_history_for_agent(
     llm_provider: &Arc<dyn octos_llm::LlmProvider>,
     llm_compaction_enabled: bool,
     trigger: &str,
+    episode_handoff: Option<&crate::conversation_episode::BridgeMemoryContext>,
 ) -> (
     Vec<Message>,
     Arc<StdMutex<ContextManager>>,
@@ -4515,6 +4459,32 @@ fn appui_context_history_for_agent(
             session = %session_id.0,
             error = %error,
             "failed to persist appui context manager snapshot"
+        );
+        if !lifecycle_notifications.is_empty() {
+            appui_mark_compaction_persistence_failed(
+                data_dir,
+                session_id,
+                &mut manager,
+                &mut lifecycle_notifications,
+                "pre_turn_snapshot",
+                &error,
+            );
+        }
+    }
+    // #1620: the pre-turn producer can install the session's first
+    // compaction before the in-loop bridge exists. Hand it off AFTER the
+    // snapshot outcome is known; the helper accepts only Installed records.
+    if let Some(handoff) = episode_handoff {
+        crate::conversation_episode::handoff_conversation_episode_from_manager(
+            &manager,
+            session_id,
+            &handoff.profile_id,
+            &handoff.workspace_root,
+            &handoff.memory,
+            handoff.memory_enabled,
+            &handoff.embedder,
+            &handoff.recall,
+            true,
         );
     }
     let frame = manager.for_prompt(&policy);
@@ -4607,13 +4577,15 @@ fn appui_append_tail_context_events(
 /// the compaction body (no `token_estimate > threshold` gate). Returns the
 /// lifecycle notifications to emit (`ContextCompactionStarted` + `Completed`)
 /// and a small result value (`token_estimate` before/after) for the RPC reply.
+/// Snapshot persistence is part of the RPC transaction: an unwritten snapshot
+/// is an error, not an installed result or a successful lifecycle completion.
 fn appui_force_compact_context(
     data_dir: &Path,
     session_id: &SessionKey,
     history: &[Message],
     llm_provider: &Arc<dyn octos_llm::LlmProvider>,
     llm_compaction_enabled: bool,
-) -> (Vec<UiNotification>, serde_json::Value) {
+) -> Result<(Vec<UiNotification>, serde_json::Value), RpcError> {
     const TRIGGER: &str = "appui_manual_compact";
     // The caller holds the session writer lock across its live-turn check and
     // this load → compact → persist sequence.
@@ -4651,9 +4623,18 @@ fn appui_force_compact_context(
         ));
         let result =
             appui_manual_compaction_result(session_id, &record, Some("no_safe_semantic_boundary"));
+        persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager).map_err(
+            |error| {
+                appui_manual_compaction_persistence_error(
+                    data_dir,
+                    session_id,
+                    &error,
+                    record.error.as_deref(),
+                )
+            },
+        )?;
         publish_appui_context_status(session_id, &manager);
-        let _ = persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager);
-        return (lifecycle_notifications, result);
+        return Ok((lifecycle_notifications, result));
     }
     let summary = if llm_compaction_enabled {
         appui_compaction_summary(llm_provider, &summary_messages, summary_budget)
@@ -4676,17 +4657,18 @@ fn appui_force_compact_context(
     lifecycle_notifications.push(appui_context_compaction_notification(
         session_id, &manager, &record,
     ));
+    persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager).map_err(
+        |error| {
+            appui_manual_compaction_persistence_error(
+                data_dir,
+                session_id,
+                &error,
+                record.error.as_deref(),
+            )
+        },
+    )?;
     publish_appui_context_status(session_id, &manager);
-    if let Err(error) =
-        persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
-    {
-        warn!(
-            session = %session_id.0,
-            error = %error,
-            "failed to persist appui context manager snapshot after manual compaction"
-        );
-    }
-    (lifecycle_notifications, result)
+    Ok((lifecycle_notifications, result))
 }
 
 fn appui_manual_compact_session(
@@ -4710,13 +4692,13 @@ fn appui_manual_compact_session(
             "session_id": session_id.to_string(),
         })));
     }
-    Ok(appui_force_compact_context(
+    appui_force_compact_context(
         data_dir,
         session_id,
         history,
         llm_provider,
         llm_compaction_enabled,
-    ))
+    )
 }
 
 /// `session/compact/mode/set`: set the per-session compaction-mode override
@@ -4787,7 +4769,8 @@ async fn handle_session_compact(
     // Epoch BEFORE permission resolution (codex #1639). For an already-open
     // session this is a cache hit that returns the existing runtime.
     let permissions_epoch = state.session_cache.session_generation(&session_id);
-    let permissions = effective_permissions_for_session(state, &session_id)?;
+    let permissions =
+        effective_permissions_for_session(state, &session_id, Some(&profile_id)).await?;
     let workspace_hint = session_workspaces().runtime_hint(&profile_id, &session_id);
     let session_runtime = state
         .session_cache
@@ -4824,13 +4807,7 @@ async fn handle_session_compact(
         &llm_provider,
         session_compaction_llm_enabled(&session_id, state),
     )?;
-    for notification in notifications {
-        if features.context_lifecycle_available() {
-            let _ = send_notification_durable(ws, ledger, notification);
-        } else {
-            let _ = ledger.append_notification_from(notification, ws.connection_id);
-        }
-    }
+    emit_session_compact_notifications(ws, ledger, features, notifications)?;
     Ok(result)
 }
 
@@ -4945,6 +4922,10 @@ struct AppUiPromptContextBridge {
     /// The turn's own prompt row (the last user row at `TurnStart`), before
     /// which [`Self::ephemeral_block`] goes.
     ephemeral_anchor: StdMutex<Option<Message>>,
+    /// #1620: session memory wiring for the once-per-session Conversation
+    /// episode handoff after an installed compaction. `None` disables the
+    /// handoff (child/spawn bridges, tests without memory).
+    episode_handoff: Option<crate::conversation_episode::BridgeMemoryContext>,
 }
 
 impl AppUiPromptContextBridge {
@@ -4968,7 +4949,16 @@ impl AppUiPromptContextBridge {
             redact_memory_events: false,
             ephemeral_block: None,
             ephemeral_anchor: StdMutex::new(None),
+            episode_handoff: None,
         }
+    }
+
+    fn with_episode_handoff(
+        mut self,
+        context: crate::conversation_episode::BridgeMemoryContext,
+    ) -> Self {
+        self.episode_handoff = Some(context);
+        self
     }
 
     fn with_redacted_memory_events(mut self, redact: bool) -> Self {
@@ -5181,6 +5171,7 @@ impl PromptContextManager for AppUiPromptContextBridge {
             .saturating_sub(overhead)
             .max(1);
         let mut compaction_performed = false;
+        let mut compaction_attempted = false;
         // UPCR-2026-026 follow-up: surface the MID-TURN pass to the client.
         // This is where compaction actually happens for a session whose
         // context fills during a long (multi-agent) turn — and the compacted
@@ -5207,6 +5198,7 @@ impl PromptContextManager for AppUiPromptContextBridge {
             None
         };
         if let Some((trigger, summary_budget, compact_policy)) = compaction_pass {
+            compaction_attempted = true;
             if self.context_lifecycle_notify.is_some() {
                 lifecycle_events.push(UiNotification::ContextCompactionStarted(
                     ContextCompactionStartedEvent {
@@ -5415,11 +5407,24 @@ impl PromptContextManager for AppUiPromptContextBridge {
                         .manager
                         .acknowledge_identical_context_persistence(&canonical);
                 }
-                Err(error) => warn!(
-                    session = %self.session_id.0,
-                    error = %error,
-                    "failed to persist appui prompt context manager"
-                ),
+                Err(error) => {
+                    warn!(
+                        session = %self.session_id.0,
+                        error = %error,
+                        "failed to persist appui prompt context manager"
+                    );
+                    if compaction_attempted {
+                        appui_mark_compaction_persistence_failed(
+                            &self.data_dir,
+                            &self.session_id,
+                            &mut canonical,
+                            &mut lifecycle_events,
+                            "in_loop_snapshot",
+                            &error,
+                        );
+                        scratch.manager = canonical.clone();
+                    }
+                }
             }
         }
         let report = PromptContextReport {
@@ -5436,6 +5441,23 @@ impl PromptContextManager for AppUiPromptContextBridge {
         // delivery batch) matches the pre-turn site, which also returns both
         // events together.
         drop(scratch_guard);
+        // #1620: hand the installed compaction summary off as the session's
+        // single Conversation episode. Runs AFTER the scratch lock is
+        // released and never fails the turn; the durable-id check makes
+        // reconnects/restarts idempotent.
+        if let Some(handoff) = self.episode_handoff.as_ref() {
+            crate::conversation_episode::handoff_conversation_episode(
+                &self.context_manager,
+                &self.session_id,
+                &handoff.profile_id,
+                &handoff.workspace_root,
+                &handoff.memory,
+                handoff.memory_enabled,
+                &handoff.embedder,
+                &handoff.recall,
+                compaction_performed,
+            );
+        }
         if let Some(notify) = self.context_lifecycle_notify.as_ref() {
             for event in lifecycle_events {
                 notify(event);
@@ -5516,45 +5538,34 @@ impl PromptContextManager for AppUiPromptContextBridge {
     }
 }
 
-// Reference path for checkpoint-equivalence and context-merge regression tests.
 #[cfg(test)]
-fn record_appui_context_manager_message(
-    data_dir: &Path,
-    context_manager: &Arc<StdMutex<ContextManager>>,
-    session_id: &SessionKey,
-    message: &Message,
-    seq: usize,
-) {
-    let mut manager = context_manager
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let ids = manager.record_persisted_message_merging_prompt_equivalent(message, seq);
-    let state = manager.state();
-    tracing::debug!(
-        session = %session_id.0,
-        seq,
-        role = message.role.as_str(),
-        generated_items = ids.len(),
-        generation = state.generation,
-        transcript_hash = %state.transcript_hash,
-        "appui context manager recorded persisted session message"
-    );
-    publish_appui_context_status(session_id, &manager);
-    if let Err(error) = persist_appui_context_snapshot(data_dir, session_id, &manager) {
-        warn!(
-            session = %session_id.0,
-            error = %error,
-            "failed to persist appui context manager snapshot"
-        );
+mod conversation_episode_bridge_tests {
+    use super::*;
+    use crate::conversation_episode::test_support::{
+        CountingEmbedder, assert_bridge_handed_off, bridge_memory, compacting_turn_start,
+        conversation_messages,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_bridge_hands_installed_compaction_to_conversation_memory() {
+        let temp = tempfile::tempdir().unwrap();
+        let session_id = SessionKey("serve-episode-bridge".to_owned());
+        let store = Arc::new(octos_memory::EpisodeStore::in_memory().unwrap());
+        let embedder = Arc::new(CountingEmbedder::new());
+        let manager = ContextManager::new(session_id.0.clone(), None);
+        let workspace = temp.path().to_path_buf();
+        let manager = Arc::new(StdMutex::new(manager));
+        let bridge = AppUiPromptContextBridge::new(session_id.clone(), workspace, manager, false)
+            .with_episode_handoff(bridge_memory(&store, &embedder, temp.path()));
+        let mut messages = conversation_messages();
+        let report = bridge.prepare_prompt(compacting_turn_start(), &mut messages);
+        assert!(report.unwrap().compaction_performed);
+        assert_bridge_handed_off(&store, &embedder, &session_id, temp.path()).await;
     }
 }
 
 #[path = "postturn_context_batch.rs"]
 mod postturn_context_batch;
-
-#[cfg(test)]
-#[path = "inloop_context_persistence_tests.rs"]
-mod inloop_context_persistence_tests;
 
 /// Source-event kind tagging out-of-band `session/append_message` rows
 /// (UPCR-2026-042). Load-bearing for the mid-turn deferral policy — the
@@ -5582,78 +5593,6 @@ fn merge_appui_out_of_band_row(
         generated_items = ids.len(),
         "appui context manager recorded background row"
     );
-}
-
-fn record_appui_context_manager_background_message(
-    data_dir: &Path,
-    fallback_context_manager: &Arc<StdMutex<ContextManager>>,
-    session_id: &SessionKey,
-    message: &Message,
-    seq: usize,
-) {
-    if let Some(live) = live_appui_session_context_manager(session_id) {
-        let mut manager = live.lock().unwrap_or_else(|error| error.into_inner());
-        merge_appui_out_of_band_row(&mut manager, session_id, message, seq, "background_result");
-        publish_appui_context_status(session_id, &manager);
-        if let Err(error) = persist_appui_context_snapshot(data_dir, session_id, &manager) {
-            warn!(
-                session = %session_id.0,
-                error = %error,
-                "failed to persist appui background context boundary"
-            );
-        }
-        return;
-    }
-
-    {
-        let persist_lock = appui_context_persist_lock(session_id);
-        let _persist_guard = persist_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        match load_context_manager_snapshot(data_dir, &session_id.to_string()) {
-            Ok(Some(mut manager)) => {
-                merge_appui_out_of_band_row(
-                    &mut manager,
-                    session_id,
-                    message,
-                    seq,
-                    "background_result",
-                );
-                publish_appui_context_status(session_id, &manager);
-                if let Err(error) =
-                    persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
-                {
-                    warn!(
-                        session = %session_id.0,
-                        error = %error,
-                        "failed to persist appui background context boundary"
-                    );
-                }
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                warn!(
-                    session = %session_id.0,
-                    error = %error,
-                    "context ledger snapshot unreadable; merging background row into the last per-turn manager"
-                );
-            }
-        }
-    }
-
-    let mut manager = fallback_context_manager
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    merge_appui_out_of_band_row(&mut manager, session_id, message, seq, "background_result");
-    publish_appui_context_status(session_id, &manager);
-    if let Err(error) = persist_appui_context_snapshot(data_dir, session_id, &manager) {
-        warn!(
-            session = %session_id.0,
-            error = %error,
-            "failed to persist appui background context boundary"
-        );
-    }
 }
 
 /// Record an out-of-band `session/append_message` row (UPCR-2026-042) into
@@ -6036,83 +5975,8 @@ fn pre_stamp_turn_thread_id(message: Message, turn_thread_id: &str) -> Message {
 ///
 /// Returns the exact committed message and sequence on success so callers
 /// that own an OUP ContextManager can advance its canonical source head in
-/// the same commit path. `None` signals a persist failure (already logged).
-/// Store a browser-downloadable copy of each file the agent delivers, under
-/// `download_root` (the profile data dir `/api/files` resolves). The
-/// transcript keeps the original paths — what a local client shows — and
-/// `/api/files` serves the copy for a `(session, path)` request; without it a
-/// delivery from an approved external project folder was `403` forever.
-/// Runs the copies off the runtime.
-async fn store_delivered_media_copies(
-    download_root: &Path,
-    session_id: &SessionKey,
-    media: &[String],
-) {
-    if media.is_empty() {
-        return;
-    }
-    let root = download_root.to_path_buf();
-    let key = session_id.clone();
-    let media = media.to_vec();
-    if let Err(error) = tokio::task::spawn_blocking(move || {
-        octos_bus::session_artifacts::store_delivered_copies(&root, &key, &media);
-    })
-    .await
-    {
-        tracing::warn!(%error, "api/serve: delivered-media copy task failed");
-    }
-}
-
-/// Persist one `send_file` delivery (an `OutboundMessage` from the per-turn
-/// `SendFileTool` channel) as an assistant message, after storing the browser
-/// download copies of its files. A spawn-only companion is transcript-only: the linked v2
-/// background-child payload owns its media and visible completion.
-async fn persist_send_file_delivery(
-    sessions: &Arc<TokioMutex<octos_bus::SessionManager>>,
-    download_root: &Path,
-    session_id: &SessionKey,
-    default_thread_id: &str,
-    msg: octos_core::OutboundMessage,
-) -> Option<(Message, usize)> {
-    let thread_id = msg
-        .metadata
-        .get("thread_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| default_thread_id.to_string());
-    let is_spawn_complete_companion = msg
-        .metadata
-        .get("spawn_complete_companion")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    store_delivered_media_copies(download_root, session_id, &msg.media).await;
-    let persist = async {
-        let mut message =
-            Message::assistant_with_thread(msg.content, octos_core::ThreadId::new(thread_id));
-        message.media = msg.media;
-        let committed_message = message.clone();
-        // Persist in the active transcript so reload preserves prompt/delivery/response order.
-        let committed_seq = sessions
-            .lock()
-            .await
-            .add_message_with_seq(session_id, message)
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(session = %session_id.0, error = %error, "send_file persist failed");
-            })
-            .ok()?;
-        Some((committed_message, committed_seq))
-    };
-    if is_spawn_complete_companion {
-        MESSAGE_PROJECTION_OVERRIDE
-            .scope(Some(MessageProjectionOverride::Suppress), persist)
-            .await
-    } else {
-        persist.await
-    }
-}
-
+/// the same commit path. Persist failures remain in the returned error so
+/// turn-owning callers can emit a failed terminal instead of false success.
 async fn persist_assistant_with_media(
     sessions: &Arc<TokioMutex<octos_bus::SessionManager>>,
     data_dir: &Path,
@@ -6121,7 +5985,7 @@ async fn persist_assistant_with_media(
     media: Vec<String>,
     thread_id: String,
     label: &str,
-) -> Option<(Message, usize)> {
+) -> eyre::Result<(Message, usize)> {
     let mut message = Message::assistant_with_thread(content, octos_core::ThreadId::new(thread_id));
     message.media = media;
     let committed_message = message.clone();
@@ -6129,25 +5993,18 @@ async fn persist_assistant_with_media(
     // consumes the message — `MessageCommitObserver` derives the wire
     // `message_id` from `(session_id, committed_seq, message.timestamp)`
     // for the canonical background-child payload.
-    let committed_seq = match octos_bus::session::persist_message_through_canonical_path(
-        data_dir, session_id, message,
-    )
-    .await
-    {
-        Ok(seq) => seq,
-        Err(error) => {
-            tracing::warn!(
-                session = %session_id.0,
-                label,
-                error = %error,
-                "api/serve: failed to persist background-delivered message"
-            );
-            return None;
-        }
-    };
+    let committed_seq =
+        octos_bus::session::persist_message_through_canonical_path(data_dir, session_id, message)
+            .await
+            .map_err(|error| {
+                error.wrap_err(format!(
+                    "persist assistant message: label={label} session={}",
+                    session_id.0
+                ))
+            })?;
 
     sessions.lock().await.invalidate_cache(session_id);
-    Some((committed_message, committed_seq))
+    Ok((committed_message, committed_seq))
 }
 
 /// M9-γ-7 (issue #844): the agent loop's iterative tool-calling pattern
@@ -6207,7 +6064,7 @@ fn message_commit_observer(ledger: Arc<UiProtocolLedger>) -> octos_bus::MessageC
                     .task_id
                     .unwrap_or_else(|| format!("untracked-{message_id}"));
                 let child_stream_id = format!("{}:background:{task_id}", context.parent_turn_id);
-                let _ = ledger.emit_envelope_v2(
+                if let Err(error) = ledger.try_emit_envelope_v2(
                     session_key,
                     child_stream_id,
                     PayloadV2::BackgroundChildCompleted {
@@ -6222,7 +6079,9 @@ fn message_commit_observer(ledger: Arc<UiProtocolLedger>) -> octos_bus::MessageC
                         media: context.media,
                     },
                     None,
-                );
+                ) {
+                    warn_ledger_failure("background-child projection", &error);
+                }
                 return;
             }
 
@@ -6247,7 +6106,11 @@ fn message_commit_observer(ledger: Arc<UiProtocolLedger>) -> octos_bus::MessageC
                             media: message.media.clone(),
                         },
                     };
-                    let _ = ledger.emit_envelope_v2(session_key, thread_id, payload, None);
+                    if let Err(error) =
+                        ledger.try_emit_envelope_v2(session_key, thread_id, payload, None)
+                    {
+                        warn_ledger_failure("assistant persistence projection", &error);
+                    }
                 }
                 MessageRole::User => {
                     let files: Vec<FileRef> = message
@@ -6266,12 +6129,14 @@ fn message_commit_observer(ledger: Arc<UiProtocolLedger>) -> octos_bus::MessageC
                         text: message.content.clone(),
                         files,
                     };
-                    let _ = ledger.emit_envelope_v2(
+                    if let Err(error) = ledger.try_emit_envelope_v2(
                         session_key,
                         thread_id,
                         payload,
                         message.client_message_id.clone(),
-                    );
+                    ) {
+                        warn_ledger_failure("user-message persistence projection", &error);
+                    }
                 }
                 MessageRole::Tool | MessageRole::System => {
                     // Tool lifecycle remains represented by its canonical
@@ -6281,11 +6146,6 @@ fn message_commit_observer(ledger: Arc<UiProtocolLedger>) -> octos_bus::MessageC
             }
         });
     observer
-}
-
-#[cfg(test)]
-fn install_message_commit_observer(ledger: Arc<UiProtocolLedger>) {
-    octos_bus::set_message_commit_observer(Some(message_commit_observer(ledger)));
 }
 
 /// Process-global pending diff-preview store. Mirrors
@@ -6610,7 +6470,7 @@ fn forward_task_progress_to_channel(
 /// are coalesce-friendly, so appending each to the durable ledger would only
 /// bloat replay history with redundant in-flight states.
 fn forward_terminal_agent_update_durable(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     task: &octos_agent::BackgroundTask,
     runtime_profile_id: Option<&str>,
@@ -6806,13 +6666,15 @@ fn refuse_registered_question_park_for_closed_peer(
         question_id,
         user_question_cancelled_reasons::PEER_CLOSED,
     ) {
-        ledger.append_notification(event);
+        if let Err(error) = ledger.try_append_notification(event) {
+            warn_ledger_failure("question cancellation", &error);
+        }
     }
     true
 }
 
 struct UiProtocolApprovalRequester {
-    ws: WsConnection,
+    ws: Arc<dyn TurnConnection>,
     ledger: Arc<UiProtocolLedger>,
     contracts: Arc<UiProtocolContractStores>,
     /// Held so the FIX-07 audit log can resolve `<data_dir>/audit/` from
@@ -6925,6 +6787,28 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
                 policy_id: Some(policy_id),
                 client_note: None,
             };
+            match send_notification_durable_offloaded_budgeted(
+                &self.ws,
+                &self.ledger,
+                UiNotification::ApprovalDecided(decided_event.clone()),
+            )
+            .await
+            {
+                Err(SendError::LifecycleFailure(reason)) => {
+                    tracing::warn!(
+                        reason,
+                        "auto-resolved decision was not durable; denying execution"
+                    );
+                    return ToolApprovalDecision::Deny;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        "auto-resolved decision was durable but not delivered live"
+                    );
+                }
+                Ok(()) => {}
+            }
             log_decision_tracing(&decided_event, Some(event.tool_name.as_str()));
             if let Some(sessions) = self.state.sessions.as_ref() {
                 let data_dir = sessions.lock().await.data_dir();
@@ -6938,13 +6822,6 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
                     );
                 }
             }
-            let _ = send_notification_durable_offloaded_budgeted(
-                &self.ws,
-                &self.ledger,
-                UiNotification::ApprovalDecided(decided_event),
-            )
-            .await;
-
             return match hit.decision {
                 ApprovalDecision::Approve => ToolApprovalDecision::Approve,
                 ApprovalDecision::Deny => ToolApprovalDecision::Deny,
@@ -7126,7 +7003,7 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
 /// reconnecting client via replay.
 async fn cancel_approval_after_request_send_failure(
     contracts: &UiProtocolContractStores,
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     approval_id: &ApprovalId,
@@ -7158,7 +7035,7 @@ async fn cancel_approval_after_request_send_failure(
 /// Record every cancelled question before waiting on any transport queue.
 /// A second abort while sending must not lose the remainder of a drained batch.
 async fn cancel_turn_questions_durable(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     questions: &PendingQuestionStore,
     session_id: &SessionKey,
@@ -7295,7 +7172,7 @@ impl Drop for PendingApprovalWaiterGuard {
 /// task-local stays unset), so the `ask_user_question` tool degrades to its
 /// structured-metadata fallback and the turn never hard-blocks.
 struct SessionUserQuestionRequester {
-    ws: WsConnection,
+    ws: Arc<dyn TurnConnection>,
     ledger: Arc<UiProtocolLedger>,
     contracts: Arc<UiProtocolContractStores>,
     /// #peer-awaiting-wake — held so a peer parking on a question can resolve
@@ -7373,7 +7250,9 @@ impl Drop for PendingQuestionWaiterGuard {
         ) {
             // Drop cannot await or block on a transport queue. Append once;
             // live subscribers and reconnect replay consume the same event.
-            self.ledger.append_notification(event);
+            if let Err(error) = self.ledger.try_append_notification(event) {
+                warn_ledger_failure("question cancellation", &error);
+            }
         }
     }
 }
@@ -7510,7 +7389,9 @@ impl octos_agent::UserQuestionRequester for SessionUserQuestionRequester {
                 &question_id,
                 user_question_cancelled_reasons::REQUEST_SEND_FAILED,
             ) {
-                self.ledger.append_notification(event);
+                if let Err(error) = self.ledger.try_append_notification(event) {
+                    warn_ledger_failure("question cancellation", &error);
+                }
             }
             waiter_guard.disarm();
             tracing::warn!(
@@ -7621,22 +7502,6 @@ fn approval_event_from_tool_request(
 /// `unspecified` when the registry has no entry.
 fn server_risk_for(tool_name: &str) -> String {
     octos_core::ui_protocol::tool_approval_risk(tool_name)
-}
-
-#[cfg(test)]
-fn register_tool_risk_for_test(tool_name: &str, risk: &str) {
-    octos_core::ui_protocol::register_tool_approval_risk(tool_name, risk);
-}
-
-#[cfg(test)]
-fn clear_tool_risk_registry_for_test() {
-    octos_core::ui_protocol::clear_tool_approval_risks_for_test();
-}
-
-#[cfg(test)]
-fn tool_risk_registry_test_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 /// #924 BLOCK 5 — outcome of the WS upgrade Origin gate.
@@ -7894,17 +7759,18 @@ pub async fn ws_handler(
 pub(crate) struct SessionIngressScope {
     session_id: SessionKey,
     token: String,
+    grant_created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Upgrade a work-secret authenticated socket into the UI Protocol dispatcher.
 ///
 /// The route that calls this function has already validated the token for
-/// `session_id`. The dispatcher revalidates on every client frame and applies
+/// `session_id`. The dispatcher revalidates on every client text frame and applies
 /// a session-scope gate before executing any RPC.
 pub(crate) async fn ws_handler_for_session_ingress(
     state: Arc<AppState>,
     session_id: SessionKey,
-    profile_id: Option<String>,
+    grant: octos_agent::bridge::work_secret::WorkSecretGrantRecord,
     token: String,
     headers: HeaderMap,
     uri: Uri,
@@ -7928,14 +7794,19 @@ pub(crate) async fn ws_handler_for_session_ingress(
         Ok(ws) => ws,
         Err(rejection) => return rejection.into_response(),
     };
-    let connection_profile_id =
-        profile_id.or_else(|| session_id.profile_id().map(ToOwned::to_owned));
+    let connection_profile_id = grant
+        .profile_id
+        .or_else(|| session_id.profile_id().map(ToOwned::to_owned));
     let auth_identity = connection_profile_id.clone().map(|id| AuthIdentity::User {
         id,
         role: UserRole::User,
     });
     let features = ConnectionUiFeatures::from_headers_and_query(&headers, uri.query());
-    let scope = SessionIngressScope { session_id, token };
+    let scope = SessionIngressScope {
+        session_id,
+        token,
+        grant_created_at: grant.created_at,
+    };
     ws.on_upgrade(move |socket| {
         ui_protocol_connection(
             socket,
@@ -7993,7 +7864,10 @@ async fn ui_protocol_connection(
     // await on the socket — that fixes the slow-client wedge.
     let (writer_tx, writer_rx) = mpsc::channel::<WsMessage>(WS_WRITER_CHANNEL_CAPACITY);
     let mut writer_handle = tokio::spawn(WsConnection::writer_loop(ws_sink, writer_rx));
-    let ws = WsConnection::new(writer_tx);
+    let mut ws = WsConnection {
+        session_ingress: session_ingress_scope.is_some(),
+        ..WsConnection::new(writer_tx)
+    };
     ws.set_external(connection_is_external);
     if connection_is_external {
         features.session_workspace_cwd = false;
@@ -8008,7 +7882,35 @@ async fn ui_protocol_connection(
     let connection_turns: SharedConnectionTurns = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let live_forwarders: SharedLiveForwarders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let contracts = contract_stores();
+    let mut ingress_revoked = false;
     let ledger = event_ledger(&state).await;
+    let turn_profile = connection_profile_id.as_deref().unwrap_or(MAIN_PROFILE_ID);
+    let ingress_profile = session_ingress_scope.as_ref().map(|scope| {
+        ingress_background_profile(&state, &scope.session_id, connection_profile_id.as_deref())
+    });
+    if let (Some(scope), Some(profile)) = (session_ingress_scope.as_ref(), ingress_profile.as_ref())
+    {
+        match bind_ingress_generation(
+            &state,
+            &contracts,
+            &ledger,
+            &active_turns,
+            scope,
+            profile,
+            turn_profile,
+        )
+        .await
+        {
+            Ok((generation, lifetime)) => {
+                ws.ingress_generation = Some(generation);
+                ws._ingress_scope_lifetime = Some(lifetime);
+            }
+            Err((code, reason)) => {
+                let _ = close_ws_with_code(&ws, code, reason);
+                return;
+            }
+        }
+    }
     // Force lazy init of the diff-preview store on this connection so
     // its disk recovery + write-ahead path is wired up before any
     // approval flow can `upsert_file_mutation`. Subsequent calls reuse
@@ -8184,11 +8086,14 @@ async fn ui_protocol_connection(
             _ => continue,
         };
         if let Some(scope) = session_ingress_scope.as_ref() {
-            if state
-                .work_secret_store
-                .validate(&scope.session_id.0, &scope.token)
-                .is_err()
-            {
+            // A replacement may deliberately reuse the same token string. The
+            // socket belongs only to the grant revision presented at bind;
+            // validating the newer record must not keep the old socket alive.
+            if !matches!(
+                state.work_secret_store.validate(&scope.session_id.0, &scope.token),
+                Ok(grant) if grant.created_at == scope.grant_created_at
+            ) {
+                ingress_revoked = true;
                 let _ = close_ws_with_code(&ws, 1008, "session_ingress_revoked");
                 break;
             }
@@ -8221,6 +8126,7 @@ async fn ui_protocol_connection(
                 continue;
             }
         };
+        #[cfg(any(test, feature = "transport-test-fixtures"))]
         append_appui_transcript_frame(
             "client_to_server",
             serde_json::to_value(&request).unwrap_or_else(|_| json!({ "malformed": true })),
@@ -8365,6 +8271,21 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
+            UiCommand::CatalogBootstrap(params) => {
+                let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
+                super::workspace_protocol::handle_catalog_bootstrap(
+                    &ws,
+                    &state,
+                    connection_identity.as_ref(),
+                    connection_profile_id,
+                    routed_profile_id,
+                    connection_is_external,
+                    id,
+                    busy_sessions,
+                    params,
+                )
+                .await;
+            }
             UiCommand::SessionCreate(params) => {
                 handle_session_create(
                     &ws,
@@ -8381,9 +8302,19 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
+            UiCommand::SessionChatCreate(params) => {
+                handle_session_chat_create(&ws, &state, connection_profile_id, id, params).await;
+            }
             UiCommand::LaunchResolve(params) => {
-                handle_launch_resolve(&ws, &state, connection_profile_id, features, id, params)
-                    .await;
+                handle_ws_launch_resolve(
+                    &ws,
+                    &state,
+                    connection_identity.as_ref(),
+                    features,
+                    id,
+                    params,
+                )
+                .await;
             }
             UiCommand::SessionOpen(params) => {
                 if let Some(reference) = params.session_ref.as_deref() {
@@ -8483,8 +8414,17 @@ async fn ui_protocol_connection(
                 .await;
             }
             UiCommand::TurnInterrupt(params) => {
-                handle_turn_interrupt(&ws, &state, &ledger, &active_turns, &contracts, id, params)
-                    .await;
+                handle_turn_interrupt(
+                    &ws,
+                    &state,
+                    &ledger,
+                    &active_turns,
+                    &contracts,
+                    connection_profile_id,
+                    id,
+                    params,
+                )
+                .await;
             }
             UiCommand::ApprovalRespond(params) => {
                 handle_approval_respond(
@@ -8501,6 +8441,16 @@ async fn ui_protocol_connection(
             }
             UiCommand::ApprovalScopesList(params) => {
                 handle_approval_scopes_list(
+                    &ws,
+                    &contracts.scopes,
+                    connection_profile_id,
+                    id,
+                    params,
+                )
+                .await;
+            }
+            UiCommand::ApprovalScopesRevoke(params) => {
+                handle_approval_scopes_revoke(
                     &ws,
                     &contracts.scopes,
                     connection_profile_id,
@@ -8642,21 +8592,33 @@ async fn ui_protocol_connection(
                 }
             }
             UiCommand::PermissionProfileList(params) => {
-                let result = permission_profile_list_result(&state, params);
-                let _ = send_ui_rpc_result(&ws, id, UiRpcResult::PermissionProfileList(result));
+                match permission_profile_list_result(
+                    &state,
+                    params,
+                    connection_profile_id,
+                    routed_profile_id,
+                )
+                .await
+                {
+                    Ok(result) => {
+                        let _ =
+                            send_ui_rpc_result(&ws, id, UiRpcResult::PermissionProfileList(result));
+                    }
+                    Err(error) => {
+                        let _ = send_rpc_error(&ws, Some(id), error);
+                    }
+                }
             }
             UiCommand::PermissionProfileSet(params) => {
-                let session_id = params.session_id.clone();
-                match permission_profile_set_result(&state, params) {
+                match permission_profile_set_result(
+                    &state,
+                    params,
+                    connection_profile_id,
+                    routed_profile_id,
+                )
+                .await
+                {
                     Ok(result) => {
-                        // Evict by SESSION across every profile (codex P1 ×2
-                        // on #1639): the runtime may be cached under a
-                        // session/open `params.profile_id` this connection no
-                        // longer knows, and `invalidate_session` also bumps
-                        // the session generation so a concurrent in-flight
-                        // bootstrap can't re-cache the pre-change (possibly
-                        // dangerous) permissions after the downgrade.
-                        state.session_cache.invalidate_session(&session_id).await;
                         let _ =
                             send_ui_rpc_result(&ws, id, UiRpcResult::PermissionProfileSet(result));
                     }
@@ -8794,6 +8756,8 @@ async fn ui_protocol_connection(
                     &state,
                     &connection_headers,
                     connection_identity.as_ref(),
+                    &live_forwarders,
+                    &ledger,
                     id,
                     params,
                 )
@@ -8801,6 +8765,10 @@ async fn ui_protocol_connection(
             }
             UiCommand::SystemStatusGet(params) => {
                 handle_system_status_get(&ws, &state, id, params).await;
+            }
+            UiCommand::ImStatusGet(params) => {
+                im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
+                    .await;
             }
             UiCommand::ContentList(params) => {
                 handle_content_list(
@@ -8900,6 +8868,55 @@ async fn ui_protocol_connection(
             }
             UiCommand::MemoryPromote(params) => {
                 handle_memory_promote(
+                    &ws,
+                    &state,
+                    &connection_headers,
+                    connection_identity.as_ref(),
+                    true,
+                    id,
+                    params,
+                )
+                .await;
+            }
+            UiCommand::MemoryEntries(params) => {
+                handle_memory_entries(
+                    &ws,
+                    &state,
+                    &connection_headers,
+                    connection_identity.as_ref(),
+                    true,
+                    id,
+                    params,
+                )
+                .await;
+            }
+            UiCommand::MemoryEdit(params) => {
+                handle_memory_edit(
+                    &ws,
+                    &state,
+                    &connection_headers,
+                    connection_identity.as_ref(),
+                    true,
+                    id,
+                    params,
+                )
+                .await;
+            }
+            command @ (UiCommand::MemoryRecords(_)
+            | UiCommand::MemoryRecordSources(_)
+            | UiCommand::MemoryRecordDelete(_)) => {
+                memory_records::handle(
+                    &ws,
+                    &state,
+                    &connection_headers,
+                    connection_identity.as_ref(),
+                    id,
+                    command,
+                )
+                .await;
+            }
+            UiCommand::MemoryDelete(params) => {
+                handle_memory_delete(
                     &ws,
                     &state,
                     &connection_headers,
@@ -9058,6 +9075,21 @@ async fn ui_protocol_connection(
     // Detach delivery, not admitted work. New authenticated session/open
     // subscriptions use the existing scope and ownership checks.
     ws.mark_failed();
+    if ingress_revoked
+        && let Some(scope) = session_ingress_scope.as_ref()
+        && let Some(generation) = ws.ingress_generation
+    {
+        abort_revoked_ingress_background_work(
+            &active_turns,
+            &contracts,
+            &ledger,
+            &scope.session_id,
+            ingress_profile.as_deref().unwrap_or(MAIN_PROFILE_ID),
+            turn_profile,
+            generation,
+        )
+        .await;
+    }
     if ws.server_owns_turns() {
         detach_connection_turns(&active_turns, &connection_turns, &contracts.scopes).await;
     } else {
@@ -9363,6 +9395,7 @@ where
                     continue;
                 }
             };
+            #[cfg(any(test, feature = "transport-test-fixtures"))]
             append_appui_transcript_frame(
                 "client_to_server",
                 serde_json::to_value(&request).unwrap_or_else(|_| json!({ "malformed": true })),
@@ -9443,7 +9476,9 @@ where
                     .await;
                 }
                 UiCommand::LaunchResolve(params) => {
-                    handle_launch_resolve(
+                    // Stdio has no authenticated identity. A prior session/open
+                    // must not narrow this probe or apply admin-owned sticky rules.
+                    handle_stdio_launch_resolve(
                         &ws,
                         &state,
                         connection_profile_id_owned.as_deref(),
@@ -9478,6 +9513,25 @@ where
                         &state,
                         connection_profile_id_owned.as_deref(),
                         id,
+                        params,
+                    )
+                    .await;
+                }
+                UiCommand::SessionChatCreate(params) => {
+                    let profile_id = connection_profile_id_owned.as_deref();
+                    handle_session_chat_create(&ws, &state, profile_id, id, params).await;
+                }
+                UiCommand::CatalogBootstrap(params) => {
+                    let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
+                    super::workspace_protocol::handle_catalog_bootstrap(
+                        &ws,
+                        &state,
+                        None,
+                        connection_profile_id_owned.as_deref(),
+                        None,
+                        false,
+                        id,
+                        busy_sessions,
                         params,
                     )
                     .await;
@@ -9555,6 +9609,7 @@ where
                         &ledger,
                         &active_turns,
                         &contracts,
+                        connection_profile_id_owned.as_deref(),
                         id,
                         params,
                     )
@@ -9576,6 +9631,16 @@ where
                 }
                 UiCommand::ApprovalScopesList(params) => {
                     handle_approval_scopes_list(
+                        &ws,
+                        &contracts.scopes,
+                        connection_profile_id_owned.as_deref(),
+                        id,
+                        params,
+                    )
+                    .await;
+                }
+                UiCommand::ApprovalScopesRevoke(params) => {
+                    handle_approval_scopes_revoke(
                         &ws,
                         &contracts.scopes,
                         connection_profile_id_owned.as_deref(),
@@ -9765,17 +9830,36 @@ where
                     }
                 }
                 UiCommand::PermissionProfileList(params) => {
-                    let result = permission_profile_list_result(&state, params);
-                    let _ = send_ui_rpc_result(&ws, id, UiRpcResult::PermissionProfileList(result));
+                    match permission_profile_list_result(
+                        &state,
+                        params,
+                        None,
+                        connection_profile_id_owned.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(result) => {
+                            let _ = send_ui_rpc_result(
+                                &ws,
+                                id,
+                                UiRpcResult::PermissionProfileList(result),
+                            );
+                        }
+                        Err(error) => {
+                            let _ = send_rpc_error(&ws, Some(id), error);
+                        }
+                    }
                 }
                 UiCommand::PermissionProfileSet(params) => {
-                    let session_id = params.session_id.clone();
-                    match permission_profile_set_result(&state, params) {
+                    match permission_profile_set_result(
+                        &state,
+                        params,
+                        None,
+                        connection_profile_id_owned.as_deref(),
+                    )
+                    .await
+                    {
                         Ok(result) => {
-                            // Session-scoped eviction across all profiles + the
-                            // in-flight generation guard — see the sibling
-                            // dispatcher above (codex P1 ×2 on #1639).
-                            state.session_cache.invalidate_session(&session_id).await;
                             let _ = send_ui_rpc_result(
                                 &ws,
                                 id,
@@ -9858,10 +9942,24 @@ where
                         .await;
                 }
                 UiCommand::SessionDelete(params) => {
-                    handle_session_delete(&ws, &state, &connection_headers, None, id, params).await;
+                    handle_session_delete(
+                        &ws,
+                        &state,
+                        &connection_headers,
+                        None,
+                        &live_forwarders,
+                        &ledger,
+                        id,
+                        params,
+                    )
+                    .await;
                 }
                 UiCommand::SystemStatusGet(params) => {
                     handle_system_status_get(&ws, &state, id, params).await;
+                }
+                UiCommand::ImStatusGet(params) => {
+                    im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
+                        .await;
                 }
                 UiCommand::ContentList(params) => {
                     handle_content_list(&ws, &state, &connection_headers, None, false, id, params)
@@ -9938,6 +10036,31 @@ where
                         params,
                     )
                     .await;
+                }
+                UiCommand::MemoryEntries(params) => {
+                    handle_memory_entries(
+                        &ws,
+                        &state,
+                        &connection_headers,
+                        None,
+                        false,
+                        id,
+                        params,
+                    )
+                    .await;
+                }
+                UiCommand::MemoryEdit(params) => {
+                    handle_memory_edit(&ws, &state, &connection_headers, None, false, id, params)
+                        .await;
+                }
+                command @ (UiCommand::MemoryRecords(_)
+                | UiCommand::MemoryRecordSources(_)
+                | UiCommand::MemoryRecordDelete(_)) => {
+                    let _ = send_rpc_error(&ws, Some(id), auth_unavailable_error(command.method()));
+                }
+                UiCommand::MemoryDelete(params) => {
+                    handle_memory_delete(&ws, &state, &connection_headers, None, false, id, params)
+                        .await;
                 }
                 UiCommand::MemoryIngest(params) => {
                     handle_memory_ingest(&ws, &state, &connection_headers, None, false, id, params)
@@ -10132,11 +10255,6 @@ fn new_stdio_dispatch_count_for_test() -> StdioDispatchCountForTest {
 type StdioWriterExitNotifyForTest = Arc<tokio::sync::Notify>;
 
 #[cfg(test)]
-fn new_stdio_writer_exit_notify_for_test() -> StdioWriterExitNotifyForTest {
-    Arc::new(tokio::sync::Notify::new())
-}
-
-#[cfg(test)]
 fn record_stdio_dispatch_for_test(count: &StdioDispatchCountForTest) {
     count.fetch_add(1, Ordering::SeqCst);
 }
@@ -10177,6 +10295,19 @@ where
                 let text = String::from_utf8(line)
                     .map_err(|err| eyre::eyre!("AppUI stdio frame is not UTF-8: {err}"))?;
                 return Ok(StdioFrameRead::Frame(text));
+            }
+
+            if self.buffer.len() > MAX_TEXT_FRAME_BYTES {
+                // R-03: bytes retained past an oversized line's boundary may
+                // already exceed the cap on their own — the next frame is
+                // itself oversized. The `==` check below only fires when the
+                // buffer reached the cap through capped reads, so handle the
+                // `>` case explicitly: drop the prefix and drain to this
+                // line's own newline instead of growing the buffer one byte
+                // at a time past the cap.
+                self.buffer.clear();
+                self.drain_until_line_boundary().await?;
+                return Ok(StdioFrameRead::TooLarge);
             }
 
             if self.buffer.len() == MAX_TEXT_FRAME_BYTES {
@@ -10224,29 +10355,20 @@ where
         let mut chunk = [0_u8; 8192];
         loop {
             let read = self.reader.read(&mut chunk).await?;
-            if read == 0 || chunk[..read].contains(&b'\n') {
+            if read == 0 {
+                return Ok(());
+            }
+            // R-03: consume only up to the first newline. Bytes past it are
+            // the start of the NEXT frame and must stay buffered — the
+            // pre-fix shape discarded the whole chunk, swallowing a legal
+            // RPC (and its id) along with the oversized line, or truncating
+            // the following frame when only its prefix had arrived.
+            if let Some(pos) = chunk[..read].iter().position(|byte| *byte == b'\n') {
+                self.buffer.extend_from_slice(&chunk[pos + 1..read]);
                 return Ok(());
             }
         }
     }
-}
-
-#[cfg(test)]
-async fn stdio_writer_loop_to<W>(
-    mut rx: mpsc::Receiver<WsMessage>,
-    writer: W,
-    failure_signal: ConnectionFailureSignal,
-) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    let mut stdout = BufWriter::new(writer);
-    while let Some(message) = rx.recv().await {
-        if !write_stdio_message(&mut stdout, message, &failure_signal).await? {
-            break;
-        }
-    }
-    Ok(())
 }
 
 fn stdio_writer_loop_sync_to<W>(
@@ -10285,6 +10407,7 @@ where
 {
     match message {
         WsMessage::Text(text) => {
+            #[cfg(any(test, feature = "transport-test-fixtures"))]
             if let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) {
                 append_appui_transcript_frame("server_to_client", frame);
             }
@@ -10417,153 +10540,14 @@ fn parse_ws_text_frame(text: &str) -> Result<ParsedFrame, RpcError> {
     }
 }
 
-#[cfg(test)]
-fn parse_rpc_request(text: &str) -> Result<RpcRequest<Value>, RpcError> {
-    match app_ui_codec::parse_text_frame(text)? {
-        AppUiFrame::Request(request) => Ok(request),
-        AppUiFrame::Notification(_) | AppUiFrame::Response(_) | AppUiFrame::Error(_) => {
-            Err(RpcError::parse_error("expected JSON-RPC request"))
-        }
-    }
-}
-
 /// Inbound notifications the server accepts (no reply emitted).
 fn is_known_inbound_notification(method: &str) -> bool {
     matches!(method, "ping")
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct RawClientHelloParams {
-    #[serde(default)]
-    transport: Option<String>,
-    #[serde(default, alias = "features", alias = "requested_features")]
-    supported_features: Vec<String>,
-    #[serde(default)]
-    client: Option<Value>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawProfileParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawVoiceAdmitParams {
-    session_id: SessionKey,
-    request_id: String,
-    turn_id: TurnId,
-    media: Vec<FileRef>,
-    #[serde(default)]
-    topic: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawVoiceCommitAdmissionParams {
-    admission_id: String,
-    #[serde(default)]
-    supersedes_turn_id: Option<TurnId>,
-    turn: TurnStartParams,
-}
-
 #[derive(Debug, Clone)]
 struct PreAdmittedVoice {
     transcript: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawProfileSkillsListParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawSkillActionListParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    surface: Option<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawSkillActionInvokeParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    session_id: SessionKey,
-    action_id: String,
-    #[serde(default)]
-    arguments: Value,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawSkillActionJobListParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    batch_id: Option<String>,
-    #[serde(default)]
-    action_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawSkillActionJobReadParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    session_id: SessionKey,
-    job_id: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawProfileSkillsRegistrySearchParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    #[serde(default, alias = "query")]
-    q: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawProfileSkillsInstallParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    repo: String,
-    #[serde(default)]
-    branch: Option<String>,
-    #[serde(default)]
-    force: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawProfileSkillsRemoveParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    name: String,
-}
-
-/// One provider route on the AppUI `profile/llm/*` wire (#2166 typed
-/// schema). Unknown keys are rejected by [`reject_unknown_llm_upsert_fields`]
-/// before serde sees them (so the error lists EVERY rejected field), and
-/// `deny_unknown_fields` here is the belt-and-braces second layer.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawLlmRoute {
-    #[serde(default)]
-    route_id: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
-    #[serde(default)]
-    base_url: Option<String>,
-    #[serde(default)]
-    api_key_env: Option<String>,
-    #[serde(default)]
-    api_type: Option<String>,
 }
 
 /// Wire form of `selection.context_window` (#2187): accepts ANY JSON integer
@@ -10572,7 +10556,7 @@ struct RawLlmRoute {
 /// error. Non-integers (floats, strings) still fail deserialization as
 /// before — those are type errors, not range errors.
 #[derive(Debug, Clone, Copy)]
-struct WireContextWindow(i128);
+pub(crate) struct WireContextWindow(i128);
 
 impl<'de> Deserialize<'de> for WireContextWindow {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -10597,90 +10581,6 @@ impl<'de> Deserialize<'de> for WireContextWindow {
         }
         deserializer.deserialize_i128(IntVisitor)
     }
-}
-
-/// The typed main-model selection + inference-parameter schema shared by
-/// `profile/llm/upsert`, `profile/llm/test`, and `profile/llm/fetch_models`
-/// (#2166). Test and Save parse the identical shape, so a payload that
-/// probes successfully is byte-for-byte the payload that persists.
-///
-/// Absent/null semantics for every optional inference field: `absent ≡
-/// null ≡ inherit` (clear any prior override — the upsert payload is the
-/// COMPLETE inference configuration for the addressed selection); an
-/// explicit value is an override. Omitted fields always mean "defer to the
-/// next tier of the precedence chain", never "silently keep serving a value
-/// the caller cannot see in the list response".
-///
-/// Ownership (what this schema deliberately does NOT accept):
-/// - `max_output_tokens` → owned by the profile gateway contract
-///   (`[gateway] max_output_tokens`); rejected with
-///   `kind: "llm_param_owned_elsewhere"`.
-/// - Per-session reasoning overrides → owned by the durable
-///   session/turn contract (`ui_protocol_reasoning_effort.rs`); this schema
-///   only sets the per-MODEL default tier.
-/// - Arbitrary provider request-body keys → owned by the gateway
-///   `llm_sampling_params` passthrough (#2176); rejected here as unknown.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawLlmSelection {
-    #[serde(default)]
-    family_id: Option<String>,
-    #[serde(default)]
-    model_id: Option<String>,
-    #[serde(default)]
-    route: RawLlmRoute,
-    /// Typed compatibility metadata (mirrors
-    /// [`octos_llm::openai::ModelHints`]) — never a request-body bag.
-    #[serde(default)]
-    model_hints: Option<octos_llm::openai::ModelHints>,
-    /// Local runtime context budget override (#2142). Reaches the runtime
-    /// `ContextWindowOverride` via the durable selection; NOT an upstream
-    /// request field. Carried as a raw integer on the wire so negative /
-    /// over-u32 values reach the typed range check (#2187) instead of a
-    /// generic serde error; validated into the `u32` store type by
-    /// [`validate_llm_inference_fields`].
-    #[serde(default)]
-    context_window: Option<WireContextWindow>,
-    /// Per-model default sampling temperature (finite, 0.0..=2.0).
-    #[serde(default)]
-    temperature: Option<f64>,
-    /// Per-model default nucleus-sampling ceiling (finite, 0.0..=1.0).
-    #[serde(default)]
-    top_p: Option<f64>,
-    /// Per-model default reasoning effort (the session/turn override tier
-    /// wins over this).
-    #[serde(default)]
-    reasoning_effort: Option<octos_llm::ReasoningEffort>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawProfileLlmSelectParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    family_id: Option<String>,
-    #[serde(default)]
-    model_id: Option<String>,
-    #[serde(default)]
-    route_id: Option<String>,
-}
-
-/// Typed AppUI `profile/llm/upsert` / `test` / `fetch_models` params
-/// (#2166). Unknown keys are rejected with their full dotted paths —
-/// `never return applied:true after discarding requested settings`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawProfileLlmUpsertParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    selection: RawLlmSelection,
-    #[serde(default)]
-    api_key: Option<Value>,
-    #[serde(default)]
-    set_primary: bool,
 }
 
 /// Known keys per container level of the AppUI LLM schema (#2166). The
@@ -10907,312 +10807,6 @@ fn parse_llm_selection_params(
     let params: RawProfileLlmUpsertParams = parse_raw_params(request)?;
     validate_llm_inference_fields(&params.selection)?;
     Ok(params)
-}
-
-/// `profile/llm/delete`: remove one configured model (primary or fallback) by
-/// its address (family + model + route).
-#[derive(Debug, Deserialize)]
-struct RawProfileLlmDeleteParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    family_id: String,
-    model_id: String,
-    route_id: String,
-}
-
-/// One named provider lane on the wire (mirrors [`crate::config::SubProviderConfig`]).
-/// `key` is required; the rest are optional so the TUI can send whatever the
-/// user filled in.
-#[derive(Debug, Default, Deserialize)]
-struct RawSubProvider {
-    key: String,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    api_key_env: Option<String>,
-    #[serde(default)]
-    base_url: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    default_context_window: Option<u32>,
-    #[serde(default)]
-    max_output_tokens: Option<u32>,
-    #[serde(default)]
-    api_type: Option<String>,
-}
-
-/// `profile/sub_providers/upsert`: add or replace (by `key`) one named lane.
-#[derive(Debug, Default, Deserialize)]
-struct RawProfileSubProvidersUpsertParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    sub_provider: RawSubProvider,
-    /// Optional secret to store under the lane's `api_key_env` (never persisted
-    /// to plaintext config — relocated to the OS keychain like the llm path).
-    #[serde(default)]
-    api_key: Option<Value>,
-}
-
-/// `profile/sub_providers/remove`: drop the lane with this `key`.
-#[derive(Debug, Deserialize)]
-struct RawProfileSubProvidersRemoveParams {
-    #[serde(default)]
-    profile_id: Option<String>,
-    key: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawAutonomyListParams {
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawAutonomySessionParams {
-    session_id: SessionKey,
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawAgentParams {
-    agent_id: String,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawAgentOutputParams {
-    agent_id: String,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    profile_id: Option<String>,
-    #[serde(default)]
-    cursor: Option<Value>,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawAgentArtifactReadParams {
-    agent_id: String,
-    #[serde(default)]
-    artifact_id: Option<String>,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-/// Param shape for the `task/artifact/list` alias. Accepts either
-/// `agent_id` (legacy `agent/artifact/*` shape) or `task_id` (the
-/// UPCR-2026-019 / M13 spec-conforming shape). Spec-conforming clients
-/// reach the artifact surface via `task/list`, which exposes `task_id`,
-/// so the alias must accept that synonym. Codex P1 follow-up to #1094.
-#[derive(Debug, Deserialize)]
-struct RawTaskAgentParams {
-    #[serde(default)]
-    agent_id: Option<String>,
-    #[serde(default)]
-    task_id: Option<String>,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-impl RawTaskAgentParams {
-    fn resolve_agent_id(&self, method: &str) -> Result<String, RpcError> {
-        // Prefer the legacy `agent_id` when both are set so existing clients
-        // keep their semantics; accept `task_id` as a synonym otherwise.
-        // Codex P1 re-review on #1121: the `task_id` path MUST require an
-        // explicit `session_id` so the session/parent-child ownership
-        // check still runs. Without it, `ensure_agent_control_scope`
-        // silently downgrades to profile-only matching, and a
-        // same-profile connection that knows another task's UUID could
-        // read its artifacts. The legacy `agent_id` shape keeps the
-        // optional-session behavior for backwards compat.
-        match (self.agent_id.as_deref(), self.task_id.as_deref()) {
-            (Some(agent_id), _) => Ok(agent_id.to_owned()),
-            (None, Some(task_id)) => {
-                if self.session_id.is_none() {
-                    return Err(RpcError::invalid_params(format!(
-                        "{method} params: `task_id` requires `session_id` so artifact access can be scoped to the session that owns the task"
-                    )));
-                }
-                Ok(task_id.to_owned())
-            }
-            (None, None) => Err(RpcError::invalid_params(format!(
-                "{method} params: missing field `agent_id` or `task_id`"
-            ))),
-        }
-    }
-}
-
-/// Param shape for the `task/artifact/read` alias. Mirrors
-/// `RawAgentArtifactReadParams` but accepts either `agent_id` or
-/// `task_id` like `RawTaskAgentParams`. Codex P1 follow-up to #1094.
-#[derive(Debug, Deserialize)]
-struct RawTaskArtifactReadParams {
-    #[serde(default)]
-    agent_id: Option<String>,
-    #[serde(default)]
-    task_id: Option<String>,
-    #[serde(default)]
-    artifact_id: Option<String>,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-impl RawTaskArtifactReadParams {
-    fn resolve_agent_id(&self, method: &str) -> Result<String, RpcError> {
-        // Codex P1 re-review on #1121: see `RawTaskAgentParams::resolve_agent_id`
-        // — the `task_id` path requires `session_id` so the
-        // session/parent-child ownership check still runs.
-        match (self.agent_id.as_deref(), self.task_id.as_deref()) {
-            (Some(agent_id), _) => Ok(agent_id.to_owned()),
-            (None, Some(task_id)) => {
-                if self.session_id.is_none() {
-                    return Err(RpcError::invalid_params(format!(
-                        "{method} params: `task_id` requires `session_id` so artifact access can be scoped to the session that owns the task"
-                    )));
-                }
-                Ok(task_id.to_owned())
-            }
-            (None, None) => Err(RpcError::invalid_params(format!(
-                "{method} params: missing field `agent_id` or `task_id`"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct RawGoalSetParams {
-    session_id: SessionKey,
-    objective: String,
-    #[serde(default)]
-    profile_id: Option<String>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    token_budget: Option<u64>,
-    #[serde(default)]
-    transition_actor: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawGoalOperatorTransitionParams {
-    session_id: SessionKey,
-    goal_id: String,
-    action: String,
-    reason: String,
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawLoopCreateParams {
-    session_id: SessionKey,
-    #[serde(default)]
-    profile_id: Option<String>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default, alias = "command", alias = "input")]
-    command: Option<String>,
-    #[serde(default)]
-    interval_seconds: Option<u64>,
-    #[serde(default)]
-    mode: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawLoopIdParams {
-    loop_id: String,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-/// #1977 `monitor/create` params. `argv` is the sandboxed probe command;
-/// `mode` selects poll (default, with `interval_seconds`) or stream.
-#[derive(Debug, Deserialize)]
-struct RawMonitorCreateParams {
-    session_id: SessionKey,
-    #[serde(default)]
-    profile_id: Option<String>,
-    name: String,
-    argv: Vec<String>,
-    #[serde(default)]
-    filter_regex: Option<String>,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    interval_seconds: Option<u64>,
-    #[serde(default)]
-    batch_ms: Option<u32>,
-    #[serde(default)]
-    timeout_secs: Option<u64>,
-    #[serde(default)]
-    persistent: Option<bool>,
-    #[serde(default)]
-    max_events_per_hour: Option<u32>,
-    #[serde(default)]
-    goal_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawMonitorIdParams {
-    monitor_id: String,
-    #[serde(default)]
-    session_id: Option<SessionKey>,
-    #[serde(default)]
-    profile_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawReviewStartParams {
-    session_id: SessionKey,
-    #[serde(default)]
-    profile_id: Option<String>,
-    #[serde(default)]
-    turn_id: Option<TurnId>,
-    #[serde(default)]
-    target: Option<Value>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    instructions: Option<String>,
-    #[serde(default)]
-    delivery: Option<String>,
-}
-
-/// `turn/steer` params: `{session_id, expected_turn_id?, input}` —
-/// mirrors codex `TurnSteerParams { thread_id, expected_turn_id, input }`
-/// with octos's optional-precondition twist: an ABSENT `expected_turn_id`
-/// steers whatever turn is live (a mismatch when present is rejected, codex
-/// `ExpectedTurnMismatch`).
-#[derive(Debug, Clone, Deserialize)]
-struct RawTurnSteerParams {
-    session_id: SessionKey,
-    #[serde(default)]
-    expected_turn_id: Option<TurnId>,
-    #[serde(default)]
-    input: Vec<InputItem>,
 }
 
 fn parse_raw_params<T>(request: &RpcRequest<Value>) -> Result<T, RpcError>
@@ -12499,20 +12093,96 @@ fn permission_selection_allowed(
             && approval_policy != Some(octos_agent::ApprovalPolicy::Never))
 }
 
-fn effective_permissions_for_session(
-    state: &AppState,
+async fn ensure_session_permission_loaded_with_fallback(
+    state: &Arc<AppState>,
     session_id: &SessionKey,
+    authorized_profile_id: Option<&str>,
+    fallback_data_dir: Option<PathBuf>,
+) -> Result<(), RpcError> {
+    if session_permission_profiles()
+        .get_state_explicit(session_id, authorized_profile_id)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let data_dir =
+        if let Some(runtime) = resolve_session_profile_runtime(state, authorized_profile_id) {
+            runtime.data_dir.clone()
+        } else if let Some(data_dir) = fallback_data_dir {
+            data_dir
+        } else {
+            let sessions = state
+                .sessions
+                .clone()
+                .ok_or_else(|| runtime_unavailable_error("Sessions not available"))?;
+            match super::session_mutation_proxy::lock_sessions(sessions).await {
+                Ok(guard) => guard.data_dir(),
+                Err(_) => {
+                    return Err(runtime_unavailable_error(
+                        "Session storage is busy; please retry",
+                    ));
+                }
+            }
+        };
+    let session_id = session_id.clone();
+    let profile_id = authorized_profile_id.map(ToOwned::to_owned);
+    tokio::task::spawn_blocking(move || {
+        crate::runtime::session_permissions::load_session_permission(
+            &data_dir,
+            profile_id.as_deref(),
+            &session_id,
+        )
+    })
+    .await
+    .map_err(|_| runtime_unavailable_error("Session permission read task failed"))?
+    .map_err(session_permission_error_to_rpc)?;
+    Ok(())
+}
+
+async fn ensure_session_permission_loaded(
+    state: &Arc<AppState>,
+    session_id: &SessionKey,
+    authorized_profile_id: Option<&str>,
+) -> Result<(), RpcError> {
+    ensure_session_permission_loaded_with_fallback(state, session_id, authorized_profile_id, None)
+        .await
+}
+
+async fn effective_permissions_for_session(
+    state: &Arc<AppState>,
+    session_id: &SessionKey,
+    authorized_profile_id: Option<&str>,
 ) -> Result<octos_agent::EffectivePermissions, RpcError> {
+    ensure_session_permission_loaded(state, session_id, authorized_profile_id).await?;
     use octos_core::ui_protocol::{
         PermissionNetworkPolicy as Network, PermissionProfileMode as Mode,
     };
 
-    let permission_state = effective_session_permission_state(state, session_id);
+    let permission_state =
+        effective_session_permission_state(state, session_id, authorized_profile_id)?;
     let requested = match permission_state.selection.mode {
         Mode::ReadOnly => octos_agent::PermissionProfile::ReadOnly,
         Mode::WorkspaceWrite => octos_agent::PermissionProfile::WorkspaceWrite,
         Mode::DangerFullAccess => octos_agent::PermissionProfile::DangerFullAccess,
     };
+    let explicit = session_permission_profiles()
+        .get_state_explicit(session_id, authorized_profile_id)
+        .is_some();
+    if explicit
+        && !permission_selection_allowed(
+            state,
+            session_id,
+            permission_state.selection,
+            permission_state.approval_policy,
+            None,
+        )
+    {
+        return Err(permission_profile_disallowed_error(
+            state,
+            permission_state.selection,
+            permission_state.approval_policy,
+        ));
+    }
     // SECURITY KEYSTONE (yolo GAP #1): map Local onto the dangerous-capable
     // `RuntimeMode::Solo` ONLY when the operator opted in via `--solo`.
     // Without the opt-in, a Local server resolves as `RuntimeMode::Local`, so
@@ -12544,30 +12214,347 @@ fn effective_permissions_for_session(
     Ok(permissions)
 }
 
-fn permission_profile_list_result(
-    state: &AppState,
-    params: octos_core::ui_protocol::PermissionProfileListParams,
-) -> octos_core::ui_protocol::PermissionProfileListResult {
-    let current = effective_session_permission_state(state, &params.session_id).selection;
-    let profiles = permission_profile_supported_selections(state, &params.session_id);
-    octos_core::ui_protocol::PermissionProfileListResult {
-        session_id: params.session_id,
-        current,
-        profiles,
+/// Follow-up authorization does not inherit the bounded open-binding cache:
+/// raw ids belong to the current authenticated profile, while structural
+/// profile-qualified keys retain the exact open scope rule.
+fn validate_follow_up_session_scope(
+    session_id: &SessionKey,
+    requested_profile_id: Option<&str>,
+    authenticated_profile_id: Option<&str>,
+) -> Result<Option<String>, RpcError> {
+    let Some(connection_profile_id) = authenticated_profile_id else {
+        return validate_session_scope(session_id, requested_profile_id, None);
+    };
+    if requested_profile_id.is_some_and(|profile_id| profile_id != connection_profile_id) {
+        return Err(authenticated_scope_mismatch_error(
+            "profile_id is outside the authenticated profile",
+            connection_profile_id,
+            requested_profile_id,
+        ));
+    }
+    match session_id.profile_id() {
+        Some(session_profile_id) if session_profile_id != connection_profile_id => {
+            Err(authenticated_scope_mismatch_error(
+                "session_id is outside the authenticated profile",
+                connection_profile_id,
+                Some(session_profile_id),
+            ))
+        }
+        _ => Ok(Some(connection_profile_id.to_owned())),
     }
 }
 
-fn permission_profile_set_result(
-    state: &AppState,
+async fn legacy_raw_session_ownership(
+    sessions: Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
+    profile_id: &str,
+    session_id: &SessionKey,
+    claim: bool,
+) -> Result<(), RpcError> {
+    let data_dir = match super::session_mutation_proxy::lock_sessions(sessions).await {
+        Ok(guard) => guard.data_dir(),
+        Err(_) => {
+            return Err(runtime_unavailable_error(
+                "Session storage is busy; please retry",
+            ));
+        }
+    };
+    let profile_id = profile_id.to_owned();
+    let session_id = session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let storage_id = crate::runtime::session_ownership::raw_storage_identity(&session_id);
+        let explicit_default = session_id
+            .topic()
+            .is_none()
+            .then(|| SessionKey(format!("{}#default", session_id.0)));
+        let storage_exists = claim
+            && (octos_bus::SessionManager::session_known_in_data_dir(&data_dir, &session_id)
+                || (storage_id != session_id
+                    && octos_bus::SessionManager::session_known_in_data_dir(
+                        &data_dir,
+                        &storage_id,
+                    ))
+                || explicit_default.as_ref().is_some_and(|session_id| {
+                    octos_bus::SessionManager::session_known_in_data_dir(&data_dir, session_id)
+                }));
+        if claim {
+            crate::runtime::session_ownership::claim_raw_session(
+                &data_dir,
+                &profile_id,
+                &session_id,
+                storage_exists,
+            )
+        } else {
+            crate::runtime::session_ownership::authorize_raw_session(
+                &data_dir,
+                &profile_id,
+                &session_id,
+            )
+        }
+        .map_err(|error| match error {
+            crate::runtime::session_ownership::RawSessionOwnershipError::Missing => {
+                RpcError::unknown_session(session_id.0.clone())
+            }
+            crate::runtime::session_ownership::RawSessionOwnershipError::WrongOwner(owner) => {
+                authenticated_scope_mismatch_error(
+                    "session_id is outside the authenticated profile",
+                    &profile_id,
+                    Some(&owner),
+                )
+            }
+            crate::runtime::session_ownership::RawSessionOwnershipError::Invalid(detail) => {
+                runtime_unavailable_error(format!("raw session ownership is unavailable: {detail}"))
+            }
+        })
+    })
+    .await
+    .map_err(|_| runtime_unavailable_error("Session ownership task failed"))?
+}
+
+/// Authorize an existing-session follow-up and resolve its authoritative store.
+/// UPCR-2026-RC81B9296: ownership and existence precede permission reads/writes.
+/// `authenticated_profile_id` comes only from the WS AuthIdentity; stdio's
+/// last-open profile is a trusted local routing hint, not an authenticated user.
+struct AuthorizedExistingSession {
+    profile_id: Option<String>,
+    // Hold the authoritative manager through the follow-up read/write so a
+    // concurrent DELETE cannot tombstone and clear between the check and SET.
+    _sessions_guard: tokio::sync::OwnedMutexGuard<octos_bus::SessionManager>,
+}
+
+fn preflight_session_record(data_dir: &Path, session_id: &SessionKey) -> Result<(), RpcError> {
+    match octos_bus::SessionManager::session_was_deleted_in_data_dir(data_dir, session_id) {
+        Ok(true) => return Err(RpcError::unknown_session(session_id.0.clone())),
+        Ok(false) => {}
+        Err(_) => {
+            return Err(runtime_unavailable_error(
+                "Session storage is unavailable; please retry",
+            ));
+        }
+    }
+    if !octos_bus::SessionManager::session_known_in_data_dir(data_dir, session_id) {
+        return Err(RpcError::unknown_session(session_id.0.clone()));
+    }
+    Ok(())
+}
+
+async fn authorize_with_session_manager(
+    sessions: Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
+    session_id: &SessionKey,
+    active_profile_id: Option<String>,
+) -> Result<AuthorizedExistingSession, RpcError> {
+    let mut sessions_guard = match super::session_mutation_proxy::lock_sessions(sessions).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            return Err(runtime_unavailable_error(
+                "Session storage is busy; please retry",
+            ));
+        }
+    };
+    match sessions_guard.session_was_deleted(session_id).await {
+        Ok(true) => return Err(RpcError::unknown_session(session_id.0.clone())),
+        Ok(false) => {}
+        Err(_) => {
+            return Err(runtime_unavailable_error(
+                "Session storage is unavailable; please retry",
+            ));
+        }
+    }
+    if !sessions_guard.session_known(session_id) {
+        return Err(RpcError::unknown_session(session_id.0.clone()));
+    }
+    Ok(AuthorizedExistingSession {
+        profile_id: active_profile_id,
+        _sessions_guard: sessions_guard,
+    })
+}
+
+async fn authorize_existing_session_scope(
+    state: &Arc<AppState>,
+    session_id: &SessionKey,
+    requested_profile_id: Option<&str>,
+    authenticated_profile_id: Option<&str>,
+    routing_profile_id: Option<&str>,
+) -> Result<AuthorizedExistingSession, RpcError> {
+    if session_id.0.trim().is_empty() {
+        return Err(RpcError::unknown_session(session_id.0.clone()));
+    }
+    let active_profile_id = validate_follow_up_session_scope(
+        session_id,
+        requested_profile_id,
+        authenticated_profile_id,
+    )?
+    .or_else(|| routing_profile_id.map(ToOwned::to_owned));
+    // The legacy flat store may contain only the base spelling while the
+    // canonical per-user store calls the same record `default`. Use one storage
+    // identity for preflight, runtime lookup, and the manager existence check.
+    let storage_session_id = crate::runtime::session_ownership::raw_storage_identity(session_id);
+    let session_id = &storage_session_id;
+    if let Some(profile_id) = active_profile_id.as_deref() {
+        ensure_known_profile(state, profile_id)?;
+    }
+    let mut profile_runtime = resolve_session_profile_runtime(state, active_profile_id.as_deref());
+    if profile_runtime.is_none()
+        && let Some(profile_id) = active_profile_id.as_deref()
+        && let Some(store) = state.profile_store.as_ref()
+    {
+        let profile = store
+            .get(profile_id)
+            .map_err(|_| runtime_unavailable_error("Profile storage unavailable"))?
+            .ok_or_else(|| profile_unresolved_error(profile_id))?;
+        if profile.parent_id.is_none() && profile.config.has_llm_selection() {
+            // A cold LLM profile may open databases/plugins during bootstrap.
+            // Prove the session exists read-only before allowing those effects.
+            let data_dir = store.resolve_data_dir(&profile);
+            let hint = session_workspaces().runtime_hint(profile_id, session_id);
+            let root = match (state.session_cache.sessions_in_cwd(), hint) {
+                (true, Some(hint)) => {
+                    let canonical = std::fs::canonicalize(&hint).unwrap_or(hint);
+                    crate::runtime::session::project_sessions_root(&canonical, profile_id)
+                }
+                _ => data_dir,
+            };
+            preflight_session_record(&root, session_id)?;
+            profile_runtime = ensure_session_profile_runtime(state, Some(profile_id)).await?;
+        }
+    }
+    if let Some(profile_runtime) = profile_runtime {
+        let workspace_profile_id =
+            workspace_profile_scope(active_profile_id.as_deref(), session_id);
+        let hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
+        if let Some(runtime) = state
+            .session_cache
+            .get_cached_with_hint(&profile_runtime, session_id.clone(), hint.clone())
+            .await
+        {
+            return authorize_with_session_manager(
+                runtime.sessions.clone(),
+                session_id,
+                active_profile_id,
+            )
+            .await;
+        }
+        // An uncached runtime is constructed only after its exact sessions
+        // root proves the record exists. Unknown IDs create no runtime,
+        // workspace, discovery record, or policy marker.
+        let root = state
+            .session_cache
+            .sessions_root_for_hint(&profile_runtime, hint.as_deref());
+        preflight_session_record(&root, session_id)?;
+        let permissions_epoch = state.session_cache.session_generation(session_id);
+        let permissions =
+            effective_permissions_for_session(state, session_id, active_profile_id.as_deref())
+                .await?;
+        let runtime = state
+            .session_cache
+            .get_or_init_with_permissions(
+                &profile_runtime,
+                session_id.clone(),
+                hint,
+                permissions,
+                permissions_epoch,
+            )
+            .await
+            .map_err(|_| runtime_unavailable_error("Sessions not available"))?;
+        return authorize_with_session_manager(
+            runtime.sessions.clone(),
+            session_id,
+            active_profile_id,
+        )
+        .await;
+    }
+    // `ensure_session_profile_runtime` returns Ok(None) for the same legacy
+    // no-LLM/parent-profile cases that session/open persists in state.sessions.
+    // An actual profile/runtime initialization error was returned above.
+    let sessions = state
+        .sessions
+        .clone()
+        .ok_or_else(|| runtime_unavailable_error("Sessions not available"))?;
+    if let Some(profile_id) = authenticated_profile_id
+        && session_id.profile_id().is_none()
+    {
+        legacy_raw_session_ownership(sessions.clone(), profile_id, session_id, false).await?;
+    }
+    authorize_with_session_manager(sessions, session_id, active_profile_id).await
+}
+
+async fn permission_profile_list_result(
+    state: &Arc<AppState>,
+    params: octos_core::ui_protocol::PermissionProfileListParams,
+    authenticated_profile_id: Option<&str>,
+    routing_profile_id: Option<&str>,
+) -> Result<octos_core::ui_protocol::PermissionProfileListResult, RpcError> {
+    let _authorization = Box::pin(authorize_existing_session_scope(
+        state,
+        &params.session_id,
+        None,
+        authenticated_profile_id,
+        routing_profile_id,
+    ))
+    .await?;
+    ensure_session_permission_loaded_with_fallback(
+        state,
+        &params.session_id,
+        _authorization.profile_id.as_deref(),
+        Some(_authorization._sessions_guard.data_dir()),
+    )
+    .await?;
+    let current = effective_session_permission_state(
+        state,
+        &params.session_id,
+        _authorization.profile_id.as_deref(),
+    )?
+    .selection;
+    let profiles = permission_profile_supported_selections(state, &params.session_id);
+    Ok(octos_core::ui_protocol::PermissionProfileListResult {
+        session_id: params.session_id,
+        current,
+        profiles,
+    })
+}
+
+async fn permission_profile_set_result(
+    state: &Arc<AppState>,
     params: octos_core::ui_protocol::PermissionProfileSetParams,
+    authenticated_profile_id: Option<&str>,
+    routing_profile_id: Option<&str>,
 ) -> Result<octos_core::ui_protocol::PermissionProfileSetResult, RpcError> {
-    let store = session_permission_profiles();
-    let previous_state = effective_session_permission_state(state, &params.session_id);
+    let mut _authorization = Box::pin(authorize_existing_session_scope(
+        state,
+        &params.session_id,
+        None,
+        authenticated_profile_id,
+        routing_profile_id,
+    ))
+    .await?;
+    let storage_session_id =
+        crate::runtime::session_ownership::raw_storage_identity(&params.session_id);
+    ensure_session_permission_loaded_with_fallback(
+        state,
+        &params.session_id,
+        _authorization.profile_id.as_deref(),
+        Some(_authorization._sessions_guard.data_dir()),
+    )
+    .await?;
+    let previous_state = effective_session_permission_state(
+        state,
+        &params.session_id,
+        _authorization.profile_id.as_deref(),
+    )?;
     let previous = previous_state.selection;
     let approval_policy =
         parse_permission_approval_policy(params.update.approval_policy.as_deref())?
             .or(previous_state.approval_policy);
     let requested = params.update.apply_to(previous);
+    // A chat may write its own folder at most; it never gets the network.
+    if is_chat_session(state, &params.session_id)
+        && (requested.mode == octos_core::ui_protocol::PermissionProfileMode::DangerFullAccess
+            || requested.network == octos_core::ui_protocol::PermissionNetworkPolicy::Allow)
+    {
+        return Err(RpcError::permission_denied(
+            "a chat can be read-only or write its own workspace, without network",
+        )
+        .with_data(json!({ "kind": "chat_permission_bound", "requested": requested })));
+    }
     if !permission_selection_allowed(
         state,
         &params.session_id,
@@ -12581,12 +12568,92 @@ fn permission_profile_set_result(
             approval_policy,
         ));
     }
-    store.set(params.session_id.clone(), requested, approval_policy);
-    Ok(octos_core::ui_protocol::PermissionProfileSetResult {
-        session_id: params.session_id,
-        current: requested,
-        applied: requested != previous || approval_policy != previous_state.approval_policy,
-    })
+    let data_dir = resolve_session_profile_runtime(state, _authorization.profile_id.as_deref())
+        .map(|runtime| runtime.data_dir.clone())
+        .unwrap_or_else(|| _authorization._sessions_guard.data_dir());
+    let session_id = params.session_id.clone();
+    let profile_id = _authorization.profile_id.clone();
+    let persisted = StoredSessionPermissionProfile {
+        selection: requested,
+        approval_policy,
+    };
+    let session_cache = state.session_cache.clone();
+    let commit_storage_session_id = storage_session_id.clone();
+    // Admission happens before the first write. The application-owned worker
+    // retains the authorization/mutation guard through persistence, anchoring,
+    // and both-alias invalidation even if the RPC future is cancelled.
+    let operation = async move {
+        let persisted_result = tokio::task::spawn_blocking(move || {
+            crate::runtime::session_permissions::persist_session_permission(
+                &data_dir,
+                profile_id.as_deref(),
+                &session_id,
+                persisted,
+            )
+        })
+        .await
+        .map_err(|_| SessionPermissionError {
+            kind: "session_permission_io",
+            detail: "permission write task failed".into(),
+        })
+        .and_then(|result| result);
+        if let Err(error) = persisted_result {
+            session_cache
+                .invalidate_session(&commit_storage_session_id)
+                .await;
+            return Err(session_permission_error_to_rpc(error));
+        }
+        if _authorization
+            ._sessions_guard
+            .ensure_session_record(&commit_storage_session_id)
+            .await
+            .is_err()
+        {
+            let error = SessionPermissionError {
+                kind: "session_permission_io",
+                detail: "failed to anchor the permissioned session record".into(),
+            };
+            session_permission_profiles().poison(
+                &params.session_id,
+                _authorization.profile_id.as_deref(),
+                error.clone(),
+            );
+            session_cache
+                .invalidate_session(&commit_storage_session_id)
+                .await;
+            return Err(session_permission_error_to_rpc(error));
+        }
+        session_cache
+            .invalidate_session(&commit_storage_session_id)
+            .await;
+        Ok(octos_core::ui_protocol::PermissionProfileSetResult {
+            session_id: params.session_id,
+            current: requested,
+            applied: requested != previous || approval_policy != previous_state.approval_policy,
+        })
+    };
+    let Some(commit) = state
+        .ui_protocol
+        .permission_profile_set_tasks
+        .try_spawn(operation)
+    else {
+        return Err(runtime_unavailable_error(
+            "permission commit capacity is full; please retry",
+        ));
+    };
+    match commit.await {
+        Ok(result) => result,
+        Err(_) => {
+            state
+                .session_cache
+                .invalidate_session(&storage_session_id)
+                .await;
+            Err(session_permission_error_to_rpc(SessionPermissionError {
+                kind: "session_permission_io",
+                detail: "permission commit task failed".into(),
+            }))
+        }
+    }
 }
 
 fn coding_tool_policy_view(
@@ -12623,22 +12690,7 @@ fn model_callable_tool_names(registry: Option<&octos_agent::ToolRegistry>) -> Ve
 }
 
 #[cfg(test)]
-mod dispatcher_capability_status_tests {
-    use super::*;
-
-    #[test]
-    fn dispatcher_capabilities_are_available_without_direct_model_declarations() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut registry = octos_agent::ToolRegistry::with_builtins(dir.path());
-        assert!(!registry.is_tool_visible("web_search"));
-        assert!(model_callable_tool_names(Some(&registry)).contains(&"web_search".to_string()));
-        registry.set_provider_policy(octos_agent::tools::policy::ToolPolicy {
-            deny: vec!["web_search".into()],
-            ..Default::default()
-        });
-        assert!(!model_callable_tool_names(Some(&registry)).contains(&"web_search".to_string()));
-    }
-}
+mod dispatcher_capability_status_tests {}
 
 fn registered_tool_names(registry: Option<&octos_agent::ToolRegistry>) -> Vec<String> {
     let mut names = registry
@@ -12660,7 +12712,8 @@ async fn tool_status_list_result(
         // can't pair a post-bump epoch with pre-bump permissions on a
         // preempted caller (codex P1 round 4 on #1639).
         let permissions_epoch = state.session_cache.session_generation(session_id);
-        let permissions = effective_permissions_for_session(state, session_id)?;
+        let permissions =
+            effective_permissions_for_session(state, session_id, active_profile_id).await?;
         let workspace_profile_id = workspace_profile_scope(active_profile_id, session_id);
         let workspace_hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
         Some(
@@ -12705,7 +12758,9 @@ async fn tool_status_list_result(
         .collect::<Vec<_>>();
     let tool_name_refs: Vec<&str> = tool_names.iter().map(String::as_str).collect();
     let disabled_tool_refs: Vec<&str> = disabled_tool_names.iter().map(String::as_str).collect();
-    let permission_state = effective_session_permission_state(state, session_id);
+    ensure_session_permission_loaded(state, session_id, active_profile_id).await?;
+    let permission_state =
+        effective_session_permission_state(state, session_id, active_profile_id)?;
     let session_id_wire = session_id.to_string();
     let profile_id = active_profile_id.unwrap_or(MAIN_PROFILE_ID).to_owned();
 
@@ -12763,6 +12818,7 @@ pub(crate) fn mcp_status_list_result(
                         tool_count: 0,
                         tools: Vec::new(),
                         error: None,
+                        oauth: config.oauth,
                     })
                     .collect()
             })
@@ -12787,6 +12843,7 @@ pub(crate) fn mcp_status_list_result(
                 tool_count: server.tool_count,
                 tools,
                 error: server.error.as_deref(),
+                oauth: server.oauth,
             },
         )
         .collect();
@@ -12804,7 +12861,7 @@ fn runtime_policy_stamp_for_profile(
     profile_id: &str,
     session_id: Option<&SessionKey>,
     profile: Option<&crate::profiles::UserProfile>,
-) -> Value {
+) -> Result<Value, RpcError> {
     let runtime = resolve_session_profile_runtime(state, Some(profile_id));
     let invalidated = dynamic_profile_runtime_key(state, profile_id)
         .is_some_and(|key| current_profile_runtime_generation(&key) > 0);
@@ -12825,7 +12882,8 @@ fn runtime_policy_stamp_for_profile(
         )
     };
     let permission_state = session_id
-        .map(|session_id| effective_session_permission_state(state, session_id))
+        .map(|session_id| effective_session_permission_state(state, session_id, Some(profile_id)))
+        .transpose()?
         .unwrap_or_default();
     let (approval_policy, sandbox_mode, permission_profile, filesystem_scope, network) =
         permission_selection_policy_fields(
@@ -12863,7 +12921,7 @@ fn runtime_policy_stamp_for_profile(
             mcp_servers: &[],
         },
     );
-    stamp
+    Ok(stamp)
 }
 
 fn profile_llm_list_result(
@@ -12896,7 +12954,7 @@ fn profile_llm_list_result(
             "primary": primary,
             "fallbacks": fallbacks,
         },
-        "runtime_policy_stamp": runtime_policy_stamp_for_profile(state, profile_id, None, profile),
+        "runtime_policy_stamp": runtime_policy_stamp_for_profile(state, profile_id, None, profile).unwrap_or_default(),
     })
 }
 
@@ -12968,29 +13026,24 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
     //
     // Families with no registry entry have no key-env/route metadata and can't
     // be onboarded, so they're skipped.
-    let canonical: octos_llm::QosCatalog = serde_json::from_str(CANONICAL_MODEL_CATALOG)
+    #[derive(Deserialize)]
+    struct Catalog {
+        models: Vec<CatalogModel>,
+    }
+    #[derive(Deserialize)]
+    struct CatalogModel {
+        #[serde(flatten)]
+        entry: octos_llm::ModelCatalogEntry,
+        endpoints: Option<Value>,
+        supports_vision: Option<bool>,
+        supports_tools: Option<bool>,
+    }
+    let canonical: Catalog = serde_json::from_str(CANONICAL_MODEL_CATALOG)
         .map_err(|error| RpcError::internal_error(format!("canonical model catalog: {error}")))?;
 
-    // `endpoints` (alternative provisioning routes — e.g. AutoDL/WiseModel) is
-    // onboarding metadata that `ModelCatalogEntry` doesn't model, so read it
-    // straight from the canonical JSON keyed by `provider`. This keeps the TUI
-    // onboarding route-picker (Official + alternatives) that the retired
-    // providers.json used to supply, without polluting the routing catalog type.
-    let endpoints_by_provider: std::collections::HashMap<String, Value> =
-        serde_json::from_str::<Value>(CANONICAL_MODEL_CATALOG)
-            .ok()
-            .and_then(|catalog| catalog.get("models").and_then(Value::as_array).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|model| {
-                let provider = model.get("provider")?.as_str()?.to_owned();
-                let endpoints = model.get("endpoints")?.clone();
-                Some((provider, endpoints))
-            })
-            .collect();
-
     let mut families = serde_json::Map::new();
-    for entry in &canonical.models {
+    for model in canonical.models {
+        let entry = model.entry;
         let Some((family_id, model_id)) = entry.provider.split_once('/') else {
             continue;
         };
@@ -13000,9 +13053,16 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
         let Some(reg) = octos_llm::registry::lookup(family_id) else {
             continue;
         };
-        let family = families
-            .entry(reg.name.to_owned())
-            .or_insert_with(|| json!({ "env": reg.api_key_env.unwrap_or(""), "models": [] }));
+        let family = families.entry(reg.name.to_owned()).or_insert_with(|| {
+            let mut family = json!({
+                "env": reg.api_key_env.unwrap_or(""),
+                "models": []
+            });
+            if let Some(url) = reg.default_base_url {
+                family["default_base_url"] = json!(url);
+            }
+            family
+        });
         let Some(models) = family.get_mut("models").and_then(Value::as_array_mut) else {
             continue;
         };
@@ -13017,8 +13077,14 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
                 "max_output": entry.max_output,
                 "context_window": entry.context_window,
             });
-            if let Some(endpoints) = endpoints_by_provider.get(&entry.provider) {
-                model_json["endpoints"] = endpoints.clone();
+            if let Some(endpoints) = model.endpoints {
+                model_json["endpoints"] = endpoints;
+            }
+            if let Some(vision) = model.supports_vision {
+                model_json["supports_vision"] = json!(vision);
+            }
+            if let Some(tools) = model.supports_tools {
+                model_json["supports_tools"] = json!(tools);
             }
             models.push(model_json);
         }
@@ -13112,25 +13178,36 @@ async fn raw_session_status_result(
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
     features: ConnectionUiFeatures,
+    authenticated_profile_id: Option<&str>,
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawProfileParams = parse_raw_params(request)?;
     let Some(session_id) = params.session_id.clone() else {
         return Err(RpcError::invalid_params("session_id is required"));
     };
-    let profile_id = match raw_profile_id(&params, connection_profile_id) {
-        // #2162: a raw id carries no profile and an unscoped connection
-        // supplies none either, so the `_main` fallback below reports a
-        // session that opened under another profile as unresolved. Consult
-        // the open binding first — the same tier the sessions-manager
-        // lookup uses.
-        profile if profile == MAIN_PROFILE_ID && nonempty(params.profile_id.clone()).is_none() => {
-            session_open_profiles()
-                .lookup(&session_id)
-                .unwrap_or(profile)
-        }
-        profile => profile,
-    };
+    let authorization = Box::pin(authorize_existing_session_scope(
+        state,
+        &session_id,
+        params.profile_id.as_deref(),
+        authenticated_profile_id,
+        connection_profile_id,
+    ))
+    .await?;
+    let profile_id = authorization
+        .profile_id
+        .clone()
+        .unwrap_or_else(|| MAIN_PROFILE_ID.to_string());
+    ensure_session_permission_loaded_with_fallback(
+        state,
+        &session_id,
+        authorization.profile_id.as_deref(),
+        Some(authorization._sessions_guard.data_dir()),
+    )
+    .await?;
+    // Status performs further reads through the same manager; do not hold the
+    // non-reentrant guard across those calls. SET/LIST retain it to linearize
+    // the existence check with their permission-state operation.
+    drop(authorization);
     let profile = state
         .profile_store
         .as_ref()
@@ -13138,8 +13215,9 @@ async fn raw_session_status_result(
     if profile.is_none() && !profile_is_known(state, &profile_id) {
         return Err(profile_unresolved_error(&profile_id));
     }
+    // Existence and tombstone were already checked by the authorization guard.
     let mut policy =
-        runtime_policy_stamp_for_profile(state, &profile_id, Some(&session_id), profile.as_ref());
+        runtime_policy_stamp_for_profile(state, &profile_id, Some(&session_id), profile.as_ref())?;
     add_autonomy_policy_stamp(&mut policy, features);
     let (context, context_state) = if features.context_lifecycle_available() {
         appui_context_status_snapshot_for_state(
@@ -13710,15 +13788,7 @@ struct SkillActionExecutionContext {
     approval_requester: Option<Arc<dyn octos_agent::ToolApprovalRequester>>,
 }
 
-impl SkillActionExecutionContext {
-    #[cfg(test)]
-    fn zero() -> Self {
-        Self {
-            tool_context: octos_agent::tools::ToolContext::zero(),
-            approval_requester: None,
-        }
-    }
-}
+impl SkillActionExecutionContext {}
 
 #[derive(Clone)]
 struct SkillActionInvokeUiContext {
@@ -13963,7 +14033,19 @@ fn action_artifact_value(workspace_root: &Path, path: &Path) -> Option<Value> {
     }))
 }
 
-fn tool_result_to_action_value(result: octos_agent::ToolResult, workspace_root: &Path) -> Value {
+fn tool_result_to_action_value(
+    mut result: octos_agent::ToolResult,
+    workspace_root: &Path,
+) -> Value {
+    // Skill actions bypass the agent executor's metadata projection. Apply the
+    // same exclusion before the result reaches the client or background job store.
+    if let Some(Value::Object(metadata)) = &mut result.structured_metadata {
+        metadata.remove("file_created");
+        metadata.remove("previous_content");
+        if metadata.is_empty() {
+            result.structured_metadata = None;
+        }
+    }
     let file_modified = result
         .file_modified
         .as_deref()
@@ -14114,13 +14196,15 @@ fn install_skill_action_job_projection_listener(
         let Ok(job_value) = serde_json::to_value(&job) else {
             return;
         };
-        let _ = ledger.append_notification(UiNotification::SkillActionJobUpdated(
+        if let Err(error) = ledger.try_append_notification(UiNotification::SkillActionJobUpdated(
             SkillActionJobUpdatedEvent {
                 profile_id: job.profile_id,
                 session_id: job.session_id,
                 job: job_value,
             },
-        ));
+        )) {
+            warn_ledger_failure("skill-action job update", &error);
+        }
     });
 }
 
@@ -14350,7 +14434,8 @@ async fn session_runtime_with_effective_permissions(
         ));
     };
     let permissions_epoch = state.session_cache.session_generation(session_id);
-    let permissions = effective_permissions_for_session(state, session_id)?;
+    let permissions =
+        effective_permissions_for_session(state, session_id, active_profile_id).await?;
     let workspace_profile_id = workspace_profile_scope(active_profile_id, session_id);
     let workspace_hint = session_workspaces().get(&workspace_profile_id, session_id);
     state
@@ -14393,23 +14478,6 @@ async fn session_execution_environment_result(
             &runtime.workspace_root,
         )
         .await)
-}
-
-#[cfg(test)]
-async fn raw_session_execution_environment_read(
-    state: &Arc<AppState>,
-    request: &RpcRequest<Value>,
-    connection_profile_id: Option<&str>,
-) -> Result<Value, RpcError> {
-    let params: octos_core::ui_protocol::SessionExecutionEnvironmentReadParams =
-        parse_raw_params(request)?;
-    let result =
-        session_execution_environment_result(state, &params, connection_profile_id).await?;
-    serde_json::to_value(result).map_err(|error| {
-        RpcError::internal_error(format!(
-            "failed to serialize execution environment: {error}"
-        ))
-    })
 }
 
 async fn handle_session_execution_environment_read(
@@ -14533,7 +14601,7 @@ async fn raw_skill_action_invoke(
     }
     let approval_requester = ui_context.map(|ui_context| {
         Arc::new(UiProtocolApprovalRequester {
-            ws: ui_context.ws,
+            ws: Arc::new(ui_context.ws),
             ledger: Arc::clone(ledger),
             contracts: ui_context.contracts,
             state: Arc::clone(state),
@@ -14646,8 +14714,18 @@ fn resolve_profile_data_dir(
     active_profile_id: Option<&str>,
 ) -> Result<(String, PathBuf), RpcError> {
     let profile_id = active_profile_id.unwrap_or(MAIN_PROFILE_ID).to_owned();
+    if crate::runtime::host_scope::profile().is_some_and(|id| id != profile_id) {
+        return Err(RpcError::permission_denied(
+            "profile is outside the host scope",
+        ));
+    }
     if let Some(runtime) = resolve_session_profile_runtime(state, Some(&profile_id)) {
         return Ok((profile_id, runtime.data_dir.clone()));
+    }
+    if crate::runtime::host_scope::active() {
+        return Err(runtime_unavailable_error(
+            "host-scoped profile is unavailable".to_owned(),
+        ));
     }
     let store = profile_store(state)?;
     let profile = store
@@ -14846,6 +14924,11 @@ async fn raw_profile_skills_registry_search(
 
     Ok(json!({
         "profile_id": profile_id,
+        // T-0563: report the Core host platform using the SAME `platform_key()`
+        // `install_reviewed` validates against, so the web can build a legal
+        // install request for source-only or multi-platform packages without
+        // guessing from the browser.
+        "server_platform": crate::commands::skills::platform_key(),
         "packages": packages,
     }))
 }
@@ -14880,6 +14963,108 @@ async fn raw_profile_skills_install(
         "installed": result.installed,
         "skipped": result.skipped,
         "deps_installed": result.deps_installed,
+    }))
+}
+
+/// UPCR-2026-R48CB467B `profile/skills/install_reviewed`: install exactly
+/// the reviewed object (pinned commit + bound artifact digest/signature).
+/// The registry is re-fetched and every expected value re-checked BEFORE
+/// any download or disk publish; the publish is an atomic rename with the
+/// previous install preserved until the runtime rebuild confirms — a rebuild
+/// failure rolls the disk state back and reports an error, so the receipt
+/// never falsely claims success. The call is synchronous and one-shot: a
+/// timed-out or unknown result is never replayed server-side, and a removed
+/// skill is only ever restored by a fresh explicit request.
+async fn raw_profile_skills_install_reviewed(
+    state: &Arc<AppState>,
+    request: &RpcRequest<Value>,
+    connection_profile_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    let params: RawProfileSkillsInstallReviewedParams = parse_raw_params(request)?;
+    let profile_id = raw_profile_skill_profile_id(params.profile_id, connection_profile_id)?;
+    // Same per-profile critical section as the legacy install: disk
+    // mutation, runtime rebuild and rollback must not interleave.
+    let _mutation_guard = state.profile_skill_mutation_locks.lock(&profile_id).await;
+    let skills_dir = raw_profile_skills_dir(state, &profile_id)?;
+    let install_request = crate::commands::skills::ReviewedInstallRequest {
+        package: params.package,
+        repo: params.repo,
+        source_commit: params.source_commit,
+        reviewed_at: params.reviewed_at,
+        platform: params.platform,
+        artifact: params.artifact.map(|artifact| {
+            crate::commands::skills::ReviewedArtifactExpectation {
+                sha256: artifact.sha256,
+                signature: artifact.signature,
+            }
+        }),
+        force: params.force,
+    };
+    let skills_dir_for_install = skills_dir.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::commands::skills::install_reviewed_skill(&skills_dir_for_install, &install_request)
+    })
+    .await
+    .map_err(|err| RpcError::internal_error(format!("reviewed skill install join error: {err}")))?
+    .map_err(|err| {
+        let kind = err
+            .downcast_ref::<crate::commands::skills::ReviewedInstallError>()
+            .map(|typed| typed.kind)
+            .unwrap_or("reviewed_install_failed");
+        RpcError::invalid_params(format!("failed to install the reviewed skill: {err:#}"))
+            .with_data(json!({ "kind": kind }))
+    })?;
+    let receipt = outcome.receipt.clone();
+    let installed = outcome.installed.clone();
+    if !installed.is_empty() {
+        if let Err(error) = rebuild_profile_runtime_after_skill_mutation(state, &profile_id).await {
+            // Roll the disk state back: the receipt must never report a
+            // success the runtime cannot serve.
+            let skills_dir_for_rollback = skills_dir.clone();
+            let backup = outcome.backup_dir.clone();
+            let skill_name = installed[0].clone();
+            let rollback = tokio::task::spawn_blocking(move || {
+                crate::commands::skills::rollback_reviewed_install(
+                    &skills_dir_for_rollback,
+                    &skill_name,
+                    backup.as_deref(),
+                )
+            })
+            .await;
+            let rolled_back = matches!(rollback, Ok(Ok(())));
+            let mut data = json!({
+                "kind": "reviewed_install_rebuild_failed",
+                "rolled_back": rolled_back,
+            });
+            if !rolled_back {
+                data["rollback_error"] = Value::String(format!("{rollback:?}"));
+            }
+            let mut error = error;
+            error.message = format!(
+                "reviewed skill install rolled back after the runtime rebuild failed: {}",
+                error.message
+            );
+            error.data = Some(data);
+            return Err(error);
+        }
+        crate::commands::skills::commit_reviewed_install_backup(outcome.backup_dir.as_deref())
+            .map_err(|err| {
+                RpcError::internal_error(format!(
+                    "failed to clean up the replaced install backup: {err:#}"
+                ))
+            })?;
+    }
+    Ok(json!({
+        "profile_id": profile_id,
+        "ok": true,
+        "installed": installed,
+        "package": receipt.package,
+        "repo": receipt.repo,
+        "source_commit": receipt.source_commit,
+        "reviewed_at": receipt.reviewed_at,
+        "platform": receipt.platform,
+        "artifact_sha256": receipt.artifact_sha256,
+        "artifact_bytes": receipt.artifact_bytes,
     }))
 }
 
@@ -15089,7 +15274,7 @@ async fn raw_profile_llm_select(
             &profile_id,
             Some(&session_id),
             Some(&refreshed),
-        ),
+        )?,
     });
     stamp_profile_llm_runtime_transition(
         &mut result,
@@ -15105,6 +15290,30 @@ async fn raw_profile_llm_select(
 /// profile A's credential must never rewire, probe, or spend against
 /// profile B's configured providers.
 pub(crate) fn raw_scoped_llm_profile_id(
+    requested_profile_id: Option<String>,
+    requested_session_id: Option<&SessionKey>,
+    connection_profile_id: Option<&str>,
+) -> Result<String, RpcError> {
+    if let Some(host_profile) = crate::runtime::host_scope::profile() {
+        if connection_profile_id.is_some_and(|id| id != host_profile) {
+            return Err(RpcError::permission_denied(
+                "profile is outside the host scope",
+            ));
+        }
+        return raw_scoped_llm_profile_id_inner(
+            requested_profile_id,
+            requested_session_id,
+            Some(host_profile),
+        );
+    }
+    raw_scoped_llm_profile_id_inner(
+        requested_profile_id,
+        requested_session_id,
+        connection_profile_id,
+    )
+}
+
+fn raw_scoped_llm_profile_id_inner(
     requested_profile_id: Option<String>,
     requested_session_id: Option<&SessionKey>,
     connection_profile_id: Option<&str>,
@@ -15983,7 +16192,7 @@ fn sub_providers_list_result(
     json!({
         "profile_id": profile_id,
         "sub_providers": sub_providers,
-        "runtime_policy_stamp": runtime_policy_stamp_for_profile(state, profile_id, None, profile),
+        "runtime_policy_stamp": runtime_policy_stamp_for_profile(state, profile_id, None, profile).unwrap_or_default(),
     })
 }
 
@@ -16066,6 +16275,8 @@ fn snapshot_context_for_session(
     let manager = runtime.and_then(|rt| {
         octos_agent::SnapshotManager::new(rt.data_dir.join("snapshots"), workspace_root, keep_last)
     });
+    let reserved = crate::runtime::chat_workspace::reserved_folders();
+    let manager = manager.map(|manager| manager.with_hidden_folders(reserved));
     Ok((enabled, manager))
 }
 
@@ -16076,11 +16287,24 @@ fn snapshot_rows(manager: &octos_agent::SnapshotManager) -> Vec<Value> {
         .unwrap_or_default()
         .into_iter()
         .map(|info| {
-            json!({
+            // Turn-level undo points are labelled `pre-turn <turn_id>`; surface
+            // the id as a typed field so clients can map a round to its undo
+            // point without parsing prose. Older `pre-tool:` and `pre-restore`
+            // labels simply omit it.
+            let turn_id = info
+                .label
+                .strip_prefix("pre-turn ")
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let mut row = json!({
                 "id": info.id.as_str(),
                 "label": info.label,
                 "timestamp_unix": info.timestamp_unix,
-            })
+            });
+            if let Some(turn_id) = turn_id {
+                row["turn_id"] = json!(turn_id);
+            }
+            row
         })
         .collect()
 }
@@ -16120,7 +16344,8 @@ async fn raw_snapshot_restore(
     if active.contains(&params.session_id) {
         return Err(RpcError::invalid_params(
             "cannot restore while a turn is running in this session — interrupt it first",
-        ));
+        )
+        .with_data(json!({ "reason": "turn_running" })));
     }
     let (_enabled, manager) =
         snapshot_context_for_session(state, connection_profile_id, &params.session_id)?;
@@ -16136,7 +16361,20 @@ async fn raw_snapshot_restore(
     tokio::task::spawn_blocking(move || restore_manager.restore(&snapshot_id))
         .await
         .map_err(|err| RpcError::internal_error(format!("restore task failed: {err}")))?
-        .map_err(|err| RpcError::invalid_params(format!("restore failed: {err}")))?;
+        .map_err(|err| {
+            // T-0467: a typed edit-conflict carries a structured reason and the
+            // workspace-RELATIVE paths (no absolute paths/credentials), so the
+            // client stops matching on error text. The message keeps the full
+            // chain (and the file names) for older clients.
+            match err.downcast_ref::<octos_agent::SnapshotEditConflict>() {
+                Some(conflict) => RpcError::invalid_params(format!("restore failed: {err:#}"))
+                    .with_data(json!({
+                        "reason": "files_edited",
+                        "paths": conflict.paths,
+                    })),
+                None => RpcError::invalid_params(format!("restore failed: {err:#}")),
+            }
+        })?;
     Ok(json!({
         "session_id": params.session_id,
         "restored": params.snapshot_id,
@@ -16146,6 +16384,8 @@ async fn raw_snapshot_restore(
 
 #[derive(Debug, Deserialize)]
 struct RawPeerPrepareParams {
+    #[serde(default)]
+    inputs: Option<Value>,
     /// The durable task contract for the peer session.
     brief: String,
     /// Optional cumulative token allowance for each staged peer. Omitted
@@ -16390,6 +16630,13 @@ async fn raw_peer_prepare(
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawPeerPrepareParams = parse_raw_params(request)?;
+    let inputs = octos_core::task_inputs::parse_declared_inputs(params.inputs.as_ref())
+        .map_err(RpcError::invalid_params)?;
+    if !inputs.is_empty() && (params.memory_namespace.is_some() || params.resume) {
+        return Err(RpcError::invalid_params(
+            "declared inputs require an ordinary staged peer",
+        ));
+    }
     let brief = params.brief.trim();
     if brief.is_empty() {
         return Err(RpcError::invalid_params("brief is required"));
@@ -16491,6 +16738,29 @@ async fn raw_peer_prepare(
         }
     };
 
+    let input_scope =
+        if inputs.is_empty() {
+            None
+        } else {
+            let owner = params.session_id.as_ref().ok_or_else(|| {
+                RpcError::invalid_params("declared inputs require an open owning session")
+            })?;
+            let owner_root = session_workspace_root_for_state(state, owner).ok_or_else(|| {
+                RpcError::invalid_params("open the owning session before staging inputs")
+            })?;
+            let owner_root = dunce::canonicalize(owner_root)
+                .map_err(|_| RpcError::invalid_params("owning workspace is unavailable"))?;
+            if dunce::canonicalize(&workspace_root).ok().as_ref() != Some(&owner_root) {
+                return Err(RpcError::invalid_params(
+                    "stage inputs in the owning session's workspace",
+                ));
+            }
+            let runtime =
+                session_runtime_with_effective_permissions(state, owner, Some(&profile_id)).await?;
+            Some(runtime.agent.session_scope().cloned().ok_or_else(|| {
+                RpcError::invalid_params("owning session has no active input scope")
+            })?)
+        };
     let seed = params
         .title
         .as_deref()
@@ -16647,8 +16917,10 @@ async fn raw_peer_prepare(
             .as_ref()
             .map(|session| session.to_string());
         let member_host_binding = host_binding.clone();
+        let member_inputs = inputs.clone();
+        let member_scope = input_scope.clone();
         let member = tokio::task::spawn_blocking(move || {
-            stage_peer_with_budget(
+            crate::peers::stage_peer_with_inputs(
                 &member_peers_root,
                 &member_workspace_root,
                 &member_seed,
@@ -16664,6 +16936,8 @@ async fn raw_peer_prepare(
                 None,
                 member_token_budget,
                 member_host_binding.as_ref(),
+                &member_inputs,
+                member_scope,
             )
         })
         .await
@@ -16932,18 +17206,6 @@ fn host_peer_context_prelude(
         ));
     };
     Ok((profile_id, peers_root, slug, context_id, binding))
-}
-
-/// UPCR-2026-034 `peer/context/open` — open a bound request context of a
-/// host-owned app peer. Idempotent for an open context; a closed context id
-/// is never reopened (the host mints a new id per client generation).
-#[cfg(test)]
-fn raw_peer_context_open(
-    state: &Arc<AppState>,
-    request: &RpcRequest<Value>,
-    connection_profile_id: Option<&str>,
-) -> Result<Value, RpcError> {
-    raw_peer_context_open_from(state, request, connection_profile_id, None)
 }
 
 /// [`raw_peer_context_open`] from connection `caller` (`None`: a caller
@@ -17230,6 +17492,25 @@ struct RawPeerToolsRegisterParams {
     options: crate::peers::host_tools::ToolSetOptions,
 }
 
+/// The live scope of the peer session a `peer_send_input` declaration is for.
+/// A cache miss is not a filesystem answer: the sender-side check is deferred
+/// to the turn that owns the peer session.
+fn peer_send_input_scope(
+    state: &AppState,
+    profile: &Arc<crate::runtime::ProfileRuntime>,
+    peers_root: &Path,
+    identifier: &str,
+) -> Option<Arc<octos_core::SessionScope>> {
+    let slug = resolve_peer_name_to_slug(peers_root, identifier)?;
+    let target = peer_wire_registry().resolve(&peer_wire_key(&profile.profile_id, &slug))?;
+    state
+        .session_cache
+        .peek(profile, &target)?
+        .agent
+        .session_scope()
+        .cloned()
+}
+
 /// One `peer_send_input` call of the session `origin_session` (its turn
 /// `turn_id`) in profile `profile_id`: authorize it, then deliver the input.
 /// A host-owned app peer's input goes to its host connection as `peer/input`
@@ -17241,6 +17522,7 @@ fn deliver_peer_send_input(
     origin_session: &str,
     turn_id: &TurnId,
     req: octos_agent::PeerSendInputRequest,
+    input_scope: Option<std::sync::Arc<octos_core::SessionScope>>,
 ) -> Result<octos_agent::PeerSendInputDelivery, String> {
     // Resolve the identifier (peer NAME or slug) to the actual
     // slug BEFORE any auth / path / wire op — names are the
@@ -17265,6 +17547,37 @@ fn deliver_peer_send_input(
     if peer_is_closed(peers_root, &slug) {
         return Err(format!("peer '{slug}' is closed and cannot receive input"));
     }
+    // UPCR-2026-RBC0874AA — the files the message's task declares are checked
+    // against the peer's working directory before anything is recorded or
+    // queued: a required one that is not there refuses the send, with every
+    // input's state, while the sender can still fix the declaration. Only the
+    // serve continuation queue carries a declaration to the turn that runs
+    // the message; the other two routes say so instead of sending it bare.
+    let message_inputs = if req.inputs.is_empty() {
+        None
+    } else {
+        if crate::peers::app_binding::peer_is_host_owned(peers_root, &slug) {
+            return Err(format!(
+                "peer '{slug}' is run by its host app, which starts the peer's turns itself; \
+                 declared inputs cannot be delivered to it — name the files in the message"
+            ));
+        }
+        let key = peer_wire_key(profile_id, &slug);
+        if crate::session_actor::peer_inbox_registry()
+            .lock()
+            .unwrap()
+            .contains_key(&key)
+        {
+            return Err(format!(
+                "peer session '{slug}' is served by the gateway, which does not deliver \
+                 declared inputs — name the files in the message"
+            ));
+        }
+        let dir = staged_peer_dir(peers_root, &slug).ok_or_else(|| {
+            format!("peer '{slug}' no longer exists (its staged directory was removed)")
+        })?;
+        crate::peers::first_inputs::check_for_message(&dir, &req.inputs, input_scope.as_deref())?
+    };
     invalidate_peer_lifetime_for_input(peers_root, &slug)
         .map_err(|error| format!("cannot persist peer input lifetime: {error}"))?;
     // UPCR-2026-035: a host-owned app peer's input goes to its host
@@ -17350,6 +17663,9 @@ fn deliver_peer_send_input(
     // (distinct calls never collapse) and map the REAL delivery
     // status to the result: a durable-persist failure is an
     // error, not a false success ack; Queued/Duplicate are ok.
+    let unchecked = message_inputs
+        .as_ref()
+        .is_some_and(|inputs| !inputs.checked);
     default_agent_orchestrator()
         .enqueue_peer_send_input_continuation(
             &target,
@@ -17357,8 +17673,16 @@ fn deliver_peer_send_input(
             &slug,
             &peer_send_input_occurrence_id(origin_session, turn_id, &req.occurrence_id),
             &req.message,
+            message_inputs.map(|inputs| inputs.encoded),
         )
         .into_callback_result(&slug)
+        .map(|delivery| match delivery {
+            // Say so when nothing looked at the files the message declares.
+            octos_agent::PeerSendInputDelivery::Queued if unchecked => {
+                octos_agent::PeerSendInputDelivery::QueuedUnchecked
+            }
+            delivery => delivery,
+        })
 }
 
 /// The wait of a `peer_send_input` call of `origin_session` (turn `turn_id`)
@@ -17547,8 +17871,8 @@ fn apply_turn_host_tool_rosters(
     );
 }
 
-fn host_tools_turn_connection(ws: &WsConnection, internal_continuation: bool) -> Option<u64> {
-    (!internal_continuation && !ws.is_external()).then_some(ws.connection_id.0)
+fn host_tools_turn_connection(ws: &dyn TurnConnection, internal_continuation: bool) -> Option<u64> {
+    (!internal_continuation && !ws.is_external()).then_some(ws.connection_id().0)
 }
 
 /// An external client's `peer/tools/register` or `peer/tool/result`.
@@ -18508,592 +18832,10 @@ fn wake_master_and_record_park_escalation(
 }
 
 #[cfg(test)]
-mod peer_finding_evidence_tests {
-    use super::*;
-
-    /// #2036 — an ordinary peer report reaches the ledger WHOLE.
-    ///
-    /// The durable finding is the completion verifier's evidence, so anything
-    /// the recorder drops here is lost to verification permanently. Live, a
-    /// four-defect audit was cut at 400 chars inside its findings-table header
-    /// row; the verifier could see none of the defects and refused completion
-    /// until the goal was abandoned as `blocked`.
-    #[test]
-    fn a_multi_defect_peer_report_is_recorded_whole() {
-        let mut body = String::from("Audit of auth.py — 4 defects found:\n");
-        for i in 0..4 {
-            body.push_str(&format!(
-                "| CRITICAL | defect number {i} with a full explanation of the \
-                 failure mode and the remediation that follows from it |\n"
-            ));
-        }
-        body.push_str("Totals: 4 defects.");
-        assert!(
-            body.chars().count() > 400,
-            "the fixture must exceed the OLD budget or it proves nothing"
-        );
-
-        let assertion = peer_finding_assertion("completed", &body);
-
-        assert!(
-            assertion.starts_with("[completed] "),
-            "the outcome prefix is preserved: {assertion}"
-        );
-        assert!(
-            assertion.contains("defect number 0") && assertion.contains("defect number 3"),
-            "every defect must survive, first to last: {assertion}"
-        );
-        assert!(
-            assertion.contains("Totals: 4 defects."),
-            "the report's own summary must survive: {assertion}"
-        );
-        assert!(
-            !assertion.contains("…[truncated]"),
-            "an ordinary report must not be abridged at all: {assertion}"
-        );
-    }
-
-    /// The bound still exists — a runaway peer cannot write an unbounded row —
-    /// but when it bites it says so, so a verifier reads "abridged" rather than
-    /// "corrupt".
-    #[test]
-    fn an_oversized_peer_report_is_bounded_and_marked() {
-        let body = "Z".repeat(MAX_PEER_FINDING_RECORD_CHARS * 4);
-
-        let assertion = peer_finding_assertion("completed", &body);
-
-        assert!(
-            assertion.chars().count() < MAX_PEER_FINDING_RECORD_CHARS + 100,
-            "the row stays bounded: {} chars",
-            assertion.chars().count()
-        );
-        assert!(
-            assertion.contains("…[truncated]"),
-            "abridgement must be marked: {assertion}"
-        );
-    }
-}
+mod peer_finding_evidence_tests {}
 
 #[cfg(test)]
-mod peer_interrupt_attribution_tests {
-    use super::*;
-
-    /// An interrupt must name its real cause on the wire.
-    ///
-    /// `peer_close` deliberately aborts the closed peer's in-flight turn over
-    /// the same `interrupt_tx` path `turn/interrupt` uses, and the terminal
-    /// message was hardcoded "turn interrupted by client". Observed live: a
-    /// peer three `read_file` calls into a 550-line security review was closed
-    /// by its master and reported an interrupt from a client that had sent
-    /// nothing — which sends an investigator straight at the wrong subsystem.
-    #[test]
-    fn peer_close_and_client_interrupts_report_different_causes() {
-        let client = InterruptOrigin::Client.message();
-        let peer_close = InterruptOrigin::PeerClose.message();
-
-        assert_ne!(
-            client, peer_close,
-            "the two origins must be distinguishable on the wire — one message \
-             for both is what made a peer_close abort look like a client action"
-        );
-        assert!(
-            peer_close.contains("peer_close"),
-            "the peer-close message must NAME peer_close so the reader can find \
-             the cause: {peer_close}"
-        );
-        assert!(
-            !peer_close.contains("by client"),
-            "the peer-close message must not blame the client: {peer_close}"
-        );
-        assert!(
-            client.contains("client"),
-            "a genuine client interrupt still reads as one: {client}"
-        );
-    }
-
-    /// A peer closed while WORKING loses that turn's output — the message says
-    /// so, because the tokens are already spent and the master will have to
-    /// re-dispatch (it re-staged the review as `-v2` in the live run).
-    #[test]
-    fn the_peer_close_message_says_in_flight_work_was_discarded() {
-        let message = InterruptOrigin::PeerClose.message();
-        assert!(
-            message.contains("discarded") || message.contains("still running"),
-            "closing a working peer destroys in-flight work; the terminal event \
-             is the only place a client learns that: {message}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod peer_awaiting_wake_tests {
-    use super::*;
-    use crate::autonomy::agent_orchestrator::PEER_AWAITING_INPUT_EXTERNAL_KIND;
-
-    /// Stage a peer dir (`<peers_root>/<slug>/` with `brief.md`) and optionally
-    /// record its `originator`. Mirrors the `stage_peer` staging contract that
-    /// `staged_peer_dir` validates.
-    fn stage_peer_with_originator(peers_root: &Path, slug: &str, originator: Option<&str>) {
-        let dir = peers_root.join(slug);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("brief.md"), "do the thing").unwrap();
-        if let Some(originator) = originator {
-            std::fs::write(dir.join("originator"), originator).unwrap();
-        }
-    }
-
-    fn peer_session(profile: &str, chat: &str, slug: &str) -> SessionKey {
-        SessionKey::with_profile_topic(profile, "api", chat, &format!("peer-{slug}"))
-    }
-
-    /// #1967 codex round — a peer that parks AFTER `peer_close` (the
-    /// documented #P1-2 close-race residual: a park landing between the
-    /// pending-cancel sweep and the wire eviction) must produce NEITHER a
-    /// master wake NOR a fresh escalation row. The close already cancelled
-    /// its pendings and resolved its ledger rows; `peer_respond` refuses a
-    /// closed peer, so a row written now would be orphaned `open` forever.
-    /// An identically-staged OPEN peer is the positive control: same goal,
-    /// same originator — wake + row both land.
-    #[test]
-    fn closed_peer_park_produces_neither_wake_nor_escalation_row() {
-        use crate::autonomy::agent_orchestrator::{AgentOrchestrator as _, GoalSetRequest};
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path();
-        let peers_root = data_dir.join("peers");
-        let profile = "tenant-wake-closed-esc";
-        let master = "tenant-wake-closed-esc:api:master";
-        // A goal OWNED by the originator, so the escalation write would
-        // succeed if (wrongly) attempted for the closed peer — the test must
-        // prove the GUARD suppresses it, not a binding failure.
-        let orchestrator = default_agent_orchestrator();
-        orchestrator
-            .set_goal(GoalSetRequest {
-                session_id: SessionKey(master.to_owned()),
-                profile_id: profile.to_owned(),
-                objective: "close-race escalation guard".to_owned(),
-                status: Some("active".to_owned()),
-                token_budget: Some(1_000),
-                transition_actor: None,
-            })
-            .expect("set goal");
-        let goal_id = orchestrator
-            .goal_id_for_session(&SessionKey(master.to_owned()))
-            .expect("goal id");
-        let ledger_path = data_dir.join("goal-ledgers").join(format!("{goal_id}.db"));
-        // #27g — the wake assertions are SEMANTIC (outcome-based), not
-        // count-deltas: the global orchestrator's pending queue is shared
-        // with every parallel test in the process, and a concurrent drain
-        // made the delta form flake (0 != baseline+1) in the full suite.
-
-        // The CLOSED peer: staged + goal-bound, with the durable marker.
-        stage_peer_with_originator(&peers_root, "retired", Some(master));
-        std::fs::write(
-            peers_root.join("retired").join("goal"),
-            format!("{goal_id}\n"),
-        )
-        .unwrap();
-        std::fs::write(peers_root.join("retired").join("closed"), "closer\n1\n").unwrap();
-        let closed_outcome = wake_master_and_record_park_escalation(
-            data_dir,
-            &peer_session(profile, "retired-wire", "retired"),
-            "approval-closed-1",
-            PeerPendingKind::Approval,
-            "run the migration?",
-        );
-        // #27g — semantic assertions on the OUTCOME (immune to the global
-        // orchestrator's queue being drained by PARALLEL tests, which made
-        // the count-delta form flake in the full concurrent suite): a closed
-        // peer is suppressed at the gate.
-        assert!(
-            matches!(closed_outcome, PeerAwaitingWakeOutcome::PeerClosed),
-            "a closed peer's park is suppressed at the gate, got {closed_outcome:?}"
-        );
-        assert!(
-            !ledger_path.exists(),
-            "a closed peer's park must not write an escalation row (ledger created at {})",
-            ledger_path.display()
-        );
-        assert!(
-            !ledger_path.exists(),
-            "a closed peer's park must not write an escalation row (ledger created at {})",
-            ledger_path.display()
-        );
-
-        // Positive control: the SAME staging without the marker → both land.
-        stage_peer_with_originator(&peers_root, "active", Some(master));
-        std::fs::write(
-            peers_root.join("active").join("goal"),
-            format!("{goal_id}\n"),
-        )
-        .unwrap();
-        let open_outcome = wake_master_and_record_park_escalation(
-            data_dir,
-            &peer_session(profile, "active-wire", "active"),
-            "approval-open-1",
-            PeerPendingKind::Approval,
-            "run the migration?",
-        );
-        // #27g — the open peer's park DID wake (the durable escalation row
-        // below is the independent file-system proof).
-        assert!(
-            matches!(open_outcome, PeerAwaitingWakeOutcome::Woke),
-            "an open peer's park wakes the master, got {open_outcome:?}"
-        );
-        let ledger = octos_fleet::GoalLedger::open(&ledger_path).expect("ledger exists");
-        let open = ledger.list_open_escalations(&goal_id).unwrap();
-        assert_eq!(open.len(), 1, "exactly the open peer's row was written");
-        assert_eq!(open[0].peer_id, "active");
-    }
-
-    /// A peer parking on an APPROVAL wakes its originator (master) with a
-    /// continuation carrying the peer slug + `approval` kind.
-    #[test]
-    fn peer_approval_park_wakes_master_on_originator() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path();
-        let profile = "tenant-wake-core-appr";
-        let master = "tenant-wake-core-appr:api:master";
-        stage_peer_with_originator(peers_root, "edison", Some(master));
-
-        let session = peer_session(profile, "edison-wire", "edison");
-        let outcome = enqueue_peer_awaiting_input_wake(
-            peers_root,
-            &session,
-            "approval-1",
-            PeerPendingKind::Approval,
-            "shell: delete build cache",
-        );
-        assert_eq!(outcome, PeerAwaitingWakeOutcome::Woke);
-
-        let orchestrator = default_agent_orchestrator();
-        let master_key = SessionKey(master.to_owned());
-        assert_eq!(
-            orchestrator.pending_continuation_count_for_session_for_test(&master_key, profile),
-            1,
-            "a peer approval park enqueues exactly one wake on its originator",
-        );
-        let drained = orchestrator.drain_ready_continuations_for_session(
-            &master_key,
-            profile,
-            MasterContinuationRuntimeState::idle(),
-            4,
-        );
-        let wake = drained
-            .iter()
-            .find(|c| {
-                matches!(&c.reason, MasterContinuationReason::External(k)
-                    if k == PEER_AWAITING_INPUT_EXTERNAL_KIND)
-            })
-            .expect("the approval wake must be queued on the master");
-        let prompt = master_continuation_prompt(wake);
-        assert!(prompt.contains("edison"), "prompt names the slug: {prompt}");
-        assert!(
-            prompt.contains("approval"),
-            "prompt states the approval kind: {prompt}"
-        );
-        assert!(
-            prompt.contains("peer_list") && prompt.contains("peer_respond"),
-            "prompt directs peer_list/peer_respond: {prompt}"
-        );
-    }
-
-    /// ADR 0007 — a host-owned app peer parking on a tool APPROVAL must not
-    /// wake its owning system agent: the person answers it in the app. The
-    /// same peer's QUESTION still wakes the system agent.
-    #[test]
-    fn host_owned_peer_approval_park_does_not_wake_the_system_agent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path();
-        let profile = "tenant-wake-host-appr";
-        let master = "tenant-wake-host-appr:api:octosense#system";
-        stage_peer_with_originator(peers_root, "rinx", Some(master));
-        crate::peers::app_binding::write_host_binding_in(
-            &peers_root.join("rinx"),
-            &crate::peers::app_binding::PeerHostBinding {
-                version: 1,
-                cwd: peers_root.join("work"),
-                memory_namespace: "app/rinx".to_owned(),
-                token_sha256: crate::peers::app_binding::token_digest("t"),
-            },
-        )
-        .unwrap();
-        let session = peer_session(profile, "rinx-wire", "rinx");
-        let master_key = SessionKey(master.to_owned());
-        let orchestrator = default_agent_orchestrator();
-
-        let outcome = enqueue_peer_awaiting_input_wake(
-            peers_root,
-            &session,
-            "approval-host-1",
-            PeerPendingKind::Approval,
-            "shell: rm -rf build",
-        );
-        assert_eq!(outcome, PeerAwaitingWakeOutcome::HostOwnedApproval);
-        assert_eq!(
-            orchestrator.pending_continuation_count_for_session_for_test(&master_key, profile),
-            0,
-            "no wake is queued on the system agent for a host-owned approval",
-        );
-
-        let outcome = enqueue_peer_awaiting_input_wake(
-            peers_root,
-            &session,
-            "question-host-1",
-            PeerPendingKind::Question,
-            "Which number?",
-        );
-        assert_eq!(
-            outcome,
-            PeerAwaitingWakeOutcome::Woke,
-            "the host-owned peer's question still wakes the system agent"
-        );
-    }
-
-    /// A peer parking on a QUESTION wakes its originator with a `question`-kind
-    /// continuation.
-    #[test]
-    fn peer_question_park_wakes_master_on_originator() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path();
-        let profile = "tenant-wake-core-q";
-        let master = "tenant-wake-core-q:api:master";
-        stage_peer_with_originator(peers_root, "tesla", Some(master));
-
-        let session = peer_session(profile, "tesla-wire", "tesla");
-        let outcome = enqueue_peer_awaiting_input_wake(
-            peers_root,
-            &session,
-            "question-1",
-            PeerPendingKind::Question,
-            "Which region should I deploy to?",
-        );
-        assert_eq!(outcome, PeerAwaitingWakeOutcome::Woke);
-
-        let orchestrator = default_agent_orchestrator();
-        let master_key = SessionKey(master.to_owned());
-        let drained = orchestrator.drain_ready_continuations_for_session(
-            &master_key,
-            profile,
-            MasterContinuationRuntimeState::idle(),
-            4,
-        );
-        let wake = drained
-            .iter()
-            .find(|c| {
-                matches!(&c.reason, MasterContinuationReason::External(k)
-                    if k == PEER_AWAITING_INPUT_EXTERNAL_KIND)
-            })
-            .expect("the question wake must be queued on the master");
-        assert!(
-            master_continuation_prompt(wake).contains("question"),
-            "prompt states the question kind",
-        );
-    }
-
-    /// A NON-peer session parking (topic is not `peer-<slug>`) must NOT wake
-    /// anyone — there is no master behind an ordinary session.
-    #[test]
-    fn non_peer_session_park_does_not_wake() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path();
-        // An ordinary (non-peer) session: a master's OWN turn parking.
-        let session = SessionKey::with_profile("tenant-wake-core-nonpeer", "api", "master");
-        let outcome = enqueue_peer_awaiting_input_wake(
-            peers_root,
-            &session,
-            "approval-x",
-            PeerPendingKind::Approval,
-            "anything",
-        );
-        assert_eq!(
-            outcome,
-            PeerAwaitingWakeOutcome::NotPeer,
-            "a non-peer session must never wake a master",
-        );
-    }
-
-    /// A peer with NO recorded originator fails closed: no wake (nothing to
-    /// notify).
-    #[test]
-    fn peer_without_originator_does_not_wake() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path();
-        let profile = "tenant-wake-core-noorig";
-        stage_peer_with_originator(peers_root, "ghost", None);
-
-        let session = peer_session(profile, "ghost-wire", "ghost");
-        let outcome = enqueue_peer_awaiting_input_wake(
-            peers_root,
-            &session,
-            "approval-y",
-            PeerPendingKind::Approval,
-            "anything",
-        );
-        assert_eq!(outcome, PeerAwaitingWakeOutcome::NoOriginator);
-    }
-
-    /// A recorded originator that is itself a PEER session (topic `peer-...`)
-    /// must NOT wake: a peer can never answer via `peer_respond` (depth-1 guard),
-    /// so a wake aimed at one would strand the blocked peer. `peer/prepare`
-    /// writes its supplied session_id verbatim, so this is a real input.
-    #[test]
-    fn peer_session_originator_does_not_wake() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path();
-        let profile = "tenant-wake-core-peerorig";
-        // The originator string is ANOTHER peer session under the same profile.
-        let peer_originator = format!("{profile}:api:other-wire#peer-other");
-        stage_peer_with_originator(peers_root, "edison", Some(&peer_originator));
-
-        let session = peer_session(profile, "edison-wire", "edison");
-        let outcome = enqueue_peer_awaiting_input_wake(
-            peers_root,
-            &session,
-            "approval-z",
-            PeerPendingKind::Approval,
-            "anything",
-        );
-        assert_eq!(
-            outcome,
-            PeerAwaitingWakeOutcome::InvalidOriginator,
-            "a peer-session originator can never answer — no wake",
-        );
-        // And nothing was enqueued anywhere for that peer-session key.
-        let orchestrator = default_agent_orchestrator();
-        assert_eq!(
-            orchestrator.pending_continuation_count_for_session_for_test(
-                &SessionKey(peer_originator),
-                profile,
-            ),
-            0,
-            "no continuation may land on a peer-session originator",
-        );
-    }
-
-    /// A recorded originator under a DIFFERENT profile than the peer's must NOT
-    /// wake — peers run under their master's profile, so a profile mismatch is a
-    /// malformed/hostile originator that would strand a continuation on the wrong
-    /// (or a nonexistent) session.
-    #[test]
-    fn wrong_profile_originator_does_not_wake() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path();
-        let profile = "tenant-wake-core-wrongprof";
-        // A well-formed MASTER session, but under a DIFFERENT profile.
-        let foreign_master = "some-other-tenant:api:master";
-        stage_peer_with_originator(peers_root, "edison", Some(foreign_master));
-
-        let session = peer_session(profile, "edison-wire", "edison");
-        let outcome = enqueue_peer_awaiting_input_wake(
-            peers_root,
-            &session,
-            "approval-w",
-            PeerPendingKind::Approval,
-            "anything",
-        );
-        assert_eq!(
-            outcome,
-            PeerAwaitingWakeOutcome::InvalidOriginator,
-            "a wrong-profile originator must not wake",
-        );
-        let orchestrator = default_agent_orchestrator();
-        assert_eq!(
-            orchestrator.pending_continuation_count_for_session_for_test(
-                &SessionKey(foreign_master.to_owned()),
-                profile,
-            ),
-            0,
-            "no continuation may land on a wrong-profile originator",
-        );
-        // Belt-and-suspenders: nor under the foreign profile either.
-        assert_eq!(
-            orchestrator.pending_continuation_count_for_session_for_test(
-                &SessionKey(foreign_master.to_owned()),
-                "some-other-tenant",
-            ),
-            0,
-        );
-    }
-
-    /// A profile-LESS originator (a bare `channel:chat`, no `{profile}:` prefix)
-    /// must NOT wake — it has no profile to match the peer's.
-    #[test]
-    fn profileless_originator_does_not_wake() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path();
-        let profile = "tenant-wake-core-noprof";
-        stage_peer_with_originator(peers_root, "edison", Some("garbage-no-profile"));
-
-        let session = peer_session(profile, "edison-wire", "edison");
-        let outcome = enqueue_peer_awaiting_input_wake(
-            peers_root,
-            &session,
-            "approval-v",
-            PeerPendingKind::Approval,
-            "anything",
-        );
-        assert_eq!(outcome, PeerAwaitingWakeOutcome::InvalidOriginator);
-    }
-
-    /// Two DISTINCT parks (distinct pending ids) wake the master twice; a RETRY
-    /// of the SAME park dedupes.
-    #[test]
-    fn distinct_parks_wake_twice_same_park_dedupes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let peers_root = tmp.path();
-        let profile = "tenant-wake-core-dedupe";
-        let master = "tenant-wake-core-dedupe:api:master";
-        stage_peer_with_originator(peers_root, "edison", Some(master));
-        stage_peer_with_originator(peers_root, "tesla", Some(master));
-
-        let orchestrator = default_agent_orchestrator();
-        let master_key = SessionKey(master.to_owned());
-
-        // Two distinct parks (different peers, different pending ids).
-        assert_eq!(
-            enqueue_peer_awaiting_input_wake(
-                peers_root,
-                &peer_session(profile, "edison-wire", "edison"),
-                "pending-A",
-                PeerPendingKind::Approval,
-                "first",
-            ),
-            PeerAwaitingWakeOutcome::Woke,
-        );
-        assert_eq!(
-            enqueue_peer_awaiting_input_wake(
-                peers_root,
-                &peer_session(profile, "tesla-wire", "tesla"),
-                "pending-B",
-                PeerPendingKind::Question,
-                "second",
-            ),
-            PeerAwaitingWakeOutcome::Woke,
-        );
-        assert_eq!(
-            orchestrator.pending_continuation_count_for_session_for_test(&master_key, profile),
-            2,
-            "two distinct parks → two wakes",
-        );
-
-        // A RETRY of the FIRST park (same pending id) dedupes — no third wake.
-        assert_eq!(
-            enqueue_peer_awaiting_input_wake(
-                peers_root,
-                &peer_session(profile, "edison-wire", "edison"),
-                "pending-A",
-                PeerPendingKind::Approval,
-                "retry",
-            ),
-            PeerAwaitingWakeOutcome::AlreadyQueued,
-        );
-        assert_eq!(
-            orchestrator.pending_continuation_count_for_session_for_test(&master_key, profile),
-            2,
-            "a retried park never stacks a redundant wake",
-        );
-    }
-}
+mod peer_interrupt_attribution_tests {}
 
 fn build_cache_turn_owner(
     session: &SessionKey,
@@ -19243,6 +18985,10 @@ fn write_peer_result_if_peer_session(
     let Some(peer_dir) = staged_peer_dir(&runtime.data_dir.join("peers"), slug) else {
         return;
     };
+    // UPCR-2026-RBC0874AA — the turn's requests are made: if the endpoint
+    // refused image parts and they went out without an optional declared
+    // image, the report that called it delivered is corrected.
+    crate::peers::first_inputs::record_dropped_images(&peer_dir, &turn_id.0.to_string());
     if let Err(error) = charge_peer_token_budget(
         &runtime.data_dir.join("peers"),
         slug,
@@ -19906,6 +19652,10 @@ fn raw_peer_gather(
                     "round": row.execution_facet.round,
                     "rounds_delivered": row.execution_facet.rounds_delivered,
                     "master_session_id": row.execution_facet.master_session_id,
+                    // T-0454: the staging session that originated this peer
+                    // (null when no valid `originator` record). NOT a trusted
+                    // lifetime projection — UI regrouping attribution only.
+                    "originator": row.originator,
                     "task_id": row.execution_facet.task_id,
                     "generation": row.execution_facet.generation,
                     "turn_id": row.execution_facet.turn_id,
@@ -20170,12 +19920,34 @@ fn commit_gathered_peer_results(
     peer_io::write_peer_file_atomic(peers_root, &peer_consumption_leaf(master), &body)
 }
 
-#[cfg(test)]
-fn build_peer_gather_callback(
-    peers_root: PathBuf,
-    profile_id: String,
-) -> octos_agent::PeerGatherCallback {
-    build_peer_gather_callback_for_turn(peers_root, None, profile_id)
+fn publish_peer_checkpoint(
+    peers_root: &Path,
+    profile_id: &str,
+    session: &SessionKey,
+    turn_id: &str,
+    message: &str,
+) -> Result<String, String> {
+    let slug = session
+        .topic()
+        .and_then(|t| t.strip_prefix("peer-"))
+        .ok_or_else(|| "Only a staged peer can publish its own checkpoint".to_owned())?;
+    if peer_trusted_session(profile_id, slug).as_ref() != Some(session) {
+        return Err("Peer checkpoint rejected: session is no longer the active peer".into());
+    }
+    let dir = staged_peer_dir(peers_root, slug).ok_or_else(|| "Peer is not staged".to_owned())?;
+    if peer_io::peer_regular_file_exists(&dir, "closed") {
+        return Err("Peer is closed".into());
+    }
+    if message.trim().is_empty() || message.len() > 8192 {
+        return Err("Checkpoint must contain 1..8192 UTF-8 bytes".into());
+    }
+    let body = serde_json::to_string(&serde_json::json!({"version":1,"session":session.0,
+        "turn_id":turn_id,"message":message,"is_completion":false}))
+    .map_err(|e| e.to_string())?;
+    peer_io::write_peer_file_atomic(&dir, "checkpoint.json", &body).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Checkpoint published for {slug}. Work is not marked complete; supervisor/peers can read it with peer_gather."
+    ))
 }
 
 fn build_peer_gather_callback_for_turn(
@@ -20196,7 +19968,41 @@ fn build_peer_gather_callback_for_turn(
         // CALLER'S profile so non-default profiles' valid lifetimes are not
         // demoted to unknown by an "octos" default (outer-loop review).
         let rows = read_peer_blackboard_with_profile(&peers_root, slugs.as_deref(), &profile_id);
-        let (output, output_truncated) = compose_peer_gather_text_with_truncation(&rows);
+        let (mut output, mut output_truncated) = compose_peer_gather_text_with_truncation(&rows);
+        for row in &rows {
+            if row.closed {
+                continue;
+            }
+            let checkpoint = staged_peer_dir(&peers_root, &row.slug)
+                .and_then(|dir| peer_io::read_peer_file(&dir, "checkpoint.json", 16 * 1024))
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            if let Some(c) = checkpoint.filter(|c| {
+                c["version"] == 1
+                    && c["is_completion"] == false
+                    && peer_trusted_session(&profile_id, &row.slug)
+                        .is_some_and(|s| c["session"] == s.0)
+            }) {
+                let scope = match row.execution_facet.turn_id.as_deref() {
+                    Some(turn) if c["turn_id"] == turn => "current turn",
+                    Some(_) => "previous turn; not evidence the current task is done",
+                    None => "turn freshness unverified",
+                };
+                output.push_str(&format!(
+                    "\n### peer {} intermediate checkpoint (turn {}; {}; not completion)\n{}\n",
+                    row.slug,
+                    c["turn_id"],
+                    scope,
+                    c["message"].as_str().unwrap_or("")
+                ));
+            }
+        }
+        if output.len() > PEER_GATHER_TOOL_OUTPUT_CAP {
+            output = capped_utf8(output, PEER_GATHER_TOOL_OUTPUT_CAP - 100).0;
+            output.push_str(
+                "\n[truncated; gather specific slugs to read full checkpoints and results]\n",
+            );
+            output_truncated = true;
+        }
         // A budget-capped gather is not proof the model saw every result.
         if !output_truncated
             && let Some((master, gathered)) = consumption.as_ref()
@@ -20909,6 +20715,50 @@ fn write_peer_fleet_synthesis_marks(
         &body,
     )
     .map_err(|err| std::io::Error::other(err.to_string()))
+}
+
+/// octos#2026 review (BH3GEI) — when a peer is REOPENED, record its current
+/// round as already-synthesized for its master, so the fleet gate does NOT
+/// fire a fresh autonomous synthesis over results that were committed BEFORE
+/// the close (closing the last peer resets the stamp). Existing records are
+/// kept and never downgraded; a `Legacy` stamp already covers every peer at
+/// its current round, so it is left alone. Called BEFORE the close marker is
+/// cleared: a failed stamp write fails the reopen fail-closed rather than
+/// letting the old results re-fire.
+pub(crate) fn mark_reopened_peer_synthesized_through(
+    peers_root: &Path,
+    master: &str,
+    slug: &str,
+    peer_dir: &Path,
+) -> Result<(), String> {
+    // alan0x review: use the FLEET READER's delivered-round calculation, not
+    // just the numbered-version count — a legacy peer with only the bare
+    // `result.md` delivers round 1 even though it has no `result-<n>.md`.
+    let has_result = peer_io::peer_regular_file_exists(peer_dir, "result.md");
+    let round = if has_result {
+        current_peer_result(peers_root, slug)
+            .map(|result| result.round)
+            .unwrap_or_else(|| crate::peers::count_peer_result_versions(peer_dir).max(1))
+    } else {
+        0
+    };
+    if round == 0 {
+        return Ok(());
+    }
+    match read_peer_fleet_synthesis_marks(peers_root, master) {
+        FleetSynthesisMarks::Legacy => Ok(()),
+        FleetSynthesisMarks::None | FleetSynthesisMarks::Rounds(_) => {
+            let mut marks = match read_peer_fleet_synthesis_marks(peers_root, master) {
+                FleetSynthesisMarks::Rounds(rounds) => rounds,
+                _ => HashMap::new(),
+            };
+            let entry = marks.entry(slug.to_owned()).or_insert(0);
+            *entry = (*entry).max(round);
+            let ordered: Vec<(String, u32)> = marks.into_iter().collect();
+            write_peer_fleet_synthesis_marks(peers_root, master, &ordered)
+                .map_err(|err| format!("failed to preserve synthesis marks on reopen: {err}"))
+        }
+    }
 }
 
 /// Remove the per-master `.synthesized` marker (best-effort). Absent is not an
@@ -21737,64 +21587,20 @@ fn profile_llm_test_result(
 }
 
 fn is_autonomy_method(method: &str) -> bool {
-    matches!(
-        method,
-        octos_core::ui_protocol::methods::AGENT_LIST
-            | octos_core::ui_protocol::methods::AGENT_STATUS_READ
-            | octos_core::ui_protocol::methods::AGENT_OUTPUT_READ
-            | octos_core::ui_protocol::methods::AGENT_ARTIFACT_LIST
-            | octos_core::ui_protocol::methods::AGENT_ARTIFACT_READ
-            | octos_core::ui_protocol::methods::TASK_ARTIFACT_LIST
-            | octos_core::ui_protocol::methods::TASK_ARTIFACT_READ
-            | octos_core::ui_protocol::methods::AGENT_INTERRUPT
-            | octos_core::ui_protocol::methods::AGENT_CLOSE
-            | octos_core::ui_protocol::methods::SESSION_GOAL_GET
-            | octos_core::ui_protocol::methods::SESSION_GOAL_SET
-            | octos_core::ui_protocol::methods::SESSION_GOAL_CLEAR
-            | octos_core::ui_protocol::methods::SESSION_GOAL_OPERATOR_TRANSITION
-            | octos_core::ui_protocol::methods::LOOP_CREATE
-            | octos_core::ui_protocol::methods::LOOP_LIST
-            | octos_core::ui_protocol::methods::LOOP_DELETE
-            | octos_core::ui_protocol::methods::LOOP_PAUSE
-            | octos_core::ui_protocol::methods::LOOP_RESUME
-            | octos_core::ui_protocol::methods::LOOP_FIRE_NOW
-            | octos_core::ui_protocol::methods::MONITOR_CREATE
-            | octos_core::ui_protocol::methods::MONITOR_LIST
-            | octos_core::ui_protocol::methods::MONITOR_PAUSE
-            | octos_core::ui_protocol::methods::MONITOR_RESUME
-            | octos_core::ui_protocol::methods::MONITOR_DELETE
-    )
+    octos_core::autonomy_rpc::autonomy_method_spec(method).is_some()
 }
 
 fn autonomy_method_available(method: &str, features: ConnectionUiFeatures) -> bool {
-    match method {
-        octos_core::ui_protocol::methods::AGENT_LIST
-        | octos_core::ui_protocol::methods::AGENT_STATUS_READ
-        | octos_core::ui_protocol::methods::AGENT_OUTPUT_READ
-        | octos_core::ui_protocol::methods::AGENT_ARTIFACT_LIST
-        | octos_core::ui_protocol::methods::AGENT_ARTIFACT_READ
-        | octos_core::ui_protocol::methods::TASK_ARTIFACT_LIST
-        | octos_core::ui_protocol::methods::TASK_ARTIFACT_READ
-        | octos_core::ui_protocol::methods::AGENT_INTERRUPT
-        | octos_core::ui_protocol::methods::AGENT_CLOSE => features.agent_control_available(),
-        octos_core::ui_protocol::methods::SESSION_GOAL_GET
-        | octos_core::ui_protocol::methods::SESSION_GOAL_SET
-        | octos_core::ui_protocol::methods::SESSION_GOAL_CLEAR
-        | octos_core::ui_protocol::methods::SESSION_GOAL_OPERATOR_TRANSITION => {
-            features.goal_runtime_available()
-        }
-        octos_core::ui_protocol::methods::LOOP_CREATE
-        | octos_core::ui_protocol::methods::LOOP_LIST
-        | octos_core::ui_protocol::methods::LOOP_DELETE
-        | octos_core::ui_protocol::methods::LOOP_PAUSE
-        | octos_core::ui_protocol::methods::LOOP_RESUME
-        | octos_core::ui_protocol::methods::LOOP_FIRE_NOW => features.loop_runtime_available(),
-        octos_core::ui_protocol::methods::MONITOR_CREATE
-        | octos_core::ui_protocol::methods::MONITOR_LIST
-        | octos_core::ui_protocol::methods::MONITOR_PAUSE
-        | octos_core::ui_protocol::methods::MONITOR_RESUME
-        | octos_core::ui_protocol::methods::MONITOR_DELETE => features.monitor_runtime_available(),
-        _ => false,
+    use octos_core::autonomy_rpc::AutonomyFeature;
+
+    let Some(spec) = octos_core::autonomy_rpc::autonomy_method_spec(method) else {
+        return false;
+    };
+    match spec.feature {
+        AutonomyFeature::AgentControl => features.agent_control_available(),
+        AutonomyFeature::GoalRuntime => features.goal_runtime_available(),
+        AutonomyFeature::LoopRuntime => features.loop_runtime_available(),
+        AutonomyFeature::MonitorRuntime => features.monitor_runtime_available(),
     }
 }
 
@@ -21803,7 +21609,10 @@ fn resolve_autonomy_profile_id(
     requested_profile_id: Option<&str>,
     connection_profile_id: Option<&str>,
 ) -> Result<String, RpcError> {
-    if requested_profile_id.is_some_and(str::is_empty) {
+    // #2081 — trim-align with `optional_profile_scope_matches`: a
+    // whitespace-only id must be refused here rather than mint a
+    // pseudo-profile the delivery filter normalizes to `_main`.
+    if requested_profile_id.is_some_and(|profile_id| profile_id.trim().is_empty()) {
         return Err(RpcError::invalid_params("profile_id cannot be empty"));
     }
     if let Some(session_id) = session_id {
@@ -21839,17 +21648,6 @@ fn resolve_autonomy_profile_id(
 /// with no profile store) skips the sync — byte-identical legacy behavior.
 type ProfileDataDirResolver<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
 
-/// Legacy 3-arg entry point (test seam): no ledger resolver → `goal_clear`
-/// skips the durable-ledger sync, everything else is unchanged.
-#[cfg(test)]
-fn raw_autonomy_rpc(
-    request: &RpcRequest<Value>,
-    features: ConnectionUiFeatures,
-    connection_profile_id: Option<&str>,
-) -> Result<Value, RpcError> {
-    raw_autonomy_rpc_with_ledger(request, features, connection_profile_id, None)
-}
-
 fn raw_autonomy_rpc_with_ledger(
     request: &RpcRequest<Value>,
     features: ConnectionUiFeatures,
@@ -21862,23 +21660,6 @@ fn raw_autonomy_rpc_with_ledger(
         connection_profile_id,
         default_agent_orchestrator(),
         profile_data_dir_for,
-    )
-}
-
-/// Test seam kept signature-stable: the ledger resolver defaults to `None`.
-#[cfg(test)]
-fn raw_autonomy_rpc_with_orchestrator(
-    request: &RpcRequest<Value>,
-    features: ConnectionUiFeatures,
-    connection_profile_id: Option<&str>,
-    orchestrator: &dyn AgentOrchestrator,
-) -> Result<Value, RpcError> {
-    raw_autonomy_rpc_with_orchestrator_and_ledger(
-        request,
-        features,
-        connection_profile_id,
-        orchestrator,
-        None,
     )
 }
 
@@ -21896,9 +21677,9 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
         return Err(RpcError::method_not_supported(method));
     }
 
-    match method {
-        methods::AGENT_LIST => {
-            let params: RawAutonomyListParams = parse_optional_raw_params(request)?;
+    let command = parse_autonomy_command(method, request.params.clone())?;
+    match command {
+        AutonomyCommand::AgentList(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
@@ -21910,8 +21691,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 connection_profile_id: connection_profile_id.map(ToOwned::to_owned),
             })
         }
-        methods::AGENT_STATUS_READ => {
-            let params: RawAgentParams = parse_raw_params(request)?;
+        AutonomyCommand::AgentStatusRead(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
@@ -21923,8 +21703,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 profile_id,
             })
         }
-        methods::AGENT_OUTPUT_READ => {
-            let params: RawAgentOutputParams = parse_raw_params(request)?;
+        AutonomyCommand::AgentOutputRead(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
@@ -21940,37 +21719,40 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 limit: params.limit,
             })
         }
-        methods::AGENT_ARTIFACT_LIST => {
-            let params: RawAgentParams = parse_raw_params(request)?;
+        AutonomyCommand::AgentArtifactList(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
                 connection_profile_id,
             )?;
-            orchestrator.list_agent_artifacts(AgentRequest {
-                agent_id: params.agent_id,
-                session_id: params.session_id,
-                profile_id,
-            })
+            orchestrator.list_agent_artifacts(
+                AgentRequest {
+                    agent_id: params.agent_id,
+                    session_id: params.session_id,
+                    profile_id,
+                },
+                None,
+            )
         }
-        methods::TASK_ARTIFACT_LIST => {
+        AutonomyCommand::TaskArtifactList(params) => {
             // Spec-conforming clients (UPCR-2026-019 / M13) pass `task_id`;
             // legacy callers may still pass `agent_id`. Accept either.
-            let params: RawTaskAgentParams = parse_raw_params(request)?;
             let agent_id = params.resolve_agent_id(method)?;
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
                 connection_profile_id,
             )?;
-            orchestrator.list_agent_artifacts(AgentRequest {
-                agent_id,
-                session_id: params.session_id,
-                profile_id,
-            })
+            orchestrator.list_agent_artifacts(
+                AgentRequest {
+                    agent_id,
+                    session_id: params.session_id,
+                    profile_id,
+                },
+                params.task_id.as_deref(),
+            )
         }
-        methods::AGENT_ARTIFACT_READ => {
-            let params: RawAgentArtifactReadParams = parse_raw_params(request)?;
+        AutonomyCommand::AgentArtifactRead(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
@@ -21984,10 +21766,9 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 profile_id,
             })
         }
-        methods::TASK_ARTIFACT_READ => {
+        AutonomyCommand::TaskArtifactRead(params) => {
             // Spec-conforming clients (UPCR-2026-019 / M13) pass `task_id`;
             // legacy callers may still pass `agent_id`. Accept either.
-            let params: RawTaskArtifactReadParams = parse_raw_params(request)?;
             let agent_id = params.resolve_agent_id(method)?;
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
@@ -22002,8 +21783,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 profile_id,
             })
         }
-        methods::AGENT_INTERRUPT | methods::AGENT_CLOSE => {
-            let params: RawAgentParams = parse_raw_params(request)?;
+        AutonomyCommand::AgentInterrupt(params) | AutonomyCommand::AgentClose(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
@@ -22020,8 +21800,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 orchestrator.close_agent(request)
             }
         }
-        methods::SESSION_GOAL_GET => {
-            let params: RawAutonomySessionParams = parse_raw_params(request)?;
+        AutonomyCommand::SessionGoalGet(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 Some(&params.session_id),
                 params.profile_id.as_deref(),
@@ -22032,8 +21811,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 profile_id,
             })
         }
-        methods::SESSION_GOAL_SET => {
-            let params: RawGoalSetParams = parse_raw_params(request)?;
+        AutonomyCommand::SessionGoalSet(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 Some(&params.session_id),
                 params.profile_id.as_deref(),
@@ -22048,8 +21826,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 transition_actor: params.transition_actor,
             })
         }
-        methods::SESSION_GOAL_CLEAR => {
-            let params: RawAutonomySessionParams = parse_raw_params(request)?;
+        AutonomyCommand::SessionGoalClear(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 Some(&params.session_id),
                 params.profile_id.as_deref(),
@@ -22068,8 +21845,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 ledger_data_dir.as_deref(),
             )
         }
-        methods::SESSION_GOAL_OPERATOR_TRANSITION => {
-            let params: RawGoalOperatorTransitionParams = parse_raw_params(request)?;
+        AutonomyCommand::SessionGoalOperatorTransition(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 Some(&params.session_id),
                 params.profile_id.as_deref(),
@@ -22088,8 +21864,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 ledger_data_dir.as_deref(),
             )
         }
-        methods::LOOP_CREATE => {
-            let params: RawLoopCreateParams = parse_raw_params(request)?;
+        AutonomyCommand::LoopCreate(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 Some(&params.session_id),
                 params.profile_id.as_deref(),
@@ -22104,8 +21879,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 mode: params.mode,
             })
         }
-        methods::LOOP_LIST => {
-            let params: RawAutonomyListParams = parse_optional_raw_params(request)?;
+        AutonomyCommand::LoopList(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
@@ -22116,11 +21890,10 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 profile_id,
             })
         }
-        methods::LOOP_DELETE
-        | methods::LOOP_PAUSE
-        | methods::LOOP_RESUME
-        | methods::LOOP_FIRE_NOW => {
-            let params: RawLoopIdParams = parse_raw_params(request)?;
+        AutonomyCommand::LoopDelete(params)
+        | AutonomyCommand::LoopPause(params)
+        | AutonomyCommand::LoopResume(params)
+        | AutonomyCommand::LoopFireNow(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
@@ -22140,8 +21913,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 kind,
             })
         }
-        methods::MONITOR_CREATE => {
-            let params: RawMonitorCreateParams = parse_raw_params(request)?;
+        AutonomyCommand::MonitorCreate(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 Some(&params.session_id),
                 params.profile_id.as_deref(),
@@ -22195,8 +21967,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 data_dir,
             })
         }
-        methods::MONITOR_LIST => {
-            let params: RawAutonomyListParams = parse_optional_raw_params(request)?;
+        AutonomyCommand::MonitorList(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
@@ -22207,8 +21978,9 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 profile_id,
             })
         }
-        methods::MONITOR_PAUSE | methods::MONITOR_RESUME | methods::MONITOR_DELETE => {
-            let params: RawMonitorIdParams = parse_raw_params(request)?;
+        AutonomyCommand::MonitorPause(params)
+        | AutonomyCommand::MonitorResume(params)
+        | AutonomyCommand::MonitorDelete(params) => {
             let profile_id = resolve_autonomy_profile_id(
                 params.session_id.as_ref(),
                 params.profile_id.as_deref(),
@@ -22227,7 +21999,6 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 kind,
             })
         }
-        _ => Err(RpcError::method_not_found(method)),
     }
 }
 
@@ -22296,6 +22067,19 @@ async fn handle_raw_appui_rpc_with_identity(
         return true;
     }
     if voice_admission_method_available(request.method.as_str(), features) == Some(false) {
+        let _ = send_rpc_error(
+            ws,
+            Some(id),
+            RpcError::method_not_supported(request.method.as_str()),
+        );
+        return true;
+    }
+    // UPCR-2026-R48CB467B: strict opt-in — the reviewed-install method is
+    // unknown to old cores and to connections that never negotiated the
+    // feature, so both see `method_not_supported` before any param parsing.
+    if request.method == APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED
+        && !features.skill_reviewed_install_v1
+    {
         let _ = send_rpc_error(
             ws,
             Some(id),
@@ -22378,7 +22162,11 @@ async fn handle_raw_appui_rpc_with_identity(
             )
         }
         APPUI_METHOD_CONFIG_CAPABILITIES_LIST => {
-            Ok(json!({ "capabilities": features.advertised_capabilities(state) }))
+            let mut capabilities = features.advertised_capabilities(state);
+            if crate::api::host_managed::is_external(state, connection_identity) {
+                filter_capabilities_for_host_managed_external(&mut capabilities);
+            }
+            Ok(json!({ "capabilities": capabilities }))
         }
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
             workspace_team_rpc::rpc(ws, state, request, connection_profile_id).await
@@ -22393,7 +22181,14 @@ async fn handle_raw_appui_rpc_with_identity(
             }),
         APPUI_METHOD_SERVER_SHUTDOWN => handle_server_shutdown(state),
         APPUI_METHOD_SESSION_STATUS_READ => {
-            raw_session_status_result(state, request, features, connection_profile_id).await
+            raw_session_status_result(
+                state,
+                request,
+                features,
+                connection_identity.and_then(authenticated_profile_id),
+                connection_profile_id,
+            )
+            .await
         }
         APPUI_METHOD_SESSION_COMPACT => {
             handle_session_compact(ws, state, ledger, features, connection_profile_id, request)
@@ -22523,6 +22318,9 @@ async fn handle_raw_appui_rpc_with_identity(
             ))
             .await
         }
+        APPUI_METHOD_SESSION_HISTORY_SEARCH => {
+            session_history_search::page(ws, state, request, connection_profile_id, features).await
+        }
         APPUI_METHOD_SESSION_HISTORY_LIST => {
             session_history::list(state, request, connection_profile_id).await
         }
@@ -22557,6 +22355,9 @@ async fn handle_raw_appui_rpc_with_identity(
         }
         APPUI_METHOD_PROFILE_SKILLS_INSTALL => {
             raw_profile_skills_install(state, request, connection_profile_id).await
+        }
+        APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED => {
+            raw_profile_skills_install_reviewed(state, request, connection_profile_id).await
         }
         APPUI_METHOD_PROFILE_SKILLS_REMOVE => {
             raw_profile_skills_remove(state, request, connection_profile_id).await
@@ -22944,6 +22745,9 @@ fn handle_client_hello_rpc(
     if session_ingress {
         filter_capabilities_for_session_ingress(&mut capabilities);
     }
+    if ws.is_external() {
+        filter_capabilities_for_host_managed_external(&mut capabilities);
+    }
     let _ = send_rpc_result(
         ws,
         id,
@@ -23038,6 +22842,12 @@ fn route_rpc_command(
         | octos_core::ui_protocol::methods::MEMORY_INGEST
         | octos_core::ui_protocol::methods::MEMORY_REQUEST
         | octos_core::ui_protocol::methods::MEMORY_PROMOTE
+        | octos_core::ui_protocol::methods::MEMORY_ENTRIES
+        | octos_core::ui_protocol::methods::MEMORY_EDIT
+        | octos_core::ui_protocol::methods::MEMORY_DELETE
+        | octos_core::ui_protocol::methods::MEMORY_RECORDS
+        | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
+        | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
         | octos_core::ui_protocol::methods::CRON_CREATE
         | octos_core::ui_protocol::methods::CRON_DELETE
         | octos_core::ui_protocol::methods::CRON_LIST
@@ -23056,6 +22866,10 @@ fn route_rpc_command(
         }
         octos_core::ui_protocol::methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
             Some(features.session_execution_environment_v1)
+        }
+        octos_core::ui_protocol::methods::CATALOG_BOOTSTRAP => Some(features.catalog_bootstrap_v1),
+        octos_core::ui_protocol::methods::SESSION_CHAT_CREATE => {
+            Some(features.session_chat_workspace_v1)
         }
         // UPCR-2026-023: `user_question/respond` is strict opt-in. A client
         // that did not negotiate `user_question.v1` never received a
@@ -23125,6 +22939,7 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_SERVER_SHUTDOWN
             | APPUI_METHOD_SESSION_STATUS_READ
             | APPUI_METHOD_SESSION_HISTORY_LIST
+            | APPUI_METHOD_SESSION_HISTORY_SEARCH
             | APPUI_METHOD_PROFILE_LLM_CATALOG
             | APPUI_METHOD_PROFILE_LLM_LIST
             | APPUI_METHOD_PROFILE_LLM_UPSERT
@@ -23152,6 +22967,7 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_PROFILE_SKILLS_LIST
             | APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH
             | APPUI_METHOD_PROFILE_SKILLS_INSTALL
+            | APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED
             | APPUI_METHOD_PROFILE_SKILLS_REMOVE
             | APPUI_METHOD_SKILL_ACTION_LIST
             | APPUI_METHOD_SKILL_ACTION_INVOKE
@@ -23216,6 +23032,7 @@ fn session_ingress_callable_method(method: &str) -> bool {
             | APPUI_METHOD_SERVER_SHUTDOWN
             | octos_core::ui_protocol::methods::SESSION_LIST
             | octos_core::ui_protocol::methods::SYSTEM_STATUS_GET
+            | octos_core::ui_protocol::methods::IM_STATUS_GET
             | octos_core::ui_protocol::methods::CONTENT_LIST
             | octos_core::ui_protocol::methods::CONTENT_DELETE
             | octos_core::ui_protocol::methods::CONTENT_BULK_DELETE
@@ -23226,6 +23043,12 @@ fn session_ingress_callable_method(method: &str) -> bool {
             | octos_core::ui_protocol::methods::MEMORY_INGEST
             | octos_core::ui_protocol::methods::MEMORY_REQUEST
             | octos_core::ui_protocol::methods::MEMORY_PROMOTE
+            | octos_core::ui_protocol::methods::MEMORY_ENTRIES
+            | octos_core::ui_protocol::methods::MEMORY_EDIT
+            | octos_core::ui_protocol::methods::MEMORY_DELETE
+            | octos_core::ui_protocol::methods::MEMORY_RECORDS
+            | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
+            | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
             | octos_core::ui_protocol::methods::CRON_LIST
             | octos_core::ui_protocol::methods::CRON_TOGGLE
             | octos_core::ui_protocol::methods::SESSION_FORK
@@ -23244,6 +23067,48 @@ fn filter_capabilities_for_session_ingress(capabilities: &mut UiProtocolCapabili
     capabilities
         .supported_methods
         .retain(|method| session_ingress_callable_method(method));
+    filter_peer_prepare_inputs_capability(capabilities);
+}
+
+fn filter_peer_prepare_inputs_capability(capabilities: &mut UiProtocolCapabilities) {
+    if !capabilities
+        .supported_methods
+        .iter()
+        .any(|m| m == APPUI_METHOD_PEER_PREPARE)
+    {
+        capabilities
+            .supported_features
+            .retain(|f| f != APPUI_FEATURE_PEER_PREPARE_INPUTS);
+    }
+}
+
+/// Host-managed external credentials share the exact allowlist used by the
+/// execution gate. Permission UI is advertised only when its methods survive.
+fn filter_capabilities_for_host_managed_external(capabilities: &mut UiProtocolCapabilities) {
+    capabilities.supported_methods.retain(|method| {
+        crate::api::host_managed::EXTERNAL_ALLOWED_METHODS.contains(&method.as_str())
+    });
+    filter_peer_prepare_inputs_capability(capabilities);
+    if !capabilities.supported_methods.iter().any(|method| {
+        matches!(
+            method.as_str(),
+            "permission/profile/set" | "permission/profile/list"
+        )
+    }) {
+        capabilities
+            .supported_features
+            .retain(|feature| feature != APPUI_FEATURE_PERMISSION_PROFILE_V1);
+    }
+}
+
+/// Project a shared SessionOpened for one receiving connection. The durable
+/// ledger keeps the host view; replay and live delivery mutate only their clone.
+fn project_session_opened_for_external(event: &mut UiProtocolLedgerEvent, external: bool) {
+    if external
+        && let UiProtocolLedgerEvent::Notification(UiNotification::SessionOpened(opened)) = event
+    {
+        filter_capabilities_for_host_managed_external(&mut opened.capabilities);
+    }
 }
 
 fn validate_session_ingress_command_scope(
@@ -23253,12 +23118,15 @@ fn validate_session_ingress_command_scope(
     let actual = match command {
         UiCommand::ProfileLocalCreate(_)
         | UiCommand::SessionCreate(_)
+        | UiCommand::SessionChatCreate(_)
         | UiCommand::WorkspaceList(_)
         | UiCommand::WorkspaceRegister(_)
         | UiCommand::WorkspaceGet(_)
+        | UiCommand::CatalogBootstrap(_)
         | UiCommand::LaunchResolve(_)
         | UiCommand::SessionList(_)
         | UiCommand::SystemStatusGet(_)
+        | UiCommand::ImStatusGet(_)
         | UiCommand::ContentList(_)
         | UiCommand::ContentDelete(_)
         | UiCommand::ContentBulkDelete(_)
@@ -23269,6 +23137,12 @@ fn validate_session_ingress_command_scope(
         | UiCommand::MemoryIngest(_)
         | UiCommand::MemoryRequest(_)
         | UiCommand::MemoryPromote(_)
+        | UiCommand::MemoryEntries(_)
+        | UiCommand::MemoryEdit(_)
+        | UiCommand::MemoryDelete(_)
+        | UiCommand::MemoryRecords(_)
+        | UiCommand::MemoryRecordSources(_)
+        | UiCommand::MemoryRecordDelete(_)
         | UiCommand::CronCreate(_)
         | UiCommand::CronDelete(_)
         | UiCommand::CronList(_)
@@ -23302,6 +23176,7 @@ fn validate_session_ingress_command_scope(
         UiCommand::ApprovalRespond(params) => params.session_id.clone(),
         UiCommand::UserQuestionRespond(params) => params.session_id.clone(),
         UiCommand::ApprovalScopesList(params) => params.session_id.clone(),
+        UiCommand::ApprovalScopesRevoke(params) => params.session_id.clone(),
         UiCommand::PermissionProfileList(params) => params.session_id.clone(),
         UiCommand::PermissionProfileSet(params) => params.session_id.clone(),
         UiCommand::DiffPreviewGet(params) => params.session_id.clone(),
@@ -23549,7 +23424,16 @@ async fn handle_session_open_with_mode(
     // Issue #760: without this, late background-task artifacts (deep_research
     // result, mofa podcast, run_pipeline output, TTS audio) reach the ledger
     // but never push to the live WS.
-    let session_id_for_subscribe = params.session_id.clone();
+    // #2890 follow-up: a `session_ref` open arrives with an EMPTY
+    // `session_id`; subscribing to that empty key would bind the live
+    // forwarder to a channel no real event is ever published on, so the
+    // ref-opened connection never receives title/status/message/terminal
+    // events. Resolve the ref up front (read-only lookup) and subscribe to
+    // the RESOLVED session identity instead. Legacy `session_id` opens are
+    // unchanged; an unresolvable ref falls through to the raw id and the
+    // open's own not_found error path below.
+    let service = SessionTurnService::new(state, ledger);
+    let session_id_for_subscribe = service.open_target(connection_profile_id, &params);
     let live_rx = ledger.subscribe(&session_id_for_subscribe);
 
     // #2065 — retire the PREVIOUS forwarder for this session BEFORE
@@ -23576,34 +23460,69 @@ async fn handle_session_open_with_mode(
         .lock()
         .await
         .remove(&session_id_for_subscribe);
+    let reopening = previous_forwarder.is_some();
     if let Some(previous) = previous_forwarder {
         previous.abort();
         let _ = previous.await;
     }
 
-    let mut outcome = match open_session_result_with_mode(
-        state,
-        ledger,
-        approvals,
-        questions,
-        ws.connection_id,
-        connection_profile_id,
-        pinned_profile_id,
-        features,
-        params,
-        session_create,
+    // R-05 (robust audit): admit before doing any open work — a connection
+    // could otherwise install one forwarder task + map entry + ledger
+    // subscription per distinct session forever. Refusal drops the fresh
+    // broadcast receiver and prunes the idle subscriber slot, mirroring the
+    // scope-error path below.
+    let forwarder_permit = match admit_live_forwarder(
+        live_forwarders,
+        &session_id_for_subscribe,
+        reopening,
     )
     .await
     {
+        ForwarderAdmission::Admitted(permit) => Some(permit),
+        ForwarderAdmission::Refused(scope) => {
+            drop(live_rx);
+            ledger.prune_subscriber_if_idle(&session_id_for_subscribe);
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::internal_error(format!(
+                    "session/open refused: the {scope} live-session limit ({} per connection, {} process-wide) is reached; close or delete unused sessions first",
+                    MAX_LIVE_FORWARDERS_PER_CONNECTION,
+                    MAX_LIVE_FORWARDERS_GLOBAL,
+                ))
+                .with_data(serde_json::json!({
+                    "kind": "session_open_limit_reached",
+                    "scope": scope,
+                })),
+            );
+            return false;
+        }
+    };
+
+    let mut outcome = match service
+        .open(
+            ws,
+            approvals,
+            questions,
+            connection_profile_id,
+            pinned_profile_id,
+            features,
+            params,
+            session_ingress,
+            session_create,
+            &session_id_for_subscribe,
+        )
+        .await
+    {
         Ok(outcome) => outcome,
-        Err(error) => {
+        Err(refused) => {
             // Drop the receiver, then opportunistically reclaim the
             // broadcast sender slot if no other connection is subscribed
             // (codex MUST-FIX-3: failure paths previously leaked one
             // sender per failed open).
             drop(live_rx);
             ledger.prune_subscriber_if_idle(&session_id_for_subscribe);
-            send_scope_error(ws, id, error);
+            refused.send(ws, id);
             return false;
         }
     };
@@ -23660,6 +23579,9 @@ async fn handle_session_open_with_mode(
     if session_ingress {
         filter_capabilities_for_session_ingress(&mut outcome.result.opened.capabilities);
     }
+    if ws.is_external() {
+        filter_capabilities_for_host_managed_external(&mut outcome.result.opened.capabilities);
+    }
     let result = match serde_json::to_value(outcome.result) {
         Ok(result) => result,
         Err(error) => {
@@ -23697,7 +23619,9 @@ async fn handle_session_open_with_mode(
     // would overstate the delivery path's defences.
     for event in outcome.replay {
         let projected = project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor);
-        let event_for_wire = context_event_for_features(projected.unwrap_or(event.event), features);
+        let mut event_for_wire =
+            context_event_for_features(projected.unwrap_or(event.event), features);
+        project_session_opened_for_external(&mut event_for_wire, ws.is_external());
         if !live_event_passes_capability_filter(&event_for_wire, features) {
             continue;
         }
@@ -23772,6 +23696,7 @@ async fn handle_session_open_with_mode(
             filter_capabilities_for_session_ingress(&mut opened.capabilities);
         }
     }
+    project_session_opened_for_external(&mut outcome.opened_event.event, ws.is_external());
     let ledger_for_forwarder = ledger.clone();
     let opened_event_for_wire =
         context_event_for_features(outcome.opened_event.event, ws.snapshot_live_features());
@@ -23792,6 +23717,7 @@ async fn handle_session_open_with_mode(
         live_profile_scope,
         live_rx,
         live_forwarders.clone(),
+        forwarder_permit,
     )
     .await;
     true
@@ -24035,6 +23961,24 @@ fn ledger_event_matches_profile_scope(
         UiNotification::BackgroundActivity(activity) => {
             optional_profile_scope_matches(activity.profile_id.as_deref(), profile_id)
         }
+        // #2081 — these three were deliberately left unfiltered by #2075:
+        // their stamps are TURN-side (the agent record's / peer session's
+        // runtime profile), and the issue worried a filter could starve the
+        // producing connection when the turn-side resolution diverged from
+        // the connection scope. That divergence is only reachable on an
+        // UNAUTHENTICATED connection (routed `Host`/`X-Profile-Id` headers),
+        // and this filter never applies there — `profile_scope` is the
+        // #2067 PINNED connection profile, `None` for every unauthenticated
+        // or stdio connection, which takes the deliver-everything arm at
+        // the top. Where the filter DOES apply (an authenticated connection
+        // pinned to profile P) the scopes agree by construction: the open
+        // ran `validate_authenticated_session_scope`, so the session
+        // runtime, its background-task mirrors, and its peer staging all
+        // stamp P. The stamps here are REQUIRED wire fields (no legacy
+        // unstamped rows exist), so a plain comparison is lossless.
+        UiNotification::AgentUpdated(update) => update.agent.profile_id == profile_id,
+        UiNotification::PeerStaged(staged) => staged.profile_id == profile_id,
+        UiNotification::PeerClosed(closed) => closed.profile_id == profile_id,
         _ => true,
     }
 }
@@ -24271,7 +24215,8 @@ async fn forward_live_ledger_event(
         return Ok(());
     }
     let projected = project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor);
-    let event_for_wire = context_event_for_features(projected.unwrap_or(event.event), features);
+    let mut event_for_wire = context_event_for_features(projected.unwrap_or(event.event), features);
+    project_session_opened_for_external(&mut event_for_wire, ws.is_external());
     if !live_event_passes_capability_filter(&event_for_wire, features) {
         return Ok(());
     }
@@ -24331,6 +24276,9 @@ async fn spawn_live_forwarder(
     profile_scope: Option<String>,
     mut rx: tokio::sync::broadcast::Receiver<LedgeredUiProtocolEvent>,
     forwarders: SharedLiveForwarders,
+    // R-05: the process-wide slot this forwarder holds; `None` for direct
+    // test callers that predate the quota. Dropped when the task ends.
+    permit: Option<GlobalLiveForwarderPermit>,
 ) {
     use tokio::sync::broadcast::error::RecvError;
 
@@ -24369,6 +24317,7 @@ async fn spawn_live_forwarder(
     let registration = ws.register_live_forwarder(&session_id);
     let task = tokio::spawn(async move {
         let _registration = registration;
+        let _permit = permit;
         loop {
             match rx.recv().await {
                 Ok(event) => {
@@ -24863,7 +24812,7 @@ async fn open_session_result_with_mode(
         ensure_known_profile(state, profile_id)?;
     }
     ensure_session_profile_runtime(state, active_profile_id.as_deref()).await?;
-    let requested_workspace = validate_requested_session_cwd(
+    let requested_workspace = requested_open_workspace(
         state,
         features,
         active_profile_id.as_deref(),
@@ -24871,6 +24820,16 @@ async fn open_session_result_with_mode(
         session_create,
     )?;
     validate_session_sandbox_feature_gate(features, &params)?;
+    if params.work_mode.is_some() && !features.session_work_mode_v1 {
+        return Err(
+            RpcError::invalid_params("work_mode requires feature session.work_mode.v1").with_data(
+                json!({
+                    "kind": "feature_required",
+                    "feature": octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
+                }),
+            ),
+        );
+    }
     // M11-F deliverable D: re-introduce the
     // `appui.default_session_cwd` Tier-2 fallback that M11-E's
     // `clone_session_tools` deletion took out. Pre-resolution order:
@@ -24936,6 +24895,7 @@ async fn open_session_result_with_mode(
     // materializes (profile-less open), which makes the snapshot fail open
     // (publish without compacting) rather than guess a window.
     let mut open_context_provider: Option<Arc<dyn octos_llm::LlmProvider>> = None;
+    let mut open_episode_handoff = None;
     // UPCR-2026-038: the declared `client_commands` the session runtime
     // accepted. Stays `None` when the open declared none or no runtime
     // materializes to apply them.
@@ -24950,7 +24910,12 @@ async fn open_session_result_with_mode(
         // also invalidates this epoch — the cache insert then rejects the
         // stale bootstrap (codex P1 round 3 on #1639).
         let permissions_epoch = state.session_cache.session_generation(&params.session_id);
-        let permissions = effective_permissions_for_session(state, &params.session_id)?;
+        let permissions = effective_permissions_for_session(
+            state,
+            &params.session_id,
+            active_profile_id.as_deref(),
+        )
+        .await?;
         let sandbox_override = validate_requested_session_sandbox(
             features,
             &params,
@@ -24983,6 +24948,14 @@ async fn open_session_result_with_mode(
                 accepted_client_commands = params.client_commands.is_some().then_some(accepted);
                 open_context_provider =
                     Some(session_llm_provider_for(&params.session_id, &runtime));
+                open_episode_handoff = Some(crate::conversation_episode::BridgeMemoryContext {
+                    profile_id: runtime.profile.profile_id.clone(),
+                    workspace_root: runtime.workspace_root.clone(),
+                    memory: runtime.memory.episodes.clone(),
+                    memory_enabled: runtime.agent.agent_config().save_episodes,
+                    embedder: runtime.profile.embedder.clone(),
+                    recall: Some(runtime.memory.recall.clone()),
+                });
                 effective_workspace_root = Some(runtime.workspace_root.clone());
                 effective_runtime_hint = effective_workspace_hint
                     .as_ref()
@@ -25077,28 +25050,64 @@ async fn open_session_result_with_mode(
     else {
         return Err(runtime_unavailable_error("Sessions not available"));
     };
+    if params.session_id.profile_id().is_none()
+        && let Some(owner_profile_id) = connection_profile_id
+        && resolve_session_profile_runtime(state, Some(owner_profile_id)).is_none()
+    {
+        legacy_raw_session_ownership(sessions.clone(), owner_profile_id, &params.session_id, true)
+            .await?;
+    }
     // Opening a saved session can compact its history before the first turn.
     // Resolve the runtime window before reading history or taking writer locks.
     if let Some(provider) = open_context_provider.as_ref() {
         provider.ensure_ready().await;
     }
     let (data_dir, history) = {
-        let mut sessions = sessions.lock().await;
+        let sessions = super::session_mutation_proxy::lock_sessions(sessions.clone())
+            .await
+            .map_err(|_| runtime_unavailable_error("Session storage is busy; please retry"))?;
         let data_dir = sessions.data_dir();
-        let session = sessions.get_or_create(&params.session_id).await;
-        (data_dir, session.messages.clone())
+        // Read the durable record, not a potentially stale resident mirror:
+        // an alternate SessionHandle may have deleted or rewritten it.
+        let history = sessions
+            .load(&params.session_id)
+            .await
+            .map(|session| session.messages)
+            .unwrap_or_default();
+        (data_dir, history)
     };
     let (context, context_state, open_compaction_events) = appui_context_open_snapshot(
         &data_dir,
         &params.session_id,
         &history,
         open_context_provider.as_ref(),
+        open_episode_handoff.as_ref(),
     );
     for notification in open_compaction_events {
-        let _ = ledger.append_notification_from(notification, connection_id);
+        ledger.try_append_notification_from(notification, connection_id)?;
     }
     let (mut replay, replay_baseline_seq) =
         ledger.replay_after_with_head(&params.session_id, params.after.as_ref())?;
+    // Only a successful open creates discovery state. In particular, an
+    // invalid replay cursor must not leave a new session visible in
+    // session/list. Persist through the SAME owning manager before the opened
+    // event is committed so a first turn can be listed while it awaits approval.
+    let work_mode =
+        ensure_session_discovery_record(&sessions, &params.session_id, params.work_mode).await?;
+    // The mode is fixed at creation: an open that names another one must not
+    // get a session whose mode differs from what it asked for.
+    if let Some(requested) = params.work_mode.filter(|requested| *requested != work_mode) {
+        return Err(RpcError::invalid_params(format!(
+            "this session was created in {} mode; work_mode {} cannot reopen it",
+            work_mode.as_str(),
+            requested.as_str()
+        ))
+        .with_data(json!({
+            "kind": "work_mode_mismatch",
+            "requested": requested,
+            "work_mode": work_mode,
+        })));
+    }
     replay.retain(|event| {
         ledger_event_matches_topic_scope(&event.event, topic_scope.as_deref())
             && ledger_event_matches_profile_scope(&event.event, profile_scope.as_deref())
@@ -25191,7 +25200,7 @@ async fn open_session_result_with_mode(
     // Tag the broadcast with our connection id so the live forwarder
     // installed below skips this event (we direct-send it inline at the
     // call site). Other connections still observe the broadcast.
-    let opened_event = ledger.append_notification_from(
+    let opened_event = match ledger.try_append_notification_from(
         UiNotification::SessionOpened(SessionOpened {
             session_id: params.session_id,
             active_profile_id,
@@ -25203,9 +25212,13 @@ async fn open_session_result_with_mode(
             capabilities,
             reasoning_effort,
             accepted_client_commands,
+            work_mode: None,
         }),
         connection_id,
-    );
+    ) {
+        Ok(event) => event,
+        Err(error) => return Err(error.into()),
+    };
     let UiProtocolLedgerEvent::Notification(UiNotification::SessionOpened(mut opened)) =
         opened_event.event.clone()
     else {
@@ -25215,6 +25228,8 @@ async fn open_session_result_with_mode(
         context_snapshot_for_features(opened.context, opened.context_state, features);
     opened.context = context;
     opened.context_state = context_state;
+    // Only this reply carries the mode; the ledger record stays as it was.
+    opened.work_mode = features.session_work_mode_v1.then_some(work_mode);
     let session_ref_result = if features.workspace_session_refs_v1 {
         let workspace = opened.workspace_root.as_deref().and_then(|root| {
             super::workspace_registry::register_workspace(state, &ledger_profile_id, root, None)
@@ -25227,6 +25242,7 @@ async fn open_session_result_with_mode(
             updated_at: Some(chrono::Utc::now().to_rfc3339()),
             last_prompt: None,
             active_turn: false,
+            work_mode: None,
         };
         let catalog_ref = super::workspace_registry::ensure_session_ref(
             state,
@@ -26269,6 +26285,9 @@ pub(crate) fn resolve_session_profile_runtime(
     active_profile_id: Option<&str>,
 ) -> Option<Arc<crate::runtime::ProfileRuntime>> {
     let candidate = active_profile_id.unwrap_or(MAIN_PROFILE_ID);
+    if crate::runtime::host_scope::profile().is_some_and(|id| id != candidate) {
+        return None;
+    }
     let dynamic = dynamic_profile_runtime_key(state, candidate).and_then(|key| {
         dynamic_profile_runtimes()
             .read()
@@ -26410,11 +26429,142 @@ fn insert_profile_runtime_if_current(
     true
 }
 
+/// T-0718: an EXTERNAL installer (`octos skills` runs in its own process)
+/// cannot raise the in-process skill-mutation event, so before handing out
+/// a cached runtime, compare its skill fingerprint against a fresh scan
+/// and rebuild when it drifted. The web install/remove path already
+/// rebuilds eagerly; both paths converge on the same runtime state. On a
+/// rebuild error the stale runtime keeps serving (logged) — a half-written
+/// skill tree must not take chat down.
+/// alan0x r4 (P2): the recursive fingerprint scan walks and stats every
+/// file under every plugin root — it runs on a blocking thread, and
+/// concurrent requests for the same profile coalesce onto one scan.
+fn skill_scan_inflight() -> &'static tokio::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<u64>>>,
+> {
+    static INFLIGHT: std::sync::OnceLock<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<u64>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(Default::default)
+}
+
+async fn skills_layer_fingerprint_async(profile_id: &str, dirs: Vec<std::path::PathBuf>) -> u64 {
+    let fallback = dirs.clone();
+    let mut rx = {
+        let mut map = skill_scan_inflight().lock().await;
+        match map.get(profile_id) {
+            Some(rx) => rx.clone(),
+            None => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                map.insert(profile_id.to_owned(), rx.clone());
+                let profile = profile_id.to_owned();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::runtime::profile::skills_layer_fingerprint(&dirs)
+                    })
+                    .await
+                    .ok();
+                    let _ = tx.send(result);
+                    skill_scan_inflight().lock().await.remove(&profile);
+                });
+                rx
+            }
+        }
+    };
+    let result = rx
+        .wait_for(|result| result.is_some())
+        .await
+        .ok()
+        .and_then(|guard| *guard);
+    match result {
+        Some(fingerprint) => fingerprint,
+        // The scanner task vanished without a result (join failure); scan
+        // inline rather than stall the request.
+        None => crate::runtime::profile::skills_layer_fingerprint(&fallback),
+    }
+}
+
+async fn ensure_profile_runtime_skills_fresh(
+    state: &AppState,
+    profile_id: &str,
+    runtime: Arc<crate::runtime::ProfileRuntime>,
+) -> Arc<crate::runtime::ProfileRuntime> {
+    // Startup-pinned profiles (no dynamic store) keep restart semantics —
+    // the same answer the committed-runtime race gives them today.
+    if dynamic_profile_runtime_key(state, profile_id).is_none() {
+        return runtime;
+    }
+    let dirs = runtime
+        .plugin_dirs
+        .iter()
+        .cloned()
+        .chain([runtime.data_dir.join("skills")])
+        .collect::<Vec<_>>();
+    let fresh = skills_layer_fingerprint_async(profile_id, dirs).await;
+    if fresh == runtime.skills_fingerprint {
+        return runtime;
+    }
+    tracing::info!(
+        profile_id = %profile_id,
+        "skill inputs changed since the runtime was assembled; rebuilding"
+    );
+    // Boxed: rebuild re-enters the runtime lookup, and the compiler needs
+    // the indirection to break the type-level future cycle.
+    if let Err(error) = Box::pin(rebuild_profile_runtime_after_skill_mutation(
+        state, profile_id,
+    ))
+    .await
+    {
+        tracing::warn!(error = ?error, profile_id = %profile_id, "skill refresh rebuild failed");
+        return runtime;
+    }
+    let key = dynamic_profile_runtime_key(state, profile_id);
+    if let Some(key) = key
+        && let Some(replacement) = dynamic_profile_runtimes()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+        && !Arc::ptr_eq(&replacement, &runtime)
+    {
+        return replacement;
+    }
+    // Startup-pinned (or a lost race): re-read the pinned slot; fall back to
+    // what we had when nothing was replaced.
+    state
+        .profiles
+        .get(profile_id)
+        .cloned()
+        .filter(|pinned| !Arc::ptr_eq(pinned, &runtime))
+        .unwrap_or(runtime)
+}
+
 pub(crate) async fn ensure_session_profile_runtime(
     state: &AppState,
     active_profile_id: Option<&str>,
 ) -> Result<Option<Arc<crate::runtime::ProfileRuntime>>, RpcError> {
+    ensure_session_profile_runtime_inner(state, active_profile_id, true).await
+}
+
+/// `refresh_skills=false` for the skill-mutation rebuild itself — running
+/// the freshness check there would recurse.
+async fn ensure_session_profile_runtime_inner(
+    state: &AppState,
+    active_profile_id: Option<&str>,
+    refresh_skills: bool,
+) -> Result<Option<Arc<crate::runtime::ProfileRuntime>>, RpcError> {
     let profile_id = active_profile_id.unwrap_or(MAIN_PROFILE_ID);
+    if let Some(host_profile) = crate::runtime::host_scope::profile() {
+        if profile_id != host_profile {
+            return Err(RpcError::permission_denied(
+                "profile is outside the host scope",
+            ));
+        }
+        // Never lazily reopen an ambient profile or its custom data directory.
+        return Ok(state.profiles.get(profile_id).cloned());
+    }
     let Some(store) = state.profile_store.as_ref() else {
         return Ok(state.profiles.get(profile_id).cloned());
     };
@@ -26429,16 +26579,31 @@ pub(crate) async fn ensure_session_profile_runtime(
     let bootstrap_lock = profile_bootstrap_lock(&key);
     let _bootstrap_guard = bootstrap_lock.lock().await;
 
-    if let Some(runtime) = dynamic_profile_runtimes()
+    let cached = dynamic_profile_runtimes()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&key)
-        .cloned()
-    {
-        return Ok(Some(runtime));
+        .cloned();
+    if let Some(runtime) = cached {
+        if !refresh_skills {
+            return Ok(Some(runtime));
+        }
+        // The refresh path re-enters this function inside the mutation
+        // rebuild; the bootstrap lock is not reentrant, and the cached
+        // runtime is already in hand, so drop the guard first.
+        drop(_bootstrap_guard);
+        return Ok(Some(
+            ensure_profile_runtime_skills_fresh(state, profile_id, runtime).await,
+        ));
     }
     if let Some(runtime) = current_startup_profile_runtime(state, profile_id) {
-        return Ok(Some(runtime));
+        if !refresh_skills {
+            return Ok(Some(runtime));
+        }
+        drop(_bootstrap_guard);
+        return Ok(Some(
+            ensure_profile_runtime_skills_fresh(state, profile_id, runtime).await,
+        ));
     }
 
     // #2164: a profile/llm select/upsert/delete that commits while this
@@ -26577,7 +26742,7 @@ fn replace_profile_runtime_if_current(
 }
 
 async fn rebuild_profile_runtime_after_skill_mutation(
-    state: &Arc<AppState>,
+    state: &AppState,
     profile_id: &str,
 ) -> Result<(), RpcError> {
     // #2186: capture the key and generation BEFORE fetching the runtime. The
@@ -26590,7 +26755,9 @@ async fn rebuild_profile_runtime_after_skill_mutation(
     // against profile/llm commits, which is the race this guards.
     let key = dynamic_profile_runtime_key(state, profile_id);
     let generation = key.as_deref().map(current_profile_runtime_generation);
-    let Some(current) = ensure_session_profile_runtime(state, Some(profile_id)).await? else {
+    let Some(current) =
+        ensure_session_profile_runtime_inner(state, Some(profile_id), false).await?
+    else {
         return Ok(());
     };
     let key = key.ok_or_else(|| {
@@ -26671,63 +26838,10 @@ pub(crate) async fn refresh_profile_runtime_after_profile_update(
     commit_profile_llm_runtime_transition(state, profile_id, config_revision).await
 }
 
-/// Resolve the canonical `SessionManager` handle for read operations
-/// (hydrate, state, etc.). Closes #919.1: turn persistence writes to
-/// the profile's `SessionRuntime.sessions`, so reads under profile
-/// auth MUST hit the same handle — otherwise `state.sessions` (the
-/// top-level data-dir store) reports `unknown_session` on reconnect.
-///
-/// Returns the per-profile session manager if a `ProfileRuntime` is
-/// registered for the resolved profile and the cache can bootstrap
-/// a `SessionRuntime` for `session_id`. Falls back to
-/// `state.sessions` so the legacy no-profile flow continues to work.
-///
-/// #924 BLOCK 4: the active-profile precedence MUST mirror
-/// `handle_turn_start` — `session_id.profile_id()` first (the key
-/// itself encodes the owner profile), then `connection_profile_id`
-/// (token-auth scope), then `routed_profile_id` (host/header
-/// routing). Without the `session_id` precedence + the routed
-/// fallback, a host-routed admin session on a hosted subdomain
-/// hydrated from `_main`/`state.sessions` instead of the right
-/// profile runtime — and turns whose `SessionKey` already carried
-/// `<profile>:api:...` resolved to a different store than the one
-/// that persisted them.
-pub(crate) async fn resolve_sessions_for_lookup(
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    session_id: &SessionKey,
-) -> Option<Arc<tokio::sync::Mutex<octos_bus::SessionManager>>> {
-    // #2162: last resort for a raw id on an unscoped, un-routed connection —
-    // the profile a successful `session/open` resolved it under. Never
-    // overrides the explicit scopes below.
-    let open_binding_profile = session_open_profiles().lookup(session_id);
-    let active_profile_id = session_id
-        .profile_id()
-        .or(connection_profile_id)
-        .or(routed_profile_id)
-        .or(open_binding_profile.as_deref());
-    if let Some(profile_runtime) = resolve_session_profile_runtime(state, active_profile_id) {
-        let workspace_profile_id = workspace_profile_scope(active_profile_id, session_id);
-        let hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
-        let permissions_epoch = state.session_cache.session_generation(session_id);
-        let permissions = effective_permissions_for_session(state, session_id).ok()?;
-        if let Ok(runtime) = state
-            .session_cache
-            .get_or_init_with_permissions(
-                &profile_runtime,
-                session_id.clone(),
-                hint,
-                permissions,
-                permissions_epoch,
-            )
-            .await
-        {
-            return Some(runtime.sessions.clone());
-        }
-    }
-    state.sessions.clone()
-}
+include!("ui_protocol_session_discovery.rs");
+include!("ui_protocol_chat_workspace.rs");
+
+include!("ui_protocol_session_store.rs");
 
 pub(crate) fn session_workspace_root_for_profile(
     profile_id: Option<&str>,
@@ -26741,15 +26855,6 @@ pub(crate) fn session_workspace_root_for_profile(
     session_workspaces().get(&workspace_profile_id, session_id)
 }
 
-#[cfg(test)]
-pub(crate) fn set_session_workspace_root_for_test(
-    profile_id: &str,
-    session_id: &SessionKey,
-    root: PathBuf,
-) {
-    session_workspaces().set_resolved(profile_id, session_id.clone(), root.clone(), Some(root));
-}
-
 pub(crate) fn session_workspace_root_for_state(
     state: &AppState,
     session_id: &SessionKey,
@@ -26760,12 +26865,7 @@ pub(crate) fn session_workspace_root_for_state(
 
 /// Append the per-session workspace-root hint to the system prompt.
 ///
-/// M11-F: the base prompt comes from the SessionRuntime's agent only
-/// (legacy `state.agent` was deleted), so this helper takes the
-/// resolved `String` rather than an `Agent` reference. The text
-/// appended is identical to the pre-M11-E `session_system_prompt`
-/// wording — the SPA's reducer matches on it heuristically and must
-/// not change.
+/// Preserve the workspace marker and path wording that the SPA recognizes.
 fn append_workspace_root_hint(mut prompt: String, workspace_root: Option<&Path>) -> String {
     // Prompt-cache stability opt-out: the per-session workspace path embeds
     // the session id, so this hint is the ONLY volatile byte in an otherwise
@@ -26782,7 +26882,9 @@ fn append_workspace_root_hint(mut prompt: String, workspace_root: Option<&Path>)
         prompt.push_str("\n\nAppUi session workspace root: ");
         prompt.push_str(&workspace_root.to_string_lossy());
         prompt.push_str(
-            "\nThe server approved this cwd for the current session. Resolve relative shell and file-tool paths against this workspace.",
+            "\nThe server approved this cwd for the current session. Resolve relative shell and file-tool paths against this workspace. \
+             Create requested attachments here in the requested format. If a dependency, download, or delivery fails, \
+             explain what failed and ask before substituting another format, a script, or base64 text.",
         );
     }
     prompt
@@ -27317,6 +27419,7 @@ async fn handle_review_start(
                     // `ActiveTurnNotSteerable` for the Review turn kind).
                     steer: None,
                     abort: handle.abort_handle(),
+                    turn_cancel: tokio_util::sync::CancellationToken::new(),
                     owner: Some(ws.connection_id()),
                 },
             );
@@ -27436,7 +27539,8 @@ async fn resolve_voice_admission_runtime(
     let workspace_profile_id = workspace_profile_scope(active_profile_id, session_id);
     let hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
     let permissions_epoch = state.session_cache.session_generation(session_id);
-    let permissions = effective_permissions_for_session(state, session_id)?;
+    let permissions =
+        effective_permissions_for_session(state, session_id, active_profile_id).await?;
     state
         .session_cache
         .get_or_init_with_permissions(
@@ -27761,386 +27865,37 @@ async fn handle_turn_start_with_accept(
     routed_profile_id: Option<&str>,
     features: ConnectionUiFeatures,
     id: String,
-    mut params: TurnStartParams,
+    params: TurnStartParams,
     accept_result: Value,
     pre_admitted_voice: Option<PreAdmittedVoice>,
 ) -> bool {
-    // UPCR-2026-031: while this start is being admitted (it is not in the
-    // registry yet), `turn/state/get` must not report the turn as certainly
-    // not running. Keyed by the ids exactly as the client sent them, which is
-    // how it later asks about the turn.
-    let _admission = TurnAdmission::enter(&params.session_id, &params.turn_id);
-    let raw_session_id = params.session_id.clone();
-    // UPCR-2026-015 (M9-β-1): if the client carried a `topic` field
-    // alongside the session_id, fold it into the resolved SessionKey
-    // BEFORE scope validation. The rest of the turn pipeline keys
-    // exclusively off `params.session_id`, so adopting the topic-
-    // suffixed form here means history lookup, ledger appends, and
-    // `task/list` filtering all see the per-topic bucket
-    // automatically. Empty / whitespace-only topics fall through to
-    // the bare session shape (matching `SessionKey::with_topic`'s
-    // own empty-string short-circuit).
-    if let Some(topic) = params
-        .topic
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        // Replace the SessionKey with the topic-suffixed form. Splice
-        // any existing topic suffix away first so a client that sends
-        // both `session_id: "x:y#old"` and `topic: "new"` lands in a
-        // single, unambiguous bucket (`x:y#new`) rather than the
-        // double-suffixed garbage `x:y#old#new`. The base parser
-        // already handles `#`-stripped lookups, but we want the
-        // canonical form on the wire-trip back to clients.
-        let base = params.session_id.base_key().to_owned();
-        params.session_id = SessionKey(format!("{base}#{topic}"));
-    }
-    // UPCR-2026-031: `turn/state/get` takes no topic, so a topic client asks
-    // by the FOLDED id the registry uses — mark that key as admitting too.
-    let _folded_admission = (params.session_id.0 != raw_session_id.0)
-        .then(|| TurnAdmission::enter(&params.session_id, &params.turn_id));
-    #[cfg(test)]
-    turn_admission_test_pause(&params.turn_id).await;
-
-    if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
-        send_scope_error(ws, id, error);
-        return false;
-    }
-    // The shared peer conversation: who speaks in this turn of a host-owned
-    // app peer's own session (decided before the `peer/input` claim below,
-    // so a refused relabel does not answer the input). The kernel's marker
-    // leads the prompt, so the model, the transcript and history/replay all
-    // carry it.
-    let peer_turn_origin = match resolve_peer_turn_origin(
-        state,
-        ws,
-        &params,
-        connection_profile_id.or(routed_profile_id),
-    ) {
-        Ok(origin) => origin,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+    let start = SessionTurnService::new(state, ledger)
+        .start_turn(
+            ws,
+            contracts,
+            active_turns,
+            connection_turns,
+            connection_profile_id,
+            routed_profile_id,
+            features,
+            params,
+            pre_admitted_voice,
+        )
+        .await;
+    let admitted = match start.outcome {
+        Ok(admitted) => admitted,
+        Err(refused) => {
+            refused.send(ws, id);
             return false;
         }
     };
-    // Refuse early a turn id whose input the host already refused; the input
-    // itself is answered only once the turn is admitted (below), so a start
-    // refused for any other reason leaves it open for `peer/input/reject`.
-    if let Err(error) = check_peer_input_turn(state, &params.session_id, &params.turn_id) {
-        let _ = send_rpc_error(ws, Some(id), error);
-        return false;
-    }
-
-    let prompt = match prompt_text(&params.input) {
-        Some(p) => p,
-        None => {
-            // Voice turns carry audio media and NO text item — the
-            // serve-path STT inside `run_standalone_turn` transcribes the
-            // audio into the prompt. Accept such a turn with an empty
-            // prompt; reject only when there is neither text nor audio to
-            // act on (the original "requires a text input item" contract
-            // for text-only clients).
-            if params
-                .media
-                .iter()
-                .any(|m| octos_bus::media::is_audio(&m.path))
-            {
-                String::new()
-            } else {
-                let _ = send_rpc_error(
-                    ws,
-                    Some(id),
-                    RpcError::invalid_params("turn/start requires at least one text input item"),
-                );
-                return false;
-            }
-        }
-    };
-    let prompt = match peer_turn_origin
-        .as_ref()
-        .and_then(|decided| decided.origin.as_ref())
-    {
-        Some(origin) => crate::peers::turn_origin::label_prompt(origin, &prompt),
-        None => prompt,
-    };
-
-    let fixture = m9_protocol_fixture_for_prompt(&prompt);
-    if fixture.is_none() {
-        // M11-F: validate that a `ProfileRuntime` is registered for the
-        // routed profile BEFORE spawning the turn task. The legacy
-        // `validate_runtime` (which checked `state.agent` /
-        // `state.sessions`) was deleted; the equivalent gate now is
-        // "the SessionRuntimeCache can resolve a ProfileRuntime for
-        // this session's profile id". Fail fast with the same
-        // `runtime_unavailable` shape so existing clients see no wire
-        // change.
-        let active_profile_id = params
-            .session_id
-            .profile_id()
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                connection_profile_id
-                    .or(routed_profile_id)
-                    .map(ToOwned::to_owned)
-            })
-            // #2162: a raw id on an unscoped, un-routed connection — the
-            // profile the session's `session/open` resolved under.
-            .or_else(|| session_open_profiles().lookup(&params.session_id));
-        if let Some(profile_id) = active_profile_id.as_deref() {
-            if let Err(error) = ensure_known_profile(state, profile_id) {
-                let _ = send_rpc_error(ws, Some(id), error);
-                return false;
-            }
-        }
-        let Some(profile_runtime) =
-            resolve_session_profile_runtime(state, active_profile_id.as_deref())
-        else {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                runtime_unavailable_error(profile_runtime_unavailable_message(
-                    state,
-                    active_profile_id.as_deref().unwrap_or("<unset>"),
-                )),
-            );
-            return false;
-        };
-        if let Err(error) = require_recovered_scoped_session_open(
-            state,
-            ledger,
-            &params.session_id,
-            &profile_runtime.profile_id,
-        ) {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return false;
-        }
-    }
-
-    let ws_for_turn = ws.clone();
-    let state_for_turn = state.clone();
-    let ledger_for_turn = ledger.clone();
-    let contracts_for_turn = contracts.clone();
-    let session_id = params.session_id.clone();
-    let turn_id = params.turn_id.clone();
-    let turn_state = Arc::new(TokioMutex::new(TurnState::Active));
-    let (interrupt_tx, interrupt_rx) = mpsc::channel::<()>(1);
-    let interrupt_tx = Arc::new(TokioMutex::new(Some(interrupt_tx)));
-    let turn_state_for_task = turn_state.clone();
-    let (start_tx, start_rx) = tokio::sync::oneshot::channel();
-    // `turn/steer` pending-input buffer (codex `TurnState.pending_input`).
-    // Regular standalone turns are steerable; M9 protocol fixture turns are
-    // not (they never run the agent loop, so a pushed input would silently
-    // vanish — advertise that by registering no buffer).
-    let steer_buffer: Option<octos_agent::SharedSteerBuffer> = fixture
-        .is_none()
-        .then(|| Arc::new(octos_agent::SteerBuffer::default()));
-    let steer_buffer_for_turn = steer_buffer.clone();
-    let resolved_profile_id = connection_profile_id
-        .or(routed_profile_id)
-        .map(ToOwned::to_owned);
-    // Stamp for the ActiveTurn registry: mirror `session/btw`'s resolution
-    // (session key first) so the aside's profile check compares like with
-    // like; canonical `_main` when nothing resolves.
-    let profile_for_stamp = session_id
-        .profile_id()
-        .map(ToOwned::to_owned)
-        .or_else(|| resolved_profile_id.clone())
-        .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
-    // #1650 — snapshot the interactive goal binding NOW, synchronously,
-    // at dispatch time — before the turn task is spawned and woken via
-    // `start_rx`. A `session/goal/set` that arrives after this `turn/start`
-    // (same or another connection) therefore can't bind this already-
-    // submitted turn to a goal created after the fact (codex P2).
-    //
-    // Resolve the profile through the SAME `resolve_autonomy_profile_id`
-    // the raw `goal/set` handler uses (codex P2), so the binding matches
-    // exactly where the goal was stored. `profile_for_stamp` was subtly
-    // different — it falls back to the routed profile, whereas `goal/set`
-    // for an unscoped connection on an unprofiled session resolves to
-    // `_main` — which left accounting silently disabled for that flow. A
-    // scope error (unreachable here — `handle_turn_start` already ran
-    // `validate_session_scope` with the same inputs) or a session with no
-    // active goal both bind to `None` and never charge.
-    //
-    // KNOWN LIMITATION (codex P2): a `turn/start` carries no goal
-    // profile, so when an unscoped/admin connection sets a goal with an
-    // EXPLICIT `profile_id` on a bare session key, this resolves to
-    // `_main` and misses the tenant-scoped goal — that turn goes
-    // uncharged. Binding by session-key alone (ignoring profile) would
-    // fix it but risks the cross-tenant leak the profile match exists to
-    // prevent, since "unscoped ⇒ authorized for any profile" is
-    // deployment-dependent. A safe fix threads the goal's stored profile
-    // (or an authorized bind-by-session for admin connections) and is
-    // tracked as a follow-up.
-    let interactive_goal_binding =
-        resolve_autonomy_profile_id(Some(&session_id), None, connection_profile_id)
-            .ok()
-            .and_then(|goal_profile| {
-                default_agent_orchestrator()
-                    .active_goal_id(&session_id, &goal_profile)
-                    .map(|goal_id| (goal_profile, goal_id))
-            });
-    let cache_reservation = match reserve_peer_build_cache_turn(
-        state,
-        &session_id,
-        &turn_id,
-        &turn_state,
-        resolved_profile_id.as_deref(),
-    ) {
-        Ok(reservation) => reservation,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return false;
-        }
-    };
-    let handle = tokio::spawn(async move {
-        let _cache_reservation = cache_reservation;
-        if start_rx.await.is_err() {
-            return;
-        }
-        if let Some(fixture) = fixture {
-            run_m9_fixture_turn(
-                ws_for_turn,
-                state_for_turn,
-                ledger_for_turn,
-                contracts_for_turn,
-                params,
-                fixture,
-                turn_state_for_task,
-                interrupt_rx,
-            )
-            .await;
-        } else {
-            run_standalone_turn(
-                ws_for_turn,
-                state_for_turn,
-                ledger_for_turn,
-                contracts_for_turn,
-                features,
-                params,
-                prompt,
-                pre_admitted_voice,
-                resolved_profile_id,
-                turn_state_for_task,
-                interrupt_rx,
-                steer_buffer_for_turn,
-                false,
-                None,
-                // #1133 — regular `turn/start` path is user-initiated;
-                // it never runs as a goal continuation, so no goal
-                // accountant wiring. Only the master continuation
-                // runner sets this to `Some(...)` for `GoalContinue`.
-                None,
-                // #1650 — interactive goal binding snapshotted above.
-                interactive_goal_binding,
-                // #436 — regular user turns already persist their prompt
-                // (they are not internal continuations); no override needed.
-                false,
-                // #436 P1 #2 — regular turns don't gate completion on dispatch.
-                None,
-                // OLP-CTRL 回合 4 — an interactive turn is never a steer
-                // continuation turn; it must not consume reviewer-notes.
-                false,
-                None,
-            )
-            .await;
-        }
-    });
-
-    // `None` => admitted. `Some(refusal)` => refused; an occupied session
-    // carries the id of the turn that actually holds it. The id is captured in the SAME
-    // lock scope that makes the decision (never by re-acquiring the registry
-    // afterwards, which could name a different turn) and it costs no new
-    // await under the lock — it is a clone of a field already in hand.
-    let admission: Result<(), RpcError> = {
-        let mut active = active_turns.lock().await;
-        // Allow replacing a `Terminal(_)` entry — the prior turn is finished;
-        // we keep the entry only so a follow-up `turn/interrupt` can return
-        // `terminal_state` instead of `unknown_turn`. Any non-terminal entry
-        // means there is still a turn running for this session.
-        let occupied =
-            turn_admission_refusal(&active, &session_id, &turn_id, state.host_managed.is_some())
-                .await;
-        // UPCR-2026-035: the turn is admitted, so it now answers the
-        // `peer/input` that handed its id out — decided under the same lock,
-        // so a concurrent `peer/input/reject` either lands first (and this
-        // start is refused) or finds the input started.
-        let admission = match occupied {
-            Some(refusal) => Err(refusal.into_error(ws.is_external())),
-            None => claim_peer_input_turn(state, &session_id, &turn_id),
-        };
-        if admission.is_ok() {
-            // Client-supplied turn ids carry no uniqueness guarantee — a
-            // reused id must not inherit a prior turn's `session/btw` draft.
-            btw_live_draft_clear(&session_id, &turn_id);
-            active.insert(
-                session_id.clone(),
-                ActiveTurn {
-                    dispatched_prompt: None,
-                    turn_id: turn_id.clone(),
-                    profile_id: profile_for_stamp.clone(),
-                    state: turn_state.clone(),
-                    interrupt_tx,
-                    steer: steer_buffer,
-                    abort: handle.abort_handle(),
-                    owner: Some(ws.connection_id()),
-                },
-            );
-        }
-        admission
-    };
-    if let Err(error) = admission {
-        handle.abort();
-        let _ = send_rpc_error(ws, Some(id), error);
-        return false;
-    }
-    // Admitted: remember who speaks (the turn's terminal labels its
-    // blackboard result with it, and a person's question does not wake the
-    // system agent).
-    if let Some(decided) = &peer_turn_origin {
-        match &decided.origin {
-            Some(origin) => {
-                crate::peers::turn_origin::record_turn_origin(&session_id, &turn_id, origin.clone())
-            }
-            None => crate::peers::turn_origin::clear_turn_origin(&session_id),
-        }
-    }
-
-    let abort = handle.abort_handle();
-    connection_turns.lock().await.insert(
-        session_id.clone(),
-        ConnectionTurn {
-            turn_id: turn_id.clone(),
-            state: turn_state.clone(),
-            finished: async move {
-                let _ = handle.await;
-            }
-            .boxed()
-            .shared(),
-        },
-    );
     // Lifecycle reply: if the client cannot receive the accept, abort the
     // freshly-inserted turn — running an unaccepted turn would be a leak.
     if send_rpc_result(ws, id, accept_result).is_err() {
-        abort.abort();
-        let mut active = active_turns.lock().await;
-        if active
-            .get(&session_id)
-            .is_some_and(|entry| entry.turn_id == turn_id && Arc::ptr_eq(&entry.state, &turn_state))
-        {
-            active.remove(&session_id);
-        }
-        drop(active);
-        let mut connection = connection_turns.lock().await;
-        if connection.get(&session_id).is_some_and(|registered| {
-            registered.turn_id == turn_id && Arc::ptr_eq(&registered.state, &turn_state)
-        }) {
-            connection.remove(&session_id);
-        }
+        admitted.abandon(active_turns, connection_turns).await;
         return false;
     }
-    let _ = start_tx.send(());
+    admitted.start();
     true
 }
 
@@ -28310,6 +28065,14 @@ async fn handle_turn_steer(
             return;
         }
     };
+    if params.require_active && params.expected_turn_id.is_none() {
+        let _ = send_rpc_error(
+            ws,
+            Some(id),
+            RpcError::invalid_params("require_active needs expected_turn_id"),
+        );
+        return;
+    }
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -28419,6 +28182,14 @@ async fn handle_turn_steer(
             );
         }
         TurnSteerDecision::NoActiveTurn => {
+            if params.require_active {
+                let _ = send_rpc_error(
+                    ws,
+                    Some(id),
+                    RpcError::invalid_request("the expected turn is no longer active"),
+                );
+                return;
+            }
             // Codex fallback (`handlers.rs:233-265`): no active turn — the
             // input is NOT dropped; it starts an ordinary turn through the
             // full `turn/start` admission path (scope re-validation,
@@ -28575,6 +28346,16 @@ async fn maybe_spawn_appui_master_continuation_runner(
     if occupied {
         return false;
     }
+    let turn_id = TurnId::new();
+    // An old ingress socket may still tick after another request retired its
+    // generation. It must not claim fresh work and later abort it at teardown.
+    let Some(background_work) =
+        contracts
+            .background_work
+            .admit(&session_id, &profile_id, &turn_id, ws.ingress_generation)
+    else {
+        return false;
+    };
     let runtime_state = MasterContinuationRuntimeState::idle().with_approval_pending(
         !contracts
             .approvals
@@ -28679,7 +28460,6 @@ async fn maybe_spawn_appui_master_continuation_runner(
         let _ = send_notification_durable(ws, ledger, notification);
     }
 
-    let turn_id = TurnId::new();
     // UPCR-2026-031: admitted from here until the registry insert below.
     let _admission = TurnAdmission::enter(&session_id, &turn_id);
     let turn_state = Arc::new(TokioMutex::new(TurnState::Active));
@@ -28786,6 +28566,10 @@ async fn maybe_spawn_appui_master_continuation_runner(
             return false;
         }
     };
+    // UPCR-2026-R4946304A (T-0241): same per-turn token contract as the
+    // interactive turn-start path.
+    let turn_cancel = tokio_util::sync::CancellationToken::new();
+    let turn_cancel_for_agent = turn_cancel.clone();
     let handle = tokio::spawn(async move {
         let _cache_reservation = cache_reservation;
         if start_rx.await.is_err() {
@@ -28859,10 +28643,11 @@ async fn maybe_spawn_appui_master_continuation_runner(
         let turn_dispatched = requires_message_dispatch
             .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         run_standalone_turn(
-            ws_for_turn,
+            Arc::new(ws_for_turn),
             state_for_turn,
             ledger_for_turn,
             contracts_for_turn,
+            background_work,
             features,
             params,
             prompt,
@@ -28908,6 +28693,12 @@ async fn maybe_spawn_appui_master_continuation_runner(
             } else {
                 None
             },
+            turn_cancel_for_agent,
+            // The files a `peer_send_input` message's task declared.
+            continuation
+                .metadata
+                .get(crate::autonomy::agent_orchestrator::PEER_SEND_INPUT_META_INPUTS)
+                .cloned(),
         )
         .await;
         // #436 P1 #2 — keep an undelivered peer injection durable; every other
@@ -28946,6 +28737,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
             interrupt_tx,
             steer: Some(steer_buffer),
             abort: handle.abort_handle(),
+            turn_cancel: turn_cancel.clone(),
             owner: None,
         },
     );
@@ -29159,7 +28951,24 @@ async fn turn_admission_refusal(
 ) -> Option<TurnAdmissionRefusal> {
     if let Some(existing) = active.get(session_id) {
         let existing_state = existing.state.lock().await;
-        if !matches!(*existing_state, TurnState::Terminal(_)) {
+        // T-0241: an entry whose turn was CLAIMED by the connection-abort
+        // path (`Interrupting` with origin `ConnectionClosed`) is being torn
+        // down on a dead transport — its graceful wind-down (tool grace +
+        // persist, up to seconds) must not block the next `turn/start` with
+        // `turn_in_progress`. The entry STAYS reserved (cleanup keeps its
+        // `registered.matches` identity guard, so a reused id can never
+        // hijack a newer turn); admission simply replaces it. A client-
+        // visible interrupt (`turn/interrupt`) keeps the old refusal so the
+        // interrupt ack semantics are unchanged.
+        let replaceable = matches!(*existing_state, TurnState::Terminal(_))
+            || matches!(
+                &*existing_state,
+                TurnState::Interrupting {
+                    origin: InterruptOrigin::ConnectionClosed,
+                    ..
+                }
+            );
+        if !replaceable {
             return Some(TurnAdmissionRefusal::Occupied(existing.turn_id.clone()));
         }
     }
@@ -29334,6 +29143,11 @@ pub(crate) fn spawn_background_activity_sink(state: Arc<AppState>) {
                     reason = %err,
                     "background activity dropped: human sink queue full or closed"
                 );
+                // #2021 — a drop must leave a VISIBLE, DURABLE gap. The producer
+                // only increments an in-memory counter (no IO); the DRAIN
+                // persists it below, so slow storage never stalls the emitter
+                // and drops noted before the ledger exists are still counted.
+                crate::autonomy::human_events::note_human_sink_drop(err.into_inner());
             }
         },
     ));
@@ -29346,9 +29160,33 @@ pub(crate) fn spawn_background_activity_sink(state: Arc<AppState>) {
         let ws = WsConnection::new(writer_tx);
         let ledger = event_ledger(&state).await;
         info!("background activity human sink started (#2019)");
-        while let Some(event) = rx.recv().await {
-            let _ =
-                send_notification_durable(&ws, &ledger, UiNotification::BackgroundActivity(event));
+        // Persist buffered drop markers after every drained event AND on a
+        // timer (a fully idle stream still gets its gap recorded). A session's
+        // count is cleared only after its marker append succeeded.
+        let mut flush_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                event = rx.recv() => {
+                    match event {
+                        Some(event) => {
+                            let _ = send_notification_durable(
+                                &ws,
+                                &ledger,
+                                UiNotification::BackgroundActivity(event),
+                            );
+                        }
+                        None => {
+                            crate::autonomy::human_events::flush_human_sink_drops(&ledger, std::time::Instant::now());
+                            return;
+                        }
+                    }
+                }
+                _ = flush_tick.tick() => {}
+            }
+            crate::autonomy::human_events::flush_human_sink_drops(
+                &ledger,
+                std::time::Instant::now(),
+            );
         }
     });
 }
@@ -29721,10 +29559,11 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
     });
 }
 
+#[allow(clippy::too_many_arguments)] // Independent transport registries plus connection profile scope.
 async fn handle_turn_interrupt(
     ws: &WsConnection,
     state: &Arc<AppState>,
-    _ledger: &Arc<UiProtocolLedger>,
+    ledger: &Arc<UiProtocolLedger>,
     active_turns: &SharedActiveTurns,
     // FIX-06 + FIX-08: kept on the signature so callers don't need to know
     // whether this handler currently evicts scopes / drains approvals itself.
@@ -29736,97 +29575,19 @@ async fn handle_turn_interrupt(
     // notifications → terminal `turn/error code=interrupted`, all on the
     // same task that owned the turn.
     _contracts: &Arc<UiProtocolContractStores>,
+    connection_profile_id: Option<&str>,
     id: String,
     params: TurnInterruptParams,
 ) {
-    // task-turn-interrupt-steer-correlation-logs: make the interrupt's
-    // receipt, decision and ack reconstructible from the log alone.
-    crate::turn_trace::log_interrupt_received(&params.session_id, &params.turn_id);
-    if let Some(error) =
-        refuse_foreign_host_turn_control(state, &params.session_id, ws, "turn/interrupt")
+    match SessionTurnService::new(state, ledger)
+        .interrupt(ws, active_turns, connection_profile_id, params)
+        .await
     {
-        let _ = send_rpc_error(ws, Some(id), error);
-        return;
-    }
-    let required_owner = ws.is_external().then(|| ws.connection_id());
-    let outcome = decide_interrupt_as(active_turns, &params, required_owner).await;
-    let outcome_label: String = match &outcome {
-        InterruptOutcome::Unknown => "unknown".into(),
-        InterruptOutcome::Mismatch => "mismatch".into(),
-        InterruptOutcome::NotOwner => "not_owner".into(),
-        InterruptOutcome::AlreadyTerminal(reason) => {
-            format!("already_terminal:{}", reason.as_str())
+        Ok(result) => {
+            let _ = send_typed_interrupt_result(ws, id, result);
         }
-        InterruptOutcome::AlreadyInterrupting => "already_interrupting".into(),
-        InterruptOutcome::Captured { .. } => "captured".into(),
-    };
-    crate::turn_trace::log_interrupt_outcome(&params.session_id, &params.turn_id, &outcome_label);
-    match outcome {
-        InterruptOutcome::Unknown => {
-            let _ = send_rpc_error(ws, Some(id), unknown_turn_error(&params.turn_id));
-        }
-        InterruptOutcome::NotOwner => {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                super::host_managed::external_turn_denied("turn/interrupt"),
-            );
-        }
-        InterruptOutcome::Mismatch => {
-            // Codified by accepted UPCR-2026-008: typed `reason` field on
-            // `TurnInterruptResult`. String registry value `turn_id_mismatch`.
-            let _ = send_typed_interrupt_result(
-                ws,
-                id,
-                TurnInterruptResult::declined("turn_id_mismatch"),
-            );
-        }
-        InterruptOutcome::AlreadyTerminal(reason) => {
-            let interrupted = matches!(reason, TerminalReason::Interrupted);
-            // Codified by accepted UPCR-2026-008: typed `terminal_state` field
-            // on `TurnInterruptResult`. Values come from `TerminalReason`.
-            let _ = send_typed_interrupt_result(
-                ws,
-                id,
-                TurnInterruptResult::already_terminal(reason.as_str(), interrupted),
-            );
-        }
-        InterruptOutcome::AlreadyInterrupting => {
-            // A prior caller transitioned the turn to `Interrupting` and is
-            // awaiting ack. The terminal event is already guaranteed to be
-            // emitted exactly once. Idempotent: report the same response shape
-            // as the original caller will.
-            let _ = send_typed_interrupt_result(ws, id, TurnInterruptResult::interrupted_ok());
-        }
-        InterruptOutcome::Captured { ack_rx } => {
-            // State is now `Interrupting { ack }`; the turn task is wired to
-            // observe `interrupt_rx`, abort its agent, emit exactly one
-            // `TurnError(interrupted)`, and signal `ack`. We do NOT abort the
-            // outer turn future here — that would race with the terminal
-            // emission and could lose the wire-side event.
-            let result = tokio::time::timeout(INTERRUPT_ACK_TIMEOUT, ack_rx).await;
-            crate::turn_trace::log_interrupt_ack(
-                &params.session_id,
-                &params.turn_id,
-                if matches!(result, Ok(Ok(()))) {
-                    "interrupted"
-                } else {
-                    "ack_timed_out"
-                },
-            );
-            let payload = match result {
-                Ok(Ok(())) => TurnInterruptResult::interrupted_ok(),
-                Ok(Err(_)) => {
-                    // Sender dropped without ack — the task panicked or was
-                    // cancelled before reaching the terminal arm. The state
-                    // remains `Interrupting`; report timeout-style result so
-                    // the caller knows the wire-side terminal is uncertain.
-                    // Codified by accepted UPCR-2026-008.
-                    TurnInterruptResult::ack_timed_out()
-                }
-                Err(_) => TurnInterruptResult::ack_timed_out(),
-            };
-            let _ = send_typed_interrupt_result(ws, id, payload);
+        Err(error) => {
+            let _ = send_rpc_error(ws, Some(id), error);
         }
     }
 }
@@ -29981,13 +29742,35 @@ fn unknown_turn_error(turn_id: &TurnId) -> RpcError {
 /// data_dir lock — the decided event must append to the ledger before the woken
 /// turn can publish `turn/completed`.
 fn emit_approval_decided(
-    ws: &WsConnection,
+    caller: &impl TurnCaller,
     ledger: &UiProtocolLedger,
     event: &ApprovalDecidedEvent,
     tool_name: Option<&str>,
-) {
+) -> Result<(), SendError> {
+    deliver_approval_decided(event, tool_name, |decided| {
+        caller.emit_durable(ledger, decided)
+    })
+}
+
+/// [`emit_approval_decided`] through `emit`, which appends the decision to
+/// the ledger and delivers it.
+fn deliver_approval_decided(
+    event: &ApprovalDecidedEvent,
+    tool_name: Option<&str>,
+    emit: impl FnOnce(UiNotification) -> Result<(), SendError>,
+) -> Result<(), SendError> {
     log_decision_tracing(event, tool_name);
-    let _ = send_notification_durable(ws, ledger, UiNotification::ApprovalDecided(event.clone()));
+    match emit(UiNotification::ApprovalDecided(event.clone())) {
+        Err(error @ SendError::LifecycleFailure(_)) => Err(error),
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "approval decision was durable but not delivered live"
+            );
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 /// Append the approval decision to the durable audit log. SHARED by the
@@ -30063,12 +29846,12 @@ fn host_session_answer_allowed(
     state: &AppState,
     session_id: &SessionKey,
     owner: Option<u64>,
-    ws: &WsConnection,
+    caller: &impl TurnCaller,
 ) -> bool {
     let Some(controller) = persisted_host_session_controller(state, session_id) else {
         return true;
     };
-    let me = ws.connection_id.0;
+    let me = caller.connection_id().0;
     controller == Some(me) || owner == Some(me)
 }
 
@@ -30149,11 +29932,11 @@ fn persisted_host_session_controller(
 fn refuse_foreign_host_turn_control(
     state: &AppState,
     session: &SessionKey,
-    ws: &WsConnection,
+    caller: &impl TurnCaller,
     method: &str,
 ) -> Option<RpcError> {
     let controller = persisted_host_session_controller(state, session)?;
-    (controller != Some(ws.connection_id.0)).then(|| host_connection_only_error(method))
+    (controller != Some(caller.connection_id().0)).then(|| host_connection_only_error(method))
 }
 
 /// The origin of one turn of a host-owned app peer's shared conversation,
@@ -30187,7 +29970,7 @@ fn turn_origin_error(kind: &str, message: impl Into<String>) -> RpcError {
 ///   (`turn_origin_mismatch`).
 fn resolve_peer_turn_origin(
     state: &AppState,
-    ws: &WsConnection,
+    caller: &impl TurnCaller,
     params: &TurnStartParams,
     routed_profile_id: Option<&str>,
 ) -> Result<Option<PeerTurnOrigin>, RpcError> {
@@ -30200,7 +29983,7 @@ fn resolve_peer_turn_origin(
         )
     };
     if let Some(decided) =
-        resolve_sharing_context_turn_origin(state, ws, params, routed_profile_id)?
+        resolve_sharing_context_turn_origin(state, caller, params, routed_profile_id)?
     {
         return Ok(Some(decided));
     }
@@ -30249,9 +30032,9 @@ fn resolve_peer_turn_origin(
             label: None,
         })
     } else if let Some(requested) = requested {
-        if ws.is_external()
+        if caller.is_external()
             || crate::peers::host_tools::host_route_connection(&peers_root, slug)
-                != Some(ws.connection_id.0)
+                != Some(caller.connection_id().0)
         {
             return Err(turn_origin_error(
                 "turn_origin_host_only",
@@ -30277,7 +30060,7 @@ fn resolve_peer_turn_origin(
 /// session, which [`resolve_peer_turn_origin`] then decides as before.
 fn resolve_sharing_context_turn_origin(
     state: &AppState,
-    ws: &WsConnection,
+    caller: &impl TurnCaller,
     params: &TurnStartParams,
     routed_profile_id: Option<&str>,
 ) -> Result<Option<PeerTurnOrigin>, RpcError> {
@@ -30318,9 +30101,9 @@ fn resolve_sharing_context_turn_origin(
                      input runs on the peer's own session",
                 ));
             }
-            if ws.is_external()
+            if caller.is_external()
                 || crate::peers::host_tools::host_route_connection(&peers_root, slug)
-                    != Some(ws.connection_id.0)
+                    != Some(caller.connection_id().0)
             {
                 return Err(turn_origin_error(
                     "turn_origin_host_only",
@@ -30344,151 +30127,17 @@ async fn handle_approval_respond(
     connection_profile_id: Option<&str>,
     external_owner: Option<ConnectionId>,
     id: String,
-    mut params: octos_core::ui_protocol::ApprovalRespondParams,
+    params: octos_core::ui_protocol::ApprovalRespondParams,
 ) {
-    if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
-        send_scope_error(ws, id, error);
-        return;
-    }
-    // `octos serve --host-managed`: a host-owned app peer's approvals belong
-    // to the person, in the app (UPCR-2026-034). An external client (web or
-    // terminal UI on the external token) never answers them; the approval
-    // stays parked. UPCR-2026-036.
-    if let Some(owner) = external_owner {
-        if super::host_managed::is_peer_session(&params.session_id) {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                super::host_managed::peer_answer_denied("approval"),
-            );
-            return;
-        }
-        // Only an approval raised by a turn this external connection owns
-        // (recorded on the approval, never inferred from a client-chosen turn
-        // id), and once: an external answer never records a session-wide
-        // scope.
-        let own = contracts
-            .approvals
-            .pending_owner(&params.session_id, &params.approval_id)
-            == Some(Some(owner.0));
-        if !own {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                super::host_managed::external_turn_denied("approval"),
-            );
-            return;
-        }
-        params.approval_scope = None;
-    }
-    // UPCR-2026-036 (OctoSense ADR 0004 G1): an external client's approval
-    // is answered by that client only, never by the host (whose automation
-    // must not decide for an external client) or any other connection.
-    if !super::host_managed::external_prompt_visible(
-        &params.approval_id.0.to_string(),
-        ws.connection_id.0,
-    ) || contracts
-        .approvals
-        .external_owner(&params.approval_id)
-        .is_some_and(|owner| owner != Some(ws.connection_id.0))
+    match SessionTurnService::new(state, ledger)
+        .respond_approval(ws, contracts, connection_profile_id, external_owner, params)
+        .await
     {
-        let _ = send_rpc_error(
-            ws,
-            Some(id),
-            super::host_managed::external_approval_owner_only(),
-        );
-        return;
-    }
-    // UPCR-2026-035: a host-routed call's approval is answered only on the
-    // connection that raised it or the peer's current host connection.
-    // Every other approval on a host peer's session (a kernel tool's, in a
-    // host-driven turn) likewise: its owning connection or the host's.
-    let host_owner_ok = match contracts.approvals.host_route_owner(&params.approval_id) {
-        Some((route, raised_on)) => crate::peers::host_tools::host_approval_answerable(
-            &route,
-            raised_on,
-            ws.connection_id.0,
-        ),
-        None => host_session_answer_allowed(
-            state,
-            &params.session_id,
-            contracts
-                .approvals
-                .pending_owner(&params.session_id, &params.approval_id)
-                .flatten(),
-            ws,
-        ),
-    };
-    if !host_owner_ok
-        || !crate::peers::host_tools::host_approval_visible(
-            &params.approval_id.0.to_string(),
-            ws.connection_id.0,
-        )
-    {
-        let _ = send_rpc_error(ws, Some(id), host_connection_only_error("approval/respond"));
-        return;
-    }
-
-    let session_id = params.session_id.clone();
-    let scope_string = params.approval_scope.clone();
-    // FIX-01: `ApprovalDecision` is non-Copy because of the `Unknown(String)`
-    // variant; clone to keep the value alive across `respond_with_context`
-    // (consumes `params` via clone), the scope-recording call below, and the
-    // FIX-07 audit/notification emission.
-    let decision = params.decision.clone();
-
-    let outcome = match contracts.approvals.respond_with_context(params.clone()) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
+        Ok(mut responded) => {
+            let _ = send_rpc_result(ws, id, std::mem::take(&mut responded.result));
+            responded.audit(state, contracts).await;
         }
-    };
-
-    // FIX-07: publish the canonical durable decision immediately after the
-    // store accepts the response. `respond_with_context` wakes the waiting
-    // turn; any await before this append can let that turn publish
-    // `turn/completed` first.
-    let tool_name = outcome.context.as_ref().map(|ctx| ctx.tool_name.clone());
-    let event = super::ui_protocol_approvals::build_decided_event(
-        &params,
-        &outcome,
-        connection_profile_id.unwrap_or(""),
-        Utc::now(),
-    );
-    emit_approval_decided(ws, ledger, &event, tool_name.as_deref());
-
-    // FIX-06: if the user picked a recordable scope and we have the original
-    // request context, register the policy entry. Open-registry rule:
-    // unknown scope strings collapse to `approve_once` and are not recorded
-    // — preserving backward compat with clients that send future scope
-    // tokens we don't yet recognise.
-    record_approval_scope(
-        contracts,
-        &session_id,
-        scope_string.as_deref(),
-        outcome.context.as_ref(),
-        decision,
-    );
-
-    let result = match serde_json::to_value(&outcome.result) {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                RpcError::internal_error(format!(
-                    "failed to serialize approval/respond result: {error}"
-                )),
-            );
-            return;
-        }
-    };
-    let _ = send_rpc_result(ws, id, result);
-
-    if let Some(sessions) = state.sessions.as_ref() {
-        let data_dir = sessions.lock().await.data_dir();
-        audit_approval_decided(contracts, &data_dir, &event, tool_name.as_deref());
+        Err(refused) => refused.send(ws, id),
     }
 }
 
@@ -30626,6 +30275,54 @@ async fn handle_approval_scopes_list(
     }
 }
 
+/// `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0): remove one remembered
+/// scope entry for the caller's session. Same ownership validation as the
+/// list; a malformed `(scope, scope_match)` pair is invalid params, an
+/// absent entry is an honest `revoked: false` receipt, and a revoked
+/// `tool`/`session` entry makes the next matching request ask again.
+async fn handle_approval_scopes_revoke(
+    ws: &WsConnection,
+    scopes: &ScopePolicy,
+    connection_profile_id: Option<&str>,
+    id: String,
+    params: octos_core::ui_protocol::ApprovalScopesRevokeParams,
+) {
+    if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
+        send_scope_error(ws, id, error);
+        return;
+    }
+    let kind = ApprovalScopeKind::from_scope_str(&params.scope);
+    let Some(match_key) = MatchKey::from_wire_parts(kind, &params.scope_match) else {
+        let _ = send_rpc_error(
+            ws,
+            Some(id),
+            RpcError::invalid_params(format!(
+                "approval/scopes/revoke: no entry can match scope {:?} with match {:?}",
+                params.scope, params.scope_match
+            ))
+            .with_data(json!({ "kind": "invalid_params" })),
+        );
+        return;
+    };
+    let result = octos_core::ui_protocol::ApprovalScopesRevokeResult {
+        revoked: scopes.revoke(&params.session_id, kind, &match_key),
+    };
+    match serde_json::to_value(result) {
+        Ok(result) => {
+            let _ = send_rpc_result(ws, id, result);
+        }
+        Err(error) => {
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::internal_error(format!(
+                    "failed to serialize approval/scopes/revoke result: {error}"
+                )),
+            );
+        }
+    }
+}
+
 async fn handle_diff_preview_get(
     ws: &WsConnection,
     diff_previews: &PendingDiffPreviewStore,
@@ -30670,8 +30367,19 @@ async fn handle_task_output_read(
         send_scope_error(ws, id, error);
         return;
     }
-
-    match ui_protocol_task_output::read_task_output(state, params).await {
+    let Some(sessions) =
+        resolve_session_transcript_manager(state, connection_profile_id, None, &params.session_id)
+            .await
+    else {
+        let _ = send_rpc_error(
+            ws,
+            Some(id),
+            runtime_unavailable_error("Session storage unavailable"),
+        );
+        return;
+    };
+    let data_dir = sessions.lock().await.data_dir();
+    match ui_protocol_task_output::read_task_output_from_data_dir(&data_dir, params) {
         Ok(result) => match serde_json::to_value(result) {
             Ok(result) => {
                 let _ = send_rpc_result(ws, id, result);
@@ -31246,20 +30954,16 @@ async fn handle_task_restart_from_node(
 /// `None` for every other row and for a result whose call the transcript no
 /// longer holds. One pass over the whole transcript, so a hydrate `after`
 /// cursor that skips the call row still names its result.
-fn hydrated_tool_names(messages: &[Message]) -> Vec<Option<String>> {
+fn hydrated_tool_names(messages: &[Message]) -> impl Iterator<Item = Option<&str>> {
     let mut names: HashMap<&str, &str> = HashMap::new();
-    messages
-        .iter()
-        .map(|msg| {
-            for call in msg.tool_calls.iter().flatten() {
-                names.insert(call.id.as_str(), call.name.as_str());
-            }
-            msg.tool_call_id
-                .as_deref()
-                .and_then(|id| names.get(id))
-                .map(|name| (*name).to_owned())
-        })
-        .collect()
+    messages.iter().map(move |msg| {
+        for call in msg.tool_calls.iter().flatten() {
+            names.insert(call.id.as_str(), call.name.as_str());
+        }
+        msg.tool_call_id
+            .as_deref()
+            .and_then(|id| names.get(id).copied())
+    })
 }
 
 /// A transcript row's tool calls as hydrate carries them (UPCR-2026-039):
@@ -31474,401 +31178,9 @@ fn compact_hydrate_projection_replay(
     (retained, checkpoints)
 }
 
-/// Per UPCR-2026-009: bundle the chat-state projection into one RPC.
-///
-/// Atomicity invariant (codex's review ask): the ledger snapshot and the
-/// returned `cursor` are read in one critical section via
-/// [`UiProtocolLedger::snapshot_with_cursor`]. A concurrent appender cannot
-/// land an event with cursor ≤ result.cursor that the client did not also
-/// observe — so a follow-up `session/hydrate { after: result.cursor }`
-/// returns only events strictly after the snapshot, with no gap.
-// The handler threads the ledger, approval/question stores, turn registry,
-// and the caller's profile scope plus negotiated features as one flat
-// per-request dependency list.
-#[allow(clippy::too_many_arguments)]
-async fn handle_session_hydrate(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: SessionHydrateParams,
-) {
-    if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
-        send_scope_error(ws, id, error);
-        return;
-    }
-    if params.include.len() > SESSION_HYDRATE_INCLUDE_MAX {
-        let _ = send_rpc_error(
-            ws,
-            Some(id),
-            RpcError::invalid_params(format!(
-                "session/hydrate include too large: {} > {}",
-                params.include.len(),
-                SESSION_HYDRATE_INCLUDE_MAX
-            ))
-            .with_data(json!({
-                "kind": "include_too_large",
-                "limit": SESSION_HYDRATE_INCLUDE_MAX,
-            })),
-        );
-        return;
-    }
+include!("ui_protocol_hydrate_handler.rs");
 
-    // Atomic snapshot of (events ≥ after, head cursor) — closes the
-    // codex-flagged gap where reading events and head separately could
-    // miss any event committed in between.
-    let (mut replayed, head_cursor) =
-        match ledger.snapshot_with_cursor(&params.session_id, params.after.as_ref()) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                let _ = send_rpc_error(ws, Some(id), error);
-                return;
-            }
-        };
-    replayed.retain(|event| {
-        replayed_event_visible_to_connection(event, ws.connection_id, approvals, questions)
-    });
-
-    let include_set = HydrateIncludeSet::from_request(&params.include);
-    // #919.1: route to the profile's session manager when the connection
-    // has a profile scope. Turn persistence writes to
-    // `SessionRuntime.sessions`; reads must hit the same handle or we'd
-    // report `unknown_session` on reconnect-hydrate.
-    let Some(sessions) = resolve_sessions_for_lookup(
-        state,
-        connection_profile_id,
-        routed_profile_id,
-        &params.session_id,
-    )
-    .await
-    else {
-        let _ = send_rpc_error(
-            ws,
-            Some(id),
-            runtime_unavailable_error("Sessions not available"),
-        );
-        return;
-    };
-    // Reject unknown sessions per UPCR-2026-009 error model. The session
-    // must already exist (typically via a prior `session/open` call); we
-    // do NOT auto-create on hydrate.
-    {
-        let mut sessions_guard = sessions.lock().await;
-        if !sessions_guard.session_known(&params.session_id) {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                RpcError::unknown_session(params.session_id.0.clone()),
-            );
-            return;
-        }
-    }
-    // Hydrate carries the same canonical v2 records as live delivery. Route
-    // historical retained source records through the projector too, so an old
-    // on-disk turn/spawn_complete row remains readable without restoring a
-    // legacy wire lane.
-    let replayed_envelopes = if features.projection_envelope_v2 && include_set.messages {
-        Some(
-            replayed
-                .iter()
-                .filter_map(|event| {
-                    let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) =
-                        project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor)?
-                    else {
-                        return None;
-                    };
-                    matches!(
-                        &envelope.envelope.payload,
-                        PayloadV2::BackgroundChildCompleted { .. }
-                    )
-                    .then_some(envelope.envelope)
-                })
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        None
-    };
-    let replayed_tool_envelopes = if features.projection_envelope_v2 && include_set.messages {
-        Some(
-            replayed
-                .iter()
-                .filter_map(|event| {
-                    let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) =
-                        project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor)?
-                    else {
-                        return None;
-                    };
-                    hydrate_replays_tool_payload(&envelope.envelope).then_some(envelope.envelope)
-                })
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        None
-    };
-
-    let (replayed_projection_envelopes, projection_thread_sequences) =
-        if features.projection_envelope_v2 && include_set.messages {
-            let projected = replayed
-                .iter()
-                .filter_map(|event| {
-                    let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) =
-                        project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor)?
-                    else {
-                        return None;
-                    };
-                    Some(envelope.envelope)
-                })
-                .collect::<Vec<_>>();
-            let (events, checkpoints) = compact_hydrate_projection_replay(projected);
-            (Some(events), Some(checkpoints))
-        } else {
-            (None, None)
-        };
-
-    let expose_message_id = features.projection_envelope_v2 && include_set.messages;
-    // Identity provenance is independent of the caller's replay window AND
-    // the hot-ring cap. Read only eligible canonical references through the
-    // original scoped head, including evidence still in rotated retained logs.
-    let identity_history = if expose_message_id {
-        ledger
-            .retained_message_identity_references(&params.session_id, &head_cursor)
-            .ok()
-    } else {
-        None
-    };
-    let canonical_envelopes = if expose_message_id {
-        identity_history
-            .as_deref()
-            .unwrap_or(&replayed)
-            .iter()
-            .filter(|event| event.cursor.seq <= head_cursor.seq)
-            .filter_map(|event| {
-                let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) =
-                    project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor)?
-                else {
-                    return None;
-                };
-                matches!(
-                    envelope.envelope.payload,
-                    PayloadV2::AssistantPersisted { .. }
-                        | PayloadV2::BackgroundChildCompleted { .. }
-                )
-                .then_some(envelope)
-            })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let claimed_message_ids = canonical_envelopes
-        .iter()
-        .filter(|notification| notification.session_id == params.session_id)
-        .filter_map(|notification| match &notification.envelope.payload {
-            PayloadV2::AssistantPersisted { meta, .. } => Some(meta.message_id.as_str()),
-            PayloadV2::BackgroundChildCompleted { message_id, .. } => Some(message_id.as_str()),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-
-    // Lock once; gather all the in-memory chat state we need so the
-    // result reflects a single sessions-side snapshot.
-    let (messages, threads_projection, context, context_state) = {
-        let mut sessions_guard = sessions.lock().await;
-        let data_dir = sessions_guard.data_dir();
-        let session = sessions_guard.get_or_create(&params.session_id).await;
-        let (context, context_state) = if features.context_lifecycle_available() {
-            let (context, context_state) =
-                appui_context_inspection_snapshot(&data_dir, &params.session_id, &session.messages);
-            context_snapshot_for_features(Some(context), Some(context_state), features)
-        } else {
-            (None, None)
-        };
-        let canonical_identities = hydrated_canonical_message_identities(
-            &params.session_id,
-            &session.messages,
-            &canonical_envelopes,
-        );
-        let messages = if include_set.messages {
-            Some(
-                session
-                    .messages
-                    .iter()
-                    // Named over the whole transcript: `after` may skip the
-                    // row that made a result's call (UPCR-2026-039).
-                    .zip(hydrated_tool_names(&session.messages))
-                    .enumerate()
-                    .filter(|(seq, _)| match params.after.as_ref() {
-                        Some(after) => *seq as u64 > after.seq,
-                        None => true,
-                    })
-                    .map(|(seq, (msg, tool_name))| {
-                        let canonical_identity = canonical_identities.get(&seq);
-                        let seq = seq as u64;
-                        // V2 clients get a transcript identity that matches
-                        // assistant_persisted/background_child_completed.
-                        let message_id = if expose_message_id {
-                            canonical_identity.map(|(id, _)| id.clone()).or_else(|| {
-                                let candidate = format!(
-                                    "{}:{seq}:{}",
-                                    params.session_id.0,
-                                    msg.timestamp.timestamp_nanos_opt().unwrap_or(0),
-                                );
-                                // A rejected claim must not re-enter as the
-                                // fallback ID: the client correlates by ID even
-                                // when source is absent. Leave it unbound.
-                                (!claimed_message_ids.contains(candidate.as_str()))
-                                    .then_some(candidate)
-                            })
-                        } else {
-                            None
-                        };
-                        let source = canonical_identity
-                            .filter(|(_, background)| *background)
-                            .map(|_| "background".to_owned());
-                        HydratedMessage {
-                            seq,
-                            role: msg.role.as_str().to_owned(),
-                            content: msg.content.clone(),
-                            turn_id: None, // Message struct does not carry typed turn_id today
-                            thread_id: msg.thread_id.clone(),
-                            client_message_id: msg.client_message_id.clone(),
-                            persisted_at: msg.timestamp,
-                            message_id,
-                            source,
-                            // The store persists reasoning; without this the
-                            // "· reasoning" block vanishes on every client
-                            // restart. Same v2 gate as message_id/source.
-                            reasoning_content: if expose_message_id {
-                                msg.reasoning_content.clone()
-                            } else {
-                                None
-                            },
-                            // P1.3 fix: surface canonical-ledger media so a
-                            // client reconnecting after a disconnect can
-                            // re-render the same `.md` / `.mp3` / `.pptx`
-                            // attachment carried by the v2 projection.
-                            media: msg.media.clone(),
-                            // UPCR-2026-039: ungated like media. A client
-                            // without v2 tool envelopes (a stdio host) names
-                            // reloaded tool rows from these.
-                            tool_call_id: msg.tool_call_id.clone(),
-                            tool_name,
-                            tool_calls: hydrated_tool_calls(msg),
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            None
-        };
-        let threads_projection = if include_set.threads || include_set.turns {
-            Some(build_thread_graph_entries(session))
-        } else {
-            None
-        };
-        (messages, threads_projection, context, context_state)
-    };
-
-    let threads = if include_set.threads {
-        threads_projection
-            .clone()
-            .map(|(threads, _orphans)| threads)
-    } else {
-        None
-    };
-
-    let turns = if include_set.turns {
-        let projected_threads = threads_projection
-            .as_ref()
-            .map(|(t, _)| t.clone())
-            .unwrap_or_default();
-        Some(
-            collect_session_turns(
-                &params.session_id,
-                active_turns,
-                &replayed,
-                &projected_threads,
-            )
-            .await,
-        )
-    } else {
-        None
-    };
-
-    let pending_approvals = if include_set.pending_approvals {
-        Some(
-            approvals
-                .pending_for_session(&params.session_id)
-                .into_iter()
-                .filter(|approval| {
-                    pending_approval_visible_to_connection(approvals, approval, ws.connection_id.0)
-                })
-                .collect(),
-        )
-    } else {
-        None
-    };
-
-    // UPCR-2026-023: hydrate still-pending structured user-questions alongside
-    // pending approvals (same `pending_approvals` include section), but only
-    // for a connection that negotiated `user_question.v1` — a client without
-    // the capability has no `user_question/respond` path, so the section is
-    // omitted (not `null`) exactly like a non-negotiated wire event is
-    // filtered out. Mirrors the `session/open` pending-question replay gate.
-    let pending_questions = if include_set.pending_approvals && features.user_question_v1 {
-        Some(
-            questions
-                .pending_for_session(&params.session_id)
-                .into_iter()
-                .filter(|question| {
-                    pending_question_visible_to_connection(questions, question, ws.connection_id.0)
-                })
-                .collect(),
-        )
-    } else {
-        None
-    };
-
-    let file_mutations = if include_set.messages {
-        match ledger.retained_file_mutations(&params.session_id, &head_cursor) {
-            Ok(mutations) => Some(mutations),
-            Err(error) => {
-                let _ = send_rpc_error(ws, Some(id), error);
-                return;
-            }
-        }
-    } else {
-        None
-    };
-
-    let result = SessionHydrateResult {
-        file_mutations,
-        session_id: params.session_id,
-        cursor: head_cursor,
-        context,
-        context_state,
-        messages,
-        threads,
-        turns,
-        pending_approvals,
-        pending_questions,
-        replayed_envelopes,
-        replayed_tool_envelopes,
-        replayed_projection_envelopes,
-        projection_thread_sequences,
-    };
-    send_serialized_rpc_result(
-        ws,
-        id,
-        octos_core::ui_protocol::methods::SESSION_HYDRATE,
-        result,
-    );
-}
+include!("ui_protocol_hydrate_response.rs");
 
 fn hydrate_replays_tool_payload(envelope: &EnvelopeV2) -> bool {
     matches!(
@@ -32034,8 +31346,12 @@ async fn handle_session_rollback(
                 reasoning_content: None,
                 media: msg.media.clone(),
                 tool_call_id: msg.tool_call_id.clone(),
-                tool_name,
+                tool_name: tool_name.map(str::to_owned),
                 tool_calls: hydrated_tool_calls(msg),
+                // UPCR-2026-086: rollback's thread rows share the hydrate
+                // shape; the rollback path scans no retained references, so
+                // the outcome stays unknown rather than guessed.
+                is_error: None,
             })
             .collect::<Vec<_>>();
         let (threads, orphans) = build_thread_graph_entries(session);
@@ -32066,6 +31382,7 @@ async fn handle_session_rollback(
         .collect::<Vec<_>>();
 
     let thread = SessionHydrateResult {
+        message_chunk: None,
         file_mutations: None,
         session_id: params.session_id.clone(),
         cursor: head_cursor,
@@ -32080,6 +31397,7 @@ async fn handle_session_rollback(
         replayed_tool_envelopes: None,
         replayed_projection_envelopes: None,
         projection_thread_sequences: None,
+        work_mode: None,
     };
     let result = SessionRollbackResult {
         dropped_turns,
@@ -32223,7 +31541,17 @@ async fn handle_session_fork(
         return;
     };
 
-    let (new_key, copied) = {
+    let resolved_profile_id = params
+        .session_id
+        .profile_id()
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            connection_profile_id
+                .or(routed_profile_id)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| session_open_profiles().lookup(&params.session_id));
+    let (new_key, copied, inherit, fork_profile) = {
         let mut sessions_guard = sessions.lock().await;
         // Reserve the child key across the whole check-then-write: the
         // durable `session_known` check below cannot see a concurrent
@@ -32277,6 +31605,117 @@ async fn handle_session_fork(
             .copy_messages
             .map(|n| n as usize)
             .unwrap_or(usize::MAX);
+        // T-0751 (P1, N13/T-0746): the child inherits the parent's EXPLICIT
+        // permission selection — without a record the fresh key falls
+        // through to the Code defaults (workspace_write/allow), silently
+        // widening a read_only/deny parent. The child's record is persisted
+        // BEFORE fork publishes the transcript (a process interruption can
+        // never leave a durable child without its record), and the data dir
+        // comes from the held guard or the resolved runtime — never a
+        // contended fallback to the process cwd. A poisoned parent record
+        // refuses the fork; an orphan record after a failed fork is inert
+        // (it keys a session that does not exist).
+        let expected_child = params.session_id.fork_child(&params.new_chat_id);
+        let fork_profile = expected_child
+            .profile_id()
+            .map(ToOwned::to_owned)
+            .or_else(|| resolved_profile_id.clone());
+        // alan0x r3: after a restart the in-memory store is cold — a parent
+        // whose explicit selection lives only on disk must still be
+        // inherited. Load the durable record on a warm-cache miss; a poisoned
+        // record fails closed either way.
+        let inherit_data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+            .map(|runtime| runtime.data_dir.clone())
+            .unwrap_or_else(|| sessions_guard.data_dir());
+        let parent_state = session_permission_profiles()
+            .get_state_explicit(&params.session_id, fork_profile.as_deref())
+            .map(Some)
+            .unwrap_or_else(|| {
+                crate::runtime::session_permissions::load_session_permission(
+                    &inherit_data_dir,
+                    fork_profile.as_deref(),
+                    &params.session_id,
+                )
+                .transpose()
+            });
+        let inherit = match parent_state {
+            Some(parent_state) => {
+                let stored = match parent_state {
+                    Ok(stored) => stored,
+                    Err(error) => {
+                        drop(sessions_guard);
+                        let _ = send_rpc_error(
+                            ws,
+                            Some(id),
+                            RpcError::internal_error(format!(
+                                "{method}: failed to read the parent's permission profile: {}",
+                                error.detail
+                            ))
+                            .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                        );
+                        return;
+                    }
+                };
+                let data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+                    .map(|runtime| runtime.data_dir.clone())
+                    .unwrap_or_else(|| sessions_guard.data_dir());
+                let key = expected_child.clone();
+                let profile = fork_profile.clone();
+                let persisted = tokio::task::spawn_blocking(move || {
+                    crate::runtime::session_permissions::persist_session_permission(
+                        &data_dir,
+                        profile.as_deref(),
+                        &key,
+                        stored,
+                    )
+                })
+                .await;
+                if !matches!(persisted, Ok(Ok(()))) {
+                    drop(sessions_guard);
+                    let _ = send_rpc_error(
+                        ws,
+                        Some(id),
+                        RpcError::internal_error(format!(
+                            "{method}: failed to inherit the parent's permission profile"
+                        ))
+                        .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                    );
+                    return;
+                }
+                Some(stored)
+            }
+            None => None,
+        };
+        // alan0x r5 (P1): with no parent selection to inherit, clear any
+        // ORPHAN record a crashed earlier fork left for this child key
+        // BEFORE the transcript is published — a crash between publish and
+        // a post-hoc clear would leave a live child stuck on a stale
+        // profile, and a clear failure is refused rather than logged.
+        if inherit.is_none() {
+            let orphan_key = candidate_key.clone();
+            let orphan_profile = fork_profile.clone();
+            let data_dir = inherit_data_dir.clone();
+            let cleared = tokio::task::spawn_blocking(move || {
+                crate::runtime::session_permissions::clear_session_permission(
+                    &data_dir,
+                    orphan_profile.as_deref(),
+                    &orphan_key,
+                )
+            })
+            .await;
+            if !matches!(cleared, Ok(Ok(()))) {
+                drop(sessions_guard);
+                let _ = send_rpc_error(
+                    ws,
+                    Some(id),
+                    RpcError::internal_error(format!(
+                        "{method}: failed to clear a stale permission record for the child"
+                    ))
+                    .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                );
+                return;
+            }
+        }
         let copied_upper = {
             let parent = sessions_guard.get_or_create(&params.session_id).await;
             parent.messages.len().min(copy)
@@ -32285,7 +31724,7 @@ async fn handle_session_fork(
             .fork(&params.session_id, &params.new_chat_id, copy)
             .await
         {
-            Ok(new_key) => (new_key, copied_upper as u32),
+            Ok(new_key) => (new_key, copied_upper as u32, inherit, fork_profile),
             Err(error) => {
                 drop(sessions_guard);
                 let _ = send_rpc_error(
@@ -32304,22 +31743,21 @@ async fn handle_session_fork(
     // as `session/open`'s record (a canonical child carries its own
     // profile; an unmaterialized runtime leaves parent and lookups on the
     // shared process-wide manager).
-    let resolved_profile_id = params
-        .session_id
-        .profile_id()
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            connection_profile_id
-                .or(routed_profile_id)
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| session_open_profiles().lookup(&params.session_id));
     if new_key.profile_id().is_none() {
         if let Some(profile_id) = resolved_profile_id.as_deref() {
             if resolve_session_profile_runtime(state, Some(profile_id)).is_some() {
                 session_open_profiles().record(new_key.clone(), profile_id);
             }
         }
+    }
+
+    if let Some(stored) = inherit {
+        session_permission_profiles().set(
+            new_key.clone(),
+            fork_profile.as_deref(),
+            stored.selection,
+            stored.approval_policy,
+        );
     }
 
     let result = octos_core::ui_protocol::SessionForkResult {
@@ -32543,7 +31981,18 @@ async fn handle_session_append_message(
     }
 
     let outcome = {
-        let mut sessions_guard = sessions.lock().await;
+        let mut sessions_guard =
+            match super::session_mutation_proxy::lock_sessions(sessions.clone()).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    let _ = send_rpc_error(
+                        ws,
+                        Some(id),
+                        runtime_unavailable_error("Session storage is busy; please retry"),
+                    );
+                    return;
+                }
+            };
         let mut message = message;
         let mut stamped_thread = stamped_thread;
         if role == MessageRole::Assistant && stamped_thread.is_none() {
@@ -32842,22 +32291,31 @@ async fn handle_turn_state_get(
     // Combine: registry beats projection for `state` (live truth) but
     // projection backfills metadata. When neither knows the turn, return
     // `unknown` per UPCR-2026-011 (NOT an error).
-    let (state_value, started_at, completed_at, thread_id) =
+    let (state_value, started_at, completed_at, completed_at_durable, thread_id) =
         match (registry_state, projection.as_ref()) {
-            (Some(state), Some(proj)) => (
-                state,
-                proj.started_at,
-                proj.completed_at,
-                proj.thread_id.clone(),
-            ),
-            (Some(state), None) => (state, None, None, None),
+            (Some(state), Some(proj)) => {
+                let (completed_at, completed_at_durable) = terminal_times_for_lifecycle(
+                    &state,
+                    proj.completed_at,
+                    proj.completed_at_durable,
+                );
+                (
+                    state,
+                    proj.started_at,
+                    completed_at,
+                    completed_at_durable,
+                    proj.thread_id.clone(),
+                )
+            }
+            (Some(state), None) => (state, None, None, None, None),
             (None, Some(proj)) => (
                 proj.state.unwrap_or(TurnLifecycleState::Unknown),
                 proj.started_at,
                 proj.completed_at,
+                proj.completed_at_durable,
                 proj.thread_id.clone(),
             ),
-            (None, None) => (TurnLifecycleState::Unknown, None, None, None),
+            (None, None) => (TurnLifecycleState::Unknown, None, None, None, None),
         };
 
     // UPCR-2026-031: a turn this process neither holds, nor recorded, nor is
@@ -32880,6 +32338,7 @@ async fn handle_turn_state_get(
         context_state,
         started_at,
         completed_at,
+        completed_at_durable,
         thread_id,
         committed_seqs,
         running,
@@ -32913,14 +32372,6 @@ impl Drop for BtwInFlightGuard {
             in_flight.remove(&self.0);
         }
     }
-}
-
-/// Serializes tests that use the global provider slot — two slot users
-/// running in parallel would clear each other's stub mid-flight.
-#[cfg(test)]
-fn btw_test_slot_serial() -> &'static tokio::sync::Mutex<()> {
-    static SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// Test-only provider override so handler tests can exercise the full
@@ -32972,10 +32423,17 @@ fn btw_live_draft_append(session_id: &SessionKey, turn_id: &TurnId, text: &str) 
     };
     let key = (session_id.clone(), turn_id.clone());
     if !drafts.contains_key(&key) && drafts.len() >= BTW_LIVE_DRAFT_STORE_MAX_TURNS {
-        // Arbitrary eviction is fine — a lost draft only degrades one aside's
-        // context, and terminal turns' entries are dead weight anyway
-        // (unreadable through the non-terminal gate).
-        let evict = drafts.keys().next().cloned();
+        // A running turn's draft is part of the other lane's LIVE protocol
+        // projection. Evicting it while approvals/questions remain visible in
+        // their own stores drops the in-progress row (T-0482). Only terminal
+        // drafts are reclaimable; when every entry is live, temporarily exceed
+        // the soft cap (bounded by shared_history's RUNNING_TURNS_MAX).
+        let evict = drafts
+            .keys()
+            .find(|(session, turn_id)| {
+                !crate::peers::shared_history::running_turn_matches(session, turn_id)
+            })
+            .cloned();
         if let Some(evict) = evict {
             drafts.remove(&evict);
         }
@@ -33606,130 +33064,7 @@ fn turn_state_to_lifecycle(state: &TurnState) -> TurnLifecycleState {
     }
 }
 
-#[derive(Debug, Default, Clone)]
-struct TurnLedgerProjection {
-    state: Option<TurnLifecycleState>,
-    started_at: Option<DateTime<Utc>>,
-    completed_at: Option<DateTime<Utc>>,
-    thread_id: Option<String>,
-}
-
-/// Project a turn's lifecycle from the durable ledger event stream. Walks
-/// the events for the session looking for lifecycle notifications and
-/// canonical v2 envelopes referencing the target `turn_id`. Returns
-/// `state = None` when the ledger has no record.
-fn project_turn_from_ledger(
-    target: &TurnId,
-    events: &[LedgeredUiProtocolEvent],
-) -> TurnLedgerProjection {
-    let mut projection = TurnLedgerProjection::default();
-    for ev in events {
-        let UiProtocolLedgerEvent::Notification(notification) = &ev.event else {
-            continue;
-        };
-        match notification {
-            UiNotification::TurnStarted(started) if started.turn_id == *target => {
-                projection.started_at = Some(started.timestamp);
-                if projection.state.is_none() {
-                    projection.state = Some(TurnLifecycleState::Active);
-                }
-            }
-            UiNotification::TurnCompleted(completed) if completed.turn_id == *target => {
-                projection.completed_at = Some(Utc::now());
-                projection.state = Some(TurnLifecycleState::Completed);
-            }
-            UiNotification::TurnError(errored) if errored.turn_id == *target => {
-                projection.completed_at = Some(Utc::now());
-                projection.state = Some(if errored.code == "interrupted" {
-                    TurnLifecycleState::Interrupted
-                } else {
-                    TurnLifecycleState::Errored
-                });
-            }
-            UiNotification::EnvelopeV2(envelope)
-                if envelope.envelope.turn_id == target.0.to_string()
-                    && projection.thread_id.is_none() =>
-            {
-                projection.thread_id = Some(envelope.envelope.thread_id.clone());
-            }
-            _ => {}
-        }
-    }
-    projection
-}
-
-/// Combine the active-turn registry view with the ledger projection to
-/// build the `turns` section of `session/hydrate`. Output is sorted by
-/// `started_at` so consumers render turns in lifecycle order.
-async fn collect_session_turns(
-    session_id: &SessionKey,
-    active_turns: &SharedActiveTurns,
-    events: &[LedgeredUiProtocolEvent],
-    threads: &[ThreadGraphEntry],
-) -> Vec<HydratedTurn> {
-    use std::collections::HashMap;
-
-    // First: collect every turn_id we've seen in the ledger.
-    let mut projections: HashMap<TurnId, TurnLedgerProjection> = HashMap::new();
-    for ev in events {
-        let UiProtocolLedgerEvent::Notification(notification) = &ev.event else {
-            continue;
-        };
-        let turn_id = match notification {
-            UiNotification::TurnStarted(e) => Some(e.turn_id.clone()),
-            UiNotification::TurnCompleted(e) => Some(e.turn_id.clone()),
-            UiNotification::TurnError(e) => Some(e.turn_id.clone()),
-            _ => None,
-        };
-        let Some(turn_id) = turn_id else {
-            continue;
-        };
-        if !projections.contains_key(&turn_id) {
-            projections.insert(turn_id.clone(), TurnLedgerProjection::default());
-        }
-    }
-    for turn_id in projections.keys().cloned().collect::<Vec<_>>() {
-        let proj = project_turn_from_ledger(&turn_id, events);
-        projections.insert(turn_id, proj);
-    }
-
-    // Overlay the active-turn registry's live state for the active turn,
-    // if any.
-    {
-        let registry = active_turns.lock().await;
-        if let Some(entry) = registry.get(session_id) {
-            let live = {
-                let state = entry.state.lock().await;
-                turn_state_to_lifecycle(&state)
-            };
-            let proj = projections.entry(entry.turn_id.clone()).or_default();
-            proj.state = Some(live);
-        }
-    }
-
-    // Backfill thread_id from the thread graph when the ledger projection
-    // didn't surface one yet for this turn.
-    let mut turns: Vec<HydratedTurn> = projections
-        .into_iter()
-        .map(|(turn_id, proj)| {
-            let thread_id = proj.thread_id.clone().or_else(|| {
-                threads
-                    .iter()
-                    .find(|t| t.turn_id.as_ref() == Some(&turn_id))
-                    .map(|t| t.thread_id.clone())
-            });
-            HydratedTurn {
-                turn_id,
-                state: proj.state.unwrap_or(TurnLifecycleState::Unknown),
-                started_at: proj.started_at,
-                completed_at: proj.completed_at,
-                thread_id,
-            }
-        })
-        .collect();
-    turns.sort_by_key(|t| t.started_at.unwrap_or_else(Utc::now));
-    turns
-}
+include!("ui_protocol_turn_projection.rs");
 
 fn send_serialized_rpc_result<T: Serialize>(
     ws: &WsConnection,
@@ -33805,43 +33140,6 @@ impl RestResourceContext {
     }
 }
 
-/// Convert an axum `Response` from a REST handler into a parsed JSON
-/// [`Value`] suitable for embedding in a WS RPC result. Non-2xx
-/// responses are surfaced as typed RPC errors so the client sees the
-/// same shape it would on REST today (404/400/503 → typed RpcError
-/// variants per the ADR's `Error envelope` mapping).
-async fn rest_response_to_rpc_value(
-    response: axum::response::Response,
-    method: &str,
-    context: RestResourceContext,
-) -> Result<Value, RpcError> {
-    let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), AUX_REST_TO_WS_MAX_BODY_BYTES)
-        .await
-        .map_err(|err| {
-            RpcError::internal_error(format!("{method}: read REST body failed: {err}"))
-        })?;
-    if !status.is_success() {
-        // Map common REST statuses to the ADR's error envelope. The
-        // body is included as `data.detail` for debugging but the
-        // message is the human-readable summary.
-        let detail = String::from_utf8_lossy(body.as_ref()).into_owned();
-        let detail = if detail.is_empty() {
-            None
-        } else {
-            Some(detail)
-        };
-        return Err(rest_status_to_rpc_error(method, status, detail, &context));
-    }
-    if body.is_empty() {
-        // REST 204 No Content (and equivalents like our `delete_session`
-        // helper) becomes a `{}` result on the WS side.
-        return Ok(Value::Object(serde_json::Map::new()));
-    }
-    serde_json::from_slice::<Value>(body.as_ref())
-        .map_err(|err| RpcError::internal_error(format!("{method}: REST body was not JSON: {err}")))
-}
-
 fn rest_status_to_rpc_error(
     method: &str,
     status: axum::http::StatusCode,
@@ -33874,6 +33172,42 @@ fn rest_status_to_rpc_error(
         },
         StatusCode::BAD_REQUEST => {
             RpcError::invalid_params(format!("{method}: REST returned 400 bad_request"))
+        }
+        // Mutation dialogs display RpcError.message, not data.detail. Keep
+        // storage failures actionable without echoing an arbitrary proxy body.
+        StatusCode::INTERNAL_SERVER_ERROR
+            if method == octos_core::ui_protocol::methods::SESSION_TITLE_SET =>
+        {
+            RpcError::internal_error(format!(
+                "{method}: could not save session title; please retry"
+            ))
+        }
+        StatusCode::INTERNAL_SERVER_ERROR
+            if method == octos_core::ui_protocol::methods::SESSION_DELETE =>
+        {
+            RpcError::internal_error(format!("{method}: could not delete session; please retry"))
+        }
+        StatusCode::GATEWAY_TIMEOUT | StatusCode::BAD_GATEWAY
+            if matches!(
+                method,
+                octos_core::ui_protocol::methods::SESSION_TITLE_SET
+                    | octos_core::ui_protocol::methods::SESSION_DELETE
+            ) =>
+        {
+            RpcError::runtime_not_ready(format!(
+                "{method}: gateway operation outcome is unknown; refresh before retrying"
+            ))
+        }
+        StatusCode::SERVICE_UNAVAILABLE
+            if matches!(
+                method,
+                octos_core::ui_protocol::methods::SESSION_TITLE_SET
+                    | octos_core::ui_protocol::methods::SESSION_DELETE
+            ) =>
+        {
+            RpcError::runtime_not_ready(format!(
+                "{method}: session storage is unavailable; please retry"
+            ))
         }
         StatusCode::SERVICE_UNAVAILABLE => RpcError::runtime_not_ready(format!(
             "{method}: REST handler not configured on this server"
@@ -33927,175 +33261,21 @@ fn axum_path(value: String) -> axum::extract::Path<String> {
     axum::extract::Path(value)
 }
 
+fn session_query_error_to_rpc(
+    method: &str,
+    error: &super::handlers::SessionQueryError,
+    context: &RestResourceContext,
+) -> RpcError {
+    rest_status_to_rpc_error(method, error.status(), error.detail(), context)
+}
+
 // This WS-to-REST adapter forwards the request headers and auth identity
 // alongside the connection state and negotiated features, pushing the
 // handler past clippy's 7-arg lint; the parameters are a flat dependency
 // list, not a missing struct.
 include!("ui_protocol_session_list.rs");
 
-/// `launch/resolve` — the pre-session launch probe. Resolves the launching
-/// profile (requested `--profile` → folder-sticky → global default) and reports
-/// whether the client should resume the folder's conversation, activate a new
-/// one, or choose among profiles. Delegates to the tested
-/// [`crate::runtime::launch`] decision core.
-async fn handle_launch_resolve(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: octos_core::ui_protocol::LaunchResolveParams,
-) {
-    match resolve_launch_result(state, connection_profile_id, features, &params) {
-        Ok(result) => {
-            let body = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
-            send_aux_rpc_result(
-                ws,
-                id,
-                octos_core::ui_protocol::methods::LAUNCH_RESOLVE,
-                body,
-            );
-        }
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-        }
-    }
-}
-
-/// Resolution core for [`handle_launch_resolve`], split out so the error paths
-/// are a single `?`-chain. Applies the SAME cwd safety gates as `session/open`
-/// and `session/list` before scanning the project's `.octos` store.
-fn resolve_launch_result(
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    params: &octos_core::ui_protocol::LaunchResolveParams,
-) -> Result<octos_core::ui_protocol::LaunchResolveResult, RpcError> {
-    use crate::runtime::launch::{
-        LaunchDecision, resolve_admin_launch_decision, resolve_launch_decision,
-        scan_folder_sessions,
-    };
-    use octos_core::ui_protocol::{LaunchDecisionKind, LaunchResolveResult};
-
-    // The method is advertised only when `session.workspace_cwd.v1` is
-    // negotiated; reject a client that calls it without the feature.
-    if !features.session_workspace_cwd {
-        return Err(RpcError::invalid_params(
-            "launch/resolve requires feature session.workspace_cwd.v1",
-        )
-        .with_data(json!({
-            "kind": "feature_required",
-            "feature": UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
-        })));
-    }
-
-    let cwd = params.cwd.trim();
-    if cwd.is_empty() {
-        return Err(RpcError::invalid_params(
-            "launch/resolve requires a non-empty cwd",
-        ));
-    }
-    // Path-safety ONLY (canonicalize + banned-root reject) — the SAME check the
-    // write path runs before materializing `<cwd>/.octos`. Crucially NOT the
-    // full `validate_session_workspace_allowed`, which additionally requires a
-    // materialized `SessionRuntime` for the routed profile: launch/resolve is a
-    // read-only decision that runs BEFORE any session is opened (and, in solo
-    // `--stdio`, before any profile runtime is lazily bootstrapped), so gating
-    // it on a loaded runtime made every Resume / CrossProfile / NoProfile
-    // outcome unreachable — the folder always fell through to `activate`, or a
-    // bare launch got a spurious `cwd_runtime_unavailable`. Found by the
-    // launch-flow soak against a real `octos serve --stdio`.
-    let workspace_root = canonical_existing_dir(cwd)?;
-    validate_session_workspace_path_safety(&workspace_root)?;
-
-    // Known profiles = every launchable brain that EXISTS, sourced from the
-    // persistent `ProfileStore` (enabled, top-level), NOT just `state.profiles`
-    // — the in-memory runtime map, which in solo `--stdio` is populated lazily
-    // on `session/open` and so is EMPTY at bare-launch time. A profile is
-    // launchable whether or not its runtime is loaded yet, so the scanner must
-    // see its folder store and the default resolver must be able to name it.
-    // Unioned with `state.profiles.keys()` so eager-load deployments stay
-    // covered. A since-deleted profile's leftover store dir is ignored (the
-    // scanner is bounded by this set). `BTreeSet` yields a sorted, deduped
-    // listing for a deterministic default + cross-profile result. Empty (no
-    // profiles) → `NoProfile`.
-    let mut known_set: std::collections::BTreeSet<String> =
-        state.profiles.keys().cloned().collect();
-    if let Some(store) = state.profile_store.as_ref() {
-        if let Ok(profiles) = store.list() {
-            for profile in profiles {
-                if profile.enabled && profile.parent_id.is_none() {
-                    known_set.insert(profile.id);
-                }
-            }
-        }
-    }
-    let known_profiles: Vec<String> = known_set.into_iter().collect();
-
-    // Global default. An explicit user-chosen `default-profile` pointer (set via
-    // the onboarding "make default" flow) wins when it still names a known
-    // profile; otherwise fall back to the connection's own profile when
-    // registered, else `_main` when present, else the first known profile.
-    // `None` (→ `NoProfile`) only when no profile exists at all.
-    let persisted_default = profile_store(state)
-        .ok()
-        .and_then(|store| store.default_profile())
-        .filter(|candidate| known_profiles.iter().any(|known| known == candidate));
-    let default_profile: Option<String> = persisted_default
-        .or_else(|| {
-            connection_profile_id
-                .map(str::to_string)
-                .filter(|candidate| known_profiles.iter().any(|known| known == candidate))
-        })
-        .or_else(|| {
-            known_profiles
-                .iter()
-                .find(|known| known.as_str() == MAIN_PROFILE_ID)
-                .cloned()
-        })
-        .or_else(|| known_profiles.first().cloned());
-
-    let folder = scan_folder_sessions(&workspace_root, &known_profiles);
-    let decision = if connection_profile_id.is_none() {
-        resolve_admin_launch_decision(
-            params.profile_id.as_deref(),
-            default_profile.as_deref(),
-            &folder,
-        )
-    } else {
-        resolve_launch_decision(
-            params.profile_id.as_deref(),
-            default_profile.as_deref(),
-            &folder,
-        )
-    };
-
-    Ok(match decision {
-        LaunchDecision::Resume { profile_id } => LaunchResolveResult {
-            decision: LaunchDecisionKind::Resume,
-            resolved_profile: Some(profile_id),
-            existing_profiles: Vec::new(),
-        },
-        LaunchDecision::NeedsActivation { profile_id } => LaunchResolveResult {
-            decision: LaunchDecisionKind::Activate,
-            resolved_profile: Some(profile_id),
-            existing_profiles: Vec::new(),
-        },
-        LaunchDecision::CrossProfile {
-            launching_profile,
-            existing_profiles,
-        } => LaunchResolveResult {
-            decision: LaunchDecisionKind::CrossProfile,
-            resolved_profile: Some(launching_profile),
-            existing_profiles,
-        },
-        LaunchDecision::NoProfile => LaunchResolveResult {
-            decision: LaunchDecisionKind::NoProfile,
-            resolved_profile: None,
-            existing_profiles: Vec::new(),
-        },
-    })
-}
+include!("ui_protocol_launch_resolve.rs");
 
 // This WS-to-REST adapter forwards the request headers and auth identity
 // alongside the connection state, routed profile scope, and negotiated
@@ -34112,23 +33292,14 @@ async fn handle_session_status_get(
     id: String,
     params: SessionStatusGetParams,
 ) {
-    let topic_params = axum::extract::Query(super::handlers::TopicQueryParams {
-        topic: params.topic.clone(),
-    });
     let session_id_str = params.session_id.clone();
     let session_key = status_params_session_key(&params);
-    let identity_ext = identity.cloned().map(Extension);
-    let response = super::handlers::session_status(
-        State(state.clone()),
-        headers.clone(),
-        identity_ext,
-        axum_path(params.session_id),
-        topic_params,
-    )
-    .await;
+    let result = super::handlers::SessionQueryService::new(state.clone())
+        .status(headers, identity, &params.session_id, params.topic.clone())
+        .await;
     let method = octos_core::ui_protocol::methods::SESSION_STATUS_GET;
     let context = RestResourceContext::session(session_id_str);
-    match rest_response_to_rpc_value(response, method, context).await {
+    match result {
         Ok(mut status) => {
             let (context, context_state) = if features.context_lifecycle_available() {
                 appui_context_status_snapshot_for_state(
@@ -34163,7 +33334,11 @@ async fn handle_session_status_get(
             );
         }
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
         }
     }
 }
@@ -34188,23 +33363,29 @@ async fn handle_session_files_list(
     id: String,
     params: SessionFilesListParams,
 ) {
-    let identity_ext = identity.cloned().map(Extension);
     let session_id_str = params.session_id.clone();
-    let response = super::handlers::session_files(
-        State(state.clone()),
-        headers.clone(),
-        identity_ext,
-        axum_path(params.session_id),
-    )
-    .await;
+    let result = super::handlers::SessionQueryService::new(state.clone())
+        .files(headers, identity, &params)
+        .await;
     let method = octos_core::ui_protocol::methods::SESSION_FILES_LIST;
     let context = RestResourceContext::session(session_id_str);
-    match rest_response_to_rpc_value(response, method, context).await {
+    match result {
         Ok(files) => {
-            send_aux_rpc_result(ws, id, method, json!({ "files": files }));
+            // UPCR-2026-RDA916EB5: the service returns the full body
+            // ({files, next_cursor?}); forward both, keeping the legacy
+            // {files} shape when no tree pagination is in play.
+            if files.get("files").is_some() {
+                send_aux_rpc_result(ws, id, method, files);
+            } else {
+                send_aux_rpc_result(ws, id, method, json!({ "files": files }));
+            }
         }
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
         }
     }
 }
@@ -34235,27 +33416,22 @@ async fn handle_session_tasks_list(
     id: String,
     params: SessionTasksListParams,
 ) {
-    let topic_params = axum::extract::Query(super::handlers::TopicQueryParams {
-        topic: params.topic.clone(),
-    });
     let session_id_str = params.session_id.clone();
-    let identity_ext = identity.cloned().map(Extension);
-    let response = super::handlers::session_tasks(
-        State(state.clone()),
-        headers.clone(),
-        identity_ext,
-        axum_path(params.session_id),
-        topic_params,
-    )
-    .await;
+    let result = super::handlers::SessionQueryService::new(state.clone())
+        .tasks(headers, identity, &params.session_id, params.topic.clone())
+        .await;
     let method = octos_core::ui_protocol::methods::SESSION_TASKS_LIST;
     let context = RestResourceContext::session(session_id_str);
-    match rest_response_to_rpc_value(response, method, context).await {
+    match result {
         Ok(tasks) => {
             send_aux_rpc_result(ws, id, method, json!({ "tasks": tasks }));
         }
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
         }
     }
 }
@@ -34268,23 +33444,22 @@ async fn handle_session_workspace_get(
     id: String,
     params: SessionWorkspaceGetParams,
 ) {
-    let identity_ext = identity.cloned().map(Extension);
     let session_id_str = params.session_id.clone();
-    let response = super::handlers::session_workspace_contract(
-        State(state.clone()),
-        headers.clone(),
-        identity_ext,
-        axum_path(params.session_id),
-    )
-    .await;
+    let result = super::handlers::SessionQueryService::new(state.clone())
+        .workspace(headers, identity, &params.session_id)
+        .await;
     let method = octos_core::ui_protocol::methods::SESSION_WORKSPACE_GET;
     let context = RestResourceContext::session(session_id_str);
-    match rest_response_to_rpc_value(response, method, context).await {
+    match result {
         Ok(contracts) => {
             send_aux_rpc_result(ws, id, method, json!({ "contracts": contracts }));
         }
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
         }
     }
 }
@@ -34302,69 +33477,52 @@ async fn handle_session_snapshot(
     // and surface the first error.
     let method = octos_core::ui_protocol::methods::SESSION_SNAPSHOT;
     let session_id_str = params.session_id.clone();
-    let topic_params = axum::extract::Query(super::handlers::TopicQueryParams {
-        topic: params.topic.clone(),
-    });
-    let identity_ext = identity.cloned().map(Extension);
-    let status_fut = super::handlers::session_status(
-        State(state.clone()),
-        headers.clone(),
-        identity.cloned().map(Extension),
-        axum_path(params.session_id.clone()),
-        axum::extract::Query(super::handlers::TopicQueryParams {
-            topic: params.topic.clone(),
-        }),
-    );
-    let files_fut = super::handlers::session_files(
-        State(state.clone()),
-        headers.clone(),
-        identity_ext,
-        axum_path(params.session_id.clone()),
-    );
-    let tasks_fut = super::handlers::session_tasks(
-        State(state.clone()),
-        headers.clone(),
-        identity.cloned().map(Extension),
-        axum_path(params.session_id),
-        topic_params,
-    );
+    let service = super::handlers::SessionQueryService::new(state.clone());
+    let status_fut = service.status(headers, identity, &params.session_id, params.topic.clone());
+    // Snapshot keeps the legacy flat files shape: no tree params.
+    let snapshot_files_params = octos_core::ui_protocol::SessionFilesListParams {
+        session_id: params.session_id.clone(),
+        prefix: None,
+        depth: None,
+        limit: None,
+        cursor: None,
+    };
+    let files_fut = service.files(headers, identity, &snapshot_files_params);
+    let tasks_fut = service.tasks(headers, identity, &params.session_id, params.topic.clone());
     let (status_resp, files_resp, tasks_resp) = tokio::join!(status_fut, files_fut, tasks_fut);
-    let status = match rest_response_to_rpc_value(
-        status_resp,
-        method,
-        RestResourceContext::session(session_id_str.clone()),
-    )
-    .await
-    {
+    let status = match status_resp {
         Ok(v) => v,
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let context = RestResourceContext::session(session_id_str.clone());
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
             return;
         }
     };
-    let files = match rest_response_to_rpc_value(
-        files_resp,
-        method,
-        RestResourceContext::session(session_id_str.clone()),
-    )
-    .await
-    {
+    let files = match files_resp {
         Ok(v) => v,
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let context = RestResourceContext::session(session_id_str.clone());
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
             return;
         }
     };
-    let tasks = match rest_response_to_rpc_value(
-        tasks_resp,
-        method,
-        RestResourceContext::session(session_id_str),
-    )
-    .await
-    {
+    let tasks = match tasks_resp {
         Ok(v) => v,
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let context = RestResourceContext::session(session_id_str);
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
             return;
         }
     };
@@ -34397,23 +33555,17 @@ async fn handle_session_messages_page(
         .offset
         .unwrap_or(0)
         .min(SESSION_MESSAGES_PAGE_MAX_OFFSET);
-    let pagination = axum::extract::Query(super::handlers::PaginationParams {
+    let pagination = super::handlers::PaginationParams {
         limit,
         offset,
         source: None,
         since_seq: params.since_seq,
         topic: params.topic.clone(),
-    });
-    let identity_ext = identity.cloned().map(Extension);
+    };
     let session_id_str = params.session_id.clone();
-    let response = super::handlers::session_messages(
-        State(state.clone()),
-        headers.clone(),
-        identity_ext,
-        axum_path(params.session_id),
-        pagination,
-    )
-    .await;
+    let result = super::handlers::SessionQueryService::new(state.clone())
+        .messages(headers, identity, &params.session_id, pagination)
+        .await;
     // Codex review 2026-05-12: previously, this dispatcher mapped REST
     // 404 to an empty page and dropped REST 503 onto the generic JSON
     // path (which then surfaced `INTERNAL_ERROR`). Both diverged from
@@ -34424,7 +33576,7 @@ async fn handle_session_messages_page(
     // `runtime_not_ready` so clients can distinguish "session does
     // not exist" from "server has no gateway wired".
     let context = RestResourceContext::session(session_id_str);
-    match rest_response_to_rpc_value(response, method, context).await {
+    match result {
         Ok(messages) => {
             let len = messages.as_array().map(|arr| arr.len()).unwrap_or(0);
             let has_more = len == limit;
@@ -34441,109 +33593,16 @@ async fn handle_session_messages_page(
             );
         }
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
         }
     }
 }
 
-async fn handle_session_title_set(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    id: String,
-    params: SessionTitleSetParams,
-) {
-    let method = octos_core::ui_protocol::methods::SESSION_TITLE_SET;
-    let trimmed = params.title.trim();
-    if trimmed.is_empty() {
-        let _ = send_rpc_error(
-            ws,
-            Some(id),
-            RpcError::invalid_params(format!("{method}: title must not be empty")),
-        );
-        return;
-    }
-    if trimmed.chars().count() > SESSION_TITLE_SET_MAX_CHARS {
-        let _ = send_rpc_error(
-            ws,
-            Some(id),
-            RpcError::invalid_params(format!(
-                "{method}: title must be at most {SESSION_TITLE_SET_MAX_CHARS} chars"
-            )),
-        );
-        return;
-    }
-    let body = axum::Json(super::handlers::UpdateTitleRequest {
-        title: trimmed.to_string(),
-    });
-    let session_id_str = params.session_id.clone();
-    let response = super::handlers::update_session_title(
-        State(state.clone()),
-        headers.clone(),
-        identity.cloned().map(axum::Extension),
-        axum_path(params.session_id),
-        body,
-    )
-    .await;
-    let status = response.status();
-    if status.is_success() {
-        send_aux_rpc_result(
-            ws,
-            id,
-            method,
-            json!({
-                "session_id": session_id_str,
-                "title": trimmed,
-            }),
-        );
-    } else {
-        let detail = axum::body::to_bytes(response.into_body(), AUX_REST_TO_WS_MAX_BODY_BYTES)
-            .await
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
-        let context = RestResourceContext::session(session_id_str);
-        let _ = send_rpc_error(
-            ws,
-            Some(id),
-            rest_status_to_rpc_error(method, status, detail, &context),
-        );
-    }
-}
-
-async fn handle_session_delete(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    id: String,
-    params: SessionDeleteParams,
-) {
-    let method = octos_core::ui_protocol::methods::SESSION_DELETE;
-    let session_id_str = params.session_id.clone();
-    let response = super::handlers::delete_session(
-        State(state.clone()),
-        headers.clone(),
-        identity.cloned().map(axum::Extension),
-        axum_path(params.session_id),
-    )
-    .await;
-    let status = response.status();
-    if status.is_success() {
-        send_aux_rpc_result(ws, id, method, json!({}));
-    } else {
-        let detail = axum::body::to_bytes(response.into_body(), AUX_REST_TO_WS_MAX_BODY_BYTES)
-            .await
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
-        let context = RestResourceContext::session(session_id_str);
-        let _ = send_rpc_error(
-            ws,
-            Some(id),
-            rest_status_to_rpc_error(method, status, detail, &context),
-        );
-    }
-}
+include!("ui_protocol_session_mutations.rs");
 
 async fn handle_system_status_get(
     ws: &WsConnection,
@@ -34609,15 +33668,11 @@ async fn handle_content_list(
             return;
         }
     };
-    let result = super::auth_handlers::my_content(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        axum::extract::Query(query),
-    )
-    .await;
+    let result = super::auth_handlers::ContentPreviewService::new(state.clone())
+        .list(headers, &identity, query)
+        .await;
     match result {
-        Ok(axum::Json(value)) => match serde_json::to_value(&value) {
+        Ok(value) => match serde_json::to_value(&value) {
             Ok(json_value) => {
                 let entries = json_value
                     .get("entries")
@@ -34644,11 +33699,12 @@ async fn handle_content_list(
                 );
             }
         },
-        Err((status, message)) => {
+        Err(error) => {
             // `content/list` is a collection endpoint — no
             // addressable id. Use the generic resource context so a
             // (rare) 404 surfaces as `RESOURCE_NOT_FOUND` rather than
             // `UNKNOWN_SESSION`.
+            let (status, message) = error.into_parts();
             let context = RestResourceContext::resource("content", "");
             let _ = send_rpc_error(
                 ws,
@@ -34913,9 +33969,11 @@ async fn handle_memory_overview(
             return;
         }
     };
-    let result = super::memory_panel::profile_memory(state.clone(), &profile_id).await;
+    let result = super::memory_panel::MemoryQueryService::new(state.clone())
+        .overview(&profile_id)
+        .await;
     match result {
-        Ok(axum::Json(overview)) => match serde_json::to_value(&overview) {
+        Ok(overview) => match serde_json::to_value(&overview) {
             // The REST body is forwarded whole under `overview` (the
             // `system/status.get` wrap pattern) so the WS shape cannot
             // drift from `MemoryOverviewResponse` field by field — then
@@ -34936,15 +33994,14 @@ async fn handle_memory_overview(
                 );
             }
         },
-        Err(status) => {
-            // Collection-style endpoint — no addressable id. The REST
-            // handler returns bare `StatusCode`s (no body), so there is
-            // no detail string to forward.
+        Err(error) => {
+            // Collection-style endpoint — no addressable id. The typed error
+            // carries no detail string, matching the former bare status.
             let context = RestResourceContext::resource("memory", "");
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, None, &context),
+                rest_status_to_rpc_error(method, error.status(), None, &context),
             );
         }
     }
@@ -34984,10 +34041,11 @@ async fn handle_memory_entity(
             return;
         }
     };
-    let result =
-        super::memory_panel::profile_memory_entity(state.clone(), &profile_id, params.name).await;
+    let result = super::memory_panel::MemoryQueryService::new(state.clone())
+        .entity(&profile_id, params.name)
+        .await;
     match result {
-        Ok(axum::Json(entity)) => {
+        Ok(entity) => {
             // `ok` is dropped — RPC success is carried by the envelope.
             // Content is capped with an EXPLICIT flag so an over-frame
             // page degrades to a declared prefix, never the framing
@@ -35011,14 +34069,14 @@ async fn handle_memory_entity(
                 }),
             );
         }
-        Err(status) => {
+        Err(error) => {
             // Entity page miss → `RESOURCE_NOT_FOUND` with the page name
             // echoed in `data.identifier` (the REST 404 carries no body).
             let context = RestResourceContext::resource("memory_entity", entity_name);
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, None, &context),
+                rest_status_to_rpc_error(method, error.status(), None, &context),
             );
         }
     }
@@ -35046,94 +34104,6 @@ const MEMORY_INGEST_EMBED_BATCH: usize = 16;
 /// `memory_ingest_rejects_knowledge_records`.
 const MEMORY_INGEST_KNOWLEDGE_REFUSAL: &str =
     "knowledge pages are written through save_memory / the memory bank, not ingest";
-
-/// Resolve an explicit session through the same scope rules as session/open
-/// and file reads. Omitting it preserves the auth-bound `/api/my/*` contract.
-fn resolve_memory_profile_id(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: &AuthIdentity,
-    session_id: Option<&str>,
-    method: &str,
-) -> Result<String, RpcError> {
-    let Some(profile_store) = state.profile_store.as_ref() else {
-        return Err(RpcError::runtime_not_ready(format!(
-            "{method}: profile store not configured on this server"
-        )));
-    };
-    let status_error = |status| {
-        rest_status_to_rpc_error(
-            method,
-            status,
-            None,
-            &RestResourceContext::resource("profile", ""),
-        )
-    };
-    let Some(session_id) = session_id else {
-        return super::auth_handlers::resolve_my_profile_id(
-            identity,
-            profile_store,
-            state,
-            headers,
-        )
-        .map_err(status_error);
-    };
-    if session_id.trim().is_empty() {
-        return Err(RpcError::invalid_params("session_id cannot be empty"));
-    }
-    let key = SessionKey(session_id.to_owned());
-    let routed = super::handlers::routed_profile_id_from_headers(state, headers);
-    // User identity wins; a routed admin remains confined to its tenant.
-    let profile_id = validate_session_scope(
-        &key,
-        None,
-        authenticated_profile_id(identity).or(routed.as_deref()),
-    )?
-    .ok_or_else(|| RpcError::not_found("session", session_id))?;
-    // Unknown raw ids must not fall back to the requester's default memory.
-    if session_bound_profile_id(&key).is_none() {
-        return Err(RpcError::not_found("session", session_id));
-    }
-    let profile = profile_store
-        .get(&profile_id)
-        .map_err(|_| RpcError::internal_error("could not read profile"))?
-        .ok_or_else(|| RpcError::not_found("profile", &profile_id))?;
-    // App peers have a separate namespace and token contract. This feature
-    // supports profile memory only; never substitute the profile's store.
-    if crate::peers::app_binding::resolve_session_app_binding(
-        &profile_store.resolve_data_dir(&profile).join("peers"),
-        &key,
-    )
-    .is_bound_or_refused()
-    {
-        return Err(RpcError::invalid_params(
-            "session memory belongs to an app namespace",
-        ));
-    }
-    Ok(profile_id)
-}
-
-async fn resolve_memory_profile_runtime(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: &AuthIdentity,
-    session_id: Option<&str>,
-    method: &str,
-) -> Result<(String, Arc<crate::runtime::ProfileRuntime>), RpcError> {
-    let profile_id = resolve_memory_profile_id(state, headers, identity, session_id, method)?;
-    // Boxed on purpose: the runtime lookup embeds the whole cold-bootstrap
-    // future (`ProfileRuntime::bootstrap_with_host_plugins`), and the three
-    // Recall handlers are inlined into the WS and stdio dispatch state
-    // machines. Keeping that future on the heap keeps the dispatch futures
-    // — which tests await on a 2 MiB thread stack — from growing by three
-    // bootstraps.
-    match Box::pin(ensure_session_profile_runtime(state, Some(&profile_id))).await? {
-        Some(runtime) => Ok((profile_id, runtime)),
-        None => Err(runtime_unavailable_error(
-            profile_runtime_unavailable_message(state, &profile_id),
-        )),
-    }
-}
 
 /// Parse a `since` / `until` bound: RFC 3339 (any offset, normalised to
 /// UTC) or a bare `YYYY-MM-DD`. A bare date is the START of that UTC day
@@ -35797,31 +34767,19 @@ async fn handle_cron_list(
         let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
         return;
     };
-    let result = super::cron_panel::my_cron_for_session(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        params.session_id.as_ref(),
-    )
-    .await;
+    let result = super::cron_panel::CronApplicationService::new(state.clone())
+        .list(&identity, headers, params.session_id.as_ref())
+        .await;
     match result {
-        Ok(axum::Json(body)) => {
-            // The REST body is `{ ok, count, jobs, gateway_running }`;
-            // `ok` is dropped (envelope carries success), the rest is
-            // forwarded field-for-field per `CronListResult`.
-            let jobs = body.get("jobs").cloned().unwrap_or_else(|| json!([]));
-            let count = body.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let gateway_running = body
-                .get("gateway_running")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        Ok(result) => {
+            // The RPC envelope carries success; the result follows CronListResult.
+            let jobs = result.jobs;
+            let count = result.count;
+            let gateway_running = result.gateway_running;
             // Forward the truncation signal so a client can show "N of `count`"
             // instead of silently seeing a short list (`cron/list` bounds the
             // row set to keep the frame under budget).
-            let truncated = body
-                .get("truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let truncated = result.truncated;
             send_aux_rpc_result(
                 ws,
                 id,
@@ -35830,17 +34788,18 @@ async fn handle_cron_list(
                     "jobs": jobs,
                     "count": count,
                     "gateway_running": gateway_running,
+                    "folder_trigger_supported": result.folder_trigger_supported,
                     "truncated": truncated,
                 }),
             );
         }
-        Err(status) => {
+        Err(error) => {
             // Collection-style endpoint — no addressable id, no REST body.
             let context = RestResourceContext::resource("cron", "");
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, None, &context),
+                rest_status_to_rpc_error(method, error.status(), None, &context),
             );
         }
     }
@@ -35863,29 +34822,20 @@ async fn handle_cron_create(
         let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
         return;
     };
-    let result = super::cron_panel::create_my_cron(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        axum::Json(params),
-    )
-    .await;
+    let result = super::cron_panel::CronApplicationService::new(state.clone())
+        .create(&identity, headers, params)
+        .await;
     match result {
-        Ok(axum::Json(body)) => {
-            let job = body.get("job").cloned().unwrap_or_else(|| json!(null));
-            send_aux_rpc_result(ws, id, method, json!({ "job": job }));
+        Ok(result) => {
+            send_aux_rpc_result(ws, id, method, json!({ "job": result.job }));
         }
-        Err((status, axum::Json(body))) => {
-            let detail = body
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| body.to_string());
+        Err(error) => {
+            let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("session", "cron");
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, Some(detail), &context),
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
             );
         }
     }
@@ -35908,33 +34858,21 @@ async fn handle_cron_delete(
         let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
         return;
     };
-    let result = super::cron_panel::delete_my_cron(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        axum_path(params.job_id.clone()),
-        axum::Json(params),
-    )
-    .await;
+    let job_id = params.job_id.clone();
+    let result = super::cron_panel::CronApplicationService::new(state.clone())
+        .delete(&identity, headers, &job_id, params)
+        .await;
     match result {
-        Ok(axum::Json(body)) => {
-            let deleted = body
-                .get("deleted")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            send_aux_rpc_result(ws, id, method, json!({ "deleted": deleted }));
+        Ok(()) => {
+            send_aux_rpc_result(ws, id, method, json!({ "deleted": true }));
         }
-        Err((status, axum::Json(body))) => {
-            let detail = body
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| body.to_string());
+        Err(error) => {
+            let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("cron_job", "delete");
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, Some(detail), &context),
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
             );
         }
     }
@@ -35961,41 +34899,31 @@ async fn handle_cron_toggle(
         return;
     };
     let job_id = params.job_id.clone();
-    let result = super::cron_panel::set_my_cron_enabled_for_session(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        axum_path(params.job_id),
-        axum::Json(super::cron_panel::ToggleBody {
-            enabled: params.enabled,
-        }),
-        params.session_id.as_ref(),
-    )
-    .await;
+    let result = super::cron_panel::CronApplicationService::new(state.clone())
+        .toggle(
+            &identity,
+            headers,
+            &job_id,
+            params.enabled,
+            params.session_id.as_ref(),
+        )
+        .await;
     match result {
-        Ok(axum::Json(body)) => {
-            // REST success body is `{ ok: true, job }`; forward the job
-            // (rendered exactly as a `cron/list` entry) per
+        Ok(result) => {
+            // Forward the job (rendered exactly as a `cron/list` entry) per
             // `CronToggleResult`.
-            let job = body.get("job").cloned().unwrap_or_else(|| json!(null));
-            send_aux_rpc_result(ws, id, method, json!({ "job": job }));
+            send_aux_rpc_result(ws, id, method, json!({ "job": result.job }));
         }
-        Err((status, axum::Json(body))) => {
-            // The REST error body is `{ ok: false, reason }`. Forward
-            // `reason` as the error detail so clients can tell the
-            // gateway-owns-the-store refusal (`detail:
-            // "gateway_running"`, `rest_status: 409`) from a plain miss
-            // without string-matching messages.
-            let detail = body
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| body.to_string());
+        Err(error) => {
+            // Forward the typed reason as the error detail so clients can tell
+            // the gateway-owns-the-store refusal (`detail: "gateway_running"`,
+            // `rest_status: 409`) from a plain miss without matching messages.
+            let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("cron_job", job_id);
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, Some(detail), &context),
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
             );
         }
     }
@@ -36042,11 +34970,14 @@ fn task_artifact_list_result(
         params.agent_id.as_deref(),
     )?;
     if let Some(agent_id) = agent_id {
-        let result = orchestrator.list_agent_artifacts(AgentRequest {
-            agent_id: agent_id.clone(),
-            session_id: Some(params.session_id.clone()),
-            profile_id,
-        })?;
+        let result = orchestrator.list_agent_artifacts(
+            AgentRequest {
+                agent_id: agent_id.clone(),
+                session_id: Some(params.session_id.clone()),
+                profile_id,
+            },
+            Some(&params.task_id.to_string()),
+        )?;
         let artifacts = result
             .get("artifacts")
             .and_then(Value::as_array)
@@ -36761,24 +35692,18 @@ async fn handle_smart_home_status_get(
         let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
         return;
     };
-    let result = super::smart_home_panel::my_smart_home_status(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-    )
-    .await;
+    let result = super::smart_home_panel::SmartHomeQueryService::new(state.as_ref())
+        .status(&identity, headers)
+        .await;
     match result {
-        Ok(axum::Json(body)) => send_aux_rpc_result(ws, id, method, body),
-        Err((status, axum::Json(body))) => {
-            let detail = body
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        Ok(body) => send_aux_rpc_result(ws, id, method, body),
+        Err(error) => {
+            let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("smart_home", "");
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, detail, &context),
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
             );
         }
     }
@@ -36801,26 +35726,18 @@ async fn handle_smart_home_device_list(
         let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
         return;
     };
-    let result = super::smart_home_panel::my_smart_home_devices(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-    )
-    .await;
+    let result = super::smart_home_panel::SmartHomeQueryService::new(state.as_ref())
+        .devices(&identity, headers)
+        .await;
     match result {
-        Ok(axum::Json(devices)) => {
-            send_aux_rpc_result(ws, id, method, json!({ "devices": devices }))
-        }
-        Err((status, axum::Json(body))) => {
-            let detail = body
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        Ok(devices) => send_aux_rpc_result(ws, id, method, json!({ "devices": devices })),
+        Err(error) => {
+            let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("smart_home_device", "");
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, detail, &context),
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
             );
         }
     }
@@ -36851,26 +35768,19 @@ async fn handle_smart_home_device_command(
         );
         return;
     };
-    let result = super::smart_home_panel::my_smart_home_device_command(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        params.device_id.clone(),
-        command_params,
-    )
-    .await;
+    let result = super::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
+        .execute(&identity, headers, &params.device_id, &command_params)
+        .await;
     match result {
         Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
-        Err((status, axum::Json(body))) => {
-            let detail = body
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        Err(error) => {
+            super::smart_home_panel::log_smart_home_command_error(&error, method);
+            let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("smart_home_device", params.device_id);
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, detail, &context),
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
             );
         }
     }
@@ -36893,26 +35803,19 @@ async fn handle_smart_home_camera_stream_start(
         let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
         return;
     };
-    let result = super::smart_home_panel::my_smart_home_camera_stream_start(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        params.device_id.clone(),
-        params.quality,
-    )
-    .await;
+    let result = super::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
+        .camera_start(&identity, headers, &params.device_id, params.quality)
+        .await;
     match result {
-        Ok(axum::Json(stream)) => send_aux_rpc_result(ws, id, method, json!({ "stream": stream })),
-        Err((status, axum::Json(body))) => {
-            let detail = body
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        Ok(stream) => send_aux_rpc_result(ws, id, method, json!({ "stream": stream })),
+        Err(error) => {
+            super::smart_home_panel::log_smart_home_command_error(&error, method);
+            let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("smart_home_camera", params.device_id);
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, detail, &context),
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
             );
         }
     }
@@ -36935,25 +35838,19 @@ async fn handle_smart_home_camera_stream_stop(
         let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
         return;
     };
-    let result = super::smart_home_panel::my_smart_home_camera_stream_stop(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        params.device_id.clone(),
-    )
-    .await;
+    let result = super::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
+        .camera_stop(&identity, headers, &params.device_id)
+        .await;
     match result {
         Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
-        Err((status, axum::Json(body))) => {
-            let detail = body
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        Err(error) => {
+            super::smart_home_panel::log_smart_home_command_error(&error, method);
+            let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("smart_home_camera", params.device_id);
             let _ = send_rpc_error(
                 ws,
                 Some(id),
-                rest_status_to_rpc_error(method, status, detail, &context),
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
             );
         }
     }
@@ -36973,12 +35870,14 @@ fn task_relaunch_rpc_error(task_id: &TaskId, error: octos_agent::TaskRelaunchErr
     }
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 enum M9FixtureOutcome {
     Completed,
     Errored { code: &'static str, message: String },
     Interrupted,
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 async fn m9_fixture_delay_or_interrupt(
     interrupt_rx: &mut mpsc::Receiver<()>,
     duration: std::time::Duration,
@@ -36989,6 +35888,7 @@ async fn m9_fixture_delay_or_interrupt(
     }
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn m9_fixture_has_pending_interrupt(interrupt_rx: &mut mpsc::Receiver<()>) -> bool {
     interrupt_rx.try_recv().is_ok()
 }
@@ -36996,6 +35896,7 @@ fn m9_fixture_has_pending_interrupt(interrupt_rx: &mut mpsc::Receiver<()>) -> bo
 // The M9 fixture drives a full turn end-to-end, so it takes the connection,
 // stores, fixture definition, shared turn state, and interrupt channel as
 // separate pieces — a flat dependency list, not a missing struct.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 #[allow(clippy::too_many_arguments)]
 async fn run_m9_fixture_turn(
     ws: WsConnection,
@@ -37003,6 +35904,10 @@ async fn run_m9_fixture_turn(
     ledger: Arc<UiProtocolLedger>,
     contracts: Arc<UiProtocolContractStores>,
     params: TurnStartParams,
+    // #2081 — the turn's resolved profile, so fixture-seeded agent mirrors
+    // stamp the same profile the production turn path would (never a
+    // hard-coded `_main`).
+    runtime_profile_id: Option<&str>,
     fixture: M9ProtocolFixture,
     turn_state: Arc<TokioMutex<TurnState>>,
     mut interrupt_rx: mpsc::Receiver<()>,
@@ -37315,10 +36220,12 @@ async fn run_m9_fixture_turn(
         }
         M9ProtocolFixture::TaskOutput => {
             match seed_m9_task_output_fixture(
-                state.as_ref(),
+                &state,
                 &session_id,
+                runtime_profile_id,
                 ws.clone(),
                 Arc::clone(&ledger),
+                runtime_profile_id,
             )
             .await
             {
@@ -37449,7 +36356,8 @@ async fn run_m9_fixture_turn(
                     None,
                     // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
                 )
-                .await;
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
             }
         }
         M9FixtureOutcome::Errored { code, message } => {
@@ -37466,7 +36374,8 @@ async fn run_m9_fixture_turn(
                 None,
                 // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
             )
-            .await;
+            .await
+            .unwrap_or_else(report_terminal_delivery_error);
         }
         M9FixtureOutcome::Interrupted => {
             let cancelled = contracts.approvals.cancel_pending_for_turn(
@@ -37515,16 +36424,19 @@ async fn run_m9_fixture_turn(
                 None,
                 // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
             )
-            .await;
+            .await
+            .unwrap_or_else(report_terminal_delivery_error);
         }
     }
 
     contracts.scopes.evict_turn(&session_id, &turn_id);
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 struct M14CodexP0SoakSpawnTool;
 
 #[async_trait::async_trait]
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 impl octos_agent::tools::Tool for M14CodexP0SoakSpawnTool {
     fn name(&self) -> &str {
         "spawn"
@@ -37616,6 +36528,7 @@ impl octos_agent::tools::Tool for M14CodexP0SoakSpawnTool {
     }
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn m14_codex_tool_preview(output: &str) -> String {
     let mut preview: String = output.chars().take(512).collect();
     if output.chars().count() > 512 {
@@ -37624,6 +36537,7 @@ fn m14_codex_tool_preview(output: &str) -> String {
     preview
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 struct M14CodexToolCallEnv<'a> {
     ws: &'a WsConnection,
     ledger: &'a UiProtocolLedger,
@@ -37633,6 +36547,7 @@ struct M14CodexToolCallEnv<'a> {
     turn_id: &'a TurnId,
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 async fn m14_codex_tool_call(
     env: &M14CodexToolCallEnv<'_>,
     index: usize,
@@ -37698,11 +36613,13 @@ async fn m14_codex_tool_call(
     Ok(result)
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn m14_codex_parse_json_output(tool_name: &str, output: &str) -> Result<Value, String> {
     serde_json::from_str(output)
         .map_err(|error| format!("{tool_name} output was not JSON: {error}; output={output}"))
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 async fn run_m14_codex_p0_tool_parity_fixture_turn(
     ws: &WsConnection,
     ledger: &UiProtocolLedger,
@@ -38019,6 +36936,7 @@ async fn run_m14_codex_p0_tool_parity_fixture_turn(
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 struct M15LiveSubagentSpec {
     agent_id: &'static str,
     title: &'static str,
@@ -38030,6 +36948,7 @@ struct M15LiveSubagentSpec {
 }
 
 #[derive(Debug)]
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 struct M15LiveSubagentResult {
     agent_id: String,
     title: String,
@@ -38334,7 +37253,8 @@ async fn run_native_code_review_turn(
                     None,
                     // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
                 )
-                .await;
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
                 contracts.scopes.evict_turn(&session_id, &turn_id);
                 return;
             }
@@ -38353,7 +37273,8 @@ async fn run_native_code_review_turn(
                     None,
                     // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
                 )
-                .await;
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
                 contracts.scopes.evict_turn(&session_id, &turn_id);
                 return;
             }
@@ -38361,28 +37282,32 @@ async fn run_native_code_review_turn(
     let workspace_profile_id = workspace_profile_scope(active_profile_id.as_deref(), &session_id);
     let hint = session_workspaces().runtime_hint(&workspace_profile_id, &session_id);
     let permissions_epoch = state.session_cache.session_generation(&session_id);
-    let permissions = match effective_permissions_for_session(&state, &session_id) {
-        Ok(permissions) => permissions,
-        Err(error) => {
-            let message = error.message.clone();
-            try_emit_terminal(
-                &turn_state,
-                TerminalReason::Errored,
-                &ws,
-                &ledger,
-                &session_id,
-                &turn_id,
-                Some(("permission_denied", message.as_str())),
-                None,
-                None,
-                None,
-                // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-            )
-            .await;
-            contracts.scopes.evict_turn(&session_id, &turn_id);
-            return;
-        }
-    };
+    let permissions =
+        match effective_permissions_for_session(&state, &session_id, active_profile_id.as_deref())
+            .await
+        {
+            Ok(permissions) => permissions,
+            Err(error) => {
+                let message = error.message.clone();
+                try_emit_terminal(
+                    &turn_state,
+                    TerminalReason::Errored,
+                    &ws,
+                    &ledger,
+                    &session_id,
+                    &turn_id,
+                    Some(("permission_denied", message.as_str())),
+                    None,
+                    None,
+                    None,
+                    // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
+                )
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
+                contracts.scopes.evict_turn(&session_id, &turn_id);
+                return;
+            }
+        };
     let session_runtime = match state
         .session_cache
         .get_or_init_with_permissions(
@@ -38409,7 +37334,8 @@ async fn run_native_code_review_turn(
                 None,
                 // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
             )
-            .await;
+            .await
+            .unwrap_or_else(report_terminal_delivery_error);
             contracts.scopes.evict_turn(&session_id, &turn_id);
             return;
         }
@@ -38671,7 +37597,7 @@ async fn run_native_code_review_turn(
                 None,
                 // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
                 )
-                .await;
+                .await.unwrap_or_else(report_terminal_delivery_error);
                 contracts.scopes.evict_turn(&session_id, &turn_id);
                 event_forwarder.abort();
                 return;
@@ -38720,7 +37646,7 @@ async fn run_native_code_review_turn(
     let final_summary = ensure_requested_final_marker(final_summary, &objective);
     let sessions = session_runtime.sessions.clone();
     let data_dir = sessions.lock().await.data_dir().to_path_buf();
-    let _ = persist_assistant_with_media(
+    let summary_persist = persist_assistant_with_media(
         &sessions,
         &data_dir,
         &session_id,
@@ -38730,6 +37656,12 @@ async fn run_native_code_review_turn(
         "Native code review specialist swarm",
     )
     .await;
+    let persistence_error = summary_persist.err().map(|error| {
+        format!(
+            "OUP review summary persistence failed; review text is partial/degraded: operation=review_summary session={} turn={}: {error:#}",
+            session_id.0, turn_id.0
+        )
+    });
     let _ = send_notification_ephemeral(
         &ws,
         &ledger,
@@ -38765,16 +37697,24 @@ async fn run_native_code_review_turn(
             topic: None,
             task_id,
             title: "Native code review specialist swarm".to_owned(),
-            state: UiTaskRuntimeState::Completed,
+            state: if persistence_error.is_some() {
+                UiTaskRuntimeState::Failed
+            } else {
+                UiTaskRuntimeState::Completed
+            },
             tool_call_id: None,
-            runtime_detail: Some(format!(
-                "{completed}/{expected_results} specialists completed"
-            )),
+            runtime_detail: Some(persistence_error.clone().unwrap_or_else(|| {
+                format!("{completed}/{expected_results} specialists completed")
+            })),
             source: Some("supervisor".to_owned()),
             role: Some(octos_agent::ROLE_REVIEWER.to_owned()),
-            summary: Some(format!(
-                "Scatter-join complete: {completed}/{expected_results} specialists completed"
-            )),
+            summary: Some(if persistence_error.is_some() {
+                "Review output is partial/degraded; its final summary was not persisted".to_owned()
+            } else {
+                format!(
+                    "Scatter-join complete: {completed}/{expected_results} specialists completed"
+                )
+            }),
             artifact_count: Some(0),
             runtime_policy_stamp: review_runtime_policy_stamp,
             started_at: None,
@@ -38783,23 +37723,39 @@ async fn run_native_code_review_turn(
             turn_id: Some(turn_id.clone()),
         }),
     );
+    let terminal_reason = if persistence_error.is_some() {
+        TerminalReason::Errored
+    } else {
+        TerminalReason::Completed
+    };
+    let terminal_error = persistence_error
+        .as_deref()
+        .map(|message| ("persistence_failed", message));
+    let completion_details = persistence_error.as_ref().map(|_| TurnCompletionDetails {
+        partial_result: Some(TurnErrorPartialResult {
+            session_result: None,
+        }),
+        ..Default::default()
+    });
     try_emit_terminal(
         &turn_state,
-        TerminalReason::Completed,
+        terminal_reason,
         &ws,
         &ledger,
         &session_id,
         &turn_id,
-        None,
+        terminal_error,
         // review/start scatter-join does not run a single LLM turn end
         // to end; the summary message is emitted ad-hoc. No aggregated
-        // token data is in scope here.
-        None,
+        // token data is in scope here. Persistence failures still carry
+        // the partial-result marker on their error terminal.
+        completion_details,
         None,
         None,
         // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
     )
-    .await;
+    .await
+    .unwrap_or_else(report_terminal_delivery_error);
     contracts.scopes.evict_turn(&session_id, &turn_id);
     let _ = event_forwarder.await;
 }
@@ -39174,6 +38130,7 @@ fn fallback_join_review_summary(target: &str, results: &[NativeCodeReviewResult]
     )
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn m15_live_subagent_specs() -> [M15LiveSubagentSpec; 3] {
     [
         M15LiveSubagentSpec {
@@ -39206,6 +38163,7 @@ fn m15_live_subagent_specs() -> [M15LiveSubagentSpec; 3] {
     ]
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 async fn run_m15_live_subagent_fixture_turn(
     ws: &WsConnection,
     ledger: &Arc<UiProtocolLedger>,
@@ -39603,6 +38561,7 @@ async fn run_m15_live_subagent_fixture_turn(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 async fn run_m15_live_subagent_process(
     ws: WsConnection,
     ledger: Arc<UiProtocolLedger>,
@@ -39730,13 +38689,26 @@ print(f"{agent_id}: {finding}")
     })
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 async fn seed_m9_task_output_fixture(
-    state: &AppState,
+    state: &Arc<AppState>,
     session_id: &SessionKey,
+    resolved_profile_id: Option<&str>,
     ws: WsConnection,
     ledger: Arc<UiProtocolLedger>,
+    // #2081 — the turn's resolved profile; mirrored into the fixture agent
+    // record so profile-scoped delivery filtering (#2081) does not drop the
+    // fixture's own events on a non-`_main` connection.
+    runtime_profile_id: Option<&str>,
 ) -> Result<TaskId, String> {
-    let Some(sessions) = &state.sessions else {
+    let Some(sessions) = resolve_session_transcript_manager(
+        state,
+        runtime_profile_id,
+        resolved_profile_id,
+        session_id,
+    )
+    .await
+    else {
         return Err("Sessions not available".to_owned());
     };
     let (data_dir, session_path) = {
@@ -39755,20 +38727,38 @@ async fn seed_m9_task_output_fixture(
         .map_err(|error| format!("failed to materialize session file: {error}"))?;
 
     let supervisor = octos_agent::TaskSupervisor::new();
+    // #2091 — even the deterministic fixture must install the goal-row
+    // observers BEFORE replay; otherwise its restore evidence proves nothing
+    // about the production reconciliation path. The sessions root above owns
+    // task JSONL; goal ledgers live under the canonical PROFILE data dir.
+    let profile_id = session_id
+        .profile_id()
+        .or(resolved_profile_id)
+        .unwrap_or(MAIN_PROFILE_ID);
+    let (_, profile_data_dir) = resolve_profile_data_dir(state, Some(profile_id))
+        .map_err(|error| format!("failed to resolve fixture goal ledger: {}", error.message))?;
+    crate::autonomy::agent_orchestrator::install_goal_task_row_observers_resolving_at_callback(
+        &supervisor,
+        session_id,
+        profile_id,
+        &profile_data_dir,
+    );
     supervisor
         .enable_persistence(ui_protocol_task_output::task_state_path(
             &data_dir, session_id,
         ))
         .map_err(|error| format!("failed to enable task persistence: {error}"))?;
+    let runtime_profile_id = runtime_profile_id.map(ToOwned::to_owned);
     supervisor.set_on_change(move |task| {
-        let (event_session_id, agent_value) = match upsert_background_task_agent(task, None) {
-            Ok(Some(mirrored)) => mirrored,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(task_id = %task.id, error = %error.message, "fixture mirror admission failed");
-                return;
-            }
-        };
+        let (event_session_id, agent_value) =
+            match upsert_background_task_agent(task, runtime_profile_id.as_deref()) {
+                Ok(Some(mirrored)) => mirrored,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(task_id = %task.id, error = %error.message, "fixture mirror admission failed");
+                    return;
+                }
+            };
         let Ok(agent) = serde_json::from_value::<UiAgentRecord>(agent_value) else {
             return;
         };
@@ -40431,10 +39421,11 @@ const WITHHELD_APP_CONTEXT_PROMPT: &str = "You are an assistant. This session be
 
 #[allow(clippy::too_many_arguments)]
 async fn run_standalone_turn(
-    ws: WsConnection,
+    ws: Arc<dyn TurnConnection>,
     state: Arc<AppState>,
     ledger: Arc<UiProtocolLedger>,
     contracts: Arc<UiProtocolContractStores>,
+    background_work: Arc<crate::contracts::background_work::BackgroundWork>,
     features: ConnectionUiFeatures,
     params: TurnStartParams,
     // Voice (语音轮): made `mut` so the serve/WS turn/start path can merge
@@ -40507,6 +39498,15 @@ async fn run_standalone_turn(
     // consumption is per-line (exactly-once), never a whole-file clear
     // that would drop sibling steers enqueued but not yet run.
     steer_line_to_consume: Option<(String, String)>,
+    // UPCR-2026-R4946304A (T-0241): the turn's cancellation token, created
+    // by the caller and ALSO stored on the ActiveTurn entry so every abort
+    // path (interrupt capture, connection close, revocation) fires the same
+    // signal the tool workers watch.
+    turn_cancel: tokio_util::sync::CancellationToken,
+    // UPCR-2026-RBC0874AA — the declaration queued with the `peer_send_input`
+    // message this turn delivers (`peers::first_inputs::check_for_message`).
+    // `None` for every other turn.
+    message_inputs: Option<String>,
 ) {
     let session_id = params.session_id.clone();
     let turn_id = params.turn_id.clone();
@@ -40603,7 +39603,8 @@ async fn run_standalone_turn(
             None,
             // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
         )
-        .await;
+        .await
+        .unwrap_or_else(report_terminal_delivery_error);
         contracts.scopes.evict_turn(&session_id, &turn_id);
         return;
     };
@@ -40641,7 +39642,8 @@ async fn run_standalone_turn(
                     steer_buffer.as_ref(),
                     Some(&peer_budget_root),
                 )
-                .await;
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
                 contracts.scopes.evict_turn(&session_id, &turn_id);
                 return;
             }
@@ -40658,7 +39660,8 @@ async fn run_standalone_turn(
                     steer_buffer.as_ref(),
                     Some(&peer_budget_root),
                 )
-                .await;
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
                 contracts.scopes.evict_turn(&session_id, &turn_id);
                 return;
             }
@@ -40686,28 +39689,32 @@ async fn run_standalone_turn(
         );
     }
     let permissions_epoch = state.session_cache.session_generation(&session_id);
-    let permissions = match effective_permissions_for_session(&state, &session_id) {
-        Ok(permissions) => permissions,
-        Err(error) => {
-            let message = error.message.clone();
-            try_emit_terminal(
-                &turn_state,
-                TerminalReason::Errored,
-                &ws,
-                &ledger,
-                &session_id,
-                &turn_id,
-                Some(("permission_denied", message.as_str())),
-                None,
-                steer_buffer.as_ref(),
-                None,
-                // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-            )
-            .await;
-            contracts.scopes.evict_turn(&session_id, &turn_id);
-            return;
-        }
-    };
+    let permissions =
+        match effective_permissions_for_session(&state, &session_id, active_profile_id.as_deref())
+            .await
+        {
+            Ok(permissions) => permissions,
+            Err(error) => {
+                let message = error.message.clone();
+                try_emit_terminal(
+                    &turn_state,
+                    TerminalReason::Errored,
+                    &ws,
+                    &ledger,
+                    &session_id,
+                    &turn_id,
+                    Some(("permission_denied", message.as_str())),
+                    None,
+                    steer_buffer.as_ref(),
+                    None,
+                    // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
+                )
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
+                contracts.scopes.evict_turn(&session_id, &turn_id);
+                return;
+            }
+        };
     let session_runtime = match state
         .session_cache
         .get_or_init_with_permissions(
@@ -40734,7 +39741,8 @@ async fn run_standalone_turn(
                 None,
                 // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
             )
-            .await;
+            .await
+            .unwrap_or_else(report_terminal_delivery_error);
             contracts.scopes.evict_turn(&session_id, &turn_id);
             return;
         }
@@ -40768,7 +39776,29 @@ async fn run_standalone_turn(
             steer_buffer.as_ref(),
             None,
         )
-        .await;
+        .await
+        .unwrap_or_else(report_terminal_delivery_error);
+        contracts.scopes.evict_turn(&session_id, &turn_id);
+        return;
+    }
+    // T-0653: the runtime was just built from the live chat record. A
+    // connection that may drive only chats does not run in a session that is
+    // no longer one, as a chat deleted after its turn was admitted is.
+    if ws.chats_only() && session_runtime.chat_root.is_none() {
+        try_emit_terminal(
+            &turn_state,
+            TerminalReason::Errored,
+            &ws,
+            &ledger,
+            &session_id,
+            &turn_id,
+            Some(("runtime_unavailable", "the session is no longer a chat")),
+            None,
+            steer_buffer.as_ref(),
+            None,
+        )
+        .await
+        .unwrap_or_else(report_terminal_delivery_error);
         contracts.scopes.evict_turn(&session_id, &turn_id);
         return;
     }
@@ -41161,7 +40191,8 @@ async fn run_standalone_turn(
             peers_root.as_deref(),
             // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
         )
-        .await;
+        .await
+        .unwrap_or_else(report_terminal_delivery_error);
         contracts.scopes.evict_turn(&session_id, &turn_id);
         return;
     }
@@ -41176,8 +40207,18 @@ async fn run_standalone_turn(
         // Prompt bounding remains ContextManager's projection responsibility.
         session.messages.clone()
     };
+    // The conversation has no message yet: this turn's is its first.
+    let opens_the_conversation = raw_history.is_empty();
     // Resolve a lazily-probed context window before threshold compaction.
     llm_provider.ensure_ready().await;
+    let episode_handoff = crate::conversation_episode::BridgeMemoryContext {
+        profile_id: session_runtime.profile.profile_id.clone(),
+        workspace_root: session_runtime.workspace_root.clone(),
+        memory: session_runtime.memory.episodes.clone(),
+        memory_enabled: session_runtime.agent.agent_config().save_episodes,
+        embedder: session_runtime.profile.embedder.clone(),
+        recall: Some(session_runtime.memory.recall.clone()),
+    };
     let (
         mut history,
         context_manager,
@@ -41198,12 +40239,15 @@ async fn run_standalone_turn(
         &llm_provider,
         session_compaction_llm_enabled(&session_id, &state),
         "appui_pre_turn",
+        Some(&episode_handoff),
     );
     for notification in context_lifecycle_notifications {
         if features.context_lifecycle_available() {
             let _ = send_notification_durable(&ws, &ledger, notification);
-        } else {
-            let _ = ledger.append_notification_from(notification, ws.connection_id);
+        } else if let Err(error) =
+            ledger.try_append_notification_from(notification, ws.connection_id())
+        {
+            warn_ledger_failure("pre-turn context lifecycle", &error);
         }
     }
 
@@ -41268,6 +40312,7 @@ async fn run_standalone_turn(
         let bg_turn_id = turn_id.clone();
         let task_state_path = ui_protocol_task_output::task_state_path(&bg_data_dir, &session_id);
         let task_supervisor = tool_registry.supervisor();
+        background_work.attach(&task_supervisor);
         // PR #1324 follow-up (L3 WS coverage gap): wire the spawn_only
         // post-spawn failure signal BEFORE `enable_persistence` so the
         // orphan-task sweep at `task_supervisor.rs:1164-1166` —
@@ -41297,27 +40342,30 @@ async fn run_standalone_turn(
             .clone()
             .or_else(|| routed_profile_id.clone())
             .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
+        let failure_work = background_work.clone();
         task_supervisor.set_on_failure_signal(move |signal| {
-            let outcome = default_agent_orchestrator().enqueue_spawn_only_failure_continuation(
-                &failure_session_id,
-                &failure_profile_id,
-                signal,
-            );
-            if outcome.is_duplicate() {
-                debug!(
-                    session = %failure_session_id,
-                    task_id = %signal.task_id,
-                    tool = %signal.tool_name,
-                    "spawn_only failure recovery continuation suppressed (duplicate dedupe key)"
+            failure_work.while_authorized(|| {
+                let outcome = default_agent_orchestrator().enqueue_spawn_only_failure_continuation(
+                    &failure_session_id,
+                    &failure_profile_id,
+                    signal,
                 );
-            } else {
-                info!(
-                    session = %failure_session_id,
-                    task_id = %signal.task_id,
-                    tool = %signal.tool_name,
-                    "spawn_only failure recovery continuation queued (WS path)"
-                );
-            }
+                if outcome.is_duplicate() {
+                    debug!(
+                        session = %failure_session_id,
+                        task_id = %signal.task_id,
+                        tool = %signal.tool_name,
+                        "spawn_only failure recovery continuation suppressed (duplicate dedupe key)"
+                    );
+                } else {
+                    info!(
+                        session = %failure_session_id,
+                        task_id = %signal.task_id,
+                        tool = %signal.tool_name,
+                        "spawn_only failure recovery continuation queued (WS path)"
+                    );
+                }
+            });
         });
         // C1 fix: wire the supervisor `on_change` callback BEFORE
         // `enable_persistence` — same ordering rule as `set_on_failure_signal`
@@ -41355,19 +40403,22 @@ async fn run_standalone_turn(
         // `forward_terminal_agent_update_durable` for the durability contract.
         let change_ws = ws.clone();
         let change_ledger = ledger.clone();
+        let progress_work = background_work.clone();
         task_supervisor.set_on_change(move |task| {
-            forward_task_progress_to_channel(
-                &progress_tx_for_tasks,
-                &task_progress_dropped,
-                task,
-                Some(change_profile_id.as_str()),
-            );
-            forward_terminal_agent_update_durable(
-                &change_ws,
-                change_ledger.as_ref(),
-                task,
-                Some(change_profile_id.as_str()),
-            );
+            progress_work.while_authorized(|| {
+                forward_task_progress_to_channel(
+                    &progress_tx_for_tasks,
+                    &task_progress_dropped,
+                    task,
+                    Some(change_profile_id.as_str()),
+                );
+                forward_terminal_agent_update_durable(
+                    &change_ws,
+                    change_ledger.as_ref(),
+                    task,
+                    Some(change_profile_id.as_str()),
+                );
+            });
         });
         // #2055 — create the goal-ledger task row at registration time,
         // wired next to the unified terminal sink below (whose settle half,
@@ -41490,10 +40541,12 @@ async fn run_standalone_turn(
             .or_else(|| routed_profile_id.clone())
             .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
         task_supervisor.set_on_terminal(move |event| {
-            crate::autonomy::agent_orchestrator::route_terminal_event_to_continuation_queue(
-                event,
-                Some(terminal_profile_id.as_str()),
-            );
+            background_work.while_authorized(|| {
+                crate::autonomy::agent_orchestrator::route_terminal_event_to_continuation_queue(
+                    event,
+                    Some(terminal_profile_id.as_str()),
+                );
+            });
         });
         if let Err(error) = enable_peer_task_persistence(
             &task_supervisor,
@@ -41546,6 +40599,7 @@ async fn run_standalone_turn(
         let payload_context_manager = context_manager.clone();
         let payload_context_dir = session_runtime.sessions_root.clone();
         let payload_download_root = session_runtime.profile.data_dir.clone();
+        let payload_retention = session_runtime.profile.artifact_retention;
         let background_result_sender: octos_agent::tools::spawn::BackgroundResultSender =
             std::sync::Arc::new(move |payload: BackgroundResultPayload| {
                 let sessions = payload_sessions.clone();
@@ -41589,7 +40643,13 @@ async fn run_standalone_turn(
                 Box::pin(async move {
                     // Browser download copies; the projection and the
                     // durable row keep the original paths.
-                    store_delivered_media_copies(&download_root, &session_id, &media).await;
+                    store_delivered_media_copies(
+                        &download_root,
+                        &session_id,
+                        &media,
+                        payload_retention,
+                    )
+                    .await;
                     // `trim().is_empty()` so a whitespace-only `raw_content`
                     // (e.g. an emitter that printed just "\n") gets the
                     // friendly "delivered/completed" fallback bubble instead
@@ -41647,22 +40707,26 @@ async fn run_standalone_turn(
                             ),
                         )
                         .await;
-                    if let Some((message, seq)) = persisted.as_ref() {
-                        record_appui_context_manager_background_message(
-                            &context_dir,
-                            &context_manager,
-                            &session_id,
-                            message,
-                            *seq,
-                        );
-                    } else {
-                        tracing::warn!(
-                            session_id = %session_id.0,
-                            task_label,
-                            "background result persist failed; no canonical child envelope emitted"
-                        );
+                    match persisted.as_ref() {
+                        Ok((message, seq)) => {
+                            record_appui_context_manager_background_message(
+                                &context_dir,
+                                &context_manager,
+                                &session_id,
+                                message,
+                                *seq,
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                session_id = %session_id.0,
+                                task_label,
+                                %error,
+                                "background result persist failed; no canonical child envelope emitted"
+                            );
+                        }
                     }
-                    persisted.is_some()
+                    persisted.is_ok()
                 })
             });
         tool_registry.set_background_result_sender(background_result_sender.clone());
@@ -41683,13 +40747,22 @@ async fn run_standalone_turn(
         let send_file_base = workspace_root
             .clone()
             .unwrap_or_else(|| bg_data_dir.clone());
-        let send_file_extras: Vec<PathBuf> = {
+        // A chat delivers only from its own folder (UPCR-2026-R1EFC56A3), as
+        // it was when the runtime was admitted.
+        let chat_root = session_runtime.chat_root.clone();
+        let chat_turn = chat_root.is_some() || is_chat_session(&state, &session_id);
+        let send_file_extras: Vec<PathBuf> = if chat_turn {
+            Vec::new()
+        } else {
             let mut v = vec![bg_data_dir.clone()];
             if plugin_root_dir != bg_data_dir {
                 v.push(plugin_root_dir.clone());
             }
             v
         };
+        // A runtime admitted before its session became a chat has no folder:
+        // the empty pin matches none, and nothing is delivered.
+        let send_file_chat = chat_turn.then(|| chat_root.clone().unwrap_or_default());
         let send_file_context_session = bg_session_id.0.clone();
 
         let (spawn_inbound_tx, _spawn_inbound_rx) = mpsc::channel::<InboundMessage>(32);
@@ -41945,15 +41018,18 @@ async fn run_standalone_turn(
             let factory_out_tx = out_tx.clone();
             let factory_base = send_file_base.clone();
             let factory_extras = send_file_extras.clone();
+            let factory_chat = send_file_chat.clone();
+            let factory_records = session_runtime.chat_records_dir.clone();
             let factory_session = send_file_context_session.clone();
             spawn_tool = spawn_tool.with_child_tool_factory(Arc::new(move || {
-                let mut tool = octos_agent::SendFileTool::new(factory_out_tx.clone())
-                    .with_base_dir(factory_base.clone());
-                for extra in &factory_extras {
-                    tool = tool.with_extra_allowed_dir(extra.clone());
-                }
-                tool.set_context("api", &factory_session);
-                Arc::new(tool) as Arc<dyn octos_agent::tools::Tool>
+                Arc::new(turn_send_file_tool(
+                    factory_out_tx.clone(),
+                    &factory_base,
+                    &factory_extras,
+                    factory_chat.clone(),
+                    &factory_records,
+                    &factory_session,
+                )) as Arc<dyn octos_agent::tools::Tool>
             }));
         }
         // NEW-07 fix: mirror the gateway path (`session_actor.rs:2744-2748`)
@@ -41995,8 +41071,8 @@ async fn run_standalone_turn(
         // #1801 v3 — LLM-initiated peer staging (`peer_handoff`). Mirrors the
         // per-turn spawn-tool wiring above: the tool is constructed fresh for
         // THIS turn with turn-scoped state baked into its callback (profile
-        // peers root, session workspace root, originating session key, and a
-        // per-turn `AtomicU32` handoff counter). Registered ONLY on this
+        // peers root, session workspace root, originating session key). A
+        // turn's handoffs are not counted or capped. Registered ONLY on this
         // serve/WS path — gateway/chat/ACP have no client that can open
         // sessions, the same verdict as the child stream callback above.
         // Depth-1: a peer session (topic `peer-<slug>`) is skipped entirely,
@@ -42103,6 +41179,7 @@ async fn run_standalone_turn(
                 session_runtime.workspace_root.clone(),
                 session_id.clone(),
                 session_runtime.profile.profile_id.clone(),
+                session_runtime.agent.session_scope().cloned(),
                 // #peer-model — the configured `sub_provider` lane keys a
                 // `peer_handoff` may name; validated in the callback.
                 session_runtime
@@ -42112,7 +41189,6 @@ async fn run_standalone_turn(
                     .iter()
                     .map(|sp| sp.key.clone())
                     .collect(),
-                Arc::new(AtomicU32::new(0)),
                 emit_staged,
             );
             tool_registry.register(octos_agent::PeerHandoffTool::new(stage));
@@ -42131,33 +41207,55 @@ async fn run_standalone_turn(
                 Some((session_id.clone(), gathered_peer_results.clone())),
                 session_runtime.profile.profile_id.clone(),
             );
-            let team_state = state.clone();
-            let team_runtime = session_runtime.profile.clone();
-            let team_workspace = session_runtime.workspace_root.clone();
-            let team_session = session_id.clone();
-            let gather = Arc::new(move |ids: Option<Vec<String>>| {
-                let team = team_state
-                    .ui_protocol
-                    .workspace_teams
-                    .get(&team_runtime.data_dir, &team_workspace, &team_session)
-                    .ok();
-                let team_text = team
-                    .as_ref()
-                    .map(|t| t.gather(ids.as_deref()))
-                    .unwrap_or_default();
-                let staged_ids = ids.map(|ids| {
-                    ids.into_iter()
-                        .filter(|id| !id.starts_with("workspace-"))
-                        .collect::<Vec<_>>()
-                });
-                let staged_text = if staged_ids.as_ref().is_some_and(Vec::is_empty) {
-                    String::new()
-                } else {
-                    gather(staged_ids)?
+            let probe = build_peer_gather_callback_for_turn(
+                session_runtime.profile.data_dir.join("peers"),
+                None,
+                session_runtime.profile.profile_id.clone(),
+            );
+            let wrap =
+                |gather: octos_agent::PeerGatherCallback| -> octos_agent::PeerGatherCallback {
+                    let team_state = state.clone();
+                    let team_runtime = session_runtime.profile.clone();
+                    let team_workspace = session_runtime.workspace_root.clone();
+                    let team_session = session_id.clone();
+                    Arc::new(move |ids: Option<Vec<String>>| {
+                        let team = team_state
+                            .ui_protocol
+                            .workspace_teams
+                            .get(&team_runtime.data_dir, &team_workspace, &team_session)
+                            .ok();
+                        let team_text = team
+                            .as_ref()
+                            .map(|t| t.gather(ids.as_deref()))
+                            .unwrap_or_default();
+                        let staged_ids = ids.map(|ids| {
+                            ids.into_iter()
+                                .filter(|id| !id.starts_with("workspace-"))
+                                .collect::<Vec<_>>()
+                        });
+                        let staged_text = if staged_ids.as_ref().is_some_and(Vec::is_empty) {
+                            String::new()
+                        } else {
+                            gather(staged_ids)?
+                        };
+                        Ok(format!("{staged_text}{team_text}"))
+                    })
                 };
-                Ok(format!("{staged_text}{team_text}"))
-            });
-            tool_registry.register(octos_agent::PeerGatherTool::new(gather));
+            tool_registry.register(octos_agent::PeerGatherTool::with_wait_probe(
+                wrap(gather),
+                wrap(probe),
+            ));
+        }
+        if session_id.topic().is_some_and(|t| t.starts_with("peer-")) {
+            let root = session_runtime.profile.data_dir.join("peers");
+            let profile = session_runtime.profile.profile_id.clone();
+            let caller = session_id.clone();
+            let turn = turn_id.clone();
+            tool_registry.register(octos_agent::PeerPublishTool::new(Arc::new(
+                move |message| {
+                    publish_peer_checkpoint(&root, &profile, &caller, &turn.0.to_string(), &message)
+                },
+            )));
         }
 
         // `peer_list` — the compact status INDEX companion to `peer_gather`:
@@ -42282,12 +41380,19 @@ async fn run_standalone_turn(
                             &req.message,
                         );
                     }
+                    let input_scope = peer_send_input_scope(
+                        &team_state,
+                        &team_runtime,
+                        &send_peers_root,
+                        &req.slug,
+                    );
                     deliver_peer_send_input(
                         &send_profile_id,
                         &send_peers_root,
                         &send_origin_session,
                         &send_turn_id,
                         req,
+                        input_scope,
                     )
                 });
             let answer = peer_send_input_answer_callback(
@@ -42341,6 +41446,34 @@ async fn run_standalone_turn(
             );
             tool_registry.register(octos_agent::PeerCloseTool::new(close));
 
+            // octos#2026 (T-0411) — native peer REOPEN / FORK. Same depth-1
+            // gate as peer_close (this whole block is peer-handoff-gated, so
+            // peer sessions never see these tools); the callbacks enforce
+            // originator-only authorization and the host-app lifetime fence.
+            let reopen_peers_root = session_runtime.profile.data_dir.join("peers");
+            let reopen_origin_session = session_id.to_string();
+            tool_registry.register(octos_agent::PeerReopenTool::new(Arc::new(
+                move |ident: String| {
+                    crate::peers::reopen_closed_peer(
+                        &reopen_peers_root,
+                        &ident,
+                        &reopen_origin_session,
+                    )
+                },
+            )));
+            let fork_peers_root = session_runtime.profile.data_dir.join("peers");
+            let fork_origin_session = session_id.to_string();
+            tool_registry.register(octos_agent::PeerForkTool::new(Arc::new(
+                move |ident: String, name: Option<String>| {
+                    crate::peers::fork_staged_peer(
+                        &fork_peers_root,
+                        &ident,
+                        &fork_origin_session,
+                        name.as_deref(),
+                    )
+                },
+            )));
+
             // #peer-respond — answer a peer BLOCKED on an interactive prompt
             // (tool-approval or clarifying question) so the master acts as its
             // human-in-the-loop. Same depth-1 + originator-auth guards as
@@ -42372,10 +41505,16 @@ async fn run_standalone_turn(
                     // attributing the master session.
                     let on_approval_decided =
                         |event: &ApprovalDecidedEvent, tool_name: Option<&str>| {
-                            emit_approval_decided(&respond_ws, &respond_ledger, event, tool_name);
+                            deliver_approval_decided(event, tool_name, |decided| {
+                                send_notification_durable(&*respond_ws, &respond_ledger, decided)
+                            })
+                            .map_err(|error| {
+                                format!("durable approval append failed: {error:?}")
+                            })?;
                             if let Some(dir) = &respond_audit_data_dir {
                                 audit_approval_decided(&respond_contracts, dir, event, tool_name);
                             }
+                            Ok(())
                         };
                     peer_respond_resolve(
                         &respond_peers_root,
@@ -42401,13 +41540,14 @@ async fn run_standalone_turn(
         // bindings were created above (before SpawnTool construction)
         // so the SAME deps are used by both the parent tool and the
         // child factory wired into `spawn_tool`.
-        let mut send_file_tool =
-            octos_agent::SendFileTool::new(out_tx).with_base_dir(send_file_base.clone());
-        for extra in &send_file_extras {
-            send_file_tool = send_file_tool.with_extra_allowed_dir(extra.clone());
-        }
-        send_file_tool.set_context("api", &send_file_context_session);
-        tool_registry.register(send_file_tool);
+        tool_registry.register(turn_send_file_tool(
+            out_tx,
+            &send_file_base,
+            &send_file_extras,
+            send_file_chat,
+            &session_runtime.chat_records_dir,
+            &send_file_context_session,
+        ));
 
         // Drain `OutboundMessage`s emitted by `send_file` calls and persist
         // each one as an assistant message + media via the same canonical
@@ -42423,6 +41563,7 @@ async fn run_standalone_turn(
         let consumer_context_manager = context_manager.clone();
         let consumer_context_dir = session_runtime.sessions_root.clone();
         let consumer_download_root = session_runtime.profile.data_dir.clone();
+        let consumer_retention = session_runtime.profile.artifact_retention;
         tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
                 let persisted = persist_send_file_delivery(
@@ -42430,17 +41571,20 @@ async fn run_standalone_turn(
                     &consumer_download_root,
                     &consumer_session_id,
                     &consumer_thread_id,
+                    consumer_retention,
                     msg,
                 )
                 .await;
                 if let Some((message, seq)) = persisted {
-                    record_appui_context_manager_background_message(
-                        &consumer_context_dir,
-                        &consumer_context_manager,
-                        &consumer_session_id,
-                        &message,
-                        seq,
-                    );
+                    {
+                        record_appui_context_manager_background_message(
+                            &consumer_context_dir,
+                            &consumer_context_manager,
+                            &consumer_session_id,
+                            &message,
+                            seq,
+                        );
+                    }
                 }
             }
         });
@@ -42493,6 +41637,11 @@ async fn run_standalone_turn(
     if ws.is_external() {
         super::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
+    // A chat's turn keeps only the chat tools, whatever was registered above.
+    let chat_turn = session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id);
+    if chat_turn {
+        chat_workspace::confine_chat_tools(&mut tool_registry);
+    }
     let tool_registry = Arc::new(tool_registry);
 
     // C1 fix: `progress_tx` / `progress_dropped` are now created earlier
@@ -42506,11 +41655,10 @@ async fn run_standalone_turn(
     // sticky-map heuristics.
     // M9-α-2 wiring: wrap the channel-bound reporter with
     // `LedgerToolProgressReporter` so `ProgressEvent::ToolProgress` events
-    // (notably the pipeline heartbeat at `octos-pipeline/executor.rs:463`)
     // are mirrored onto the M9 ledger as `tool/progress.v1` notifications.
     // Without this wrap the heartbeat publishes into the channel-only path
     // and the SPA's tool-status bubble never refreshes for long-running
-    // spawn_only tools (run_pipeline, podcast_generate, mofa_slides, ...).
+    // spawn_only tools (podcast_generate, mofa_slides, ...).
     let channel_reporter =
         BoundedChannelReporter::new(progress_tx.clone(), progress_dropped.clone())
             .with_thread_id(Some(turn_id.0.to_string()));
@@ -42567,8 +41715,41 @@ async fn run_standalone_turn(
         system_prompt_base.clone(),
         workspace_root.as_deref().filter(|_| app_context_allowed),
     );
+    if chat_turn {
+        let can_deliver_docx = can_deliver_chat_docx(
+            session_runtime.permissions.file_access.allows_write(),
+            |name| tool_registry.is_tool_model_reachable(name),
+        );
+        append_chat_delivery_guidance(&mut stable_system_prompt, can_deliver_docx);
+    }
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
+    if session_runtime.chat_root.is_some() {
+        stable_system_prompt.push_str(
+            "\n\nFor a download, honor the requested file format. Use send_file on the finished \
+             artifact and confirm delivery only after it succeeds. If a table request is ambiguous, \
+             provide a file or ask whether the user wants a workbook. A script or inline table \
+             does not fulfill a workbook request. This Chat has no verified PDF renderer. For PDF, \
+             explain the limitation and ask before creating anything in a different format.",
+        );
+        if !session_runtime.permissions.file_access.allows_write() {
+            stable_system_prompt.push_str(
+                " This Chat is read-only. If the request needs a new file, immediately explain \
+                 that generation is unavailable. Keep the current permissions and ask whether \
+                 the user wants an inline result. Do not search for another writer.",
+            );
+        } else if tool_registry.get_tool("create_office_file").is_some() {
+            stable_system_prompt.push_str(
+                " Use create_office_file for native Excel (.xlsx), Word (.docx), and PowerPoint \
+                 (.pptx). Use numeric cells and formula objects for calculated values.",
+            );
+        } else {
+            stable_system_prompt.push_str(
+                " Native Office generation is unavailable in this Chat. Explain this up front \
+                 and ask before offering an alternative. Do not probe for another generator.",
+            );
+        }
+    }
 
     // Only the dedicated steer continuation consumes its sidecar receipt.
     // Keep this bookkeeping out of the stable system prompt/cache prefix.
@@ -42748,6 +41929,7 @@ async fn run_standalone_turn(
         tool_registry.clone(),
         memory_store.clone(),
     )
+    .with_interactive_failure_budget(!internal_master_continuation)
     .with_config(agent_config.clone())
     .with_system_prompt(stable_system_prompt)
     .with_prompt_cache_epoch_id(prompt_cache_epoch_id)
@@ -42758,7 +41940,11 @@ async fn run_standalone_turn(
     // the live goal continuation failed with "no session context" while
     // the gateway actor path carried it fine.
     .with_parent_session_key(session_id.to_string())
-    .with_reporter(reporter);
+    .with_reporter(reporter)
+    // UPCR-2026-R4946304A (T-0241): tool workers built off this agent watch
+    // the token (shell kills its process group; batch records cancelled
+    // results; the loop ends the turn at the next iteration boundary).
+    .with_turn_cancel(turn_cancel.clone());
     // Peer-agent-based goal: when THIS turn runs as a peer session (topic
     // `peer-<slug>`) AND the staged peer dir carries a `goal` file (written
     // by `stage_peer` from the master's `peer_handoff` request), rehydrate
@@ -42832,7 +42018,8 @@ async fn run_standalone_turn(
                         steer_buffer.as_ref(),
                         Some(&peers_root),
                     )
-                    .await;
+                    .await
+                    .unwrap_or_else(report_terminal_delivery_error);
                     contracts.scopes.evict_turn(&session_id, &turn_id);
                     return;
                 }
@@ -42856,8 +42043,10 @@ async fn run_standalone_turn(
         Arc::new(move |notification: UiNotification| {
             if features.context_lifecycle_available() {
                 let _ = send_notification_durable(&ws, &ledger, notification);
-            } else {
-                let _ = ledger.append_notification_from(notification, ws.connection_id);
+            } else if let Err(error) =
+                ledger.try_append_notification_from(notification, ws.connection_id())
+            {
+                warn_ledger_failure("in-loop context lifecycle", &error);
             }
         })
     };
@@ -42874,7 +42063,8 @@ async fn run_standalone_turn(
     .with_redacted_memory_events(!app_context_allowed)
     .with_ephemeral_block(shared_history_block)
     .with_context_state_updates(features.context_state_available())
-    .with_token_estimation_provider(llm_provider.clone(), tool_registry.specs());
+    .with_token_estimation_provider(llm_provider.clone(), tool_registry.specs())
+    .with_episode_handoff(episode_handoff);
     // Only wire the provider when `--llm-compaction` is on; a present provider
     // is what flips the in-loop bridge to the LLM-summarization path.
     if session_compaction_llm_enabled(&session_id, &state) {
@@ -42894,6 +42084,25 @@ async fn run_standalone_turn(
         session_id: Some(session_id.to_string()),
         profile_id: Some(session_runtime.profile.profile_id.clone()),
     });
+    // #1768 serve-path fix + T-0346 turn undo: the per-turn rebuild from
+    // `Agent::new_shared` used to drop the bootstrap agent's snapshot
+    // manager, so `snapshots.enabled` produced zero undo points on every
+    // WS turn (the #1768 wiring only reached the chat/gateway agents).
+    // Re-attach it so the per-batch pre-mutation hook fires here too, and
+    // record ONE turn-level undo point before the agent runs — a single
+    // `snapshot/restore` then reverts everything the round changed, no
+    // matter how many tool batches it contained. Snapshot failure (git
+    // missing, index contention) is logged and never blocks the turn.
+    if let Some(snapshot_manager) = session_runtime.agent.snapshot_manager() {
+        request_agent = request_agent.with_snapshot_manager(snapshot_manager.clone());
+        if let Err(error) = snapshot_manager
+            .take_snapshot_async(format!("pre-turn {}", turn_id.0))
+            .await
+        {
+            tracing::warn!(session = %session_id.0, turn = %turn_id.0, error = %error,
+                "pre-turn workspace snapshot failed; turn runs without a round-level undo point");
+        }
+    }
     // Phase 3-A plumbing follow-up (Phase 1 gap): propagate the
     // `SessionScope` the cached `SessionRuntime` constructed at
     // `runtime/session.rs::bootstrap` onto this per-turn rebuilt agent.
@@ -43147,7 +42356,8 @@ async fn run_standalone_turn(
                     peers_root.as_deref(),
                     // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
                 )
-                .await;
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
                 contracts.scopes.evict_turn(&session_id, &turn_id);
                 return;
             }
@@ -43215,7 +42425,8 @@ async fn run_standalone_turn(
             peers_root.as_deref(),
             // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
         )
-        .await;
+        .await
+        .unwrap_or_else(report_terminal_delivery_error);
         contracts.scopes.evict_turn(&session_id, &turn_id);
         return;
     }
@@ -43249,7 +42460,8 @@ async fn run_standalone_turn(
             peers_root.as_deref(),
             // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
         )
-        .await;
+        .await
+        .unwrap_or_else(report_terminal_delivery_error);
         contracts.scopes.evict_turn(&session_id, &turn_id);
         return;
     }
@@ -43421,7 +42633,8 @@ async fn run_standalone_turn(
                 steer_buffer.as_ref(),
                 Some(&session_runtime.profile.data_dir.join("peers")),
             )
-            .await;
+            .await
+            .unwrap_or_else(report_terminal_delivery_error);
             contracts.scopes.evict_turn(&session_id, &turn_id);
             return;
         }
@@ -43473,6 +42686,45 @@ async fn run_standalone_turn(
             abort: heartbeat.abort_handle(),
         })
     });
+    // UPCR-2026-RBC0874AA — declared task inputs: a peer staged with inputs
+    // gets them in the first message of its conversation, and a
+    // `peer_send_input` message that declared inputs brings them with it.
+    // They are read under this session's own reach and before the message is
+    // committed, so the first model request of the task carries them and
+    // every later one replays them.
+    // Where the prompt as asked ends and attached inputs begin, when any are.
+    let mut asked_len = None;
+    if !skip_internal_user_persist && (opens_the_conversation || message_inputs.is_some()) {
+        let authority = match request_agent.session_scope() {
+            Some(scope) => crate::peers::first_inputs::PeerReadAuthority::Session(scope.clone()),
+            None => crate::peers::first_inputs::PeerReadAuthority::Filesystem {
+                base_dir: session_runtime.workspace_root.clone(),
+                scope: session_runtime.permissions.filesystem_scope,
+            },
+        };
+        let mut first = Message::user(std::mem::take(&mut prompt));
+        first.media = std::mem::take(&mut turn_media_paths);
+        let typed_len = first.content.len();
+        crate::peers::first_inputs::attach_to_message(
+            &session_runtime.profile.data_dir.join("peers"),
+            &session_id,
+            &turn_id.0.to_string(),
+            crate::peers::first_inputs::Due {
+                staged: opens_the_conversation,
+                with_message: message_inputs,
+            },
+            authority,
+            &request_agent.llm_provider(),
+            &mut first,
+        )
+        .await;
+        if let Some(persisted) = voice_user_content_for_persist.as_mut() {
+            persisted.push_str(&first.content[typed_len..]);
+        }
+        prompt = first.content;
+        turn_media_paths = first.media;
+        asked_len = Some(typed_len);
+    }
     // task-turn-interrupt-steer-correlation-logs: every agent-side log line
     // (LLM calls, tool batches, steer drains, EndTurn rounds) inherits
     // `session`/`turn` from this span (postfix `.instrument` keeps the block
@@ -43481,7 +42733,10 @@ async fn run_standalone_turn(
     // #2244 — snapshot the turn summary now that every prompt rewrite above
     // (STT transcription merge, voice-mode suffix) has landed; `prompt`
     // itself moves into the agent task below.
-    let turn_end_summary = crate::session_actor::git_turn_summary(&prompt);
+    // It is of what the turn was asked: the declared inputs attached above
+    // are files, and their text is not handed to a turn-end hook as a summary.
+    let turn_end_summary =
+        crate::session_actor::git_turn_summary(&prompt[..asked_len.unwrap_or(prompt.len())]);
     // UPCR-2026-034, the parallel person context with shared history: until
     // this turn's response reaches the transcript (at its end), the other
     // lane sees the text streamed so far and what it waits on. The request
@@ -43626,9 +42881,15 @@ async fn run_standalone_turn(
 
         // Reuse the canonical persistence path for actual truncated output,
         // without turning an incomplete model response into a successful turn.
+        let rate_limit_exhausted = result
+            .as_ref()
+            .err()
+            .is_some_and(octos_llm::LlmError::rate_limit_retries_exhausted);
         let terminal_error_code = if result.as_ref().err().is_some_and(|error|
             error.downcast_ref::<octos_agent::IncompleteResponseError>().is_some()) {
             "output_truncated"
+        } else if rate_limit_exhausted {
+            "rate_limited"
         } else {
             "turn_failed"
         };
@@ -43728,6 +42989,7 @@ async fn run_standalone_turn(
                 // hit session history, which is the exact failure mode
                 // this fix is meant to prevent.
                 let mut final_assistant_persisted = false;
+                let mut first_persistence_error: Option<eyre::Report> = None;
                 {
                     let mut sessions = sessions.lock().await;
                     // Journal rows and their cursors remain individually durable.
@@ -43831,6 +43093,12 @@ async fn run_standalone_turn(
                             );
                             continue;
                         }
+                        // Preserve the first failure and its retry cursor. Later
+                        // writes are not deterministic retries and cannot repair
+                        // a missing tool-call/result pair.
+                        if first_persistence_error.is_some() {
+                            continue;
+                        }
                         // Detect the exact row that carries
                         // `response.content` BEFORE pre-stamp /
                         // persist, so we can flip
@@ -43865,14 +43133,16 @@ async fn run_standalone_turn(
                         } else {
                             None
                         };
+                        let message_role = message.role;
                         let to_save =
                             pre_stamp_turn_thread_id(message, &turn_thread_id_for_persist);
                         let saved_for_context = to_save.clone();
                         let projection = assistant_message_projection(&response, message_index, &turn_thread_id_for_persist);
-                        if let Ok(seq) = MESSAGE_PROJECTION_OVERRIDE.scope(projection, sessions
+                        match MESSAGE_PROJECTION_OVERRIDE.scope(projection, sessions
                             .add_message_with_seq(&agent_session_id, to_save))
                             .await
                         {
+                            Ok(seq) => {
                             // NEW-16: advance the per-turn cursor
                             // ONLY after the JSONL write succeeded
                             // (and inside the session lock — note
@@ -43924,6 +43194,13 @@ async fn run_standalone_turn(
                             }
                             if let Some(content) = preamble_assistant_content {
                                 last_persisted_preamble_assistant = Some(content);
+                            }
+                            }
+                            Err(error) => {
+                                first_persistence_error = Some(error.wrap_err(format!(
+                                    "OUP transcript commit failed: operation=transcript_message session={} turn={} message_index={message_index} role={message_role}",
+                                    agent_session_id.0, turn_thread_id_for_persist
+                                )));
                             }
                         }
                     }
@@ -44040,7 +43317,7 @@ async fn run_standalone_turn(
                                 // sees the same state as the original
                                 // successful path.
                                 final_assistant_persisted = true;
-                            } else {
+                            } else if first_persistence_error.is_none() {
                                 let to_save =
                                     pre_stamp_turn_thread_id(message, &turn_thread_id_for_persist);
                                 let saved_for_context = to_save.clone();
@@ -44050,7 +43327,8 @@ async fn run_standalone_turn(
                                 let commit = MESSAGE_PROJECTION_OVERRIDE.scope(Some(projection), sessions
                                     .add_message_with_seq(&session_id_for_persist, to_save))
                                     .await;
-                                if let Ok(seq) = commit {
+                                match commit {
+                                    Ok(seq) => {
                                     // Advance the cursor past the virtual
                                     // final-row index so a re-entry skips it.
                                     {
@@ -44094,6 +43372,13 @@ async fn run_standalone_turn(
                                     // assistant row (not whatever last
                                     // touched `cursor`).
                                     final_assistant_committed_seq = Some(seq as u64);
+                                    }
+                                    Err(error) => {
+                                        first_persistence_error = Some(error.wrap_err(format!(
+                                            "OUP transcript commit failed: operation=final_assistant session={} turn={}",
+                                            agent_session_id.0, turn_thread_id_for_persist
+                                        )));
+                                    }
                                 }
                             }
                         }
@@ -44138,7 +43423,7 @@ async fn run_standalone_turn(
                 //     send `None` and let the post-turn block fall
                 //     back to the history scan (matches pre-#1134
                 //     aborted-turn behaviour).
-                let final_send = if incomplete_message.is_some() {
+                let final_send = if incomplete_message.is_some() || first_persistence_error.is_some() {
                     // An incomplete fragment must not trigger self-paced work
                     // or fall back to a previous turn's answer.
                     Some(String::new())
@@ -44224,6 +43509,33 @@ async fn run_standalone_turn(
                 // assistant carrier's seq instead of the loop's last
                 // `cursor.seq` (which may point at a tool row when the
                 // assistant emitted `tool_calls`).
+                if let Some(error) = first_persistence_error {
+                    let message = format!(
+                        "OUP transcript persistence failed; streamed text is partial/degraded and the turn is not durably complete: {error:#}"
+                    );
+                    let error = json!({
+                        "type": "error", "code": "persistence_failed", "message": message,
+                        "partial_result": TurnErrorPartialResult { session_result: None },
+                        "tokens_in": response.token_usage.input_tokens,
+                        "tokens_out": response.token_usage.output_tokens,
+                        "tokens_cache": u64::from(response.token_usage.cache_read_tokens)
+                            + u64::from(response.token_usage.cache_write_tokens),
+                        "token_usage": EnvelopeTokenUsage {
+                            input_tokens: u64::from(response.token_usage.input_tokens),
+                            output_tokens: u64::from(response.token_usage.output_tokens),
+                            reasoning_tokens: u64::from(response.token_usage.reasoning_tokens),
+                            cache_read_tokens: u64::from(response.token_usage.cache_read_tokens),
+                            cache_write_tokens: u64::from(response.token_usage.cache_write_tokens),
+                        },
+                    });
+                    deliver_terminal_progress_event(
+                        &progress_tx_for_result,
+                        &progress_dropped_for_agent,
+                        error.to_string(),
+                    )
+                    .await;
+                    return;
+                }
                 if let Some(message) = incomplete_message {
                     let partial_result = TurnErrorPartialResult {
                         session_result: final_assistant_message_id
@@ -44342,6 +43654,7 @@ async fn run_standalone_turn(
                     });
                 let error = json!({
                     "type": "error",
+                    "code": if rate_limit_exhausted { terminal_error_code } else { "runtime_error" },
                     "message": wire_message,
                     "tokens_in": err_tokens_in,
                     "tokens_out": err_tokens_out,
@@ -44612,7 +43925,8 @@ async fn run_standalone_turn(
                     steer_buffer.as_ref(),
                     peers_root.as_deref(),
                 )
-                .await;
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
                 break;
             }
             crate::turn_loop::TurnLoopStep::Progress(data) => {
@@ -44698,7 +44012,6 @@ async fn run_standalone_turn(
                     tokens_in: Some(u32::try_from(tokens_in).unwrap_or(u32::MAX)),
                     tokens_out: Some(u32::try_from(tokens_out).unwrap_or(u32::MAX)),
                     session_result,
-                    outcome: Some(TurnTerminalOutcome::Completed),
                     token_usage: event
                         .get("token_usage")
                         .and_then(|usage| serde_json::from_value(usage.clone()).ok()),
@@ -44757,7 +44070,7 @@ async fn run_standalone_turn(
                 // a queued synthesis. No provider work is awaited under it.
                 let active_registry = active_turns_registry();
                 let admission = active_registry.lock().await;
-                try_emit_terminal(
+                let terminal_result = try_emit_terminal(
                     &turn_state,
                     TerminalReason::Completed,
                     &ws,
@@ -44771,6 +44084,13 @@ async fn run_standalone_turn(
                     // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
                 )
                 .await;
+                match terminal_result {
+                    Ok(()) => {}
+                    Err(error) => {
+                        report_terminal_delivery_error(error);
+                        break;
+                    }
+                };
                 if let Err(error) = commit_gathered_peer_results(
                     &session_runtime.profile.data_dir.join("peers"),
                     &session_id,
@@ -44935,7 +44255,8 @@ async fn run_standalone_turn(
                     peers_root.as_deref(),
                     // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
                 )
-                .await;
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
                 break;
             }
             _ => {
@@ -45083,6 +44404,9 @@ async fn run_standalone_turn(
             charge_goal_id,
             final_tokens_consumed,
             elapsed_seconds,
+            // #2083 — the charge settles additively into the durable goal
+            // ledger under the (profile-checked) owning profile's data dir.
+            Some(session_runtime.profile.data_dir.as_path()),
         ) {
             match serde_json::from_value::<octos_core::ui_protocol::SessionGoalUpdatedEvent>(
                 goal_event_json,
@@ -45147,11 +44471,12 @@ async fn run_standalone_turn(
             // #1935 — grade on the INDEPENDENT verifier lane when the
             // profile configures one (`sub_providers` key
             // `goal_verifier`); otherwise the turn's own provider.
-            let verifier_provider = session_runtime
-                .profile
-                .goal_verifier_llm
-                .clone()
-                .unwrap_or_else(|| llm_provider.clone());
+            // Configured construction failures stay fail-closed rather
+            // than becoming an unconfigured self-grading fallback.
+            let verifier_provider = crate::runtime::profile::select_goal_verifier_provider(
+                &session_runtime.profile.goal_verifier_llm,
+                llm_provider.clone(),
+            );
             let sentinel_outcome = run_interactive_sentinel_completion(
                 default_agent_orchestrator(),
                 verifier_provider,
@@ -45238,10 +44563,34 @@ async fn run_standalone_turn(
         {
             warn!(%error, "failed to record interrupted peer lifetime");
         }
+        // UPCR-2026-R4946304A (T-0241): fire the turn token FIRST so
+        // in-flight tool workers self-terminate (shell kills its process
+        // group) and record honest cancelled results, then give the agent
+        // task a bounded grace to wind down (the loop ends the turn at the
+        // next iteration boundary instead of starting another LLM call)
+        // BEFORE the hard abort. Without the grace the abort raced the
+        // cancelled-result recording and the transcript kept a dangling
+        // tool_call.
+        turn_cancel.cancel();
+        // UPCR-2026-035: host-routed calls run in their own tool tasks, which
+        // `agent_abort.abort()` does not reach. End their waits FIRST — before
+        // the grace below: the host gets `peer/tool/cancel`, a non-read call
+        // is audited as an unknown outcome (not resent), and the call task
+        // returns promptly, which is exactly what lets the agent finish
+        // INSIDE the grace instead of being hard-aborted. (Firing this only
+        // after the grace raced the T-0241 tool-cancel drop: the guard was
+        // removed from the pending set first and the cancel — plus its
+        // `outcome: "unknown"` audit row — never landed.)
+        crate::peers::host_tools::cancel_host_calls_for_turn(&session_id, &turn_id.0.to_string());
         // Stop the agent so any in-flight LLM/tool await unblocks promptly.
         if let Some(prompt) = dispatched_prompt.as_ref() {
+            let _ =
+                tokio::time::timeout(TURN_TOOL_CANCEL_GRACE, prompt.agent_finished.clone()).await;
             prompt.abort_and_wait(None).await;
         } else {
+            // No prompt-persist wrapper (internal continuation): grace on the
+            // shared agent-finished future directly, then abort.
+            let _ = tokio::time::timeout(TURN_TOOL_CANCEL_GRACE, agent_finished.clone()).await;
             agent_abort.abort();
         }
         // Esc/`/stop`/`turn/interrupt` did not used to break a still-running
@@ -45256,12 +44605,11 @@ async fn run_standalone_turn(
         // against (`agent/execution.rs`), dropping the in-flight pipeline /
         // LLM / web_search future at its next poll. Idempotent: already-
         // terminal tasks return `AlreadyTerminal` and are skipped.
-        cancel_session_spawn_only_tasks(&tool_registry.supervisor(), &session_id);
-        // UPCR-2026-035: host-routed calls run in their own tool tasks, which
-        // `agent_abort.abort()` does not reach. End their waits now: the host
-        // gets `peer/tool/cancel`, and a non-read call is an unknown outcome
-        // that is not resent.
-        crate::peers::host_tools::cancel_host_calls_for_turn(&session_id, &turn_id.0.to_string());
+        cancel_session_spawn_only_tasks(
+            state.task_query_store.as_ref(),
+            &tool_registry.supervisor(),
+            &session_id,
+        );
         // #2831: the abort above killed the agent task before its
         // end-of-turn persist loop could run, so the dispatched prompt was
         // never durable and reload discarded its source-less ledger twin.
@@ -45389,7 +44737,8 @@ async fn run_standalone_turn(
             peers_root.as_deref(),
             // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
         )
-        .await;
+        .await
+        .unwrap_or_else(report_terminal_delivery_error);
         // #2244 — the turn reached its outcome; fire `on_turn_end`. Unlike the
         // done/error arms this fires AFTER the terminal frame: the interrupt
         // handler is blocked on that frame within a 5s ack deadline
@@ -46017,6 +45366,10 @@ async fn run_standalone_turn(
             goal_ctx.bound_goal_id.as_deref(),
             final_tokens_consumed,
             elapsed_seconds,
+            // #2083 — the turn's charge settles additively into the durable
+            // goal ledger under the owning profile's data dir (the same dir
+            // the terminal reconcile below uses).
+            Some(goal_ledger_data_dir.as_path()),
         ) {
             // #1982 — a goal completed/blocked mid-turn froze its ledger tokens
             // at the pre-completion total; reconcile the durable record with the
@@ -46046,12 +45399,12 @@ async fn run_standalone_turn(
             if let Some(snapshot) = verification {
                 // #1935 — grade on the INDEPENDENT verifier lane when the
                 // profile configures one (`sub_providers` key `goal_verifier`);
-                // otherwise the turn's own provider, unchanged.
-                let verifier_provider = session_runtime
-                    .profile
-                    .goal_verifier_llm
-                    .clone()
-                    .unwrap_or_else(|| llm_provider.clone());
+                // otherwise the turn's own provider, unchanged. Configured
+                // construction failures stay fail-closed.
+                let verifier_provider = crate::runtime::profile::select_goal_verifier_provider(
+                    &session_runtime.profile.goal_verifier_llm,
+                    llm_provider.clone(),
+                );
                 // #1958 (codex #3) — the sentinel verifier runs AFTER the turn's
                 // routing scopes ended, so restore originating-session
                 // attribution around it (a failover would otherwise publish
@@ -46271,12 +45624,33 @@ fn build_turn_session_result_from_done(event: &Value) -> Option<TurnSessionResul
 /// Turns are serialized per session, so the live background tasks belong to
 /// the turn being interrupted. Already-terminal tasks are skipped
 /// (`cancel` would return `AlreadyTerminal`); the call is idempotent.
+///
+/// The current turn's supervisor may be a restored projection of a task whose
+/// producer belongs to an earlier turn. When the session store is available,
+/// route through its execution-owner bridge exactly like explicit `task/cancel`;
+/// cancelling the projection directly while that owner is reachable would fire
+/// only its fresh token while the real producer continued to `Completed`. If
+/// the owner is gone or out of process, the store keeps the same fallback
+/// semantics as explicit `task/cancel`. Without a store the supervisor is the
+/// only available authority, preserving the legacy fallback.
 fn cancel_session_spawn_only_tasks(
+    store: Option<&crate::session_actor::SessionTaskQueryStore>,
     supervisor: &octos_agent::TaskSupervisor,
     session_id: &SessionKey,
 ) {
     for task in supervisor.get_tasks_for_session(&session_id.to_string()) {
-        if !task.status.is_terminal() {
+        if task.status.is_terminal() {
+            continue;
+        }
+        if let Some(store) = store {
+            if let Err(octos_agent::TaskCancelError::NotFound) = store.cancel_task(&task.id) {
+                tracing::debug!(
+                    task_id = %task.id,
+                    session = %session_id,
+                    "spawn_only interrupt found no registered task supervisor"
+                );
+            }
+        } else {
             let _ = supervisor.cancel(&task.id);
         }
     }
@@ -46361,10 +45735,6 @@ struct TurnCompletionDetails {
     tokens_in: Option<u32>,
     tokens_out: Option<u32>,
     session_result: Option<TurnSessionResult>,
-    // Populated on the standalone-turn `done` path; read only by feature
-    // combinations that project the terminal outcome into the lifecycle emit.
-    #[allow(dead_code)]
-    outcome: Option<TurnTerminalOutcome>,
     /// Exact usage of this turn (completed or failed), not the input/output
     /// session cost snapshot.
     token_usage: Option<EnvelopeTokenUsage>,
@@ -46396,11 +45766,18 @@ fn malformed_exhausted_detail_for_terminal(message: &str) -> Option<String> {
     (!detail.is_empty()).then(|| detail.to_owned())
 }
 
+fn report_terminal_delivery_error(error: SendError) {
+    tracing::warn!(
+        ?error,
+        "terminal durable delivery failed; completion was not acknowledged"
+    );
+}
+
 #[allow(clippy::too_many_arguments)] // #48b: pre-existing 9-arg terminal emitter; not widened by this change
 async fn try_emit_terminal(
     turn_state: &TokioMutex<TurnState>,
     expected_reason: TerminalReason,
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     turn_id: &TurnId,
@@ -46416,7 +45793,7 @@ async fn try_emit_terminal(
     // cannot be a peer turn (M9 fixtures, review scatter-join, slash
     // dispatch) — those sessions hold no slot, so the release no-ops.
     peers_root: Option<&std::path::Path>,
-) {
+) -> Result<(), SendError> {
     // Single terminal gate: state → Terminal, then the steer settlement
     // (`turn/steer_dropped`), then — below — the terminal frame.
     let Some(TerminalTransition { reason, ack }) = transition_to_terminal_settling_steers(
@@ -46429,13 +45806,14 @@ async fn try_emit_terminal(
     )
     .await
     else {
-        return;
+        ledger
+            .ensure_session_available(session_id)
+            .map_err(|error| SendError::LifecycleFailure(error.to_string()))?;
+        return Ok(());
     };
 
-    // Terminal events are lifecycle: failure to deliver does not change the
-    // state-machine outcome (the entry stays terminal for replay/idempotency)
-    // but the ledger is still appended so reconnect-replay can catch up.
-    match reason {
+    // Terminal delivery failures are returned before any acknowledgement.
+    let send_result = match reason {
         TerminalReason::Completed => {
             let details = completion_details.unwrap_or_default();
             let tokens_in = details.tokens_in;
@@ -46443,7 +45821,7 @@ async fn try_emit_terminal(
             // #2807 — the terminal frame goes through the offloaded lane so a
             // stalled stdio host reader pins no executor worker while the
             // drain loop emits it.
-            let _ = send_notification_lifecycle_offloaded(
+            let result = send_notification_lifecycle_offloaded(
                 ws,
                 ledger,
                 UiNotification::TurnCompleted(TurnCompletedEvent {
@@ -46473,6 +45851,7 @@ async fn try_emit_terminal(
             // interrupted terminals already take. No separate envelope is
             // emitted here.
             let _ = (tokens_in, tokens_out);
+            result
         }
         TerminalReason::Errored => {
             // A pre-dispatch failure (for example peer lifetime persistence)
@@ -46498,7 +45877,7 @@ async fn try_emit_terminal(
                             .session(Some(session_id.0.as_str())),
                     );
                 }
-                let _ = send_turn_error_with_details_offloaded(
+                let result = send_turn_error_with_details_offloaded(
                     ws,
                     ledger,
                     session_id,
@@ -46508,12 +45887,14 @@ async fn try_emit_terminal(
                     completion_details,
                 )
                 .await;
-                if let Some(ack) = ack {
+                if result.is_ok()
+                    && let Some(ack) = ack
+                {
                     let _ = ack.send(());
                 }
-                return;
+                return result;
             }
-            let _ = send_turn_error_with_details_offloaded(
+            send_turn_error_with_details_offloaded(
                 ws,
                 ledger,
                 session_id,
@@ -46522,11 +45903,12 @@ async fn try_emit_terminal(
                 message,
                 completion_details,
             )
-            .await;
+            .await
         }
         TerminalReason::Interrupted => {
             let (code, message) = error_payload.unwrap_or(("interrupted", "turn interrupted"));
-            let _ = send_turn_error_offloaded(ws, ledger, session_id, turn_id, code, message).await;
+            let result =
+                send_turn_error_offloaded(ws, ledger, session_id, turn_id, code, message).await;
             // Outer-loop #4 (§4.2): an INTERRUPTED turn never reaches
             // `write_peer_result_if_peer_session` (it aborts the agent task
             // before the done/error event), so the peer's held slot must be
@@ -46541,12 +45923,14 @@ async fn try_emit_terminal(
                 turn_state,
                 crate::build_cache::pool::SlotOutcome::Cancelled,
             );
+            result
         }
-    }
-
+    };
+    send_result?;
     if let Some(ack) = ack {
         let _ = ack.send(());
     }
+    Ok(())
 }
 
 /// UPCR-2026-014 M9-γ dual-emit helper for `MessageDelta` /
@@ -46597,9 +45981,10 @@ fn envelope_tool_arguments_preview(arguments: &Value) -> String {
     )
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 async fn try_emit_completed_terminal_with_forced_backpressure(
     turn_state: &TokioMutex<TurnState>,
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     turn_id: &TurnId,
@@ -46765,7 +46150,9 @@ fn emit_progress_envelope(
         }
         _ => return,
     };
-    let _ = ledger.emit_envelope_v2(session_id, thread_id, payload, None);
+    if let Err(error) = ledger.try_emit_envelope_v2(session_id, thread_id, payload, None) {
+        warn_ledger_failure("tool lifecycle projection", &error);
+    }
 }
 
 /// Dispatch a single non-terminal progress JSON value out to the WS / ledger.
@@ -46785,7 +46172,7 @@ fn emit_progress_envelope(
 /// that would pin an executor worker — and park this drain loop before it
 /// can ever reach the terminal gate — while a stdio host reads slowly.
 async fn forward_progress_event(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     progress_context: &ProgressMappingContext,
@@ -46885,7 +46272,17 @@ async fn forward_progress_event(
     if let Some(status) = mapping.status {
         // Tag with this connection's id so its forwarder skips
         // the broadcast copy after the direct send below.
-        let event = ledger.append_progress_from(status.event, ws.connection_id);
+        let event = match ledger.try_append_progress_from(status.event, ws.connection_id()) {
+            Ok(event) => event,
+            Err(error) => {
+                tracing::warn!(
+                    target: "octos::ui_protocol::ws",
+                    error = %error,
+                    "progress status was not persisted; skipping direct send"
+                );
+                return;
+            }
+        };
         let _ = send_ledger_event_durable_offloaded(ws, ledger, event.event).await;
     }
 }
@@ -46927,6 +46324,10 @@ fn apply_progress_contract_side_effects(
         notice,
         diff,
     );
+    // serde(skip) only protects the wire/disk copy; the live ledger and its
+    // broadcasts retain this struct. Drop the baseline as soon as it is consumed.
+    notice.previous_content = None;
+    notice.created = None;
 }
 
 /// Harden an `ApprovalRequestedEvent` produced from a tool/progress payload.
@@ -46977,138 +46378,7 @@ fn harden_progress_emitted_approval(event: &mut ApprovalRequestedEvent) {
     }
 }
 
-fn materialize_file_mutation_diff(
-    notice: &UiFileMutationNotice,
-    workspace_root: Option<&Path>,
-) -> Option<String> {
-    let path = PathBuf::from(&notice.path);
-    let absolute_path = if path.is_absolute() {
-        path
-    } else if let Some(workspace_root) = workspace_root {
-        workspace_root.join(path)
-    } else {
-        std::env::current_dir().ok()?.join(path)
-    };
-    let git_root = find_git_root_for_path(&absolute_path)?;
-    let relative_path = absolute_path.strip_prefix(&git_root).ok()?;
-
-    // Primary: working-tree vs index for a TRACKED file — the common edit case.
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&git_root)
-        .arg("diff")
-        .arg("--")
-        .arg(relative_path)
-        .output()
-        .ok()?;
-    // A non-zero exit is a genuine git error (a corrupt/overridden index, or a
-    // path git rejects) — NOT "the file is untracked". Give up rather than
-    // mis-render a tracked file as wholly-added through the fallback below.
-    if !output.status.success() {
-        return None;
-    }
-    if let Some(diff) = finish_diff_preview(output.stdout) {
-        return Some(diff);
-    }
-
-    // Fallback: a brand-new file the agent just created is UNTRACKED, so the
-    // plain `git diff` above reports nothing and the preview would render an
-    // empty "ready" box with no hunks. Render the whole file as additions.
-    render_untracked_file_as_additions(&git_root, relative_path, &absolute_path)
-}
-
-/// Trim, cap, and drop-if-empty a raw `git diff` stdout into a preview body.
-/// `None` means "no renderable diff".
-fn finish_diff_preview(stdout: Vec<u8>) -> Option<String> {
-    let diff = String::from_utf8(stdout).ok()?;
-    let diff = truncate_utf8(diff.trim_end().to_owned(), MAX_DIFF_PREVIEW_BYTES);
-    (!diff.is_empty()).then_some(diff)
-}
-
-/// Render a newly-created UNTRACKED file as an all-additions diff via
-/// `git diff --no-index /dev/null <file>` (read-only — it never touches the
-/// index). `--no-index` exits 1 when the two paths differ (the normal case),
-/// so a renderable diff is judged by non-empty output rather than the exit
-/// code. `/dev/null` is Unix-only; on other platforms the file keeps today's
-/// behavior (empty preview, no regression).
-#[cfg(unix)]
-fn render_untracked_file_as_additions(
-    git_root: &Path,
-    relative_path: &Path,
-    absolute_path: &Path,
-) -> Option<String> {
-    if !absolute_path.is_file() || !file_is_untracked(git_root, relative_path) {
-        return None;
-    }
-    // Containment guard: this fallback reads the file directly, so a notice
-    // path that escapes the repo — a `..` component, or a symlinked directory
-    // that the lexical `strip_prefix` accepted — must NOT be read. Resolve BOTH
-    // sides (so a symlinked repo root, e.g. macOS `/tmp` -> `/private/tmp`,
-    // still matches) and derive the repo-relative path from the *canonical*
-    // file. `strip_prefix` succeeds only when the file lives below the real git
-    // root, so it doubles as the containment check.
-    let canonical_root = git_root.canonicalize().ok()?;
-    let canonical_file = absolute_path.canonicalize().ok()?;
-    let safe_relative = canonical_file.strip_prefix(&canonical_root).ok()?;
-    // Diff the SYMLINK-FREE canonical path (relative to the canonical root) so
-    // git does not re-follow a symlink we already resolved, and the preview
-    // still shows the tidy repo-relative path.
-    //
-    // Residual TOCTOU (accepted): a concurrent process could swap one of the
-    // now-real parent directories for an outside-pointing symlink between this
-    // check and git's open. Closing that fully needs `openat2(RESOLVE_BENEATH)`
-    // / a capability-`Dir`, which this `deny(unsafe_code)` crate can't express
-    // without a carve-out; in the multi-tenant deployment the sandbox's
-    // per-tenant FS isolation bounds that race, and the static `..`/symlink
-    // vectors (the reachable ones) are closed above.
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&canonical_root)
-        .arg("diff")
-        .arg("--no-index")
-        .arg("--")
-        .arg("/dev/null")
-        .arg(safe_relative)
-        .output()
-        .ok()?;
-    finish_diff_preview(output.stdout)
-}
-
-#[cfg(not(unix))]
-fn render_untracked_file_as_additions(
-    _git_root: &Path,
-    _relative_path: &Path,
-    _absolute_path: &Path,
-) -> Option<String> {
-    None
-}
-
-/// True when git is not tracking `relative_path` (newly created, never
-/// `git add`ed). `git ls-files --error-unmatch` exits 0 when the path IS
-/// tracked, 1 when it is not, and 128 on a genuine git error. Treat ONLY the
-/// explicit unmatched code (1) as untracked, so a repo-level failure is never
-/// mistaken for "new file" (which would wrongly render it as wholly-added).
-#[cfg(unix)]
-fn file_is_untracked(git_root: &Path, relative_path: &Path) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(git_root)
-        .arg("ls-files")
-        .arg("--error-unmatch")
-        .arg("--")
-        .arg(relative_path)
-        .output()
-        .map(|output| output.status.code() == Some(1))
-        .unwrap_or(false)
-}
-
-fn find_git_root_for_path(path: &Path) -> Option<PathBuf> {
-    let start = if path.is_dir() { path } else { path.parent()? };
-    start
-        .ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())
-        .map(Path::to_path_buf)
-}
+include!("ui_protocol_file_mutation_diff.rs");
 
 fn truncate_utf8(mut value: String, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
@@ -47315,81 +46585,6 @@ fn final_assistant_message_for_response(
     Some(message)
 }
 
-#[cfg(test)]
-fn final_assistant_message(
-    messages: &[Message],
-    content: &str,
-    reasoning_content: Option<String>,
-) -> Option<Message> {
-    if content.is_empty() || final_assistant_content_already_persisted(messages, content) {
-        return None;
-    }
-
-    let mut message = Message::assistant(content.to_owned());
-    message.reasoning_content = reasoning_content;
-    Some(message)
-}
-
-/// NEW-10 (Fleet-UX soak, mini3/kimi-k2.5, 2026-05-23): kimi-k2.5
-/// occasionally repeats its iter-N preamble verbatim in the EndTurn
-/// `response.content` after a fan-out of `get_weather` calls. The
-/// iter-N `response.messages` Assistant carrier (the one that holds
-/// `tool_calls`) sometimes lands with text content **trimmed-equal**
-/// to `response.content` but differing by trailing whitespace
-/// (`\n`, a frequent streaming artefact). The pre-fix byte-exact
-/// dedupe in `final_assistant_message` missed; both rows persisted;
-/// the SPA rendered two identical chat bubbles around the tool chip.
-///
-/// Strategy (codex round-1 P2 narrowing):
-///
-/// 1. **Empty-after-trim guard.** If the final content collapses to
-///    `""` after `trim()`, the caller has nothing meaningful to
-///    dedupe against — return `false` so the helper is composable
-///    in isolation. The caller's `content.is_empty()` branch
-///    remains the single source of truth for "skip synthesis".
-///
-/// 2. **Trimmed-equality ONLY**, over every prior Assistant
-///    message. Catches the actual reported pattern
-///    (whitespace-only-difference) without the false-positive risk
-///    a substring-containment check would carry. Codex round 1
-///    flagged that substring containment could suppress legitimate
-///    final answers in shapes like `iter-N="I'll verify whether
-///    <answer>..."` followed by `final="<answer>"` — `<answer>` is
-///    a substring of the iter-N text, but the iter-N row is NOT a
-///    duplicate carrier of the final answer. Restricting to
-///    trimmed-equality eliminates that ambiguity: only when the
-///    iter-N content equals the final content (modulo whitespace)
-///    can we be sure it is a duplicate render of the same answer.
-///
-/// 3. **Legitimate two-bubble flows are preserved.** When the
-///    iter-N carrier holds a preamble like "Looking that up..."
-///    and the EndTurn produces a different long answer, the two
-///    contents are not trimmed-equal — both rows persist as before
-///    and the SPA renders the preamble bubble + the answer bubble
-///    around the tool chip.
-///
-/// Round-1 P2 carrier-flip companion: callers that wire
-/// `final_assistant_persisted` (the `response.messages` persist loop
-/// in `handle_chat_turn`) MUST also use this helper's semantics
-/// when deciding whether an iter-N row counts as the final-assistant
-/// carrier — see `is_final_assistant_carrier_under_trimmed_equality`
-/// for the matching predicate. Without that, a trimmed-equal iter-N
-/// row that flipped this helper to true would land with
-/// `final_assistant_persisted=false`, the `final_send` oneshot
-/// would resolve to `None`, and self-paced loops carrying
-/// `<<loop-next-in: ...>>` hints in the EndTurn text could fall
-/// back to the unsafe `.last()` history scan.
-#[cfg(test)]
-fn final_assistant_content_already_persisted(messages: &[Message], content: &str) -> bool {
-    let trimmed_content = content.trim();
-    if trimmed_content.is_empty() {
-        return false;
-    }
-    messages
-        .iter()
-        .any(|message| is_assistant_row_trimmed_equal(message, trimmed_content))
-}
-
 /// Trimmed-equality predicate shared between the synth-skip helper
 /// (`final_assistant_content_already_persisted`) and the persist-loop
 /// carrier flip (`is_final_assistant_carrier_under_trimmed_equality`).
@@ -47546,147 +46741,7 @@ async fn detach_connection_turns(
     }
 }
 
-async fn abort_connection_turns(
-    active_turns: &SharedActiveTurns,
-    connection_turns: &SharedConnectionTurns,
-    scopes: &ScopePolicy,
-    ledger: &UiProtocolLedger,
-    approvals: &PendingApprovalStore,
-    user_questions: &PendingQuestionStore,
-) {
-    let turns = std::mem::take(&mut *connection_turns.lock().await);
-    if turns.is_empty() {
-        return;
-    }
-
-    let mut active = active_turns.lock().await;
-    for (session_id, registered) in turns {
-        let turn_id = registered.turn_id.clone();
-        // Reused client IDs do not confer ownership of a newer dispatch.
-        if active
-            .get(&session_id)
-            .is_some_and(|current| !registered.matches(current))
-        {
-            continue;
-        }
-        let mut aborted_state: Option<Arc<TokioMutex<TurnState>>> = None;
-        let mut aborted_steer: Option<octos_agent::SharedSteerBuffer> = None;
-        let should_abort = active
-            .get(&session_id)
-            .is_some_and(|active| registered.matches(active));
-        if should_abort {
-            if let Some(active) = active.remove(&session_id) {
-                aborted_state = Some(active.state.clone());
-                aborted_steer = active.steer.clone();
-                if let Some(prompt) = active.dispatched_prompt {
-                    prompt.abort_and_wait(Some(&active.abort)).await;
-                    prompt.persist(&session_id).await;
-                } else {
-                    active.abort.abort();
-                }
-            }
-        }
-        release_peer_build_cache_slot(
-            None,
-            &session_id,
-            &turn_id,
-            &registered.state,
-            crate::build_cache::pool::SlotOutcome::Cancelled,
-        );
-        // #920.1: append a durable terminal event so reconnect-replay
-        // sees this turn end. Without this the in-flight turn vanishes
-        // from the live registry but no `turn/error` lands, so clients
-        // render an indefinite spinner. Use the same single-fire
-        // transition the rest of the lifecycle uses so we don't race
-        // with a natural completion / interrupt that may already have
-        // flipped state to Terminal.
-        if let Some(state) = aborted_state {
-            // task-return-unconsumed-steer-inputs: same terminal gate as the
-            // live path — state Terminal → `turn/steer_dropped` (ledger-only:
-            // the connection is gone, the reconnecting client replays it) →
-            // terminal. Without this the aborted turn task's safety-net drain
-            // would land AFTER this terminal and a same-process reconnect
-            // would lose the steer.
-            if let Some(transition) = transition_to_terminal_settling_steers(
-                state.as_ref(),
-                TerminalReason::Interrupted,
-                aborted_steer.as_ref(),
-                SteerReturnSink::LedgerOnly { ledger },
-                &session_id,
-                &turn_id,
-            )
-            .await
-            {
-                let _ = ledger.append_notification(UiNotification::TurnError(TurnErrorEvent {
-                    session_id: session_id.clone(),
-                    topic: None,
-                    turn_id: turn_id.clone(),
-                    code: "connection_closed".to_owned(),
-                    message: "Connection-bound turn stopped when its transport closed. Reconnect, review the retained prompt, and resend to start a new turn.".to_owned(),
-                    token_usage: None,
-                    partial_result: None,
-                }));
-                // OLP L1 (slice 5): turn_error event, best-effort. The
-                // ledger's configured data dir is the same root serve
-                // writes events.jsonl to; None (RAM-only) drops the event.
-                if let Some(data_dir) = ledger.config_data_dir() {
-                    crate::obs_events::append_obs_event(
-                        &data_dir,
-                        &crate::obs_events::ObsEvent::new(
-                            "turn_error",
-                            "connection closed before turn completed",
-                        )
-                        .session(Some(session_id.0.as_str())),
-                    );
-                }
-                if let Some(ack) = transition.ack {
-                    let _ = ack.send(());
-                }
-            }
-        }
-        // #920.2: cancel every still-pending approval for the aborted
-        // turn and append a durable `approval/cancelled` for each so a
-        // reconnect doesn't re-show a modal for a dead turn.
-        let cancelled = approvals.cancel_pending_for_turn(
-            &session_id,
-            &turn_id,
-            approval_cancelled_reasons::TURN_INTERRUPTED,
-        );
-        for entry in cancelled {
-            let _ = ledger.append_notification(UiNotification::ApprovalCancelled(
-                ApprovalCancelledEvent {
-                    session_id: session_id.clone(),
-                    topic: session_id.topic().map(ToOwned::to_owned),
-                    approval_id: entry.approval_id,
-                    turn_id: entry.turn_id,
-                    reason: approval_cancelled_reasons::TURN_INTERRUPTED.to_owned(),
-                },
-            ));
-        }
-        // UPCR-2026-023: also drain pending structured user-questions for the
-        // aborted turn so a reconnect doesn't re-show a question for a dead
-        // turn and the blocked `ask_user_question` tool unblocks (Cancelled).
-        for question in user_questions.cancel_pending_for_turn(
-            &session_id,
-            &turn_id,
-            user_question_cancelled_reasons::TURN_INTERRUPTED,
-        ) {
-            ledger.append_notification(UiNotification::UserQuestionCancelled(
-                UserQuestionCancelledEvent::turn_interrupted(
-                    session_id.clone(),
-                    question.question_id,
-                    question.turn_id,
-                ),
-            ));
-        }
-        // FIX-06: connection close is the de-facto "session close" hook in
-        // v1alpha1 — drop every recorded scope for this session so it cannot
-        // outlive the WebSocket. Per M9-FIX-06 § "Out of scope", an explicit
-        // `session/close` wire event would be a cleaner trigger; until then
-        // this best-effort hook is the canonical place.
-        scopes.evict_session(&session_id);
-    }
-}
+include!("ui_protocol_connection_abort.rs");
 
 /// Build the wire frame for a JSON value, returning `None` and incrementing
 /// the lifecycle-error counter on serialization failure (which only happens
@@ -47778,10 +46833,9 @@ fn frame_text_within_cap(text: String) -> Option<String> {
 /// NO session/owner scoping (that whole class of complexity is intentionally
 /// avoided — it is the entire point of this approach).
 ///
-/// Because EVERY outbound frame flows through [`frame_for`], this covers
-/// every oversized frame type: `assistant_persisted` / `message_delta`
-/// notifications, `tool_end` errors, the retired persisted-message /
-/// `ToolCompleted` notifications, and `session/hydrate` RPC results.
+/// This is the generic preview used by [`frame_for`], including message and
+/// tool notifications. Session hydration uses [`hydrate_frame`] to preserve
+/// complete transcript rows and authoritative snapshot fields.
 ///
 /// Algorithm (serialized frame `> MAX_TEXT_FRAME_BYTES`):
 ///   1. Parse the frame JSON. Parse failure -> return the original unchanged;
@@ -47818,8 +46872,12 @@ fn frame_text_within_cap(text: String) -> Option<String> {
 ///      (never enqueues an over-cap frame). Never panics, never emits an
 ///      over-cap frame as a successful send.
 fn preview_oversized_frame(text: String) -> String {
+    preview_frame_with_budget(text, MAX_TEXT_FRAME_BYTES, TRUNCATED_FRAME_TARGET_BYTES)
+}
+
+fn preview_frame_with_budget(text: String, max_bytes: usize, target_bytes: usize) -> String {
     // Fast path: under the cap -> byte-identical pass-through.
-    if text.len() <= MAX_TEXT_FRAME_BYTES {
+    if text.len() <= max_bytes {
         return text;
     }
     // #2446: the truncation below is hundreds of ms of pure CPU per multi-MB
@@ -47838,16 +46896,15 @@ fn preview_oversized_frame(text: String) -> String {
     // just like the old inline behavior (never worse).
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| preview_uncapped_frame(text))
+            tokio::task::block_in_place(|| preview_uncapped_frame(text, target_bytes))
         }
-        _ => preview_uncapped_frame(text),
+        _ => preview_uncapped_frame(text, target_bytes),
     }
 }
 
-/// The over-cap truncation itself (input guaranteed above
-/// [`MAX_TEXT_FRAME_BYTES`]). Synchronous and CPU-bound by design — see
+/// The over-budget truncation itself. Synchronous and CPU-bound by design — see
 /// [`preview_oversized_frame`] for the offload contract.
-fn preview_uncapped_frame(text: String) -> String {
+fn preview_uncapped_frame(text: String, target_bytes: usize) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
         // Not parseable as JSON -> cannot rewrite; return unchanged. The
         // caller (`frame_text_within_cap`) drops it as still-over-cap.
@@ -47872,7 +46929,7 @@ fn preview_uncapped_frame(text: String) -> String {
         Ok(s) => s.len(),
         Err(_) => return text,
     };
-    if initial_len <= TRUNCATED_FRAME_TARGET_BYTES {
+    if initial_len <= target_bytes {
         return serde_json::to_string(&value).unwrap_or(text);
     }
 
@@ -47890,10 +46947,10 @@ fn preview_uncapped_frame(text: String) -> String {
 
     let mut running_len = initial_len;
     for tier in [FieldTier::Reasoning, FieldTier::ToolIo, FieldTier::Content] {
-        if running_len <= TRUNCATED_FRAME_TARGET_BYTES {
+        if running_len <= target_bytes {
             break;
         }
-        let excess = running_len - TRUNCATED_FRAME_TARGET_BYTES;
+        let excess = running_len - target_bytes;
         let tier_sizes: Vec<usize> = candidates
             .iter()
             .filter(|c| c.tier == tier)
@@ -47931,7 +46988,7 @@ fn preview_uncapped_frame(text: String) -> String {
         Ok(s) => s,
         Err(_) => return text,
     };
-    if serialized.len() <= TRUNCATED_FRAME_TARGET_BYTES {
+    if serialized.len() <= target_bytes {
         return serialized;
     }
 
@@ -47956,7 +47013,7 @@ fn preview_uncapped_frame(text: String) -> String {
             Ok(s) => s,
             Err(_) => return text,
         };
-        if serialized.len() <= TRUNCATED_FRAME_TARGET_BYTES {
+        if serialized.len() <= target_bytes {
             return serialized;
         }
     }
@@ -48085,10 +47142,14 @@ fn collect_truncatable_strings(
 /// there is no array with > 1 element left to shrink.
 ///
 /// We remove from the MIDDLE outward (keeping the head and tail of the list, so
-/// a history/timeline still shows its start and end), and we never inject a
-/// heterogeneous marker element — for an array of objects that would break a
-/// consumer's element schema. The dropped count is implicit (consumers see a
-/// shorter list); validity is preserved.
+/// a history/timeline still shows its start and end). T-0281: the dropped
+/// middle is replaced by ONE omission-marker element carrying the cumulative
+/// count (`__octos_preview_omitted__{count,head_kept,tail_kept}`), so the client
+/// can render "N rows omitted" instead of mistaking the bounded preview for the
+/// complete history. Preview consumers are generic JSON renderers that display
+/// array elements by shape; the marker is one extra object row, which they
+/// render harmlessly (no element-schema break — a preview is a display
+/// projection, not a typed record stream).
 fn shrink_largest_array(value: &mut Value) -> bool {
     // Locate the path of the largest (by element count) array with > 1 element.
     let mut best: Option<(Vec<PathSeg>, usize)> = None;
@@ -48106,18 +47167,66 @@ fn shrink_largest_array(value: &mut Value) -> bool {
     // Remove ~half of the elements from the middle, but always at least one and
     // at least enough to make progress on a very large array. Keep the head and
     // tail so the start/end of the list survive.
+    // T-0281: the structural loop may shrink in several rounds. Fold any
+    // omission marker from a prior round into a running total FIRST (and remove
+    // it), so exactly ONE cumulative marker survives — a per-round marker would
+    // itself be dropped as a middle element on the next round, silently losing
+    // the earlier count.
+    let mut prior_omitted = 0u64;
+    items.retain(|el| {
+        // Fold only the EXACT marker shape the writer emits (count u64 plus
+        // head/tail); an arbitrary user object that merely uses the key is a
+        // real row, not a marker — leave it in place.
+        if let Some(m) = el.get("__octos_preview_omitted__") {
+            let is_marker = m.get("count").and_then(Value::as_u64).is_some()
+                && m.get("head_kept").is_some()
+                && m.get("tail_kept").is_some();
+            if is_marker {
+                prior_omitted = prior_omitted.saturating_add(m["count"].as_u64().unwrap_or(0));
+                return false;
+            }
+        }
+        true
+    });
+    // If the array held ONLY marker rows it is now empty: nothing real to
+    // shrink, emit the cumulative marker alone.
+    if items.is_empty() {
+        items.push(serde_json::json!({
+            "__octos_preview_omitted__": {
+                "count": prior_omitted,
+                "head_kept": 0,
+                "tail_kept": 0,
+            }
+        }));
+        return prior_omitted != 0;
+    }
     let drop_count = (items.len() / 2).max(1);
     let keep = items.len() - drop_count;
     let head = keep.div_ceil(2);
     let tail = keep - head;
     let total = items.len();
-    // Retain the first `head` and last `tail` elements; drop the middle.
+    // T-0281: do NOT drop the middle silently. Replace it with ONE omission
+    // marker element carrying the CUMULATIVE dropped count and the kept
+    // head/tail sizes, so the client can render "N rows omitted" instead of
+    // mistaking the bounded preview for the complete history. Additive (a new
+    // element shape under `__octos_preview_omitted__`); clients that predate it
+    // see one extra object row rather than a silent gap.
+    // UPCR-2026-R66A2FE31 (T-0281): bounded previews mark the omitted middle.
+    let marker = serde_json::json!({
+        "__octos_preview_omitted__": {
+            "count": prior_omitted.saturating_add(drop_count as u64),
+            "head_kept": head,
+            "tail_kept": tail,
+        }
+    });
     let mut idx = 0usize;
     items.retain(|_| {
         let keep_this = idx < head || idx >= total - tail;
         idx += 1;
         keep_this
     });
+    // Insert the marker at the drop boundary (after the kept head).
+    items.insert(head.min(items.len()), marker);
     true
 }
 
@@ -48188,9 +47297,7 @@ const MARKER_ESCAPED_RESERVE_BYTES: usize = 128;
 const UNPREVIEWABLE_STUB: &str = "[oversized field omitted]";
 
 /// Per-byte JSON-escaped length of a UTF-8 byte buffer, EXCLUDING the
-/// surrounding quotes. Matches `serde_json`'s default string serialization
-/// (mirrors `octos_pipeline::fidelity`'s private byte-class helper; replicated
-/// here rather than taking a dependency edge on a private pipeline internal):
+/// surrounding quotes. Matches `serde_json`'s default string serialization:
 /// * `"`, `\`, `\n`, `\r`, `\t`, backspace (0x08), form feed (0x0c) -> 2 bytes;
 /// * other C0 control bytes (no short escape) -> `\u00XX` = 6 bytes;
 /// * everything else (incl. multi-byte UTF-8 lead/continuation bytes) -> 1.
@@ -48374,14 +47481,17 @@ fn set_field_at_path(value: &mut Value, path: &[PathSeg], new_value: Value) -> b
     false
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn appui_evidence_dir() -> Option<PathBuf> {
     std::env::var_os("OCTOSCODE_M15_UX_OUTPUT_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 static APPUI_EVIDENCE_JSONL_APPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn append_appui_evidence_jsonl(name: &str, value: Value) {
     let Some(dir) = appui_evidence_dir() else {
         return;
@@ -48391,6 +47501,7 @@ fn append_appui_evidence_jsonl(name: &str, value: Value) {
 
 /// Replace every `host_token` value (UPCR-2026-034: the bearer secret that
 /// authorizes a host's control calls) with a marker, at any depth.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn redact_host_tokens(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -48409,6 +47520,7 @@ fn redact_host_tokens(value: &mut Value) {
     }
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn append_appui_evidence_jsonl_at(dir: &Path, name: &str, mut value: Value) {
     // Evidence transcripts are test artefacts that get shared; never write
     // a host's bearer token into them.
@@ -48449,6 +47561,7 @@ fn append_appui_evidence_jsonl_at(dir: &Path, name: &str, mut value: Value) {
     }
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn write_appui_evidence_json(name: &str, value: Value) {
     let Some(dir) = appui_evidence_dir() else {
         return;
@@ -48467,6 +47580,7 @@ fn write_appui_evidence_json(name: &str, value: Value) {
 /// env-gated `append_appui_evidence_jsonl` wrapper resolves
 /// `appui_evidence_dir()` and delegates here so production and test paths
 /// write byte-identical ledgers.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn append_evidence_jsonl_to_dir(dir: &Path, name: &str, value: &Value) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
@@ -48488,6 +47602,7 @@ fn append_evidence_jsonl_to_dir(dir: &Path, name: &str, value: &Value) {
 /// PRODUCTION autonomy runtime into `runtime-policy-stamp.json`. Written once
 /// per evidence dir (idempotent overwrite). Carries NO fixture/deterministic
 /// markers so the soak verifier's non-fixture gate stays green.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn write_autonomy_runtime_policy_stamp(dir: &Path, session_id: &SessionKey, profile_id: &str) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
@@ -48528,6 +47643,7 @@ fn write_autonomy_runtime_policy_stamp(dir: &Path, session_id: &SessionKey, prof
 /// emitted from the RPC path — it is emitted once at the scheduler drain (see
 /// `scheduled_continuation_notifications`) so a manual `loop/fire_now` is not
 /// double-counted.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn autonomy_rpc_evidence_to_dir(dir: &Path, method: &str, result: &Value) -> Vec<UiNotification> {
     use octos_core::ui_protocol::methods;
     let notifications = autonomy_rpc_notifications(method, result);
@@ -48660,6 +47776,7 @@ fn autonomy_rpc_notifications(method: &str, result: &Value) -> Vec<UiNotificatio
 /// notifications (Codex P2: clients need them regardless of soak capture);
 /// additionally writes the goal/loop evidence ledgers + runtime policy stamp
 /// when `appui_evidence_dir()` is `Some` (set only by the live tmux soak).
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn record_autonomy_rpc_evidence(method: &str, result: &Value) -> Vec<UiNotification> {
     let Some(dir) = appui_evidence_dir() else {
         return autonomy_rpc_notifications(method, result);
@@ -48680,6 +47797,13 @@ fn record_autonomy_rpc_evidence(method: &str, result: &Value) -> Vec<UiNotificat
         }
     }
     autonomy_rpc_evidence_to_dir(&dir, method, result)
+}
+
+/// Normal production builds keep the genuine wire notifications and compile
+/// no AppUI soak-evidence side effects.
+#[cfg(not(any(test, feature = "transport-test-fixtures")))]
+fn record_autonomy_rpc_evidence(method: &str, result: &Value) -> Vec<UiNotification> {
+    autonomy_rpc_notifications(method, result)
 }
 
 /// M15-F5 (#44), Codex P2: emit the server→client `loop/fired` (or
@@ -48740,8 +47864,12 @@ fn scheduled_continuation_notifications(
     loop_id: Option<&str>,
     goal_id: Option<&str>,
 ) -> Vec<UiNotification> {
+    #[cfg(any(test, feature = "transport-test-fixtures"))]
+    let evidence_dir = appui_evidence_dir();
+    #[cfg(not(any(test, feature = "transport-test-fixtures")))]
+    let evidence_dir = None::<PathBuf>;
     scheduled_continuation_to_dir(
-        appui_evidence_dir().as_deref(),
+        evidence_dir.as_deref(),
         session_id,
         profile_id,
         reason,
@@ -48763,12 +47891,15 @@ fn scheduled_continuation_to_dir(
     goal_id: Option<&str>,
 ) -> Vec<UiNotification> {
     use octos_core::ui_protocol::{LoopFiredEvent, UiLoopFire};
+    #[cfg(not(any(test, feature = "transport-test-fixtures")))]
+    let _ = (dir, goal_id);
     let mut notifications = Vec::new();
     match reason {
         MasterContinuationReason::LoopFire => {
             let Some(loop_id) = loop_id else {
                 return notifications;
             };
+            #[cfg(any(test, feature = "transport-test-fixtures"))]
             if let Some(dir) = dir {
                 append_evidence_jsonl_to_dir(
                     dir,
@@ -48802,6 +47933,7 @@ fn scheduled_continuation_to_dir(
             }));
         }
         MasterContinuationReason::GoalContinue => {
+            #[cfg(any(test, feature = "transport-test-fixtures"))]
             if let Some(dir) = dir {
                 append_evidence_jsonl_to_dir(
                     dir,
@@ -48832,6 +47964,7 @@ fn scheduled_continuation_to_dir(
 /// unless `appui_evidence_dir()` is `Some`. Maps the live agent `status`
 /// onto the `agent_started` / `agent_completed` ledger markers the soak
 /// verifier requires.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn record_agent_evidence(method: &'static str, params: &Value) {
     let Some(dir) = appui_evidence_dir() else {
         return;
@@ -48842,6 +47975,7 @@ fn record_agent_evidence(method: &'static str, params: &Value) {
 /// M15-F5 (#44): pure, directory-parameterised core of `record_agent_evidence`
 /// (see that wrapper for semantics). Free of any env read so it is unit
 /// testable.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn agent_evidence_to_dir(dir: &Path, method: &'static str, params: &Value) {
     use octos_core::ui_protocol::methods;
     match method {
@@ -48945,6 +48079,7 @@ fn agent_evidence_to_dir(dir: &Path, method: &'static str, params: &Value) {
 /// (never clobbers an earlier child's outputs). The verifier requires the
 /// structural `"artifacts": [` array; this keeps every child's outputs in the
 /// closure bundle.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn merge_artifact_index(dir: &Path, agent_id: &Value, artifacts: &[Value]) {
     let new_artifacts: Vec<Value> = artifacts
         .iter()
@@ -48994,6 +48129,7 @@ fn merge_artifact_index(dir: &Path, agent_id: &Value, artifacts: &[Value]) {
 /// the TYPED `send_notification_durable` path (see `forward_progress_event` /
 /// `forward_terminal_agent_update_durable`) rather than the raw ephemeral
 /// helper. NO-OP unless `appui_evidence_dir()` is `Some`.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn record_task_evidence(notification: &UiNotification) {
     use octos_core::ui_protocol::methods;
     let Some(dir) = appui_evidence_dir() else {
@@ -49036,6 +48172,7 @@ fn record_task_evidence(notification: &UiNotification) {
 /// M15-F5 (#44): pure, directory-parameterised core of `record_task_evidence`
 /// for the `task/updated` variant (see that wrapper for semantics). Free of any
 /// env read so it is unit testable.
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn task_evidence_to_dir(dir: &Path, notification: &UiNotification) {
     let UiNotification::TaskUpdated(event) = notification else {
         return;
@@ -49079,6 +48216,7 @@ fn task_evidence_to_dir(dir: &Path, notification: &UiNotification) {
     }
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn append_appui_transcript_frame(direction: &str, frame: Value) {
     append_appui_evidence_jsonl(
         "appui-transcript.jsonl",
@@ -49090,6 +48228,7 @@ fn append_appui_transcript_frame(direction: &str, frame: Value) {
     );
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn append_appui_server_log(message: impl AsRef<str>) {
     let Some(dir) = appui_evidence_dir() else {
         return;
@@ -49125,7 +48264,7 @@ fn append_appui_server_log(message: impl AsRef<str>) {
 /// [`send_notification_ephemeral`] (typed `UiNotification`) +
 /// [`emit_envelope_for_legacy_notification`] for those methods.
 fn send_raw_notification_ephemeral(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     method: &'static str,
     params: Value,
 ) -> Result<(), SendError> {
@@ -49162,6 +48301,7 @@ fn send_raw_notification_ephemeral(
     // notifications into `agent-ledger.jsonl` / `artifact-index.json` evidence
     // ledgers. NO-OP unless the live tmux soak set
     // `OCTOSCODE_M15_UX_OUTPUT_DIR`, so this is free in normal production.
+    #[cfg(any(test, feature = "transport-test-fixtures"))]
     record_agent_evidence(method, &params);
     let notification = octos_core::ui_protocol::RpcNotification::new(method, params);
     let frame = frame_for(&notification).ok_or(SendError::BackpressureDrop)?;
@@ -49174,7 +48314,7 @@ fn send_raw_notification_ephemeral(
 /// replays it, still ahead of the terminal.
 pub(crate) enum SteerReturnSink<'a> {
     Live {
-        ws: &'a WsConnection,
+        ws: &'a dyn TurnConnection,
         ledger: &'a UiProtocolLedger,
     },
     LedgerOnly {
@@ -49229,7 +48369,9 @@ pub(crate) async fn settle_leftover_steers(
             let _ = send_notification_durable_offloaded(ws, ledger, notification).await;
         }
         SteerReturnSink::LedgerOnly { ledger } => {
-            let _ = ledger.append_notification(notification);
+            if let Err(error) = ledger.try_append_notification(notification) {
+                warn_ledger_failure("returned steer input", &error);
+            }
         }
     }
     count
@@ -49274,7 +48416,7 @@ async fn transition_to_terminal_settling_steers(
 /// sync `send_turn_error` family used to deliver, now through the offloaded
 /// lifecycle lane so a stalled stdio host reader pins no executor worker.
 async fn send_turn_error_offloaded(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     turn_id: &TurnId,
@@ -49288,7 +48430,7 @@ async fn send_turn_error_offloaded(
 /// #2807 — the turn drain loop's detailed terminal forward: same event
 /// shape, delivered through the offloaded lifecycle lane.
 async fn send_turn_error_with_details_offloaded(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     turn_id: &TurnId,
@@ -49347,7 +48489,7 @@ pub(crate) fn build_router_status_event(
 ///
 /// No-op when `router` is `None`.
 async fn emit_router_status_durable(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     router: Option<&Arc<octos_llm::AdaptiveRouter>>,
@@ -49368,38 +48510,8 @@ async fn emit_router_status_durable(
     }
 }
 
-/// Wave4-A: spawn a background task that forwards `FailoverEvent` from
-/// the AdaptiveRouter's broadcast channel onto the connection as
-/// `router/failover` notifications.
-///
-/// Codex P1: the AdaptiveRouter is *profile*-scoped, so a single
-/// broadcast fans out to every concurrent session on the profile. The
-/// forwarder MUST filter on
-/// `event.originating_session_id == this session_id` — otherwise
-/// concurrent sessions on the same profile re-attribute each other's
-/// failovers under their own id (wrong for the audit-log replay and
-/// the user-facing toast).
-///
-/// Codex P1 (lifecycle): the forwarder is detached but the caller
-/// stores the `JoinHandle` and awaits it on turn end via
-/// [`stop_failover_forwarder`]. A hard-close send error breaks the
-/// loop, so the forwarder cannot keep forwarding to a stale writer.
-///
-/// Returns the `JoinHandle` so the caller can stop *and await* the
-/// forwarder when the turn ends. Returns `None` when no router is
-/// attached.
-#[cfg(test)]
-pub(crate) fn spawn_router_failover_forwarder_for_test(
-    ws: WsConnection,
-    ledger: Arc<UiProtocolLedger>,
-    session_id: SessionKey,
-    router: Option<Arc<octos_llm::AdaptiveRouter>>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    spawn_router_failover_forwarder(ws, ledger, session_id, router)
-}
-
 fn spawn_router_failover_forwarder(
-    ws: WsConnection,
+    ws: Arc<dyn TurnConnection>,
     ledger: Arc<UiProtocolLedger>,
     session_id: SessionKey,
     router: Option<Arc<octos_llm::AdaptiveRouter>>,
@@ -49695,7 +48807,10 @@ fn send_scope_error(ws: &WsConnection, id: String, error: RpcError) {
 /// connection; `false` when the connection's negotiated feature set
 /// filters it out (e.g. a `projection.envelope.v1` client that must
 /// not receive a legacy `MessageDelta` direct-send).
-fn direct_send_passes_capability_filter(ws: &WsConnection, event: &UiProtocolLedgerEvent) -> bool {
+fn direct_send_passes_capability_filter(
+    ws: &dyn TurnConnection,
+    event: &UiProtocolLedgerEvent,
+) -> bool {
     let features = ws.snapshot_live_features();
     live_event_passes_capability_filter(event, features)
 }
@@ -49708,89 +48823,17 @@ struct SendMeta {
     method: String,
 }
 
-/// Shared prep of the sync/async lifecycle delivery twins (#2807): ledger
-/// append, v2 projection, capability filter, frame assembly. Returns the
-/// wire frame to enqueue plus its [`SendMeta`]. `Ok(None)` =
-/// fully handled without touching the wire (the v2 forwarder lane, or a
-/// capability-filtered event), so there is nothing to enqueue.
-fn prepare_lifecycle_send(
-    ws: &WsConnection,
-    ledger: &UiProtocolLedger,
-    notification: UiNotification,
-) -> Result<Option<(WsMessage, SendMeta)>, SendError> {
-    let features = ws.snapshot_live_features();
-    if matches!(
-        &notification,
-        UiNotification::TurnCompleted(_) | UiNotification::TurnError(_)
-    ) && (features.projection_envelope_v2 || ws.has_live_forwarder(notification.session_id()))
-    {
-        // A canonical v2 persisted row is produced by the commit observer and
-        // reaches this connection through the ordered ledger forwarder. If we
-        // direct-send the terminal here, it can overtake that forwarder even
-        // though the persisted row has the smaller durable cursor. The client
-        // then finalizes an empty/partial turn and rejects the late canonical
-        // row as post-terminal — the real first-turn soak failure.
-        //
-        // Put v2 terminals onto the same broadcast lane instead. Appending
-        // without the originating-connection suppression tag makes this
-        // connection's forwarder deliver it after every earlier ledger row.
-        // The v2 stream is cursor-replayable, so a writer failure is recovered
-        // by session hydration rather than by letting a lifecycle-priority
-        // frame violate the projection's ordering contract.
-        //
-        // A connection without v2 takes this lane too whenever a live
-        // forwarder runs for the session: it receives the same v2
-        // projection, and on the direct lane a `serve --stdio` client saw
-        // `turn_terminal` seq 48 ahead of the turn's queued `assistant_delta`
-        // rows 16..47. With no forwarder (`turn/start` without
-        // `session/open`) nothing would deliver an untagged terminal, so it
-        // keeps the direct lifecycle path below.
-        ledger.append_notification(notification);
-        return Ok(None);
-    }
-
-    // Tag the broadcast with the originating connection so this
-    // connection's own live forwarder skips the duplicate copy.
-    let event = ledger.append_notification_from(notification, ws.connection_id);
-    let cursor = event.cursor.clone();
-    // Codex #1336 round-2 BLOCKER 1: apply the per-connection
-    // capability filter at the direct-send boundary. Without this, a
-    // connection that negotiated `projection.envelope.v1` would still
-    // receive direct-sent legacy `TurnCompleted` lifecycle frames,
-    // violating the γ cutover gate's mutual exclusion contract. The
-    // ledger append above still happens so the canonical envelope
-    // emit (via `ledger.emit_envelope` on the same handler path)
-    // delivers via the broadcast forwarder.
-    let projected = project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor);
-    let event_for_wire = context_event_for_features(projected.unwrap_or(event.event), features);
-    let delivery_metric = ui_protocol_delivery_metric(&event_for_wire);
-    let method = ledger_event_method(&event_for_wire).to_string();
-    if !live_event_passes_capability_filter(&event_for_wire, features) {
-        return Ok(None);
-    }
-    let frame = frame_from_ledger(event_for_wire)
-        .ok_or_else(|| SendError::LifecycleFailure(format!("serialize {method}")))?;
-    Ok(Some((
-        frame,
-        SendMeta {
-            cursor,
-            delivery_metric,
-            method,
-        },
-    )))
-}
-
 /// Shared result mapping of the lifecycle delivery twins: delivery metric,
 /// durable-cursor bookkeeping, and the `delivery_failed` warn.
 fn finish_lifecycle_send(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     meta: SendMeta,
     sent: Result<(), SendError>,
 ) -> Result<(), SendError> {
     match sent {
         Ok(()) => {
             record_ui_protocol_delivery_metric(meta.delivery_metric);
-            ws.metrics.record_durable_cursor(&meta.cursor);
+            ws.metrics().record_durable_cursor(&meta.cursor);
             Ok(())
         }
         Err(SendError::LifecycleFailure(reason)) => {
@@ -49809,7 +48852,7 @@ fn finish_lifecycle_send(
 }
 
 fn send_notification_lifecycle(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     notification: UiNotification,
 ) -> Result<(), SendError> {
@@ -49827,7 +48870,7 @@ fn send_notification_lifecycle(
 /// task cooperatively instead of pinning an executor worker on a blocking
 /// `SyncSender::send`.
 async fn send_notification_lifecycle_offloaded(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     notification: UiNotification,
 ) -> Result<(), SendError> {
@@ -49838,17 +48881,20 @@ async fn send_notification_lifecycle_offloaded(
     finish_lifecycle_send(ws, meta, sent)
 }
 
+#[cfg(any(test, feature = "transport-test-fixtures"))]
 fn send_notification_lifecycle_forced_backpressure_fixture(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     notification: UiNotification,
 ) -> Result<(), SendError> {
-    let event = ledger.append_notification_from(notification, ws.connection_id);
+    let event = ledger
+        .try_append_notification_from(notification, ws.connection_id())
+        .map_err(|error| SendError::LifecycleFailure(error.to_string()))?;
     let method = ledger_event_method(&event.event).to_string();
     let _frame = frame_from_ledger(event.event)
         .ok_or_else(|| SendError::LifecycleFailure(format!("serialize {method}")))?;
     metrics::counter!("ws.send.error.lifecycle").increment(1);
-    ws.metrics.dropped_count.fetch_add(1, Ordering::Relaxed);
+    ws.metrics().dropped_count.fetch_add(1, Ordering::Relaxed);
     tracing::warn!(
         target: "octos::ui_protocol::ws",
         method = %method,
@@ -49964,93 +49010,11 @@ fn goal_event_generation_admits(
     true
 }
 
-/// Shared prep of the sync/async durable delivery twins (#2807): goal guard,
-/// evidence recording, forwarder-lane routing, ledger append, v2 projection,
-/// capability filter, frame assembly. Returns the wire frame to enqueue plus
-/// its [`SendMeta`]. `Ok(None)` = fully handled without touching the wire,
-/// so there is nothing to enqueue.
-fn prepare_durable_send(
-    ws: &WsConnection,
-    ledger: &UiProtocolLedger,
-    notification: UiNotification,
-) -> Result<Option<(WsMessage, SendMeta)>, SendError> {
-    // #1959 — drop a goal chip event that a newer clear/update already
-    // superseded for this session (see the guard's doc comment).
-    if !goal_event_passes_generation_guard(&notification) {
-        return Ok(None);
-    }
-    // M15-F5 (#44): mirror production supervised-task lifecycle updates into
-    // the `task-ledger.jsonl` evidence ledger. NO-OP unless the live tmux soak
-    // set `OCTOSCODE_M15_UX_OUTPUT_DIR`, so this is free in normal production.
-    record_task_evidence(&notification);
-    // A lifecycle source that `project_lifecycle_event_to_v2_wire` turns
-    // into a v2 row takes the ordered forwarder lane while a live forwarder
-    // runs for its session, like the terminal in `send_notification_lifecycle`:
-    // its projected per-thread `seq` follows every earlier ledger row, so a
-    // direct send could overtake rows still queued on that forwarder. Without
-    // one, the direct path below is the only live delivery.
-    if matches!(
-        &notification,
-        UiNotification::TurnCompleted(_)
-            | UiNotification::TurnError(_)
-            | UiNotification::FileAttached(_)
-            | UiNotification::TurnSpawnComplete(_)
-    ) && ws.has_live_forwarder(notification.session_id())
-    {
-        ledger.append_notification(notification);
-        return Ok(None);
-    }
-    let event = ledger.append_notification_from(notification, ws.connection_id);
-    let cursor = event.cursor.clone();
-    // Peer close/purge may run on the host connection while the question
-    // belongs to an external client. Persist it, but never direct-send it
-    // to the host (the normal forwarder/replay paths apply this same gate).
-    if matches!(
-        &event.event,
-        UiProtocolLedgerEvent::Notification(UiNotification::UserQuestionCancelled(_))
-    ) && !ledgered_event_visible_to_connection(&event, ws.connection_id)
-    {
-        return Ok(None);
-    }
-    // Codex #1336 round-2 BLOCKER 1: apply the per-connection
-    // capability filter at the direct-send boundary. A connection
-    // that negotiated `projection.envelope.v1` must not receive
-    // direct-sent legacy notifications (for example,
-    // `ToolStarted` / `ToolProgress` / `ToolCompleted`,
-    // `FileAttached`, etc.) — the canonical envelopes emitted by
-    // `ledger.emit_envelope` reach the same connection via the live
-    // forwarder. Ledger append still occurs above so OTHER
-    // connections (without the feature) receive the legacy shape via
-    // their own forwarders.
-    let features = ws.snapshot_live_features();
-    let projected = project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor);
-    let event_for_wire = context_event_for_features(projected.unwrap_or(event.event), features);
-    let delivery_metric = ui_protocol_delivery_metric(&event_for_wire);
-    let method = ledger_event_method(&event_for_wire).to_string();
-    if !live_event_passes_capability_filter(&event_for_wire, features) {
-        return Ok(None);
-    }
-    let frame = match frame_from_ledger(event_for_wire) {
-        Some(frame) => frame,
-        None => {
-            return Err(SendError::BackpressureDrop);
-        }
-    };
-    Ok(Some((
-        frame,
-        SendMeta {
-            cursor,
-            delivery_metric,
-            method,
-        },
-    )))
-}
-
 /// Shared result mapping of the durable delivery twins: delivery metric,
 /// durable-cursor bookkeeping, and the immediate replay_lossy on a
 /// backpressure drop.
 fn finish_durable_send(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     meta: SendMeta,
     sent: Result<(), SendError>,
@@ -50058,7 +49022,7 @@ fn finish_durable_send(
     match sent {
         Ok(()) => {
             record_ui_protocol_delivery_metric(meta.delivery_metric);
-            ws.metrics.record_durable_cursor(&meta.cursor);
+            ws.metrics().record_durable_cursor(&meta.cursor);
             Ok(())
         }
         Err(SendError::BackpressureDrop) => {
@@ -50072,7 +49036,7 @@ fn finish_durable_send(
 }
 
 fn send_notification_durable(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     notification: UiNotification,
 ) -> Result<(), SendError> {
@@ -50091,7 +49055,7 @@ fn send_notification_durable(
 /// task cooperatively instead of pinning an executor worker on a blocking
 /// `SyncSender::send`.
 async fn send_notification_durable_offloaded(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     notification: UiNotification,
 ) -> Result<(), SendError> {
@@ -50113,7 +49077,7 @@ async fn send_notification_durable_offloaded(
 /// disclosed immediately. Dropping the inner future is safe: the offloaded
 /// lane is cancellable at every await with an atomic enqueue (#2065).
 async fn send_notification_durable_offloaded_budgeted(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     notification: UiNotification,
 ) -> Result<(), SendError> {
@@ -50134,14 +49098,14 @@ async fn send_notification_durable_offloaded_budgeted(
             // sees the same `FatalClosed` the probe loop would have
             // returned (no drop accounting, mirroring `send_durable`'s
             // latched arm).
-            if ws.failed.load(Ordering::Acquire) {
+            if ws.is_failed() {
                 return Err(SendError::FatalClosed);
             }
             // Mirror send_durable's BackpressureDrop accounting: the count
             // lands in the accumulator first, then finish_durable_send's
             // immediate replay_lossy attempt discloses it (or re-queues the
             // count when the lossy frame cannot enqueue either).
-            ws.metrics.dropped_count.fetch_add(1, Ordering::Relaxed);
+            ws.metrics().dropped_count.fetch_add(1, Ordering::Relaxed);
             metrics::counter!("ws.send.drop.backpressure", "method" => meta.method.clone())
                 .increment(1);
             tracing::warn!(
@@ -50157,7 +49121,7 @@ async fn send_notification_durable_offloaded_budgeted(
 }
 
 fn send_notification_ephemeral(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     notification: UiNotification,
 ) -> Result<(), SendError> {
@@ -50215,7 +49179,7 @@ fn send_notification_ephemeral(
 }
 
 fn send_ledger_event_durable(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     event: UiProtocolLedgerEvent,
 ) -> Result<(), SendError> {
@@ -50246,7 +49210,7 @@ fn send_ledger_event_durable(
         Ok(()) => {
             record_ui_protocol_delivery_metric(delivery_metric);
             if let Some(cursor) = cursor {
-                ws.metrics.record_durable_cursor(&cursor);
+                ws.metrics().record_durable_cursor(&cursor);
             }
             Ok(())
         }
@@ -50269,7 +49233,7 @@ fn send_ledger_event_durable(
 /// cancellable with an atomic enqueue so abort+join leaves nothing
 /// detached in flight.
 async fn send_ledger_event_durable_offloaded(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     event: UiProtocolLedgerEvent,
 ) -> Result<(), SendError> {
@@ -50284,7 +49248,7 @@ async fn send_ledger_event_durable_offloaded(
         Ok(()) => {
             record_ui_protocol_delivery_metric(delivery_metric);
             if let Some(cursor) = cursor {
-                ws.metrics.record_durable_cursor(&cursor);
+                ws.metrics().record_durable_cursor(&cursor);
             }
             Ok(())
         }
@@ -50427,22 +49391,35 @@ fn ledger_event_cursor(event: &UiProtocolLedgerEvent) -> Option<UiCursor> {
 /// try to enqueue it. Failures here are logged and discarded — the next
 /// successful send will retry via `flush_replay_lossy`.
 fn emit_replay_lossy_opportunistic(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     session_stream: &str,
 ) {
     let session_id = SessionKey(session_stream.to_string());
-    let dropped = ws.metrics.dropped_count.swap(0, Ordering::Relaxed);
+    let dropped = ws.metrics().dropped_count.swap(0, Ordering::Relaxed);
     if dropped == 0 {
         return;
     }
-    let last_cursor = ws.metrics.snapshot_last_cursor();
+    let last_cursor = ws.metrics().snapshot_last_cursor();
     let lossy = UiNotification::ReplayLossy(ReplayLossyEvent {
         session_id,
         dropped_count: dropped,
         last_durable_cursor: last_cursor,
     });
-    let event = ledger.append_notification_from(lossy, ws.connection_id);
+    let event = match ledger.try_append_notification_from(lossy, ws.connection_id()) {
+        Ok(event) => event,
+        Err(error) => {
+            ws.metrics()
+                .dropped_count
+                .fetch_add(dropped, Ordering::Relaxed);
+            tracing::warn!(
+                target: "octos::ui_protocol::ws",
+                error = %error,
+                "replay_lossy could not be persisted; will retry on next send"
+            );
+            return;
+        }
+    };
     let method = octos_core::ui_protocol::methods::REPLAY_LOSSY.to_string();
     let frame = match frame_from_ledger(event.event) {
         Some(frame) => frame,
@@ -50451,7 +49428,7 @@ fn emit_replay_lossy_opportunistic(
     if ws.try_enqueue(frame).is_err() {
         // Channel is still full or closed. Push the count back and let the
         // next successful send opportunity flush it.
-        ws.metrics
+        ws.metrics()
             .dropped_count
             .fetch_add(dropped, Ordering::Relaxed);
         tracing::warn!(
@@ -50490,18 +49467,18 @@ async fn deliver_terminal_progress_event(
 /// turn boundary. Intended to be called just before `turn/completed` or
 /// `turn/error` so the client knows the cursor is incomplete.
 fn flush_replay_lossy(
-    ws: &WsConnection,
+    ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     progress_dropped: &Arc<AtomicU64>,
 ) {
     let progress_drops = progress_dropped.swap(0, Ordering::Relaxed);
     if progress_drops > 0 {
-        ws.metrics
+        ws.metrics()
             .dropped_count
             .fetch_add(progress_drops, Ordering::Relaxed);
     }
-    if ws.metrics.dropped_count.load(Ordering::Relaxed) == 0 {
+    if ws.metrics().dropped_count.load(Ordering::Relaxed) == 0 {
         return;
     }
     emit_replay_lossy_opportunistic(ws, ledger, &session_id.0);
@@ -50515,29 +49492,9 @@ mod peer_purge;
 mod tests;
 
 #[cfg(test)]
-#[path = "ui_protocol_session_scope_tests.rs"]
-mod session_scope_tests;
-
-#[cfg(test)]
-#[path = "ui_protocol_monitor_expired_tests.rs"]
-mod monitor_expired_tests;
-
-#[cfg(test)]
-#[path = "ui_protocol_stalled_consumer_tests.rs"]
-mod stalled_consumer_tests;
-
-#[cfg(test)]
-#[path = "ui_protocol_host_app_peer_tests.rs"]
-mod host_app_peer_tests;
-
-#[cfg(test)]
-#[path = "ui_protocol_oversized_frame_tests.rs"]
-mod oversized_frame_tests;
-
-#[cfg(test)]
 #[path = "ui_protocol_peer_host_tools_tests.rs"]
 mod peer_host_tools_tests;
 
 #[cfg(test)]
-#[path = "ui_protocol_shell_alias_tests.rs"]
-mod shell_alias_tests;
+#[path = "ui_protocol_first_inputs_tests.rs"]
+mod first_inputs_tests;

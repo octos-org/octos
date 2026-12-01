@@ -11,6 +11,7 @@ name = "octos"
 path = "src/main.rs"
 
 [dependencies]
+office = { path = "../app-skills/office" }
 # In-process llama.cpp GGUF embedding provider. Deliberately NOT target-gated:
 # unlike octos-embed-mlx this builds on macOS, Linux and Windows, ARM and x86,
 # which is the entire reason it exists. Optional, so it costs nothing until
@@ -48,7 +49,7 @@ dirs = { workspace = true }
 # breaks downstream tools (git treats it as a URL). Same use as octos-agent.
 dunce = "1"
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 colored = { workspace = true }
 chrono = { workspace = true }
 iana-time-zone = { workspace = true }
@@ -65,6 +66,7 @@ url = { workspace = true }
 sha2 = { workspace = true }
 semver = { workspace = true }
 fs2 = { workspace = true }
+cap-primitives = "4.0.3"
 subtle = { workspace = true, optional = true }
 getrandom = "0.2"
 constant_time_eq = "0.3"
@@ -179,7 +181,10 @@ embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda"]
 # handlers and the admin dashboard's Matrix invite UI reference matrix-only
 # types (e.g. `octos_bus::MatrixInviteStore`), so the API cannot compile
 # without it.
-api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:rust-embed", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "octos-bus/api", "octos-services/api", "matrix"]
+api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:rust-embed", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "octos-bus/api", "octos-bus/feishu", "octos-services/api", "matrix"]
+# Deterministic AppUI protocol fixtures and evidence capture for explicit test
+# lanes only. Normal production binaries never enable this feature.
+transport-test-fixtures = ["api"]
 admin-bot = ["dep:teloxide", "dep:futures", "api"]
 telegram = ["octos-bus/telegram"]
 discord = ["octos-bus/discord"]
@@ -208,6 +213,8 @@ audio_mp3 = ["octos-agent/audio_mp3"]
 workspace = true
 
 [dev-dependencies]
+octos-core = { workspace = true, features = ["test-tracing"] }
+ed25519-dalek = { workspace = true }
 tracing-core = "0.1.36"
 tokio-test = { workspace = true }
 tower = { workspace = true }
@@ -232,8 +239,3 @@ wiremock = { workspace = true }
 # stays responsive and the settle retry converges. Test-only; production
 # SQLite access stays behind octos-fleet.
 rusqlite = { workspace = true }
-
-[[test]]
-name = "build_output_dir_validation"
-path = "tests/build_output_dir_validation.rs"
-required-features = ["api"]

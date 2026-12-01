@@ -27,7 +27,7 @@ Options:
 - Persistent history at `.octos/history/chat_history`
 - Exit: `/exit`, `/quit`, `exit`, `quit`, `:q`, Ctrl+C, Ctrl+D
 - Fixed default interface: four common tools plus discovery/run gateways;
-  web, research, pipelines and bundled skills remain available when authorized
+  web, research, native workflows and bundled skills remain available when authorized
   (see [Configuration → Runtime Tool Profiles](./configuration.md#runtime-tool-profiles))
 
 **Examples:**
@@ -221,6 +221,13 @@ octos completions bash --dynamic skills     # skills in ./.octos/skills
 
 Manage scheduled jobs.
 
+New cron expressions must parse and have a next occurrence on or before
+2099-12-31 in the selected timezone (UTC for the CLI). Invalid dates, expired
+years and schedules that never run fail before writing `cron.json`; the agent
+cron tool uses the same check. Existing stored schedules keep their semantics.
+CLI/tool expressions may include an optional year and spaces inside fields;
+OUP `cron/create` retains its stricter six-field contract.
+
 ```bash
 octos cron list [--all]                  # List active jobs (--all includes disabled)
 octos cron add [OPTIONS]                 # Add a cron job
@@ -238,6 +245,12 @@ octos cron add --name "once" --message "Run migration" --at "2025-03-01T09:00:00
 ```
 
 Cron expressions use standard syntax. Jobs support an optional `timezone` field with IANA timezone names (e.g., `"America/New_York"`, `"Asia/Shanghai"`). When omitted, UTC is used.
+
+CLI creation chooses a random job ID that is not already in the store. Add and
+remove preserve other jobs' original JSON and schedules. Removing an ID that
+matches multiple historical jobs fails without writing; resolve those duplicate
+IDs in `.octos/cron.json` before retrying. The CLI does not automatically rename
+old jobs or coordinate simultaneous writers with a running gateway.
 
 When Matrix is fronted by a BotFather-style management bot, the same cron runtime is also available through natural-language chat commands:
 

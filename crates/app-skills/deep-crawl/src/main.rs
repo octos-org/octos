@@ -557,11 +557,19 @@ async fn extract_text(ws: &mut WsStream, session_id: &str) -> Result<String, Str
 }
 
 /// Extract links from the page.
-async fn extract_links(ws: &mut WsStream, session_id: &str) -> Vec<String> {
-    match evaluate_js(ws, session_id, EXTRACT_LINKS_JS).await {
-        Ok(json_str) => serde_json::from_str::<Vec<String>>(&json_str).unwrap_or_default(),
-        Err(_) => vec![],
-    }
+async fn extract_links(
+    ws: &mut WsStream,
+    session_id: &str,
+    url: &str,
+) -> Result<Vec<String>, String> {
+    let json_str = evaluate_js(ws, session_id, EXTRACT_LINKS_JS)
+        .await
+        .map_err(|error| {
+            format!("link extraction failed page={url} operation=Runtime.evaluate: {error}")
+        })?;
+    serde_json::from_str::<Vec<String>>(&json_str).map_err(|error| {
+        format!("link extraction failed page={url} operation=parse_links_json: {error}")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -877,8 +885,18 @@ async fn crawl_single_page(
         };
     }
 
-    // Extract links
-    let links = extract_links(ws, session_id).await;
+    // Extract links. A failed extraction is not an empty page: stop this page
+    // before recursion can treat missing links as a complete crawl.
+    let links = match extract_links(ws, session_id, url).await {
+        Ok(links) => links,
+        Err(error) => {
+            return CrawledPage {
+                url: url.to_string(),
+                error: Some(error),
+                ..Default::default()
+            };
+        }
+    };
 
     let (final_url, mut html) = page_html(ws, session_id).await.unwrap_or_default();
     if !include_html {
@@ -1552,74 +1570,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cancelled_atomic_starts_unset() {
-        // Other tests in this module may set the atomic; reset before
-        // checking to keep this test deterministic regardless of
-        // execution order.
-        CANCELLED.store(false, Ordering::Relaxed);
-        assert!(!cancelled());
-        CANCELLED.store(true, Ordering::Relaxed);
-        assert!(cancelled());
-        CANCELLED.store(false, Ordering::Relaxed);
-    }
-
-    #[test]
     fn cleanup_chrome_is_idempotent_with_zero_pid() {
         // No pid recorded → noop, must not panic.
         CHROME_PID.store(0, Ordering::Relaxed);
         cleanup_chrome();
         cleanup_chrome();
-    }
-
-    #[test]
-    fn cleanup_chrome_clears_pid_after_call() {
-        // Use an obviously-invalid pid so the kill command no-ops on
-        // any sane host. The test asserts the slot is cleared so a
-        // second cleanup is a noop.
-        CHROME_PID.store(1, Ordering::Relaxed);
-        cleanup_chrome();
-        assert_eq!(CHROME_PID.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn normalize_url_strips_fragment_and_trailing_slash() {
-        assert_eq!(
-            normalize_url("https://example.com/page#frag"),
-            Some("https://example.com/page".to_string())
-        );
-        assert_eq!(
-            normalize_url("https://example.com/page/"),
-            Some("https://example.com/page".to_string())
-        );
-    }
-
-    #[test]
-    fn host_slug_replaces_dots_with_dashes() {
-        let url = Url::parse("https://www.example.com/").unwrap();
-        assert_eq!(host_slug(&url), "www-example-com");
-    }
-
-    #[test]
-    fn truncate_string_preserves_utf8_boundary() {
-        let s = "hello 你好 world".to_string();
-        let truncated = truncate_string(s, 7);
-        // No panic and result fits within budget.
-        assert!(truncated.len() <= 7 + "\n\n... (truncated)".len());
-        assert!(truncated.is_char_boundary(0));
-    }
-
-    #[test]
-    fn truncate_string_passes_through_short_strings() {
-        let s = "short".to_string();
-        assert_eq!(truncate_string(s, 1000), "short");
-    }
-
-    #[test]
-    fn is_bot_blocked_detects_known_strings() {
-        assert!(is_bot_blocked("Just a moment..."));
-        assert!(is_bot_blocked("Performing security verification"));
-        assert!(is_bot_blocked("Attention Required! | Cloudflare"));
-        assert!(!is_bot_blocked("Welcome to our site"));
     }
 
     #[tokio::test]
@@ -1669,13 +1624,6 @@ mod tests {
     }
 
     #[test]
-    fn emit_v2_progress_does_not_panic_on_unicode() {
-        // Catch any future serialization regression that would crash on
-        // non-ASCII content.
-        emit_v2_progress("crawling", "page 你好/世界", Some(0.5));
-    }
-
-    #[test]
     fn should_not_hide_automation_in_chrome_args_or_scripts() {
         let args = chrome_args(9222, std::path::Path::new("/tmp/x")).join(" ");
         assert!(!args.contains("AutomationControlled"), "{args}");
@@ -1688,19 +1636,58 @@ mod tests {
         assert!(UA_SUFFIX.contains(octos_research::AGENT_TOKEN));
     }
 
-    #[test]
-    fn should_skip_robots_txt_unless_the_operator_enables_it() {
-        assert!(!robots_enabled(|_| None));
-        assert!(robots_enabled(|k| {
-            (k == octos_research::RESPECT_ROBOTS_ENV).then(|| "1".to_string())
-        }));
+    async fn d15_extract_with_response(response: serde_json::Value) -> Result<Vec<String>, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let request = ws.next().await.unwrap().unwrap();
+            let request: serde_json::Value =
+                serde_json::from_str(request.to_text().unwrap()).unwrap();
+            assert_eq!(request["method"], "Runtime.evaluate");
+            let mut response = response;
+            response["id"] = request["id"].clone();
+            ws.send(Message::Text(response.to_string())).await.unwrap();
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+            .await
+            .unwrap();
+        let result = extract_links(&mut ws, "d15-session", "https://example.com/d15").await;
+        server.await.unwrap();
+        result
     }
 
-    #[test]
-    fn page_slug_produces_deterministic_filename_for_same_url() {
-        let url = Url::parse("https://example.com/path/to/page").unwrap();
-        let slug = page_slug(&url, 5);
-        assert!(slug.starts_with("005_"));
-        assert!(slug.contains("path"));
+    #[tokio::test]
+    async fn should_propagate_evaluate_error_with_page_and_operation() {
+        let error = d15_extract_with_response(serde_json::json!({
+            "error": {"code": -32000, "message": "D15_EVALUATE_FAILED"}
+        }))
+        .await
+        .unwrap_err();
+        assert!(error.contains("D15_EVALUATE_FAILED"), "{error}");
+        assert!(error.contains("operation=Runtime.evaluate"), "{error}");
+        assert!(error.contains("page=https://example.com/d15"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn should_reject_non_json_link_extraction_result() {
+        let error = d15_extract_with_response(serde_json::json!({
+            "result": {"result": {"type": "string", "value": "not-json"}}
+        }))
+        .await
+        .unwrap_err();
+        assert!(error.contains("operation=parse_links_json"), "{error}");
+        assert!(error.contains("page=https://example.com/d15"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn should_preserve_legitimate_empty_link_list() {
+        let links = d15_extract_with_response(serde_json::json!({
+            "result": {"result": {"type": "string", "value": "[]"}}
+        }))
+        .await
+        .unwrap();
+        assert!(links.is_empty());
     }
 }

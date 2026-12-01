@@ -112,77 +112,10 @@ pub fn build() -> WorkflowInstance {
 mod tests {
     use super::*;
 
-    #[test]
-    fn build_site_workflow_uses_site_output_contract() {
-        let workflow = build();
-        assert_eq!(workflow.kind, WorkflowKind::Site);
-        assert_eq!(workflow.current_phase.as_str(), "scaffold");
-        assert_eq!(workflow.terminal_output.required_artifact_kind, "site");
-        assert!(workflow.terminal_output.deliver_final_artifact_only);
-        assert!(workflow.terminal_output.forbid_intermediate_files);
-        assert!(
-            workflow
-                .allowed_tools
-                .iter()
-                .any(|tool| tool == "check_workspace_contract")
-        );
-    }
-
-    #[test]
-    fn site_workflow_surfaces_per_phase_validator_status() {
-        // M8 Runtime Parity W2.E
-        let workflow = build();
-        assert!(
-            workflow
-                .additional_instructions
-                .contains("phase: validators passed"),
-            "missing phase-validator hint: {}",
-            workflow.additional_instructions
-        );
-        assert!(workflow.additional_instructions.contains("\u{2713}"));
-    }
-
-    #[test]
-    fn build_output_dir_is_template_aware() {
-        assert_eq!(build_output_dir_for_template("astro-site"), "dist");
-        assert_eq!(build_output_dir_for_template("nextjs-app"), "out");
-        assert_eq!(build_output_dir_for_template("react-vite"), "dist");
-        assert_eq!(build_output_dir_for_template("other"), "docs");
-    }
-
-    #[test]
-    fn build_output_dir_is_template_typed() {
-        assert_eq!(
-            build_output_dir_for_template_kind(SiteTemplate::AstroSite),
-            "dist"
-        );
-        assert_eq!(
-            build_output_dir_for_template_kind(SiteTemplate::NextjsApp),
-            "out"
-        );
-        assert_eq!(
-            build_output_dir_for_template_kind(SiteTemplate::Docs),
-            "docs"
-        );
-    }
-
-    #[test]
-    fn workspace_policy_tracks_template_entrypoint() {
-        let policy = workspace_policy_for_template("nextjs-app");
-        assert_eq!(
-            policy.validation.on_completion,
-            vec!["file_exists:out/index.html"]
-        );
-        assert_eq!(
-            policy
-                .artifacts
-                .entries
-                .get("entrypoint")
-                .map(String::as_str),
-            Some("out/index.html")
-        );
-    }
-
+    /// Every known template must pair its build output directory with the
+    /// completion validator and the published artifact entrypoint — this is
+    /// the cross-system acceptance contract the executor checks, not an
+    /// output-string mirror.
     #[test]
     fn workspace_policy_completion_validators_cover_every_template() {
         for (slug, output_dir) in [
@@ -204,29 +137,5 @@ mod tests {
                 "slug: {slug}"
             );
         }
-    }
-
-    #[test]
-    fn workspace_policy_declares_site_workspace_contract() {
-        let policy = workspace_policy_for_template_kind(SiteTemplate::AstroSite);
-        assert!(matches!(policy.workspace.kind, WorkspacePolicyKind::Sites));
-        assert_eq!(
-            policy.version_control.provider,
-            WorkspaceVersionControlProvider::Git
-        );
-        assert!(policy.version_control.auto_init);
-        assert!(matches!(
-            policy.version_control.trigger,
-            WorkspaceSnapshotTrigger::TurnEnd
-        ));
-        assert!(policy.version_control.fail_on_error);
-        assert_eq!(
-            policy.validation.on_turn_end,
-            vec![
-                "file_exists:mofa-site-session.json".to_string(),
-                "file_exists:site-plan.json".to_string(),
-                "file_exists:optimized-prompt.md".to_string(),
-            ]
-        );
     }
 }

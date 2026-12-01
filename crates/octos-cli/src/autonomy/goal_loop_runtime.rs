@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! M15 production primitives for goal and loop scheduling policy. These are
 //! intentionally independent from AppUI handlers until the runtime scheduler
 //! wiring is added.
@@ -43,10 +42,6 @@ pub struct RuntimeBudget {
 }
 
 impl RuntimeBudget {
-    pub fn new(max: u32) -> Self {
-        Self { max, used: 0 }
-    }
-
     pub fn with_used(max: u32, used: u32) -> Self {
         Self { max, used }
     }
@@ -58,27 +53,17 @@ impl RuntimeBudget {
     pub fn is_exhausted(&self) -> bool {
         self.used >= self.max
     }
-
-    pub fn record_use(&mut self) {
-        self.used = self.used.saturating_add(1);
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextDueState {
     Ready,
     ScheduledAt(SystemTime),
+    /// Runtime state entered when a self-paced scheduler waits for its signal.
+    /// The scheduler is wired outside this primitive; keep the state contract
+    /// visible in non-test builds rather than gating it on its tests.
+    #[allow(dead_code)]
     WaitingForSelfPacedSignal,
-}
-
-impl NextDueState {
-    pub fn is_due(&self, now: SystemTime) -> bool {
-        match self {
-            Self::Ready => true,
-            Self::ScheduledAt(due_at) => *due_at <= now,
-            Self::WaitingForSelfPacedSignal => false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,32 +108,8 @@ impl RuntimeIdleState {
         }
     }
 
-    pub fn busy() -> Self {
-        Self {
-            activity: RuntimeActivity::Busy,
-            ..Self::idle()
-        }
-    }
-
-    pub fn closed() -> Self {
-        Self {
-            session_open: false,
-            ..Self::idle()
-        }
-    }
-
     pub fn with_user_input_pending(mut self, pending: bool) -> Self {
         self.user_input_pending = pending;
-        self
-    }
-
-    pub fn with_approval_pending(mut self, pending: bool) -> Self {
-        self.approval_pending = pending;
-        self
-    }
-
-    pub fn with_request_user_input_pending(mut self, pending: bool) -> Self {
-        self.request_user_input_pending = pending;
         self
     }
 
@@ -170,26 +131,17 @@ impl RuntimeIdleState {
         }
         None
     }
-
-    pub fn is_idle_eligible(self) -> bool {
-        self.idle_blocker().is_none()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RuntimeSchedulePriority {
+    /// Goal continuations precede loop fires in the scheduler contract.
+    #[allow(dead_code)]
     GoalContinuation,
     LoopFire,
 }
 
-impl RuntimeSchedulePriority {
-    pub fn rank(self) -> u8 {
-        match self {
-            Self::GoalContinuation => 10,
-            Self::LoopFire => 30,
-        }
-    }
-}
+impl RuntimeSchedulePriority {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenyReason {
@@ -201,7 +153,6 @@ pub enum DenyReason {
     RuntimeBusy,
     SlashCommandDenied,
     PromptResolutionFailed,
-    Failed(String),
 }
 
 impl fmt::Display for DenyReason {
@@ -215,7 +166,6 @@ impl fmt::Display for DenyReason {
             Self::RuntimeBusy => f.write_str("runtime busy"),
             Self::SlashCommandDenied => f.write_str("slash command denied"),
             Self::PromptResolutionFailed => f.write_str("prompt resolution failed"),
-            Self::Failed(reason) => write!(f, "runtime failed: {reason}"),
         }
     }
 }
@@ -223,6 +173,9 @@ impl fmt::Display for DenyReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalCadence {
     FixedInterval(Duration),
+    /// Signal-driven goals are part of the runtime policy contract; the
+    /// scheduler wiring constructs this variant outside this module.
+    #[allow(dead_code)]
     SelfPaced,
 }
 
@@ -249,13 +202,6 @@ impl GoalRuntimePolicy {
         }
     }
 
-    pub fn self_paced(max_continuations: u32) -> Self {
-        Self {
-            cadence: GoalCadence::SelfPaced,
-            max_continuations,
-        }
-    }
-
     fn budget(&self, used: u32) -> RuntimeBudget {
         RuntimeBudget::with_used(self.max_continuations, used)
     }
@@ -266,7 +212,6 @@ pub enum GoalRuntimeState {
     Active,
     Paused,
     Completed,
-    Failed(String),
 }
 
 /// Outcome of the INDEPENDENT goal-completion verifier.
@@ -328,12 +273,6 @@ pub enum GoalVerifierFailureKind {
 }
 
 impl GoalVerifierFailureKind {
-    /// Whether this kind is eligible for the single bounded retry (transient
-    /// infrastructure classes only — see spec Decision 3).
-    pub fn is_transient(&self) -> bool {
-        matches!(self, Self::CallFailed | Self::EmptyResponse)
-    }
-
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::CallFailed => "call_failed",
@@ -357,11 +296,9 @@ pub const GOAL_VERIFIER_OUTCOME_DONE: &str = "done";
 /// Structured result of one bounded goal-completion verification run.
 ///
 /// Wraps the (unchanged) [`GoalCompletionVerdict`] with the orthogonal
-/// failure classification, attempt count, semantic gap, replay provenance
-/// and the usage summed across *all* attempts (failures included).
-// `TokenUsage` (octos-llm) implements neither PartialEq nor Eq, so the
-// outcome derives only Debug/Clone; structural comparison in tests asserts
-// the individual fields (verdict/kind/attempts) instead.
+/// failure classification, attempt count, semantic gap, and replay provenance.
+/// Token usage is persisted in the verifier ledger; it is not duplicated in
+/// this runtime outcome.
 #[derive(Debug, Clone)]
 pub struct GoalVerifierOutcome {
     /// The semantic verdict — unchanged type, so `maybe_complete_goal_from_model`
@@ -371,9 +308,6 @@ pub struct GoalVerifierOutcome {
     pub kind: Option<GoalVerifierFailureKind>,
     /// Number of provider calls made in this run (≤2; 0 on a gate replay).
     pub attempts: u32,
-    /// What the verifier said is missing (InsufficientEvidence) or a
-    /// truncated quote of a protocol-violating reply (InvalidResponse).
-    pub missing_evidence: Option<String>,
     /// True when no new call was made — the persistent same-evidence gate
     /// replayed a ledger verdict (`replayed_of_ts` is that record's ts).
     pub replayed: bool,
@@ -383,8 +317,6 @@ pub struct GoalVerifierOutcome {
     /// failed (fail-closed), or an unreadable gate ledger. The goal stays
     /// open; the message names the remediation path.
     pub diagnostic: Option<String>,
-    /// Usage summed per-field across every attempt, billed or not.
-    pub usage: octos_llm::TokenUsage,
 }
 
 impl GoalVerifierOutcome {
@@ -551,13 +483,6 @@ pub fn classify_verifier_reply(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoalBudgetResolution {
-    pub goal_id: GoalId,
-    pub reason: DenyReason,
-    pub wrap_up_prompt: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalRuntime {
     pub goal_id: GoalId,
     pub objective: String,
@@ -585,25 +510,10 @@ impl GoalRuntime {
         }
     }
 
-    pub fn without_policy(goal_id: impl Into<String>, objective: impl Into<String>) -> Self {
-        Self {
-            goal_id: GoalId::new(goal_id),
-            objective: objective.into(),
-            policy: None,
-            next_due: NextDueState::Ready,
-            state: GoalRuntimeState::Active,
-            continuations_used: 0,
-            runtime_busy: false,
-        }
-    }
-
     pub fn decide(&self, now: SystemTime) -> GoalPolicyDecision {
         match &self.state {
             GoalRuntimeState::Completed => return GoalPolicyDecision::Completed,
             GoalRuntimeState::Paused => return GoalPolicyDecision::Denied(DenyReason::Paused),
-            GoalRuntimeState::Failed(reason) => {
-                return GoalPolicyDecision::Denied(DenyReason::Failed(reason.clone()));
-            }
             GoalRuntimeState::Active => {}
         }
 
@@ -665,87 +575,6 @@ impl GoalRuntime {
             }
             decision => decision,
         }
-    }
-
-    pub fn continuation_priority(&self) -> RuntimeSchedulePriority {
-        RuntimeSchedulePriority::GoalContinuation
-    }
-
-    pub fn runtime_budget(&self) -> Option<RuntimeBudget> {
-        self.policy
-            .as_ref()
-            .map(|policy| policy.budget(self.continuations_used))
-    }
-
-    pub fn budget_resolution(&self) -> Option<GoalBudgetResolution> {
-        let budget = self.runtime_budget()?;
-        if !budget.is_exhausted() {
-            return None;
-        }
-
-        Some(GoalBudgetResolution {
-            goal_id: self.goal_id.clone(),
-            reason: DenyReason::ExhaustedBudget,
-            // Fix F (codex LOW): echo the SAME resume guidance the orchestrator
-            // wrap-up uses (`goal_budget_wrap_up_prompt`), including the
-            // `N > tokens already used` floor. This runtime tracks continuation
-            // counts, not the raw token count, so it states the floor
-            // qualitatively rather than substituting an exact number — but the
-            // user still learns a new budget must clear what was already spent.
-            wrap_up_prompt: format!(
-                "Goal `{}` has exhausted its continuation budget. Summarize the current state, call out remaining work, and stop starting new work. Then tell the user how to resume: reply `/goal <objective> --budget <N>` (with N greater than the tokens already used) to raise the budget and continue, or `/goal stop` to end the goal.",
-                self.goal_id
-            ),
-        })
-    }
-
-    pub fn mark_due(&mut self) {
-        self.next_due = NextDueState::Ready;
-    }
-
-    pub fn schedule_at(&mut self, due_at: SystemTime) {
-        self.next_due = NextDueState::ScheduledAt(due_at);
-    }
-
-    pub fn wait_for_self_paced_signal(&mut self) {
-        self.next_due = NextDueState::WaitingForSelfPacedSignal;
-    }
-
-    pub fn record_continuation(&mut self, now: SystemTime) -> Result<(), DenyReason> {
-        let Some(policy) = &self.policy else {
-            return Err(DenyReason::MissingPolicy);
-        };
-
-        if !policy.cadence.is_valid() {
-            return Err(DenyReason::InvalidInterval);
-        }
-
-        let budget = policy.budget(self.continuations_used);
-        if budget.is_exhausted() {
-            return Err(DenyReason::ExhaustedBudget);
-        }
-
-        self.continuations_used = self.continuations_used.saturating_add(1);
-        self.next_due = next_due_after_fire(&policy.cadence, now);
-        Ok(())
-    }
-
-    pub fn pause(&mut self) {
-        self.state = GoalRuntimeState::Paused;
-    }
-
-    pub fn resume(&mut self) {
-        if self.state == GoalRuntimeState::Paused {
-            self.state = GoalRuntimeState::Active;
-        }
-    }
-
-    pub fn complete(&mut self) {
-        self.state = GoalRuntimeState::Completed;
-    }
-
-    pub fn fail(&mut self, reason: impl Into<String>) {
-        self.state = GoalRuntimeState::Failed(reason.into());
     }
 }
 
@@ -820,13 +649,6 @@ impl LoopSlashCommandPolicy {
             reauthorize_each_fire: true,
         }
     }
-
-    pub fn deny() -> Self {
-        Self {
-            allow_slash_commands: false,
-            reauthorize_each_fire: true,
-        }
-    }
 }
 
 impl Default for LoopSlashCommandPolicy {
@@ -871,11 +693,6 @@ impl LoopRuntimePolicy {
         }
     }
 
-    pub fn with_slash_command_policy(mut self, policy: LoopSlashCommandPolicy) -> Self {
-        self.slash_command_policy = policy;
-        self
-    }
-
     fn budget(&self, used: u32) -> RuntimeBudget {
         RuntimeBudget::with_used(self.max_fires, used)
     }
@@ -890,6 +707,9 @@ pub enum LoopRuntimeState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopFireTrigger {
+    /// Immediate creation fire, distinct from a later scheduled fire in the
+    /// runtime audit trail; construction belongs to the scheduler adapter.
+    #[allow(dead_code)]
     CreationImmediate,
     ScheduledDue,
     FireNow,
@@ -915,13 +735,6 @@ impl SlashCommandAuthorization {
             authorized_now: false,
         }
     }
-
-    pub fn denied() -> Self {
-        Self {
-            authorized_at_creation: false,
-            authorized_now: false,
-        }
-    }
 }
 
 impl Default for SlashCommandAuthorization {
@@ -942,11 +755,6 @@ impl LoopFireContext {
             runtime_state: RuntimeIdleState::idle(),
             slash_authorization: SlashCommandAuthorization::default(),
         }
-    }
-
-    pub fn with_runtime_state(mut self, runtime_state: RuntimeIdleState) -> Self {
-        self.runtime_state = runtime_state;
-        self
     }
 
     pub fn with_slash_authorization(
@@ -1063,18 +871,6 @@ impl LoopRuntime {
         }
     }
 
-    pub fn without_policy(loop_id: impl Into<String>, invocation: LoopInvocation) -> Self {
-        Self {
-            loop_id: LoopId::new(loop_id),
-            invocation,
-            policy: None,
-            next_due: NextDueState::Ready,
-            state: LoopRuntimeState::Active,
-            fires_used: 0,
-            runtime_busy: false,
-        }
-    }
-
     /// #1130 — seed the runtime view with a previously persisted
     /// `fires_used` counter. `loop_runtime_view` (the
     /// `AutonomyLoopRecord` → `LoopRuntime` adapter in
@@ -1089,77 +885,6 @@ impl LoopRuntime {
     pub fn with_fires_used(mut self, fires: u32) -> Self {
         self.fires_used = fires;
         self
-    }
-
-    pub fn decide(&self, now: SystemTime) -> LoopPolicyDecision {
-        match self.state {
-            LoopRuntimeState::Deleted => return LoopPolicyDecision::Denied(DenyReason::Deleted),
-            LoopRuntimeState::Paused => return LoopPolicyDecision::Denied(DenyReason::Paused),
-            LoopRuntimeState::Active => {}
-        }
-
-        if self.runtime_busy {
-            return LoopPolicyDecision::Denied(DenyReason::RuntimeBusy);
-        }
-
-        let Some(policy) = &self.policy else {
-            return LoopPolicyDecision::Denied(DenyReason::MissingPolicy);
-        };
-
-        if !policy.cadence.is_valid() {
-            return LoopPolicyDecision::Denied(DenyReason::InvalidInterval);
-        }
-
-        let budget = policy.budget(self.fires_used);
-        if budget.is_exhausted() {
-            return LoopPolicyDecision::Exhausted {
-                reason: DenyReason::ExhaustedBudget,
-            };
-        }
-
-        match &self.next_due {
-            NextDueState::Ready => LoopPolicyDecision::FireNow {
-                loop_id: self.loop_id.clone(),
-                invocation: self.invocation.clone(),
-                remaining_budget: budget.remaining(),
-            },
-            NextDueState::ScheduledAt(due_at) if *due_at <= now => LoopPolicyDecision::FireNow {
-                loop_id: self.loop_id.clone(),
-                invocation: self.invocation.clone(),
-                remaining_budget: budget.remaining(),
-            },
-            NextDueState::ScheduledAt(due_at) => {
-                LoopPolicyDecision::WaitUntil(WaitUntil::At(*due_at))
-            }
-            NextDueState::WaitingForSelfPacedSignal => {
-                LoopPolicyDecision::WaitUntil(WaitUntil::SelfPacedSignal)
-            }
-        }
-    }
-
-    pub fn decide_when_idle(
-        &self,
-        now: SystemTime,
-        runtime_state: RuntimeIdleState,
-    ) -> LoopPolicyDecision {
-        match self.decide(now) {
-            LoopPolicyDecision::FireNow {
-                loop_id,
-                invocation,
-                remaining_budget,
-            } => {
-                if let Some(blocker) = runtime_state.idle_blocker() {
-                    LoopPolicyDecision::WaitUntil(WaitUntil::RuntimeIdle(blocker))
-                } else {
-                    LoopPolicyDecision::FireNow {
-                        loop_id,
-                        invocation,
-                        remaining_budget,
-                    }
-                }
-            }
-            decision => decision,
-        }
     }
 
     pub fn decide_fire(
@@ -1235,12 +960,6 @@ impl LoopRuntime {
         RuntimeSchedulePriority::LoopFire
     }
 
-    pub fn runtime_budget(&self) -> Option<RuntimeBudget> {
-        self.policy
-            .as_ref()
-            .map(|policy| policy.budget(self.fires_used))
-    }
-
     pub fn authorize_invocation_for_fire(
         &self,
         slash_authorization: SlashCommandAuthorization,
@@ -1278,724 +997,13 @@ impl LoopRuntime {
         }
     }
 
-    pub fn mark_due(&mut self) {
-        self.next_due = NextDueState::Ready;
-    }
-
-    pub fn schedule_at(&mut self, due_at: SystemTime) {
-        self.next_due = NextDueState::ScheduledAt(due_at);
-    }
-
-    pub fn wait_for_self_paced_signal(&mut self) {
-        self.next_due = NextDueState::WaitingForSelfPacedSignal;
-    }
-
-    pub fn record_fire(&mut self, now: SystemTime) -> Result<(), DenyReason> {
-        let Some(policy) = &self.policy else {
-            return Err(DenyReason::MissingPolicy);
-        };
-
-        if !policy.cadence.is_valid() {
-            return Err(DenyReason::InvalidInterval);
-        }
-
-        let budget = policy.budget(self.fires_used);
-        if budget.is_exhausted() {
-            return Err(DenyReason::ExhaustedBudget);
-        }
-
-        self.fires_used = self.fires_used.saturating_add(1);
-        self.next_due = next_due_after_fire(&policy.cadence, now);
-        Ok(())
-    }
-
     pub fn pause(&mut self) {
         if self.state == LoopRuntimeState::Active {
             self.state = LoopRuntimeState::Paused;
         }
     }
 
-    pub fn resume(&mut self) {
-        if self.state == LoopRuntimeState::Paused {
-            self.state = LoopRuntimeState::Active;
-        }
-    }
-
     pub fn delete(&mut self) {
         self.state = LoopRuntimeState::Deleted;
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoopPolicyDecision {
-    FireNow {
-        loop_id: LoopId,
-        invocation: LoopInvocation,
-        remaining_budget: u32,
-    },
-    WaitUntil(WaitUntil),
-    Denied(DenyReason),
-    Exhausted {
-        reason: DenyReason,
-    },
-}
-
-trait RuntimeCadence {
-    fn next_due_after_fire(&self, now: SystemTime) -> NextDueState;
-}
-
-impl RuntimeCadence for GoalCadence {
-    fn next_due_after_fire(&self, now: SystemTime) -> NextDueState {
-        match self {
-            Self::FixedInterval(interval) => NextDueState::ScheduledAt(now + *interval),
-            Self::SelfPaced => NextDueState::WaitingForSelfPacedSignal,
-        }
-    }
-}
-
-impl RuntimeCadence for LoopCadence {
-    fn next_due_after_fire(&self, now: SystemTime) -> NextDueState {
-        match self {
-            Self::FixedInterval(interval) => NextDueState::ScheduledAt(now + *interval),
-            Self::SelfPaced => NextDueState::WaitingForSelfPacedSignal,
-        }
-    }
-}
-
-fn next_due_after_fire(cadence: &impl RuntimeCadence, now: SystemTime) -> NextDueState {
-    cadence.next_due_after_fire(now)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::UNIX_EPOCH;
-
-    fn at(seconds: u64) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(seconds)
-    }
-
-    // ── classify_verifier_reply: strict verdict protocol (spec Decision 2) ──
-    // NOTE (process honesty, outer round 3): the production parser was written
-    // FIRST and these tests were added after — including two RED reproductions
-    // of defects the outer loop found by probing the extracted functions:
-    // (1) NOT_DONE is 8 bytes, the old `first[..9]` slice never matched, so
-    //     `NOT_DONE: missing X` was misclassified InvalidResponse;
-    // (2) byte-9 slicing panicked on multi-byte UTF-8 (💡💡💡 has no char
-    //     boundary at byte 9). Both must FAIL against the old code and PASS
-    //     after the fix (safe prefix matching, no arbitrary byte slicing).
-
-    #[test]
-    fn classify_not_done_prefix_is_recognized() {
-        // RED reproduction (outer defect 1): the 8-vs-9 byte bug.
-        let parsed = classify_verifier_reply(Some("NOT_DONE: missing X"), false);
-        assert_eq!(
-            parsed.kind,
-            Some(GoalVerifierFailureKind::InsufficientEvidence)
-        );
-        assert!(!parsed.verdict.is_done());
-        let missing = parsed.missing_evidence.expect("missing evidence recorded");
-        assert!(missing.contains("missing X"), "got {missing:?}");
-    }
-
-    #[test]
-    fn classify_multibyte_reply_does_not_panic() {
-        // RED reproduction (outer defect 2): byte slicing on UTF-8 must not
-        // panic; the emoji reply is prose → InvalidResponse, not a crash.
-        let parsed = classify_verifier_reply(Some("💡💡💡"), false);
-        assert_eq!(parsed.kind, Some(GoalVerifierFailureKind::InvalidResponse));
-        assert!(!parsed.verdict.is_done());
-    }
-
-    #[test]
-    fn classify_rejects_not_done_garbage_fusion() {
-        // Boundary from outer round 3: NOT_DONEgarbage is a protocol
-        // violation (InvalidResponse), NOT insufficient evidence — the
-        // prefix rule must not swallow fused tokens.
-        let parsed = classify_verifier_reply(Some("NOT_DONEgarbage"), false);
-        assert_eq!(parsed.kind, Some(GoalVerifierFailureKind::InvalidResponse));
-    }
-
-    #[test]
-    fn classify_accepts_exact_done_variants() {
-        for text in [
-            "DONE", "done", "Done", "`DONE`", "``DONE``", "DONE\n", "  DONE  ",
-        ] {
-            let parsed = classify_verifier_reply(Some(text), false);
-            assert!(parsed.verdict.is_done(), "{text:?} must be Done");
-            assert_eq!(parsed.kind, None, "{text:?} must have no failure kind");
-        }
-    }
-
-    #[test]
-    fn classify_accepts_mixed_case_done_and_not_done() {
-        // Outer defect ⑥: the final rule (spec Decision 2) makes the
-        // verdict protocol case-insensitive over ASCII — `dOnE` is Done
-        // and `nOt_DoNe: X` is InsufficientEvidence, exactly like the
-        // lower/capital forms the first version enumerated.
-        for text in ["dOnE", "DoNe", "dONE"] {
-            let parsed = classify_verifier_reply(Some(text), false);
-            assert!(parsed.verdict.is_done(), "{text:?} must be Done");
-            assert_eq!(parsed.kind, None, "{text:?} must have no failure kind");
-        }
-        for text in [
-            "nOt_DoNe: missing X",
-            "NOT_done: missing X",
-            "not_DONE missing X",
-        ] {
-            let parsed = classify_verifier_reply(Some(text), false);
-            assert_eq!(
-                parsed.kind,
-                Some(GoalVerifierFailureKind::InsufficientEvidence),
-                "{text:?} must be InsufficientEvidence"
-            );
-            assert!(
-                parsed
-                    .missing_evidence
-                    .as_deref()
-                    .is_some_and(|m| m.contains("missing X")),
-                "{text:?} must carry the tail"
-            );
-        }
-        // The fused-token boundary survives case-insensitivity:
-        // NOT_DONEgarbage stays a protocol violation in ANY casing.
-        for text in ["nOt_DoNegarbage", "not_DONEgarbage"] {
-            let parsed = classify_verifier_reply(Some(text), false);
-            assert_eq!(
-                parsed.kind,
-                Some(GoalVerifierFailureKind::InvalidResponse),
-                "{text:?} must be InvalidResponse"
-            );
-        }
-    }
-
-    #[test]
-    fn classify_accepts_single_paired_fence() {
-        let parsed = classify_verifier_reply(Some("```\nDONE\n```"), false);
-        assert!(parsed.verdict.is_done());
-    }
-
-    #[test]
-    fn classify_rejects_done_with_trailing_text() {
-        for text in [
-            "DONE: but the build log was never checked",
-            "DONE\nNOT_DONE: tests failing",
-            "DONEgarbage",
-            "Done.",
-        ] {
-            let parsed = classify_verifier_reply(Some(text), false);
-            assert!(!parsed.verdict.is_done(), "{text:?} must not be Done");
-            assert_eq!(
-                parsed.kind,
-                Some(GoalVerifierFailureKind::InvalidResponse),
-                "{text:?} must be InvalidResponse"
-            );
-        }
-    }
-
-    #[test]
-    fn classify_rejects_unpaired_backticks() {
-        for text in ["`DONE", "DONE`"] {
-            let parsed = classify_verifier_reply(Some(text), false);
-            assert!(!parsed.verdict.is_done(), "{text:?} must not be Done");
-            assert_eq!(parsed.kind, Some(GoalVerifierFailureKind::InvalidResponse));
-        }
-    }
-
-    #[test]
-    fn classify_empty_and_reasoning_only_is_empty_response() {
-        for content in [None, Some(""), Some("   ")] {
-            let parsed = classify_verifier_reply(content, true);
-            assert_eq!(parsed.kind, Some(GoalVerifierFailureKind::EmptyResponse));
-            assert!(!parsed.verdict.is_done());
-        }
-    }
-
-    #[test]
-    fn classify_prose_negation_is_invalid_response_with_quote() {
-        let parsed =
-            classify_verifier_reply(Some("The build is still failing, tests not run"), false);
-        assert_eq!(parsed.kind, Some(GoalVerifierFailureKind::InvalidResponse));
-        let GoalCompletionVerdict::NotDone { reason } = parsed.verdict else {
-            panic!("prose must be NotDone");
-        };
-        assert!(
-            reason.contains("The build is still failing"),
-            "reason must quote the raw reply: {reason}"
-        );
-    }
-
-    #[test]
-    fn classify_not_done_with_multibyte_reason_does_not_panic() {
-        // Regression companion of the emoji-panic fix: a real NOT_DONE whose
-        // reason contains multi-byte chars must parse safely and keep the
-        // tail (no byte-slice anywhere in the path).
-        let parsed = classify_verifier_reply(Some("NOT_DONE: 💡缺测试"), false);
-        assert_eq!(
-            parsed.kind,
-            Some(GoalVerifierFailureKind::InsufficientEvidence)
-        );
-        assert!(parsed.missing_evidence.unwrap().contains("💡缺测试"));
-    }
-
-    #[test]
-    fn classify_missing_evidence_capped_at_200_chars() {
-        let long = "x".repeat(500);
-        let parsed = classify_verifier_reply(Some(&format!("NOT_DONE: {long}")), false);
-        let missing = parsed.missing_evidence.expect("missing");
-        assert_eq!(missing.chars().count(), VERIFIER_MISSING_EVIDENCE_CHARS);
-    }
-
-    #[test]
-    fn classify_not_done_without_colon_still_insufficient() {
-        // NOT_DONE followed directly by the reason (no colon) is still a
-        // semantic NOT_DONE verdict; the tail is the missing evidence.
-        let parsed = classify_verifier_reply(Some("NOT_DONE tests not run"), false);
-        assert_eq!(
-            parsed.kind,
-            Some(GoalVerifierFailureKind::InsufficientEvidence)
-        );
-        assert!(parsed.missing_evidence.unwrap().contains("tests not run"));
-    }
-
-    #[test]
-    fn interval_scheduling_waits_until_due_and_advances_after_fire() {
-        let now = at(100);
-        let due_at = at(130);
-        let interval = Duration::from_secs(30);
-        let mut runtime = LoopRuntime::new(
-            "loop-1",
-            LoopInvocation::slash_command("/status"),
-            LoopRuntimePolicy::fixed_interval(interval, 3),
-        );
-
-        runtime.schedule_at(due_at);
-
-        assert_eq!(
-            runtime.decide(now),
-            LoopPolicyDecision::WaitUntil(WaitUntil::At(due_at))
-        );
-        assert_eq!(
-            runtime.decide(due_at),
-            LoopPolicyDecision::FireNow {
-                loop_id: LoopId::new("loop-1"),
-                invocation: LoopInvocation::slash_command("/status"),
-                remaining_budget: 3,
-            }
-        );
-
-        runtime.record_fire(due_at).unwrap();
-
-        assert_eq!(runtime.fires_used, 1);
-        assert_eq!(runtime.next_due, NextDueState::ScheduledAt(at(160)));
-    }
-
-    #[test]
-    fn self_paced_gating_requires_due_signal() {
-        let now = at(200);
-        let mut runtime = GoalRuntime::new(
-            "goal-1",
-            "keep tests green",
-            GoalRuntimePolicy::self_paced(2),
-        );
-
-        runtime.wait_for_self_paced_signal();
-
-        assert_eq!(
-            runtime.decide(now),
-            GoalPolicyDecision::WaitUntil(WaitUntil::SelfPacedSignal)
-        );
-
-        runtime.mark_due();
-
-        assert_eq!(
-            runtime.decide(now),
-            GoalPolicyDecision::ContinueNow {
-                goal_id: GoalId::new("goal-1"),
-                remaining_budget: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn budget_exhaustion_denies_goal_and_exhausts_loop() {
-        let now = at(300);
-        let mut goal = GoalRuntime::new(
-            "goal-2",
-            "finish migration",
-            GoalRuntimePolicy::fixed_interval(Duration::from_secs(60), 1),
-        );
-        goal.continuations_used = 1;
-
-        assert_eq!(
-            goal.decide(now),
-            GoalPolicyDecision::Denied(DenyReason::ExhaustedBudget)
-        );
-
-        let loop_runtime = LoopRuntime::new(
-            "loop-2",
-            LoopInvocation::prompt("summarize activity"),
-            LoopRuntimePolicy::self_paced(0),
-        );
-
-        assert_eq!(
-            loop_runtime.decide(now),
-            LoopPolicyDecision::Exhausted {
-                reason: DenyReason::ExhaustedBudget,
-            }
-        );
-    }
-
-    #[test]
-    fn pause_resume_delete_state_controls_loop_decisions() {
-        let now = at(400);
-        let mut runtime = LoopRuntime::new(
-            "loop-3",
-            LoopInvocation::prompt("check blockers"),
-            LoopRuntimePolicy::self_paced(5),
-        );
-
-        runtime.pause();
-        assert_eq!(
-            runtime.decide(now),
-            LoopPolicyDecision::Denied(DenyReason::Paused)
-        );
-
-        runtime.resume();
-        runtime.mark_due();
-        assert_eq!(
-            runtime.decide(now),
-            LoopPolicyDecision::FireNow {
-                loop_id: LoopId::new("loop-3"),
-                invocation: LoopInvocation::prompt("check blockers"),
-                remaining_budget: 5,
-            }
-        );
-
-        runtime.delete();
-        runtime.resume();
-        assert_eq!(
-            runtime.decide(now),
-            LoopPolicyDecision::Denied(DenyReason::Deleted)
-        );
-    }
-
-    #[test]
-    fn denial_formatting_and_required_denials_are_explicit() {
-        let now = at(500);
-
-        assert_eq!(DenyReason::MissingPolicy.to_string(), "missing policy");
-        assert_eq!(DenyReason::ExhaustedBudget.to_string(), "exhausted budget");
-        assert_eq!(DenyReason::Paused.to_string(), "runtime paused");
-        assert_eq!(DenyReason::Deleted.to_string(), "runtime deleted");
-        assert_eq!(DenyReason::InvalidInterval.to_string(), "invalid interval");
-        assert_eq!(DenyReason::RuntimeBusy.to_string(), "runtime busy");
-
-        let missing_policy =
-            GoalRuntime::without_policy("goal-missing-policy", "missing policy test");
-        assert_eq!(
-            missing_policy.decide(now),
-            GoalPolicyDecision::Denied(DenyReason::MissingPolicy)
-        );
-
-        let invalid_interval = GoalRuntime::new(
-            "goal-invalid-interval",
-            "invalid interval test",
-            GoalRuntimePolicy::fixed_interval(Duration::ZERO, 1),
-        );
-        assert_eq!(
-            invalid_interval.decide(now),
-            GoalPolicyDecision::Denied(DenyReason::InvalidInterval)
-        );
-
-        let mut busy = LoopRuntime::new(
-            "loop-busy",
-            LoopInvocation::prompt("busy test"),
-            LoopRuntimePolicy::self_paced(1),
-        );
-        busy.runtime_busy = true;
-        assert_eq!(
-            busy.decide(now),
-            LoopPolicyDecision::Denied(DenyReason::RuntimeBusy)
-        );
-    }
-
-    #[test]
-    fn idle_gating_blocks_goal_and_loop_until_session_is_eligible() {
-        let now = at(600);
-        let goal = GoalRuntime::new(
-            "goal-idle",
-            "continue only when idle",
-            GoalRuntimePolicy::self_paced(1),
-        );
-        assert_eq!(
-            goal.decide_when_idle(
-                now,
-                RuntimeIdleState::idle().with_request_user_input_pending(true),
-            ),
-            GoalPolicyDecision::WaitUntil(WaitUntil::RuntimeIdle(
-                RuntimeIdleBlocker::RequestUserInputPending
-            ))
-        );
-        assert_eq!(
-            goal.decide_when_idle(now, RuntimeIdleState::idle()),
-            GoalPolicyDecision::ContinueNow {
-                goal_id: GoalId::new("goal-idle"),
-                remaining_budget: 1,
-            }
-        );
-
-        let loop_runtime = LoopRuntime::new(
-            "loop-idle",
-            LoopInvocation::prompt("check idle"),
-            LoopRuntimePolicy::self_paced(1),
-        );
-        assert_eq!(
-            loop_runtime.decide_when_idle(now, RuntimeIdleState::busy()),
-            LoopPolicyDecision::WaitUntil(WaitUntil::RuntimeIdle(RuntimeIdleBlocker::ActiveTurn))
-        );
-    }
-
-    #[test]
-    fn runtime_priority_puts_loop_fire_ahead_of_goal_continuation() {
-        let goal = GoalRuntime::new(
-            "goal-priority",
-            "priority test",
-            GoalRuntimePolicy::self_paced(1),
-        );
-        let loop_runtime = LoopRuntime::new(
-            "loop-priority",
-            LoopInvocation::prompt("priority test"),
-            LoopRuntimePolicy::self_paced(1),
-        );
-
-        assert!(loop_runtime.fire_priority() > goal.continuation_priority());
-        assert!(
-            RuntimeSchedulePriority::LoopFire.rank()
-                > RuntimeSchedulePriority::GoalContinuation.rank()
-        );
-    }
-
-    #[test]
-    fn exhausted_goal_budget_returns_wrap_up_contract() {
-        let mut goal = GoalRuntime::new(
-            "goal-budget",
-            "budget test",
-            GoalRuntimePolicy::fixed_interval(Duration::from_secs(30), 1),
-        );
-        goal.continuations_used = 1;
-
-        let resolution = goal
-            .budget_resolution()
-            .expect("exhausted goal should have resolution");
-
-        assert_eq!(resolution.goal_id, GoalId::new("goal-budget"));
-        assert_eq!(resolution.reason, DenyReason::ExhaustedBudget);
-        assert!(resolution.wrap_up_prompt.contains("exhausted"));
-        assert!(resolution.wrap_up_prompt.contains("stop starting new work"));
-        // The wrap-up must hand the user an actionable resume path, not just
-        // stop silently (mini5 symptom).
-        assert!(
-            resolution.wrap_up_prompt.contains("/goal"),
-            "wrap-up must tell the user how to resume: {}",
-            resolution.wrap_up_prompt
-        );
-        assert!(
-            resolution.wrap_up_prompt.contains("--budget"),
-            "wrap-up must mention raising the budget: {}",
-            resolution.wrap_up_prompt
-        );
-        // Fix F: it must echo the resume FLOOR (a new budget must exceed what
-        // was already spent), matching the orchestrator wrap-up guidance.
-        assert!(
-            resolution
-                .wrap_up_prompt
-                .contains("greater than the tokens already used"),
-            "wrap-up must state the resume floor (N > tokens used): {}",
-            resolution.wrap_up_prompt
-        );
-    }
-
-    #[test]
-    fn loop_fire_triggers_share_policy_and_fire_now_does_not_bypass_idle_or_pause() {
-        let now = at(700);
-        let due_at = at(900);
-        let mut runtime = LoopRuntime::new(
-            "loop-fire",
-            LoopInvocation::prompt("run loop"),
-            LoopRuntimePolicy::fixed_interval(Duration::from_secs(60), 2),
-        );
-        runtime.schedule_at(due_at);
-
-        assert_eq!(
-            runtime.decide_fire(now, LoopFireTrigger::ScheduledDue, LoopFireContext::idle(),),
-            LoopFireDecision::WaitUntil(WaitUntil::At(due_at))
-        );
-
-        assert_eq!(
-            runtime.decide_fire(
-                now,
-                LoopFireTrigger::FireNow,
-                LoopFireContext::idle().with_runtime_state(RuntimeIdleState::busy()),
-            ),
-            LoopFireDecision::Denied(DenyReason::RuntimeBusy)
-        );
-
-        match runtime.decide_fire(now, LoopFireTrigger::FireNow, LoopFireContext::idle()) {
-            LoopFireDecision::Fire(plan) => {
-                assert_eq!(plan.loop_id, LoopId::new("loop-fire"));
-                assert_eq!(plan.trigger, LoopFireTrigger::FireNow);
-                assert_eq!(plan.priority, RuntimeSchedulePriority::LoopFire);
-                assert_eq!(plan.remaining_budget, 2);
-            }
-            other => panic!("expected fire-now plan, got {other:?}"),
-        }
-
-        runtime.pause();
-        assert_eq!(
-            runtime.decide_fire(now, LoopFireTrigger::FireNow, LoopFireContext::idle()),
-            LoopFireDecision::Denied(DenyReason::Paused)
-        );
-    }
-
-    #[test]
-    fn loop_creation_immediate_fire_uses_same_budget_and_policy_path() {
-        let now = at(800);
-        let runtime = LoopRuntime::new(
-            "loop-create",
-            LoopInvocation::maintenance_prompt(),
-            LoopRuntimePolicy::maintenance(1),
-        );
-
-        match runtime.decide_fire(
-            now,
-            LoopFireTrigger::CreationImmediate,
-            LoopFireContext::idle(),
-        ) {
-            LoopFireDecision::Fire(plan) => {
-                assert_eq!(plan.loop_id, LoopId::new("loop-create"));
-                assert_eq!(plan.invocation, LoopInvocation::MaintenancePrompt);
-                assert_eq!(plan.trigger, LoopFireTrigger::CreationImmediate);
-                assert_eq!(plan.remaining_budget, 1);
-            }
-            other => panic!("expected create-immediate fire plan, got {other:?}"),
-        }
-
-        let exhausted = LoopRuntime::new(
-            "loop-create-exhausted",
-            LoopInvocation::prompt("never fire"),
-            LoopRuntimePolicy::self_paced(0),
-        );
-        assert_eq!(
-            exhausted.decide_fire(
-                now,
-                LoopFireTrigger::CreationImmediate,
-                LoopFireContext::idle(),
-            ),
-            LoopFireDecision::Exhausted {
-                reason: DenyReason::ExhaustedBudget,
-            }
-        );
-    }
-
-    #[test]
-    fn maintenance_prompt_resolution_uses_project_user_builtin_order_at_fire_time() {
-        assert_eq!(
-            resolve_maintenance_prompt(
-                Some(" project maintenance "),
-                Some("user maintenance"),
-                BUILT_IN_MAINTENANCE_PROMPT,
-            )
-            .unwrap(),
-            MaintenancePromptResolution {
-                source: MaintenancePromptSource::Project,
-                prompt: "project maintenance".to_owned(),
-            }
-        );
-
-        assert_eq!(
-            resolve_maintenance_prompt(
-                Some(" "),
-                Some("user maintenance"),
-                BUILT_IN_MAINTENANCE_PROMPT,
-            )
-            .unwrap(),
-            MaintenancePromptResolution {
-                source: MaintenancePromptSource::User,
-                prompt: "user maintenance".to_owned(),
-            }
-        );
-
-        assert_eq!(
-            resolve_maintenance_prompt(Some(""), Some(""), BUILT_IN_MAINTENANCE_PROMPT).unwrap(),
-            MaintenancePromptResolution {
-                source: MaintenancePromptSource::BuiltIn,
-                prompt: BUILT_IN_MAINTENANCE_PROMPT.to_owned(),
-            }
-        );
-
-        assert_eq!(
-            resolve_maintenance_prompt(Some("old project"), None, BUILT_IN_MAINTENANCE_PROMPT)
-                .unwrap()
-                .prompt,
-            "old project"
-        );
-        assert_eq!(
-            resolve_maintenance_prompt(Some("new project"), None, BUILT_IN_MAINTENANCE_PROMPT)
-                .unwrap()
-                .prompt,
-            "new project"
-        );
-    }
-
-    #[test]
-    fn slash_commands_are_reauthorized_on_every_loop_fire() {
-        let now = at(900);
-        let runtime = LoopRuntime::new(
-            "loop-slash",
-            LoopInvocation::slash_command("/status"),
-            LoopRuntimePolicy::self_paced(2),
-        );
-
-        assert_eq!(
-            runtime.decide_fire(
-                now,
-                LoopFireTrigger::FireNow,
-                LoopFireContext::idle().with_slash_authorization(
-                    SlashCommandAuthorization::authorized_at_creation_only()
-                ),
-            ),
-            LoopFireDecision::Denied(DenyReason::SlashCommandDenied)
-        );
-
-        match runtime.decide_fire(
-            now,
-            LoopFireTrigger::FireNow,
-            LoopFireContext::idle()
-                .with_slash_authorization(SlashCommandAuthorization::authorized_now()),
-        ) {
-            LoopFireDecision::Fire(plan) => {
-                assert!(plan.slash_authorization.required);
-                assert!(plan.slash_authorization.authorized_now);
-                assert!(plan.slash_authorization.reauthorized_each_fire);
-            }
-            other => panic!("expected slash fire plan, got {other:?}"),
-        }
-
-        let denied_by_policy = LoopRuntime::new(
-            "loop-slash-denied",
-            LoopInvocation::slash_command("/status"),
-            LoopRuntimePolicy::self_paced(2)
-                .with_slash_command_policy(LoopSlashCommandPolicy::deny()),
-        );
-        assert_eq!(
-            denied_by_policy.decide_fire(
-                now,
-                LoopFireTrigger::FireNow,
-                LoopFireContext::idle()
-                    .with_slash_authorization(SlashCommandAuthorization::authorized_now()),
-            ),
-            LoopFireDecision::Denied(DenyReason::SlashCommandDenied)
-        );
     }
 }

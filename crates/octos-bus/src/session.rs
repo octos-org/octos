@@ -5,12 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use lru::LruCache;
 use metrics::counter;
 use octos_core::{Message, MessageRole, SessionKey};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
+
+#[path = "session_lifecycle.rs"]
+mod lifecycle;
+#[path = "session_mutations.rs"]
+mod mutations;
 
 /// Current schema version for session JSONL files. Version 2 is the sealed
 /// segments era: every reader refuses a newer version, so a build from
@@ -31,9 +36,10 @@ const CURRENT_SESSION_SCHEMA: u32 = 2;
 /// same lock, so observer fires preserve commit order per session.
 ///
 /// The seq passed to the observer is the row's index in the durable
-/// transcript: on the `SessionHandle` path it is read back from the
-/// on-disk file under the persist lock; on the `SessionManager` path it is
-/// the merged in-memory mirror's `messages.len() - 1` after the append.
+/// transcript: on the `SessionHandle` path it advances the shared on-disk
+/// high-watermark under the persist lock (with a strict disk-read fallback);
+/// on the `SessionManager` path it is the merged in-memory mirror's
+/// `messages.len() - 1` after the append.
 ///
 /// Errors raised by an observer are logged and dropped: the durable commit
 /// has already happened, and the observer is best-effort fan-out for
@@ -154,13 +160,19 @@ fn rewrite_tmp_path(target: &Path) -> PathBuf {
     target.with_extension(format!("jsonl.{pid}-{seq}.tmp"))
 }
 
+#[path = "session_search.rs"]
+pub mod search;
+
+#[path = "session_tail.rs"]
+mod tail;
+
 /// Seal a torn tail before appending: if the file is non-empty and does
 /// not end in a newline (a crash split an earlier write), write the
 /// missing terminator first so the next row can never fuse with the torn
 /// bytes into one unparseable line. The torn bytes are preserved, never
 /// truncated — they may be a complete row that merely lost its
-/// terminator; the read path skips what it cannot parse. Mirrors
-/// `supervisor_store::write_rows_sealed_locked`.
+/// terminator. An incomplete JSON tail receives an adjacent offset/hash receipt
+/// so strict writers can recognize this exact repair after later appends.
 ///
 /// Callers serialize appends per session key (the persist lock), like the
 /// supervisor store's append lock; the seal does not defend against
@@ -168,16 +180,7 @@ fn rewrite_tmp_path(target: &Path) -> PathBuf {
 ///
 /// O_APPEND: the sealing write lands at EOF regardless of the read seek.
 fn seal_torn_tail(file: &mut std::fs::File, file_len: u64) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    if file_len > 0 {
-        file.seek(SeekFrom::Start(file_len - 1))?;
-        let mut last = [0_u8; 1];
-        file.read_exact(&mut last)?;
-        if last[0] != b'\n' {
-            file.write_all(b"\n")?;
-        }
-    }
-    Ok(())
+    tail::seal(file, file_len)
 }
 
 /// FNV-1a 64-bit hash — deterministic across Rust versions (unlike DefaultHasher).
@@ -249,89 +252,6 @@ fn derive_title_from_message(content: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
-}
-
-/// Derive `thread_id` for a legacy JSONL load — gap-fill only.
-///
-/// PR F (M8.10): preserves the historical `derive_thread_id_for_new_message`
-/// semantics verbatim, but is reachable ONLY via the load-time
-/// [`synthesize_thread_ids`] call site. The new write path uses
-/// [`derive_thread_id_for_new_write`] instead, which fail-closes for
-/// Assistant/Tool roles when the caller didn't pre-stamp.
-///
-/// Why split? Under concurrent web turns (rapid-fire-five-fast,
-/// speculative-overflow) the in-memory `history` has been mutated by
-/// sibling user persists between *this* turn's user write and *this*
-/// turn's assistant write. Walking history backwards looking for the
-/// "most recent user" picks the WRONG cmid for Assistant rows. The fix
-/// is structural: the persist hot path now refuses to derive — every
-/// caller MUST pre-stamp the originating turn's `thread_id`. Legacy
-/// JSONL replay (which has no concurrent siblings to confuse it) keeps
-/// the old derivation.
-///
-/// Rules (matches the spec in the M8.10 tracking issue):
-/// - `User`: thread_id = the message's `client_message_id`. If absent the
-///   user effectively starts a new thread anchored on a freshly synthesized
-///   id (UUIDv7 — temporally ordered so subsequent assistant replies inherit
-///   it cleanly).
-/// - `Assistant`: thread_id = the most recent user message's resolved
-///   thread_id. Without a prior user message we leave it `None` (rare —
-///   only happens for transcripts that begin with an assistant primer).
-/// - `Tool`: inherits the immediately-preceding assistant message's
-///   thread_id when present, otherwise falls back to the most recent user
-///   message's thread_id.
-/// - `System`: `None` — system messages are session-scoped, not thread-scoped.
-///
-/// Currently exercised only by the unit tests (and reserved for any future
-/// per-message legacy-load callers that arrive). [`synthesize_thread_ids`]
-/// inlines the same algorithm in batch form for full-transcript gap-fill.
-#[allow(dead_code)]
-pub(crate) fn derive_thread_id_for_legacy_load(
-    message: &Message,
-    history: &[Message],
-) -> Option<String> {
-    use octos_core::MessageRole;
-
-    match message.role {
-        MessageRole::System => None,
-        MessageRole::User => Some(
-            message
-                .client_message_id
-                .clone()
-                .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
-        ),
-        MessageRole::Assistant => history
-            .iter()
-            .rev()
-            .find(|prior| matches!(prior.role, MessageRole::User))
-            .and_then(|user| {
-                user.thread_id
-                    .clone()
-                    .or_else(|| user.client_message_id.clone())
-            }),
-        MessageRole::Tool => {
-            // Prefer the immediately-preceding assistant message's thread_id;
-            // fall back to the most recent user message if there's no
-            // assistant in between (e.g. tool result preceding the first
-            // assistant turn — rare but possible on resume paths).
-            if let Some(prior) = history.last() {
-                if matches!(prior.role, MessageRole::Assistant) {
-                    if let Some(id) = prior.thread_id.clone() {
-                        return Some(id);
-                    }
-                }
-            }
-            history
-                .iter()
-                .rev()
-                .find(|prior| matches!(prior.role, MessageRole::User))
-                .and_then(|user| {
-                    user.thread_id
-                        .clone()
-                        .or_else(|| user.client_message_id.clone())
-                })
-        }
-    }
 }
 
 /// Derive `thread_id` for a brand-new write about to be persisted.
@@ -462,6 +382,7 @@ fn rollback_marker_line(num_turns: u32) -> Result<String> {
 ///
 /// `Message` is boxed so the small `Rollback` variant does not inflate every
 /// element of a session-length `Vec` (clippy `large_enum_variant`).
+#[derive(Clone)]
 enum SessionTimelineItem {
     Message(Box<Message>),
     Rollback { num_turns: u32, at: DateTime<Utc> },
@@ -841,20 +762,169 @@ fn recover_active_after_seal(active: &Path, key: &SessionKey, dir: &Path) -> Opt
     })
 }
 
+/// Strictly read one segment for sequence assignment. `read_to_string` makes
+/// invalid UTF-8 and every I/O failure explicit instead of letting a buffered
+/// reader mistake a short read for EOF. JSON rows retain the loader's legacy
+/// skip-on-parse-failure behavior; sealed segments also retain the legacy
+/// rows-without-meta recovery. Returns whether the meta itself was usable.
+fn read_segment_for_seq(
+    path: &Path,
+    key: &SessionKey,
+    allow_missing_meta: bool,
+) -> Result<(SegmentFile, bool)> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        eyre::eyre!(
+            "committed seq could not read the complete session segment {}: {error}",
+            path.display()
+        )
+    })?;
+    let bytes = text.len() as u64;
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    let parsed = serde_json::from_str::<SessionMeta>(first);
+    let meta = match parsed {
+        Ok(meta) if meta.schema_version <= CURRENT_SESSION_SCHEMA => Some(meta),
+        Ok(meta) => {
+            if !allow_missing_meta {
+                return Err(eyre::eyre!(
+                    "committed seq found unsupported session schema {} in {}",
+                    meta.schema_version,
+                    path.display()
+                ));
+            }
+            None
+        }
+        Err(error) => {
+            if !allow_missing_meta {
+                return Err(eyre::eyre!(
+                    "committed seq could not parse active session meta {}: {error}",
+                    path.display()
+                ));
+            }
+            None
+        }
+    };
+    let meta_valid = meta.is_some();
+    let (meta, timeline) = if let Some(meta) = meta {
+        (meta, lines.filter_map(parse_timeline_row).collect())
+    } else {
+        let mut timeline = Vec::new();
+        if let Some(item) = parse_timeline_row(first) {
+            timeline.push(item);
+        }
+        timeline.extend(lines.filter_map(parse_timeline_row));
+        (SessionMeta::placeholder(key), timeline)
+    };
+    Ok((
+        SegmentFile {
+            meta,
+            timeline,
+            bytes,
+        },
+        meta_valid,
+    ))
+}
+
+/// Fold every owned segment for a rollback that reaches behind the active
+/// file. This is the strict seq-only counterpart of `load_session_window`;
+/// the normal, lenient session loader is unchanged.
+fn visible_len_from_all_segments_for_seq(active: &Path, key: &SessionKey) -> Result<usize> {
+    let (active_file, _) = read_segment_for_seq(active, key, false)?;
+    let sealed_total = active_file.meta.sealed_segments;
+    let mut base_seq = active_file.meta.base_seq;
+    let mut timeline = Vec::new();
+    for index in 1..=sealed_total {
+        let path = segment_path(&segments_dir(active), index);
+        let (segment, _) = read_segment_for_seq(&path, key, true)?;
+        if index == 1 {
+            base_seq = segment.meta.base_seq;
+        }
+        timeline.extend(segment.timeline);
+    }
+    timeline.extend(active_file.timeline);
+    Ok(base_seq + fold_session_timeline(timeline).len())
+}
+
 /// Visible messages in the active file plus everything before it — the seq
 /// the next row will get. Read from the active file alone, except when a
 /// rollback marker in it reaches into sealed rows: only the whole history
 /// can say how many of those it removed, so that (rare, and only until the
 /// next rewrite) case folds every segment.
-fn visible_len_from_active(active: &Path, key: &SessionKey) -> Option<usize> {
-    let segment = read_segment(active, key)?;
+fn visible_len_from_active(active: &Path, key: &SessionKey) -> Result<usize> {
+    let (segment, _) = read_segment_for_seq(active, key, false)?;
     let base_seq = segment.meta.base_seq;
     let (visible, spilled) = fold_session_timeline_tracking_spill(segment.timeline);
     if spilled && base_seq > 0 {
-        let window = load_session_window(active, key, u64::MAX)?;
-        return Some(window.base_seq + fold_session_timeline(window.timeline).len());
+        return visible_len_from_all_segments_for_seq(active, key);
     }
-    Some(base_seq + visible.len())
+    Ok(base_seq + visible.len())
+}
+
+/// Recover an interrupted seal with the same strict segment reads used for
+/// sequence assignment, then rebuild the active meta with the existing atomic
+/// write + fsync protocol. No partial segment can silently lower the seq.
+fn visible_len_after_interrupted_seal(active: &Path, key: &SessionKey) -> Result<usize> {
+    use std::io::Write;
+
+    let dir = segments_dir(active);
+    let sealed = sealed_segment_count(&dir);
+    if sealed == 0 {
+        return Ok(0);
+    }
+    let mut newest_first = Vec::new();
+    let mut template = None;
+    let mut index = sealed;
+    while index >= 1 {
+        let path = segment_path(&dir, index);
+        let (segment, meta_valid) = read_segment_for_seq(&path, key, true)?;
+        let SegmentFile { meta, timeline, .. } = segment;
+        newest_first.push(timeline);
+        if meta_valid {
+            template = Some(meta);
+            break;
+        }
+        index -= 1;
+    }
+    let template = template.unwrap_or_else(|| SessionMeta::placeholder(key));
+    let mut timeline = Vec::new();
+    for rows in newest_first.into_iter().rev() {
+        timeline.extend(rows);
+    }
+    let base_seq = template.base_seq + fold_session_timeline(timeline).len();
+    let meta = SessionMeta {
+        sealed_segments: sealed,
+        base_seq,
+        updated_at: Utc::now(),
+        ..template
+    };
+    let mut line = serde_json::to_string(&meta)
+        .map_err(|error| eyre::eyre!("committed seq could not encode recovered meta: {error}"))?;
+    line.push('\n');
+    let tmp_path = rewrite_tmp_path(active);
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, active)?;
+        if let Some(parent) = active.parent() {
+            fsync_dir(parent);
+        }
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(eyre::eyre!(
+            "committed seq could not rebuild active session file {}: {error}",
+            active.display()
+        ));
+    }
+    warn!(
+        key = %key,
+        sealed,
+        base_seq,
+        "rebuilt the session file after an interrupted seal for committed seq"
+    );
+    Ok(base_seq)
 }
 
 /// Row count for the per-chat listings: rows in the active file (meta line
@@ -882,6 +952,17 @@ fn listing_message_count(active: &Path) -> usize {
     base + rows
 }
 
+/// True only for the metadata-only record created by first-open discovery.
+/// An empty folded view after rollback is deliberately excluded: its
+/// append-only message and control rows must survive the next append.
+fn session_file_is_metadata_only(active: &Path, session: &Session) -> bool {
+    active.is_file()
+        && session.messages.is_empty()
+        && read_session_meta(active)
+            .is_some_and(|meta| meta.base_seq == 0 && meta.sealed_segments == 0)
+        && listing_message_count(active) == 0
+}
+
 /// Append one row to the active file, sealing it first when it has reached
 /// the segment size. `meta_for(sealed_segments, base_seq)` builds the meta
 /// line for a file this call creates. `next_seq` initializes a new session;
@@ -907,9 +988,13 @@ fn append_row_rolling(
         .append(true)
         .open(active)?;
     let mut file_len = file.metadata()?.len();
+    seal_torn_tail(&mut file, file_len)?;
+    file_len = file.metadata()?.len();
     let dir = segments_dir(active);
     let mut rolled = false;
     let mut base_seq = next_seq;
+    let mut manual_title = None;
+    let mut stored_work_mode = None;
     // A fresh file continues whatever segments already exist (none for a new
     // session). A file that rolls names its successor from its OWN meta: the
     // directory may also hold residue of an interrupted rewrite, which must
@@ -917,7 +1002,15 @@ fn append_row_rolling(
     let mut sealed = sealed_segment_count(&dir);
 
     if file_len >= session_segment_bytes() {
-        let owned = read_session_meta(active)
+        let previous_meta = read_session_meta(active);
+        manual_title = previous_meta
+            .as_ref()
+            .filter(|meta| meta.title_manual)
+            .map(|meta| meta.title.clone());
+        stored_work_mode = previous_meta
+            .as_ref()
+            .and_then(|meta| meta.work_mode.clone());
+        let owned = previous_meta
             .map(|meta| meta.sealed_segments)
             .unwrap_or(sealed);
         let next_index = owned + 1;
@@ -939,8 +1032,7 @@ fn append_row_rolling(
             // Count before the rename while the persist lock still excludes
             // other writers. A stale handle must never stamp its own offset
             // over the durable global sequence, including rollback markers.
-            base_seq = visible_len_from_active(active, &SessionKey(key.to_owned()))
-                .ok_or_else(|| eyre::eyre!("cannot determine session sequence before rollover"))?;
+            base_seq = visible_len_from_active(active, &SessionKey(key.to_owned()))?;
             drop(file);
             std::fs::create_dir_all(&dir)?;
             if sealed_path.exists() {
@@ -974,13 +1066,18 @@ fn append_row_rolling(
     }
 
     if file_len == 0 {
-        let meta = meta_for(sealed, base_seq);
+        let mut meta = meta_for(sealed, base_seq);
+        if let Some(title) = manual_title {
+            meta.title = title;
+            meta.title_manual = true;
+        }
+        if meta.work_mode.is_none() {
+            meta.work_mode = stored_work_mode;
+        }
         writeln!(file, "{}", serde_json::to_string(&meta)?)?;
         if rolled {
             file.sync_all()?;
         }
-    } else {
-        seal_torn_tail(&mut file, file_len)?;
     }
     writeln!(file, "{row}")?;
     Ok(rolled)
@@ -1016,11 +1113,23 @@ fn rewrite_active_from_window(active: &Path, session: &Session, meta: SessionMet
     let remaining_sealed = session
         .sealed_segments
         .saturating_sub(session.loaded_sealed);
-    let meta = SessionMeta {
+    let mut meta = SessionMeta {
         sealed_segments: remaining_sealed,
         base_seq: session.base_seq,
         ..meta
     };
+    // Title mutations update only disk metadata. An actor may still hold the
+    // pre-rename title when it sorts/rewrites its transcript after a turn.
+    // The same goes for the work mode, which only the creating open writes.
+    if let Some(latest) = read_session_meta(active) {
+        if latest.title_manual {
+            meta.title = latest.title;
+            meta.title_manual = true;
+        }
+        if meta.work_mode.is_none() {
+            meta.work_mode = latest.work_mode;
+        }
+    }
     let mut content = serde_json::to_string(&meta)?;
     content.push('\n');
     for msg in &session.messages {
@@ -1096,10 +1205,14 @@ fn active_meta_records_sealed_segments(path: &Path) -> bool {
 }
 
 /// Delete a session's sealed segments (with the directory) beside `active`.
-fn remove_segments(active: &Path) {
+fn remove_segments(active: &Path) -> Result<()> {
     let dir = segments_dir(active);
-    if dir.is_dir() {
-        let _ = std::fs::remove_dir_all(&dir);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).wrap_err_with(|| format!("remove session segments {}", dir.display()))
+        }
     }
 }
 
@@ -1220,6 +1333,10 @@ struct SessionMeta {
     title_manual: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     child_contracts: Vec<ChildSessionContract>,
+    /// See [`Session::work_mode`]. Raw, so a value this build does not know
+    /// survives its rewrites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_mode: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     /// How many sealed segments precede this file (see [`segments_dir`]).
@@ -1250,6 +1367,7 @@ impl SessionMeta {
             title: None,
             title_manual: false,
             child_contracts: Vec::new(),
+            work_mode: None,
             created_at: now,
             updated_at: now,
             sealed_segments: 0,
@@ -1276,6 +1394,9 @@ pub struct Session {
     pub title_manual: bool,
     /// Durable child-session contracts associated with this session.
     pub child_contracts: Vec<ChildSessionContract>,
+    /// Chat / Code mode the session was created in (UPCR-2026-R6982BEFC), as
+    /// stored. Set once, on the record's first write; `None` reads as Code.
+    pub work_mode: Option<String>,
     /// The loaded window of the transcript: every visible message from seq
     /// `base_seq` onward. Equal to the whole history unless the session is
     /// larger than the load budget (see [`session_load_budget_bytes`]).
@@ -1315,6 +1436,7 @@ impl Session {
             title: None,
             title_manual: false,
             child_contracts: vec![],
+            work_mode: None,
             messages: vec![],
             base_seq: 0,
             sealed_segments: 0,
@@ -1542,6 +1664,20 @@ fn segments_dir(active: &Path) -> PathBuf {
     active.with_extension("segments")
 }
 
+/// Durable routing marker for records created by session/open discovery.
+/// Unmarked per-user records keep the Manager's historical flat-write behavior.
+fn first_open_marker_path(active: &Path) -> PathBuf {
+    active.with_extension("first-open")
+}
+
+async fn remove_first_open_marker(active: &Path) -> Result<()> {
+    match tokio::fs::remove_file(first_open_marker_path(active)).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn segment_path(dir: &Path, index: u32) -> PathBuf {
     dir.join(format!("{index:06}.jsonl"))
 }
@@ -1567,14 +1703,16 @@ fn is_zero_usize(v: &usize) -> bool {
 }
 
 /// One row of the title/recency session listing:
-/// `(session_key, message_count, title, updated_at)`. `title` and `updated_at`
-/// are `None` for legacy files that pre-date those meta fields (with `updated_at`
-/// falling back to the JSONL mtime when available).
+/// `(session_key, message_count, title, updated_at, last_prompt, work_mode)`.
+/// `title` and `updated_at` are `None` for legacy files that pre-date those meta
+/// fields (with `updated_at` falling back to the JSONL mtime when available);
+/// `work_mode` is the raw stored [`Session::work_mode`].
 pub type SessionTitleMetaRow = (
     String,
     usize,
     Option<String>,
     Option<DateTime<Utc>>,
+    Option<String>,
     Option<String>,
 );
 
@@ -1741,6 +1879,7 @@ pub struct AnalysisSession {
 pub struct SessionManager {
     sessions_dir: PathBuf,
     cache: LruCache<String, Session>,
+    epochs: std::collections::HashMap<String, lifecycle::Epoch>,
 }
 
 impl SessionManager {
@@ -1750,6 +1889,7 @@ impl SessionManager {
         Ok(Self {
             sessions_dir,
             cache: LruCache::new(NonZeroUsize::new(DEFAULT_MAX_SESSIONS).expect("default > 0")),
+            epochs: std::collections::HashMap::new(),
         })
     }
 
@@ -1785,7 +1925,7 @@ impl SessionManager {
     pub fn list_sessions_with_title(&self) -> Vec<(String, usize, Option<String>)> {
         self.list_sessions_inner_with_title(false)
             .into_iter()
-            .map(|(id, count, title, _updated_at, _last_prompt)| (id, count, title))
+            .map(|(id, count, title, ..)| (id, count, title))
             .collect()
     }
 
@@ -1810,7 +1950,7 @@ impl SessionManager {
     pub fn list_top_level_sessions_with_title(&self) -> Vec<(String, usize, Option<String>)> {
         self.list_sessions_inner_with_title(true)
             .into_iter()
-            .map(|(id, count, title, _updated_at, _last_prompt)| (id, count, title))
+            .map(|(id, count, title, ..)| (id, count, title))
             .collect()
     }
 
@@ -1829,8 +1969,22 @@ impl SessionManager {
         self.list_sessions_inner_with_title(true)
     }
 
+    /// Enumerate top-level history without opening a writer or creating a store.
+    /// Reads both `sessions/` and `users/*/sessions/`, including stores where
+    /// only the per-user layout exists. A missing store yields an empty list.
+    pub fn list_top_level_sessions_with_meta_at(data_dir: &Path) -> Vec<SessionTitleMetaRow> {
+        Self::list_sessions_inner_with_title_at(&data_dir.join("sessions"), true)
+    }
+
     fn list_sessions_inner_with_title(
         &self,
+        skip_internal_topics: bool,
+    ) -> Vec<SessionTitleMetaRow> {
+        Self::list_sessions_inner_with_title_at(&self.sessions_dir, skip_internal_topics)
+    }
+
+    fn list_sessions_inner_with_title_at(
+        sessions_dir: &Path,
         skip_internal_topics: bool,
     ) -> Vec<SessionTitleMetaRow> {
         // Reuse the path discovery from list_sessions_inner, but read each
@@ -1838,8 +1992,18 @@ impl SessionManager {
         // The walk runs through the canonical sessions dir so cache keys are
         // immune to how the data dir was spelled when the manager was opened
         // (same device as `set_scoped_message_commit_observer`).
-        let root =
-            std::fs::canonicalize(&self.sessions_dir).unwrap_or_else(|_| self.sessions_dir.clone());
+        // Only a real sessions DIRECTORY is canonicalized for the walk.
+        // A plain-file / dangling / loop `sessions` branch must not be
+        // canonicalized into a redirect: `root.parent()` below derives the
+        // users branch, and following a file link would discover users from
+        // the link TARGET's parent instead of this store (T-0216). For a
+        // non-directory branch the flat read simply fails and users stay at
+        // the store itself.
+        let root = if sessions_dir.is_dir() {
+            std::fs::canonicalize(sessions_dir).unwrap_or_else(|_| sessions_dir.to_path_buf())
+        } else {
+            sessions_dir.to_path_buf()
+        };
         let mut seen = std::collections::HashSet::new();
         let mut result = Vec::new();
         // Rows land in a fresh map that merges into the shared cache when
@@ -1876,17 +2040,28 @@ impl SessionManager {
                     .filter(|cached| cached.len == len && cached.modified == modified)
                     .cloned()
             {
-                seen.insert(session_key.clone());
+                seen.insert(session_key);
+                seen.insert(cached.row.0.clone());
                 fresh.insert(path.to_owned(), cached.clone());
                 out.push(cached.row);
                 return;
             }
             // Read the meta line and the tail of the file, never the whole
             // file: a listing runs under the manager lock and a session file
-            // is now allowed to be large (#2392).
-            let (title, meta_updated_at) = read_session_meta(path)
-                .map(|meta| (meta.title, Some(meta.updated_at)))
-                .unwrap_or((None, None));
+            // is now allowed to be large (#2392). The persisted key is
+            // authoritative when a bounded flat filename cannot be decoded
+            // back to the original (truncated + hash-suffixed) wire id.
+            let stored_meta = read_session_meta(path);
+            let session_key = stored_meta
+                .as_ref()
+                .map(|meta| meta.session_key.clone())
+                .unwrap_or(session_key);
+            if seen.contains(&session_key) {
+                return;
+            }
+            let (title, meta_updated_at, work_mode) = stored_meta
+                .map(|meta| (meta.title, Some(meta.updated_at), meta.work_mode))
+                .unwrap_or((None, None, None));
             // Recency for the `session/list` sort. `SessionMeta.updated_at` is
             // only rewritten on create / rename / summary rewrite — NOT on an
             // ordinary message append — so an active chat's meta timestamp goes
@@ -1907,7 +2082,14 @@ impl SessionManager {
             let last_prompt = last_user_prompt_from_file(path);
             let count = Self::count_lines(path);
             seen.insert(session_key.clone());
-            let row = (session_key, count, title, updated_at, last_prompt);
+            let row = (
+                session_key,
+                count,
+                title,
+                updated_at,
+                last_prompt,
+                work_mode,
+            );
             if let Some((len, modified)) = stat {
                 fresh.insert(
                     path.to_owned(),
@@ -2104,12 +2286,25 @@ impl SessionManager {
         self.load_from_disk(key).await
     }
 
+    /// Read the cross-process deletion tombstone without creating a session,
+    /// lifecycle directory, lock, or discovery record. Storage/read failures
+    /// remain errors rather than being mistaken for a live or absent session.
+    pub async fn session_was_deleted(&self, key: &SessionKey) -> Result<bool> {
+        let root = self.data_dir();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || lifecycle::is_deleted(&root, &key))
+            .await
+            .map_err(|error| eyre::eyre!("session lifecycle read task failed: {error}"))?
+    }
+
     /// Get or create a session. Loads from disk on first access.
     pub async fn get_or_create(&mut self, key: &SessionKey) -> &mut Session {
         let key_str = key.0.clone();
         let disk_session = if self.cache.contains(&key_str) {
             None
         } else {
+            self.epochs
+                .insert(key.0.clone(), lifecycle::capture(&self.data_dir(), key));
             Some(
                 self.load_from_disk(key)
                     .await
@@ -2119,6 +2314,170 @@ impl SessionManager {
         self.cache.get_or_insert_mut(key_str, || {
             disk_session.unwrap_or_else(|| Session::new(key.clone()))
         })
+    }
+
+    /// Ensure this session has a durable record in the manager's owning store.
+    /// A first open creates a metadata-only canonical per-user JSONL (or uses
+    /// the bounded legacy flat name when an unbounded per-user component would
+    /// not fit); existing flat or per-user records are left byte-for-byte
+    /// untouched. Later prompt/final writes reuse the same record instead of
+    /// creating a second layout. The process-local persist lock covers recovery,
+    /// both-layout detection, and creation so a canonical writer cannot race us into a
+    /// split layout.
+    pub async fn ensure_session_record(&mut self, key: &SessionKey) -> Result<()> {
+        self.ensure_session_record_in_mode(key, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::ensure_session_record`] for an open that names a work mode
+    /// (UPCR-2026-R6982BEFC): a record this call creates stores `work_mode`,
+    /// an existing one keeps the mode it was created with. Returns the mode
+    /// the record stores.
+    pub async fn ensure_session_record_in_mode(
+        &mut self,
+        key: &SessionKey,
+        work_mode: Option<&str>,
+    ) -> Result<Option<String>> {
+        let lock = persist_lock_for(key);
+        let _guard = lock.lock().await;
+        if self.session_was_deleted(key).await? {
+            // Fail before replacing the cached history or creating a
+            // first-open marker. The final rewrite still checks the lifecycle
+            // under its own lock to close a concurrent-delete race.
+            return Err(eyre::eyre!("session was deleted"));
+        }
+        let data_dir = self.data_dir().to_path_buf();
+        let flat_path = self.session_path(key);
+        let per_user_path = self.per_user_session_path(key);
+        for active in [flat_path.clone(), per_user_path.clone()] {
+            let dir = segments_dir(&active);
+            let active_len = std::fs::metadata(&active)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            if active_len == 0 && sealed_segment_count(&dir) > 0 {
+                let recovered = tokio::task::spawn_blocking({
+                    let active = active.clone();
+                    let key = key.clone();
+                    move || recover_active_after_seal(&active, &key, &dir)
+                })
+                .await
+                .map_err(|error| eyre::eyre!("session seal recovery task failed: {error}"))?;
+                if recovered.is_none() {
+                    return Err(eyre::eyre!(
+                        "cannot recover sealed session history for {key}"
+                    ));
+                }
+            }
+        }
+        if SessionHandle::session_exists(&data_dir, key) {
+            // The record is authoritative: a mirror cached before another
+            // manager created it would not know the mode.
+            let stored = self.stored_work_mode(key);
+            let session = self.get_or_create(key).await;
+            if session.work_mode.is_none() {
+                session.work_mode = stored.clone();
+            }
+            return Ok(stored);
+        }
+        // An alternate SessionHandle may have deleted the record while this
+        // Manager still holds the old mirror. First-open discovery must never
+        // rewrite that deleted history back to disk.
+        let mut session = Session::new(key.clone());
+        session.work_mode = work_mode.map(str::to_owned);
+        self.cache.put(key.0.clone(), session);
+        // SessionHandle's legacy per-user layout does not hash/truncate its
+        // components. Preserve the old Manager flat-path support for oversized
+        // wire ids instead of making their first session/open fail with
+        // ENAMETOOLONG (200 encoded bytes + .jsonl stays below 255).
+        let per_user_path_supported = [key.base_key(), key.topic().unwrap_or("default")]
+            .into_iter()
+            .all(|component| encode_path_component(component).len() <= 200);
+        let record_path = if per_user_path_supported {
+            per_user_path
+        } else {
+            flat_path
+        };
+        if let Some(parent) = record_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if per_user_path_supported {
+            // Persist the routing decision with the record so a restart does
+            // not send its Manager writes back into a second flat layout.
+            tokio::fs::write(first_open_marker_path(&record_path), b"session/open\n").await?;
+        }
+        self.rewrite_unlocked_at(key, record_path).await?;
+        Ok(work_mode.map(str::to_owned))
+    }
+
+    /// The work mode the session's record stores, read from its meta line.
+    fn stored_work_mode(&self, key: &SessionKey) -> Option<String> {
+        [self.per_user_session_path(key), self.session_path(key)]
+            .iter()
+            .filter_map(|path| read_session_meta(path))
+            .find_map(|meta| meta.work_mode)
+    }
+
+    /// Record the admitted prompt's display metadata without appending the
+    /// transcript row early. The ordinary commit path still owns that row;
+    /// this only makes a first turn's title and activity visible to session/list
+    /// while the turn is running or waiting for approval.
+    pub async fn note_session_prompt(&mut self, key: &SessionKey, prompt: &str) -> Result<()> {
+        self.ensure_session_record(key).await?;
+        let lock = persist_lock_for(key);
+        let _guard = lock.lock().await;
+        let write_path = self.session_write_path(key);
+        if write_path == self.per_user_session_path(key)
+            && self.cache.contains(&key.0)
+            && let Some(latest) = self.load_from_disk(key).await
+        {
+            self.cache.put(key.0.clone(), latest);
+        }
+        let should_rewrite = {
+            let session = self.get_or_create(key).await;
+            if !session_file_is_metadata_only(&write_path, session) {
+                false
+            } else {
+                if !session.title_manual && session.title.is_none() {
+                    let title = derive_title_from_message(prompt);
+                    if !title.is_empty() {
+                        session.title = Some(title);
+                    }
+                }
+                session.updated_at = Utc::now();
+                true
+            }
+        };
+        if should_rewrite {
+            self.rewrite_unlocked_at(key, write_path).await?;
+        }
+        Ok(())
+    }
+
+    /// Read-only existence preflight for follow-up authorization. Unlike
+    /// `SessionManager::open` and runtime bootstrap, this creates no directory,
+    /// workspace, discovery record, or session. It mirrors `session_known`'s
+    /// legacy-flat and canonical per-user path rules, including long-key names.
+    pub fn session_known_in_data_dir(data_dir: &Path, key: &SessionKey) -> bool {
+        let sessions_dir = data_dir.join("sessions");
+        if session_file_present(&Self::session_path_static(&sessions_dir, key)) {
+            return true;
+        }
+        session_file_present(
+            &data_dir
+                .join("users")
+                .join(encode_path_component(key.base_key()))
+                .join("sessions")
+                .join(format!(
+                    "{}.jsonl",
+                    encode_path_component(key.topic().unwrap_or("default"))
+                )),
+        )
+    }
+
+    /// Read-only tombstone preflight for the same authorization path.
+    pub fn session_was_deleted_in_data_dir(data_dir: &Path, key: &SessionKey) -> Result<bool> {
+        lifecycle::is_deleted(data_dir, key)
     }
 
     /// Check whether a session is known to this manager. Returns `true`
@@ -2139,25 +2498,7 @@ impl SessionManager {
         if self.cache.contains(&key_str) {
             return true;
         }
-        let flat_path = self.session_path(key);
-        if flat_path.exists() {
-            return true;
-        }
-        // Mirror load_from_disk's per-user fallback (this fn @ ~line 1079).
-        let base_key = key.base_key();
-        let encoded_base = encode_path_component(base_key);
-        let topic = key.topic().unwrap_or("default");
-        let encoded_topic = encode_path_component(topic);
-        let users_dir = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users");
-        let per_user_path = users_dir
-            .join(&encoded_base)
-            .join("sessions")
-            .join(format!("{encoded_topic}.jsonl"));
-        per_user_path.exists()
+        Self::session_known_in_data_dir(&self.data_dir(), key)
     }
 
     /// Add a message to a session and persist it.
@@ -2288,6 +2629,19 @@ impl SessionManager {
         key: &SessionKey,
         mut message: Message,
     ) -> Result<usize> {
+        // Canonical per-user records also accept independent SessionHandle
+        // writers. Refresh a resident mirror under the SAME per-key lock
+        // before deriving metadata or seq so alternating writers cannot erase
+        // rows or issue duplicate sequence numbers. An absent cache entry is
+        // loaded by get_or_create below and needs no second read.
+        let write_path = self.session_write_path(key);
+        if write_path == self.per_user_session_path(key)
+            && self.cache.contains(&key.0)
+            && let Some(latest) = self.load_from_disk(key).await
+        {
+            self.cache.put(key.0.clone(), latest);
+        }
+
         // Auto-derive title from first user message before persistence so the
         // first append_to_disk includes the title in the JSONL meta line.
         // Manual titles (set via update_title) are preserved.
@@ -2299,6 +2653,20 @@ impl SessionManager {
                     session.title = Some(derived);
                 }
             }
+        }
+
+        // A metadata-only first-open record must learn the first prompt's
+        // derived title and activity time before the row is appended. Check
+        // the actual file as well as the folded mirror: an empty view produced
+        // by rollback controls or sealed history is NOT a metadata-only file.
+        let metadata_only = {
+            let session = self.get_or_create(key).await;
+            session_file_is_metadata_only(&write_path, session)
+        };
+        if metadata_only {
+            let session = self.get_or_create(key).await;
+            session.updated_at = Utc::now();
+            self.rewrite_unlocked_at(key, write_path.clone()).await?;
         }
 
         // Stamp `thread_id` on the inbound message before the disk write so
@@ -2368,6 +2736,30 @@ impl SessionManager {
     /// filesystem filename limit (reserving space for ".jsonl" suffix).
     pub fn session_path(&self, key: &SessionKey) -> PathBuf {
         Self::session_path_static(&self.sessions_dir, key)
+    }
+
+    fn per_user_session_path(&self, key: &SessionKey) -> PathBuf {
+        self.data_dir()
+            .join("users")
+            .join(encode_path_component(key.base_key()))
+            .join("sessions")
+            .join(format!(
+                "{}.jsonl",
+                encode_path_component(key.topic().unwrap_or("default"))
+            ))
+    }
+
+    /// Keep a first-open canonical per-user record canonical when the Manager
+    /// and SessionHandle writers alternate. Unmarked records retain the
+    /// historical Manager flat-write behavior, including mixed-store replay.
+    fn session_write_path(&self, key: &SessionKey) -> PathBuf {
+        let flat = self.session_path(key);
+        let per_user = self.per_user_session_path(key);
+        if session_file_present(&per_user) && first_open_marker_path(&per_user).is_file() {
+            per_user
+        } else {
+            flat
+        }
     }
 
     /// Return the data directory (parent of sessions_dir).
@@ -2566,6 +2958,16 @@ impl SessionManager {
         sessions_dir.join(format!("{safe_name}.jsonl"))
     }
 
+    /// Bounded, collision-resistant transcript filename for sidecars that must
+    /// share the exact flat-session storage identity, including long raw keys.
+    pub fn bounded_session_file_name(key: &SessionKey) -> String {
+        Self::session_path_static(Path::new(""), key)
+            .file_name()
+            .expect("session path always has a filename")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     /// Decode a percent-encoded session filename back to the original session key.
     pub fn decode_filename(encoded: &str) -> String {
         let mut bytes = Vec::new();
@@ -2637,170 +3039,14 @@ impl SessionManager {
 
         let key_clone = key.clone();
         tokio::task::spawn_blocking(move || {
-            // Parse a session file into its meta + an un-applied timeline
-            // (messages interleaved with rollback markers). The rollback drop
-            // is DEFERRED — the flat + per-user merge below applies markers
-            // against the COMBINED transcript, so a marker co-located with one
-            // layout still trims turns that live in the other (codex P1: a
-            // mixed flat/per-user layout must not resurrect rolled-back turns).
-            fn parse_session_file(
-                path: &Path,
-                key: &SessionKey,
-                budget: u64,
-            ) -> Option<SessionWindow> {
-                load_session_window(path, key, budget)
-            }
-
-            // Fold a single file's timeline into a `Session` (per-user only or
-            // legacy flat only — the marker application is unambiguous).
-            fn session_from(window: SessionWindow, key: &SessionKey) -> Session {
-                let SessionWindow {
-                    meta,
-                    timeline,
-                    base_seq,
-                    sealed_segments,
-                    loaded_sealed,
-                } = window;
-                Session {
-                    key: key.clone(),
-                    parent_key: meta.parent_key.map(SessionKey),
-                    topic: meta.topic,
-                    summary: meta.summary,
-                    title: meta.title,
-                    title_manual: meta.title_manual,
-                    child_contracts: meta.child_contracts,
-                    messages: fold_session_timeline(timeline),
-                    base_seq,
-                    sealed_segments,
-                    loaded_sealed,
-                    created_at: meta.created_at,
-                    updated_at: meta.updated_at,
-                }
-            }
-
             let flat = session_file_present(&flat_path)
-                .then(|| parse_session_file(&flat_path, &key_clone, budget))
+                .then(|| load_session_window(&flat_path, &key_clone, budget))
                 .flatten();
             let per_user = session_file_present(&per_user_path)
-                .then(|| parse_session_file(&per_user_path, &key_clone, budget))
+                .then(|| load_session_window(&per_user_path, &key_clone, budget))
                 .flatten();
 
-            let merged = match (flat, per_user) {
-                (Some(flat), Some(per_user)) => {
-                    // Segments only ever accrue on the layout being written
-                    // to, so the window bookkeeping comes from whichever side
-                    // has them (the canonical per-user file wins a tie).
-                    let (base_seq, sealed_segments, loaded_sealed) =
-                        if per_user.sealed_segments > 0 || flat.sealed_segments == 0 {
-                            (
-                                per_user.base_seq,
-                                per_user.sealed_segments,
-                                per_user.loaded_sealed,
-                            )
-                        } else {
-                            (flat.base_seq, flat.sealed_segments, flat.loaded_sealed)
-                        };
-                    let (flat_meta, flat_timeline) = (flat.meta, flat.timeline);
-                    let (per_user_meta, per_user_timeline) = (per_user.meta, per_user.timeline);
-                    // Merge the two timelines: dedup messages by fingerprint (a
-                    // message migrated into both layouts appears once), keep
-                    // EVERY rollback marker, then order by timestamp so each
-                    // marker lands after the messages it should trim
-                    // (message-before-marker on an exact tie). Folding the
-                    // combined, ordered timeline applies the drop across BOTH
-                    // files — the fix for the mixed-layout resurrection.
-                    let mut items: Vec<SessionTimelineItem> = Vec::with_capacity(
-                        flat_timeline.len().saturating_add(per_user_timeline.len()),
-                    );
-                    let mut seen: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-
-                    for item in flat_timeline.into_iter().chain(per_user_timeline) {
-                        match item {
-                            SessionTimelineItem::Rollback { .. } => items.push(item),
-                            SessionTimelineItem::Message(message) => {
-                                // The dedup fingerprint must be synthesis-INDEPENDENT: a
-                                // legacy flat row (no persisted `thread_id`) and its
-                                // migrated per-user copy (a `thread_id` synthesized +
-                                // persisted by an earlier migration, possibly a
-                                // migration-added `client_message_id`) are the SAME
-                                // logical message. `thread_id` is only synthesized later
-                                // in `fold_session_timeline`, and neither field is content
-                                // identity, so normalize both to `None` before
-                                // fingerprinting — else the two copies fingerprint
-                                // differently, both survive, and a partial-migration
-                                // (stale flat + per-user) session doubles on reload.
-                                let mut ident = (*message).clone();
-                                ident.thread_id = None;
-                                ident.client_message_id = None;
-                                let Ok(fingerprint) = serde_json::to_string(&ident) else {
-                                    continue;
-                                };
-                                // On a cross-layout dup, keep the RICHER copy: the
-                                // migrated per-user row carries the canonical
-                                // thread_id/client_message_id the legacy flat row lacks,
-                                // so hydrate/thread projections resolve the real IDs on
-                                // reload rather than the flat row's missing/synthesized
-                                // ones (flat is processed first, so without this the
-                                // stale row would win).
-                                let richness = message.thread_id.is_some() as u8
-                                    + message.client_message_id.is_some() as u8;
-                                match seen.get(&fingerprint).copied() {
-                                    None => {
-                                        seen.insert(fingerprint, items.len());
-                                        items.push(SessionTimelineItem::Message(message));
-                                    }
-                                    Some(idx) => {
-                                        let kept = match &items[idx] {
-                                            SessionTimelineItem::Message(existing) => {
-                                                existing.thread_id.is_some() as u8
-                                                    + existing.client_message_id.is_some() as u8
-                                            }
-                                            SessionTimelineItem::Rollback { .. } => u8::MAX,
-                                        };
-                                        if richness > kept {
-                                            items[idx] = SessionTimelineItem::Message(message);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Stable sort: preserves flat-before-per-user order for
-                    // messages sharing a timestamp (matches the prior merge's
-                    // `sort_by_key(|m| m.timestamp)` stability).
-                    items.sort_by_key(|item| match item {
-                        SessionTimelineItem::Message(message) => (message.timestamp, 0u8),
-                        SessionTimelineItem::Rollback { at, .. } => (*at, 1u8),
-                    });
-                    let messages = fold_session_timeline(items);
-
-                    Session {
-                        key: key_clone.clone(),
-                        parent_key: per_user_meta
-                            .parent_key
-                            .or(flat_meta.parent_key)
-                            .map(SessionKey),
-                        topic: per_user_meta.topic.or(flat_meta.topic),
-                        summary: per_user_meta.summary.or(flat_meta.summary),
-                        title: per_user_meta.title.or(flat_meta.title),
-                        title_manual: per_user_meta.title_manual || flat_meta.title_manual,
-                        child_contracts: merge_child_contracts(
-                            flat_meta.child_contracts,
-                            per_user_meta.child_contracts,
-                        ),
-                        messages,
-                        base_seq,
-                        sealed_segments,
-                        loaded_sealed,
-                        created_at: flat_meta.created_at.min(per_user_meta.created_at),
-                        updated_at: flat_meta.updated_at.max(per_user_meta.updated_at),
-                    }
-                }
-                (Some(window), None) | (None, Some(window)) => session_from(window, &key_clone),
-                (None, None) => return None,
-            };
-
+            let merged = Self::merge_session_windows(&key_clone, flat, per_user)?;
             debug!(
                 key = %key_clone,
                 messages = merged.messages.len(),
@@ -2816,6 +3062,157 @@ impl SessionManager {
         .flatten()
     }
 
+    // Reopen and read-only search fold the same cross-layout rollback timeline.
+    fn merge_session_windows(
+        key: &SessionKey,
+        flat: Option<SessionWindow>,
+        per_user: Option<SessionWindow>,
+    ) -> Option<Session> {
+        // Fold a single file's timeline into a `Session` (per-user only or
+        // legacy flat only — the marker application is unambiguous).
+        fn session_from(window: SessionWindow, key: &SessionKey) -> Session {
+            let SessionWindow {
+                meta,
+                timeline,
+                base_seq,
+                sealed_segments,
+                loaded_sealed,
+            } = window;
+            Session {
+                key: key.clone(),
+                parent_key: meta.parent_key.map(SessionKey),
+                topic: meta.topic,
+                summary: meta.summary,
+                title: meta.title,
+                title_manual: meta.title_manual,
+                child_contracts: meta.child_contracts,
+                work_mode: meta.work_mode,
+                messages: fold_session_timeline(timeline),
+                base_seq,
+                sealed_segments,
+                loaded_sealed,
+                created_at: meta.created_at,
+                updated_at: meta.updated_at,
+            }
+        }
+
+        Some(match (flat, per_user) {
+            (Some(flat), Some(per_user)) => {
+                // Segments only ever accrue on the layout being written
+                // to, so the window bookkeeping comes from whichever side
+                // has them (the canonical per-user file wins a tie).
+                let (base_seq, sealed_segments, loaded_sealed) =
+                    if per_user.sealed_segments > 0 || flat.sealed_segments == 0 {
+                        (
+                            per_user.base_seq,
+                            per_user.sealed_segments,
+                            per_user.loaded_sealed,
+                        )
+                    } else {
+                        (flat.base_seq, flat.sealed_segments, flat.loaded_sealed)
+                    };
+                let (flat_meta, flat_timeline) = (flat.meta, flat.timeline);
+                let (per_user_meta, per_user_timeline) = (per_user.meta, per_user.timeline);
+                // Merge the two timelines: dedup messages by fingerprint (a
+                // message migrated into both layouts appears once), keep
+                // EVERY rollback marker, then order by timestamp so each
+                // marker lands after the messages it should trim
+                // (message-before-marker on an exact tie). Folding the
+                // combined, ordered timeline applies the drop across BOTH
+                // files — the fix for the mixed-layout resurrection.
+                let mut items: Vec<SessionTimelineItem> =
+                    Vec::with_capacity(flat_timeline.len().saturating_add(per_user_timeline.len()));
+                let mut seen: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+
+                for item in flat_timeline.into_iter().chain(per_user_timeline) {
+                    match item {
+                        SessionTimelineItem::Rollback { .. } => items.push(item),
+                        SessionTimelineItem::Message(message) => {
+                            // The dedup fingerprint must be synthesis-INDEPENDENT: a
+                            // legacy flat row (no persisted `thread_id`) and its
+                            // migrated per-user copy (a `thread_id` synthesized +
+                            // persisted by an earlier migration, possibly a
+                            // migration-added `client_message_id`) are the SAME
+                            // logical message. `thread_id` is only synthesized later
+                            // in `fold_session_timeline`, and neither field is content
+                            // identity, so normalize both to `None` before
+                            // fingerprinting — else the two copies fingerprint
+                            // differently, both survive, and a partial-migration
+                            // (stale flat + per-user) session doubles on reload.
+                            let mut ident = (*message).clone();
+                            ident.thread_id = None;
+                            ident.client_message_id = None;
+                            let Ok(fingerprint) = serde_json::to_string(&ident) else {
+                                continue;
+                            };
+                            // On a cross-layout dup, keep the RICHER copy: the
+                            // migrated per-user row carries the canonical
+                            // thread_id/client_message_id the legacy flat row lacks,
+                            // so hydrate/thread projections resolve the real IDs on
+                            // reload rather than the flat row's missing/synthesized
+                            // ones (flat is processed first, so without this the
+                            // stale row would win).
+                            let richness = message.thread_id.is_some() as u8
+                                + message.client_message_id.is_some() as u8;
+                            match seen.get(&fingerprint).copied() {
+                                None => {
+                                    seen.insert(fingerprint, items.len());
+                                    items.push(SessionTimelineItem::Message(message));
+                                }
+                                Some(idx) => {
+                                    let kept = match &items[idx] {
+                                        SessionTimelineItem::Message(existing) => {
+                                            existing.thread_id.is_some() as u8
+                                                + existing.client_message_id.is_some() as u8
+                                        }
+                                        SessionTimelineItem::Rollback { .. } => u8::MAX,
+                                    };
+                                    if richness > kept {
+                                        items[idx] = SessionTimelineItem::Message(message);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Stable sort: preserves flat-before-per-user order for
+                // messages sharing a timestamp (matches the prior merge's
+                // `sort_by_key(|m| m.timestamp)` stability).
+                items.sort_by_key(|item| match item {
+                    SessionTimelineItem::Message(message) => (message.timestamp, 0u8),
+                    SessionTimelineItem::Rollback { at, .. } => (*at, 1u8),
+                });
+                let messages = fold_session_timeline(items);
+
+                Session {
+                    key: key.clone(),
+                    parent_key: per_user_meta
+                        .parent_key
+                        .or(flat_meta.parent_key)
+                        .map(SessionKey),
+                    topic: per_user_meta.topic.or(flat_meta.topic),
+                    summary: per_user_meta.summary.or(flat_meta.summary),
+                    title: per_user_meta.title.or(flat_meta.title),
+                    title_manual: per_user_meta.title_manual || flat_meta.title_manual,
+                    child_contracts: merge_child_contracts(
+                        flat_meta.child_contracts,
+                        per_user_meta.child_contracts,
+                    ),
+                    work_mode: per_user_meta.work_mode.or(flat_meta.work_mode),
+                    messages,
+                    base_seq,
+                    sealed_segments,
+                    loaded_sealed,
+                    created_at: flat_meta.created_at.min(per_user_meta.created_at),
+                    updated_at: flat_meta.updated_at.max(per_user_meta.updated_at),
+                }
+            }
+            (Some(window), None) | (None, Some(window)) => session_from(window, key),
+            (None, None) => return None,
+        })
+    }
+
     /// Append a message to the active JSONL file, sealing it into a segment
     /// first when it has reached the segment size (see [`append_row_rolling`]).
     /// Creates the file with a meta line if new. `next_seq` is the seq the row
@@ -2826,7 +3223,7 @@ impl SessionManager {
         message: &Message,
         next_seq: usize,
     ) -> Result<bool> {
-        let path = self.session_path(key);
+        let path = self.session_write_path(key);
 
         // Prepare metadata outside spawn_blocking (needs cache access)
         let session_peek = self.cache.peek(&key.0);
@@ -2838,10 +3235,20 @@ impl SessionManager {
         let child_contracts = session_peek
             .map(|session| session.child_contracts.clone())
             .unwrap_or_default();
+        let work_mode = session_peek.and_then(|s| s.work_mode.clone());
         let key_str = key.0.clone();
         let msg_json = serde_json::to_string(message)?;
 
+        let root = self.data_dir();
+        let epoch = self
+            .epochs
+            .get(&key.0)
+            .cloned()
+            .unwrap_or_else(|| lifecycle::capture(&root, key));
+        let message = message.clone();
         tokio::task::spawn_blocking(move || {
+            let mut lifecycle = lifecycle::Guard::acquire(&root, &SessionKey(key_str.clone()))?;
+            lifecycle.check_message(&epoch, &message, true, false)?;
             let meta_for = |sealed_segments: u32, base_seq: usize| SessionMeta {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: key_str.clone(),
@@ -2851,12 +3258,15 @@ impl SessionManager {
                 title,
                 title_manual,
                 child_contracts,
+                work_mode,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 sealed_segments,
                 base_seq,
             };
-            append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)
+            let rolled = append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)?;
+            lifecycle.committed(&message)?;
+            Ok(rolled)
         })
         .await
         .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
@@ -2882,6 +3292,15 @@ impl SessionManager {
     pub async fn rewrite(&self, key: &SessionKey) -> Result<()> {
         let lock = persist_lock_for(key);
         let _guard = lock.lock().await;
+        self.rewrite_unlocked(key).await
+    }
+
+    async fn rewrite_unlocked(&self, key: &SessionKey) -> Result<()> {
+        self.rewrite_unlocked_at(key, self.session_write_path(key))
+            .await
+    }
+
+    async fn rewrite_unlocked_at(&self, key: &SessionKey, path: PathBuf) -> Result<()> {
         let session = self
             .cache
             .peek(&key.0)
@@ -2897,6 +3316,7 @@ impl SessionManager {
             title: session.title.clone(),
             title_manual: session.title_manual,
             child_contracts: session.child_contracts.clone(),
+            work_mode: session.work_mode.clone(),
             created_at: session.created_at,
             updated_at: session.updated_at,
             // Set by `rewrite_active_from_window` from the session's window.
@@ -2904,12 +3324,19 @@ impl SessionManager {
             base_seq: 0,
         };
         let msg_count = session.messages.len();
-        let path = self.session_path(key);
         let key_display = key.to_string();
         // The window rewrite needs the session across the blocking boundary.
         let snapshot = session.clone();
 
+        let root = self.data_dir();
+        let epoch = self
+            .epochs
+            .get(&key.0)
+            .cloned()
+            .unwrap_or_else(|| lifecycle::capture(&root, key));
         let rewrite_result = tokio::task::spawn_blocking(move || {
+            let lifecycle = lifecycle::Guard::acquire(&root, &snapshot.key)?;
+            lifecycle.check_live(&epoch)?;
             rewrite_active_from_window(&path, &snapshot, meta).map(|_| ())
         })
         .await
@@ -2936,6 +3363,8 @@ impl SessionManager {
     ) -> Result<SessionKey> {
         let parent = self.get_or_create(parent_key).await;
         let messages: Vec<Message> = parent.get_history(copy_messages).to_vec();
+        // A fork of a chat is a chat.
+        let work_mode = parent.work_mode.clone();
         // Shared derivation rule (SessionKey::fork_child): profile +
         // channel preserved, raw SPA parents yield raw children.
         let new_key = parent_key.fork_child(new_chat_id);
@@ -2949,6 +3378,7 @@ impl SessionManager {
             title: None,
             title_manual: false,
             child_contracts: vec![],
+            work_mode,
             messages,
             base_seq: 0,
             sealed_segments: 0,
@@ -2975,8 +3405,28 @@ impl SessionManager {
         Ok(new_key)
     }
 
-    /// Clear a session's chat history (both in-memory and on disk).
-    ///
+    /// Reset a session's chat history (`/clear`, `/reset`): the history goes,
+    /// the session stays. A session created in a work mode is left as an
+    /// empty record in that mode, so a chat stays a chat across a restart.
+    pub async fn clear(&mut self, key: &SessionKey) -> Result<()> {
+        let work_mode = self
+            .stored_work_mode(key)
+            .or_else(|| self.cache.peek(&key.0)?.work_mode.clone());
+        self.remove_transcript(key).await?;
+        if let Some(work_mode) = work_mode {
+            self.ensure_session_record_in_mode(key, Some(&work_mode))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Delete a session's chat history and its record (`/delete`, purge):
+    /// unlike [`Self::clear`], nothing is left behind to list or reopen.
+    pub async fn delete(&mut self, key: &SessionKey) -> Result<()> {
+        let _construction = crate::construction_fence::begin_session_deletion(key).await;
+        self.remove_transcript(key).await
+    }
+
     /// Removes session data from:
     /// 1. In-memory LRU cache
     /// 2. Flat layout JSONL (`sessions/{encoded_key}.jsonl`)
@@ -2984,15 +3434,15 @@ impl SessionManager {
     ///
     /// Does NOT remove the user workspace directory — workspace data (slides,
     /// git repos, artifacts) has a separate lifecycle from chat history.
-    pub async fn clear(&mut self, key: &SessionKey) -> Result<()> {
-        self.cache.pop(&key.0);
-
+    async fn remove_transcript(&mut self, key: &SessionKey) -> Result<()> {
         // 1. Flat layout JSONL
         let flat_path = self.session_path(key);
-        if flat_path.exists() {
+        // Keep the active transcript and cache available for retry if segment
+        // deletion fails. A missing segment directory alone is idempotent.
+        remove_segments(&flat_path)?;
+        if flat_path.try_exists()? {
             tokio::fs::remove_file(&flat_path).await?;
         }
-        remove_segments(&flat_path);
 
         // 2. Per-user layout JSONL
         let base_key = key.base_key();
@@ -3004,13 +3454,14 @@ impl SessionManager {
             .join("users");
         let user_dir = users_dir.join(&encoded_base);
 
-        if user_dir.exists() {
+        if user_dir.try_exists()? {
             let topic = key.topic().unwrap_or("default");
             let encoded_topic = encode_path_component(topic);
             let per_user_path = user_dir
                 .join("sessions")
                 .join(format!("{encoded_topic}.jsonl"));
-            if per_user_path.exists() {
+            remove_segments(&per_user_path)?;
+            if per_user_path.try_exists()? {
                 if let Err(e) = tokio::fs::remove_file(&per_user_path).await {
                     warn!(
                         key = %key,
@@ -3018,11 +3469,12 @@ impl SessionManager {
                         error = %e,
                         "failed to delete per-user session file"
                     );
+                    return Err(e.into());
                 }
             }
-            remove_segments(&per_user_path);
+            remove_first_open_marker(&per_user_path).await?;
         }
-
+        self.cache.pop(&key.0);
         Ok(())
     }
 
@@ -3159,7 +3611,10 @@ impl SessionManager {
                 // Evict from LRU cache if present
                 self.cache.pop(&meta.session_key);
                 if std::fs::remove_file(&path).is_ok() {
-                    remove_segments(&path);
+                    // Purge is best-effort; the stale active file is already gone.
+                    if let Err(error) = remove_segments(&path) {
+                        warn!(key = meta.session_key, %error, "failed to purge stale session segments");
+                    }
                     debug!(key = meta.session_key, "purged stale session");
                     removed += 1;
                 }
@@ -3268,7 +3723,16 @@ impl SessionManager {
         };
 
         let line = rollback_marker_line(num_turns)?;
+        let root = self.data_dir();
+        let epoch = self
+            .epochs
+            .get(&key.0)
+            .cloned()
+            .unwrap_or_else(|| lifecycle::capture(&root, key));
+        let key = key.clone();
         tokio::task::spawn_blocking(move || {
+            let lifecycle = lifecycle::Guard::acquire(&root, &key)?;
+            lifecycle.check_live(&epoch)?;
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
                 .read(true)
@@ -3387,6 +3851,7 @@ impl SessionManager {
                 title: None,
                 title_manual: false,
                 child_contracts: vec![],
+                work_mode: None,
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 sealed_segments: 0,
@@ -3418,6 +3883,8 @@ pub struct SessionHandle {
     sessions_dir: PathBuf,
     session: Session,
     observer_root: PathBuf,
+    epoch: lifecycle::Epoch,
+    delivery_only: bool,
 }
 
 /// Per-key persist lock map.
@@ -3442,21 +3909,125 @@ pub struct SessionHandle {
 /// (`add_message_with_seq_unlocked`, `rewrite_unlocked`,
 /// `upsert_child_contract_unlocked`).
 ///
-/// Memory note: entries leak forever, one per active session_key. In a long-
-/// lived bus process this grows with active distinct sessions; given
-/// production keys are typically `<profile>:api:<chat>` and bounded by user
-/// count, this is acceptable. We can add LRU eviction later if needed.
-fn persist_lock_for(key: &SessionKey) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static MAP: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
-        OnceLock::new();
-    let map = MAP.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().expect("persist lock map poisoned");
-    guard
+/// Memory note: the map holds Weak references. Every lookup first reclaims
+/// entries with no live lock owner, while the map mutex makes check/upgrade/
+/// insert atomic so two writers can never receive different locks for one key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveFileFingerprint {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+}
+
+impl ActiveFileFingerprint {
+    fn capture(path: &Path) -> std::io::Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt as _;
+        Ok(Self {
+            path: path.to_path_buf(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(unix)]
+            ctime: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: metadata.ctime_nsec(),
+            #[cfg(windows)]
+            creation_time: metadata.creation_time(),
+            #[cfg(windows)]
+            last_write_time: metadata.last_write_time(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CommittedWatermark {
+    /// The next visible sequence, not merely the last physical row index.
+    next_seq: usize,
+    fingerprint: ActiveFileFingerprint,
+}
+
+#[derive(Default)]
+struct PersistState {
+    /// Shared by every handle using this key's existing lock entry. This adds
+    /// only one small value to that entry, not another per-session map.
+    /// Sequential external edits are detected by the fingerprint; concurrent
+    /// cross-process writers remain outside this lock's storage contract.
+    watermark: Option<CommittedWatermark>,
+}
+
+struct PersistLockEntry {
+    lock: std::sync::Weak<tokio::sync::Mutex<PersistState>>,
+    /// Keep only the small committed watermark when no writer owns the lock.
+    /// Dropping it would force the next handle to reparse the active JSONL and
+    /// regress the shared-watermark fast path; entries without either a live
+    /// lock or a watermark are reclaimed on every lookup.
+    watermark: Option<CommittedWatermark>,
+}
+
+type PersistLock = std::sync::Arc<tokio::sync::Mutex<PersistState>>;
+type PersistLockMap = std::sync::Mutex<std::collections::HashMap<String, PersistLockEntry>>;
+
+static PERSIST_LOCK_MAP: std::sync::OnceLock<PersistLockMap> = std::sync::OnceLock::new();
+
+fn persist_lock_for(key: &SessionKey) -> PersistLock {
+    let map =
+        PERSIST_LOCK_MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|_, entry| entry.lock.strong_count() > 0 || entry.watermark.is_some());
+    let entry = guard
         .entry(key.0.clone())
-        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+        .or_insert_with(|| PersistLockEntry {
+            lock: std::sync::Weak::new(),
+            watermark: None,
+        });
+    if let Some(lock) = entry.lock.upgrade() {
+        return lock;
+    }
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(PersistState {
+        watermark: entry.watermark.clone(),
+    }));
+    entry.lock = std::sync::Arc::downgrade(&lock);
+    lock
+}
+
+/// Mirror the latest watermark into the Weak lock index while the caller
+/// still owns the strong lock. A later handle can rebuild the mutex with this
+/// state instead of losing the fast path whenever the previous writer exits.
+fn persist_watermark_checkpoint(key: &SessionKey, watermark: Option<CommittedWatermark>) {
+    let Some(map) = PERSIST_LOCK_MAP.get() else {
+        return;
+    };
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = guard.get_mut(&key.0) {
+        entry.watermark = watermark;
+    }
+}
+
+/// Hold this process's canonical writer lock while another process mutates a
+/// shared transcript. Acquire after the SessionManager lock, and retain until
+/// the delegated operation settles. Do not call a local locking write while
+/// holding this guard; the mutex is not reentrant or a cross-process file lock.
+pub async fn lock_session_persistence(key: &SessionKey) -> impl Send + use<> {
+    persist_lock_for(key).lock_owned().await
 }
 
 /// Read `key`'s persisted messages READ-ONLY, under its per-key persist lock
@@ -3478,6 +4049,7 @@ pub async fn load_session_messages_locked(
     let reader = SessionManager {
         sessions_dir: data_dir.join("sessions"),
         cache: LruCache::new(NonZeroUsize::new(1).expect("1 > 0")),
+        epochs: std::collections::HashMap::new(),
     };
     reader.load(key).await.map(|session| session.messages)
 }
@@ -3488,10 +4060,9 @@ pub async fn load_session_messages_locked(
 ///
 /// Writes for the same `key` serialise via a per-key Tokio mutex (see
 /// [`persist_lock_for`]). This is the contract that closed the concurrent-
-/// persist seq race: every caller — `SessionActor::persist_assistant_message`,
-/// `ApiChannel::persist_to_session`, and the standalone `octos serve` `/chat`
-/// handlers — funnels through this helper so the storage layer is the single
-/// ordering point. Callers that also keep an in-memory `SessionHandle` mirror
+/// persist seq race: `ApiChannel::persist_to_session` and standalone serve
+/// delivery handlers use this helper; owned SessionHandle writers use the
+/// same persistence mutex and filesystem barrier. Callers that also keep an in-memory `SessionHandle` mirror
 /// the message via [`SessionHandle::push_message_in_memory`] AFTER the disk
 /// write commits, so their local Vec stays consistent without double-writing.
 ///
@@ -3503,12 +4074,15 @@ pub async fn persist_message_through_canonical_path(
     message: Message,
 ) -> Result<usize> {
     let lock = persist_lock_for(key);
-    let _guard = lock.lock().await;
+    let mut guard = lock.lock().await;
     let mut handle = SessionHandle::open(data_dir, key);
+    handle.delivery_only = true;
     // `_unlocked`: this function already holds the per-key persist lock and
     // the tokio mutex is not reentrant — calling the locking
     // `add_message_with_seq` here would deadlock.
-    handle.add_message_with_seq_unlocked(message).await
+    handle
+        .add_message_with_seq_unlocked(message, &mut guard)
+        .await
 }
 
 /// Idempotently persist ONE system note to a session through the canonical
@@ -3544,9 +4118,24 @@ pub async fn persist_system_note_once_through_canonical_path(
     note: Message,
     note_id: &str,
 ) -> Result<Message> {
+    persist_system_note_with_epoch(data_dir, key, note, note_id, None).await
+}
+
+async fn persist_system_note_with_epoch(
+    data_dir: &Path,
+    key: &SessionKey,
+    note: Message,
+    note_id: &str,
+    epoch: Option<lifecycle::Epoch>,
+) -> Result<Message> {
     let lock = persist_lock_for(key);
-    let _guard = lock.lock().await;
+    let mut guard = lock.lock().await;
     let mut handle = SessionHandle::open(data_dir, key);
+    if let Some(epoch) = epoch {
+        handle.epoch = epoch;
+    } else {
+        handle.delivery_only = true;
+    }
 
     let canonical = handle.session_path();
     let file_meta = match std::fs::metadata(&canonical) {
@@ -3656,7 +4245,7 @@ pub async fn persist_system_note_once_through_canonical_path(
     message.client_message_id = Some(note_id.to_owned());
     message.thread_id = None;
     handle
-        .add_message_with_seq_unlocked(message.clone())
+        .add_message_with_seq_unlocked(message.clone(), &mut guard)
         .await
         .map(|_| message)
 }
@@ -3681,7 +4270,7 @@ pub async fn upsert_child_contract_through_canonical_path(
 ) -> Result<bool> {
     let lock = persist_lock_for(key);
     let _guard = lock.lock().await;
-    let mut handle = SessionHandle::open(data_dir, key);
+    let mut handle = SessionHandle::try_open(data_dir, key)?;
     handle.upsert_child_contract_unlocked(contract).await
 }
 
@@ -3701,6 +4290,11 @@ impl SessionHandle {
     }
 
     fn open_with_budget(data_dir: &Path, key: &SessionKey, budget: u64) -> Self {
+        let lifecycle = lifecycle::Guard::acquire(data_dir, key);
+        let epoch = match &lifecycle {
+            Ok(guard) => guard.epoch(),
+            Err(error) => lifecycle::Epoch::failed(error),
+        };
         let base_key = key.base_key();
         let encoded_base = Self::encode_path_component(base_key);
         let user_sessions_dir = data_dir.join("users").join(&encoded_base).join("sessions");
@@ -3722,12 +4316,10 @@ impl SessionHandle {
         //                                      `list_user_sessions` would still
         //                                      dedup if it surfaces).
         //   (B) per-user + legacy + no marker
-        //                                   -> previous boot's `rewrite_blocking`
-        //                                      succeeded but `remove_file(legacy)`
-        //                                      failed. Best-effort retry the
-        //                                      removal; on success write the
-        //                                      marker. On failure log and keep
-        //                                      going (per-user already wins).
+        //                                   -> either an interrupted migration
+        //                                      OR independent serve/child writes.
+        //                                      Preserve both; shape is not proof
+        //                                      that the flat rows were copied.
         //   (C) per-user only               -> normal read.
         //   (D) legacy only                 -> first-time migration: load,
         //                                      rewrite into per-user, remove
@@ -3738,26 +4330,9 @@ impl SessionHandle {
             // authoritative even if a stale legacy file co-exists.
             Self::load_from_file_with_budget(&new_path, key, budget)
         } else if session_file_present(&new_path) {
-            if legacy_path.exists() {
-                // Case (B): partial-migration leftover. Retry the legacy
-                // removal so subsequent boots take the cheap (A) path.
-                match std::fs::remove_file(&legacy_path) {
-                    Ok(()) => {
-                        remove_segments(&legacy_path);
-                        let _ = std::fs::write(&marker_path, b"migrated-from-flat\n");
-                    }
-                    Err(error) => {
-                        warn!(
-                            key = %key,
-                            legacy_path = %legacy_path.display(),
-                            error = %error,
-                            "failed to retry legacy session removal during open; \
-                             per-user file remains authoritative"
-                        );
-                    }
-                }
-            }
-            // Case (C): per-user only — straight read.
+            // Both layouts may hold distinct committed rows. Only the
+            // first-time migration below owns a copy it can remove under the
+            // filesystem lock. Readers merge/deduplicate retained flat rows.
             Self::load_from_file_with_budget(&new_path, key, budget)
         } else if session_file_present(&legacy_path) {
             // Case (D): first-time migration. Persist into the per-user JSONL
@@ -3769,7 +4344,14 @@ impl SessionHandle {
             // file, so it must hold all of it.
             let session = Self::load_from_file_with_budget(&legacy_path, key, u64::MAX);
             if let Some(loaded) = session.as_ref() {
-                if let Err(error) = Self::rewrite_blocking(&new_path, loaded) {
+                let migration = (|| -> Result<()> {
+                    let lifecycle = lifecycle
+                        .as_ref()
+                        .map_err(|error| eyre::eyre!("lock session migration: {error:#}"))?;
+                    lifecycle.check_live(&epoch)?;
+                    Self::rewrite_blocking(&new_path, loaded)
+                })();
+                if let Err(error) = migration {
                     warn!(
                         key = %key,
                         path = %new_path.display(),
@@ -3781,13 +4363,18 @@ impl SessionHandle {
                         sessions_dir: user_sessions_dir,
                         session: loaded.clone(),
                         observer_root: data_dir.to_owned(),
+                        epoch,
+                        delivery_only: false,
                     };
                 }
                 // The whole legacy history now lives in the per-user file,
                 // sealed legacy segments included: remove them with it, or a
                 // merge across both layouts would read those rows twice.
                 if std::fs::remove_file(&legacy_path).is_ok() {
-                    remove_segments(&legacy_path);
+                    // Migration has committed; cleanup failure cannot undo it.
+                    if let Err(error) = remove_segments(&legacy_path) {
+                        warn!(%key, %error, "failed to clean up migrated session segments");
+                    }
                     let _ = std::fs::write(&marker_path, b"migrated-from-flat\n");
                 }
             }
@@ -3801,6 +4388,8 @@ impl SessionHandle {
             sessions_dir: user_sessions_dir,
             session,
             observer_root: data_dir.to_owned(),
+            epoch,
+            delivery_only: false,
         }
     }
 
@@ -3848,11 +4437,15 @@ impl SessionHandle {
         copy_messages: usize,
     ) -> Result<()> {
         let parent_history = {
-            let parent = Self::open(data_dir, parent_key);
+            let parent_lock = persist_lock_for(parent_key);
+            let _parent_guard = parent_lock.lock().await;
+            let parent = Self::try_open(data_dir, parent_key)?;
             parent.get_history(copy_messages).to_vec()
         };
 
-        let mut child = Self::open(data_dir, child_key);
+        let child_lock = persist_lock_for(child_key);
+        let _child_guard = child_lock.lock().await;
+        let mut child = Self::try_open(data_dir, child_key)?;
         if child
             .session
             .parent_key
@@ -3881,7 +4474,7 @@ impl SessionHandle {
         }
 
         child.session.updated_at = Utc::now();
-        child.rewrite().await?;
+        child.rewrite_unlocked().await?;
         record_child_session_fork(if seeded_history {
             "seeded"
         } else {
@@ -3901,6 +4494,19 @@ impl SessionHandle {
         let topic = key.topic().unwrap_or("default");
         let encoded = Self::encode_path_component(topic);
         format!("{encoded}.jsonl")
+    }
+
+    /// Reject work queued on a handle from before a successful deletion.
+    /// A freshly opened handle may admit a new user turn on the new generation.
+    pub async fn check_incarnation(&self) -> Result<()> {
+        let root = self.observer_root.clone();
+        let key = self.session.key.clone();
+        let epoch = self.epoch.clone();
+        tokio::task::spawn_blocking(move || {
+            lifecycle::Guard::acquire(&root, &key)?.check_epoch(&epoch)
+        })
+        .await
+        .wrap_err("join session incarnation check")?
     }
 
     /// The session key.
@@ -3992,6 +4598,9 @@ impl SessionHandle {
 
     /// Add a message to the session and persist it.
     pub async fn add_message(&mut self, message: Message) -> Result<()> {
+        // Since #2987 the canonical writer resolves the seq pre-append and
+        // fails closed, so an Err here always means NOT committed — forward
+        // it verbatim instead of guessing.
         self.add_message_with_seq(message).await.map(|_| ())
     }
 
@@ -4006,13 +4615,55 @@ impl SessionHandle {
     /// [`Self::add_message_with_seq_unlocked`] instead.
     pub async fn add_message_with_seq(&mut self, message: Message) -> Result<usize> {
         let lock = persist_lock_for(&self.session.key);
-        let _guard = lock.lock().await;
-        self.add_message_with_seq_unlocked(message).await
+        let mut guard = lock.lock().await;
+        self.add_message_with_seq_unlocked(message, &mut guard)
+            .await
+    }
+
+    /// Resolve the next visible sequence while the caller holds the per-key
+    /// lock. A matching shared watermark is authoritative; any detected file
+    /// change falls back to the same rollback-aware disk read as before.
+    async fn next_committed_seq(&self, persist_state: &PersistState) -> Result<usize> {
+        let path = self.session_path();
+        let key = self.session.key.clone();
+        let cached = persist_state.watermark.clone();
+        tokio::task::spawn_blocking(move || {
+            let recover = || {
+                if sealed_segment_count(&segments_dir(&path)) == 0 {
+                    return Ok(0);
+                }
+                visible_len_after_interrupted_seal(&path, &key)
+            };
+            match ActiveFileFingerprint::capture(&path) {
+                Ok(current) => {
+                    if current.len == 0 {
+                        return recover();
+                    }
+                    if let Some(cached) = cached
+                        && cached.fingerprint == current
+                    {
+                        return Ok(cached.next_seq);
+                    }
+                    visible_len_from_active(&path, &key)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => recover(),
+                Err(error) => Err(eyre::eyre!(
+                    "could not stat active session file {} before committed seq assignment: {error}",
+                    path.display()
+                )),
+            }
+        })
+        .await
+        .map_err(|error| eyre::eyre!("spawn_blocking join error: {error}"))?
     }
 
     /// Append + seq derivation without taking the persist lock — the caller
     /// must already hold it (see [`persist_message_through_canonical_path`]).
-    async fn add_message_with_seq_unlocked(&mut self, mut message: Message) -> Result<usize> {
+    async fn add_message_with_seq_unlocked(
+        &mut self,
+        mut message: Message,
+        persist_state: &mut PersistState,
+    ) -> Result<usize> {
         // Auto-derive title from first user message before persistence so the
         // first append_to_disk includes the title in the JSONL meta line.
         // Manual titles set via update_title elsewhere are preserved.
@@ -4024,6 +4675,14 @@ impl SessionHandle {
             if !derived.is_empty() {
                 self.session.title = Some(derived);
             }
+        }
+
+        // The canonical writer must refresh a first-open metadata record too;
+        // append_row_rolling quite correctly leaves an existing meta line
+        // untouched on ordinary appends.
+        if session_file_is_metadata_only(&self.session_path(), &self.session) {
+            self.session.updated_at = Utc::now();
+            self.rewrite_unlocked().await?;
         }
 
         // Stamp `thread_id` for the new path (M8.10 PR #1). Caller-supplied
@@ -4048,9 +4707,15 @@ impl SessionHandle {
         // push happened first, which
         // would leave a row in `Session::messages` that never reached
         // disk on failure — and the observer would have fired for it.
-        let next_seq = self.session.next_seq();
-        let rolled = match self.append_to_disk(&message, next_seq).await {
-            Ok(rolled) => rolled,
+        let next_seq = match self.next_committed_seq(persist_state).await {
+            Ok(next_seq) => next_seq,
+            Err(error) => {
+                record_session_persist("failed");
+                return Err(error);
+            }
+        };
+        let (rolled, fingerprint) = match self.append_to_disk(&message, next_seq).await {
+            Ok(outcome) => outcome,
             Err(error) => {
                 record_session_persist("failed");
                 return Err(error);
@@ -4063,33 +4728,19 @@ impl SessionHandle {
         self.session.messages.push(message.clone());
         self.session.updated_at = Utc::now();
         record_session_persist("committed");
-        // Derive the committed sequence from the ON-DISK transcript, not
-        // from this handle's in-memory mirror. The caller holds the per-key
-        // persist lock, so no other writer can append between our disk
-        // write and this read-back — but THIS handle's mirror may be stale
-        // relative to rows other writers committed after it was opened
-        // (e.g. a long-lived actor handle racing the canonical persist
-        // path). Two such writers each pushing onto their own stale mirror
-        // both returned the same seq for different durable rows.
-        // `load_from_file` runs the same assembly a reload uses (meta line
-        // + rollback-marker replay), so the returned seq is exactly the
-        // index the appended row has in the durable transcript; under the
-        // lock our row is the last one. Falls back to the mirror length if
-        // the read-back fails: the row already committed, and a post-commit
-        // read failure must not turn the call into an error.
-        let path = self.session_path();
-        let key = self.session.key.clone();
-        // Reads the ACTIVE file only: its meta carries the visible count of
-        // every sealed segment before it, so this stays O(active) however
-        // long the session gets.
-        let disk_len = tokio::task::spawn_blocking(move || visible_len_from_active(&path, &key))
-            .await
-            .ok()
-            .flatten();
-        let committed_seq = match disk_len {
-            Some(len) if len > 0 => len - 1,
-            _ => self.session.next_seq().saturating_sub(1),
-        };
+        // The caller holds the per-key persist lock, so the seq resolved
+        // before append is exactly this row's committed seq. Record the new
+        // shared high-watermark with the post-append file identity; the next
+        // handle can then advance it without reparsing the active JSONL.
+        // If post-commit metadata cannot be read, leave no watermark: this
+        // call still returns the already-committed seq, and the next append
+        // must establish a fresh one from disk before writing.
+        persist_state.watermark = fingerprint.map(|fingerprint| CommittedWatermark {
+            next_seq: next_seq.saturating_add(1),
+            fingerprint,
+        });
+        persist_watermark_checkpoint(&self.session.key, persist_state.watermark.clone());
+        let committed_seq = next_seq;
         // Post-commit observer fan-out: fires AFTER the disk write
         // returned Ok AND after the in-memory mirror was updated. A
         // commit failure (`append_to_disk` Err) returns above without
@@ -4142,6 +4793,18 @@ impl SessionHandle {
         Ok(existed)
     }
 
+    /// Persist an idempotent unthreaded note on this handle's incarnation.
+    pub async fn persist_system_note_once(&self, note: Message, note_id: &str) -> Result<Message> {
+        persist_system_note_with_epoch(
+            &self.observer_root,
+            &self.session.key,
+            note,
+            note_id,
+            Some(self.epoch.clone()),
+        )
+        .await
+    }
+
     /// Sort messages by timestamp (for speculative overflow ordering).
     pub fn sort_by_timestamp(&mut self) {
         self.session.sort_by_timestamp();
@@ -4172,6 +4835,7 @@ impl SessionHandle {
             title: self.session.title.clone(),
             title_manual: self.session.title_manual,
             child_contracts: self.session.child_contracts.clone(),
+            work_mode: self.session.work_mode.clone(),
             created_at: self.session.created_at,
             updated_at: self.session.updated_at,
             // Set by `rewrite_active_from_window` from the session's window.
@@ -4183,7 +4847,11 @@ impl SessionHandle {
         let key_display = self.session.key.to_string();
         let snapshot = self.session.clone();
 
+        let root = self.observer_root.clone();
+        let epoch = self.epoch.clone();
         let rewrite_result = tokio::task::spawn_blocking(move || {
+            let lifecycle = lifecycle::Guard::acquire(&root, &snapshot.key)?;
+            lifecycle.check_live(&epoch)?;
             rewrite_active_from_window(&path, &snapshot, meta).map(|_| ())
         })
         .await
@@ -4203,14 +4871,40 @@ impl SessionHandle {
         self.session_path().with_extension("tasks.jsonl")
     }
 
-    /// Clear the session (in-memory and on disk).
+    /// Clear the session (in-memory and on disk). A session created in a
+    /// work mode is rewritten as an empty record in that mode before this
+    /// returns, so a restart still finds a chat.
     pub async fn clear(&mut self) -> Result<()> {
-        self.session = Session::new(self.session.key.clone());
         let path = self.session_path();
-        if path.exists() {
-            tokio::fs::remove_file(&path).await?;
-        }
-        remove_segments(&path);
+        let key = self.session.key.clone();
+        let root = self.observer_root.clone();
+        let epoch = self.epoch.clone();
+        let mut cleared = Session::new(key.clone());
+        cleared.work_mode = self.session.work_mode.clone();
+        let record = cleared.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let lifecycle = lifecycle::Guard::acquire(&root, &key)?;
+            lifecycle.check_live(&epoch)?;
+            remove_segments(&path)?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            match std::fs::remove_file(first_open_marker_path(&path)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            if record.work_mode.is_some() {
+                std::fs::write(first_open_marker_path(&path), b"session/open\n")?;
+                Self::rewrite_blocking(&path, &record)?;
+            }
+            Ok(())
+        })
+        .await
+        .wrap_err("join session reset")??;
+        self.session = cleared;
         Ok(())
     }
 
@@ -4247,6 +4941,7 @@ impl SessionHandle {
             title: session.title.clone(),
             title_manual: session.title_manual,
             child_contracts: session.child_contracts.clone(),
+            work_mode: session.work_mode.clone(),
             created_at: session.created_at,
             updated_at: session.updated_at,
             sealed_segments: 0,
@@ -4258,7 +4953,11 @@ impl SessionHandle {
     /// Append a single message to the active JSONL file, sealing it into a
     /// segment first when it has reached the segment size. `next_seq` is the
     /// seq the row receives (see [`append_row_rolling`]).
-    async fn append_to_disk(&self, message: &Message, next_seq: usize) -> Result<bool> {
+    async fn append_to_disk(
+        &self,
+        message: &Message,
+        next_seq: usize,
+    ) -> Result<(bool, Option<ActiveFileFingerprint>)> {
         let path = self.session_path();
         let parent_key = self.session.parent_key.as_ref().map(|k| k.0.clone());
         let topic = self.session.topic.clone();
@@ -4266,10 +4965,17 @@ impl SessionHandle {
         let title = self.session.title.clone();
         let title_manual = self.session.title_manual;
         let child_contracts = self.session.child_contracts.clone();
+        let work_mode = self.session.work_mode.clone();
         let key_str = self.session.key.0.clone();
         let msg_json = serde_json::to_string(message)?;
 
+        let root = self.observer_root.clone();
+        let epoch = self.epoch.clone();
+        let admit_user = !self.delivery_only;
+        let message = message.clone();
         tokio::task::spawn_blocking(move || {
+            let mut lifecycle = lifecycle::Guard::acquire(&root, &SessionKey(key_str.clone()))?;
+            lifecycle.check_message(&epoch, &message, admit_user, admit_user)?;
             let meta_for = |sealed_segments: u32, base_seq: usize| SessionMeta {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: key_str.clone(),
@@ -4279,12 +4985,22 @@ impl SessionHandle {
                 title,
                 title_manual,
                 child_contracts,
+                work_mode,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 sealed_segments,
                 base_seq,
             };
-            append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)
+            let rolled = append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)?;
+            lifecycle.committed(&message)?;
+            let fingerprint = match ActiveFileFingerprint::capture(&path) {
+                Ok(fingerprint) => Some(fingerprint),
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "committed session watermark unavailable; the next append will reread");
+                    None
+                }
+            };
+            Ok((rolled, fingerprint))
         })
         .await
         .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
@@ -4311,6 +5027,7 @@ impl SessionHandle {
             title: meta.title,
             title_manual: meta.title_manual,
             child_contracts: meta.child_contracts,
+            work_mode: meta.work_mode,
             messages,
             base_seq,
             sealed_segments,
@@ -4387,16 +5104,6 @@ impl SessionManager {
     pub async fn update_summary(&mut self, key: &SessionKey, summary: String) -> Result<()> {
         let session = self.get_or_create(key).await;
         session.summary = Some(summary);
-        self.rewrite(key).await
-    }
-
-    /// Set a manual title for a session (rewrites metadata line). Once set,
-    /// the title persists across new messages — auto-derivation in
-    /// [`add_message_with_seq`] only fires when no manual title exists.
-    pub async fn update_title(&mut self, key: &SessionKey, title: String) -> Result<()> {
-        let session = self.get_or_create(key).await;
-        session.title = Some(title);
-        session.title_manual = true;
         self.rewrite(key).await
     }
 
@@ -4707,3 +5414,10 @@ mod sequence_tests;
 #[cfg(test)]
 #[path = "session_replay_window_tests.rs"]
 mod replay_window_tests;
+
+#[cfg(test)]
+#[path = "session_contract_read_tests.rs"]
+mod contract_read_tests;
+
+#[path = "session_strict.rs"]
+mod strict;

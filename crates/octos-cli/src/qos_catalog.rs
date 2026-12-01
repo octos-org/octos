@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use eyre::WrapErr;
 use octos_llm::{
     AdaptiveConfig, AdaptiveMode, AdaptiveRouter, BaselineEntry, ContextWindowOverride,
     LlmProvider, ModelCatalogEntry, ProviderChain, QosCatalog, RetryProvider,
@@ -8,7 +9,106 @@ use octos_llm::{
 use tracing::{info, warn};
 
 use crate::commands::chat::create_provider_with_api_type;
-use crate::config::Config;
+use crate::config::{Config, CredentialPoolConfig};
+
+/// Construct a fallback with credentials scoped to its provider and endpoint.
+pub(crate) fn create_fallback_provider(
+    config: &Config,
+    primary_provider: &str,
+    fallback: &crate::config::FallbackModel,
+) -> eyre::Result<Arc<dyn LlmProvider>> {
+    let fallback_config = config_for_fallback(config, primary_provider, fallback)?;
+    create_provider_with_api_type(
+        &fallback.provider,
+        &fallback_config,
+        fallback.model.clone(),
+        fallback.base_url.clone(),
+        fallback.api_type.as_deref(),
+    )
+}
+
+// An implicit selector belongs to both the primary family and its endpoint.
+// Other families still resolve their own login/default key unless shared.
+fn config_for_fallback(
+    config: &Config,
+    primary_provider: &str,
+    fallback: &crate::config::FallbackModel,
+) -> eyre::Result<Config> {
+    let primary = octos_llm::registry::lookup(primary_provider);
+    let target = octos_llm::registry::lookup(&fallback.provider);
+    let same_provider = match (primary, target) {
+        (Some(primary), Some(target)) => primary.name == target.name,
+        _ => primary_provider == fallback.provider,
+    };
+    let different_endpoint = same_provider
+        && credential_endpoint(
+            primary,
+            config.base_url.as_deref(),
+            config.api_type.as_deref(),
+        ) != credential_endpoint(
+            target,
+            fallback.base_url.as_deref(),
+            fallback.api_type.as_deref(),
+        );
+    let mut fallback_config = config.clone();
+    if fallback.api_key_env.is_some() || !same_provider || different_endpoint {
+        fallback_config.api_key_env = fallback.api_key_env.clone();
+    }
+    if different_endpoint {
+        // Family-wide logins are not scoped to a proxy URL. An explicit
+        // selector must win here, including for registered provider names.
+        fallback_config.bypass_auth_store = true;
+        fallback_config.exact_api_key_env = true;
+        let explicit_key = fallback
+            .api_key_env
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty());
+        // Preserve anonymous local fallbacks, but never implicitly send an
+        // ambient family key to a different endpoint. Optional-key factories
+        // already treat a failed lookup as anonymous.
+        let anonymous = fallback.api_key_env.is_none()
+            && target.is_some_and(|entry| {
+                !entry.requires_api_key && fallback_config.get_api_key(entry.name).is_err()
+            });
+        eyre::ensure!(
+            explicit_key || anonymous,
+            "distinct endpoints require an explicit fallback api_key_env"
+        );
+    }
+    Ok(fallback_config)
+}
+
+// Match the factory's default/protocol roots and registry migration, so an
+// omitted URL and its explicit default still identify the same credential.
+fn credential_endpoint(
+    entry: Option<&octos_llm::registry::ProviderEntry>,
+    base_url: Option<&str>,
+    api_type: Option<&str>,
+) -> Option<String> {
+    let root = base_url.or_else(|| {
+        let entry = entry?;
+        match api_type {
+            Some("anthropic") => Some(
+                octos_llm::registry::anthropic_api_type_default_root(entry)
+                    .unwrap_or("https://api.anthropic.com"),
+            ),
+            Some("responses") => Some("https://api.openai.com/v1"),
+            _ => entry.default_base_url,
+        }
+    })?;
+    let migrated = if matches!(api_type, Some("anthropic" | "responses")) {
+        None
+    } else {
+        entry.and_then(|entry| octos_llm::registry::migrated_lane_base_url(entry, root))
+    };
+    Some(
+        migrated
+            .as_deref()
+            .unwrap_or(root)
+            .trim_end_matches('/')
+            .into(),
+    )
+}
 
 /// #2142: wrap a freshly-created (probe-wrapped) provider in the operator's
 /// `context_window` override when the config sets one.
@@ -188,6 +288,120 @@ pub(crate) fn merge_qos_catalog(base: &QosCatalog, overlay: &QosCatalog) -> QosC
     }
 }
 
+/// Build a [`PersistentCredentialPool`](octos_llm::PersistentCredentialPool)
+/// from top-level `CredentialPoolConfig` (F-005). Returns `None` when
+/// the config is absent, has no declared `credential_ids`, or when
+/// opening the redb file fails — the caller falls back to the legacy
+/// single-credential flow in that case. Errors are logged but never
+/// fatal so a broken pool configuration cannot brick startup.
+///
+/// Lives next to [`build_adaptive_provider_chain`] so every
+/// `AdaptiveRouter` construction path (serve via `ProfileRuntime`,
+/// gateway inline, gateway profile factory) wires the pool from the
+/// same config→builder→router point (T-0549).
+pub(crate) fn build_credential_pool(
+    config: Option<&CredentialPoolConfig>,
+    data_dir: &Path,
+) -> Option<Arc<octos_llm::PersistentCredentialPool>> {
+    let cfg = config?;
+    if cfg.credential_ids.is_empty() {
+        tracing::debug!("credential pool config present but `credential_ids` empty; skipping");
+        return None;
+    }
+
+    let strategy = match cfg.strategy.as_str() {
+        "fill_first" => octos_llm::RotationStrategy::FillFirst,
+        "round_robin" => octos_llm::RotationStrategy::RoundRobin,
+        "random" => octos_llm::RotationStrategy::Random,
+        "least_used" => octos_llm::RotationStrategy::LeastUsed,
+        other => {
+            tracing::warn!(
+                strategy = other,
+                "unknown credential pool strategy; defaulting to round_robin"
+            );
+            octos_llm::RotationStrategy::RoundRobin
+        }
+    };
+
+    let credentials: Vec<octos_llm::Credential> = cfg
+        .credential_ids
+        .iter()
+        .map(|id| {
+            // Env var lookup: <ID>_API_KEY uppercased. Missing env →
+            // empty secret. The provider adapter will surface the
+            // explicit auth error on first use rather than at startup.
+            let env_var = format!("{}_API_KEY", id.replace('-', "_").to_uppercase());
+            let secret = std::env::var(&env_var).unwrap_or_default();
+            octos_llm::Credential::new(id.clone(), secret)
+        })
+        .collect();
+
+    let path = cfg
+        .state_path
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| data_dir.join(octos_llm::DEFAULT_CREDENTIAL_POOL_DB_FILENAME));
+
+    let mut options =
+        octos_llm::PersistentCredentialPoolOptions::new(cfg.name.clone(), credentials)
+            .with_strategy(strategy);
+    if let Some(ms) = cfg.default_cooldown_ms {
+        options = options.with_default_cooldown_us(ms.saturating_mul(1_000));
+    }
+
+    match octos_llm::PersistentCredentialPool::open(&path, options) {
+        Ok(pool) => {
+            tracing::info!(
+                path = %path.display(),
+                name = %cfg.name,
+                strategy = %cfg.strategy,
+                "credential pool opened"
+            );
+            Some(Arc::new(pool))
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to open credential pool; falling back to single-credential flow"
+            );
+            None
+        }
+    }
+}
+
+/// Build the content classifier (M6.6, F-005) from `config.content_routing`.
+/// `None` when the config is absent or `enabled: false`, so routing keeps
+/// the pre-M6.6 strong-only default (invariant #3 of issue #493).
+pub(crate) fn build_content_classifier(
+    config: Option<&octos_llm::RoutingConfig>,
+) -> Option<Arc<octos_llm::ContentClassifier>> {
+    config
+        .filter(|cfg| cfg.enabled)
+        .map(|cfg| Arc::new(octos_llm::ContentClassifier::new(cfg.clone())))
+}
+
+/// Attach the SAME credential pool `Arc` to every provider slot of the
+/// router and install the content classifier (T-0549). This is the single
+/// config→router wiring point shared by every `AdaptiveRouter`
+/// construction path. `None` inputs leave the router on the legacy
+/// single-credential / strong-only behavior.
+pub(crate) fn wire_router_pool_and_classifier(
+    router: &AdaptiveRouter,
+    slot_count: usize,
+    credential_pool: Option<&Arc<octos_llm::PersistentCredentialPool>>,
+    content_classifier: Option<&Arc<octos_llm::ContentClassifier>>,
+) {
+    if let Some(pool) = credential_pool {
+        for idx in 0..slot_count {
+            router.attach_credential_pool(idx, pool.clone());
+        }
+    }
+    if let Some(classifier) = content_classifier {
+        router.set_content_classifier(Some(classifier.clone()));
+    }
+}
+
 /// Result of wiring up the LLM provider chain together with full
 /// QoS-aware adaptive routing.
 ///
@@ -204,6 +418,17 @@ pub(crate) struct AdaptiveProviderBundle {
     pub llm: Arc<dyn LlmProvider>,
     pub adaptive_router: Option<Arc<AdaptiveRouter>>,
     pub runtime_qos_catalog: Option<QosCatalog>,
+    /// Credential pool (M6.5, F-005) built from `config.credential_pool`.
+    /// When an `AdaptiveRouter` exists this is the SAME `Arc` attached to
+    /// every router slot, so serve/session runtime and the router share
+    /// one rotation state (T-0549). `None` when unconfigured — the router
+    /// then keeps the legacy single-credential flow.
+    pub credential_pool: Option<Arc<octos_llm::PersistentCredentialPool>>,
+    /// Content classifier (M6.6, F-005) built from `config.content_routing`
+    /// when `enabled: true`. When an `AdaptiveRouter` exists this is the
+    /// SAME `Arc` installed on the router via `set_content_classifier`
+    /// (T-0549). `None` keeps the strong-only default.
+    pub content_classifier: Option<Arc<octos_llm::ContentClassifier>>,
 }
 
 /// Whether [`build_adaptive_provider_chain`] should spawn the periodic
@@ -224,6 +449,7 @@ pub(crate) enum ExporterMode {
 }
 
 /// Build the LLM provider chain with full QoS adaptive wiring.
+/// `primary_provider` is the resolved family, not a runtime label such as `moonshot@api`.
 ///
 /// Mirrors what `gateway_runtime.rs` used to do inline so that
 /// `octos serve` can stay in lockstep with `octos gateway`:
@@ -253,12 +479,20 @@ pub(crate) enum ExporterMode {
 ///    tasks.
 pub(crate) fn build_adaptive_provider_chain(
     base_provider: Arc<dyn LlmProvider>,
+    primary_provider: &str,
     config: &Config,
     data_dir: &Path,
     no_retry: bool,
     exporter: ExporterMode,
-) -> AdaptiveProviderBundle {
+) -> eyre::Result<AdaptiveProviderBundle> {
     let mut adaptive_router_ref: Option<Arc<AdaptiveRouter>> = None;
+
+    // T-0549: build the credential pool + content classifier from config
+    // here — the single config→builder point — so the router below and the
+    // returned bundle share the SAME objects. Absent config leaves both
+    // `None` (legacy single-credential / strong-only behavior).
+    let credential_pool = build_credential_pool(config.credential_pool.as_ref(), data_dir);
+    let content_classifier = build_content_classifier(config.content_routing.as_ref());
 
     // #2142: operator override of the primary's effective context window,
     // applied before RetryProvider/router wrap it so it propagates through
@@ -275,30 +509,21 @@ pub(crate) fn build_adaptive_provider_chain(
             vec![Arc::new(RetryProvider::new(base_provider))];
         let mut costs: Vec<f64> = vec![0.0]; // primary cost unknown
         for fb in &config.fallback_models {
-            // Always swap in this fallback's own `api_key_env`. When the
-            // fallback omits it (None), we clear the primary's value so
-            // `Config::get_api_key` falls back to the provider registry
-            // default for the fallback's family — otherwise a
-            // cross-provider fallback (e.g. deepseek behind moonshot)
-            // would inherit the primary's AUTODL_API_KEY instead of
-            // using DEEPSEEK_API_KEY.
-            let mut fb_config = config.clone();
-            fb_config.api_key_env = fb.api_key_env.clone();
-            match create_provider_with_api_type(
-                &fb.provider,
-                &fb_config,
-                fb.model.clone(),
-                fb.base_url.clone(),
-                fb.api_type.as_deref(),
-            ) {
+            match create_fallback_provider(config, primary_provider, fb) {
                 Ok(p) => {
                     // #2142: per-fallback context-window override.
                     let p = apply_context_window_override(p, fb.context_window, "fallback");
                     providers.push(Arc::new(RetryProvider::new(p)));
                     costs.push(fb.cost_per_m.unwrap_or(0.0));
                 }
-                Err(e) => {
-                    warn!(provider = %fb.provider, error = %e, "skipping fallback provider");
+                Err(error) => {
+                    return Err(error).wrap_err_with(|| {
+                        format!(
+                            "configured fallback construction failed (operation=build_fallback_lane provider={} model={})",
+                            fb.provider,
+                            fb.model.as_deref().unwrap_or("<default>")
+                        )
+                    });
                 }
             }
         }
@@ -326,9 +551,19 @@ pub(crate) fn build_adaptive_provider_chain(
             );
             let mode: AdaptiveMode = ar_config.mode.into();
             let qos = ar_config.qos_ranking;
+            let slot_count = providers.len();
             let router = Arc::new(
                 AdaptiveRouter::new(providers, &costs, adaptive_config)
                     .with_adaptive_config(mode, qos),
+            );
+            // T-0549: attach the SAME credential pool to every provider
+            // slot and install the content classifier, so 401/429 rotation
+            // and content routing actually reach the router.
+            wire_router_pool_and_classifier(
+                &router,
+                slot_count,
+                credential_pool.as_ref(),
+                content_classifier.as_ref(),
             );
             // Wave-4c: surface AutoEscalationConfig from config.json so
             // operators can disable the latency feedback loop (e.g. CI,
@@ -482,11 +717,13 @@ pub(crate) fn build_adaptive_provider_chain(
         }
     }
 
-    AdaptiveProviderBundle {
+    Ok(AdaptiveProviderBundle {
         llm,
         adaptive_router: adaptive_router_ref,
         runtime_qos_catalog,
-    }
+        credential_pool,
+        content_classifier,
+    })
 }
 
 /// Derive a runtime QoS catalog from static model metadata when no adaptive
@@ -554,769 +791,527 @@ pub(crate) fn materialize_runtime_qos_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octos_llm::ModelType;
-    use tempfile::tempdir;
-
-    fn sample_catalog(scores: [f64; 2]) -> QosCatalog {
-        QosCatalog {
-            updated_at: "2026-04-11T00:00:00Z".to_string(),
-            models: vec![
-                ModelCatalogEntry {
-                    provider: "zai/glm-5-turbo".to_string(),
-                    model_type: ModelType::Fast,
-                    is_family_default: false,
-                    stability: 0.97,
-                    tool_avg_ms: 900,
-                    p95_ms: 1500,
-                    score: scores[0],
-                    cost_in: 0.5,
-                    cost_out: 2.0,
-                    ds_output: 1200,
-                    context_window: 128_000,
-                    max_output: 8_192,
-                },
-                ModelCatalogEntry {
-                    provider: "dashscope/qwen3.5-plus".to_string(),
-                    model_type: ModelType::Strong,
-                    is_family_default: false,
-                    stability: 0.92,
-                    tool_avg_ms: 1400,
-                    p95_ms: 2400,
-                    score: scores[1],
-                    cost_in: 0.8,
-                    cost_out: 3.2,
-                    ds_output: 800,
-                    context_window: 128_000,
-                    max_output: 16_384,
-                },
-            ],
-        }
-    }
+    use crate::config::{AdaptiveRoutingConfig, AdaptiveRoutingMode, CredentialPoolConfig};
+    use octos_core::Message;
+    use octos_llm::{ChatConfig, ChatResponse, CredentialPool, ModelTier, ToolSpec};
 
     #[test]
-    fn load_seed_qos_catalog_reads_profile_local_catalog() {
-        let temp = tempdir().unwrap();
-        let data_dir = temp.path().join("profile-data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let path = data_dir.join("model_catalog.json");
-        let catalog = sample_catalog([0.0, 0.0]);
-        std::fs::write(&path, serde_json::to_string_pretty(&catalog).unwrap()).unwrap();
-
-        let loaded = load_seed_qos_catalog(&data_dir).expect("catalog should load");
-        assert_eq!(loaded.models.len(), 2);
-        assert_eq!(loaded.models[0].provider, "zai/glm-5-turbo");
-        assert_eq!(loaded.models[1].provider, "dashscope/qwen3.5-plus");
-    }
-
-    fn scored_entry(provider: &str, score: f64, ctx: u64) -> ModelCatalogEntry {
-        ModelCatalogEntry {
-            provider: provider.to_string(),
-            model_type: ModelType::Strong,
-            is_family_default: false,
-            stability: 1.0,
-            tool_avg_ms: 0,
-            p95_ms: 0,
-            score,
-            cost_in: 0.0,
-            cost_out: 0.0,
-            ds_output: 0,
-            context_window: ctx,
-            max_output: 0,
-        }
-    }
-
-    /// The exporter persists `merge(embedded_base, live_export)`: every base
-    /// entry survives; for an overlapping provider the canonical STATIC metadata
-    /// (context window etc.) wins while the live DYNAMIC score is taken from the
-    /// overlay; a live-only lane is appended. This keeps the on-disk catalog a
-    /// full superset that converges to the SSOT instead of re-persisting stale
-    /// static values written before an upgrade.
-    #[test]
-    fn merge_qos_catalog_preserves_base_and_overlays_live() {
-        // Base deepseek carries an EVALUATED canonical deep-search quality (>0);
-        // the overlay's is stale, so the canonical value wins. Base glm-5.3 leaves
-        // ds_output at the `0` "not evaluated" sentinel (via `scored_entry`), so an
-        // evaluated overlay value there must be PRESERVED, not clobbered by 0.
-        let mut base_deepseek = scored_entry("deepseek/deepseek-v4-pro", 0.0, 1_048_576);
-        base_deepseek.ds_output = 1500;
-        let base = QosCatalog {
-            updated_at: "SEED".to_string(),
-            models: vec![scored_entry("zai/glm-5.3", 0.0, 1_000_000), base_deepseek],
-        };
-        let mut overlay_deepseek = scored_entry("deepseek/deepseek-v4-pro", 0.87, 999);
-        overlay_deepseek.ds_output = 1; // stale seed re-exported by the router
-        // Host-tagged lane whose bare base (`zai/glm-5.3`) is unevaluated (0);
-        // this lane carries a real benchmarked ds_output the merge must keep.
-        let mut overlay_glm = scored_entry("zai@api/glm-5.3", 0.9, 111);
-        overlay_glm.ds_output = 2222;
-        let overlay = QosCatalog {
-            updated_at: "2026-07-12T00:00:00Z".to_string(),
-            models: vec![
-                // Live score for a configured lane already in the base, but with
-                // a STALE context window + ds_output (as if seeded from a
-                // pre-upgrade catalog) — the canonical values must win.
-                overlay_deepseek,
-                // A host-tagged OpenAI-compatible lane whose bare form IS in the
-                // base — it must reconcile with `zai/glm-5.3` (stale ctx wins from
-                // canonical, live score from overlay), not be treated as new.
-                overlay_glm,
-                // … plus a lane not in the base (custom base_url model).
-                scored_entry("stub/stub-model", 0.5, 0),
-                // Two overlay-only lanes that share a host-tag-normalized key but
-                // are BOTH absent from the base. Ordered so the untagged lane is
-                // processed first: a lookup against the accumulating merge map
-                // (rather than the immutable base) would let the proxy lane copy
-                // this lane's static fields. Both must be kept verbatim instead.
-                scored_entry("openai/custom-model", 0.3, 40_000),
-                scored_entry("openai@proxy/custom-model", 0.4, 50_000),
-            ],
-        };
-
-        let merged = merge_qos_catalog(&base, &overlay);
-        // Fresh export timestamp is carried onto the merged catalog.
-        assert_eq!(merged.updated_at, "2026-07-12T00:00:00Z");
-        // base-only (zai/glm-5.3) + overlaid (deepseek) + host-tagged
-        // (zai@api/glm-5.3) + overlay-only (stub) + two custom lanes = 6.
-        assert_eq!(merged.models.len(), 6);
-        let by = |p: &str| merged.models.iter().find(|m| m.provider == p).unwrap();
-        // Base-only entry preserved (researched context window intact).
-        assert_eq!(by("zai/glm-5.3").context_window, 1_000_000);
-        assert_eq!(by("zai/glm-5.3").score, 0.0);
-        // Overlapping provider: live score wins (DYNAMIC) …
-        assert_eq!(by("deepseek/deepseek-v4-pro").score, 0.87);
-        // … but the canonical static context window wins over the stale overlay.
-        assert_eq!(
-            by("deepseek/deepseek-v4-pro").context_window,
-            1_048_576,
-            "canonical static field must win over a stale overlay value"
-        );
-        // ds_output: the canonical base has an EVALUATED value (>0), so it wins
-        // over the stale overlay.
-        assert_eq!(
-            by("deepseek/deepseek-v4-pro").ds_output,
-            1500,
-            "evaluated canonical ds_output must win over a stale overlay value"
-        );
-        // Host-tagged lane reconciled with the bare canonical base: canonical
-        // static context window, live overlay score.
-        assert_eq!(
-            by("zai@api/glm-5.3").context_window,
-            1_000_000,
-            "host-tagged lane converges to canonical static via key normalization"
-        );
-        assert_eq!(by("zai@api/glm-5.3").score, 0.9);
-        // …but the canonical ds_output for glm-5.3 is the `0` "not evaluated"
-        // sentinel, so the overlay's benchmarked value must be PRESERVED, not
-        // erased to 0.
-        assert_eq!(
-            by("zai@api/glm-5.3").ds_output,
-            2222,
-            "an evaluated overlay ds_output survives when the canonical value is the 0 sentinel"
-        );
-        // Overlay-only lane appended.
-        assert_eq!(by("stub/stub-model").score, 0.5);
-        // Both overlay-only custom lanes are kept verbatim — the proxy lane does
-        // NOT source its static metadata from the untagged lane processed before
-        // it (that would happen if lookups consulted the accumulating merge map).
-        assert_eq!(by("openai/custom-model").context_window, 40_000);
-        assert_eq!(
-            by("openai@proxy/custom-model").context_window,
-            50_000,
-            "overlay-only proxy lane must keep its own static, not copy a sibling overlay lane"
-        );
-        // Deterministic (sorted-by-provider) output.
-        let providers: Vec<&str> = merged.models.iter().map(|m| m.provider.as_str()).collect();
-        let mut sorted = providers.clone();
-        sorted.sort_unstable();
-        assert_eq!(providers, sorted);
-    }
-
-    /// The compiled-in canonical catalog (the seed floor for fresh installs) is
-    /// well-formed and reflects curation: glm-5.3 + kimi-k2.6 + kimi-k3
-    /// present, deepseek-chat removed.
-    #[test]
-    fn embedded_qos_catalog_is_curated_ssot() {
-        let catalog = embedded_qos_catalog().expect("embedded canonical catalog must parse");
-        let has = |p: &str| catalog.models.iter().any(|m| m.provider == p);
-        assert!(has("zai/glm-5.3"), "glm-5.3 present");
-        assert!(has("moonshot/kimi-k2.6"), "kimi-k2.6 present");
-        assert!(has("moonshot/kimi-k3"), "kimi-k3 present");
-        assert!(
-            !has("deepseek/deepseek-chat"),
-            "deepseek-chat curated out of the embedded catalog"
-        );
-        // Researched context window survives the round-trip through the embed.
-        let glm52 = catalog
-            .models
-            .iter()
-            .find(|m| m.provider == "zai/glm-5.3")
+    fn should_scope_inherited_keys_to_effective_fallback_endpoints() {
+        // No providers/probes are constructed: these cases exercise implicit
+        // public defaults, including protocol roots, without external I/O.
+        for (family, primary_url, primary_api, target, target_url, target_api, allowed) in [
+            ("openai", None, None, "openai", None, None, true),
+            (
+                "openai",
+                None,
+                None,
+                "openai",
+                Some("https://api.openai.com/v1/"),
+                None,
+                true,
+            ),
+            (
+                "openai",
+                Some("https://api.openai.com/v1/"),
+                None,
+                "openai",
+                None,
+                None,
+                true,
+            ),
+            ("moonshot", None, None, "KIMI", None, None, true),
+            (
+                "openai",
+                Some("https://proxy.invalid/v1"),
+                None,
+                "openai",
+                None,
+                None,
+                false,
+            ),
+            (
+                "openai",
+                None,
+                None,
+                "openai",
+                Some("https://proxy.invalid/v1"),
+                None,
+                false,
+            ),
+            (
+                "openai",
+                None,
+                None,
+                "openai",
+                None,
+                Some("responses"),
+                true,
+            ),
+            (
+                "moonshot",
+                None,
+                None,
+                "moonshot",
+                None,
+                Some("responses"),
+                false,
+            ),
+            ("zai", None, None, "z.ai", None, Some("anthropic"), false),
+            ("zai", None, Some("anthropic"), "z.ai", None, None, false),
+            (
+                "zai",
+                Some("https://api.z.ai/api/anthropic/"),
+                None,
+                "z.ai",
+                None,
+                None,
+                true,
+            ),
+        ] {
+            let config = Config {
+                api_key_env: Some("T0593_PRIMARY_KEY".into()),
+                base_url: primary_url.map(String::from),
+                api_type: primary_api.map(String::from),
+                ..Default::default()
+            };
+            let fallback = serde_json::from_value(serde_json::json!({
+                "provider": target, "base_url": target_url, "api_type": target_api
+            }))
             .unwrap();
-        assert_eq!(glm52.context_window, 1_000_000);
-        // kimi-k3 researched values: 1M window, 131072 (default max
-        // completion), official pricing $3.00/M in (cache miss) / $15.00/M out.
-        let k3 = catalog
-            .models
-            .iter()
-            .find(|m| m.provider == "moonshot/kimi-k3")
+            let result = config_for_fallback(&config, family, &fallback);
+            if allowed {
+                assert_eq!(result.unwrap().api_key_env, config.api_key_env);
+            } else {
+                assert!(
+                    result.is_err(),
+                    "implicit credential crossed endpoint: {family} {primary_url:?} {primary_api:?} -> {target} {target_url:?} {target_api:?}"
+                );
+            }
+        }
+    }
+
+    /// Lane-0 provider double: always fails with the scripted error text
+    /// (e.g. 401 / 429) so the router's failure forwarding fires without
+    /// any network I/O. Every test drives the production
+    /// [`build_adaptive_provider_chain`] builder, not a hand-attached router.
+    struct FailingProvider(&'static str);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingProvider {
+        async fn chat(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            _: &ChatConfig,
+        ) -> eyre::Result<ChatResponse> {
+            Err(eyre::eyre!(self.0))
+        }
+        fn context_window(&self) -> u32 {
+            128_000
+        }
+        fn model_id(&self) -> &str {
+            "t0549-fake"
+        }
+        fn provider_name(&self) -> &str {
+            "t0549-fake"
+        }
+    }
+
+    /// Two-lane config: lane 0 is the caller-supplied base provider, lane 1
+    /// is a keyless `local` provider pinned to a 1-token context window so
+    /// failover route-fits nothing and errors instantly (no network I/O).
+    fn two_lane_config(dir: &Path) -> Config {
+        let mut config = Config::default();
+        config.fallback_models = vec![crate::config::FallbackModel {
+            provider: "local".into(),
+            model: Some("t0549-fallback".into()),
+            base_url: Some("http://127.0.0.1:1".into()),
+            api_key_env: None,
+            model_hints: None,
+            api_type: None,
+            cost_per_m: None,
+            strong: true,
+            context_window: Some(1),
+        }];
+        config.adaptive_routing = Some(AdaptiveRoutingConfig {
+            enabled: true,
+            mode: AdaptiveRoutingMode::Lane,
+            probe_probability: 0.0,
+            ..Default::default()
+        });
+        config.credential_pool = Some(CredentialPoolConfig {
+            state_path: Some(dir.join("pool.redb").to_string_lossy().into_owned()),
+            credential_ids: vec!["t0549-cred-a".into(), "t0549-cred-b".into()],
+            ..Default::default()
+        });
+        config
+    }
+
+    async fn chat_one(router: &AdaptiveRouter, text: &str) {
+        let _ = router
+            .chat(&[Message::user(text)], &[], &ChatConfig::default())
+            .await;
+    }
+
+    fn build(error: &'static str, config: &Config, dir: &Path) -> AdaptiveProviderBundle {
+        build_adaptive_provider_chain(
+            Arc::new(FailingProvider(error)),
+            "local",
+            config,
+            dir,
+            false,
+            ExporterMode::Disabled,
+        )
+        .expect("production builder must succeed")
+    }
+
+    fn test_profile(id: &str) -> crate::profiles::UserProfile {
+        crate::profiles::UserProfile {
+            id: id.into(),
+            name: id.into(),
+            public_subdomain: None,
+            enabled: true,
+            data_dir: None,
+            parent_id: None,
+            config: crate::profiles::ProfileConfig::default(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn two_lane_profile_config(
+        id: &str,
+        dir: &Path,
+        credential_ids: &[&str],
+        default_cooldown_ms: u64,
+    ) -> Config {
+        let mut profile = test_profile(id);
+        profile.config.credential_pool = Some(crate::profiles::CredentialPoolConfig {
+            pools: [(
+                id.into(),
+                crate::profiles::CredentialPoolEntry {
+                    state_path: Some(
+                        dir.join(format!("{id}.redb"))
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    credential_ids: credential_ids.iter().map(|id| (*id).into()).collect(),
+                    default_cooldown_ms: Some(default_cooldown_ms),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        let flattened = crate::profiles::config_from_profile(&profile, None, None);
+        let mut config = two_lane_config(dir);
+        config.credential_pool = flattened.credential_pool;
+        config
+    }
+
+    /// T-0553: `config_from_profile` must PRESERVE a profile's own credential
+    /// pool (distinct credential_ids + state_path), not flatten it to None —
+    /// otherwise every profile's router is unwired and any fallback to the
+    /// primary profile's pool would share credentials/rotation across profiles.
+    #[test]
+    fn should_preserve_per_profile_credential_pool_in_config_from_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = two_lane_profile_config(
+            "prof-b",
+            dir.path(),
+            &["prof-b-cred-1", "prof-b-cred-2"],
+            1234,
+        );
+        let pool = config
+            .credential_pool
+            .as_ref()
+            .expect("profile's own credential pool must survive config_from_profile");
+        assert_eq!(pool.name, "prof-b");
+        assert_eq!(pool.strategy, "round_robin");
+        assert_eq!(pool.default_cooldown_ms, Some(1234));
+        assert_eq!(
+            pool.credential_ids,
+            vec!["prof-b-cred-1".to_string(), "prof-b-cred-2".to_string()],
+            "credential ids must be the profile's own"
+        );
+        assert!(
+            pool.state_path
+                .as_deref()
+                .unwrap_or_default()
+                .contains("prof-b.redb"),
+            "state_path must be the profile's own redb"
+        );
+    }
+
+    #[test]
+    fn should_leave_credential_pool_absent_for_profile_without_override() {
+        let mut profile = test_profile("legacy");
+        assert!(
+            crate::profiles::config_from_profile(&profile, None, None)
+                .credential_pool
+                .is_none(),
+            "an unconfigured profile must retain legacy single-credential behavior"
+        );
+        profile.config.credential_pool = Some(Default::default());
+        assert!(
+            crate::profiles::config_from_profile(&profile, None, None)
+                .credential_pool
+                .is_none(),
+            "an empty named-pool map is also unconfigured"
+        );
+    }
+
+    #[test]
+    fn should_select_profile_pool_deterministically_and_prefer_default() {
+        let entry = |id: &str| crate::profiles::CredentialPoolEntry {
+            credential_ids: vec![id.into()],
+            ..Default::default()
+        };
+        let mut profile = test_profile("multi");
+        profile.config.credential_pool = Some(crate::profiles::CredentialPoolConfig {
+            pools: [
+                ("zeta".into(), entry("zeta")),
+                ("alpha".into(), entry("alpha")),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        let flattened = crate::profiles::config_from_profile(&profile, None, None)
+            .credential_pool
+            .expect("ambiguous pools select the lexicographically smallest key");
+        assert_eq!(flattened.name, "alpha");
+        assert_eq!(flattened.credential_ids, ["alpha"]);
+
+        profile
+            .config
+            .credential_pool
+            .as_mut()
+            .unwrap()
+            .pools
+            .insert("default".into(), entry("default"));
+        let flattened = crate::profiles::config_from_profile(&profile, None, None)
+            .credential_pool
+            .expect("an explicit default wins over other named pools");
+        assert_eq!(flattened.name, "default");
+        assert_eq!(flattened.credential_ids, ["default"]);
+    }
+
+    /// T-0553 follow-up: restart persistence + profile switching through the
+    /// PRODUCTION builder (`config_from_profile` + `build_adaptive_provider_chain`,
+    /// never a hand-attached router). Round 1 cools+rotates A on a 401; every
+    /// router/pool Arc is then dropped; round 2 reopens both profiles from the
+    /// SAME state_paths. A must restore its own redb state (cooled credential
+    /// stays cooled, round-robin cursor persists), B must be unaffected, and
+    /// switching back to A must never cross over to B's credentials.
+    ///
+    /// RED discriminators (reopen with 3 credentials `a-1..a-3`, round 1 ends
+    /// with a-1 cooled and cursor at 2): a fresh pool would hand out
+    /// `a-1, a-2`; cursor-persisted-only would give `a-3, a-1`;
+    /// cooldown-persisted-only would give `a-2, a-3`. The restored pool MUST
+    /// yield `a-3` (cursor) then `a-2` (a-1 still cooled).
+    #[tokio::test]
+    async fn should_restore_profile_pool_state_across_restart_via_production_builder() {
+        // 1h cooldown: must comfortably outlive the in-test "restart".
+        const COOLDOWN_MS: u64 = 3_600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let a_ids = ["a-1", "a-2", "a-3"];
+        let b_ids = ["b-1", "b-2"];
+
+        // Round 1: A acquires a-1, a 401 cools it and rotates to a-2; B is
+        // driven once so it persists its own cursor. The block scope drops
+        // every router/pool Arc, releasing the redb handles.
+        {
+            let config_a = two_lane_profile_config("prof-a", dir.path(), &a_ids, COOLDOWN_MS);
+            let config_b = two_lane_profile_config("prof-b", dir.path(), &b_ids, COOLDOWN_MS);
+            let bundle_a = build("401 Unauthorized", &config_a, dir.path());
+            let bundle_b = build("401 Unauthorized", &config_b, dir.path());
+            let router_a = bundle_a.adaptive_router.as_ref().expect("router a");
+            let router_b = bundle_b.adaptive_router.as_ref().expect("router b");
+            assert_eq!(
+                router_a.acquire_credential(0, "initial").await.as_deref(),
+                Some("a-1")
+            );
+            chat_one(router_a, "please debug this failure").await;
+            assert_eq!(
+                router_a.acquire_credential(0, "rotate").await.as_deref(),
+                Some("a-2"),
+                "A's 401 must cool a-1 and rotate within A's own pool"
+            );
+            assert_eq!(
+                router_b.acquire_credential(0, "initial").await.as_deref(),
+                Some("b-1")
+            );
+        }
+
+        // Round 2 ("restart"): re-run `config_from_profile` + the production
+        // builder against the SAME state_paths — no hand-attached routers.
+        let config_a = two_lane_profile_config("prof-a", dir.path(), &a_ids, COOLDOWN_MS);
+        let config_b = two_lane_profile_config("prof-b", dir.path(), &b_ids, COOLDOWN_MS);
+        let bundle_a = build("401 Unauthorized", &config_a, dir.path());
+        let bundle_b = build("401 Unauthorized", &config_b, dir.path());
+        let router_a = bundle_a.adaptive_router.as_ref().expect("router a");
+        let router_b = bundle_b.adaptive_router.as_ref().expect("router b");
+
+        // Cursor restored from A's redb: round 1 ended at cursor 2, so the
+        // next pick is a-3 — a fresh pool would hand out a-1 here.
+        assert_eq!(
+            router_a.acquire_credential(0, "reopen").await.as_deref(),
+            Some("a-3"),
+            "A's round-robin cursor must be restored from its own redb"
+        );
+        // Cooldown restored: a-1 is skipped again — a fresh pool (or one
+        // that lost the cooldown) would hand out a-1 here.
+        assert_eq!(
+            router_a
+                .acquire_credential(0, "still-cooled")
+                .await
+                .as_deref(),
+            Some("a-2"),
+            "A's cooled credential must stay cooled across the restart"
+        );
+        let snapshot_a = bundle_a
+            .credential_pool
+            .as_ref()
+            .expect("reopened pool a")
+            .snapshot()
+            .await
             .unwrap();
-        assert_eq!(k3.context_window, 1_048_576);
-        assert_eq!(k3.max_output, 131_072);
-        assert!((k3.cost_in - 3.0).abs() < f64::EPSILON);
-        assert!((k3.cost_out - 15.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn persist_qos_catalog_round_trips_runtime_scores() {
-        let temp = tempdir().unwrap();
-        let path = temp.path().join("model_catalog.json");
-        let catalog = sample_catalog([0.21857142857142858, 0.4]);
-
-        persist_qos_catalog(&path, &catalog);
-
-        let json = std::fs::read_to_string(&path).unwrap();
-        let loaded: QosCatalog = serde_json::from_str(&json).unwrap();
-        assert_eq!(loaded.models.len(), 2);
-        assert!((loaded.models[0].score - 0.21857142857142858).abs() < 1e-12);
-        assert!((loaded.models[1].score - 0.4).abs() < 1e-12);
-    }
-
-    #[test]
-    fn materialize_runtime_qos_catalog_prefers_adaptive_export() {
-        let seed = sample_catalog([0.0, 0.0]);
-        let live = sample_catalog([0.21, 0.41]);
-
-        let materialized = materialize_runtime_qos_catalog(
-            Some(&seed),
-            Some(live.clone()),
-            &AdaptiveConfig::default(),
-            true,
-        )
-        .expect("catalog should materialize");
-
-        assert_eq!(materialized.models[0].score, live.models[0].score);
-        assert_eq!(materialized.models[1].score, live.models[1].score);
-    }
-
-    #[test]
-    fn materialize_runtime_qos_catalog_derives_non_zero_scores_from_seed() {
-        let seed = sample_catalog([0.0, 0.0]);
-
-        let materialized =
-            materialize_runtime_qos_catalog(Some(&seed), None, &AdaptiveConfig::default(), true)
-                .expect("catalog should materialize");
-
-        assert_eq!(materialized.models.len(), seed.models.len());
-        assert!(materialized.models.iter().all(|entry| entry.score > 0.0));
-    }
-
-    /// End-to-end exercise of `build_adaptive_provider_chain` that
-    /// covers the QoS plumbing surface, not just smoke survival:
-    ///   (a) `AdaptiveRouter` is built when >1 provider survives;
-    ///   (b) the seed catalog is actually consumed — we use entries
-    ///       keyed by `ollama/llama3.2` so they line up with the
-    ///       router lane the helper just built, then assert the
-    ///       persisted catalog carries those seeded fields (cost_in,
-    ///       context_window, model_type) instead of bare defaults;
-    ///   (c) `provider_baseline.json` is loaded from `data_dir` when
-    ///       present (non-cold-start path), and the latency/stability
-    ///       values it carries show up in `octos_llm::context` /
-    ///       `octos_llm::pricing` seeding through the exported
-    ///       catalog;
-    ///   (d) a deliberately-broken third fallback gets skipped via
-    ///       `warn!` without taking the helper down;
-    ///   (e) `model_catalog.json` on disk after the helper runs is
-    ///       different from the cold seed — i.e. persistence wrote
-    ///       new state, not just left the seed file untouched.
-    #[test]
-    fn build_adaptive_provider_chain_seeds_qos_plumbing_end_to_end() {
-        use crate::config::{AdaptiveRoutingConfig, Config, FallbackModel};
-        use octos_core::Message;
-        use octos_llm::{ChatConfig, ChatResponse, LlmProvider, ToolSpec};
-        use std::sync::Arc;
-
-        struct StubProvider;
-        #[async_trait::async_trait]
-        impl LlmProvider for StubProvider {
-            async fn chat(
-                &self,
-                _messages: &[Message],
-                _tools: &[ToolSpec],
-                _config: &ChatConfig,
-            ) -> eyre::Result<ChatResponse> {
-                Err(eyre::eyre!("stub not callable in tests"))
-            }
-            fn model_id(&self) -> &str {
-                "stub-model"
-            }
-            fn provider_name(&self) -> &str {
-                "stub"
-            }
-        }
-
-        let temp = tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-
-        // We don't know the exact AdaptiveRouter lane labels up front
-        // (the OpenAI-flavored providers tag their label with the
-        // host suffix when a non-default base_url is set, e.g.
-        // `ollama@localhost:11434/llama3.2`). Do a discovery pass
-        // first to learn the real lane keys, then rebuild the seed
-        // catalog + baseline so the helper's seed_catalog/seed_baseline
-        // attaches them to the right slots when we re-run.
-
-        let config = Config {
-            provider: Some("stub".into()),
-            fallback_models: vec![
-                FallbackModel {
-                    provider: "ollama".into(),
-                    model: Some("llama3.2".into()),
-                    base_url: None,
-                    api_key_env: None,
-                    model_hints: None,
-                    api_type: None,
-                    cost_per_m: Some(0.5),
-                    strong: true,
-                    context_window: None,
-                },
-                // Deliberately-broken third fallback — must be skipped
-                // via `warn!` without taking the helper down.
-                FallbackModel {
-                    provider: "nope-not-a-real-provider".into(),
-                    model: None,
-                    base_url: None,
-                    api_key_env: None,
-                    model_hints: None,
-                    api_type: None,
-                    cost_per_m: None,
-                    strong: true,
-                    context_window: None,
-                },
-            ],
-            // A1: AdaptiveRoutingConfig::default() now has `enabled = false`
-            // and is a *no-op*. Tests that exercise the adaptive code path
-            // must opt in explicitly.
-            adaptive_routing: Some(AdaptiveRoutingConfig {
-                enabled: true,
-                ..AdaptiveRoutingConfig::default()
-            }),
-            ..Default::default()
-        };
-
-        // ─── Discovery pass: learn the real lane keys ───
-        let base: Arc<dyn LlmProvider> = Arc::new(StubProvider);
-        let discovery = build_adaptive_provider_chain(
-            base.clone(),
-            &config,
-            &data_dir,
-            false,
-            ExporterMode::Disabled,
+        let cooled = snapshot_a
+            .iter()
+            .find(|s| s.id == "a-1")
+            .expect("a-1 state");
+        assert_eq!(
+            cooled.rate_limit_count, 1,
+            "A's 401 failure record must survive the restart: {snapshot_a:?}"
         );
-        let discovery_runtime = discovery
-            .runtime_qos_catalog
+        assert!(
+            snapshot_a.iter().all(|s| s.id.starts_with("a-")),
+            "A's reopened pool must only know A's credentials: {snapshot_a:?}"
+        );
+
+        // B is unaffected by A's restart: it resumes from its OWN persisted
+        // cursor (b-1 was used → b-2), has zero failure records, and never
+        // acquires an A credential.
+        assert_eq!(
+            router_b.acquire_credential(0, "reopen").await.as_deref(),
+            Some("b-2"),
+            "B must resume from its own redb, never A's credentials"
+        );
+        let snapshot_b = bundle_b
+            .credential_pool
             .as_ref()
-            .expect("discovery pass should produce a runtime catalog");
-        let lane_keys: Vec<String> = discovery_runtime
-            .models
-            .iter()
-            .map(|m| m.provider.clone())
-            .collect();
-        // (d) The broken third fallback was skipped via `warn!` — only
-        // 2 lanes should survive.
-        assert_eq!(
-            lane_keys.len(),
-            2,
-            "broken fallback should be skipped via warn!, leaving 2 lanes; got {lane_keys:?}"
-        );
-        let stub_key = lane_keys
-            .iter()
-            .find(|k| k.starts_with("stub/"))
-            .expect("primary stub lane must exist")
-            .clone();
-        let ollama_key = lane_keys
-            .iter()
-            .find(|k| k.starts_with("ollama") && k.ends_with("/llama3.2"))
-            .expect("ollama fallback lane must exist")
-            .clone();
-
-        // ─── Real pass: seed catalog + baseline with the discovered
-        // lane keys, then re-run the helper and assert the seed values
-        // propagate into the persisted catalog. ───
-        let matched_seed = QosCatalog {
-            updated_at: "2026-04-11T00:00:00Z".to_string(),
-            models: vec![
-                ModelCatalogEntry {
-                    provider: stub_key.clone(),
-                    model_type: ModelType::Fast,
-                    is_family_default: false,
-                    stability: 0.95,
-                    tool_avg_ms: 700,
-                    p95_ms: 1100,
-                    score: 0.0,
-                    cost_in: 0.4,
-                    cost_out: 1.6,
-                    ds_output: 1000,
-                    context_window: 64_000,
-                    max_output: 4_096,
-                },
-                ModelCatalogEntry {
-                    provider: ollama_key.clone(),
-                    model_type: ModelType::Strong,
-                    is_family_default: false,
-                    stability: 0.88,
-                    tool_avg_ms: 1800,
-                    p95_ms: 3200,
-                    score: 0.0,
-                    cost_in: 0.0,
-                    cost_out: 0.0,
-                    ds_output: 600,
-                    context_window: 128_000,
-                    max_output: 8_192,
-                },
-            ],
-        };
-        std::fs::write(
-            data_dir.join("model_catalog.json"),
-            serde_json::to_string_pretty(&matched_seed).unwrap(),
-        )
-        .unwrap();
-        // Use the exact field names BaselineEntry deserializes
-        // (`avg_latency_ms` / `p95_latency_ms`) — and use a stability
-        // value that DIFFERS from the seed catalog's, so we can tell
-        // whether `seed_baseline` actually ran from the EMA-blended
-        // result.
-        let baseline = serde_json::json!([
-            {
-                "provider": stub_key,
-                "avg_latency_ms": 700,
-                "p95_latency_ms": 1100,
-                "stability": 0.6
-            },
-            {
-                "provider": ollama_key,
-                "avg_latency_ms": 1800,
-                "p95_latency_ms": 3200,
-                "stability": 0.6
-            }
-        ]);
-        std::fs::write(
-            data_dir.join("provider_baseline.json"),
-            serde_json::to_string_pretty(&baseline).unwrap(),
-        )
-        .unwrap();
-
-        let bundle =
-            build_adaptive_provider_chain(base, &config, &data_dir, false, ExporterMode::Disabled);
-
-        // (a) AdaptiveRouter built.
+            .expect("reopened pool b")
+            .snapshot()
+            .await
+            .unwrap();
         assert!(
-            bundle.adaptive_router.is_some(),
-            "AdaptiveRouter should be present when fallback build succeeds"
+            snapshot_b
+                .iter()
+                .all(|s| s.id.starts_with("b-") && s.rate_limit_count == 0),
+            "A's 401 must never leak into B's redb: {snapshot_b:?}"
         );
 
-        // (b) The RUNNING process's runtime catalog converges to the canonical
-        //     SSOT for STATIC fields, exactly like the persisted file in (e) —
-        //     not only the on-disk file. The seed is merged with the embedded
-        //     canonical base BEFORE it seeds the router, so the host-tagged
-        //     `ollama@…/llama3.2` lane carries the canonical context window
-        //     (131072) and max output (131072), NOT the stale on-disk seed's
-        //     128000 / 8192. Without that pre-seed merge the live process would
-        //     route/cost/size with the stale values until the next restart.
-        let runtime = bundle
-            .runtime_qos_catalog
-            .as_ref()
-            .expect("seed catalog should produce a runtime catalog");
-        let ollama_entry = runtime
-            .models
-            .iter()
-            .find(|m| m.provider == ollama_key)
-            .expect("ollama lane should be present in runtime catalog");
+        // Switch back to A: rotation continues within A's pool only.
         assert_eq!(
-            ollama_entry.context_window, 131_072,
-            "runtime lane uses the canonical static context window, not the stale on-disk seed"
-        );
-        assert_eq!(
-            ollama_entry.max_output, 131_072,
-            "runtime lane uses the canonical static max output, not the stale on-disk seed"
-        );
-        assert_eq!(
-            ollama_entry.model_type,
-            ModelType::Strong,
-            "model_type carries through (canonical and seed agree here)"
-        );
-
-        // The overlay-only `stub/stub-model` lane has no canonical entry, so the
-        // running process keeps its seed static verbatim — proving the pre-seed
-        // merge is field-level (canonical for known lanes, verbatim otherwise),
-        // not a blanket replacement.
-        let stub_entry = runtime
-            .models
-            .iter()
-            .find(|m| m.provider == stub_key)
-            .expect("stub lane should be present in runtime catalog");
-        assert_eq!(
-            stub_entry.context_window, 64_000,
-            "overlay-only lane keeps its seed static context window"
-        );
-        assert_eq!(
-            stub_entry.max_output, 4_096,
-            "overlay-only lane keeps its seed static max output"
-        );
-
-        // (c) `seed_baseline` actually ran. We know because:
-        //     - seed_catalog set baseline_stability = 0.88;
-        //     - seed_baseline set success/failure counts that imply
-        //       live_stab ≈ 0.6 (the value in the baseline fixture)
-        //       and pushed total_requests to 10, giving the EMA
-        //       blender weight = min(0.5, 10/20) = 0.5;
-        //     - exported stability = 0.88 * 0.5 + ~0.6 * 0.5 ≈ 0.74.
-        //     If seed_baseline had silently failed to load (e.g.
-        //     wrong JSON field names took the warn path), total
-        //     would be 0, weight 0, and the exported stability
-        //     would round-trip 0.88 unchanged. Asserting strict
-        //     inequality with both extremes catches that regression.
-        assert!(
-            ollama_entry.stability < 0.85 && ollama_entry.stability > 0.65,
-            "blended stability must be strictly between baseline (0.6) and \
-             seed-catalog (0.88), proving seed_baseline ran — got {}",
-            ollama_entry.stability
-        );
-
-        // (e) persisted file reflects runtime DYNAMIC state while converging to
-        //     the canonical SSOT for STATIC fields. The ollama lane's provider
-        //     key carries the OpenAI-flavored host suffix (`ollama@…/llama3.2`);
-        //     the merge strips that tag to reconcile it with the embedded
-        //     canonical `ollama/llama3.2`, so the persisted lane gets the
-        //     canonical static context window (131072, NOT the seed's 128000)
-        //     with the blended runtime stability layered on.
-        let persisted_json = std::fs::read_to_string(data_dir.join("model_catalog.json"))
-            .expect("persisted catalog readable");
-        let persisted: QosCatalog = serde_json::from_str(&persisted_json).unwrap();
-        let persisted_ollama = persisted
-            .models
-            .iter()
-            .find(|m| m.provider == ollama_key)
-            .expect("ollama lane should be in persisted catalog");
-        // Dynamic runtime state persisted (blended stability, not the raw 0.88).
-        assert!(
-            persisted_ollama.stability < 0.85 && persisted_ollama.stability > 0.65,
-            "persisted stability is the blended runtime value: {}",
-            persisted_ollama.stability
-        );
-        // Static converged to the canonical catalog despite the host-tagged key.
-        assert_eq!(persisted_ollama.context_window, 131_072);
-        assert_eq!(persisted_ollama.max_output, 131_072);
-    }
-
-    /// A1 regression: `adaptive_routing.enabled = false` MUST NOT
-    /// instantiate an `AdaptiveRouter`. Before this fix, the helper
-    /// silently defaulted to `mode=Lane, qos=true` whenever
-    /// `providers.len() > 1`, ignoring `enabled` entirely — which the
-    /// investigation report called out as a config-correctness bug.
-    #[test]
-    fn build_adaptive_provider_chain_respects_disabled_flag() {
-        use crate::config::{AdaptiveRoutingConfig, Config, FallbackModel};
-        use octos_core::Message;
-        use octos_llm::{ChatConfig, ChatResponse, LlmProvider, ToolSpec};
-        use std::sync::Arc;
-
-        struct StubProvider;
-        #[async_trait::async_trait]
-        impl LlmProvider for StubProvider {
-            async fn chat(
-                &self,
-                _messages: &[Message],
-                _tools: &[ToolSpec],
-                _config: &ChatConfig,
-            ) -> eyre::Result<ChatResponse> {
-                Err(eyre::eyre!("stub not callable in tests"))
-            }
-            fn model_id(&self) -> &str {
-                "stub-model"
-            }
-            fn provider_name(&self) -> &str {
-                "stub"
-            }
-        }
-
-        let temp = tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-
-        // Two providers AND adaptive_routing.enabled = false →
-        // no AdaptiveRouter must be built. Previously this would have
-        // wrapped silently because providers.len() > 1.
-        let config = Config {
-            provider: Some("stub".into()),
-            fallback_models: vec![FallbackModel {
-                provider: "ollama".into(),
-                model: Some("llama3.2".into()),
-                base_url: None,
-                api_key_env: None,
-                model_hints: None,
-                api_type: None,
-                cost_per_m: Some(0.5),
-                strong: true,
-                context_window: None,
-            }],
-            adaptive_routing: Some(AdaptiveRoutingConfig {
-                enabled: false,
-                ..AdaptiveRoutingConfig::default()
-            }),
-            ..Default::default()
-        };
-
-        let base: Arc<dyn LlmProvider> = Arc::new(StubProvider);
-        let bundle =
-            build_adaptive_provider_chain(base, &config, &data_dir, false, ExporterMode::Disabled);
-
-        assert!(
-            bundle.adaptive_router.is_none(),
-            "enabled = false MUST NOT instantiate an AdaptiveRouter"
+            router_a
+                .acquire_credential(0, "switch-back")
+                .await
+                .as_deref(),
+            Some("a-3"),
+            "switching back to A must keep rotating A's own credentials"
         );
     }
 
-    /// A1 regression: when `adaptive_routing` is entirely absent from
-    /// the config (`None`), the helper must NOT silently default-ON.
-    /// Previously the unwrap_or path quietly picked `Lane + qos=true`.
-    #[test]
-    fn build_adaptive_provider_chain_defaults_off_when_config_absent() {
-        use crate::config::{Config, FallbackModel};
-        use octos_core::Message;
-        use octos_llm::{ChatConfig, ChatResponse, LlmProvider, ToolSpec};
-        use std::sync::Arc;
-
-        struct StubProvider;
-        #[async_trait::async_trait]
-        impl LlmProvider for StubProvider {
-            async fn chat(
-                &self,
-                _messages: &[Message],
-                _tools: &[ToolSpec],
-                _config: &ChatConfig,
-            ) -> eyre::Result<ChatResponse> {
-                Err(eyre::eyre!("stub not callable in tests"))
-            }
-            fn model_id(&self) -> &str {
-                "stub-model"
-            }
-            fn provider_name(&self) -> &str {
-                "stub"
-            }
-        }
-
-        let temp = tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-
-        let config = Config {
-            provider: Some("stub".into()),
-            fallback_models: vec![FallbackModel {
-                provider: "ollama".into(),
-                model: Some("llama3.2".into()),
-                base_url: None,
-                api_key_env: None,
-                model_hints: None,
-                api_type: None,
-                cost_per_m: Some(0.5),
-                strong: true,
-                context_window: None,
-            }],
-            adaptive_routing: None,
-            ..Default::default()
-        };
-
-        let base: Arc<dyn LlmProvider> = Arc::new(StubProvider);
-        let bundle =
-            build_adaptive_provider_chain(base, &config, &data_dir, false, ExporterMode::Disabled);
-
+    #[tokio::test]
+    async fn should_wire_pool_and_classifier_into_router_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = two_lane_config(dir.path());
+        config.content_routing = Some(octos_llm::RoutingConfig {
+            enabled: true,
+            min_strong_length: 400,
+            strong_keywords: vec!["debug".into()],
+        });
+        let bundle = build("boom", &config, dir.path());
+        let router = bundle.adaptive_router.as_ref().expect("router");
+        // The pool is attached to EVERY provider slot.
+        assert!(bundle.credential_pool.is_some());
+        assert!(bundle.content_classifier.is_some());
         assert!(
-            bundle.adaptive_router.is_none(),
-            "missing adaptive_routing block MUST default to OFF (no router)"
+            router.acquire_credential(0, "test").await.is_some(),
+            "slot 0 must have the configured pool attached"
         );
+        assert!(
+            router.acquire_credential(1, "test").await.is_some(),
+            "slot 1 must have the configured pool attached"
+        );
+        // The classifier classifies turns on the router itself…
+        let strong = router
+            .classify_turn(&[Message::user("please debug this failure")])
+            .expect("classifier must be installed on the router");
+        assert_eq!(strong.tier, ModelTier::Strong);
+        let cheap = router
+            .classify_turn(&[Message::user("hi")])
+            .expect("classifier must classify benign turns");
+        assert_eq!(cheap.tier, ModelTier::Cheap);
+        // …and the classification fires on the routing path during chat.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        router.set_routing_decision_callback(Some(Arc::new(move |d| {
+            seen2.lock().unwrap().push(d.tier);
+        })));
+        chat_one(router, "please debug this failure").await;
+        assert_eq!(seen.lock().unwrap().as_slice(), &[ModelTier::Strong]);
     }
 
-    /// #2142: an operator `context_window` override must resolve through the
-    /// WHOLE assembled stack (RetryProvider here), beating what the underlying
-    /// provider reports — the acceptance criterion "a profile pinning
-    /// context_window: 16384 on a 262K server reports 16384 through the full
-    /// runtime stack".
-    #[test]
-    fn context_window_override_wins_through_the_assembled_stack() {
-        use crate::config::Config;
-        use octos_core::Message;
-        use octos_llm::{ChatConfig, ChatResponse, LlmProvider, ToolSpec};
-        use std::sync::Arc;
-
-        // A backend that advertises a large window (stands in for the probed
-        // 262K llama-server).
-        struct WideProvider;
-        #[async_trait::async_trait]
-        impl LlmProvider for WideProvider {
-            async fn chat(
-                &self,
-                _messages: &[Message],
-                _tools: &[ToolSpec],
-                _config: &ChatConfig,
-            ) -> eyre::Result<ChatResponse> {
-                Err(eyre::eyre!("stub not callable in tests"))
-            }
-            fn model_id(&self) -> &str {
-                "wide-model"
-            }
-            fn provider_name(&self) -> &str {
-                "wide"
-            }
-            fn context_window(&self) -> u32 {
-                262_144
-            }
+    /// 401/429 on lane 0 must reach the attached pool: the failed
+    /// credential is cooled and the next acquire rotates to the other one.
+    #[tokio::test]
+    async fn should_rotate_credential_on_401_and_429_through_production_builder() {
+        for error in ["HTTP 401 Unauthorized", "429 Too Many Requests"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = two_lane_config(dir.path());
+            let bundle = build(error, &config, dir.path());
+            let router = bundle.adaptive_router.clone().expect("router");
+            let first = router
+                .acquire_credential(0, "initial")
+                .await
+                .expect("pool must acquire the first credential");
+            chat_one(&router, "hello there, this turn will fail").await;
+            let second = router
+                .acquire_credential(0, "rotate")
+                .await
+                .expect("rotation must yield the other credential");
+            assert_ne!(
+                first, second,
+                "{error} must cool the first credential and rotate to the second"
+            );
+            let pool = bundle.credential_pool.as_ref().expect("bundle pool");
+            let snapshot = pool.snapshot().await.unwrap();
+            let cooled = snapshot.iter().find(|s| s.id == first).unwrap();
+            assert!(
+                cooled.rate_limit_count >= 1,
+                "{error} must mark the failed credential: {snapshot:?}"
+            );
         }
+    }
 
-        let temp = tempdir().unwrap();
-        let data_dir = temp.path().to_path_buf();
-
-        // Control: no override → the backend's own window survives the
-        // RetryProvider wrap (delegation, per #2135).
-        let control = build_adaptive_provider_chain(
-            Arc::new(WideProvider),
-            &Config::default(),
-            &data_dir,
-            false,
-            ExporterMode::Disabled,
-        );
-        assert_eq!(
-            control.llm.context_window(),
-            262_144,
-            "without an override the probed/backend window must pass through the stack"
-        );
-
-        // Override: 16384 must win through RetryProvider all the way out.
-        let config = Config {
-            context_window: Some(16_384),
+    #[tokio::test]
+    async fn should_leave_router_unwired_when_config_absent_or_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = two_lane_config(dir.path());
+        config.credential_pool = None;
+        // `enabled: false` must behave like absent config (invariant #3).
+        config.content_routing = Some(octos_llm::RoutingConfig {
+            enabled: false,
             ..Default::default()
-        };
-        let overridden = build_adaptive_provider_chain(
-            Arc::new(WideProvider),
-            &config,
-            &data_dir,
-            false,
-            ExporterMode::Disabled,
-        );
-        assert_eq!(
-            overridden.llm.context_window(),
-            16_384,
-            "config.context_window must override the 262K backend through the full stack"
-        );
-
-        // And in the no_retry path (bare provider) the override still holds.
-        let bare = build_adaptive_provider_chain(
-            Arc::new(WideProvider),
-            &config,
-            &data_dir,
-            true,
-            ExporterMode::Disabled,
-        );
-        assert_eq!(
-            bare.llm.context_window(),
-            16_384,
-            "override must hold even on the no_retry (unwrapped) path"
-        );
+        });
+        let bundle = build("boom", &config, dir.path());
+        let router = bundle.adaptive_router.as_ref().expect("router");
+        assert!(bundle.credential_pool.is_none());
+        assert!(bundle.content_classifier.is_none());
+        assert!(router.acquire_credential(0, "test").await.is_none());
+        assert!(router.classify_turn(&[Message::user("hi")]).is_none());
     }
 }

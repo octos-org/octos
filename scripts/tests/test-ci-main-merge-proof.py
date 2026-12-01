@@ -7,6 +7,8 @@ import re
 import unittest
 from pathlib import Path
 
+import yaml
+
 REPO = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
     "ci_main_merge_proof", REPO / "scripts" / "ci-main-merge-proof.py"
@@ -89,6 +91,22 @@ class MainMergeProofTests(unittest.TestCase):
         self.assertEqual(result["head_repository"], REPOSITORY)
         self.assertEqual(set(result["required_jobs"]), set(MODULE.PROVEN_JOBS))
 
+    def test_in_progress_run_needs_only_required_job_success(self):
+        # Merge-group run 41450468069 merged 11s after the required jobs went
+        # green, but its run-level success arrived 18m25s later. Non-required
+        # work is deliberately still running and must not block required dedup.
+        rows = jobs(MODULE.REQUIRED_JOBS) + [
+            {"name": "e2e-tool-regression", "status": "in_progress", "conclusion": None},
+            {"name": "build-release", "status": "queued", "conclusion": None},
+        ]
+        result = self.evaluate(
+            runs=[run(status="in_progress", conclusion=None)],
+            job_rows=rows,
+        )
+        self.assertTrue(result["skip_duplicate_tests"])
+        self.assertEqual(set(result["required_jobs"]), set(MODULE.REQUIRED_JOBS))
+        self.assertNotIn("CI required", result["required_jobs"])
+
     def test_missing_or_different_sha_fails_closed(self):
         self.assertFalse(self.evaluate(runs=[])["skip_duplicate_tests"])
         self.assertFalse(self.evaluate(runs=[run(sha="0" * 40)])["skip_duplicate_tests"])
@@ -97,9 +115,14 @@ class MainMergeProofTests(unittest.TestCase):
         for conclusion in (None, "failure", "cancelled", "timed_out"):
             with self.subTest(conclusion=conclusion):
                 self.assertFalse(self.evaluate(runs=[run(conclusion=conclusion)])["skip_duplicate_tests"])
-        for status in ("queued", "in_progress"):
+        for status in ("queued",):
             with self.subTest(status=status):
                 self.assertFalse(self.evaluate(runs=[run(status=status)])["skip_duplicate_tests"])
+        self.assertFalse(
+            self.evaluate(runs=[run(status="in_progress", conclusion="success")])[
+                "skip_duplicate_tests"
+            ]
+        )
 
     def test_current_or_candidate_rerun_fails_closed(self):
         self.assertFalse(self.evaluate(current_attempt=2)["skip_duplicate_tests"])
@@ -113,8 +136,9 @@ class MainMergeProofTests(unittest.TestCase):
     def test_missing_skipped_failed_or_duplicate_required_fails_closed(self):
         rows = [
             jobs(MODULE.PROVEN_JOBS[:-1]),
-            jobs()[:-1] + [jobs(["CI required"], "skipped")[0]],
-            jobs()[:-1] + [jobs(["CI required"], "failure")[0]],
+            jobs()[:-1] + [jobs(["typos"], "skipped")[0]],
+            jobs()[:-1] + [jobs(["typos"], "failure")[0]],
+            jobs()[:-1] + [{"name": "typos", "status": "in_progress", "conclusion": None}],
             jobs() + [jobs(["security"])[0]],
         ]
         for conclusion in ("neutral", "timed_out", "cancelled", "action_required"):
@@ -129,7 +153,7 @@ class MainMergeProofTests(unittest.TestCase):
         self.assertFalse(self.evaluate(rechecked_run=run(attempt=2))["skip_duplicate_tests"])
 
         def weaken_second(call, rows):
-            return rows if call == 1 else jobs()[:-1] + [jobs(["CI required"], "skipped")[0]]
+            return rows if call == 1 else jobs()[:-1] + [jobs(["security"], "skipped")[0]]
 
         self.assertFalse(self.evaluate(job_hook=weaken_second)["skip_duplicate_tests"])
 
@@ -169,9 +193,7 @@ class MainMergeProofTests(unittest.TestCase):
             "test-octos-agent": 1,
             "test-octos-cli": 1,
             "check-matrix": 1,
-            "check-windows": 2,
-            "check-darwin": 2,
-            "e2e-tool-regression": 1,
+            "check-windows-suite": 2,
             "security": 1,
         }
         for name, compile_steps in selected.items():
@@ -186,10 +208,24 @@ class MainMergeProofTests(unittest.TestCase):
                 if name == "check":
                     for required_light in ("Tool description exclusivity lint", "UPCR filename registry lint", "Main merge-proof and dedup structure self-test"):
                         self.assertIn(required_light, light_prefix)
+                    # T-0765: the ratchet waits on maintainer approval, so it
+                    # must run LAST — one CI attempt reports every gate
+                    # instead of hiding UPCR/fmt/Clippy/doc-test results
+                    # behind an early ratchet red.
+                    self.assertIn("Test-line ratchet", section)
+                    self.assertLess(
+                        section.index("QoS adaptive/runtime catalog regressions (octos-llm)"),
+                        section.index("Test-line ratchet"),
+                    )
                 for step in re.split(r"(?=      - )", section):
                     if "uses: Swatinem/rust-cache@" in step:
                         self.assertNotIn("main_dedup", step)
-                        self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' }}", step)
+                        if "shared-key: windows\n" in step and "save-if: false" in step:
+                            # Migration-only restore: never overwrite the old
+                            # monolithic cache shared by the three shards.
+                            self.assertIn("Restore pre-split Windows cache", step)
+                        else:
+                            self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' }}", step)
                     if "uses: actions/upload-artifact@" in step:
                         self.assertIn("main_dedup != 'true'", step)
                     if re.search(r"^        run:", step, re.MULTILINE):
@@ -203,6 +239,33 @@ class MainMergeProofTests(unittest.TestCase):
                                 step,
                                 f"{name}/{step_name}: dedup-only steps need `if: ... main_dedup == 'true'`",
                             )
+                        elif step_name == "- name: Prepare pinned presentation fonts":
+                            # The dedup build still compiles the PPTX runtime and
+                            # needs the same inputs as the full test path.
+                            self.assertNotIn("if:", step)
+                            self.assertIn("run: source scripts/prepare-pptx-fonts.sh", step)
+
+                        elif "ci-ensure-rustup.sh" in step:
+                            # T-0543: a toolchain setup step, not a compile or
+                            # test step. Keeping it unguarded is required: the
+                            # following dtolnay/rust-toolchain `uses:` step has
+                            # no dedup condition, so a skipped reuse step would
+                            # still pay the per-job download after a same-SHA
+                            # merge proof.
+                            self.assertNotIn("main_dedup", step)
+                        elif step_name == "- name: Test-line ratchet":
+                            # T-0765: a pure-Python lint, not a compile/test
+                            # step, now deliberately last in `check`. No dedup
+                            # guard: push to main only reports the numbers, and
+                            # on merge_group a same-SHA merge proof already
+                            # evaluated the identical refs, so skipping would
+                            # only hide a conclusion the proof already paid for.
+                            self.assertNotIn("main_dedup", step)
+                            # alan0x #3398: a step without `if` inherits
+                            # success() and would be skipped when an earlier
+                            # independent gate failed, hiding the ratchet's own
+                            # conclusion in a combined failure.
+                            self.assertIn("if: ${{ !cancelled() }}", step)
                         elif name == "check" and step in light_prefix:
                             self.assertNotIn("main_dedup", step)
                         else:
@@ -211,14 +274,91 @@ class MainMergeProofTests(unittest.TestCase):
                                 step,
                                 f"{name}/{step_name}: add `if: ... main_dedup != 'true'` so this compile/test step still runs after a same-SHA merge proof; keep existing event/cancel conditions with &&",
                             )
-        windows = workflow_job("check-windows")
+        for name in ("check-darwin", "e2e-tool-regression", "build-linux-x86", "build-windows"):
+            with self.subTest(nonrequired_job=name):
+                self.assertNotIn(
+                    "main_dedup",
+                    workflow_job(name),
+                    "unfinished non-required checks/builds must still run on main",
+                )
+
+        windows = workflow_job("check-windows-suite")
         for crate in ("octos-llm", "octos-agent", "octos-cli"):
-            self.assertIn(f"run: cargo test -p {crate} --test '*'", windows)
+            self.assertIn(f"run: bash scripts/cargo-test-glob.sh {crate}", windows)
             self.assertNotIn(f"run: cargo test -p {crate} --tests", windows)
         self.assertIn("test-mode: [lib, integration]", workflow_job("test-octos-agent"))
         self.assertIn("part: [unit, integration, oup, oup-minimal]", workflow_job("test-octos-cli"))
         self.assertNotIn("main_dedup", workflow_job("ci-required"))
         self.assertNotIn("main_dedup", workflow_job("check-arm"))
+
+
+    def test_pr_macos_jobs_follow_scope_verdict(self):
+        # T-0808: hosted macOS is the team's bottleneck, so on pull_request
+        # the macOS jobs honour scope's macos_relevant verdict while
+        # merge_group/main/Nightly keep running them. Assert the gate on
+        # every macOS job and in the required aggregator.
+        scope = workflow_job("scope")
+        self.assertIn("macos_relevant: ${{ steps.scope.outputs.macos_relevant }}", scope)
+        self.assertIn("macos_relevant=$(jq -r '.macos_relevant'", scope)
+        # Outside pull_request the verdict is forced true, so merge_group
+        # and main runs keep macOS unconditionally.
+        self.assertIn('if [ "${{ github.event_name }}" != "pull_request" ]; then', scope)
+        for name in ("check-darwin", "security", "e2e-tool-regression"):
+            with self.subTest(job=name):
+                section = workflow_job(name)
+                self.assertIn("needs.scope.outputs.macos_relevant == 'true'", section)
+                self.assertIn("github.event_name != 'pull_request'", section)
+        required = workflow_job("ci-required")
+        self.assertIn("macos_relevant=$(echo \"$RESULTS\" | jq -r '.scope.outputs.macos_relevant')", required)
+        # bash runs only the first matching case clause: a job listed twice
+        # silently loses its second skip reason.
+        clauses = re.findall(r"^\s+([a-z0-9|-]+)\) (.+;;)$", required.split('case "$job" in', 1)[1].split("esac", 1)[0], re.MULTILINE)
+        owners = [job for pattern, _ in clauses for job in pattern.split("|")]
+        self.assertEqual(len(owners), len(set(owners)), owners)
+        rules = {job: rule for pattern, rule in clauses for job in pattern.split("|")}
+        self.assertIn('[ "$research_only" = true ]', rules["check-darwin"])
+        self.assertIn('[ "$macos_relevant" = false ]', rules["check-darwin"])
+        self.assertIn('[ "$macos_relevant" = false ]', rules["security"])
+
+    def test_confinement_macos_leg_follows_same_verdict(self):
+        workflow = yaml.safe_load((REPO / ".github" / "workflows" / "host-managed-sandbox.yml").read_text())
+        changes, confinement = workflow["jobs"]["changes"], workflow["jobs"]["confinement"]
+        # The gate runs on every event, so push and workflow_dispatch never
+        # inherit a skipped dependency, and only shapes the matrix.
+        self.assertNotIn("if", changes)
+        gate = "\n".join(step.get("run", "") for step in changes["steps"])
+        self.assertIn("--macos-relevance-only", gate)
+        self.assertIn('if [ "$relevant" = false ]', gate)
+        self.assertIn('os=["ubuntu-24.04","macos-15"]', gate)
+        self.assertEqual(confinement["needs"], "changes")
+        self.assertNotIn("if", confinement)
+        self.assertEqual(confinement["strategy"]["matrix"]["os"], "${{ fromJSON(needs.changes.outputs.os) }}")
+
+    def test_no_job_level_if_reads_matrix(self):
+        # `matrix` is not available in jobs.<id>.if; GitHub rejects the whole
+        # file and the run shows up only as a "workflow file issue".
+        for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+            for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertNotIn("matrix.", str(job.get("if", "")))
+
+    def test_agent_targets_fail_closed_without_hashfile_guards(self):
+        security = workflow_job("security")
+        self.assertNotIn("hashFiles('crates/octos-agent/tests/security_sandbox.rs')", security)
+        self.assertIn("run: cargo test -p octos-agent --test security_sandbox --no-run", security)
+        self.assertIn("cargo test -p octos-agent --test security_sandbox -- --nocapture", security)
+        macos_step = security.split("      - name: Security sandbox tests (macOS kernel enforcement)", 1)[1]
+        self.assertNotIn("hashFiles", macos_step)
+        self.assertIn("needs.scope.outputs.main_dedup != 'true'", macos_step)
+
+        for name in ("check-arm", "check-riscv"):
+            with self.subTest(job=name):
+                section = workflow_job(name)
+                self.assertNotIn("hashFiles('crates/octos-agent/tests/**/*.rs')", section)
+                step = section.split("      - name: Test octos-agent (integration)", 1)[1]
+                step = step.split("      - name:", 1)[0]
+                self.assertNotIn("if:", step)
+                self.assertIn("run: cargo test -p octos-agent --tests", step)
 
 
 def workflow_job(name):

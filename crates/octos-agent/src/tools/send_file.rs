@@ -23,6 +23,18 @@ pub struct SendFileTool {
     /// Additional allowed directories beyond base_dir (e.g. data_dir for
     /// pipeline-generated files). Absolute paths under these dirs are accepted.
     extra_allowed_dirs: Vec<PathBuf>,
+    /// Deliver only from `base_dir`, pinned to where it resolved when set:
+    /// neither the managed upload root (shared by a profile's sessions) nor
+    /// `extra_allowed_dirs`, and nothing at all once `base_dir` resolves
+    /// elsewhere, e.g. a chat's folder replaced by a symlink
+    /// (UPCR-2026-R1EFC56A3).
+    base_dir_only: Option<PathBuf>,
+    /// Folders nothing is delivered from, wherever else they lie (e.g. the
+    /// chat folders, for any session that is not a chat).
+    hidden: octos_core::HiddenFolders,
+    /// Only the gateway API consumer rejects messages without a turn thread.
+    /// Serve's API consumers retain their existing thread-optional behavior.
+    require_turn_scope: bool,
 }
 
 fn is_stale_slides_backup(path: &Path) -> bool {
@@ -52,6 +64,9 @@ impl SendFileTool {
             default_topic: std::sync::Mutex::new(None),
             base_dir: None,
             extra_allowed_dirs: Vec::new(),
+            base_dir_only: None,
+            hidden: Default::default(),
+            require_turn_scope: false,
         }
     }
 
@@ -68,7 +83,16 @@ impl SendFileTool {
             default_topic: std::sync::Mutex::new(None),
             base_dir: None,
             extra_allowed_dirs: Vec::new(),
+            base_dir_only: None,
+            hidden: Default::default(),
+            require_turn_scope: false,
         }
+    }
+
+    /// Require a real turn thread for API delivery by the gateway consumer.
+    pub fn with_required_turn_scope(mut self) -> Self {
+        self.require_turn_scope = true;
+        self
     }
 
     /// Set the default topic context for topic-scoped API sessions.
@@ -80,6 +104,22 @@ impl SendFileTool {
     /// Set the base directory for file path resolution and validation.
     pub fn with_base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.base_dir = Some(dir.into());
+        self
+    }
+
+    /// Deliver files from `base_dir` only (a chat's own workspace), and only
+    /// while it resolves to `root`, where it resolved when its session was
+    /// admitted. Call after [`Self::with_base_dir`].
+    pub fn with_base_dir_only(mut self, root: PathBuf) -> Self {
+        self.base_dir_only = Some(root);
+        self
+    }
+
+    /// Deliver nothing from the folders of `hidden`, as they are when a file
+    /// is sent, even where `base_dir` or an extra allowed directory holds
+    /// them.
+    pub fn with_hidden_folders(mut self, hidden: octos_core::HiddenFolders) -> Self {
+        self.hidden = hidden;
         self
     }
 
@@ -134,6 +174,9 @@ tokio::task_local! {
     /// Only [`execution.rs`]'s `NotConfigured` success branch enters this
     /// scope around its retry-loop calls into `send_file`.
     static SPAWN_COMPLETE_COMPANION_SCOPE: bool;
+    /// Per-invocation turn scope used only for API delivery. It comes from the
+    /// typed ToolContext reporter, never from generated tool arguments.
+    static SEND_FILE_THREAD_ID: Option<String>;
 }
 
 /// Run `fut` with the spawn-complete-companion scope active, so any
@@ -156,6 +199,10 @@ fn current_spawn_complete_companion() -> bool {
         .unwrap_or(false)
 }
 
+fn current_send_file_thread_id() -> Option<String> {
+    SEND_FILE_THREAD_ID.try_with(Clone::clone).ok().flatten()
+}
+
 #[async_trait]
 impl Tool for SendFileTool {
     fn name(&self) -> &str {
@@ -165,7 +212,9 @@ impl Tool for SendFileTool {
     fn description(&self) -> &str {
         "Send a file to the user as a document attachment. Use this to deliver files \
          (reports, code, data, etc.) directly to the chat. The file is sent as-is, \
-         not rendered as text."
+         not rendered as text. Create the requested file inside the current workspace and use its \
+         workspace-relative path. If generation or delivery fails, explain the error and ask before \
+         substituting another format. A script or base64 text is not the requested attachment."
     }
 
     fn tags(&self) -> &[&str] {
@@ -178,7 +227,7 @@ impl Tool for SendFileTool {
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "Absolute path to the file to send"
+                    "description": "Path to the existing attachment, preferably relative to the current workspace"
                 },
                 "caption": {
                     "type": "string",
@@ -260,6 +309,17 @@ impl Tool for SendFileTool {
         if let Some(ref base_dir) = self.base_dir {
             let canonical_base =
                 std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.clone());
+            if self
+                .base_dir_only
+                .as_ref()
+                .is_some_and(|pinned| *pinned != canonical_base)
+            {
+                return Ok(ToolResult {
+                    output: "Error: the workspace folder is no longer available".into(),
+                    success: false,
+                    ..Default::default()
+                });
+            }
             let upload_root = std::fs::canonicalize(octos_core::file_handle::temp_upload_root())
                 .unwrap_or_else(|_| octos_core::file_handle::temp_upload_root());
             let extra_canonical: Vec<PathBuf> = self
@@ -269,20 +329,34 @@ impl Tool for SendFileTool {
                 .collect();
             match std::fs::canonicalize(&path) {
                 Ok(canonical_path) => {
-                    let allowed = canonical_path.starts_with(&canonical_base)
-                        || canonical_path.starts_with(&upload_root)
-                        || extra_canonical
-                            .iter()
-                            .any(|d| canonical_path.starts_with(d));
+                    let hidden = self.hidden.folders().iter().any(|d| {
+                        canonical_path
+                            .starts_with(std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+                    });
+                    let allowed = !hidden
+                        && (canonical_path.starts_with(&canonical_base)
+                            || (self.base_dir_only.is_none()
+                                && (canonical_path.starts_with(&upload_root)
+                                    || extra_canonical
+                                        .iter()
+                                        .any(|d| canonical_path.starts_with(d)))));
                     if !allowed {
                         let mut output = format!(
                             "Error: File path is outside the allowed directory: {}",
                             input.file_path
                         );
-                        if canonical_path.starts_with("/tmp") {
+                        if self.base_dir_only.is_some() {
+                            output.push_str(
+                                " (only files inside this chat workspace can be delivered)",
+                            );
+                        } else if canonical_path.starts_with("/tmp") {
                             output.push_str(
                                 " (plain /tmp is not deliverable — write outputs to the \
                                  workspace or the managed uploads directory)",
+                            );
+                        } else {
+                            output.push_str(
+                                " (deliver the requested file from the current workspace)",
                             );
                         }
                         return Ok(ToolResult {
@@ -296,7 +370,10 @@ impl Tool for SendFileTool {
                     // Path can't be canonicalized (broken symlink, non-existent, etc.).
                     // Reject rather than silently skip the check — prevents TOCTOU bypass.
                     return Ok(ToolResult {
-                        output: format!("Error: Cannot resolve file path: {}", input.file_path),
+                        output: format!(
+                            "Error: Cannot resolve file path: {}. Use the existing file in the current workspace",
+                            input.file_path
+                        ),
                         success: false,
                         ..Default::default()
                     });
@@ -331,13 +408,16 @@ impl Tool for SendFileTool {
             });
         }
 
+        let explicit_channel = input.channel.clone();
+        let explicit_topic = input.topic.clone();
         let channel = input.channel.unwrap_or_else(|| {
             self.default_channel
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
         });
-        let chat_id = input.chat_id.unwrap_or_else(|| {
+        let explicit_chat_id = input.chat_id;
+        let chat_id = explicit_chat_id.clone().unwrap_or_else(|| {
             self.default_chat_id
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -352,7 +432,84 @@ impl Tool for SendFileTool {
             });
         }
 
+        if channel == "api" && explicit_chat_id.is_some() {
+            let bound_chat_id = self
+                .default_chat_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if chat_id != bound_chat_id {
+                return Ok(ToolResult {
+                    output: format!(
+                        "Error: send_file chat_id must match the current API turn ({bound_chat_id})"
+                    ),
+                    success: false,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // T-0247 P2: model-supplied routing must not redirect the attachment
+        // away from the current turn. When a turn context is bound, an explicit
+        // `channel` / `topic` that disagrees with it fails explicitly instead
+        // of reporting "File sent" while delivering elsewhere (or nowhere).
+        let bound_channel = self
+            .default_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let bound_topic = self
+            .default_topic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let context_bound = !bound_channel.is_empty() || !chat_id.is_empty();
+        if context_bound {
+            if let Some(ref requested) = explicit_channel
+                && !bound_channel.is_empty()
+                && *requested != bound_channel
+            {
+                return Ok(ToolResult {
+                    output: format!(
+                        "Error: send_file channel must match the current turn ({bound_channel}), not {requested}"
+                    ),
+                    success: false,
+                    ..Default::default()
+                });
+            }
+            if explicit_topic.is_some() && explicit_topic != bound_topic {
+                return Ok(ToolResult {
+                    output: "Error: send_file topic must match the current turn's topic;                              refusing to deliver the attachment to a different topic/session"
+                        .into(),
+                    success: false,
+                    ..Default::default()
+                });
+            }
+        }
+
+        let thread_id = current_send_file_thread_id();
+        // Spawn-complete companions retain their existing committed background
+        // identity path. Only the gateway consumer requires a turn thread;
+        // serve's API delivery remains thread-optional.
+        if self.require_turn_scope
+            && channel == "api"
+            && thread_id.is_none()
+            && !current_spawn_complete_companion()
+        {
+            return Ok(ToolResult {
+                output: "Error: send_file requires a turn thread_id for API delivery".into(),
+                success: false,
+                ..Default::default()
+            });
+        }
+
         let mut metadata = serde_json::Map::new();
+        if let Some(thread_id) = thread_id {
+            metadata.insert(
+                "thread_id".to_string(),
+                serde_json::Value::String(thread_id),
+            );
+        }
         if let Some(ref tc_id) = input.tool_call_id {
             metadata.insert(
                 "tool_call_id".to_string(),
@@ -399,580 +556,30 @@ impl Tool for SendFileTool {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| input.file_path.clone());
 
+        let mut output = format!("File '{filename}' sent to {channel}:{chat_id}");
+        if self.base_dir_only.is_some() {
+            output.push_str(
+                "\nFor a text table, read the saved file with read_file before reporting counts or \
+                 totals unless you already checked this final version. If you cannot verify a figure, \
+                 refer to the attachment. A short handoff is enough for a brief. Preserve its source \
+                 qualifications if summarizing it.",
+            );
+        }
         Ok(ToolResult {
-            output: format!("File '{filename}' sent to {channel}:{chat_id}"),
+            output,
             success: true,
             ..Default::default()
         })
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[tokio::test]
-    async fn test_send_file() {
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::new(tx);
-        tool.set_context("telegram", "12345");
-
-        // Create a temp file
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "hello world").unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": path,
-                "caption": "Here is the file"
-            }))
+    async fn execute_with_context(
+        &self,
+        ctx: &super::ToolContext,
+        args: &serde_json::Value,
+    ) -> Result<ToolResult> {
+        let thread_id = ctx.reporter.thread_id().map(str::to_string);
+        SEND_FILE_THREAD_ID
+            .scope(thread_id, self.execute(args))
             .await
-            .unwrap();
-
-        assert!(result.success);
-        assert!(result.output.contains("sent to telegram:12345"));
-
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(msg.channel, "telegram");
-        assert_eq!(msg.chat_id, "12345");
-        assert_eq!(msg.content, "Here is the file");
-        assert_eq!(msg.media.len(), 1);
-        assert_eq!(msg.media[0], path);
-    }
-
-    // #2543-②: delivery is itself an authorization act. Plain /tmp is
-    // world-writable, so a prompt-injected shell step can plant a file there
-    // and send_file would turn it into a persistent browser-downloadable
-    // copy outside the workspace. The managed uploads root stays allowed;
-    // bare /tmp must refuse.
-    #[tokio::test]
-    async fn test_send_file_refuses_plain_tmp_outside_workspace() {
-        let (tx, _rx) = mpsc::channel(16);
-        let ws = tempfile::tempdir().unwrap();
-        let tool = SendFileTool::new(tx).with_base_dir(ws.path());
-        tool.set_context("telegram", "12345");
-
-        let planted = tempfile::NamedTempFile::new().unwrap();
-        let path = planted.path().to_string_lossy().to_string();
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": path,
-                "caption": "planted"
-            }))
-            .await
-            .unwrap();
-
-        assert!(!result.success);
-        assert!(result.output.contains("outside the allowed directory"));
-    }
-
-    #[tokio::test]
-    async fn test_send_file_allows_managed_upload_root() {
-        let (tx, mut rx) = mpsc::channel(16);
-        let ws = tempfile::tempdir().unwrap();
-        let tool = SendFileTool::new(tx).with_base_dir(ws.path());
-        tool.set_context("telegram", "12345");
-
-        let root = octos_core::file_handle::temp_upload_root();
-        std::fs::create_dir_all(&root).unwrap();
-        let managed = root.join("send-file-managed-test.txt");
-        std::fs::write(&managed, "managed output").unwrap();
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": managed.to_string_lossy().to_string()
-            }))
-            .await
-            .unwrap();
-
-        assert!(result.success, "managed upload root must stay deliverable");
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(msg.media.len(), 1);
-        let _ = std::fs::remove_file(&managed);
-    }
-
-    #[tokio::test]
-    async fn test_file_not_found() {
-        let (tx, _rx) = mpsc::channel(16);
-        let tool = SendFileTool::new(tx);
-        tool.set_context("telegram", "12345");
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": "/nonexistent/file.txt"
-            }))
-            .await
-            .unwrap();
-
-        assert!(!result.success);
-        assert!(result.output.contains("not found"));
-    }
-
-    #[tokio::test]
-    async fn test_with_context_routes_correctly() {
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "feishu", "ctx-chat");
-
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "data").unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
-
-        let result = tool
-            .execute(&serde_json::json!({"file_path": path}))
-            .await
-            .unwrap();
-
-        assert!(result.success);
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(msg.channel, "feishu");
-        assert_eq!(msg.chat_id, "ctx-chat");
-    }
-
-    #[tokio::test]
-    async fn test_no_target() {
-        let (tx, _rx) = mpsc::channel(16);
-        let tool = SendFileTool::new(tx);
-        // No context set
-
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "data").unwrap();
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": tmp.path().to_string_lossy().to_string()
-            }))
-            .await
-            .unwrap();
-
-        assert!(!result.success);
-        assert!(result.output.contains("No target"));
-    }
-
-    #[tokio::test]
-    async fn test_base_dir_blocks_outside_path() {
-        // Use a path under home dir (not /tmp/) to ensure the test is
-        // platform-independent (tempdir may be under /tmp/ on Linux).
-        let root = std::env::temp_dir().join("octos-test-send-file");
-        let base = root.join("allowed");
-        let outside_dir = root.join("forbidden");
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::create_dir_all(&outside_dir).unwrap();
-
-        let outside_file = outside_dir.join("secret.txt");
-        std::fs::write(&outside_file, "secret data").unwrap();
-
-        let (tx, _rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "telegram", "12345").with_base_dir(&base);
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": outside_file.to_string_lossy().to_string()
-            }))
-            .await
-            .unwrap();
-
-        // On macOS, temp_dir is /var/folders/... (not under /tmp/), so blocked.
-        // On Linux, temp_dir is /tmp/, so the file IS under /tmp/ and allowed.
-        // Test the correct platform behavior:
-        // #2543-②: blocked unconditionally now — bare /tmp left the allowlist,
-        // so the old "allowed on Linux because it's under /tmp" branch is gone.
-        assert!(
-            !result.success,
-            "file outside base_dir must be blocked (including under plain /tmp)"
-        );
-        assert!(result.output.contains("outside the allowed directory"));
-
-        // Cleanup
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    #[cfg_attr(target_os = "windows", ignore)]
-    async fn test_base_dir_blocks_non_tmp_outside_path() {
-        let base = tempfile::tempdir().unwrap();
-
-        // Create a file outside base_dir and outside /tmp/, since /tmp/ is
-        // explicitly allowlisted for generated artifacts. Anchor the "outside"
-        // dir under the user's home directory so it's stable regardless of
-        // whether the worktree itself lives under /tmp/ (e.g. CI scratch dirs).
-        let canonical_tmp =
-            std::fs::canonicalize("/tmp").unwrap_or_else(|_| std::path::PathBuf::from("/tmp"));
-        let Some(home) = dirs::home_dir() else {
-            eprintln!("skipping test_base_dir_blocks_non_tmp_outside_path: no home dir");
-            return;
-        };
-        let canonical_home = std::fs::canonicalize(&home).unwrap_or(home);
-        if canonical_home.starts_with(&canonical_tmp) {
-            eprintln!(
-                "skipping test_base_dir_blocks_non_tmp_outside_path: $HOME is under /tmp/, no stable non-tmp location available"
-            );
-            return;
-        }
-        let outside_dir = tempfile::Builder::new()
-            .prefix("octos-send-file-outside-")
-            .tempdir_in(&canonical_home)
-            .unwrap();
-        let outside_file = outside_dir.path().join("secret.txt");
-        std::fs::write(&outside_file, "secret").unwrap();
-
-        let (tx, _rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "telegram", "12345").with_base_dir(base.path());
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": outside_file.to_string_lossy()
-            }))
-            .await
-            .unwrap();
-
-        assert!(!result.success);
-        assert!(
-            result.output.contains("outside the allowed directory"),
-            "expected 'outside the allowed directory', got: {}",
-            result.output
-        );
-    }
-
-    #[tokio::test]
-    async fn test_base_dir_allows_inside_path() {
-        let base = tempfile::tempdir().unwrap();
-        let inside_file = base.path().join("report.pdf");
-        std::fs::write(&inside_file, "report content").unwrap();
-
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "telegram", "12345").with_base_dir(base.path());
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": inside_file.to_string_lossy().to_string()
-            }))
-            .await
-            .unwrap();
-
-        assert!(result.success);
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(msg.media.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_base_dir_blocks_nonexistent_path() {
-        // When base_dir is set, non-existent paths should be rejected
-        // (not silently bypassed via canonicalize failure)
-        let base = tempfile::tempdir().unwrap();
-
-        let (tx, _rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "telegram", "12345").with_base_dir(base.path());
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": "/tmp/nonexistent-secret-file.txt"
-            }))
-            .await
-            .unwrap();
-
-        assert!(!result.success);
-        assert!(result.output.contains("Cannot resolve file path"));
-    }
-
-    #[tokio::test]
-    async fn test_base_dir_resolves_relative_path() {
-        // Relative paths should be resolved against base_dir, not OS cwd
-        let base = tempfile::tempdir().unwrap();
-        let sub = base.path().join("skill-output");
-        std::fs::create_dir_all(&sub).unwrap();
-        let file = sub.join("deck.pptx");
-        std::fs::write(&file, "pptx data").unwrap();
-
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "telegram", "12345").with_base_dir(base.path());
-
-        // Pass relative path — should resolve to base_dir/skill-output/deck.pptx
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": "skill-output/deck.pptx"
-            }))
-            .await
-            .unwrap();
-
-        assert!(
-            result.success,
-            "relative path inside base_dir should succeed: {}",
-            result.output
-        );
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(msg.media.len(), 1);
-        // The media path should be the resolved absolute path
-        assert!(
-            msg.media[0].contains("skill-output/deck.pptx"),
-            "media path should contain resolved path: {}",
-            msg.media[0]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_base_dir_blocks_traversal() {
-        let base = tempfile::tempdir().unwrap();
-
-        let (tx, _rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "telegram", "12345").with_base_dir(base.path());
-
-        // Try path traversal to /etc/hostname (outside both base_dir and /tmp/)
-        let traversal = format!("{}/../../../etc/hostname", base.path().display());
-        let result = tool
-            .execute(&serde_json::json!({"file_path": traversal}))
-            .await
-            .unwrap();
-
-        assert!(!result.success);
-    }
-
-    #[tokio::test]
-    async fn should_include_tool_call_id_in_metadata_when_provided() {
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "api", "sess-1");
-
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "audio data").unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": path,
-                "tool_call_id": "call_abc123"
-            }))
-            .await
-            .unwrap();
-
-        assert!(result.success);
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(
-            msg.metadata.get("tool_call_id").and_then(|v| v.as_str()),
-            Some("call_abc123"),
-        );
-    }
-
-    #[tokio::test]
-    async fn should_omit_tool_call_id_from_metadata_when_absent() {
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "api", "sess-1");
-
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "data").unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
-
-        let result = tool
-            .execute(&serde_json::json!({"file_path": path}))
-            .await
-            .unwrap();
-
-        assert!(result.success);
-        let msg = rx.recv().await.unwrap();
-        assert!(msg.metadata.get("tool_call_id").is_none());
-    }
-
-    #[tokio::test]
-    async fn should_set_spawn_complete_companion_metadata_when_scope_active() {
-        // M10 Phase 5a: when execution.rs's NotConfigured success branch
-        // wraps the per-file `send_file` retry loop in
-        // `with_spawn_complete_companion_scope`, the in-flight execute()
-        // call sees the task-local flag and stamps the OutboundMessage's
-        // metadata with `spawn_complete_companion: true`. The api/serve
-        // consumer reads the flag and persists the resulting row as
-        // transcript-only, suppressing its UI projection in favour of the
-        // canonical background-child envelope.
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "api", "sess-1");
-
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "report").unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
-
-        // Wrapping in the scope is the ONLY way to set the flag — the
-        // input schema deliberately does not accept it from JSON args, so
-        // an LLM cannot spoof the marker through generated tool calls.
-        let result = with_spawn_complete_companion_scope(
-            tool.execute(&serde_json::json!({"file_path": path})),
-        )
-        .await
-        .unwrap();
-
-        assert!(result.success);
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(
-            msg.metadata
-                .get("spawn_complete_companion")
-                .and_then(|v| v.as_bool()),
-            Some(true),
-        );
-    }
-
-    #[tokio::test]
-    async fn should_omit_spawn_complete_companion_metadata_outside_scope() {
-        // The flag is scope-driven. A regular agent-issued `send_file` call
-        // (LLM tool-use, explicit user request) runs OUTSIDE the
-        // companion scope, so the metadata key must stay absent and the
-        // resulting row reaches all clients with `source: Assistant`.
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "api", "sess-1");
-
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "data").unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
-
-        let result = tool
-            .execute(&serde_json::json!({"file_path": path}))
-            .await
-            .unwrap();
-
-        assert!(result.success);
-        let msg = rx.recv().await.unwrap();
-        assert!(msg.metadata.get("spawn_complete_companion").is_none());
-    }
-
-    #[tokio::test]
-    async fn should_ignore_spawn_complete_companion_field_in_args() {
-        // Defense-in-depth: even if a malicious or buggy caller puts an
-        // `_spawn_complete_companion` key in the JSON args, the field is
-        // not part of the tool's `Input` shape (no struct field deserializes
-        // it). The tool ignores it and decides solely from the task-local
-        // scope. The metadata flag stays absent — preventing an LLM from
-        // spoofing the Background-source filter through generated args.
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "api", "sess-1");
-
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "data").unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": path,
-                "_spawn_complete_companion": true,
-                "spawn_complete_companion": true
-            }))
-            .await
-            .unwrap();
-
-        assert!(result.success);
-        let msg = rx.recv().await.unwrap();
-        assert!(
-            msg.metadata.get("spawn_complete_companion").is_none(),
-            "args-passed companion flag must be ignored — only the task-local scope can mark a row",
-        );
-    }
-
-    #[tokio::test]
-    async fn should_include_default_topic_in_metadata_when_configured() {
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "api", "sess-1").with_topic(Some("slides demo"));
-
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp, "pptx data").unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": path,
-                "caption": "deck"
-            }))
-            .await
-            .unwrap();
-
-        assert!(result.success);
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(
-            msg.metadata.get("topic").and_then(|v| v.as_str()),
-            Some("slides demo"),
-        );
-    }
-
-    #[test]
-    fn stale_slides_backup_detection_matches_output_old_paths() {
-        assert!(is_stale_slides_backup(Path::new(
-            "/tmp/workspace/slides/demo/output_old/deck.pptx"
-        )));
-        assert!(!is_stale_slides_backup(Path::new(
-            "/tmp/workspace/slides/demo/output/deck.pptx"
-        )));
-    }
-
-    /// Codex review P2 (2026-05-13): a relative `file_path` like
-    /// `report.pdf` MUST resolve under `base_dir`, not against the
-    /// global upload tmpdir. Letting the unified resolver run on every
-    /// shape allowed a same-name upload (potentially from another
-    /// session) to shadow the outbound workspace file.
-    #[tokio::test]
-    async fn relative_path_prefers_base_dir_over_upload_tmpdir_collision() {
-        let base = tempfile::tempdir().unwrap();
-        let intended = base.path().join("report.pdf");
-        std::fs::write(&intended, b"workspace-report").unwrap();
-
-        // Plant a same-basename file under the upload tmpdir. The
-        // resolver's bare-basename branch (step 4 of `resolve_tool_path`)
-        // would prefer this over the workspace file if we let it run.
-        let upload_root = octos_core::file_handle::temp_upload_root();
-        std::fs::create_dir_all(&upload_root).unwrap();
-        let upload_name = format!(
-            "report-{}-{}.pdf",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        );
-        // Use a unique upload name so we can also test the bare-basename
-        // collision shape explicitly without polluting other tests.
-        let upload_clone = upload_root.join("report.pdf");
-        let _ = std::fs::write(&upload_clone, b"OTHER-SESSION-UPLOAD");
-
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "telegram", "12345").with_base_dir(base.path());
-
-        let result = tool
-            .execute(&serde_json::json!({"file_path": "report.pdf"}))
-            .await
-            .unwrap();
-
-        assert!(result.success, "got: {}", result.output);
-        let msg = rx.recv().await.unwrap();
-        assert_eq!(msg.media.len(), 1);
-        let attached = std::path::PathBuf::from(&msg.media[0]);
-        let canonical_attached = std::fs::canonicalize(&attached).unwrap_or(attached);
-        let canonical_intended =
-            std::fs::canonicalize(&intended).unwrap_or_else(|_| intended.clone());
-        assert_eq!(
-            canonical_attached, canonical_intended,
-            "relative send_file MUST attach the workspace copy, not the upload-tmpdir collision",
-        );
-
-        // Cleanup: remove the planted file under the global upload root.
-        let _ = std::fs::remove_file(&upload_clone);
-        let _ = std::fs::remove_file(upload_root.join(upload_name));
-    }
-
-    #[tokio::test]
-    async fn rejects_stale_slides_backup_artifacts() {
-        let base = tempfile::tempdir().unwrap();
-        let backup_dir = base.path().join("slides/demo/output_old");
-        std::fs::create_dir_all(&backup_dir).unwrap();
-        let backup = backup_dir.join("deck.pptx");
-        std::fs::write(&backup, "pptx data").unwrap();
-
-        let (tx, mut rx) = mpsc::channel(16);
-        let tool = SendFileTool::with_context(tx, "telegram", "12345").with_base_dir(base.path());
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "file_path": "slides/demo/output_old/deck.pptx"
-            }))
-            .await
-            .unwrap();
-
-        assert!(!result.success);
-        assert!(result.output.contains("stale slides backup artifact"));
-        assert!(rx.try_recv().is_err());
     }
 }

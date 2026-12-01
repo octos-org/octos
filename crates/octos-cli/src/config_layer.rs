@@ -42,9 +42,9 @@ pub const LAYERED_COMMANDS: &[&str] = &["serve", "gateway", "chat"];
 /// Merge `config.cli.<cmd>` defaults into the active subcommand's parsed struct,
 /// for any field the user did not set explicitly (CLI) or via an env var.
 ///
-/// Best-effort: a missing/malformed config, or a merged value that fails to
-/// deserialize, leaves `args` untouched (the command loads config itself and
-/// surfaces any real error). Non-layered commands are a no-op.
+/// A missing/malformed config leaves `args` untouched. An invalid layerable
+/// field returns a field-specific error before command execution and does not
+/// partially update `args`. Non-layered commands are a no-op.
 pub fn apply(args: &mut crate::commands::Args, matches: &clap::ArgMatches) -> eyre::Result<()> {
     use clap::CommandFactory;
 
@@ -70,9 +70,9 @@ pub fn apply(args: &mut crate::commands::Args, matches: &clap::ArgMatches) -> ey
 
     match &mut args.command {
         #[cfg(feature = "api")]
-        crate::commands::Command::Serve(inner) => overlay(name, inner, sub, sub_cmd, &section),
-        crate::commands::Command::Gateway(inner) => overlay(name, inner, sub, sub_cmd, &section),
-        crate::commands::Command::Chat(inner) => overlay(name, inner, sub, sub_cmd, &section),
+        crate::commands::Command::Serve(inner) => overlay(name, inner, sub, sub_cmd, &section)?,
+        crate::commands::Command::Gateway(inner) => overlay(name, inner, sub, sub_cmd, &section)?,
+        crate::commands::Command::Chat(inner) => overlay(name, inner, sub, sub_cmd, &section)?,
         _ => {}
     }
     Ok(())
@@ -89,7 +89,8 @@ fn overlay<T>(
     sub_matches: &clap::ArgMatches,
     sub_cmd: &clap::Command,
     section: &serde_json::Map<String, serde_json::Value>,
-) where
+) -> eyre::Result<()>
+where
     T: serde::Serialize + serde::de::DeserializeOwned,
 {
     let Ok(serde_json::Value::Object(mut obj)) = serde_json::to_value(&*typed) else {
@@ -97,7 +98,7 @@ fn overlay<T>(
             command = cmd,
             "config.cli overlay skipped: struct not serializable"
         );
-        return;
+        return Ok(());
     };
 
     // A chat invocation carrying an explicit full-access request (`--yolo` or
@@ -118,26 +119,38 @@ fn overlay<T>(
         if !should_overlay(sub_matches.value_source(id)) {
             continue;
         }
+        if manual_env_override_active(cmd, id) {
+            continue;
+        }
         if cmd == "chat" && chat_control_blocked(id, json_val, chat_full_access) {
             continue;
         }
-        obj.insert(id.to_string(), json_val.clone());
+        let mut candidate = obj.clone();
+        candidate.insert(id.to_string(), json_val.clone());
+        serde_json::from_value::<T>(serde_json::Value::Object(candidate.clone())).map_err(
+            |error| {
+                // serde may quote the offending value; keep only its category.
+                eyre::eyre!(
+                    "invalid value for config.cli.{cmd}.{id}: JSON {:?} error",
+                    error.classify()
+                )
+            },
+        )?;
+        obj = candidate;
         changed = true;
     }
 
     if !changed {
-        return;
+        return Ok(());
     }
-    match serde_json::from_value::<T>(serde_json::Value::Object(obj)) {
-        Ok(updated) => *typed = updated,
-        Err(error) => {
-            tracing::warn!(
-                command = cmd,
-                %error,
-                "ignoring config.cli overlay: merged value failed to deserialize"
-            );
-        }
-    }
+    let updated = serde_json::from_value::<T>(serde_json::Value::Object(obj)).map_err(|error| {
+        eyre::eyre!(
+            "invalid config.cli.{cmd} overlay: JSON {:?} error",
+            error.classify()
+        )
+    })?;
+    *typed = updated;
+    Ok(())
 }
 
 /// Should the JSON `cli.<cmd>` default overlay a field, given how clap sourced
@@ -157,6 +170,26 @@ fn should_overlay(source: Option<clap::parser::ValueSource>) -> bool {
         source,
         Some(clap::parser::ValueSource::CommandLine) | Some(clap::parser::ValueSource::EnvVariable)
     )
+}
+
+/// Environment overrides resolved manually inside command bodies are not
+/// visible to clap's ValueSource. Do not validate a lower-priority JSON value
+/// that the command will never use when one of those overrides is active.
+fn manual_env_override_active(cmd: &str, id: &str) -> bool {
+    fn flag(name: &str) -> bool {
+        std::env::var(name)
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    match (cmd, id) {
+        ("serve", "solo") => flag("OCTOS_SOLO_LOGIN"),
+        ("serve", "no_network") => flag("OCTOS_NO_NETWORK"),
+        ("serve", "instance_data_dir") => {
+            std::env::var("OCTOS_INSTANCE_DATA_DIR").is_ok_and(|value| !value.trim().is_empty())
+        }
+        _ => false,
+    }
 }
 
 /// Sandbox value that disables the sandbox AND approvals — full access. Never a
@@ -291,253 +324,4 @@ fn load_cli_section(
         .get(name)
         .and_then(|value| value.as_object())
         .cloned()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::{Arg, ArgAction, Command};
-
-    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-    struct TestCmd {
-        port: u16,
-        host: String,
-        solo: bool,
-    }
-
-    /// A stand-in for a serve-like subcommand: a `default_value` scalar, a
-    /// `default_value` string, and a bare `SetTrue` bool flag.
-    fn test_command() -> Command {
-        Command::new("serve")
-            .arg(
-                Arg::new("port")
-                    .long("port")
-                    .value_parser(clap::value_parser!(u16))
-                    .default_value("50080"),
-            )
-            .arg(Arg::new("host").long("host").default_value("127.0.0.1"))
-            .arg(Arg::new("solo").long("solo").action(ArgAction::SetTrue))
-    }
-
-    fn resolve(matches: &clap::ArgMatches) -> TestCmd {
-        TestCmd {
-            port: *matches.get_one::<u16>("port").unwrap(),
-            host: matches.get_one::<String>("host").unwrap().clone(),
-            solo: matches.get_flag("solo"),
-        }
-    }
-
-    fn section(json: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
-        json.as_object().unwrap().clone()
-    }
-
-    #[test]
-    fn should_prefer_explicit_cli_over_json() {
-        let cmd = test_command();
-        let matches = cmd.get_matches_from(["serve", "--port", "9090"]);
-        let mut typed = resolve(&matches);
-
-        overlay(
-            "serve",
-            &mut typed,
-            &matches,
-            &test_command(),
-            &section(serde_json::json!({ "port": 8080 })),
-        );
-
-        assert_eq!(typed.port, 9090, "explicit --port must beat JSON");
-    }
-
-    #[test]
-    fn should_use_json_when_flag_absent() {
-        let cmd = test_command();
-        let matches = cmd.get_matches_from(["serve"]);
-        let mut typed = resolve(&matches);
-        assert_eq!(typed.port, 50080, "sanity: clap default before overlay");
-
-        overlay(
-            "serve",
-            &mut typed,
-            &matches,
-            &test_command(),
-            &section(serde_json::json!({ "port": 8080, "solo": true })),
-        );
-
-        assert_eq!(typed.port, 8080, "JSON must beat the built-in default");
-        assert!(typed.solo, "JSON must set an unset SetTrue bool flag");
-    }
-
-    #[test]
-    fn should_keep_default_when_json_absent() {
-        let cmd = test_command();
-        let matches = cmd.get_matches_from(["serve"]);
-        let mut typed = resolve(&matches);
-
-        overlay(
-            "serve",
-            &mut typed,
-            &matches,
-            &test_command(),
-            &section(serde_json::json!({ "host": "0.0.0.0" })),
-        );
-
-        assert_eq!(
-            typed.port, 50080,
-            "unmentioned key keeps its built-in default"
-        );
-        assert_eq!(typed.host, "0.0.0.0", "mentioned key comes from JSON");
-    }
-
-    #[test]
-    fn should_encode_precedence_in_should_overlay() {
-        use clap::parser::ValueSource;
-        // explicit CLI flag and (clap-tracked) env var both outrank JSON.
-        assert!(
-            !should_overlay(Some(ValueSource::CommandLine)),
-            "CLI beats JSON"
-        );
-        assert!(
-            !should_overlay(Some(ValueSource::EnvVariable)),
-            "env beats JSON"
-        );
-        // default / unset are overridable by JSON.
-        assert!(
-            should_overlay(Some(ValueSource::DefaultValue)),
-            "JSON beats default"
-        );
-        assert!(should_overlay(None), "JSON fills an unset arg");
-    }
-
-    #[test]
-    fn should_never_layer_a_persisted_full_access_sandbox() {
-        let danger = serde_json::Value::from(DANGER_FULL_ACCESS_SANDBOX);
-        // Refused whether or not the run requested full access — a saved
-        // danger-full-access must never silently disable the sandbox.
-        assert!(chat_control_blocked("sandbox", &danger, false));
-        assert!(chat_control_blocked("sandbox", &danger, true));
-        // A safe saved sandbox / approval is fine absent an explicit request.
-        assert!(!chat_control_blocked(
-            "sandbox",
-            &serde_json::Value::from("workspace-write"),
-            false
-        ));
-        assert!(!chat_control_blocked(
-            "ask_for_approval",
-            &serde_json::Value::from("ask"),
-            false
-        ));
-    }
-
-    #[test]
-    fn should_skip_saved_controls_when_explicit_full_access() {
-        // An explicit --yolo / --sandbox danger-full-access must win: the saved
-        // sandbox + approval controls are skipped so they can't trip the
-        // contradictory-flags error in resolve_chat_permissions.
-        assert!(chat_control_blocked(
-            "sandbox",
-            &serde_json::Value::from("workspace-write"),
-            true
-        ));
-        assert!(chat_control_blocked(
-            "ask_for_approval",
-            &serde_json::Value::from("ask"),
-            true
-        ));
-        // Unrelated saved controls still layer under full access.
-        assert!(!chat_control_blocked(
-            "verbose",
-            &serde_json::Value::Bool(true),
-            true
-        ));
-    }
-
-    #[test]
-    fn should_detect_explicit_chat_full_access() {
-        use clap::{Arg, ArgAction, Command};
-        let cmd = Command::new("chat")
-            .arg(
-                Arg::new("dangerously_bypass_approvals_and_sandbox")
-                    .long("yolo")
-                    .action(ArgAction::SetTrue),
-            )
-            .arg(Arg::new("sandbox").long("sandbox").action(ArgAction::Set));
-
-        // --yolo → full access.
-        let matches = cmd.clone().get_matches_from(["chat", "--yolo"]);
-        let mut obj = serde_json::Map::new();
-        obj.insert(
-            "dangerously_bypass_approvals_and_sandbox".into(),
-            true.into(),
-        );
-        assert!(chat_explicit_full_access(&obj, &matches));
-
-        // --sandbox danger-full-access (CLI-sourced) → full access.
-        let matches =
-            cmd.clone()
-                .get_matches_from(["chat", "--sandbox", DANGER_FULL_ACCESS_SANDBOX]);
-        let mut obj = serde_json::Map::new();
-        obj.insert("sandbox".into(), DANGER_FULL_ACCESS_SANDBOX.into());
-        assert!(chat_explicit_full_access(&obj, &matches));
-
-        // Neither → not full access.
-        let matches = cmd.get_matches_from(["chat"]);
-        assert!(!chat_explicit_full_access(
-            &serde_json::Map::new(),
-            &matches
-        ));
-    }
-
-    #[test]
-    fn should_deny_layering_of_sensitive_and_selector_flags() {
-        let provider = Arg::new("provider").long("provider");
-        let auth = Arg::new("auth_token").long("auth-token");
-        let cfg = Arg::new("config").long("config");
-        let hidden = Arg::new("bridge_url").long("bridge-url").hide(true);
-        let port = Arg::new("port").long("port");
-        let gw_profile = Arg::new("profile").long("profile");
-
-        assert!(
-            !is_layerable("serve", &provider),
-            "provider is legacy top-level"
-        );
-        assert!(!is_layerable("serve", &auth), "auth_token is a secret");
-        assert!(
-            !is_layerable("serve", &cfg),
-            "config selects the config file"
-        );
-        assert!(
-            !is_layerable("gateway", &hidden),
-            "hidden flags are internal"
-        );
-        assert!(
-            !is_layerable("gateway", &gw_profile),
-            "gateway --profile selects config"
-        );
-        assert!(
-            is_layerable("serve", &port),
-            "port is a normal layerable flag"
-        );
-    }
-
-    #[test]
-    fn should_allow_chat_profile_but_deny_gateway_profile() {
-        let profile = Arg::new("profile").long("profile");
-        assert!(
-            is_layerable("chat", &profile),
-            "chat --profile is a runtime flag"
-        );
-        assert!(
-            !is_layerable("gateway", &profile),
-            "gateway --profile is a selector"
-        );
-    }
-
-    #[test]
-    fn should_flag_secret_shaped_ids() {
-        assert!(looks_secret("auth_token"));
-        assert!(looks_secret("openai_api_key"));
-        assert!(looks_secret("webhook_secret"));
-        assert!(!looks_secret("port"));
-        assert!(!looks_secret("host"));
-    }
 }

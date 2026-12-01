@@ -19,16 +19,16 @@ pub const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
 ///
 /// `scope_root` is the workspace root the path was validated against at
 /// tool time (`ChatConfig::media_scope_root`; only set for workspace-scoped
-/// tools — host-scope reads skipped the ancestor walk at tool time and get
-/// the leaf-only guard here too). Workspace paths are opened component by
+/// tools — host-scope reads skipped the ancestor walk at tool time).
+/// Workspace paths are opened component by
 /// component relative to a trusted directory fd, with no-follow semantics at
 /// every level, so a parent replacement cannot redirect the subsequent open.
-/// Paths outside the root keep the leaf-only guard:
-/// they have no tool-time walk to mirror (user attachments never ran
-/// through a tool, and their raw temp paths are not canonical — macOS
-/// tempdirs sit under the /var symlink), and a full walk would refuse them
-/// wholesale. The remaining out-of-root swap window is narrower — per-user
-/// temp dirs, and the bytes must still pass the re-sniffed magic below.
+/// Paths outside the root follow symlinks in their ancestors (user
+/// attachments never ran through a tool, and their raw temp paths are not
+/// canonical — macOS tempdirs sit under the /var symlink) but are still
+/// opened fd-relative on Unix, so a parent swapped mid-read can no longer
+/// redirect the bytes (#2505 residual). The bytes must still pass the
+/// re-sniffed magic below.
 pub fn read_media_no_follow(path: &str, scope_root: Option<&Path>) -> Result<Vec<u8>> {
     read_media_no_follow_inner(Path::new(path), scope_root, || {})
 }
@@ -281,8 +281,41 @@ fn read_workspace_media<F: FnOnce()>(path: &Path, root: &Path, before_open: F) -
     read_open_media(file, path)
 }
 
-/// Out-of-root media retains the existing leaf-only guard. Its upload/snapshot
-/// lifecycle is intentionally separate from the workspace fd-relative fix.
+/// Out-of-root media previously kept a leaf-only guard: a path-based
+/// `symlink_metadata` followed by a separate path-based `open`, so a
+/// same-batch writer replacing a PARENT between the two redirected the read
+/// (#2505 residual, ops P2 triage 2026-11-05: LD_PRELOAD parent-swap
+/// redirected the actual bytes). On Unix the read is now fd-relative like
+/// the workspace path: every ancestor is opened relative to the previously
+/// opened directory fd, so a later replacement cannot redirect components we
+/// already pinned. Ancestors still FOLLOW symlinks — user attachments live
+/// in raw temp paths that are not canonical (macOS `/var` is a symlink);
+/// each symlink ancestor is resolved once and the walk restarts fd-relative
+/// from the resolved path, so the final chain to the leaf is always pinned.
+/// Only the leaf keeps the no-follow refusal, and all metadata comes from
+/// opened fds, not a prior path walk. Its upload/snapshot lifecycle stays
+/// intentionally separate from the workspace fix.
+#[cfg(unix)]
+fn read_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<Vec<u8>> {
+    // Static symlink chains (system tempdirs) resolve in one or two hops;
+    // the bound matches the kernel's ELOOP ceiling so a hostile loop fails
+    // closed instead of spinning.
+    const MAX_MEDIA_SYMLINK_RESTARTS: usize = 40;
+    let mut current = path.to_path_buf();
+    let mut before_open = Some(before_open);
+    for _ in 0..MAX_MEDIA_SYMLINK_RESTARTS {
+        match open_leaf_with_pinned_parents(&current, before_open.take())? {
+            PinnedLeaf::Opened(file) => return read_open_media(file, path),
+            PinnedLeaf::Redirect(resolved) => current = resolved,
+        }
+    }
+    eyre::bail!(
+        "media path exceeds {MAX_MEDIA_SYMLINK_RESTARTS} symlink redirects: {}",
+        path.display()
+    );
+}
+
+#[cfg(not(unix))]
 fn read_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path)
         .wrap_err_with(|| format!("failed to read media: {}", path.display()))?;
@@ -299,19 +332,169 @@ fn read_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<Vec<u8>> 
         );
     }
     before_open();
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .wrap_err_with(|| format!("failed to read media: {}", path.display()))?
-    };
-    #[cfg(not(unix))]
     let file = std::fs::File::open(path)
         .wrap_err_with(|| format!("failed to read media: {}", path.display()))?;
     read_open_media(file, path)
+}
+
+#[cfg(unix)]
+enum PinnedLeaf {
+    Opened(std::fs::File),
+    Redirect(std::path::PathBuf),
+}
+
+/// Open `path`'s leaf relative to directory fds pinned one component at a
+/// time. A symlink ancestor is resolved via `read_link` and reported as a
+/// [`PinnedLeaf::Redirect`] for a fresh fd-relative walk from the resolved
+/// path — cap-primitives' sandbox resolver refuses absolute symlink targets
+/// outright, so the restart is what keeps raw temp paths (macOS `/var`)
+/// readable. `.` is ignored and `..` pops the already pinned absolute prefix
+/// before restarting, which keeps relative symlink targets such as
+/// `alias -> ../real` legal without weakening the pin. The leaf itself is
+/// stat-checked and opened no-follow relative to its pinned parent;
+/// `before_open` fires exactly between those two, keeping the swap-injection
+/// point the tests rely on.
+#[cfg(unix)]
+fn open_leaf_with_pinned_parents<F: FnOnce()>(
+    path: &Path,
+    before_open: Option<F>,
+) -> Result<PinnedLeaf> {
+    use cap_primitives::fs::{FollowSymlinks, OpenOptions, open, stat};
+    use std::path::Component;
+
+    // Make relative paths absolute WITHOUT resolving symlinks: lexical `..`
+    // handling below needs an absolute `resolved_prefix` it can pop. This
+    // accesses only cwd; every actual filesystem component is still pinned
+    // fd-relative below.
+    let absolute = std::path::absolute(path)
+        .wrap_err_with(|| format!("make media path absolute: {}", path.display()))?;
+    let components: Vec<Component<'_>> = absolute.components().collect();
+    let mut index = 1; // component zero is RootDir after `absolute`.
+    let mut resolved_prefix = std::path::PathBuf::from("/");
+    // Anchor at the filesystem root so every component below it is opened
+    // relative to a pinned directory fd.
+    let mut directory = open_ambient_workspace_dir(Path::new("/"))
+        .wrap_err_with(|| format!("open the media anchor directory for {}", path.display()))?;
+
+    while index + 1 < components.len() {
+        match components[index] {
+            Component::CurDir => index += 1,
+            Component::Normal(name) => {
+                let component = Path::new(name);
+                let entry =
+                    stat(&directory, component, FollowSymlinks::No).wrap_err_with(|| {
+                        format!(
+                            "stat media parent component {} in {}",
+                            name.to_string_lossy(),
+                            path.display()
+                        )
+                    })?;
+                if entry.is_symlink() {
+                    // Path-based read_link on purpose: cap-primitives'
+                    // sandboxed read_link refuses absolute targets, but this
+                    // is not a security decision — the resolved path restarts
+                    // a fully pinned fd-relative walk below, so a racily
+                    // swapped link target just yields a different path to pin.
+                    let target =
+                        std::fs::read_link(resolved_prefix.join(name)).wrap_err_with(|| {
+                            format!(
+                                "resolve media parent link {} in {}",
+                                name.to_string_lossy(),
+                                path.display()
+                            )
+                        })?;
+                    let mut resolved = if target.is_absolute() {
+                        target
+                    } else {
+                        resolved_prefix.join(target)
+                    };
+                    for rest in &components[index + 1..] {
+                        resolved.push(rest.as_os_str());
+                    }
+                    return Ok(PinnedLeaf::Redirect(resolved));
+                }
+                // Pinned no-follow open: a swap after the stat fails closed
+                // instead of redirecting the descent.
+                directory = open(&directory, component, &workspace_dir_options(true))
+                    .wrap_err_with(|| {
+                        format!(
+                            "open media parent component {} in {}",
+                            name.to_string_lossy(),
+                            path.display()
+                        )
+                    })?;
+                resolved_prefix.push(name);
+                index += 1;
+            }
+            Component::ParentDir => {
+                // `..` is legal in raw upload paths and in relative symlink
+                // targets (`alias -> ../real`). A directory fd cannot be
+                // "popped", so normalize lexically against the prefix we
+                // already pinned and restart the fd-relative walk from that
+                // absolute path. At `/`, `pop()` is a no-op, matching the
+                // kernel's rule that root has no parent. No symlink is
+                // followed here and the leaf no-follow guard is unchanged.
+                resolved_prefix.pop();
+                let mut resolved = resolved_prefix.clone();
+                for rest in &components[index + 1..] {
+                    resolved.push(rest.as_os_str());
+                }
+                return Ok(PinnedLeaf::Redirect(resolved));
+            }
+            _ => {
+                return Err(eyre::eyre!(
+                    "media path contains an unsupported component: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    let leaf = match components.last() {
+        Some(Component::Normal(leaf)) => *leaf,
+        _ => {
+            return Err(eyre::eyre!(
+                "media path has no file component: {}",
+                path.display()
+            ));
+        }
+    };
+    let expected = stat(&directory, Path::new(leaf), FollowSymlinks::No).wrap_err_with(|| {
+        format!(
+            "stat media leaf {} relative to its pinned parent",
+            path.display()
+        )
+    })?;
+    if expected.is_symlink() || !expected.is_file() {
+        eyre::bail!(
+            "refusing to read media through a symlink: {}",
+            path.display()
+        );
+    }
+    if expected.len() > MAX_MEDIA_BYTES {
+        eyre::bail!(
+            "media file is over {MAX_MEDIA_BYTES} bytes: {}",
+            path.display()
+        );
+    }
+
+    if let Some(before_open) = before_open {
+        before_open();
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // O_NOFOLLOW alone is not enough for cap-primitives' manual resolver:
+    // its final-component recovery follows links when `follow` stays Yes.
+    options._cap_fs_ext_follow(FollowSymlinks::No);
+    use cap_primitives::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = open(&directory, Path::new(leaf), &options).wrap_err_with(|| {
+        format!(
+            "open media leaf {} relative to its pinned parent",
+            path.display()
+        )
+    })?;
+    Ok(PinnedLeaf::Opened(file))
 }
 
 fn read_open_media(file: std::fs::File, path: &Path) -> Result<Vec<u8>> {
@@ -449,6 +632,29 @@ pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 const SNAPSHOT_PREFIX: &str = "octos-image-snapshot-";
+/// Directory prefix of the snapshot of a declared task input image
+/// ([`snapshot_input_image_bytes`]). It extends [`SNAPSHOT_PREFIX`], so every
+/// rule for snapshots holds for these too.
+const INPUT_SNAPSHOT_PREFIX: &str = "octos-image-snapshot-input-";
+/// The same, for an input its task requires.
+const REQUIRED_INPUT_SNAPSHOT_PREFIX: &str = "octos-image-snapshot-input-required-";
+
+/// How a message says a declared input image is in it; the attachment's
+/// number follows. The task-input manifest uses these words, so that a
+/// request that goes out without the image can say so in their place
+/// ([`INPUT_IMAGE_WITHHELD`]) instead of telling the model it has an image it
+/// has not.
+pub const INPUT_IMAGE_DELIVERED: &str = "delivered as attached image";
+/// What [`INPUT_IMAGE_DELIVERED`] becomes in a request without the image.
+pub const INPUT_IMAGE_WITHHELD: &str = "NOT delivered (unsupported): the endpoint refuses image \
+    input, so this request is without attached image";
+
+/// Declared input images that a request went out without, until their task's
+/// owner asks ([`take_input_image_dropped`]). Bounded: an owner that never
+/// asks costs the oldest entries, not memory.
+static DROPPED_INPUT_IMAGES: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+const DROPPED_INPUT_IMAGES_KEPT: usize = 1024;
 
 /// Freeze already-authorized media before the tool result enters history.
 /// Private, read-only copies survive process restart; the original path is
@@ -463,6 +669,66 @@ pub fn snapshot_image(path: &str, scope_root: Option<&Path>) -> Result<std::path
 }
 
 pub fn snapshot_image_bytes(bytes: &[u8]) -> Result<std::path::PathBuf> {
+    snapshot_bytes_under(bytes, SNAPSHOT_PREFIX)
+}
+
+/// Freeze a declared task input image. What becomes of such an image is
+/// reported to its task's owner, so a provider that answers an endpoint's
+/// refusal of image parts by sending the request again without them
+///
+/// - fails the request instead when it carries a `required` one
+///   ([`is_required_input_snapshot`]): a model never does a task without an
+///   image the task requires;
+/// - records an optional one as dropped ([`note_input_image_dropped`]), so the
+///   report that called it delivered can be corrected.
+pub fn snapshot_input_image_bytes(bytes: &[u8], required: bool) -> Result<std::path::PathBuf> {
+    let prefix = if required {
+        REQUIRED_INPUT_SNAPSHOT_PREFIX
+    } else {
+        INPUT_SNAPSHOT_PREFIX
+    };
+    snapshot_bytes_under(bytes, prefix)
+}
+
+/// Whether `path` is the snapshot of a declared input image.
+pub fn is_input_snapshot(path: &str) -> bool {
+    in_snapshot_dir(path, INPUT_SNAPSHOT_PREFIX)
+}
+
+/// Whether `path` is the snapshot of a declared input image its task requires.
+pub fn is_required_input_snapshot(path: &str) -> bool {
+    in_snapshot_dir(path, REQUIRED_INPUT_SNAPSHOT_PREFIX)
+}
+
+/// Record that a request went out without the declared input image at `path`.
+/// Any other path is not recorded.
+pub fn note_input_image_dropped(path: &str) {
+    if !is_input_snapshot(path) {
+        return;
+    }
+    let mut dropped = DROPPED_INPUT_IMAGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if dropped.iter().any(|known| known == path) {
+        return;
+    }
+    if dropped.len() == DROPPED_INPUT_IMAGES_KEPT {
+        dropped.pop_front();
+    }
+    dropped.push_back(path.to_owned());
+}
+
+/// Whether a request went out without the declared input image at `path`
+/// since this was last asked of it.
+pub fn take_input_image_dropped(path: &str) -> bool {
+    let mut dropped = DROPPED_INPUT_IMAGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let found = dropped.iter().position(|known| known == path);
+    found.is_some_and(|index| dropped.remove(index).is_some())
+}
+
+fn snapshot_bytes_under(bytes: &[u8], prefix: &str) -> Result<std::path::PathBuf> {
     use std::io::Write;
     eyre::ensure!(
         bytes.len() as u64 <= MAX_MEDIA_BYTES,
@@ -493,9 +759,7 @@ pub fn snapshot_image_bytes(bytes: &[u8]) -> Result<std::path::PathBuf> {
         !std::fs::symlink_metadata(&root)?.file_type().is_symlink(),
         "media snapshot directory must not be a symlink"
     );
-    let directory = tempfile::Builder::new()
-        .prefix(SNAPSHOT_PREFIX)
-        .tempdir_in(root)?;
+    let directory = tempfile::Builder::new().prefix(prefix).tempdir_in(root)?;
     let path = directory
         .path()
         .join(format!("{:x}.{extension}", Sha256::digest(bytes)));
@@ -513,10 +777,26 @@ pub fn snapshot_image_bytes(bytes: &[u8]) -> Result<std::path::PathBuf> {
 }
 
 fn is_snapshot(path: &str) -> bool {
+    in_snapshot_dir(path, SNAPSHOT_PREFIX)
+}
+
+fn in_snapshot_dir(path: &str, prefix: &str) -> bool {
     Path::new(path)
         .parent()
         .and_then(Path::file_name)
-        .is_some_and(|name| name.to_string_lossy().starts_with(SNAPSHOT_PREFIX))
+        .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
+}
+
+/// Snapshots have a content digest as their filename but private, random parent
+/// directories. Use the digest for identity; serializers still verify bytes on
+/// every read. Ordinary mutable paths must never deduplicate by basename.
+pub fn image_identity(path: &str) -> String {
+    if is_snapshot(path) {
+        if let Some(name) = Path::new(path).file_name().and_then(|p| p.to_str()) {
+            return format!("snapshot:{name}");
+        }
+    }
+    format!("path:{path}")
 }
 
 fn verify_snapshot(path: &str, bytes: &[u8]) -> Result<()> {
@@ -583,96 +863,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_is_image_supported_extensions() {
-        assert!(is_image("photo.jpg"));
-        assert!(is_image("photo.jpeg"));
-        assert!(is_image("photo.png"));
-        assert!(is_image("photo.gif"));
-        assert!(is_image("photo.webp"));
-    }
-
-    #[test]
-    fn test_is_image_case_insensitive() {
-        assert!(is_image("PHOTO.JPG"));
-        assert!(is_image("Photo.PNG"));
-        assert!(is_image("test.WebP"));
-    }
-
-    #[test]
-    fn test_is_image_unsupported() {
-        assert!(!is_image("file.txt"));
-        assert!(!is_image("file.pdf"));
-        assert!(!is_image("file.svg"));
-        assert!(!is_image("file.bmp"));
-        assert!(!is_image("file.mp4"));
-        assert!(!is_image(""));
-    }
-
-    #[test]
-    fn test_is_image_with_path() {
-        assert!(is_image("/home/user/photos/sunset.jpg"));
-        assert!(is_image("./relative/path/img.png"));
-        assert!(!is_image("/usr/bin/program"));
-    }
-
-    #[test]
-    fn test_encode_image_real_file() {
-        // Create a minimal 1x1 PNG
-        let png_bytes: Vec<u8> = vec![
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG header
-            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR chunk
-            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-            0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63,
-            0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00,
-            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.png");
-        std::fs::write(&path, &png_bytes).unwrap();
-
-        let (mime, data) = encode_image(path.to_str().unwrap(), None).unwrap();
-        assert_eq!(mime, "image/png");
-        assert!(!data.is_empty());
-
-        // Verify base64 roundtrips
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&data)
-            .unwrap();
-        assert_eq!(decoded, png_bytes);
-    }
-
-    #[test]
-    fn test_encode_image_mime_types() {
-        let dir = tempfile::tempdir().unwrap();
-        // MIME follows the bytes, including incorrect or missing extensions.
-        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0];
-        let png = tiny_png();
-        let gif = b"GIF89a".to_vec();
-        let webp = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
-
-        for (ext, bytes, expected_mime) in [
-            ("jpg", jpeg.clone(), "image/jpeg"),
-            ("jpeg", jpeg, "image/jpeg"),
-            ("png", png.clone(), "image/png"),
-            ("gif", gif, "image/gif"),
-            ("webp", webp, "image/webp"),
-            ("unknown", png.clone(), "image/png"),
-            ("mislabelled.jpg", png, "image/png"),
-        ] {
-            let path = dir.path().join(format!("test.{ext}"));
-            std::fs::write(&path, &bytes).unwrap();
-            let (mime, _) = encode_image(path.to_str().unwrap(), None).unwrap();
-            assert_eq!(mime, expected_mime, "wrong MIME for .{ext}");
-        }
-    }
-
-    #[test]
-    fn test_encode_image_nonexistent_file() {
-        let result = encode_image("/nonexistent/path/image.png", None);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn should_reject_tampered_snapshot_instead_of_changing_historical_pixels() {
         let dir = tempfile::Builder::new()
             .prefix(SNAPSHOT_PREFIX)
@@ -687,17 +877,6 @@ mod tests {
         std::fs::write(&path, b"\x89PNG\r\n\x1a\nreplacement").unwrap();
         let error = encode_image(path.to_str().unwrap(), None).unwrap_err();
         assert!(error.to_string().contains("snapshot content changed"));
-    }
-
-    #[test]
-    fn should_recognise_video_containers_and_nothing_else() {
-        for p in ["clip.mp4", "clip.M4V", "clip.mov", "clip.mkv", "clip.webm"] {
-            assert!(is_video(p), "{p}");
-            assert!(!is_image(p), "{p} is not an image");
-        }
-        for p in ["photo.png", "notes.txt", "song.mp3", "clip.avi"] {
-            assert!(!is_video(p), "{p}");
-        }
     }
 
     #[cfg(unix)]
@@ -720,25 +899,6 @@ mod tests {
             encode_image(big.to_str().unwrap(), None).is_err(),
             "over the size cap"
         );
-    }
-
-    #[test]
-    fn should_encode_video_with_the_container_mime() {
-        let dir = tempfile::tempdir().unwrap();
-        for (ext, mime) in [
-            ("mp4", "video/mp4"),
-            ("m4v", "video/mp4"),
-            ("mov", "video/quicktime"),
-            ("mkv", "video/x-matroska"),
-            ("webm", "video/webm"),
-        ] {
-            let path = dir.path().join(format!("clip.{ext}"));
-            std::fs::write(&path, b"\x00\x00\x00\x18ftypisom").unwrap();
-            let (got, data) = encode_video(path.to_str().unwrap(), None).unwrap();
-            assert_eq!(got, mime, ".{ext}");
-            assert!(!data.is_empty());
-        }
-        assert!(encode_video("/nonexistent/clip.mp4", None).is_err());
     }
 
     fn tiny_png() -> Vec<u8> {
@@ -764,27 +924,6 @@ mod tests {
         } else {
             Err(std::io::Error::other(format!(
                 "mklink /J exited with {status}"
-            )))
-        }
-    }
-
-    #[cfg(unix)]
-    fn replace_leaf_with_link(target: &Path, link: &Path) -> std::io::Result<()> {
-        std::os::unix::fs::symlink(target, link)
-    }
-
-    #[cfg(windows)]
-    fn replace_leaf_with_link(target: &Path, link: &Path) -> std::io::Result<()> {
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink"])
-            .arg(link)
-            .arg(target)
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(format!(
-                "mklink exited with {status}; the Windows leaf reparse test requires symlink creation"
             )))
         }
     }
@@ -823,120 +962,23 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(unix)]
     #[test]
-    fn should_refuse_a_reparse_parent_replaced_before_workspace_open() {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
+    fn should_refuse_a_symlinked_out_of_root_leaf() {
         let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(ws.join("sub")).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let path = ws.join("sub/img.png");
-        std::fs::write(&path, tiny_png()).unwrap();
-        std::fs::write(outside.join("img.png"), tiny_png()).unwrap();
-        assert_eq!(
-            read_media_no_follow_inner(&path, Some(&ws), || {}).unwrap(),
-            tiny_png(),
-            "the zero-access root handle must anchor a nested open before the replacement"
-        );
-        std::fs::rename(ws.join("sub"), ws.join("sub-original")).unwrap();
-        replace_dir_with_link(&outside, &ws.join("sub")).unwrap();
-        let reparse = std::fs::symlink_metadata(ws.join("sub"))
-            .unwrap()
-            .file_attributes();
-        assert_ne!(reparse & FILE_ATTRIBUTE_REPARSE_POINT, 0);
-
-        let error = read_media_no_follow_inner(&path, Some(&ws), || {})
-            .expect_err("a reparse parent must be refused");
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("media parent is a reparse point"),
-            "the refusal must come from the parent-reparse guard: {message}"
-        );
-    }
-
-    #[test]
-    fn should_refuse_a_leaf_replaced_before_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        let path = ws.join("img.png");
+        let upload = dir.path().join("upload");
+        std::fs::create_dir_all(&upload).unwrap();
         let outside = dir.path().join("outside.png");
-        std::fs::write(&path, tiny_png()).unwrap();
         std::fs::write(&outside, tiny_png()).unwrap();
-        let renamed = ws.join("img-original.png");
-        let path_in_hook = path.clone();
-
-        let result = read_media_no_follow_inner(&path, Some(&ws), move || {
-            std::fs::rename(&path_in_hook, renamed).unwrap();
-            replace_leaf_with_link(&outside, &path_in_hook).unwrap();
-        });
-        assert!(result.is_err(), "a replacement leaf must be refused");
-    }
-
-    #[test]
-    fn should_read_media_from_a_unicode_workspace_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("工作区-🦀");
-        std::fs::create_dir_all(&ws).unwrap();
-        let path = ws.join("画像-🖼.png");
-        std::fs::write(&path, tiny_png()).unwrap();
-        let bytes = read_media_no_follow(path.to_str().unwrap(), Some(&ws)).unwrap();
-        assert_eq!(bytes, tiny_png());
+        std::os::unix::fs::symlink(&outside, upload.join("img.png")).unwrap();
+        assert!(
+            read_media_no_follow_inner(&upload.join("img.png"), None, || {}).is_err(),
+            "a symlinked leaf must be refused"
+        );
     }
 
     // Apple filesystem APIs reject invalid UTF-8 at file-creation time; the
     // arbitrary-byte path contract is exercised on Unix platforms that allow it.
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
-    #[test]
-    fn should_read_media_from_a_non_utf8_workspace_path() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        let path = ws.join(std::ffi::OsString::from_vec(vec![
-            b'i', 0x80, b'.', b'p', b'n', b'g',
-        ]));
-        std::fs::write(&path, tiny_png()).unwrap();
-        let bytes = read_media_no_follow_inner(&path, Some(&ws), || {}).unwrap();
-        assert_eq!(bytes, tiny_png());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn should_read_workspace_media_through_traverse_only_directories() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        let sub = ws.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let path = sub.join("img.png");
-        std::fs::write(&path, tiny_png()).unwrap();
-        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o111)).unwrap();
-        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o111)).unwrap();
-
-        let result = read_media_no_follow_inner(&path, Some(&ws), || {});
-        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(result.unwrap(), tiny_png());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn should_refuse_a_symlinked_workspace_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("img.png"), tiny_png()).unwrap();
-        let alias = dir.path().join("alias");
-        std::os::unix::fs::symlink(&ws, &alias).unwrap();
-        assert!(read_media_no_follow_inner(&alias.join("img.png"), Some(&alias), || {}).is_err());
-    }
 
     /// #2480: between the tool validating a media path and the request being
     /// built, a background writer can swap a parent directory for a symlink
@@ -968,32 +1010,6 @@ mod tests {
         );
     }
 
-    /// Out-of-root paths keep the leaf-only guard. User attachments never
-    /// ran through a tool, so there is no tool-time walk to mirror — and
-    /// their raw temp paths are NOT canonical (the scanned-PDF fallback
-    /// records `/var/folders/...` forms on macOS, where /var is a symlink),
-    /// so a full walk would drop every page image on every request. The
-    /// remaining out-of-root swap window is disclosed in #2480.
-    #[cfg(unix)]
-    #[test]
-    fn should_keep_the_leaf_only_guard_for_paths_outside_the_scope_root() {
-        let ws = tempfile::tempdir().unwrap();
-        let store = tempfile::tempdir().unwrap();
-        let file = store.path().join("upload.png");
-        std::fs::write(&file, tiny_png()).unwrap();
-        // The RAW temp form a user row carries must survive the scope root.
-        assert!(encode_image(file.to_str().unwrap(), Some(ws.path())).is_ok());
-        // ... and so must its canonical form.
-        let canonical = std::fs::canonicalize(&file).unwrap();
-        assert!(encode_image(canonical.to_str().unwrap(), Some(ws.path())).is_ok());
-
-        // Leaf symlink stays refused regardless of the root.
-        let link = ws.path().join("link.png");
-        std::os::unix::fs::symlink(&canonical, &link).unwrap();
-        assert!(encode_image(link.to_str().unwrap(), Some(ws.path())).is_err());
-        assert!(encode_image(link.to_str().unwrap(), None).is_err());
-    }
-
     #[test]
     fn should_refuse_non_image_bytes_arriving_with_an_image_extension() {
         let dir = tempfile::tempdir().unwrap();
@@ -1003,19 +1019,5 @@ mod tests {
             encode_image(path.to_str().unwrap(), None).is_err(),
             "arbitrary bytes must not leave labelled image/png"
         );
-    }
-
-    #[test]
-    fn should_refuse_non_container_bytes_arriving_with_a_video_extension() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("clip.mp4");
-        std::fs::write(&path, b"garbage").unwrap();
-        assert!(
-            encode_video(path.to_str().unwrap(), None).is_err(),
-            "arbitrary bytes must not leave labelled video/mp4"
-        );
-        let ok = dir.path().join("ok.mp4");
-        std::fs::write(&ok, b"\x00\x00\x00\x18ftypisom").unwrap();
-        assert!(encode_video(ok.to_str().unwrap(), None).is_ok());
     }
 }

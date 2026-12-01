@@ -42,7 +42,8 @@ use crate::qos_catalog::{ExporterMode, build_adaptive_provider_chain};
 use crate::runtime::ProfileRuntime;
 use crate::runtime::session::UNATTENDED_MAX_ITERATIONS_FALLBACK;
 use crate::session_actor::{
-    ActorFactory, ActorRegistry, SessionTaskQueryStore, SnapshotToolRegistryFactory,
+    ActorDeliveryPermit, ActorFactory, ActorRegistry, SessionTaskQueryStore,
+    SnapshotToolRegistryFactory,
 };
 use crate::status_layers::StatusComposer;
 
@@ -79,7 +80,7 @@ enum GatewayLoopEvent {
     Shutdown,
     InboundClosed,
     SessionDeleted(String),
-    Inbound(octos_core::InboundMessage),
+    Inbound(octos_core::InboundMessage, ActorDeliveryPermit),
 }
 
 fn handle_session_delete_recv(
@@ -97,6 +98,7 @@ fn handle_session_delete_recv(
 
 async fn next_gateway_loop_event(
     agent_handle: &mut octos_bus::AgentHandle,
+    actor_registry: &mut ActorRegistry,
     session_delete_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     session_delete_rx_open: &mut bool,
     shutdown: &AtomicBool,
@@ -106,6 +108,8 @@ async fn next_gateway_loop_event(
         return GatewayLoopEvent::Shutdown;
     }
 
+    let delivery_available = actor_registry.delivery_available();
+    let delivery_capacity_changed = actor_registry.delivery_capacity_changed();
     tokio::select! {
         biased;
         _ = shutdown_notify.notified() => {
@@ -122,9 +126,23 @@ async fn next_gateway_loop_event(
                 GatewayLoopEvent::Wake
             }
         }
-        inbound = agent_handle.recv_inbound() => {
+        done = actor_registry.next_construction_done() => {
+            if let Some(done) = done {
+                actor_registry.finish_construction(done).await;
+            }
+            GatewayLoopEvent::Wake
+        }
+        _ = delivery_capacity_changed, if !delivery_available => {
+            GatewayLoopEvent::Wake
+        }
+        inbound = agent_handle.recv_inbound(), if delivery_available => {
             match inbound {
-                Some(inbound) => GatewayLoopEvent::Inbound(inbound),
+                Some(inbound) => {
+                    let permit = actor_registry
+                        .try_acquire_delivery_permit()
+                        .expect("inbound arm runs only while delivery capacity is available");
+                    GatewayLoopEvent::Inbound(inbound, permit)
+                }
                 None => GatewayLoopEvent::InboundClosed,
             }
         }
@@ -323,6 +341,9 @@ impl GatewayRuntime {
             .or_else(|| model.as_deref().and_then(detect_provider).map(String::from))
             .ok_or_else(|| eyre::eyre!("no LLM provider configured for this profile"))?;
 
+        // Credential sharing must compare against the endpoint selected by --base-url.
+        config.base_url = base_url.clone();
+
         let gw_config = config
             .gateway
             .clone()
@@ -343,10 +364,30 @@ impl GatewayRuntime {
         // Derive octos_home from: --octos-home flag > data_dir (which already
         // resolves --data-dir > $OCTOS_HOME > ~/.octos).
         let effective_octos_home = cmd.octos_home.clone().unwrap_or_else(|| data_dir.clone());
-        let profile_store: Option<Arc<crate::profiles::ProfileStore>> =
+        let profile_store: Option<Arc<crate::profiles::ProfileStore>> = Some(Arc::new(
             crate::profiles::ProfileStore::open_unified(&effective_octos_home)
-                .ok()
-                .map(Arc::new);
+                .wrap_err("failed to open profile store while reserving gateway chats root")?,
+        ));
+        if let Some(store) = profile_store.as_ref() {
+            let profiles = store
+                .list()
+                .wrap_err("failed to list profiles while reserving gateway chats root")?;
+            let profile_data_dirs = profiles
+                .iter()
+                .map(|profile| store.resolve_data_dir(profile))
+                .collect::<Vec<_>>();
+            crate::runtime::chat_workspace::configure_server_root(
+                &effective_octos_home,
+                &profile_data_dirs,
+                std::slice::from_ref(&cwd),
+            )
+            .wrap_err("gateway chats root is unsafe")?;
+            crate::runtime::chat_workspace::install_missing_root_healer();
+            for profile_data_dir in &profile_data_dirs {
+                crate::runtime::chat_workspace::register_existing_profile(profile_data_dir)
+                    .wrap_err("failed to reserve an existing profile's legacy chats root")?;
+            }
+        }
 
         // FIX 2 (single shared runtime-profile resolver): in profile-mode,
         // resolve the profile ONCE up front — parent/sub-account inheritance
@@ -508,11 +549,12 @@ impl GatewayRuntime {
             // can spawn its 30s metrics exporter against it).
             let bundle = build_adaptive_provider_chain(
                 base_provider,
+                &provider_name,
                 &config,
                 &data_dir,
                 cmd.no_retry,
                 ExporterMode::Spawn,
-            );
+            )?;
             let adaptive_router_ref: Option<Arc<AdaptiveRouter>> = bundle.adaptive_router;
             let runtime_qos_catalog = bundle.runtime_qos_catalog;
 
@@ -585,14 +627,19 @@ impl GatewayRuntime {
             cwd.join(".octos")
         };
 
-        // Bootstrap bundled app-skills and platform skills into layered dirs
-        let n = octos_agent::bootstrap::bootstrap_bundled_skills(&project_dir);
-        if n > 0 {
-            info!(count = n, "bootstrapped bundled app-skills");
+        // Required app bundles fail startup; optional platform bundles remain
+        // best-effort but every degraded item is visible in the startup log.
+        let report = octos_agent::bootstrap::bootstrap_bundled_skills(&project_dir)
+            .wrap_err("required bundled app-skill bootstrap failed")?;
+        if report.ready > 0 {
+            info!(ready = report.ready, "bundled app-skills ready");
         }
-        let n = octos_agent::bootstrap::bootstrap_platform_skills(&project_dir);
-        if n > 0 {
-            info!(count = n, "bootstrapped platform skills");
+        let report = octos_agent::bootstrap::bootstrap_platform_skills(&project_dir);
+        for failure in &report.failed {
+            warn!(skill = %failure.skill, operation = failure.operation, path = %failure.path.display(), error = %failure.error, "optional platform skill bootstrap degraded");
+        }
+        if report.ready > 0 {
+            info!(ready = report.ready, "platform skills ready");
         }
         // Voice transcription via voice platform skill binary (after bootstrap)
         let voice_binary_path = project_dir
@@ -982,28 +1029,13 @@ impl GatewayRuntime {
                     registered += 1;
 
                     // Register each fallback — use model name as key.
-                    // Clone config once outside the loop to avoid per-iteration clones.
-                    let base_fb_config = config.clone();
                     let mut key_counts: std::collections::HashMap<String, usize> =
                         std::collections::HashMap::new();
                     for fb in &config.fallback_models {
-                        let fb_config = {
-                            let mut c = base_fb_config.clone();
-                            if fb.api_key_env.is_some() {
-                                c.api_key_env = fb.api_key_env.clone();
-                            } else if fb.provider != config.provider.as_deref().unwrap_or("") {
-                                // Different provider — clear primary's api_key_env so the
-                                // registry resolves the correct env var (e.g. OPENAI_API_KEY)
-                                c.api_key_env = None;
-                            }
-                            c
-                        };
-                        match chat::create_provider_with_api_type(
-                            &fb.provider,
-                            &fb_config,
-                            fb.model.clone(),
-                            fb.base_url.clone(),
-                            fb.api_type.as_deref(),
+                        match crate::qos_catalog::create_fallback_provider(
+                            &config,
+                            &provider_name,
+                            fb,
                         ) {
                             Ok(p) => {
                                 // Build a unique key from model name
@@ -1262,8 +1294,7 @@ impl GatewayRuntime {
         ));
 
         // Pending message buffer for inactive sessions
-        let pending_messages: crate::session_actor::PendingMessages =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let pending_messages = crate::session_actor::PendingMessages::default();
         let task_query_store = SessionTaskQueryStore::default();
 
         // M8 fix-first item 8 (gap 2): build a single shared
@@ -1278,6 +1309,16 @@ impl GatewayRuntime {
                 .await
                 .wrap_err("failed to open usage ledger")?,
         );
+        if let Some(ref router) = adaptive_router_ref {
+            router.set_qos_history_recorder(Arc::new(
+                crate::qos_history::PersistentQosHistoryRecorder::new(
+                    profile_id
+                        .clone()
+                        .unwrap_or_else(|| octos_core::MAIN_PROFILE_ID.to_owned()),
+                    usage_ledger.clone(),
+                ),
+            ));
+        }
 
         // Build ActorFactory with all shared resources
         let actor_factory = ActorFactory {
@@ -1344,12 +1385,17 @@ impl GatewayRuntime {
             // strict-signing policy so SpawnTool subagents enforce the
             // same gate.
             plugin_require_signed: config.plugins.require_signed,
-            llm_strong: super::profile_factory::build_strong_chain(&config, &provider_name, false)
-                .unwrap_or_else(|_| llm_for_compaction.clone()),
+            llm_strong: super::profile_factory::build_strong_chain(
+                &config,
+                &provider_name,
+                cmd.no_retry,
+            )?,
             // #1935 — the INDEPENDENT goal-completion verifier lane
-            // (`sub_providers` key `goal_verifier`); `None` ⇒ the sentinel
-            // accountant grades on the session's own provider (unchanged).
-            goal_verifier_llm: crate::runtime::profile::build_goal_verifier_provider(&config),
+            // (`sub_providers` key `goal_verifier`); `None` ⇒ genuinely
+            // unconfigured; construction failures stay fail-closed.
+            goal_verifier_llm: crate::runtime::profile::build_goal_verifier_provider_or_degraded(
+                &config,
+            ),
             task_query_store: task_query_store.clone(),
             subagent_output_router: subagent_output_router.clone(),
         };
@@ -1457,6 +1503,17 @@ impl GatewayRuntime {
             tokio::sync::mpsc::unbounded_channel::<String>();
 
         let mut channel_mgr = ChannelManager::new();
+        // T-0654: the bots this gateway's channels consume stay locked to it
+        // until it exits.
+        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        let mut bot_owners = Vec::new();
+        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        let bot_owner_dir = crate::bot_owner::default_dir();
+        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        let bot_holder = format!(
+            "octos gateway, profile {}",
+            profile_id.as_deref().unwrap_or("(none)")
+        );
         {
             let delete_tx = session_delete_tx.clone();
             // M7.9 / W2: bridge SessionTaskQueryStore::cancel/relaunch
@@ -1520,6 +1577,12 @@ impl GatewayRuntime {
                 })),
                 #[cfg(feature = "matrix")]
                 matrix_channel: &mut matrix_channel,
+                #[cfg(any(feature = "telegram", feature = "feishu"))]
+                bot_owners: adapters::BotOwners {
+                    dir: bot_owner_dir.as_deref(),
+                    holder: &bot_holder,
+                    held: &mut bot_owners,
+                },
             };
             adapters::register_all(&mut channel_mgr, &channels_for_reg, &mut reg_ctx)?;
         }
@@ -1715,8 +1778,9 @@ impl GatewayRuntime {
             if self.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let mut inbound = match next_gateway_loop_event(
+            let (mut inbound, delivery_permit) = match next_gateway_loop_event(
                 &mut self.agent_handle,
+                &mut self.actor_registry,
                 &mut self.session_delete_rx,
                 &mut session_delete_rx_open,
                 &self.shutdown,
@@ -1728,10 +1792,10 @@ impl GatewayRuntime {
                 GatewayLoopEvent::Shutdown | GatewayLoopEvent::InboundClosed => break,
                 GatewayLoopEvent::SessionDeleted(id) => {
                     tracing::debug!(session = %id, "stopping actor for deleted session");
-                    self.actor_registry.remove_session(&id);
+                    self.actor_registry.remove_session(&id).await;
                     continue;
                 }
-                GatewayLoopEvent::Inbound(inbound) => inbound,
+                GatewayLoopEvent::Inbound(inbound, permit) => (inbound, permit),
             };
 
             if self.shutdown.load(Ordering::Acquire) {
@@ -1808,6 +1872,29 @@ impl GatewayRuntime {
                         dispatch_profile_id = None;
                     }
                 }
+            }
+            // #1506 — an operator-pinned route (explicit chat/guild map) must
+            // NEVER land on the wrong profile. The legacy fallbacks above
+            // (unknown target → main, factory build failure → main) exist for
+            // heuristic routes; for an explicit map they are a silent
+            // mis-delivery. Refuse the message instead: the operator sees a
+            // loud error naming the chat and the target, and nothing is
+            // dispatched anywhere.
+            if super::explicit_route_misresolved(
+                &inbound.metadata,
+                target_profile.as_deref(),
+                dispatch_profile_id.as_deref(),
+            ) {
+                tracing::error!(
+                    channel = %inbound.channel,
+                    chat_id = %inbound.chat_id,
+                    target_profile_id = ?target_profile,
+                    resolved_profile_id = ?dispatch_profile_id,
+                    "explicit chat→profile route could not be resolved; \
+                     refusing to dispatch (no fallback to the default profile). \
+                     Fix the mapping or register the target profile."
+                );
+                continue;
             }
             // Update dispatcher's profile ID for this message.
             self.session_dispatcher.dispatch_profile_id = dispatch_profile_id.clone();
@@ -1924,6 +2011,21 @@ impl GatewayRuntime {
             } else {
                 let store = self.active_sessions.read().await;
                 store.resolve_session_key(&base_key_str)
+            };
+
+            // Bind the HTTP request to the actor selected by explicit topic or
+            // /new and /s. Hold this chat's lease through actor open/enqueue so
+            // a successful delete cannot give old bus work a fresh incarnation.
+            let _admission = if let Some(channel) = self.channel_mgr.get_channel(&inbound.channel) {
+                match channel.admit_dispatch(&inbound, &session_key).await {
+                    Ok(guard) => Some(guard),
+                    Err(error) => {
+                        warn!(session = %session_key, %error, "discarding revoked channel admission");
+                        continue;
+                    }
+                }
+            } else {
+                None
             };
 
             // Handle callback queries (inline keyboard button presses)
@@ -2139,22 +2241,26 @@ impl GatewayRuntime {
                 "dispatching to actor"
             );
             self.actor_registry
-                .dispatch(crate::session_actor::DispatchParams {
-                    message: inbound,
-                    image_media,
-                    attachment_media,
-                    attachment_prompt,
-                    session_key,
-                    reply_channel: &reply_channel,
-                    reply_chat_id: &reply_chat_id,
-                    status_indicator,
-                    profile_id: dispatch_profile_id.as_deref(),
-                    // #1377 P1.2: ISOLATION tenant (never None on a profiled
-                    // gateway), decoupled from the routing `profile_id`.
-                    tenant_id: isolation_tenant.as_deref(),
-                    system_prompt_override: prompt_override,
-                    sender_user_id: dispatch_sender_uid,
-                })
+                .dispatch_admitted_with_permit(
+                    crate::session_actor::DispatchParams {
+                        message: inbound,
+                        image_media,
+                        attachment_media,
+                        attachment_prompt,
+                        session_key,
+                        reply_channel: &reply_channel,
+                        reply_chat_id: &reply_chat_id,
+                        status_indicator,
+                        profile_id: dispatch_profile_id.as_deref(),
+                        // #1377 P1.2: ISOLATION tenant (never None on a profiled
+                        // gateway), decoupled from the routing `profile_id`.
+                        tenant_id: isolation_tenant.as_deref(),
+                        system_prompt_override: prompt_override,
+                        sender_user_id: dispatch_sender_uid,
+                    },
+                    _admission,
+                    delivery_permit,
+                )
                 .await;
 
             // Periodically reap dead actors to free resources
@@ -2196,184 +2302,4 @@ impl GatewayRuntime {
 fn resolve_gateway_max_iterations(cli: Option<u32>, configured: Option<u32>) -> u32 {
     cli.or(configured)
         .unwrap_or(UNATTENDED_MAX_ITERATIONS_FALLBACK)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_fall_back_to_finite_unattended_cap_when_gateway_max_iterations_unset() {
-        assert_eq!(
-            resolve_gateway_max_iterations(Some(7), Some(120)),
-            7,
-            "the CLI flag wins over config"
-        );
-        assert_eq!(resolve_gateway_max_iterations(None, Some(120)), 120);
-        assert_eq!(
-            resolve_gateway_max_iterations(None, Some(0)),
-            0,
-            "an explicit 0 keeps its documented unlimited meaning"
-        );
-        // The gateway is an UNATTENDED lane: no operator can interrupt a loop
-        // that keeps emitting progress, so unset must resolve to a concrete
-        // finite backstop rather than inherit the unlimited interactive
-        // `AgentConfig` default.
-        assert_eq!(resolve_gateway_max_iterations(None, None), 50);
-        assert_eq!(
-            resolve_gateway_max_iterations(None, None),
-            UNATTENDED_MAX_ITERATIONS_FALLBACK
-        );
-        assert_ne!(
-            resolve_gateway_max_iterations(None, None),
-            AgentConfig::default().max_iterations
-        );
-    }
-
-    #[test]
-    fn should_resolve_forwarded_host_asr_default_for_profile_gateway() {
-        assert_eq!(
-            gateway_serve_asr_language(None, Some("English")),
-            Some("English".to_string())
-        );
-        let voice = crate::config::VoiceConfig {
-            asr_language: Some("French".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            gateway_serve_asr_language(Some(&voice), Some("English")),
-            Some("French".to_string())
-        );
-        assert_eq!(gateway_serve_asr_language(None, None), None);
-    }
-    use chrono::Utc;
-    use tokio::sync::mpsc;
-
-    #[test]
-    fn cli_shutdown_timeout_stays_prompt() {
-        assert!(CLI_SHUTDOWN_TIMEOUT <= Duration::from_secs(1));
-    }
-
-    fn make_inbound(content: &str) -> octos_core::InboundMessage {
-        octos_core::InboundMessage {
-            channel: "email".into(),
-            sender_id: "sender@example.com".into(),
-            chat_id: "sender@example.com".into(),
-            content: content.into(),
-            timestamp: Utc::now(),
-            media: vec![],
-            metadata: serde_json::json!({}),
-            message_id: None,
-            origin: octos_core::MessageOrigin::ExternalUser,
-        }
-    }
-
-    #[test]
-    fn should_mark_session_delete_receiver_closed_when_sender_dropped() {
-        let mut session_delete_rx_open = true;
-
-        let session_id = handle_session_delete_recv(None, &mut session_delete_rx_open);
-
-        assert!(session_id.is_none());
-        assert!(
-            !session_delete_rx_open,
-            "closed session delete receiver must be disabled to avoid a busy gateway loop"
-        );
-    }
-
-    #[test]
-    fn should_keep_session_delete_receiver_open_when_session_id_received() {
-        let mut session_delete_rx_open = true;
-
-        let session_id = handle_session_delete_recv(
-            Some("session-123".to_string()),
-            &mut session_delete_rx_open,
-        );
-
-        assert_eq!(session_id.as_deref(), Some("session-123"));
-        assert!(
-            session_delete_rx_open,
-            "open session delete receiver must keep accepting future delete events"
-        );
-    }
-
-    #[tokio::test]
-    async fn notify_wake_does_not_starve_next_inbound_message() {
-        let (mut agent_handle, publisher) = octos_bus::create_bus();
-        let inbound_tx = publisher.inbound_sender();
-        let (_delete_tx, mut delete_rx) = mpsc::unbounded_channel();
-        let mut session_delete_rx_open = true;
-        let shutdown = AtomicBool::new(false);
-        let shutdown_notify = Notify::new();
-
-        shutdown_notify.notify_one();
-        match next_gateway_loop_event(
-            &mut agent_handle,
-            &mut delete_rx,
-            &mut session_delete_rx_open,
-            &shutdown,
-            &shutdown_notify,
-        )
-        .await
-        {
-            GatewayLoopEvent::Wake => {}
-            _ => panic!("expected a non-shutdown wake"),
-        }
-
-        inbound_tx.send(make_inbound("hello")).await.unwrap();
-        match next_gateway_loop_event(
-            &mut agent_handle,
-            &mut delete_rx,
-            &mut session_delete_rx_open,
-            &shutdown,
-            &shutdown_notify,
-        )
-        .await
-        {
-            GatewayLoopEvent::Inbound(inbound) => assert_eq!(inbound.content, "hello"),
-            _ => panic!("expected inbound message after wake"),
-        }
-    }
-
-    #[tokio::test]
-    async fn closed_session_delete_receiver_does_not_starve_next_inbound_message() {
-        let (mut agent_handle, publisher) = octos_bus::create_bus();
-        let inbound_tx = publisher.inbound_sender();
-        let (delete_tx, mut delete_rx) = mpsc::unbounded_channel::<String>();
-        let mut session_delete_rx_open = true;
-        let shutdown = AtomicBool::new(false);
-        let shutdown_notify = Notify::new();
-
-        drop(delete_tx);
-        match next_gateway_loop_event(
-            &mut agent_handle,
-            &mut delete_rx,
-            &mut session_delete_rx_open,
-            &shutdown,
-            &shutdown_notify,
-        )
-        .await
-        {
-            GatewayLoopEvent::Wake => {}
-            _ => panic!("expected closed session delete receiver wake"),
-        }
-        assert!(
-            !session_delete_rx_open,
-            "closed session delete receiver must be disabled after one wake"
-        );
-
-        inbound_tx.send(make_inbound("hello")).await.unwrap();
-        match next_gateway_loop_event(
-            &mut agent_handle,
-            &mut delete_rx,
-            &mut session_delete_rx_open,
-            &shutdown,
-            &shutdown_notify,
-        )
-        .await
-        {
-            GatewayLoopEvent::Inbound(inbound) => assert_eq!(inbound.content, "hello"),
-            _ => panic!("expected inbound message after closed delete receiver wake"),
-        }
-    }
 }

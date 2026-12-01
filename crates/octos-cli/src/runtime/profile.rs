@@ -50,33 +50,113 @@ fn ensure_profile_runtime_directories(data_dir: &Path) -> Result<()> {
     })
 }
 
+/// The shared, non-chat directories a shell may read from the octos home:
+/// the bundled and platform skill trees, when they exist. The whole home is
+/// deliberately not granted — it holds the chats roots (T-0681).
+fn octos_home_shared_read_grants(octos_home: &Path) -> Vec<String> {
+    [
+        octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR,
+        octos_agent::bootstrap::PLATFORM_SKILLS_DIR,
+    ]
+    .into_iter()
+    .map(|dir| octos_home.join(dir))
+    .filter(|dir| dir.is_dir())
+    .map(|dir| dir.to_string_lossy().into_owned())
+    .collect()
+}
+
+/// Derive the shell's read grants from the octos home: `(paths, strict)`.
+/// The shared skill trees that exist — or, on a first boot with neither
+/// (T-0698), the default system read paths under `strict`, so the macOS
+/// policy covers the workspace, the git dir and system paths instead of
+/// falling back to the legacy global `(allow file-read*)` when the derived
+/// list is empty. An explicit operator `read_allow_paths` never comes here.
+fn derive_sandbox_read_grants(octos_home: &Path) -> (Vec<String>, bool) {
+    let shared = octos_home_shared_read_grants(octos_home);
+    if !shared.is_empty() {
+        return (shared, false);
+    }
+    let system = octos_agent::sandbox::DEFAULT_READ_ALLOW_PATHS
+        .iter()
+        .filter(|path| Path::new(path).exists())
+        .map(|path| (*path).to_owned())
+        .collect();
+    (system, true)
+}
+
 /// Immutable inputs needed to rebuild only a profile's plugin-derived layer.
 /// Long-lived stores, providers, schedulers, and profile services are reused
 /// from the existing [`ProfileRuntime`].
 #[derive(Clone)]
 pub struct ProfilePluginReloadConfig {
-    base_tools: Arc<ToolRegistry>,
-    plugin_dirs: Vec<PathBuf>,
-    plugin_env: Vec<(String, String)>,
-    work_dir: PathBuf,
-    synthesis_config: Option<octos_agent::plugins::SynthesisConfig>,
-    require_signed: bool,
-    verified_cache_dir: PathBuf,
-    tool_policy: Option<ToolPolicy>,
-    context_filter: Vec<String>,
-    host_hooks: Vec<octos_agent::HookConfig>,
-    gateway_system_prompt: Option<String>,
-    skill_filter: Option<octos_agent::SkillFilter>,
+    pub(crate) base_tools: Arc<ToolRegistry>,
+    pub(crate) plugin_dirs: Vec<PathBuf>,
+    pub(crate) plugin_env: Vec<(String, String)>,
+    pub(crate) work_dir: PathBuf,
+    pub(crate) synthesis_config: Option<octos_agent::plugins::SynthesisConfig>,
+    pub(crate) require_signed: bool,
+    pub(crate) verified_cache_dir: PathBuf,
+    pub(crate) tool_policy: Option<ToolPolicy>,
+    pub(crate) context_filter: Vec<String>,
+    pub(crate) host_hooks: Vec<octos_agent::HookConfig>,
+    pub(crate) gateway_system_prompt: Option<String>,
+    pub(crate) skill_filter: Option<octos_agent::SkillFilter>,
+}
+
+/// Fingerprint the inputs a profile's skill layer was assembled from: every
+/// regular file under each plugin dir plus the profile skills dir, as
+/// (path, len, mtime) triples, sorted and hashed. Install, removal and
+/// edits all move the value; a missing dir simply contributes nothing. The
+/// scan is cheap (skill trees are a handful of files) and never follows
+/// symlinks out of the roots.
+pub(crate) fn skills_layer_fingerprint(dirs: &[PathBuf]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    let mut stack: Vec<PathBuf> = dirs.to_vec();
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                if !meta.file_type().is_symlink() {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0);
+            entries.push((path.to_string_lossy().into_owned(), meta.len(), mtime));
+        }
+    }
+    entries.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Shared owner for profile services whose shutdown cannot be tied to one
 /// replaceable `ProfileRuntime` allocation.
 pub struct ProfileRuntimeLifecycle {
+    #[cfg(feature = "api")]
+    folder_watcher: Option<tokio::task::JoinHandle<()>>,
     cron_service: Option<Arc<CronService>>,
 }
 
 impl Drop for ProfileRuntimeLifecycle {
     fn drop(&mut self) {
+        #[cfg(feature = "api")]
+        if let Some(handle) = &self.folder_watcher {
+            handle.abort();
+        }
         if let Some(ref cron) = self.cron_service {
             cron.shutdown_signal();
         }
@@ -146,58 +226,6 @@ impl RetiredProfileRuntime {
     }
 }
 
-/// Build an ISOLATED per-node pipeline provider router from the profile's
-/// `sub_providers` (e.g. the `deep_research` pipeline's `cheap`/`strong`
-/// nodes, resolved via `RunPipelineTool`'s provider router).
-///
-/// Registers ONLY the declared sub-providers — never the coding primary or its
-/// fallbacks — so a research-lane failover (`FallbackProvider` +
-/// `compatible_fallbacks`) trips its OWN circuit breakers and can never disturb
-/// the coding conversation's provider or its KV/prompt cache. Returns `None`
-/// when no sub-providers are configured, in which case pipeline nodes fall back
-/// to the shared coding provider (`self.llm` in `resolve_provider`) exactly as
-/// before. Mirrors the gateway's sub-provider registration
-/// (`gateway_runtime.rs`) but deliberately omits the primary/fallback
-/// auto-registration to keep the research lane isolated.
-#[cfg(test)]
-fn build_sub_provider_router(config: &Config) -> Option<Arc<octos_llm::ProviderRouter>> {
-    if config.sub_providers.is_empty() {
-        return None;
-    }
-    let router = Arc::new(octos_llm::ProviderRouter::new());
-    let mut registered = 0usize;
-    for sp in &config.sub_providers {
-        // Share the matching chat provider's saved route/credential unless
-        // this lane explicitly overrides it. Circuit breakers remain isolated.
-        let sp_config = config.for_sub_provider(sp);
-        match chat::create_provider_with_api_type(
-            &sp.provider,
-            &sp_config,
-            sp.model.clone(),
-            sp_config.base_url.clone(),
-            sp_config.api_type.as_deref(),
-        ) {
-            Ok(p) => {
-                router.register_with_full_meta(
-                    &sp.key,
-                    Arc::new(octos_llm::RetryProvider::new(p)),
-                    sp.description.clone(),
-                    sp.default_context_window,
-                    sp.max_output_tokens,
-                );
-                registered += 1;
-            }
-            Err(e) => warn!(
-                key = %sp.key,
-                provider = %sp.provider,
-                error = %e,
-                "skipping isolated pipeline sub-provider (research lane)"
-            ),
-        }
-    }
-    if registered > 0 { Some(router) } else { None }
-}
-
 /// #1935 — the reserved `sub_providers` lane key that selects the
 /// INDEPENDENT goal-completion verifier model.
 pub const GOAL_VERIFIER_LANE_KEY: &str = "goal_verifier";
@@ -230,13 +258,13 @@ pub const GOAL_VERIFIER_LANE_KEY: &str = "goal_verifier";
 /// explicit-key-must-win escape hatch octos-ffi uses): the lane's key
 /// resolves ONLY from its declared `api_key_env` (profile `env_vars` /
 /// keychain, then process env — never the auth store). An unset/empty var
-/// fails the build → the warn below + `None` → visible fail-open to the
-/// session's own provider.
+/// fails the build with an explicit error.
 ///
-/// Returns `None` — and the call sites then fall back to the grading
-/// session's own provider, which is the pre-#1935 behavior unchanged (the
-/// back-compat default) — when no `goal_verifier` lane is configured or the
-/// configured lane fails to build.
+/// Returns `Ok(None)` only when no `goal_verifier` lane is configured, which
+/// preserves the pre-#1935 self-grading default. A configured lane that fails
+/// to build returns `Err`; production callers use
+/// [`build_goal_verifier_provider_or_degraded`] to retain a persistent
+/// fail-closed provider instead of silently self-grading.
 /// The LLM provider family a resolved profile config selects: the explicit
 /// `provider` (populated from `llm.primary` by `config_from_profile`), else
 /// the family detected from the model id.
@@ -250,12 +278,41 @@ pub(crate) fn configured_provider_name(config: &Config) -> Option<String> {
     })
 }
 
-pub fn build_goal_verifier_provider(config: &Config) -> Option<Arc<dyn LlmProvider>> {
-    let sp = config
+struct FailedGoalVerifierProvider {
+    provider: String,
+    model: String,
+    error: String,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for FailedGoalVerifierProvider {
+    async fn chat(
+        &self,
+        _messages: &[octos_core::Message],
+        _tools: &[octos_llm::ToolSpec],
+        _config: &octos_llm::ChatConfig,
+    ) -> Result<octos_llm::ChatResponse> {
+        Err(eyre::Report::msg(self.error.clone()))
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model
+    }
+
+    fn provider_name(&self) -> &str {
+        &self.provider
+    }
+}
+
+pub fn build_goal_verifier_provider(config: &Config) -> Result<Option<Arc<dyn LlmProvider>>> {
+    let Some(sp) = config
         .sub_providers
         .iter()
         .rev()
-        .find(|sp| sp.key == GOAL_VERIFIER_LANE_KEY)?;
+        .find(|sp| sp.key == GOAL_VERIFIER_LANE_KEY)
+    else {
+        return Ok(None);
+    };
     let mut sp_config = config.clone();
     sp_config.api_key_env = sp.api_key_env.clone();
     // #1935 codex blocker — never let the global auth store satisfy the
@@ -268,18 +325,50 @@ pub fn build_goal_verifier_provider(config: &Config) -> Option<Arc<dyn LlmProvid
         sp.base_url.clone(),
         sp.api_type.as_deref(),
     ) {
-        Ok(provider) => Some(Arc::new(octos_llm::RetryProvider::new(provider))),
+        Ok(provider) => Ok(Some(Arc::new(octos_llm::RetryProvider::new(provider)))),
+        Err(error) => Err(error).wrap_err_with(|| {
+            format!(
+                "configured goal_verifier construction failed (operation=build_goal_verifier provider={} model={})",
+                sp.provider,
+                sp.model.as_deref().unwrap_or("<default>")
+            )
+        }),
+    }
+}
+
+pub fn build_goal_verifier_provider_or_degraded(config: &Config) -> Option<Arc<dyn LlmProvider>> {
+    match build_goal_verifier_provider(config) {
+        Ok(provider) => provider,
         Err(error) => {
+            let sp = config
+                .sub_providers
+                .iter()
+                .rev()
+                .find(|sp| sp.key == GOAL_VERIFIER_LANE_KEY)
+                .expect("a build error requires a configured goal_verifier lane");
             warn!(
                 lane = GOAL_VERIFIER_LANE_KEY,
                 provider = %sp.provider,
                 error = %error,
-                "failed to build the goal_verifier lane provider — goal completion \
-                 verification falls back to the session's own provider"
+                "goal_verifier construction failed; completion verification will fail closed"
             );
-            None
+            Some(Arc::new(FailedGoalVerifierProvider {
+                provider: sp.provider.clone(),
+                model: sp
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "goal-verifier-unavailable".to_string()),
+                error: format!("{error:#}"),
+            }))
         }
     }
+}
+
+pub fn select_goal_verifier_provider(
+    configured: &Option<Arc<dyn LlmProvider>>,
+    session_provider: Arc<dyn LlmProvider>,
+) -> Arc<dyn LlmProvider> {
+    configured.clone().unwrap_or(session_provider)
 }
 
 /// All long-lived state that belongs to a single profile within the
@@ -379,6 +468,10 @@ pub struct ProfileRuntime {
     /// than re-deriving a `Config` off disk on the hot path.
     pub config: crate::config::Config,
 
+    /// Per-profile delivered-copy retention bounds (50 GiB default, no entry
+    /// limit unless configured). Kept out of global/default profile merging.
+    pub artifact_retention: octos_bus::session_artifacts::ArtifactRetentionPolicy,
+
     /// The fully-wrapped LLM provider chain for this profile.
     /// Includes retry, provider failover, and (if `adaptive_router`
     /// is `Some`) adaptive routing. Every session for this profile
@@ -388,9 +481,9 @@ pub struct ProfileRuntime {
     /// #1935 — the INDEPENDENT goal-completion verifier lane, resolved at
     /// profile build from the `sub_providers` entry keyed
     /// [`GOAL_VERIFIER_LANE_KEY`] (see [`build_goal_verifier_provider`]).
-    /// `None` when the lane is unconfigured (or failed to build): the
-    /// verifier call sites then fall back to the grading session's own
-    /// provider — the pre-#1935 behavior, kept as the back-compat default.
+    /// `None` only when the lane is unconfigured: verifier call sites then
+    /// retain the pre-#1935 self-grading default. A configured construction
+    /// failure is stored as a persistent fail-closed provider.
     pub goal_verifier_llm: Option<Arc<dyn LlmProvider>>,
 
     /// Typed handle to the adaptive router if QoS-aware adaptive
@@ -407,6 +500,20 @@ pub struct ProfileRuntime {
     /// provider profiles too, and the downstream sub-provider
     /// router needs that seed for fallback ranking.
     pub runtime_qos_catalog: Option<QosCatalog>,
+
+    /// Credential pool (M6.5, F-005) built by
+    /// `build_adaptive_provider_chain` from `config.credential_pool`.
+    /// When [`Self::adaptive_router`] is `Some` this is the SAME `Arc`
+    /// attached to every router slot, so the session runtime and the
+    /// router share one rotation state (T-0549). `None` when
+    /// unconfigured — legacy single-credential flow.
+    pub credential_pool: Option<Arc<octos_llm::PersistentCredentialPool>>,
+
+    /// Content classifier (M6.6, F-005) built by
+    /// `build_adaptive_provider_chain` from `config.content_routing`
+    /// (`enabled: true` only) — the SAME `Arc` installed on the router
+    /// (T-0549). `None` keeps the strong-only routing default.
+    pub content_classifier: Option<Arc<octos_llm::ContentClassifier>>,
 
     /// The primary (base) provider's `model_id()` *before* the
     /// adaptive router / retry / swappable wrapping is applied.
@@ -432,6 +539,17 @@ pub struct ProfileRuntime {
     /// (`<data_dir>/skills/`). `None` when the profile has no
     /// dashboard-installed skills.
     pub skills_dir: Option<PathBuf>,
+    /// Fingerprint of the skill inputs the prompt/tools were assembled
+    /// from (T-0718). An EXTERNAL installer (the `octos skills` CLI runs
+    /// in another process) cannot raise an in-process mutation event, so
+    /// the serve session paths compare this against a fresh scan and
+    /// rebuild the runtime when it drifted — new chats see hot-installed
+    /// skills without a Core restart, and removed skills stop injecting.
+    pub skills_fingerprint: u64,
+    /// Transient build marker: the skill inputs moved between the before
+    /// and after fingerprint scans of the build that produced this runtime.
+    /// Never persisted; the rebuild wrapper retries once when set.
+    pub(crate) fingerprint_moved: bool,
 
     /// Env-var pairs every plugin spawn for this profile should
     /// inherit (`OCTOS_PROFILE_ID`, `OCTOS_VOICE_DIR`, etc.).
@@ -740,6 +858,9 @@ impl ProfileRuntime {
     /// Bind project plugins at session scope. Local adapters may open multiple
     /// cwds on one profile; none may inherit another project's executables.
     pub(crate) async fn for_workspace(self: &Arc<Self>, workspace: &Path) -> Result<Arc<Self>> {
+        if super::host_scope::active() {
+            return Ok(self.clone());
+        }
         if self.session_defaults.is_none() {
             return Ok(self.clone());
         }
@@ -783,13 +904,39 @@ impl ProfileRuntime {
                 self.profile_id
             )
         })?;
-        self.rebuild_plugin_layer_using(reload).await
+        let mut attempts = 0;
+        loop {
+            let rebuilt = self.rebuild_plugin_layer_using(reload).await?;
+            attempts += 1;
+            if !rebuilt.fingerprint_moved {
+                return Ok(rebuilt);
+            }
+            if rebuild_move_budget_exhausted(attempts) {
+                return Err(eyre::eyre!(
+                    "profile '{}' plugin inputs kept moving through {attempts} attempts; refusing to cache a stale rebuild",
+                    self.profile_id
+                ));
+            }
+        }
     }
 
     async fn rebuild_plugin_layer_using(
         self: &Arc<Self>,
         reload: &Arc<ProfilePluginReloadConfig>,
     ) -> Result<Arc<Self>> {
+        // T-0718 review r2: sample the fingerprint BEFORE the skill inputs
+        // load — like the bootstrap path — so an install/remove landing
+        // mid-build is caught by the after scan below and retried once by
+        // the caller instead of pairing stale inputs with a fresh
+        // fingerprint.
+        let before = skills_layer_fingerprint(
+            &reload
+                .plugin_dirs
+                .iter()
+                .cloned()
+                .chain([self.data_dir.join("skills")])
+                .collect::<Vec<_>>(),
+        );
         let (mut tools, plugin_result) =
             build_profile_plugin_layer(&self.profile_id, reload, true).await?;
         let pipeline_factory = self.pipeline_factory.as_ref().map(|factory| {
@@ -883,6 +1030,14 @@ impl ProfileRuntime {
                 .with_after_event_debounce(std::time::Duration::from_millis(2000)),
         ));
         let skills_dir_candidate = self.data_dir.join("skills");
+        let skills_fingerprint = skills_layer_fingerprint(
+            &reload
+                .plugin_dirs
+                .iter()
+                .cloned()
+                .chain([skills_dir_candidate.clone()])
+                .collect::<Vec<_>>(),
+        );
 
         // #20b — install the main-tree sovereignty provider for the shell
         // tool. The main tree is the process working directory (the tree the
@@ -904,16 +1059,21 @@ impl ProfileRuntime {
             data_dir: self.data_dir.clone(),
             session_store_root: self.session_store_root.clone(),
             config: self.config.clone(),
+            artifact_retention: self.artifact_retention,
             llm: self.llm.clone(),
             goal_verifier_llm: self.goal_verifier_llm.clone(),
             adaptive_router: self.adaptive_router.clone(),
             runtime_qos_catalog: self.runtime_qos_catalog.clone(),
+            credential_pool: self.credential_pool.clone(),
+            content_classifier: self.content_classifier.clone(),
             primary_model_id: self.primary_model_id.clone(),
             provider_name: self.provider_name.clone(),
             credentials: self.credentials.clone(),
             skills_dir: skills_dir_candidate
                 .exists()
                 .then_some(skills_dir_candidate),
+            skills_fingerprint,
+            fingerprint_moved: before != skills_fingerprint,
             plugin_env_template: self.plugin_env_template.clone(),
             tool_policy: self.tool_policy.clone(),
             default_sandbox: self.default_sandbox.clone(),
@@ -1137,12 +1297,22 @@ impl ProfileRuntime {
         data_dir: &Path,
         octos_home: Option<&Path>,
         role: BootstrapRole,
-        config: Config,
+        mut config: Config,
         host_voice: Option<&crate::config::VoiceConfig>,
         no_retry: bool,
         provider_override: Option<Arc<dyn LlmProvider>>,
         shared: Option<SharedProfileResources>,
     ) -> Result<Arc<Self>> {
+        if super::host_scope::active() {
+            config.hooks.clear();
+            config.mcp_servers.clear();
+        }
+        super::chat_workspace::ensure_profile_data_dir_safe(data_dir).wrap_err_with(|| {
+            format!(
+                "profile '{}' data directory overlaps the server chats root",
+                profile.id
+            )
+        })?;
         ensure_profile_runtime_directories(data_dir).wrap_err_with(|| {
             format!(
                 "failed to initialize runtime directories for profile '{}'",
@@ -1169,14 +1339,33 @@ impl ProfileRuntime {
         let primary_model_id = base_provider.model_id().to_string();
         let bundle = build_adaptive_provider_chain(
             base_provider,
+            &provider_name,
             &config,
             data_dir,
             no_retry,
             ExporterMode::Spawn,
-        );
+        )?;
         let llm = bundle.llm.clone();
         let adaptive_router = bundle.adaptive_router.clone();
+        if let Some(ref router) = adaptive_router {
+            match crate::usage_ledger::PersistentUsageLedger::open(data_dir).await {
+                Ok(ledger) => router.set_qos_history_recorder(Arc::new(
+                    crate::qos_history::PersistentQosHistoryRecorder::new(
+                        profile.id.clone(),
+                        Arc::new(ledger),
+                    ),
+                )),
+                Err(error) => warn!(
+                    profile_id = %profile.id,
+                    %error,
+                    "QoS history unavailable; adaptive routing continues without persistence"
+                ),
+            }
+        }
         let runtime_qos_catalog = bundle.runtime_qos_catalog.clone();
+        // T-0549: the SAME pool/classifier objects the router holds.
+        let credential_pool = bundle.credential_pool.clone();
+        let content_classifier = bundle.content_classifier.clone();
 
         // Step 4: open the memory stores.
         //
@@ -1276,15 +1465,20 @@ impl ProfileRuntime {
 
         // Step 9: build the base ToolRegistry.
         //
-        // Sandbox config is profile-derived. We augment
-        // `read_allow_paths` with the octos home so the shell sandbox
-        // can read shared skills/configs (mirrors gateway's existing
-        // setup).
+        // Sandbox config is profile-derived. The shell sandbox reads the
+        // shared skill directories, NOT the whole octos home: the home also
+        // holds the chats roots, and a read grant that covers them makes the
+        // non-hiding backends (Landlock, AppContainer) refuse every shell
+        // command (T-0681). Transcripts, profile data and secrets under the
+        // home stay unreadable from the shell; operators may still grant
+        // explicit `sandbox.read_allow_paths`.
         let mut sandbox_config = config.sandbox.clone();
-        if sandbox_config.read_allow_paths.is_empty() {
-            sandbox_config
-                .read_allow_paths
-                .push(effective_octos_home.to_string_lossy().into_owned());
+        if super::host_scope::active() {
+            super::host_scope::constrain_sandbox(&mut sandbox_config);
+        } else if sandbox_config.read_allow_paths.is_empty() {
+            let (grants, strict) = derive_sandbox_read_grants(&effective_octos_home);
+            sandbox_config.read_allow_paths.extend(grants);
+            sandbox_config.strict_read_paths |= strict;
         }
         let default_sandbox = sandbox_config.clone();
         let sandbox = create_sandbox(&sandbox_config);
@@ -1300,7 +1494,10 @@ impl ProfileRuntime {
         // is already registered by `with_builtins_and_sandbox`; we
         // re-register here only when the profile carries explicit
         // provider keys to override.
-        let search_keys = profile_search_provider_keys(profile);
+        let mut search_keys = profile_search_provider_keys(profile);
+        if super::host_scope::active() {
+            super::host_scope::restrict_search_provider_keys(&mut search_keys);
+        }
         if !search_keys.is_empty() {
             tools.register(
                 octos_agent::WebSearchTool::new()
@@ -1341,6 +1538,13 @@ impl ProfileRuntime {
         } else {
             None
         };
+        // Skill development from source (experimental, operator opt-in).
+        // Part of the base tools, so a plugin reload keeps it.
+        crate::skill_dev_tool::SkillDevTool::register(
+            &mut tools,
+            data_dir.join("skills"),
+            super::host_scope::active(),
+        );
         let plugin_base_tools = Arc::new(tools.snapshot_excluding(&[]));
 
         // Step 13: plugin loading.
@@ -1360,13 +1564,20 @@ impl ProfileRuntime {
         // one-shot migration warning on first detection.
         let plugin_work_dir = data_dir.join("skill-output");
         let _ = std::fs::create_dir_all(&plugin_work_dir);
-        let mut plugin_dirs = Config::plugin_dirs_from_project(&effective_octos_home);
+        let mut plugin_dirs = if super::host_scope::active() {
+            Vec::new()
+        } else {
+            Config::plugin_dirs_from_project(&effective_octos_home)
+        };
         let platform_dir = effective_octos_home.join(octos_agent::bootstrap::PLATFORM_SKILLS_DIR);
-        if platform_dir.exists() && !plugin_dirs.contains(&platform_dir) {
+        if !super::host_scope::active()
+            && platform_dir.exists()
+            && !plugin_dirs.contains(&platform_dir)
+        {
             plugin_dirs.push(platform_dir);
         }
         let profile_skills_dir = data_dir.join("skills");
-        if !plugin_dirs.contains(&profile_skills_dir) {
+        if !super::host_scope::active() && !plugin_dirs.contains(&profile_skills_dir) {
             plugin_dirs.push(profile_skills_dir);
         }
         // --- Skill layering v1 ---
@@ -1375,7 +1586,11 @@ impl ProfileRuntime {
         // crate-agnostic filter handed to BOTH the plugin loader (tool specs)
         // and the SkillsLoader (prompt / content injection) below. `None` ⇒ no
         // skills layer ⇒ every discovered skill loads, exactly as before.
-        let skill_filter = profile.config.skills.as_ref().map(|s| s.to_agent_filter());
+        let skill_filter = if super::host_scope::active() {
+            Some(octos_agent::SkillFilter::Only(Default::default()))
+        } else {
+            profile.config.skills.as_ref().map(|s| s.to_agent_filter())
+        };
         if profile.config.skills.is_some() {
             let discovered_skill_ids: Vec<String> = build_account_skills_loader(data_dir)
                 .list_skills()
@@ -1393,6 +1608,16 @@ impl ProfileRuntime {
                 );
             }
         }
+        // T-0718 review: sample the fingerprint BEFORE the skill inputs are
+        // loaded (plugin_dirs are resolved above; the skills loader and
+        // plugin layer build below) so a mid-build install/remove is caught
+        // by the after scan at the tail.
+        let fingerprint_dirs = plugin_dirs
+            .iter()
+            .cloned()
+            .chain([data_dir.join("skills")])
+            .collect::<Vec<_>>();
+        let before = skills_layer_fingerprint(&fingerprint_dirs);
         let plugin_reload = Arc::new(ProfilePluginReloadConfig {
             base_tools: plugin_base_tools,
             plugin_dirs: plugin_dirs.clone(),
@@ -1532,8 +1757,18 @@ impl ProfileRuntime {
                         profile_id: profile.id.clone(),
                     }),
                 ));
-                cron_service.start();
+                if !super::host_scope::active() {
+                    cron_service.start();
+                }
                 let lifecycle = Arc::new(ProfileRuntimeLifecycle {
+                    #[cfg(feature = "api")]
+                    folder_watcher: cron_service.is_running().then(|| {
+                        crate::api::folder_jobs::start(
+                            data_dir.to_owned(),
+                            profile.id.clone(),
+                            cron_service.clone(),
+                        )
+                    }),
                     cron_service: Some(cron_service.clone()),
                 });
                 (cron_service, Some(lifecycle))
@@ -1550,10 +1785,10 @@ impl ProfileRuntime {
         // (`sub_providers` key `goal_verifier`) once at profile build. It is
         // threaded into the `goal_update` tool below and stored on the
         // runtime so the serve turn accountants (autonomous + interactive
-        // sentinel) verify on it too. `None` ⇒ every verifier call site
-        // falls back to the grading session's own provider (pre-#1935
-        // behavior, the back-compat default).
-        let goal_verifier_llm = build_goal_verifier_provider(&config);
+        // sentinel) verify on it too. `None` ⇒ the lane is genuinely
+        // unconfigured and the pre-#1935 self-grading default remains;
+        // configured construction failures stay fail-closed.
+        let goal_verifier_llm = build_goal_verifier_provider_or_degraded(&config);
 
         // #1696 — structured goal tools: goal_get (objective + remaining
         // budget) and goal_update (model-owned complete|blocked ONLY,
@@ -1653,10 +1888,14 @@ impl ProfileRuntime {
         let skills_loader = build_account_skills_loader(data_dir).with_skill_filter(skill_filter);
         let max_inject_tokens =
             crate::config::MemoryConfig::effective_max_inject_tokens(config.memory.as_ref());
-        let memory_refresh_enabled =
-            crate::config::MemoryConfig::refresh_enabled(config.memory.as_ref());
+        let memory_refresh_enabled = !super::host_scope::active()
+            && crate::config::MemoryConfig::refresh_enabled(config.memory.as_ref());
         let mut prompt_parts = build_system_prompt(
-            profile.config.gateway.system_prompt.as_deref(),
+            if super::host_scope::active() {
+                None
+            } else {
+                profile.config.gateway.system_prompt.as_deref()
+            },
             data_dir,
             data_dir,
             &skills_loader,
@@ -1700,7 +1939,11 @@ impl ProfileRuntime {
         // coding_default_hooks contract. The hook child's working directory
         // comes from the per-turn payload cwd (the workspace root), not the
         // executor, so one profile-level executor serves every session.
-        let mut all_hooks = octos_agent::workspace_policy::coding_default_hooks();
+        let mut all_hooks = if super::host_scope::active() {
+            Vec::new()
+        } else {
+            octos_agent::workspace_policy::coding_default_hooks()
+        };
         all_hooks.extend(config.hooks.clone());
         all_hooks.extend(plugin_result.hooks.clone());
         // #2153 finding 2: coalesce a burst of edits so a whole-project
@@ -1709,10 +1952,12 @@ impl ProfileRuntime {
         // several `edit_file` calls in one assistant turn collapse to a single
         // check while a later edit (a new thinking step) still gets a fresh
         // one. Breaker + debounce state are per session (see HookExecutor).
-        let hook_executor = Some(Arc::new(
-            HookExecutor::new(all_hooks)
-                .with_after_event_debounce(std::time::Duration::from_millis(2000)),
-        ));
+        let hook_executor = (!all_hooks.is_empty()).then(|| {
+            Arc::new(
+                HookExecutor::new(all_hooks)
+                    .with_after_event_debounce(std::time::Duration::from_millis(2000)),
+            )
+        });
 
         info!(
             profile_id = %profile.id,
@@ -1741,7 +1986,7 @@ impl ProfileRuntime {
         // and apply the heat policy. Runs off the bootstrap path so a large
         // bank never delays the first turn; errors only log.
         // A replacement shares stores whose upkeep already ran.
-        if shared.is_none() {
+        if shared.is_none() && !super::host_scope::active() {
             spawn_recall_maintenance(
                 recall.clone(),
                 memory_store.clone(),
@@ -1783,6 +2028,12 @@ impl ProfileRuntime {
             None
         };
 
+        super::chat_workspace::register_profile(data_dir);
+        // T-0718: the runtime carries the BEFORE fingerprint only when the
+        // inputs did not move during the build; otherwise the caller
+        // retries with fresh inputs (see rebuild_plugin_layer).
+        let skills_fingerprint = before;
+        let fingerprint_moved = skills_layer_fingerprint(&fingerprint_dirs) != before;
         Ok(Arc::new(Self {
             profile_id: profile.id.clone(),
             data_dir: data_dir.to_path_buf(),
@@ -1791,14 +2042,19 @@ impl ProfileRuntime {
             // peer running on a named `sub_provider` model lane); the typed
             // fields below carry the pre-extracted hot-path state.
             config: config.clone(),
+            artifact_retention: profile.config.artifact_retention.unwrap_or_default(),
             llm,
             goal_verifier_llm,
             adaptive_router,
             runtime_qos_catalog,
+            credential_pool,
+            content_classifier,
             primary_model_id,
             provider_name,
             credentials,
             skills_dir,
+            skills_fingerprint,
+            fingerprint_moved,
             plugin_env_template,
             tool_policy: config.tool_policy.clone(),
             default_sandbox,
@@ -1985,36 +2241,16 @@ pub(crate) fn spawn_recall_maintenance(
             tracing::warn!(profile = %profile_id, error = %e, "recall: bank sync failed");
         }
         if let Some(e) = embedder.as_deref() {
-            // Drain the whole backlog in bounded batches (an embedder change
-            // on a large store) instead of stopping after the first batch.
-            let mut total = 0usize;
-            let ready_deadline =
-                std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
-            loop {
-                if !e.is_ready() {
-                    if std::time::Instant::now() >= ready_deadline {
-                        tracing::warn!(profile = %profile_id, "recall: embedding model was not ready before the backfill deadline");
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    continue;
-                }
-                if default_bundled_embedder && recall.config().embedder_id.is_empty() {
-                    if let Err(error) = recall.adopt_embedder(crate::embed_model::DEFAULT_MODEL_ID)
-                    {
-                        tracing::warn!(profile = %profile_id, %error, "recall: failed to adopt the ready embedder");
-                        break;
-                    }
-                }
-                match octos_agent::memory_index::backfill_vectors(&recall, e, 512).await {
-                    Ok(0) => break,
-                    Ok(n) => total += n,
-                    Err(err) => {
-                        tracing::warn!(profile = %profile_id, error = %err, "recall: vector backfill failed");
-                        break;
-                    }
-                }
-            }
+            let total = backfill_vectors_with_bounded_retry(
+                &recall,
+                e,
+                &profile_id,
+                default_bundled_embedder,
+                std::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(2),
+            )
+            .await;
             if total > 0 {
                 tracing::info!(profile = %profile_id, vectors = total, "recall: backfilled vectors");
             }
@@ -2041,634 +2277,86 @@ pub(crate) fn spawn_recall_maintenance(
     });
 }
 
+/// Drain the vector backlog in bounded batches within one bounded window.
+/// T-0317: a shed [`octos_llm::EmbedQueueFull`] (bounded background queue
+/// backpressure) is retried at a fixed interval until the deadline instead of
+/// being abandoned until restart — no busy loop, no unbounded retry, no extra
+/// background tasks. A REAL embedding error still stops the drain
+/// (keyword-only indexing already degraded cleanly). The intervals are
+/// parameters so tests exercise the same logic without waiting minutes.
+async fn backfill_vectors_with_bounded_retry(
+    recall: &Arc<octos_memory::RecallStore>,
+    embedder: &dyn octos_llm::EmbeddingProvider,
+    profile_id: &str,
+    default_bundled_embedder: bool,
+    deadline: std::time::Instant,
+    queue_full_retry_interval: std::time::Duration,
+    not_ready_poll_interval: std::time::Duration,
+) -> usize {
+    let mut total = 0usize;
+    loop {
+        if !embedder.is_ready() {
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!(profile = %profile_id, "recall: embedding model was not ready before the backfill deadline");
+                break;
+            }
+            tokio::time::sleep(not_ready_poll_interval).await;
+            continue;
+        }
+        if default_bundled_embedder && recall.config().embedder_id.is_empty() {
+            if let Err(error) = recall.adopt_embedder(crate::embed_model::DEFAULT_MODEL_ID) {
+                tracing::warn!(profile = %profile_id, %error, "recall: failed to adopt the ready embedder");
+                break;
+            }
+        }
+        match octos_agent::memory_index::backfill_vectors(recall, embedder, 512).await {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) => {
+                if err.downcast_ref::<octos_llm::EmbedQueueFull>().is_some() {
+                    if std::time::Instant::now() >= deadline {
+                        tracing::warn!(profile = %profile_id, error = %err, "recall: vector backfill still shed at the deadline; pending records stay keyword-only until the next restart");
+                        break;
+                    }
+                    tokio::time::sleep(queue_full_retry_interval).await;
+                    continue;
+                }
+                tracing::warn!(profile = %profile_id, error = %err, "recall: vector backfill failed");
+                break;
+            }
+        }
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn should_grant_only_shared_skill_dirs_from_the_octos_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        assert!(super::octos_home_shared_read_grants(home).is_empty());
+        let dirs = "bundled-app-skills chat-workspaces profiles sessions platform-skills";
+        for dir in dirs.split(' ') {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let grants = super::octos_home_shared_read_grants(home);
+        assert!(grants.iter().any(|g| g.ends_with("bundled-app-skills")));
+        assert!(grants.iter().any(|g| g.ends_with("platform-skills")));
+        assert_eq!(
+            grants.len(),
+            2,
+            "chats roots and profile data stay ungranted"
+        );
+    }
+
     use super::*;
     use crate::profiles::{
         GatewaySettings, LlmModelSelectionConfig, LlmProfileConfig, LlmRouteConfig, ProfileConfig,
     };
-    #[cfg(unix)]
-    use crate::runtime::SessionRuntime;
     use chrono::Utc;
-    use octos_agent::SandboxConfig;
-    #[cfg(unix)]
-    use octos_core::SessionKey;
-    use std::collections::HashMap;
 
-    fn gemini_profile(id: &str, model: &str) -> UserProfile {
-        let mut env_vars = HashMap::new();
-        env_vars.insert("GEMINI_API_KEY".to_string(), format!("fixture-{id}"));
-        UserProfile {
-            id: id.to_string(),
-            name: id.to_string(),
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            public_subdomain: None,
-            config: ProfileConfig {
-                gateway: GatewaySettings::default(),
-                env_vars,
-                llm: Some(LlmProfileConfig {
-                    primary: Some(LlmModelSelectionConfig {
-                        family_id: Some("google".to_string()),
-                        model_id: Some(model.to_string()),
-                        ..Default::default()
-                    }),
-                    fallbacks: Vec::new(),
-                }),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        }
-    }
-
-    /// Configuration-derived state that a replacement must rebuild exactly as
-    /// a cold bootstrap would.
-    fn derived_snapshot(rt: &ProfileRuntime) -> serde_json::Value {
-        let mut env = rt.plugin_env_template.clone();
-        env.sort();
-        let mut tools = rt.tool_specs.tool_names();
-        tools.sort();
-        serde_json::json!({
-            "env": env,
-            "provider": rt.provider_name,
-            "model": rt.primary_model_id,
-            "tools": tools,
-            "system_prompt": rt.system_prompt,
-            "memory_refresh_enabled": rt.memory_refresh_enabled,
-        })
-    }
-
-    #[tokio::test]
-    async fn should_share_stores_and_match_cold_bootstrap_when_replacing_runtime() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profiles").join("swap").join("data");
-        let first = gemini_profile("swap", "gemini-m1");
-        let mut second = gemini_profile("swap", "gemini-m2");
-        second.updated_at = first.updated_at + chrono::Duration::seconds(5);
-
-        // `old` stays alive like a runtime held by an in-flight turn: it
-        // keeps the single-writer episode store open.
-        let old = ProfileRuntime::bootstrap(&first, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .expect("initial bootstrap");
-        let cold_while_held =
-            ProfileRuntime::bootstrap(&second, &data_dir, None, BootstrapRole::Serve).await;
-        assert!(
-            cold_while_held.is_err(),
-            "a cold bootstrap cannot reopen the store the old runtime holds"
-        );
-
-        // Retire, then keep only what an in-flight agent keeps: the episode
-        // store. Every runtime handle is gone, the redb lock is not.
-        let mut retired = Some(old.retire());
-        let held_by_agent = old.memory.clone();
-        let old_memory_store = old.memory_store.clone();
-        let old_recall = old.recall.clone();
-        let old_tool_config = old.tool_config.clone();
-        let old_cron = old.cron_service.clone().unwrap();
-        let old_lifecycle = old.runtime_lifecycle.clone().unwrap();
-        assert_eq!(old.primary_model_id, "gemini-m1");
-        drop(old);
-        let replacement = ProfileRuntime::bootstrap_replacing(
-            &second,
-            &data_dir,
-            None,
-            BootstrapRole::Serve,
-            None,
-            None,
-            None,
-            &mut retired,
-        )
-        .await
-        .expect("replacement shares the held stores");
-        assert!(
-            retired.is_some(),
-            "a shareable retiree stays with the caller"
-        );
-        drop(retired);
-        assert!(Arc::ptr_eq(&replacement.memory, &held_by_agent));
-        assert!(Arc::ptr_eq(&replacement.memory_store, &old_memory_store));
-        assert!(Arc::ptr_eq(&replacement.recall, &old_recall));
-        assert!(Arc::ptr_eq(&replacement.tool_config, &old_tool_config));
-        assert!(Arc::ptr_eq(
-            replacement.cron_service.as_ref().unwrap(),
-            &old_cron
-        ));
-        assert!(Arc::ptr_eq(
-            replacement.runtime_lifecycle.as_ref().unwrap(),
-            &old_lifecycle
-        ));
-        assert!(
-            old_cron.is_running(),
-            "the shared cron service keeps running"
-        );
-        assert_eq!(replacement.primary_model_id, "gemini-m2");
-        use fs2::FileExt as _;
-        if replacement.memory_refresh.is_some() != replacement.memory_refresh_enabled {
-            // Unreachable in a quiet process: the predecessor's lock is
-            // released before the replacement's try_start (#2666), and
-            // nothing else holds this fresh tempdir's lock — so a
-            // mismatch means the lock setup itself failed. Probe the
-            // lock file's live state so the failure names its cause
-            // instead of red-ing opaquely (#2684).
-            let probe = std::fs::OpenOptions::new()
-                .read(true)
-                .open(data_dir.join("memory").join(".refresh.lock"))
-                .map(|file| {
-                    let lock_free = file.try_lock_exclusive().is_ok();
-                    drop(file);
-                    lock_free
-                });
-            panic!(
-                "the replacement takes over the memory refresh sweep \
-                 (enabled={}, sweep_running={}, lock probe open+try_lock={probe:?})",
-                replacement.memory_refresh_enabled,
-                replacement.memory_refresh.is_some(),
-            );
-        }
-        let derived = derived_snapshot(&replacement);
-
-        drop(replacement);
-        drop((held_by_agent, old_memory_store, old_recall, old_tool_config));
-        drop((old_cron, old_lifecycle));
-        let cold = ProfileRuntime::bootstrap(&second, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .expect("cold bootstrap once the stores are released");
-        assert_eq!(derived, derived_snapshot(&cold));
-    }
-
-    #[tokio::test]
-    async fn should_refuse_sharing_when_storage_shape_changes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profiles").join("shape").join("data");
-        let profile = gemini_profile("shape", "gemini-m1");
-        let old = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .expect("initial bootstrap");
-        let same = old.config.clone();
-        let retired = old.retire();
-        assert!(retired.can_share_with(&data_dir, &same));
-        assert!(!retired.can_share_with(&tmp.path().join("elsewhere"), &same));
-
-        let mut embedding = same.clone();
-        embedding.embedding = Some(crate::config::EmbeddingConfig {
-            provider: "openai".to_string(),
-            api_key_env: None,
-            base_url: None,
-            model: Some("text-embedding-3-small".to_string()),
-            dimensions: Some(256),
-            model_path: None,
-            auto_download: None,
-        });
-        assert!(!retired.can_share_with(&data_dir, &embedding));
-
-        let mut recall = same.clone();
-        recall
-            .memory
-            .get_or_insert_with(Default::default)
-            .recall_dimension = Some(64);
-        assert!(!retired.can_share_with(&data_dir, &recall));
-
-        // An unshareable retiree is released before the cold bootstrap, so
-        // the process does not pin the stores it can no longer use.
-        drop(old);
-        let mut unshareable = Some(retired);
-        let mut changed = profile.clone();
-        changed.config.memory = Some(crate::config::MemoryConfig {
-            recall_dimension: Some(64),
-            ..Default::default()
-        });
-        let rebuilt = ProfileRuntime::bootstrap_replacing(
-            &changed,
-            &data_dir,
-            None,
-            BootstrapRole::Serve,
-            None,
-            None,
-            None,
-            &mut unshareable,
-        )
-        .await;
-        assert!(unshareable.is_none());
-        assert!(
-            rebuilt.is_ok(),
-            "nothing else holds the stores: {:?}",
-            rebuilt.err()
-        );
-
-        let mut keyed = embedding.clone();
-        keyed.embedding.as_mut().unwrap().api_key_env = Some("EMBED_KEY".to_string());
-        let mut keyed_old = keyed.clone();
-        keyed
-            .env_vars
-            .insert("EMBED_KEY".to_string(), "new".to_string());
-        keyed_old
-            .env_vars
-            .insert("EMBED_KEY".to_string(), "old".to_string());
-        assert!(configs_share_storage(&keyed_old, &keyed_old.clone()));
-        assert!(!configs_share_storage(&keyed_old, &keyed));
-    }
-
-    #[test]
-    fn should_create_inbox_when_ensuring_profile_runtime_directories() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profiles").join("test").join("data");
-
-        ensure_profile_runtime_directories(&data_dir).unwrap();
-
-        assert!(data_dir.join("inbox").is_dir());
-    }
-
-    /// Build a minimal `UserProfile` with no LLM contract. M11-D
-    /// bootstrap must reject this with a clear error, not panic.
-    #[tokio::test]
-    async fn bootstrap_errors_when_profile_has_no_provider() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profiles").join("test").join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let profile = UserProfile {
-            id: "no-llm".to_string(),
-            name: "No LLM".to_string(),
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            public_subdomain: None,
-            config: ProfileConfig {
-                gateway: GatewaySettings::default(),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let err = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .err()
-            .expect("bootstrap must fail without a provider");
-        assert!(
-            err.to_string().contains("no LLM provider configured"),
-            "unexpected error: {err}",
-        );
-    }
-
-    /// Smoke-test the structural contract: when the profile carries a
-    /// declared env var, bootstrap surfaces it under `credentials`.
-    ///
-    /// We avoid driving `create_provider` here (which would require an
-    /// API key on the test host); instead we exercise the error path
-    /// and assert the error formatting includes the profile id, which
-    /// proves the early-derivation steps ran in order.
-    #[tokio::test]
-    async fn bootstrap_error_path_names_the_profile() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profiles").join("test").join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let mut env_vars: HashMap<String, String> = HashMap::new();
-        env_vars.insert("PROBE".to_string(), "probe-value".to_string());
-
-        let profile = UserProfile {
-            id: "named-err".to_string(),
-            name: "Named Err".to_string(),
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            public_subdomain: None,
-            config: ProfileConfig {
-                gateway: GatewaySettings::default(),
-                env_vars,
-                sandbox: SandboxConfig::default(),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let err = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .err()
-            .expect("bootstrap must fail without a provider");
-        assert!(
-            err.to_string().contains("named-err"),
-            "error should mention profile id: {err}",
-        );
-    }
-
-    /// M11 regression fix (#891): `ProfileRuntime::bootstrap` must
-    /// pre-assemble the full system prompt so every `SessionRuntime`
-    /// built from it observes the SKILL.md prompt fragments. Without
-    /// this, `/api/chat` and the UI Protocol WS path miss the
-    /// mofa-fm SKILL.md (and any future skill-injected guidance) and
-    /// the LLM falls back to its prior over the bare tool list.
-    ///
-    /// Fixture: a single skill (no executable required — the loader's
-    /// "extras-only" path handles manifests with empty tools) that
-    /// declares `prompts.include = ["SKILL.md"]` and ships a SKILL.md
-    /// with a recognizable token. We then bootstrap a profile pointing
-    /// at this skills dir and assert the token surfaces on
-    /// `ProfileRuntime::system_prompt`.
-    #[tokio::test]
-    #[allow(unsafe_code)]
-    async fn profile_runtime_bootstrap_includes_skill_prompt_fragments() {
-        // Uniquely-named env var to avoid contention with other tests.
-        const KEY_NAME: &str = "OCTOS_M11_891_TEST_API_KEY";
-        // SAFETY: this env var name is unique to this test; nothing
-        // else in the test suite reads or writes it. We also unset it
-        // on the way out via the guard below.
-        unsafe {
-            std::env::set_var(KEY_NAME, "test-key-sk-fake");
-        }
-        struct EnvGuard;
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                // SAFETY: see set_var above.
-                unsafe {
-                    std::env::remove_var(KEY_NAME);
-                }
-            }
-        }
-        let _guard = EnvGuard;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profiles").join("test").join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        // Plant a fixture skill with a recognizable token in SKILL.md.
-        let skills_dir = data_dir.join("skills").join("test-fragment-skill");
-        std::fs::create_dir_all(&skills_dir).unwrap();
-        std::fs::write(
-            skills_dir.join("manifest.json"),
-            r#"{
-                "name": "test-fragment-skill",
-                "version": "1.0.0",
-                "tools": [],
-                "prompts": { "include": ["SKILL.md"] }
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            skills_dir.join("SKILL.md"),
-            "## Test Fragment Skill\n\nMARKER-FRAGMENT-XYZ — call fm_tts directly.\n",
-        )
-        .unwrap();
-
-        let profile = UserProfile {
-            id: "with-skill".to_string(),
-            name: "With Skill".to_string(),
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            public_subdomain: None,
-            config: ProfileConfig {
-                gateway: GatewaySettings::default(),
-                llm: Some(LlmProfileConfig {
-                    primary: Some(LlmModelSelectionConfig {
-                        family_id: Some("openai".to_string()),
-                        model_id: Some("gpt-4o-mini".to_string()),
-                        route: Some(LlmRouteConfig {
-                            route_id: None,
-                            label: None,
-                            base_url: None,
-                            api_key_env: Some(KEY_NAME.to_string()),
-                            api_type: None,
-                        }),
-                        ..Default::default()
-                    }),
-                    fallbacks: Vec::new(),
-                }),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let rt = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .expect("bootstrap should succeed with a valid provider config");
-
-        assert!(
-            rt.system_prompt.contains("MARKER-FRAGMENT-XYZ"),
-            "system_prompt should contain SKILL.md fragment; got: {}",
-            rt.system_prompt
-        );
-        // Sanity: it's not _only_ the fragment — base prompt content
-        // (e.g. the date marker injected by `build_system_prompt`)
-        // should also be present.
-        assert!(
-            rt.system_prompt.contains("Current date:"),
-            "system_prompt should also contain the base prompt body; got: {}",
-            rt.system_prompt
-        );
-        // The plugin_prompt_fragments field also still carries the
-        // raw fragment (gateway path consumers depend on it).
-        assert!(
-            rt.plugin_prompt_fragments
-                .iter()
-                .any(|f| f.contains("MARKER-FRAGMENT-XYZ")),
-            "plugin_prompt_fragments should still surface the fragment for gateway",
-        );
-    }
-
-    /// Regression test for the M11-F production crashloop tracked in
-    /// `octos-org/octos#899`:
-    ///
-    /// `octos serve` and `octos gateway` are separate OS processes,
-    /// both calling `ProfileRuntime::bootstrap` against the same
-    /// per-profile data dir. Before this fix the second bootstrap
-    /// crashed inside `EpisodeStore::open` with
-    /// `redb::DatabaseError::DatabaseAlreadyOpen`, gateway exited,
-    /// launchd auto-restarted it, and every profile crashlooped every
-    /// ~2 seconds. Now the second bootstrap must succeed with the
-    /// EpisodeStore in degraded mode.
-    ///
-    /// We simulate the cross-process race by bootstrapping the same
-    /// profile twice in a row in the same test — the first handle on
-    /// `rt_owner.memory` keeps the redb lock held while the second
-    /// `ProfileRuntime::bootstrap` call runs, exercising the same
-    /// `DatabaseAlreadyOpen` path the gateway subprocess hits in
-    /// production.
-    #[tokio::test]
-    #[allow(unsafe_code)]
-    async fn bootstrap_succeeds_when_redb_already_owned_by_sibling_process() {
-        const KEY_NAME: &str = "OCTOS_GH899_TEST_API_KEY";
-        // SAFETY: env var name is unique to this test.
-        unsafe {
-            std::env::set_var(KEY_NAME, "test-key-sk-fake");
-        }
-        struct EnvGuard;
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                // SAFETY: see set_var above.
-                unsafe {
-                    std::env::remove_var(KEY_NAME);
-                }
-            }
-        }
-        let _guard = EnvGuard;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profiles").join("gh899").join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let profile = UserProfile {
-            id: "gh899".to_string(),
-            name: "GH899".to_string(),
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            public_subdomain: None,
-            config: ProfileConfig {
-                gateway: GatewaySettings::default(),
-                llm: Some(LlmProfileConfig {
-                    primary: Some(LlmModelSelectionConfig {
-                        family_id: Some("openai".to_string()),
-                        model_id: Some("gpt-4o-mini".to_string()),
-                        route: Some(LlmRouteConfig {
-                            route_id: None,
-                            label: None,
-                            base_url: None,
-                            api_key_env: Some(KEY_NAME.to_string()),
-                            api_type: None,
-                        }),
-                        ..Default::default()
-                    }),
-                    fallbacks: Vec::new(),
-                }),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        // Simulates `octos serve`: bootstraps first as `Serve`,
-        // takes the redb lock. `rt_owner` stays live for the whole
-        // test so the lock remains held.
-        let rt_owner = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .expect("first bootstrap (owner) should succeed");
-        assert!(
-            !rt_owner.memory.is_degraded(),
-            "first bootstrap should hold the canonical redb",
-        );
-
-        // Simulates `octos gateway` running as a subprocess of serve:
-        // hits the lock contention. Before #899 this returned
-        // `Err(failed to open episode store ... Database already open)`.
-        // Now it must succeed because the `Gateway` role opts into
-        // the degraded fallback; the resulting handle's EpisodeStore
-        // operates in degraded mode.
-        let rt_sibling =
-            ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Gateway)
-                .await
-                .expect(
-                    "second bootstrap (Gateway role) should succeed even \
-                     when redb is already locked — this is the crashloop \
-                     fix from issue #899",
-                );
-        assert!(
-            rt_sibling.memory.is_degraded(),
-            "Gateway-role bootstrap's episode store must be degraded",
-        );
-    }
-
-    /// Companion to the crashloop test: a *second* `Serve`-role
-    /// bootstrap must NOT silently degrade. This prevents a
-    /// gateway-first/dev-workflow misordering from flipping canonical
-    /// ownership to the gateway and quietly degrading serve's
-    /// persistence — a concern codex raised on the round-1 review of
-    /// #899. Serve must fail loudly so the operator sees the
-    /// deployment misconfiguration.
-    #[tokio::test]
-    #[allow(unsafe_code)]
-    async fn second_serve_role_bootstrap_fails_loudly_when_redb_already_owned() {
-        const KEY_NAME: &str = "OCTOS_GH899_SERVE_STRICT_TEST_API_KEY";
-        // SAFETY: env var name is unique to this test.
-        unsafe {
-            std::env::set_var(KEY_NAME, "test-key-sk-fake");
-        }
-        struct EnvGuard;
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                // SAFETY: see set_var above.
-                unsafe {
-                    std::env::remove_var(KEY_NAME);
-                }
-            }
-        }
-        let _guard = EnvGuard;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profiles").join("gh899s").join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let profile = UserProfile {
-            id: "gh899s".to_string(),
-            name: "GH899S".to_string(),
-            enabled: true,
-            data_dir: None,
-            parent_id: None,
-            public_subdomain: None,
-            config: ProfileConfig {
-                gateway: GatewaySettings::default(),
-                llm: Some(LlmProfileConfig {
-                    primary: Some(LlmModelSelectionConfig {
-                        family_id: Some("openai".to_string()),
-                        model_id: Some("gpt-4o-mini".to_string()),
-                        route: Some(LlmRouteConfig {
-                            route_id: None,
-                            label: None,
-                            base_url: None,
-                            api_key_env: Some(KEY_NAME.to_string()),
-                            api_type: None,
-                        }),
-                        ..Default::default()
-                    }),
-                    fallbacks: Vec::new(),
-                }),
-                ..Default::default()
-            },
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let _rt_owner = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .expect("first Serve bootstrap should succeed");
-
-        // Second Serve-role bootstrap must error — never silently
-        // degrade. This is the property codex's round-1 review asked
-        // us to lock down.
-        let err = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .err()
-            .expect(
-                "second Serve-role bootstrap must fail loudly on redb \
-                 lock contention — silent degradation would risk \
-                 flipping canonical ownership",
-            );
-        let msg = err.to_string() + " " + &format!("{err:?}");
-        assert!(
-            msg.contains("Database already open") || msg.contains("Cannot acquire lock"),
-            "error must surface the redb lock contention; got: {err:?}",
-        );
-
-        // Failing loudly is only half the contract: the API layer branches on
-        // this to render an actionable remedy, and it must be able to tell
-        // lock contention from corruption without string matching.
-        assert!(
-            octos_memory::is_episode_store_locked(&err),
-            "bootstrap must preserve the typed lock cause through its own \
-             wrap_err context; got: {err:?}",
-        );
-    }
-
-    /// Build a minimal profile that bootstraps successfully against a
-    /// stubbed env-var-backed API key. Used by the M11-F regression
-    /// fix tests below to keep their fixture identical.
-    fn fixture_profile(id: &str, key_env: &'static str) -> UserProfile {
+    fn fixture_profile(id: &str, key_env: &str) -> UserProfile {
         UserProfile {
             id: id.to_string(),
             name: id.to_string(),
@@ -2693,6 +2381,7 @@ mod tests {
                     }),
                     fallbacks: Vec::new(),
                 }),
+                env_vars: HashMap::from([(key_env.to_string(), "test-key-sk-fake".to_string())]),
                 ..Default::default()
             },
             created_at: Utc::now(),
@@ -2700,579 +2389,70 @@ mod tests {
         }
     }
 
-    /// Set an env-var-backed fake API key with the supplied name for the
-    /// duration of the test. Drops the var on scope exit so tests do not
-    /// pollute the shared process environment.
-    struct ScopedEnvKey {
-        name: &'static str,
-    }
-    impl ScopedEnvKey {
-        #[allow(unsafe_code)]
-        fn set(name: &'static str) -> Self {
-            // SAFETY: each test passes a uniquely-named env var that no
-            // other test reads or writes; we also remove it on drop.
-            unsafe {
-                std::env::set_var(name, "test-key-sk-fake");
-            }
-            Self { name }
-        }
-    }
-    impl Drop for ScopedEnvKey {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            // SAFETY: see set().
-            unsafe {
-                std::env::remove_var(self.name);
-            }
-        }
-    }
-
-    /// M11-F regression fix REG-2: `ProfileRuntime::bootstrap` must
-    /// register the `cron` tool so `/api/chat` and the UI Protocol WS
-    /// path see it under api mode, matching the pre-M11-F serve flow
-    /// (`serve.rs:1207`). The `Arc<CronService>` must also be retained
-    /// on the runtime so the tokio timer task `start()` spawned does
-    /// not get dropped when bootstrap returns.
+    /// T-0718: an external installer (another process) writes/removes a
+    /// skill; the fingerprint moves both ways and a rebuilt runtime's prompt
+    /// gains/loses the skill — no Core restart involved.
     #[tokio::test]
-    async fn profile_runtime_bootstrap_registers_cron_tool() {
-        let _key = ScopedEnvKey::set("OCTOS_M11F_REG2_KEY");
+    async fn hot_skill_install_and_remove_move_the_fingerprint_and_the_prompt() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("profile-data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let profile = fixture_profile("reg2", "OCTOS_M11F_REG2_KEY");
+        let profile = fixture_profile("hot-skill", "OCTOS_HOT_SKILL_TEST_KEY");
         let rt = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
             .await
             .expect("bootstrap should succeed");
-
-        assert!(
-            rt.tool_specs.is_tool_model_reachable("cron"),
-            "cron tool must be registered on the base ToolRegistry",
-        );
-        assert!(
-            rt.cron_service.is_some(),
-            "Arc<CronService> must be retained on ProfileRuntime so the \
-             timer task survives bootstrap",
-        );
-    }
-
-    /// M11-F regression fix REG-5: bootstrap's plugin_dirs must include
-    /// the *global* `~/.octos/plugins` and `~/.octos/skills` (via
-    /// `Config::plugin_dirs_from_project`) so admin-installed skills
-    /// are visible to every profile, matching the pre-M11-F serve
-    /// behaviour at `serve.rs:1224`.
-    ///
-    /// We construct an `octos_home` override and plant a fake skill
-    /// under `<octos_home>/plugins/`, then assert the resulting
-    /// `plugin_dirs` set includes that directory. We do not require
-    /// the skill to load (loaders gate on a manifest); we only assert
-    /// the dir was *scanned*.
-    #[tokio::test]
-    async fn profile_runtime_bootstrap_includes_global_plugin_dirs() {
-        let _key = ScopedEnvKey::set("OCTOS_M11F_REG5_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let octos_home = tmp.path().join("octos-home");
-        let data_dir = octos_home.join("profiles").join("reg5").join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        // Plant the global "<octos_home>/plugins" dir so
-        // `Config::plugin_dirs_from_project` picks it up.
-        let global_plugins = octos_home.join("plugins");
-        std::fs::create_dir_all(&global_plugins).unwrap();
-
-        let profile = fixture_profile("reg5", "OCTOS_M11F_REG5_KEY");
-        let rt =
-            ProfileRuntime::bootstrap(&profile, &data_dir, Some(&octos_home), BootstrapRole::Serve)
-                .await
-                .expect("bootstrap should succeed");
-
-        assert!(
-            rt.plugin_dirs.contains(&global_plugins),
-            "plugin_dirs should include `<octos_home>/plugins`; got: {:?}",
-            rt.plugin_dirs
-        );
-    }
-
-    /// Issue #87: sub-account profile skill loading must not strand the
-    /// runtime without `shell`. The original report showed a sub-account bot
-    /// that had loaded skills but could not call any tool.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn subaccount_skill_loading_preserves_shell() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _key = ScopedEnvKey::set("OCTOS_ISSUE_87_SUBACCOUNT_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let octos_home = tmp.path().join("octos-home");
-        let data_dir = octos_home.join("profiles").join("mofa-child").join("data");
-        let skill_dir = data_dir.join("skills").join("issue-87-probe");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-
-        std::fs::write(
-            skill_dir.join("manifest.json"),
-            r#"{
-                "name": "issue-87-probe",
-                "version": "1.0",
-                "tools": [
-                    {
-                        "name": "issue_87_probe",
-                        "description": "Issue #87 profile skill probe",
-                        "input_schema": {"type": "object", "properties": {}}
-                    }
-                ]
-            }"#,
-        )
-        .unwrap();
-        let exec_path = skill_dir.join("issue-87-probe");
-        std::fs::write(
-            &exec_path,
-            "#!/bin/sh\necho '{\"output\":\"ok\",\"success\":true}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mut profile = fixture_profile("mofa-child", "OCTOS_ISSUE_87_SUBACCOUNT_KEY");
-        profile.parent_id = Some("mofa-parent".to_string());
-        profile.public_subdomain = Some("mofa-child-public".to_string());
-
-        let rt =
-            ProfileRuntime::bootstrap(&profile, &data_dir, Some(&octos_home), BootstrapRole::Serve)
-                .await
-                .expect("sub-account profile bootstrap should succeed");
-
-        assert!(
-            rt.tool_specs.get("issue_87_probe").is_some(),
-            "per-profile skill tool must load for sub-account profiles; plugin_dirs={:?}; plugin_tool_names={:?}; registered_tools={:?}",
-            rt.plugin_dirs,
-            rt.plugin_tool_names,
-            rt.tool_specs
-                .specs()
-                .into_iter()
-                .map(|spec| spec.name)
-                .collect::<Vec<_>>(),
-        );
-        assert!(
-            rt.tool_specs.get("shell").is_some(),
-            "sub-account skill loading must not drop the shell tool"
-        );
-        // The shell remains callable through the dispatcher after rebind.
-        assert!(
-            rt.tool_specs.is_tool_model_reachable("shell"),
-            "shell must be visible in specs"
-        );
-
-        let profile_runtime = Arc::new(rt);
-        let session_a =
-            SessionRuntime::bootstrap(&profile_runtime, SessionKey::new("api", "issue-87-a"), None)
-                .await
-                .expect("session A bootstrap");
-        let session_b =
-            SessionRuntime::bootstrap(&profile_runtime, SessionKey::new("api", "issue-87-b"), None)
-                .await
-                .expect("session B bootstrap");
-
-        for session in [&session_a, &session_b] {
-            assert!(
-                session.tools.get("shell").is_some(),
-                "session {} must retain shell after workspace rebind",
-                session.session_key
-            );
-            assert!(
-                session.tools.is_tool_model_reachable("shell"),
-                "session {} must retain shell access through the dispatcher",
-                session.session_key
-            );
-        }
-    }
-
-    /// Section B (codex review round-3): the host's `plugins.require_signed`
-    /// policy must reach the per-profile bootstrap so an unsigned skill
-    /// installed under `<data_dir>/skills/` is rejected even when the
-    /// profile JSON omits the flag. We plant an unsigned skill and assert
-    /// it does NOT load when `bootstrap_with_host_plugins` is invoked
-    /// with `host_plugins.require_signed = true`.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn profile_runtime_bootstrap_honours_host_require_signed() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _key = ScopedEnvKey::set("OCTOS_HOST_SIGN_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let octos_home = tmp.path().join("octos-home");
-        let data_dir = octos_home.join("profiles").join("sigtest").join("data");
-        let skills_dir = data_dir.join("skills");
-        std::fs::create_dir_all(&skills_dir).unwrap();
-
-        // Plant an unsigned per-profile skill — manifest omits sha256.
-        let plugin_dir = skills_dir.join("unsigned-skill");
-        std::fs::create_dir(&plugin_dir).unwrap();
-        std::fs::write(
-            plugin_dir.join("manifest.json"),
-            r#"{
-                "name": "unsigned-skill",
-                "version": "1.0",
-                "tools": [{"name": "ut", "description": "d"}]
-            }"#,
-        )
-        .unwrap();
-        let exec_path = plugin_dir.join("unsigned-skill");
-        std::fs::write(&exec_path, b"#!/bin/sh\necho unsigned").unwrap();
-        std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let profile = fixture_profile("sigtest", "OCTOS_HOST_SIGN_KEY");
-        let host_plugins = crate::config::PluginsConfig {
-            require_signed: true,
+        assert!(!rt.system_prompt.contains("hot-skill-iris"));
+        let fingerprint_of = |rt: &ProfileRuntime| {
+            skills_layer_fingerprint(
+                &rt.plugin_dirs
+                    .iter()
+                    .cloned()
+                    .chain([data_dir.join("skills")])
+                    .collect::<Vec<_>>(),
+            )
         };
+        assert_eq!(fingerprint_of(&rt), rt.skills_fingerprint);
 
-        let rt = ProfileRuntime::bootstrap_with_host_plugins(
-            &profile,
-            &data_dir,
-            Some(&octos_home),
-            BootstrapRole::Serve,
-            Some(&host_plugins),
-            None,
-            None,
-        )
-        .await
-        .expect("bootstrap should succeed (the rejection only suppresses the plugin)");
-
-        let registered = rt.tool_specs.tool_names();
-        assert!(
-            !registered.iter().any(|n| n == "ut"),
-            "unsigned skill tool `ut` must NOT load when host strict policy is on; \
-             registered: {registered:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn should_rebuild_plugin_layer_without_reopening_long_lived_stores() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _key = ScopedEnvKey::set("OCTOS_PLUGIN_RELOAD_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let octos_home = tmp.path().join("octos-home");
-        let data_dir = octos_home.join("profiles").join("reload").join("data");
-        let profile = fixture_profile("reload", "OCTOS_PLUGIN_RELOAD_KEY");
-        let original =
-            ProfileRuntime::bootstrap(&profile, &data_dir, Some(&octos_home), BootstrapRole::Serve)
-                .await
-                .unwrap();
-        assert!(original.tool_specs.get("reload_action_tool").is_none());
-
-        let plugin_dir = data_dir.join("skills").join("reload-action");
-        std::fs::create_dir_all(&plugin_dir).unwrap();
+        // External install: plain filesystem writes, no in-process event.
+        let skill = data_dir.join("skills").join("hot-skill-iris");
+        std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(
-            plugin_dir.join("manifest.json"),
-            r#"{
-                "name": "reload-action",
-                "version": "1.0.0",
-                "tools": [{
-                    "name": "reload_action_tool",
-                    "description": "Reload action tool",
-                    "input_schema": {"type": "object", "properties": {}}
-                }],
-                "actions": [{
-                    "id": "document.reload",
-                    "label": "Reload document",
-                    "binding": {"type": "tool", "tool": "reload_action_tool"}
-                }]
-            }"#,
+            skill.join("SKILL.md"),
+            "---\nname: hot-skill-iris\ndescription: hot iris\n---\nUse LOCAL-SKILL-IRIS-713.",
         )
         .unwrap();
-        let executable = plugin_dir.join("reload-action");
-        std::fs::write(
-            &executable,
-            "#!/bin/sh\necho '{\"success\":true,\"output\":\"new\"}'",
-        )
-        .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let replacement = original.rebuild_plugin_layer().await.unwrap();
-
-        assert!(!Arc::ptr_eq(&original, &replacement));
-        assert!(Arc::ptr_eq(&original.llm, &replacement.llm));
-        assert!(Arc::ptr_eq(&original.memory, &replacement.memory));
-        assert!(Arc::ptr_eq(
-            &original.memory_store,
-            &replacement.memory_store
-        ));
-        assert!(Arc::ptr_eq(&original.tool_config, &replacement.tool_config));
-        assert!(replacement.tool_specs.get("reload_action_tool").is_some());
+        assert_ne!(fingerprint_of(&rt), rt.skills_fingerprint);
+        let rebuilt = rt.rebuild_plugin_layer().await.unwrap();
+        assert_ne!(rebuilt.skills_fingerprint, rt.skills_fingerprint);
+        assert_eq!(fingerprint_of(&rebuilt), rebuilt.skills_fingerprint);
         assert!(
-            replacement.tool_specs.get("record_memory_use").is_some(),
-            "plugin-layer rebuild must retain the memory usage feedback tool"
+            rebuilt.system_prompt.contains("hot-skill-iris"),
+            "hot install must enter the rebuilt prompt"
         );
-        assert_eq!(replacement.skill_actions.len(), 1);
-        assert_eq!(
-            replacement.skill_actions[0].definition.id,
-            "document.reload"
-        );
+
+        // Removal moves it again; the rebuilt prompt drops the skill.
+        std::fs::remove_dir_all(&skill).unwrap();
+        assert_ne!(fingerprint_of(&rebuilt), rebuilt.skills_fingerprint);
+        let rebuilt = rebuilt.rebuild_plugin_layer().await.unwrap();
+        assert!(!rebuilt.system_prompt.contains("hot-skill-iris"));
     }
 
-    #[tokio::test]
-    async fn should_keep_startup_best_effort_but_reject_rebuild_after_discovery_rejection() {
-        let _key = ScopedEnvKey::set("OCTOS_PLUGIN_RELOAD_DISCOVERY_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profile-data");
-        let plugin_dir = data_dir.join("skills").join("invalid-discovery-plugin");
-        std::fs::create_dir_all(&plugin_dir).unwrap();
-        std::fs::write(
-            plugin_dir.join("manifest.json"),
-            r#"{
-                "id": "invalid-discovery-plugin",
-                "version": "1.0.0",
-                "tools": [{
-                    "name": "invalid_schema_tool",
-                    "description": "Invalid schema",
-                    "input_schema": {"type": "array"}
-                }]
-            }"#,
-        )
-        .unwrap();
-        let profile = fixture_profile("reload-discovery", "OCTOS_PLUGIN_RELOAD_DISCOVERY_KEY");
-
-        let original = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .expect("startup must retain legacy best-effort plugin loading");
-        assert!(original.tool_specs.get("invalid_schema_tool").is_none());
-
-        let error = match original.rebuild_plugin_layer().await {
-            Ok(_) => panic!("mutation rebuild must reject a discovery-time plugin rejection"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("plugin loading failed during profile reload-discovery reload"),
-            "unexpected rebuild error: {error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_keep_shared_cron_alive_until_replacement_runtime_drops() {
-        let _key = ScopedEnvKey::set("OCTOS_PLUGIN_RELOAD_CRON_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profile-data");
-        let profile = fixture_profile("reload-cron", "OCTOS_PLUGIN_RELOAD_CRON_KEY");
-        let original = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .unwrap();
-        let cron = original
-            .cron_service
-            .clone()
-            .expect("bootstrap must create the cron service");
-
-        let replacement = original.rebuild_plugin_layer().await.unwrap();
-        drop(original);
-        assert!(
-            cron.is_running(),
-            "dropping the old runtime must not stop services shared with its replacement"
-        );
-
-        drop(replacement);
-        assert!(
-            !cron.is_running(),
-            "the final replacement owner must signal cron shutdown"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_fail_rebuild_on_fatal_http_skill_discovery_error() {
-        let _key = ScopedEnvKey::set("OCTOS_PLUGIN_RELOAD_HTTP_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profile-data");
-        let profile = fixture_profile("reload-http", "OCTOS_PLUGIN_RELOAD_HTTP_KEY");
-        let original = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .unwrap();
-
-        let plugin_dir = data_dir.join("skills").join("broken-http");
-        std::fs::create_dir_all(&plugin_dir).unwrap();
-        std::fs::write(
-            plugin_dir.join("manifest.json"),
-            r#"{
-                "name": "broken-http",
-                "version": "1.0.0",
-                "tool_discovery": {
-                    "type": "http",
-                    "base_url": "http://127.0.0.1:1"
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let error = match original.rebuild_plugin_layer().await {
-            Ok(_) => panic!("fatal HTTP discovery failure must abort replacement build"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("HTTP tool discovery"),
-            "unexpected rebuild error: {error}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn should_reject_unsigned_plugins_when_rebuilding_under_host_strict_signing() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _key = ScopedEnvKey::set("OCTOS_PLUGIN_RELOAD_SIGN_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let octos_home = tmp.path().join("octos-home");
-        let data_dir = octos_home
-            .join("profiles")
-            .join("reload-signed")
-            .join("data");
-        let profile = fixture_profile("reload-signed", "OCTOS_PLUGIN_RELOAD_SIGN_KEY");
-        let strict = crate::config::PluginsConfig {
-            require_signed: true,
-        };
-        let original = ProfileRuntime::bootstrap_with_host_plugins(
-            &profile,
-            &data_dir,
-            Some(&octos_home),
-            BootstrapRole::Serve,
-            Some(&strict),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-        let plugin_dir = data_dir.join("skills").join("unsigned-reload");
-        std::fs::create_dir_all(&plugin_dir).unwrap();
-        std::fs::write(
-            plugin_dir.join("manifest.json"),
-            r#"{
-                "name": "unsigned-reload",
-                "version": "1.0.0",
-                "tools": [{
-                    "name": "unsigned_reload_tool",
-                    "description": "must remain rejected",
-                    "input_schema": {"type": "object", "properties": {}}
-                }]
-            }"#,
-        )
-        .unwrap();
-        let executable = plugin_dir.join("unsigned-reload");
-        std::fs::write(&executable, "#!/bin/sh\necho unsigned").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let error = match original.rebuild_plugin_layer().await {
-            Ok(_) => panic!("strict signing must reject an unsigned plugin during reload"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("plugins.require_signed"),
-            "unexpected reload error: {error}"
-        );
-    }
-
-    /// M11-F regression fix REG-2 follow-up (codex review): when the
-    /// `ProfileRuntime` drops, the cron service must observe a
-    /// shutdown signal so the self-armed timer task does not survive
-    /// the runtime owning its filesystem layout. The signal is
-    /// synchronous (we call it from `Drop`) and flips
-    /// `CronService::running` to false; the next reschedule tick
-    /// inside `on_timer` → `arm_timer` then short-circuits and the
-    /// timer task drops its self-held `Arc<CronService>`.
-    ///
-    /// We assert by holding a weak reference to the inner
-    /// `Arc<CronService>` after dropping the `ProfileRuntime` and
-    /// checking that `running` flipped. The strong-count check (i.e.
-    /// "service deallocated") would race with the in-flight timer
-    /// task, so we settle for the durable observable (`running` flag).
-    #[tokio::test]
-    async fn profile_runtime_drop_signals_cron_shutdown() {
-        let _key = ScopedEnvKey::set("OCTOS_M11F_REG2_DROP_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profile-data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let profile = fixture_profile("reg2-drop", "OCTOS_M11F_REG2_DROP_KEY");
-        let rt = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .expect("bootstrap should succeed");
-
-        let cron = rt
-            .cron_service
-            .clone()
-            .expect("cron_service must be Some after bootstrap");
-        // Hold an extra Arc so we can inspect the service after the
-        // runtime drops.
-        drop(rt);
-
-        // After drop, the runtime's `Drop` impl signals shutdown — the
-        // running flag must be false, which causes the timer's next
-        // reschedule to terminate and the self-held Arc to release.
-        assert!(
-            !cron.is_running(),
-            "Drop must flip CronService::running to false",
-        );
-    }
-
-    /// M11-F regression fix REG-3: when `config.hooks` is non-empty,
-    /// bootstrap must build a `HookExecutor` and stash the `Arc` on
-    /// `ProfileRuntime::hook_executor` so per-session agents (and
-    /// per-request rebuild paths) can inherit it.
-    ///
-    /// Since the per-profile `Config` derived from `UserProfile` does
-    /// not currently expose `hooks` (those come from the top-level
-    /// `Config`, not the profile), this test asserts the inverse: an
-    /// empty hook set yields `None`, and the bootstrap structurally
-    /// builds and exposes the field. End-to-end hook propagation onto
-    /// the per-session agent is asserted by
-    /// `session.rs::session_runtime_agent_inherits_profile_hooks`.
-    #[tokio::test]
-    async fn profile_runtime_bootstrap_initializes_hook_executor_field() {
-        let _key = ScopedEnvKey::set("OCTOS_M11F_REG3_KEY");
-        let tmp = tempfile::tempdir().unwrap();
-        let data_dir = tmp.path().join("profile-data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let profile = fixture_profile("reg3", "OCTOS_M11F_REG3_KEY");
-        let rt = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
-            .await
-            .expect("bootstrap should succeed");
-
-        // #2129: the coding defaults (cargo check / eslint / ruff) merge at
-        // this shared assembly point unconditionally (they are self-gating
-        // via path_filter + requires_bin), so the executor is always Some —
-        // with EXACTLY the defaults when neither config nor plugins add any.
-        let executor = rt
-            .hook_executor
-            .as_ref()
-            .expect("hook_executor must carry the coding defaults");
-        assert_eq!(
-            executor.configs().len(),
-            octos_agent::workspace_policy::coding_default_hooks().len(),
-            "no config/plugin hooks: executor must hold exactly the coding defaults",
-        );
-    }
-
-    /// The removed DOT tool must stay absent across profile/session bootstrap
-    /// and plugin reload, even if old pipeline files remain on disk.
+    /// #2691 deliberately retired DOT execution. An old graph on disk must not
+    /// recreate the tool through profile bootstrap, plugin reload, session
+    /// construction, or the model-facing discovery gateway.
     #[tokio::test]
     async fn profile_runtime_does_not_expose_dot_pipeline() {
-        let _key = ScopedEnvKey::set("OCTOS_NEW07_PIPELINE_FACTORY_KEY");
         let tmp = tempfile::tempdir().unwrap();
+        let _cleanup = super::super::chat_workspace::hidden_fixture_cleanup(tmp.path());
         let data_dir = tmp.path().join("profile-data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        // A leftover legacy graph must not restore the retired tool.
         let graphs = data_dir.join("pipelines");
         std::fs::create_dir_all(&graphs).unwrap();
         std::fs::write(graphs.join("deep_research.dot"), "digraph deep_research {}").unwrap();
-        let profile = fixture_profile("new07", "OCTOS_NEW07_PIPELINE_FACTORY_KEY");
+        let profile = fixture_profile("no-dot", "OCTOS_NO_DOT_TEST_KEY");
         let rt = ProfileRuntime::bootstrap(&profile, &data_dir, None, BootstrapRole::Serve)
             .await
             .expect("bootstrap should succeed");
 
-        assert!(
-            rt.pipeline_factory.is_none(),
-            "DOT factory must not be installed"
-        );
+        assert!(rt.pipeline_factory.is_none());
         assert!(rt.tool_specs.get("run_pipeline").is_none());
         assert!(
             !rt.tool_specs
@@ -3280,6 +2460,7 @@ mod tests {
                 .iter()
                 .any(|tool| tool.name == "run_pipeline")
         );
+
         let reloaded = rt.rebuild_plugin_layer().await.unwrap();
         assert!(reloaded.pipeline_factory.is_none());
         assert!(reloaded.tool_specs.get("run_pipeline").is_none());
@@ -3291,219 +2472,232 @@ mod tests {
         .await
         .unwrap();
         assert!(session.tools.get("run_pipeline").is_none());
+        let error = match session
+            .tools
+            .execute(
+                "discover_tools",
+                &serde_json::json!({"name": "run_pipeline"}),
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("retired tool discovery must report unknown/unavailable"),
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("requested tool is unknown or unavailable"),
+            "unexpected discovery error: {error}"
+        );
     }
 
+    /// The native replacement must retain the profile's shared credential when
+    /// the plugin layer is rebuilt; retiring DOT must not retire synthesis.
     #[tokio::test]
     async fn native_research_synthesis_is_retained_for_plugin_reload() {
-        let _key = ScopedEnvKey::set("OCTOS_NATIVE_RESEARCH_KEY");
         let tmp = tempfile::tempdir().unwrap();
-        let profile = fixture_profile("native-research", "OCTOS_NATIVE_RESEARCH_KEY");
+        let _cleanup = super::super::chat_workspace::hidden_fixture_cleanup(tmp.path());
+        let profile = fixture_profile("native-research", "OCTOS_NATIVE_RESEARCH_TEST_KEY");
         let rt = ProfileRuntime::bootstrap(&profile, tmp.path(), None, BootstrapRole::Serve)
             .await
             .unwrap();
-        let config = rt
-            .plugin_reload
-            .as_ref()
-            .unwrap()
-            .synthesis_config
-            .as_ref()
-            .expect(
-                "serve must inject the current route into native research, including skill reloads",
-            );
-        assert_eq!(config.provider, "openai");
-        assert_eq!(config.model, "gpt-4o-mini");
-        assert_eq!(
-            config.api_key,
-            std::env::var("OCTOS_NATIVE_RESEARCH_KEY").unwrap()
-        );
-    }
+        let reloaded = rt.rebuild_plugin_layer().await.unwrap();
 
-    #[tokio::test]
-    async fn research_lane_router_sends_the_matching_chat_credential() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let capture = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = vec![0; 16384];
-            let n = socket.read(&mut bytes).await.unwrap();
-            let request = String::from_utf8_lossy(&bytes[..n]).to_string();
-            let body = r#"{"id":"test","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-            request
-        });
-        let mut config: Config = serde_json::from_value(serde_json::json!({
-            "provider":"openai", "api_key_env":"CHAT_KEY",
-            "env_vars":{"CHAT_KEY":"wrong-primary-key", "SHARED_KEY":"matching-chat-key"},
-            "fallback_models":[{"provider":"deepseek", "model":"deepseek-v4-flash", "base_url":url, "api_key_env":"SHARED_KEY", "api_type":"openai"}],
-            "sub_providers":[{"key":"cheap", "provider":"deepseek", "model":"deepseek-v4-flash", "base_url":url}]
-        })).unwrap();
-        config.bypass_auth_store = true;
-        let router = build_sub_provider_router(&config).unwrap();
-        let provider = router.resolve("cheap").unwrap();
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            provider.chat(
-                &[octos_core::Message::user("Reply OK")],
-                &[],
-                &octos_llm::ChatConfig::default(),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(response.content.as_deref(), Some("OK"));
-        let request = capture.await.unwrap().to_ascii_lowercase();
-        assert!(request.contains("authorization: bearer matching-chat-key"));
-        assert!(!request.contains("wrong-primary-key"));
-    }
-
-    /// #1935 — a `sub_providers` entry keyed [`GOAL_VERIFIER_LANE_KEY`]
-    /// builds the INDEPENDENT goal-completion verifier lane at profile
-    /// build. `ollama` requires no API key / base_url / model, so the
-    /// construction succeeds offline (no network call is made at build).
-    #[test]
-    fn should_build_goal_verifier_lane_when_sub_provider_configured() {
-        let config = Config {
-            sub_providers: vec![crate::config::SubProviderConfig {
-                key: GOAL_VERIFIER_LANE_KEY.to_string(),
-                provider: "ollama".to_string(),
-                model: Some("qwen3:4b".to_string()),
-                api_key_env: None,
-                base_url: None,
-                description: None,
-                default_context_window: None,
-                max_output_tokens: None,
-                api_type: None,
-            }],
-            ..Default::default()
-        };
-        let lane = build_goal_verifier_provider(&config)
-            .expect("configured goal_verifier lane must build");
-        assert_eq!(
-            lane.model_id(),
-            "qwen3:4b",
-            "verifier lane must run the lane's own model, not the primary",
-        );
-    }
-
-    /// #1935 back-compat default — no `goal_verifier` sub-provider means no
-    /// dedicated lane: the call sites then fall back to the session's own
-    /// provider, which is the pre-#1935 verifier behavior unchanged. A
-    /// sub-provider under a DIFFERENT key must not be picked up either.
-    #[test]
-    fn should_skip_goal_verifier_lane_when_unconfigured() {
-        assert!(
-            build_goal_verifier_provider(&Config::default()).is_none(),
-            "no sub_providers ⇒ no verifier lane (fallback to session provider)",
-        );
-
-        let config = Config {
-            sub_providers: vec![crate::config::SubProviderConfig {
-                key: "cheap".to_string(),
-                provider: "ollama".to_string(),
-                model: Some("qwen3:4b".to_string()),
-                api_key_env: None,
-                base_url: None,
-                description: None,
-                default_context_window: None,
-                max_output_tokens: None,
-                api_type: None,
-            }],
-            ..Default::default()
-        };
-        assert!(
-            build_goal_verifier_provider(&config).is_none(),
-            "a differently-keyed lane must not become the goal verifier",
-        );
-    }
-
-    /// #1935 — duplicate `goal_verifier` lane keys resolve LAST-wins,
-    /// mirroring `ProviderRouter::register_with_full_meta` (and the peer
-    /// model lane's `select_peer_lane`), so the verifier runs on the same
-    /// model a pipeline sub-provider lane with that key would resolve to.
-    #[test]
-    fn should_pick_last_goal_verifier_lane_when_key_duplicated() {
-        let lane = |model: &str| crate::config::SubProviderConfig {
-            key: GOAL_VERIFIER_LANE_KEY.to_string(),
-            provider: "ollama".to_string(),
-            model: Some(model.to_string()),
-            api_key_env: None,
-            base_url: None,
-            description: None,
-            default_context_window: None,
-            max_output_tokens: None,
-            api_type: None,
-        };
-        let config = Config {
-            sub_providers: vec![lane("first-model"), lane("second-model")],
-            ..Default::default()
-        };
-        let provider = build_goal_verifier_provider(&config)
-            .expect("duplicated goal_verifier lane still builds");
-        assert_eq!(provider.model_id(), "second-model", "last lane wins");
-    }
-
-    /// Helper: a key-REQUIRING (`openai`) goal_verifier lane whose credential
-    /// must come from `api_key_env`. The key value is supplied through the
-    /// profile `env_vars` map (the keychain-backed store `resolve_api_key`
-    /// consults after the auth store), so the test never mutates process env.
-    fn openai_goal_verifier_config(api_key_env: &str, env_vars: HashMap<String, String>) -> Config {
-        Config {
-            sub_providers: vec![crate::config::SubProviderConfig {
-                key: GOAL_VERIFIER_LANE_KEY.to_string(),
-                provider: "openai".to_string(),
-                model: Some("gpt-4o-mini".to_string()),
-                api_key_env: Some(api_key_env.to_string()),
-                base_url: None,
-                description: None,
-                default_context_window: None,
-                max_output_tokens: None,
-                api_type: None,
-            }],
-            env_vars,
-            ..Default::default()
+        for runtime in [rt, reloaded] {
+            let config = runtime
+                .plugin_reload
+                .as_ref()
+                .unwrap()
+                .synthesis_config
+                .as_ref()
+                .expect("native research needs synthesis config across reload");
+            assert_eq!(config.provider, "openai");
+            assert_eq!(config.model, "gpt-4o-mini");
+            assert_eq!(config.api_key, "test-key-sk-fake");
         }
     }
 
-    /// #1935 codex blocker (credential isolation) — a lane with `api_key_env`
-    /// SET resolves its credential from that var (here via the profile
-    /// `env_vars` map) and builds.
-    #[test]
-    fn should_resolve_goal_verifier_lane_key_from_its_api_key_env() {
-        let mut env_vars = HashMap::new();
-        env_vars.insert(
-            "OCTOS_TEST_1935_LANE_KEY".to_string(),
-            "lane-secret".to_string(),
+    /// T-0698 acceptance evidence, execution level: on a real macOS host the
+    /// first-boot derived sandbox RUNS the default shell, reads the
+    /// workspace, the system paths and an existing shared skill file, and
+    /// genuinely cannot read the home credentials or the chats roots. The
+    /// body compiles everywhere and runs only on macOS (the Nightly macOS
+    /// legs execute it); other platforms return immediately.
+    #[tokio::test]
+    async fn first_boot_shell_reads_exactly_the_derived_grants_on_macos() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        // First boot: neither shared skill tree exists under the home. The
+        // fixture home must sit in the REAL user home: a tempdir lives under
+        // /private/var/folders, which the derived system grants legitimately
+        // cover — a "secret" planted there would be readable for the right
+        // reason and prove nothing.
+        let home = tempfile::Builder::new()
+            .prefix("t0698-first-boot-")
+            .tempdir_in(std::env::home_dir().expect("a home dir"))
+            .unwrap();
+        let (grants, strict) = derive_sandbox_read_grants(home.path());
+        assert!(strict);
+        // The workspace too lives in the real home (a SIBLING of the
+        // secrets home, so neither grant covers the other): a tempdir under
+        // /private/var/folders would be readable through the system grants
+        // even if the cwd grant vanished (review round 2).
+        let work = tempfile::Builder::new()
+            .prefix("t0698-work-")
+            .tempdir_in(std::env::home_dir().expect("a home dir"))
+            .unwrap();
+        std::fs::write(work.path().join("note.txt"), "workspace-ok").unwrap();
+        let credentials = home.path().join("credentials");
+        std::fs::write(&credentials, "home-secret").unwrap();
+        let chats_secret = home.path().join("chats").join("abc");
+        std::fs::create_dir_all(&chats_secret).unwrap();
+        let chats_secret = chats_secret.join("secret.txt");
+        std::fs::write(&chats_secret, "chat-secret").unwrap();
+        let config = octos_agent::SandboxConfig {
+            read_allow_paths: grants,
+            strict_read_paths: strict,
+            ..Default::default()
+        };
+        let sandbox = octos_agent::sandbox::create_sandbox(&config);
+        if sandbox.is_noop() {
+            eprintln!("T-0698 evidence: SKIP — no confining backend on this host");
+            return;
+        }
+        let run = |cmd: String| {
+            let cwd = work.path().to_path_buf();
+            let sandbox = &sandbox;
+            async move {
+                let out = sandbox
+                    .wrap_command(&cmd, &cwd)
+                    .output()
+                    .await
+                    .expect("sandboxed command spawns");
+                (
+                    out.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            }
+        };
+        let cwd = std::fs::canonicalize(work.path()).unwrap();
+        let home = std::fs::canonicalize(home.path()).unwrap();
+        let credentials = home.join("credentials");
+        let chats_secret = home.join("chats").join("abc").join("secret.txt");
+
+        // Positive: the shell itself runs, the workspace and the system
+        // paths stay readable.
+        let (code, err) = run("echo shell-ok".to_string()).await;
+        assert_eq!(code, 0, "default shell must run: {err}");
+        let (code, err) = run(format!("cat {}/note.txt", cwd.display())).await;
+        assert_eq!(code, 0, "workspace must stay readable: {err}");
+        let (code, err) = run("cat /etc/hosts".to_string()).await;
+        assert_eq!(code, 0, "system paths must stay readable: {err}");
+
+        // Negative: the home credentials and the chats roots are NOT
+        // readable — the first boot must not fall back to a global read.
+        let (code, err) = run(format!("cat {}", credentials.display())).await;
+        assert!(code != 0, "home credentials must be unreadable: {err}");
+        eprintln!("T-0698 evidence: cat credentials -> exit {code} (denied)");
+        let (code, err) = run(format!("cat {}", chats_secret.display())).await;
+        assert!(code != 0, "chats root must be unreadable: {err}");
+        eprintln!("T-0698 evidence: cat chats/abc/secret.txt -> exit {code} (denied)");
+
+        // With a shared skill tree present, its files ARE readable — again
+        // under the real home so readability can only come from the derived
+        // grant, never from a system-path overlap.
+        let home2 = tempfile::Builder::new()
+            .prefix("t0698-shared-")
+            .tempdir_in(std::env::home_dir().expect("a home dir"))
+            .unwrap();
+        let skill = home2
+            .path()
+            .join(octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR)
+            .join("skill.txt");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "skill-ok").unwrap();
+        let (grants2, strict2) = derive_sandbox_read_grants(home2.path());
+        let config2 = octos_agent::SandboxConfig {
+            read_allow_paths: grants2,
+            strict_read_paths: strict2,
+            ..Default::default()
+        };
+        let sandbox2 = octos_agent::sandbox::create_sandbox(&config2);
+        let skill = std::fs::canonicalize(&skill).unwrap();
+        let out = sandbox2
+            .wrap_command(&format!("cat {}", skill.display()), work.path())
+            .output()
+            .await
+            .expect("sandboxed command spawns");
+        assert!(
+            out.status.success(),
+            "an existing shared skill file must be readable: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        let config = openai_goal_verifier_config("OCTOS_TEST_1935_LANE_KEY", env_vars);
-        let lane = build_goal_verifier_provider(&config)
-            .expect("lane with a resolvable api_key_env must build");
-        assert_eq!(lane.model_id(), "gpt-4o-mini");
+        eprintln!("T-0698 evidence: cat bundled-app-skills/skill.txt -> exit 0 (readable)");
     }
 
-    /// #1935 codex blocker (credential isolation) — a lane whose
-    /// `api_key_env` names an UNSET var must yield `None` (warn + fail-open
-    /// to the session provider), NEVER silently borrow a same-provider
-    /// credential from the global auth store.
-    ///
-    /// STRUCTURAL pin, stated plainly: this test seeds NO auth store — tests
-    /// must not write the user's global `auth.json`, so the auth-store-wins
-    /// failure mode is not literally reproduced here. What the test pins is
-    /// the mechanism that makes that failure impossible:
-    /// `build_goal_verifier_provider` sets `bypass_auth_store`, which removes
-    /// the auth-store arm from `resolve_api_key` entirely, so this assertion
-    /// is deterministic on ANY host — including one where `octos auth login
-    /// -p openai` has stored a credential that the non-bypassed chain would
-    /// have returned before ever consulting the lane's env var.
+    /// T-0698: a first boot with NEITHER shared skill tree derives the
+    /// system paths under strict — never an empty list (which macOS would
+    /// widen into a global `file-read*`).
     #[test]
-    fn should_refuse_goal_verifier_lane_when_api_key_env_unset_even_with_auth_store() {
-        let config =
-            openai_goal_verifier_config("OCTOS_TEST_1935_DEFINITELY_UNSET_KEY", HashMap::new());
-        assert!(
-            build_goal_verifier_provider(&config).is_none(),
-            "unset lane api_key_env must fail the lane build (fail-open to the \
-             session provider), not fall back to the auth store's credential",
+    fn should_derive_system_grants_when_no_shared_skill_dirs_exist() {
+        let home = tempfile::tempdir().unwrap();
+        let (grants, strict) = derive_sandbox_read_grants(home.path());
+        assert!(strict);
+        assert!(grants.iter().all(|path| Path::new(path).is_absolute()));
+        assert!(!grants.iter().any(|path| path.contains("skills")));
+        // The system paths exist on macOS/Linux; Windows has none of them
+        // and AppContainer appends its own WINDOWS_READ_ALLOW_PATHS, so an
+        // empty list there is correct too — the cross-platform invariant is
+        // strict + no widening, not a particular length.
+        #[cfg(unix)]
+        assert!(!grants.is_empty());
+    }
+
+    /// T-0698: each existing shared tree is granted by its own exact path,
+    /// never widened by the other's absence.
+    #[test]
+    fn should_grant_only_the_shared_skill_dirs_that_exist() {
+        let home = tempfile::tempdir().unwrap();
+        let bundled = home
+            .path()
+            .join(octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR);
+        let platform = home
+            .path()
+            .join(octos_agent::bootstrap::PLATFORM_SKILLS_DIR);
+        std::fs::create_dir_all(&bundled).unwrap();
+        let (grants, strict) = derive_sandbox_read_grants(home.path());
+        assert!(!strict && grants == [bundled.to_string_lossy().into_owned()]);
+        std::fs::create_dir_all(&platform).unwrap();
+        let (grants, _) = derive_sandbox_read_grants(home.path());
+        assert_eq!(
+            grants,
+            [
+                bundled.to_string_lossy().into_owned(),
+                platform.to_string_lossy().into_owned(),
+            ]
         );
+        std::fs::remove_dir_all(&bundled).unwrap();
+        let (grants, strict) = derive_sandbox_read_grants(home.path());
+        assert!(!strict && grants == [platform.to_string_lossy().into_owned()]);
+    }
+}
+
+/// alan0x r3: the mid-build-move retry budget — after this many moved
+/// attempts a rebuild is refused instead of cached (its after-scan
+/// fingerprint matches the settled disk, so caching would serve the stale
+/// prompt indefinitely).
+fn rebuild_move_budget_exhausted(attempts: usize) -> bool {
+    attempts >= 3
+}
+
+#[cfg(test)]
+mod rebuild_settle_tests {
+    // Movement retries while the budget lasts, then refuses.
+    #[test]
+    fn should_refuse_only_after_the_move_budget() {
+        assert!(!super::rebuild_move_budget_exhausted(1));
+        assert!(!super::rebuild_move_budget_exhausted(2));
+        assert!(super::rebuild_move_budget_exhausted(3));
     }
 }

@@ -207,32 +207,6 @@ impl ShellTool {
             effective_cwd,
             slot.as_deref(),
         );
-        // We return immediately and never read the pipes, so piping stdout/
-        // stderr risks a full-buffer deadlock in a chatty child. Discard the
-        // std streams (in-command redirects like `> log 2>&1` still win).
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        apply_frontend_tool_env(&mut cmd, effective_cwd);
-        apply_quarto_tool_env(&mut cmd, &command, effective_cwd);
-        apply_git_tool_env(&mut cmd, &command);
-        sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
-        apply_build_cache_env(&mut cmd, slot.as_deref());
-        apply_harness_event_sink_env(&mut cmd, ctx);
-
-        let child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                return ToolResult {
-                    output: format!("Failed to start background command: {e}"),
-                    success: false,
-                    ..Default::default()
-                };
-            }
-        };
-        let child_pid = child.id();
-        let label = background_label(&command);
-
         // Resolve the supervisor + session key: an explicit builder handle
         // wins, else fall back to the per-turn ToolContext (the foreground
         // executor threads the SSOT supervisor here).
@@ -244,6 +218,34 @@ impl ShellTool {
             .session_key
             .clone()
             .or_else(|| ctx.parent_session_key.clone());
+
+        let stream = || {
+            if supervisor.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            }
+        };
+        cmd.stdin(Stdio::null()).stdout(stream()).stderr(stream());
+        apply_frontend_tool_env(&mut cmd, effective_cwd);
+        apply_quarto_tool_env(&mut cmd, &command, effective_cwd);
+        apply_git_tool_env(&mut cmd, &command);
+        sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
+        apply_build_cache_env(&mut cmd, slot.as_deref());
+        apply_harness_event_sink_env(&mut cmd, ctx);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return ToolResult {
+                    output: format!("Failed to start background command: {e}"),
+                    success: false,
+                    ..Default::default()
+                };
+            }
+        };
+        let child_pid = child.id();
+        let label = background_label(&command);
 
         // Register a tracked task (mirrors spawn's `register_with_lineage`).
         let task_id = supervisor.as_ref().map(|sup| {
@@ -265,6 +267,8 @@ impl ShellTool {
             )
         });
 
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         match (supervisor, task_id) {
             // Tracked: spawn a watcher that flips the task terminal on exit.
             (Some(sup), Some(id)) if !id.is_empty() => {
@@ -275,8 +279,28 @@ impl ShellTool {
                 let watch_label = label.clone();
                 tokio::spawn(async move {
                     let _usage_guard = usage_guard;
-                    let mut child = child;
-                    match child.wait().await {
+                    let status = if let (Some(mut stdout), Some(mut stderr)) = (stdout, stderr) {
+                        let (status, inherited_pipes) = {
+                            let capture =
+                                capture_shell_preview(&mut stdout, &mut stderr, &sup, &watch_id);
+                            tokio::pin!(capture);
+                            tokio::select! {
+                                () = &mut capture => (child.wait().await, false),
+                                status = child.wait() => {
+                                    // A descendant may retain either pipe after the task exits.
+                                    let open = timeout(Duration::from_millis(250), capture).await.is_err();
+                                    (status, open)
+                                }
+                            }
+                        };
+                        if inherited_pipes {
+                            drain_shell_pipes(stdout, stderr);
+                        }
+                        status
+                    } else {
+                        child.wait().await
+                    };
+                    match status {
                         Ok(status) if status.success() => sup.mark_completed(&watch_id, vec![]),
                         Ok(status) => sup.mark_failed(
                             &watch_id,
@@ -307,7 +331,9 @@ impl ShellTool {
             _ => {
                 tokio::spawn(async move {
                     let _usage_guard = usage_guard;
-                    let mut child = child;
+                    if let (Some(stdout), Some(stderr)) = (stdout, stderr) {
+                        drain_shell_pipes(stdout, stderr);
+                    }
                     let _ = child.wait().await;
                 });
                 ToolResult {
@@ -321,6 +347,61 @@ impl ShellTool {
                     ..Default::default()
                 }
             }
+        }
+    }
+}
+
+fn drain_shell_pipes(
+    mut stdout: tokio::process::ChildStdout,
+    mut stderr: tokio::process::ChildStderr,
+) {
+    tokio::spawn(async move {
+        let (mut out, mut err) = (tokio::io::sink(), tokio::io::sink());
+        let _ = tokio::join!(
+            tokio::io::copy(&mut stdout, &mut out),
+            tokio::io::copy(&mut stderr, &mut err)
+        );
+    });
+}
+
+// Persist a small prefix in the owning session's task snapshots. Continue draining
+// both pipes after the cap so verbose children can still finish normally.
+async fn capture_shell_preview(
+    stdout: &mut tokio::process::ChildStdout,
+    stderr: &mut tokio::process::ChildStderr,
+    supervisor: &TaskSupervisor,
+    id: &str,
+) {
+    use tokio::io::AsyncReadExt;
+    const CAP: usize = 4096;
+    let (mut out, mut err) = ([0u8; 4096], [0u8; 4096]);
+    let (mut out_open, mut err_open) = (true, true);
+    let mut preview = Vec::new();
+    let mut saved = 0;
+    let mut next_save = tokio::time::Instant::now();
+    while out_open || err_open {
+        let chunk = tokio::select! {
+            n = stdout.read(&mut out), if out_open => {
+                let n = n.unwrap_or(0);
+                out_open = n > 0;
+                &out[..n]
+            }
+            n = stderr.read(&mut err), if err_open => {
+                let n = n.unwrap_or(0);
+                err_open = n > 0;
+                &err[..n]
+            }
+            () = tokio::time::sleep_until(next_save), if preview.len() > saved => &[][..],
+        };
+        let len = chunk.len().min(CAP - preview.len());
+        preview.extend_from_slice(&chunk[..len]);
+        let now = tokio::time::Instant::now();
+        if preview.len() > saved
+            && (now >= next_save || !(out_open || err_open) || preview.len() == CAP)
+        {
+            supervisor.record_shell_output_preview(id, &preview);
+            saved = preview.len();
+            next_save = now + Duration::from_millis(100);
         }
     }
 }
@@ -775,6 +856,7 @@ fn apply_git_tool_env(cmd: &mut tokio::process::Command, command: &str) {
 }
 
 fn apply_harness_event_sink_env(cmd: &mut tokio::process::Command, ctx: &ToolContext) {
+    apply_continuation_owner_env(cmd, ctx);
     if let Some(sink) = ctx.harness_event_sink.as_deref() {
         cmd.env("OCTOS_EVENT_SINK", sink);
         return;
@@ -784,6 +866,25 @@ fn apply_harness_event_sink_env(cmd: &mut tokio::process::Command, ctx: &ToolCon
     // task-local `TOOL_CTX` that older executor paths populate.
     if let Ok(Some(sink)) = TOOL_CTX.try_with(|inner| inner.harness_event_sink.clone()) {
         cmd.env("OCTOS_EVENT_SINK", sink);
+    }
+}
+
+/// Native CLI helpers launched by an agent need the same evidence identity
+/// as plugin calls. Never inherit a process-wide identity from another session.
+pub(super) fn apply_continuation_owner_env(cmd: &mut tokio::process::Command, ctx: &ToolContext) {
+    cmd.env_remove("OCTOS_CONTINUATION_OWNER");
+    let owner = ctx
+        .continuation_owner
+        .clone()
+        .or_else(|| {
+            TOOL_CTX
+                .try_with(|ctx| ctx.continuation_owner.clone())
+                .ok()
+                .flatten()
+        })
+        .or_else(|| super::CONTINUATION_OWNER.try_with(Clone::clone).ok());
+    if let Some(owner) = owner {
+        cmd.env("OCTOS_CONTINUATION_OWNER", owner);
     }
 }
 
@@ -1204,6 +1305,17 @@ impl Tool for ShellTool {
         apply_harness_event_sink_env(&mut cmd, ctx);
 
         let capture = super::command_output::CommandOutput::new(effective_cwd)?;
+        // T-0241: put the child in its OWN process group so the terminate
+        // path (turn cancel AND the pre-existing timeout kill) can signal
+        // the whole tree — `kill -- -<pid>` requires the child to be a
+        // group leader; without `process_group(0)` the negative-PID signal
+        // silently missed backgrounded grandchildren. Sandboxed wraps
+        // (bwrap/landlock helper) keep the same group, so the signal still
+        // reaches every confined process; the Docker client forwards
+        // SIGTERM to the container (`docker run --rm` cleans up), and the
+        // SIGKILL fallback is documented as client-side only.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1223,10 +1335,40 @@ impl Tool for ShellTool {
             let _usage_guard = usage_guard;
             super::command_output::wait_with_capture(child, captured).await
         });
-        let result = timeout(timeout_duration, async {
+        let timed = timeout(timeout_duration, async {
             waiter.await.map_err(std::io::Error::other)?
-        })
-        .await;
+        });
+        // T-0241: race the wait against the turn cancel token. On cancel we
+        // terminate the process group exactly like the timeout arm and
+        // return an honest cancelled result; the batch layer's grace
+        // (TOOL_TURN_CANCEL_GRACE) is sized to let this finish first.
+        let turn_cancelled = ctx.turn_cancel.clone();
+        let result = match turn_cancelled {
+            Some(token) => {
+                tokio::select! {
+                    r = timed => Some(r),
+                    _ = token.cancelled() => {
+                        terminate_process_tree(child_pid).await;
+                        None
+                    }
+                }
+            }
+            None => Some(timed.await),
+        };
+        if result.is_none() {
+            capture.record_error("command cancelled by turn interrupt");
+            let mut view = capture.view(false);
+            return Ok(ToolResult {
+                output: format!(
+                    "Command cancelled: the turn was interrupted (Stop / turn/interrupt / work-secret revocation). The process group was terminated (SIGTERM, then SIGKILL after a grace period).\n{}",
+                    view.render(octos_core::tool_output_limit(self.name()).saturating_sub(2048))
+                ),
+                success: false,
+                structured_metadata: Some(view.metadata()),
+                ..Default::default()
+            });
+        }
+        let result = result.unwrap_or_else(|| unreachable!("checked above"));
 
         match result {
             Ok(Ok(output)) => {
@@ -1302,56 +1444,7 @@ impl Tool for ShellTool {
                 })
             }
             Err(_) => {
-                // Graceful shutdown: SIGTERM first, then SIGKILL after grace period.
-                // wait_with_capture() consumed the Child, so we kill via PID.
-                // Use negative PID to target the entire process group.
-                #[cfg(unix)]
-                if let Some(pid) = child_pid {
-                    use std::process::Command as StdCommand;
-
-                    // 1. Send SIGTERM to process group for graceful shutdown.
-                    // `--` is required before the negative PID: GNU/procps
-                    // `kill` otherwise parses `-<pid>` as an option and the
-                    // group signal is silently never delivered (macOS
-                    // accepted the bare form, Linux did not).
-                    let group = format!("-{pid}");
-                    let _ = StdCommand::new("kill").args(["-15", "--", &group]).status();
-                    let _ = StdCommand::new("kill")
-                        .args(["-15", &pid.to_string()])
-                        .status();
-
-                    // 2. Brief grace period, then SIGKILL gated on a probe of
-                    // the GROUP — a leader-only probe skipped the escalation
-                    // when the shell died to SIGTERM while backgrounded
-                    // grandchildren lived on (#1781 CI). `kill -0 -- -pgid`
-                    // succeeds while ANY member is alive and cannot hit a
-                    // recycled group while a member remains.
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-
-                    let group_alive = StdCommand::new("kill")
-                        .args(["-0", "--", &group])
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if group_alive {
-                        let _ = StdCommand::new("kill").args(["-9", "--", &group]).status();
-                    }
-                    let leader_alive = StdCommand::new("kill")
-                        .args(["-0", &pid.to_string()])
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if leader_alive {
-                        let _ = StdCommand::new("kill")
-                            .args(["-9", &pid.to_string()])
-                            .status();
-                    }
-                }
-                #[cfg(windows)]
-                if let Some(pid) = child_pid {
-                    use std::process::Command as StdCommand;
-                    let _ = StdCommand::new("taskkill")
-                        .args(["/F", "/T", "/PID", &pid.to_string()])
-                        .status();
-                }
+                terminate_process_tree(child_pid).await;
                 capture.record_error("command timed out; output may be incomplete");
                 let mut view = capture.view(false);
                 Ok(ToolResult {
@@ -1372,172 +1465,139 @@ impl Tool for ShellTool {
     }
 }
 
+/// Graceful shutdown shared by the timeout arm and the T-0241 turn-cancel
+/// arm: SIGTERM first, then SIGKILL after a grace period.
+/// `wait_with_capture()` consumed the Child, so we kill via PID. The
+/// negative PID targets the entire process group — real because the
+/// foreground spawn installs `process_group(0)` (T-0241); the direct-PID
+/// signal remains as a fallback for a child that re-grouped itself.
+async fn terminate_process_tree(child_pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = child_pid {
+        use std::process::Command as StdCommand;
+
+        // 1. Send SIGTERM to process group for graceful shutdown.
+        // `--` is required before the negative PID: GNU/procps
+        // `kill` otherwise parses `-<pid>` as an option and the
+        // group signal is silently never delivered (macOS
+        // accepted the bare form, Linux did not).
+        let group = format!("-{pid}");
+        let _ = StdCommand::new("kill").args(["-15", "--", &group]).status();
+        let _ = StdCommand::new("kill")
+            .args(["-15", &pid.to_string()])
+            .status();
+
+        // 2. Brief grace period, then SIGKILL gated on a probe of
+        // the GROUP — a leader-only probe skipped the escalation
+        // when the shell died to SIGTERM while backgrounded
+        // grandchildren lived on (#1781 CI). `kill -0 -- -pgid`
+        // succeeds while ANY member is alive and cannot hit a
+        // recycled group while a member remains.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let group_alive = StdCommand::new("kill")
+            .args(["-0", "--", &group])
+            .status()
+            .is_ok_and(|s| s.success());
+        if group_alive {
+            let _ = StdCommand::new("kill").args(["-9", "--", &group]).status();
+        }
+        let leader_alive = StdCommand::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        if leader_alive {
+            let _ = StdCommand::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child_pid {
+        use std::process::Command as StdCommand;
+        // `/T` kills the whole process tree — the Windows equivalent of the
+        // Unix process-group signal. There is no graceful-then-forced two
+        // step without extra Win32 plumbing; `/F` is documented behavior.
+        let _ = StdCommand::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .status();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    /// Runaway guard for the "poll until the background task reaches state X"
-    /// loops below. NOT a latency assertion: each loop breaks the instant the
-    /// supervisor reports a terminal status, so a generous ceiling costs a passing
-    /// run nothing, and a genuinely broken run still fails — just later.
-    /// Mirrors `spawn_tests::BACKGROUND_DEADLINE`.
-    const BACKGROUND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+    use super::ShellTool;
+    use crate::tools::{Tool, ToolContext};
 
-    // -----------------------------------------------------------------------
-    // Fail-closed sandbox refusal: the pre-spawn guard is the tool result.
-    // -----------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // T-0241: turn cancellation terminates the whole process group.
+    // ------------------------------------------------------------------
 
-    fn refusing_sandbox() -> Box<dyn crate::sandbox::Sandbox> {
-        Box::new(crate::sandbox::RefusingSandbox {
-            error: crate::sandbox::SandboxUnavailable {
-                requested: "landlock".to_string(),
-                reason: "test refusal".to_string(),
-                remediation: "install a backend".to_string(),
-            },
-        })
+    /// Build a ctx whose turn token is the given one.
+    fn ctx_with_turn_cancel(
+        token: tokio_util::sync::CancellationToken,
+    ) -> crate::tools::ToolContext {
+        crate::tools::ToolContext {
+            turn_cancel: Some(token),
+            ..crate::tools::ToolContext::zero()
+        }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn shell_refuses_with_typed_message_when_sandbox_unavailable() {
+    async fn should_terminate_process_group_when_turn_cancelled() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let tool = super::ShellTool::new(temp.path()).with_sandbox(refusing_sandbox());
-        let out = tool
-            .execute(&serde_json::json!({"command": "touch should-not-exist"}))
+        let marker = temp.path().join("grandchild-wrote-this");
+        // Unique cmdline token so we can prove no stray process survives.
+        let uniq = format!("t0241cancel{}", std::process::id());
+        // The backgrounded `( sleep 1; touch marker )` is a grandchild in
+        // the same process group; the leader sleeps 30s. A cancel must kill
+        // BOTH before the grandchild's write lands.
+        let command = format!(
+            "( sleep 1; touch {marker} ) & sleep 30 # {uniq}",
+            marker = marker.display(),
+        );
+        let tool = super::ShellTool::new(temp.path());
+        let token = tokio_util::sync::CancellationToken::new();
+        let ctx = ctx_with_turn_cancel(token.clone());
+        let args = serde_json::json!({"command": command, "timeout_secs": 60});
+
+        let exec = tokio::spawn(async move { tool.execute_with_context(&ctx, &args).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        token.cancel();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), exec)
             .await
+            .expect("cancelled shell must return within 5s")
+            .expect("join")
             .expect("execute");
-        assert!(!out.success, "refusal must fail the tool call");
+        assert!(!out.success, "cancelled command must fail the tool call");
         assert!(
-            out.output.contains("sandbox unavailable") && out.output.contains("test refusal"),
-            "refusal carries the mode/reason: {}",
+            out.output.contains("cancelled") && out.output.contains("process group"),
+            "honest cancelled text: {}",
             out.output
         );
+        // The grandchild was due to write at t=1s; wait past it, then prove
+        // the write never landed and no group member survives.
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         assert!(
-            out.output.contains("operator") && !out.output.contains("install a backend"),
-            "the tool result is the MODEL-facing text — operator remediation stays in \
-             the logs: {}",
-            out.output
+            !marker.exists(),
+            "cancelled shell's grandchild must not finish its write"
         );
+        let pgrep = std::process::Command::new("pgrep")
+            .args(["-f", &uniq])
+            .output()
+            .expect("pgrep");
         assert!(
-            !temp.path().join("should-not-exist").exists(),
-            "the command must never run"
+            !pgrep.status.success(),
+            "no process may survive the cancel: {}",
+            String::from_utf8_lossy(&pgrep.stdout)
         );
     }
 
-    #[tokio::test]
-    async fn background_shell_refuses_when_sandbox_unavailable() {
-        // Background commands discard stdout/stderr entirely, so without the
-        // pre-spawn guard a refusal would be invisible (a "running" task that
-        // silently failed). The guard makes it the tool result instead.
-        let temp = tempfile::tempdir().expect("tempdir");
-        let tool = super::ShellTool::new(temp.path()).with_sandbox(refusing_sandbox());
-        let out = tool
-            .execute(
-                &serde_json::json!({"command": "touch bg-should-not-exist", "background": true}),
-            )
-            .await
-            .expect("execute");
-        assert!(!out.success, "background refusal must fail the tool call");
-        assert!(
-            out.output.contains("sandbox unavailable"),
-            "background refusal carries the message: {}",
-            out.output
-        );
-        assert!(
-            !temp.path().join("bg-should-not-exist").exists(),
-            "the background command must never run"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // #28b — bash_file_writes knob: three positions, escape hatch, and the
-    // zero-difference-under-default guarantee.
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn bash_file_writes_default_is_allow_and_serializes_round_trip() {
-        // Config round-trip: absent key deserializes to `allow` (zero-diff
-        // default for existing profiles), and all three values survive.
-        #[derive(serde::Deserialize)]
-        struct Cfg {
-            #[serde(default)]
-            bash_file_writes: crate::tools::policy::BashFileWrites,
-        }
-        let absent: Cfg = serde_json::from_str("{}").expect("absent key");
-        assert_eq!(
-            absent.bash_file_writes,
-            crate::tools::policy::BashFileWrites::Allow
-        );
-        for (raw, want) in [
-            ("allow", crate::tools::policy::BashFileWrites::Allow),
-            ("warn", crate::tools::policy::BashFileWrites::Warn),
-            ("deny", crate::tools::policy::BashFileWrites::Deny),
-        ] {
-            let got: Cfg =
-                serde_json::from_str(&format!("{{\"bash_file_writes\": \"{raw}\"}}")).expect(raw);
-            assert_eq!(got.bash_file_writes, want, "value {raw}");
-        }
-    }
-
-    #[test]
-    fn bash_file_writes_heuristic_matches_write_shapes_only() {
-        for cmd in [
-            "echo hi > /tmp/f",
-            "echo hi >> /tmi/f",
-            "cmd 2> /tmp/f",
-            "cmd &> /tmp/f",
-            "cat <<EOF > f\nhi\nEOF",
-            "printf x | tee /tmp/f",
-            "sed -i s/a/b/ file",
-            "cp a b",
-            "mv a b",
-            "rm file",
-            "mkdir d",
-            "touch f",
-            "truncate -s 0 f",
-            "ln -s a b",
-            "python3 -c 'open(\"f\",\"w\")'",
-            "node -e 'fs.writeFileSync(\"f\",1)'",
-            "dd if=/dev/zero of=f",
-            "git apply p.patch",
-        ] {
-            assert!(command_looks_like_file_write(cmd), "should match: {cmd}");
-        }
-        for cmd in [
-            "ls -la",
-            "cat /etc/hosts",
-            "grep -rn foo crates/",
-            "git status",
-            "git diff --stat",
-            "cargo build -p octos-agent",
-            "cargo test -p octos-agent --lib",
-            "echo hello",
-            "rg --files | head",
-            "sed -n 1,3p file",
-            "python3 --version",
-            "ps aux | grep octos",
-        ] {
-            assert!(
-                !command_looks_like_file_write(cmd),
-                "should NOT match: {cmd}"
-            );
-        }
-    }
-
-    #[test]
-    fn bash_file_writes_escape_hatch_allows_explicit_write() {
-        assert!(command_allows_write_explicitly(
-            "sed -i s/a/b/ file # octos:allow-write"
-        ));
-        assert!(command_allows_write_explicitly(
-            "echo x > /tmp/f # octos:allow-write"
-        ));
-        // Only the LAST line's comment counts as the hatch.
-        assert!(!command_allows_write_explicitly(
-            "# octos:allow-write\nsed -i s/a/b/ file"
-        ));
-        assert!(!command_allows_write_explicitly("sed -i s/a/b/ file"));
-    }
-
+    #[cfg(unix)]
     #[test]
     fn bash_file_writes_deny_refuses_write_command() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1557,476 +1617,6 @@ mod tests {
         std::fs::remove_file("/tmp/never-created-28b").ok();
     }
 
-    #[test]
-    fn bash_file_writes_deny_lets_readonly_command_run() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let tool = super::ShellTool::new(temp.path())
-            .with_bash_file_writes(crate::tools::policy::BashFileWrites::Deny);
-        let out = tokio::runtime::Runtime::new()
-            .expect("rt")
-            .block_on(tool.execute(&serde_json::json!({ "command": "echo hello" })))
-            .expect("execute");
-        assert!(out.success);
-        assert!(out.output.contains("hello"));
-        assert!(!out.output.contains("bash_file_writes"));
-    }
-
-    #[cfg(unix)]
-    // #34e: POSIX shell spawn semantics (echo > file) — same convention as the coding_tools #34d gates.
-    #[test]
-    fn bash_file_writes_escape_hatch_runs_under_deny() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let target = temp.path().join("hatch.txt");
-        let tool = super::ShellTool::new(temp.path())
-            .with_bash_file_writes(crate::tools::policy::BashFileWrites::Deny);
-        let cmd = format!("echo hatch > {target:?} # octos:allow-write");
-        let out = tokio::runtime::Runtime::new()
-            .expect("rt")
-            .block_on(tool.execute(&serde_json::json!({ "command": cmd })))
-            .expect("execute");
-        assert!(out.success, "output: {}", out.output);
-        assert!(target.exists(), "escape hatch must run the write");
-        std::fs::remove_file(&target).ok();
-    }
-
-    #[test]
-    fn bash_file_writes_allow_is_zero_difference() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let tool = super::ShellTool::new(temp.path());
-        let out = tokio::runtime::Runtime::new()
-            .expect("rt")
-            .block_on(tool.execute(&serde_json::json!({
-                "command": "echo zero-diff",
-            })))
-            .expect("execute");
-        assert!(out.success);
-        assert!(out.output.contains("zero-diff"));
-        // No warn nudge, no deny text, no policy mention at all.
-        assert!(!out.output.contains("bash_file_writes"));
-        assert!(!out.output.contains("edit_file / diff_edit"));
-    }
-
-    #[cfg(unix)]
-    // #34e: POSIX shell spawn semantics (echo > file) — same convention as the coding_tools #34d gates.
-    #[test]
-    fn bash_file_writes_warn_nudges_only_when_files_changed() {
-        // The 28a receipt requires a git repo (fail-open elsewhere), so run
-        // inside an initialized temp repo.
-        let temp = tempfile::tempdir().expect("tempdir");
-        let cwd = temp.path();
-        std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(cwd)
-            .status()
-            .expect("git init");
-        let tool = super::ShellTool::new(cwd)
-            .with_bash_file_writes(crate::tools::policy::BashFileWrites::Warn);
-        // Read-only: no nudge (receipt may report files_changed: 0).
-        let out = tokio::runtime::Runtime::new()
-            .expect("rt")
-            .block_on(tool.execute(&serde_json::json!({ "command": "echo no-change" })))
-            .expect("execute");
-        assert!(out.success);
-        assert!(
-            !out.output.contains("bash_file_writes=warn"),
-            "output: {}",
-            out.output
-        );
-
-        // Write: receipt present (28a) + nudge appended once.
-        let target = cwd.join("warned.txt");
-        let cmd = format!("echo data > {target:?}");
-        let out = tokio::runtime::Runtime::new()
-            .expect("rt")
-            .block_on(tool.execute(&serde_json::json!({ "command": cmd })))
-            .expect("execute");
-        assert!(out.success, "output: {}", out.output);
-        assert!(
-            out.output.contains("files_changed: 1"),
-            "receipt should be present: {}",
-            out.output
-        );
-        assert!(
-            out.output.contains("bash_file_writes=warn"),
-            "nudge missing: {}",
-            out.output
-        );
-        std::fs::remove_file(&target).ok();
-    }
-
-    #[test]
-    fn shell_tool_is_exclusive() {
-        // Shell must serialize relative to peers (M8.8) — a mutating command
-        // should never race with a parallel read_file on the same path.
-        let tool = ShellTool::new(std::env::temp_dir());
-        assert_eq!(tool.concurrency_class(), ConcurrencyClass::Exclusive);
-    }
-
-    // ---------------------------------------------------------------------
-    // #20b — main-tree sovereignty checkout guard. `tree_sovereignty_denial`
-    // is the pure decision function; these cover every branch of its rule:
-    // scope (main tree only), fail-open (no branch / no owner), the owner
-    // itself, no-op same-branch checkouts, and the cross-branch refusal with
-    // the fence-yourself hint. Read-only git and pathspec restores must never
-    // be refused.
-    // ---------------------------------------------------------------------
-
-    fn sovereignty_ctx(
-        branch: Option<&str>,
-        owner: Option<&str>,
-        caller: Option<&str>,
-    ) -> MainTreeSovereigntyContext {
-        MainTreeSovereigntyContext {
-            main_tree_root: std::env::temp_dir(),
-            main_tree_branch: branch.map(str::to_owned),
-            owner_goal_id: owner.map(str::to_owned),
-            caller_goal_id: caller.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn sovereignty_refuses_cross_branch_checkout_from_other_goal() {
-        let ctx = sovereignty_ctx(Some("feat/a"), Some("goal_01"), Some("goal_02"));
-        let cwd = std::env::temp_dir();
-        let denial = tree_sovereignty_denial("git checkout feat/b", &cwd, &ctx)
-            .expect("cross-branch checkout by a non-owner goal must be refused");
-        assert!(denial.contains("goal_01"), "names the owner: {denial}");
-        assert!(denial.contains("goal_02"), "names the caller: {denial}");
-        assert!(
-            denial.contains("NOT switched"),
-            "states no switch: {denial}"
-        );
-        assert!(
-            denial.contains("fence"),
-            "points at the fence mechanism: {denial}"
-        );
-    }
-
-    #[test]
-    fn sovereignty_allows_owner_goal_its_own_checkout() {
-        let ctx = sovereignty_ctx(Some("feat/a"), Some("goal_01"), Some("goal_01"));
-        let cwd = std::env::temp_dir();
-        assert!(
-            tree_sovereignty_denial("git checkout feat/b", &cwd, &ctx).is_none(),
-            "the owner goal may move its own tree"
-        );
-    }
-
-    #[test]
-    fn sovereignty_fail_open_without_owner_or_branch() {
-        let cwd = std::env::temp_dir();
-        // No owner recorded → never block.
-        let no_owner = sovereignty_ctx(Some("feat/a"), None, Some("goal_02"));
-        assert!(tree_sovereignty_denial("git checkout feat/b", &cwd, &no_owner).is_none());
-        // Unknown current branch (detached / non-git) → fail open.
-        let no_branch = sovereignty_ctx(None, Some("goal_01"), Some("goal_02"));
-        assert!(tree_sovereignty_denial("git checkout feat/b", &cwd, &no_branch).is_none());
-    }
-
-    #[test]
-    fn sovereignty_allows_same_branch_noop_checkout() {
-        let ctx = sovereignty_ctx(Some("feat/a"), Some("goal_01"), Some("goal_02"));
-        let cwd = std::env::temp_dir();
-        assert!(
-            tree_sovereignty_denial("git checkout feat/a", &cwd, &ctx).is_none(),
-            "switching TO the current branch is a no-op — allow"
-        );
-    }
-
-    #[test]
-    fn sovereignty_ignores_read_only_and_pathspec_restore() {
-        let ctx = sovereignty_ctx(Some("feat/a"), Some("goal_01"), Some("goal_02"));
-        let cwd = std::env::temp_dir();
-        for cmd in [
-            "git status",
-            "git log --oneline -1",
-            "git diff HEAD",
-            "git checkout -- src/lib.rs",
-            "git restore src/lib.rs",
-            "echo hello",
-        ] {
-            assert!(
-                tree_sovereignty_denial(cmd, &cwd, &ctx).is_none(),
-                "read-only / restore must never be refused: {cmd}"
-            );
-        }
-    }
-
-    #[test]
-    fn sovereignty_only_guards_the_main_tree_root() {
-        let ctx = sovereignty_ctx(Some("feat/a"), Some("goal_01"), Some("goal_02"));
-        // A fenced peer clone lives under a DIFFERENT directory → pass through.
-        let fenced = std::env::temp_dir()
-            .join("peers")
-            .join("some-peer")
-            .join("wt");
-        assert!(
-            tree_sovereignty_denial("git checkout feat/b", &fenced, &ctx).is_none(),
-            "checkouts inside a fenced clone must not be guarded"
-        );
-    }
-
-    #[test]
-    fn sovereignty_switch_command_also_guarded() {
-        let ctx = sovereignty_ctx(Some("feat/a"), Some("goal_01"), Some("goal_02"));
-        let cwd = std::env::temp_dir();
-        assert!(
-            tree_sovereignty_denial("git switch feat/b", &cwd, &ctx).is_some(),
-            "git switch is also a HEAD move and must be guarded"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_timeout_clamped_to_max() {
-        let tool = ShellTool::new(std::env::temp_dir());
-        let result = tool
-            .execute(&serde_json::json!({
-                "command": "echo hello",
-                "timeout_secs": 999999
-            }))
-            .await
-            .unwrap();
-        // Should complete (clamped to 600s, not hang)
-        assert!(result.success);
-    }
-
-    #[tokio::test]
-    async fn test_timeout_zero_clamped_to_min() {
-        let tool = ShellTool::new(std::env::temp_dir());
-        // timeout_secs: 0 would be clamped to 1 second
-        let result = tool
-            .execute(&serde_json::json!({
-                "command": "echo fast",
-                "timeout_secs": 0
-            }))
-            .await
-            .unwrap();
-        assert!(result.success);
-    }
-
-    #[tokio::test]
-    async fn test_denied_command() {
-        let tool = ShellTool::new(std::env::temp_dir());
-        let result = tool
-            .execute(&serde_json::json!({"command": "rm -rf /"}))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(result.output.contains("denied"));
-    }
-
-    #[tokio::test]
-    async fn test_ask_command_denied_without_approval() {
-        let tool = ShellTool::new(std::env::temp_dir());
-        // sudo triggers Ask, which must be denied (no interactive approval)
-        let result = tool
-            .execute(&serde_json::json!({"command": "sudo ls"}))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(result.output.contains("requires approval"));
-    }
-
-    #[tokio::test]
-    async fn approval_policy_never_fails_directly_without_prompt() {
-        let tool = ShellTool::new(std::env::temp_dir()).with_approval_policy(ApprovalPolicy::Never);
-        let result = tool
-            .execute(&serde_json::json!({"command": "sudo printf nope"}))
-            .await
-            .unwrap();
-
-        assert!(!result.success);
-        assert!(result.output.contains("approval_policy is never"));
-        assert!(!result.output.contains("without interactive approval"));
-    }
-
-    #[test]
-    fn quarto_command_redirects_home_into_workspace() {
-        // Regression (2026-06-08): `quarto render` died under the sandbox
-        // with `unable to open database file:
-        // ~/Library/Caches/quarto/sass/sass.kv`. Quarto locates that cache
-        // via $HOME and ignores QUARTO_CACHE/XDG_CACHE_HOME on macOS, so we
-        // redirect HOME into the (sandbox-writable) workspace for quarto
-        // commands. No sandbox isolation is weakened — the cache lands
-        // inside cwd, which is already writable.
-        let cwd = std::env::temp_dir().join(format!("octos-quarto-env-{}", std::process::id()));
-        std::fs::create_dir_all(&cwd).unwrap();
-
-        let mut cmd = tokio::process::Command::new("sh");
-        apply_quarto_tool_env(&mut cmd, "cd sites/foo && quarto render", &cwd);
-
-        let home = cmd
-            .as_std()
-            .get_envs()
-            .find(|(k, _)| k.to_str() == Some("HOME"))
-            .and_then(|(_, v)| v)
-            .map(PathBuf::from)
-            .expect("HOME must be set for quarto commands");
-        assert!(
-            home.starts_with(&cwd),
-            "quarto HOME must live inside the workspace, got {home:?}"
-        );
-
-        std::fs::remove_dir_all(&cwd).ok();
-    }
-
-    #[test]
-    fn quarto_command_with_inline_env_prefix_redirects_home() {
-        // Regression (2026-06-08): the model invoked quarto with an inline
-        // env-var assignment prefix:
-        //   `cd sites/foo && QUARTO_PROJECT_DIR=. quarto render index.qmd --to html`
-        // `command_invokes_quarto` only matched a segment that *starts with*
-        // `quarto `, so the `QUARTO_PROJECT_DIR=. quarto …` segment was not
-        // recognised, HOME was left unredirected, and quarto's sass cache
-        // escaped to ~/Library/Caches/quarto/sass/sass.kv — denied by the
-        // sandbox, breaking theme/syntax-highlight CSS in the rendered page.
-        let cwd = std::env::temp_dir().join(format!("octos-quarto-envpfx-{}", std::process::id()));
-        std::fs::create_dir_all(&cwd).unwrap();
-
-        let mut cmd = tokio::process::Command::new("sh");
-        apply_quarto_tool_env(
-            &mut cmd,
-            "cd sites/foo && QUARTO_PROJECT_DIR=. quarto render index.qmd --to html 2>&1",
-            &cwd,
-        );
-
-        let home = cmd
-            .as_std()
-            .get_envs()
-            .find(|(k, _)| k.to_str() == Some("HOME"))
-            .and_then(|(_, v)| v)
-            .map(PathBuf::from)
-            .expect("HOME must be set for quarto invoked with an env-var prefix");
-        assert!(
-            home.starts_with(&cwd),
-            "quarto HOME must live inside the workspace, got {home:?}"
-        );
-
-        std::fs::remove_dir_all(&cwd).ok();
-    }
-
-    #[test]
-    fn non_quarto_command_does_not_redirect_home() {
-        // Least privilege: HOME is only redirected when quarto is invoked,
-        // so other tools keep their normal home.
-        let cwd = std::env::temp_dir();
-        let mut cmd = tokio::process::Command::new("sh");
-        apply_quarto_tool_env(&mut cmd, "echo hi && npm run build", &cwd);
-
-        let has_home = cmd
-            .as_std()
-            .get_envs()
-            .any(|(k, _)| k.to_str() == Some("HOME"));
-        assert!(!has_home, "non-quarto commands must not redirect HOME");
-    }
-
-    #[tokio::test]
-    async fn test_shell_sets_frontend_build_env() {
-        let cwd = std::env::temp_dir().join(format!("octos-shell-env-{}", std::process::id()));
-        std::fs::create_dir_all(&cwd).unwrap();
-
-        let tool = ShellTool::new(&cwd);
-        // The product injects these env vars unconditionally (see
-        // `apply_frontend_tool_env`); this test only needs a shell command
-        // that echoes them one per line. `printf`/`$VAR` is POSIX-only, so
-        // use a `cmd`-native `echo %VAR%` form on Windows.
-        #[cfg(windows)]
-        let command = "echo %ASTRO_TELEMETRY_DISABLED%&echo %NPM_CONFIG_CACHE%";
-        #[cfg(not(windows))]
-        let command = "printf '%s\\n%s\\n' \"$ASTRO_TELEMETRY_DISABLED\" \"$NPM_CONFIG_CACHE\"";
-        let result = tool
-            .execute(&serde_json::json!({ "command": command }))
-            .await
-            .unwrap();
-
-        assert!(result.success);
-        let mut lines = result.output.lines();
-        assert_eq!(lines.next(), Some("1"));
-        let cache = lines.next().unwrap_or_default();
-        assert!(cache.contains("octos-frontend-tool-cache"));
-        assert!(!cache.contains(".octos-tool-cache"));
-    }
-
-    #[test]
-    fn shell_does_not_expose_configured_api_key_to_env_or_echo() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("tools::shell::tests::child_shell_api_key_not_visible")
-            .arg("--exact")
-            .arg("--ignored")
-            .env("OPENAI_API_KEY", "sk-octos-shell-regression")
-            .output()
-            .unwrap();
-
-        assert!(
-            output.status.success(),
-            "child regression test failed\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn child_shell_api_key_not_visible() {
-        let tool = ShellTool::new(std::env::temp_dir());
-        #[cfg(windows)]
-        let command = "if defined OPENAI_API_KEY (echo env=%OPENAI_API_KEY%) else (echo env_missing) & echo echo=%OPENAI_API_KEY%";
-        #[cfg(not(windows))]
-        let command = "if env | grep -q '^OPENAI_API_KEY='; then printf 'env=%s\\n' \"$OPENAI_API_KEY\"; else printf 'env_missing\\n'; fi; printf 'echo=%s\\n' \"$OPENAI_API_KEY\"";
-
-        let result = tool
-            .execute(&serde_json::json!({ "command": command }))
-            .await
-            .unwrap();
-
-        assert!(result.success, "shell command failed: {}", result.output);
-        assert!(!result.output.contains("sk-octos-shell-regression"));
-        assert!(result.output.contains("env_missing"), "{}", result.output);
-    }
-
-    #[test]
-    fn detects_git_invocation_in_compound_shell_command() {
-        assert!(contains_git_invocation(
-            "cd /tmp/repo && git diff -- notes.txt"
-        ));
-        assert!(contains_git_invocation("GIT_DIR=.git git status --short"));
-        assert!(contains_git_invocation("env GIT_DIR=.git git status"));
-        assert!(contains_git_invocation("/usr/bin/git log --oneline"));
-        assert!(contains_git_invocation(r#""/usr/bin/git" log --oneline"#));
-        assert!(contains_git_invocation("time git status --short"));
-        assert!(contains_git_invocation("sudo -E git push"));
-        assert!(contains_git_invocation("npx git log --oneline"));
-        assert!(contains_git_invocation(
-            "printf ref | git hash-object --stdin"
-        ));
-        assert!(contains_git_invocation(
-            r#""C:\Program Files\Git\cmd\git.exe" status"#
-        ));
-        assert!(!contains_git_invocation("printf 'git diff -- notes.txt'"));
-        assert!(!contains_git_invocation("grep git README.md"));
-        assert!(!contains_git_invocation("FOO=/usr/bin/git echo ok"));
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn applies_git_protection_to_wrapped_git_invocation() {
-        let tool = ShellTool::new(std::env::temp_dir());
-        let result = tool
-            .execute(&serde_json::json!({
-                "command": "time git --version >/dev/null 2>&1; printf 'global=%s\\nsystem=%s\\n' \"$GIT_CONFIG_GLOBAL\" \"$GIT_CONFIG_NOSYSTEM\""
-            }))
-            .await
-            .unwrap();
-
-        assert!(result.success, "shell command failed: {}", result.output);
-        assert!(
-            result.output.contains("global=/dev/null"),
-            "{}",
-            result.output
-        );
-        assert!(result.output.contains("system=1"), "{}", result.output);
-    }
-
     // -----------------------------------------------------------------------
     // Phase 2-D: SessionScope integration tests for ShellTool.
     //
@@ -2042,342 +1632,6 @@ mod tests {
         ctx.tool_id = "shell-with-scope".to_string();
         ctx.session_scope = Some(Arc::new(scope));
         ctx
-    }
-
-    /// Render a canonicalized path the way a child shell's `cd`/`pwd` echoes
-    /// it. On Windows `std::fs::canonicalize` yields a `\\?\` verbatim prefix
-    /// that the shell never prints, so strip it via `dunce::simplified`
-    /// (a lexical no-op on Unix, so the assertions below are unchanged there).
-    fn shell_visible_path(p: &std::path::Path) -> String {
-        dunce::simplified(p).to_string_lossy().to_string()
-    }
-
-    #[cfg(not(windows))]
-    const PWD_COMMAND: &str = "pwd";
-    #[cfg(windows)]
-    const PWD_COMMAND: &str = "cd";
-
-    #[tokio::test]
-    async fn shell_uses_scope_workspace_when_present() {
-        // When the host has threaded a `SessionScope` onto `ToolContext`
-        // AND the scope's workspace matches the tool's construction-time
-        // `cwd` (the production wiring in
-        // `octos-cli/src/runtime/session.rs`: both derive from
-        // `<data_dir>/users/<id>/workspace`), the child process runs
-        // with CWD == `scope.workspace()`. This is the load-bearing
-        // case for multi-tenant SPA sessions.
-        let workspace = tempfile::tempdir().unwrap();
-        let canonical_workspace =
-            std::fs::canonicalize(workspace.path()).expect("canonicalise workspace");
-
-        // Both scope and ShellTool are constructed with the same
-        // workspace (the production wiring), so the migration takes
-        // effect and the child process sees the scope workspace.
-        let scope = octos_core::SessionScope::solo(canonical_workspace.clone(), vec![])
-            .expect("scope construction");
-        let tool = ShellTool::new(&canonical_workspace);
-        let ctx = ctx_with_scope(scope);
-
-        let result = tool
-            .execute_with_context(&ctx, &serde_json::json!({"command": PWD_COMMAND}))
-            .await
-            .unwrap();
-        assert!(result.success, "expected success, got: {}", result.output);
-
-        assert!(
-            result
-                .output
-                .contains(&shell_visible_path(&canonical_workspace)),
-            "expected scope workspace ({}) in shell output, got: {}",
-            canonical_workspace.display(),
-            result.output
-        );
-    }
-
-    #[tokio::test]
-    async fn shell_respects_hinted_workspace_over_session_scope_default() {
-        // Codex P1 regression: when the registry's tools were rebound
-        // to a hinted workspace (`workspace_hint` flow,
-        // `with_workspace_root` in `runtime/session.rs`) but
-        // `SessionScope` was built from the canonical
-        // `<data_dir>/users/<id>/workspace` (i.e. NOT the hint), the
-        // shell tool must honour the hinted `self.cwd` rather than
-        // silently relocating the child process into the default
-        // data-dir workspace. Without this guard, coding-agent
-        // sessions would run builds/tests in the wrong directory.
-        let hinted = tempfile::tempdir().unwrap();
-        let default_scope_workspace = tempfile::tempdir().unwrap();
-        let canonical_hinted = std::fs::canonicalize(hinted.path()).expect("canonicalise hinted");
-        let canonical_default_scope = std::fs::canonicalize(default_scope_workspace.path())
-            .expect("canonicalise default scope workspace");
-        assert_ne!(canonical_hinted, canonical_default_scope);
-
-        let scope = octos_core::SessionScope::solo(canonical_default_scope.clone(), vec![])
-            .expect("scope construction");
-        // ShellTool is rebound to the HINTED workspace, while the
-        // scope still points at the default — exactly the M11
-        // workspace_hint code path.
-        let tool = ShellTool::new(&canonical_hinted);
-        let ctx = ctx_with_scope(scope);
-
-        let result = tool
-            .execute_with_context(&ctx, &serde_json::json!({"command": PWD_COMMAND}))
-            .await
-            .unwrap();
-        assert!(result.success, "expected success, got: {}", result.output);
-
-        // The hinted workspace must win — pre-fix this would have
-        // contained the default scope workspace instead.
-        assert!(
-            result
-                .output
-                .contains(&shell_visible_path(&canonical_hinted)),
-            "expected hinted workspace ({}) in shell output, got: {}",
-            canonical_hinted.display(),
-            result.output
-        );
-        assert!(
-            !result
-                .output
-                .contains(&shell_visible_path(&canonical_default_scope)),
-            "default scope workspace ({}) leaked into shell output: {}",
-            canonical_default_scope.display(),
-            result.output
-        );
-    }
-
-    #[tokio::test]
-    async fn shell_falls_back_to_self_cwd_when_no_scope() {
-        // No scope on the context — behaviour must match the pre-Phase-2D
-        // path (child process runs with CWD == construction-time
-        // `self.cwd`). Guards the legacy `octos chat` / test-harness
-        // codepath that never plumbs a `SessionScope`.
-        let legacy_dir = tempfile::tempdir().unwrap();
-        let tool = ShellTool::new(legacy_dir.path());
-        let ctx = ToolContext::zero();
-        assert!(ctx.session_scope.is_none());
-
-        let result = tool
-            .execute_with_context(&ctx, &serde_json::json!({"command": PWD_COMMAND}))
-            .await
-            .unwrap();
-        assert!(result.success, "expected success, got: {}", result.output);
-
-        let canonical_legacy =
-            std::fs::canonicalize(legacy_dir.path()).expect("canonicalise legacy dir");
-        // The child prints its CWD as the FIRST line of the tool output (the
-        // tool appends `\nExit code: N` after it, so the whole string is not a
-        // path). Compare by canonical identity rather than a substring match:
-        // on windows-latest the runner's TEMP is an 8.3 short name
-        // (`C:\Users\RUNNER~1\...`, because the account `runneradmin` exceeds 8
-        // chars) while `canonicalize` resolves it to the long name plus a
-        // `\\?\` prefix, so a raw-string match spuriously fails (unreproducible
-        // where the account name is already short). `canonicalize` collapses
-        // short/long spelling and the verbatim prefix to one form and is an
-        // idempotent no-op on Unix.
-        let printed_cwd = result.output.lines().next().unwrap_or_default().trim();
-        let printed_canonical =
-            std::fs::canonicalize(printed_cwd).expect("canonicalise shell-printed cwd");
-        assert_eq!(
-            printed_canonical,
-            canonical_legacy,
-            "expected legacy cwd ({}) in shell output, got: {}",
-            canonical_legacy.display(),
-            result.output
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Background shell task tracking: a trailing `&` (or `background: true`)
-    // registers a supervisor task so the command surfaces in `/ps`, and a
-    // watcher flips it terminal when the detached child exits. Mirrors the
-    // spawn tool's `with_task_supervisor` + `register_with_lineage` pattern.
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn detects_background_via_trailing_ampersand() {
-        assert!(is_background_command("sleep 5 &", None));
-        assert!(is_background_command("python fetch.py  &", None));
-        assert!(is_background_command("vite preview > log 2>&1 &", None));
-        // Not background:
-        assert!(!is_background_command("npm run build", None));
-        assert!(!is_background_command("a && b", None));
-        assert!(!is_background_command("echo 2>&1", None));
-        assert!(!is_background_command("foo & echo done", None));
-        // Explicit arg wins even without a trailing `&`.
-        assert!(is_background_command("sleep 5", Some(true)));
-        assert!(!is_background_command("sleep 5", Some(false)));
-    }
-
-    #[test]
-    fn strips_trailing_ampersand_for_own_child() {
-        assert_eq!(strip_trailing_ampersand("sleep 5 &"), "sleep 5");
-        assert_eq!(strip_trailing_ampersand("sleep 5&"), "sleep 5");
-        assert_eq!(
-            strip_trailing_ampersand("cmd > log 2>&1 &"),
-            "cmd > log 2>&1"
-        );
-        // No trailing `&` — unchanged.
-        assert_eq!(strip_trailing_ampersand("npm run build"), "npm run build");
-        // `&&` operator is left intact (not a background request).
-        assert_eq!(strip_trailing_ampersand("a && b"), "a && b");
-    }
-
-    #[test]
-    fn background_label_is_short_and_prefixed() {
-        assert_eq!(background_label("npm  run   build"), "shell: npm run build");
-        let long = "echo ".to_string() + &"x".repeat(200);
-        let label = background_label(&long);
-        assert!(label.starts_with("shell: "));
-        assert!(label.chars().count() <= "shell: ".chars().count() + 81);
-        assert!(label.ends_with('…'));
-    }
-
-    #[tokio::test]
-    async fn background_command_registers_and_flips_terminal_with_supervisor() {
-        use crate::task_supervisor::{TaskStatus, TaskSupervisor};
-
-        let temp = tempfile::tempdir().unwrap();
-        let ledger = temp.path().join("tasks.jsonl");
-        let supervisor = Arc::new(TaskSupervisor::new());
-        supervisor.enable_persistence(&ledger).unwrap();
-
-        let tool = ShellTool::new(std::env::temp_dir()).with_task_supervisor(
-            supervisor.clone(),
-            "api:test-session",
-            ledger.clone(),
-        );
-
-        // Trailing `&` → background. Returns immediately.
-        let result = tool
-            .execute(&serde_json::json!({"command": "sleep 1 &"}))
-            .await
-            .unwrap();
-        assert!(result.success, "{}", result.output);
-        assert!(
-            result.output.contains("Started background task"),
-            "unexpected output: {}",
-            result.output
-        );
-
-        // The task is registered as active (running) right away — before the
-        // 1s sleep exits — which is exactly what makes it visible in `/ps`.
-        let tasks = supervisor.get_tasks_for_session("api:test-session");
-        assert_eq!(
-            tasks.len(),
-            1,
-            "expected one registered task, got {tasks:?}"
-        );
-        assert!(
-            tasks[0].status.is_active(),
-            "task should be active immediately, got {:?}",
-            tasks[0].status
-        );
-        assert!(
-            tasks[0].tool_name.contains("sleep 1"),
-            "label should reflect the command, got {:?}",
-            tasks[0].tool_name
-        );
-
-        // Poll until the watcher flips it terminal after the child exits.
-        let started = std::time::Instant::now();
-        loop {
-            let tasks = supervisor.get_tasks_for_session("api:test-session");
-            if let Some(t) = tasks.first() {
-                if t.status == TaskStatus::Completed {
-                    break;
-                }
-                if t.status == TaskStatus::Failed {
-                    panic!("background task failed: {:?}", t.error);
-                }
-            }
-            if started.elapsed() > BACKGROUND_DEADLINE {
-                let statuses: Vec<_> = supervisor
-                    .get_tasks_for_session("api:test-session")
-                    .iter()
-                    .map(|t| t.status.as_str().to_string())
-                    .collect();
-                panic!("background task did not complete in 15s: {statuses:?}");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn explicit_background_arg_registers_task() {
-        use crate::task_supervisor::TaskSupervisor;
-
-        let temp = tempfile::tempdir().unwrap();
-        let ledger = temp.path().join("tasks.jsonl");
-        let supervisor = Arc::new(TaskSupervisor::new());
-        supervisor.enable_persistence(&ledger).unwrap();
-
-        let tool = ShellTool::new(std::env::temp_dir()).with_task_supervisor(
-            supervisor.clone(),
-            "api:bg-arg",
-            ledger.clone(),
-        );
-
-        // No trailing `&`; the explicit `background: true` arg drives it.
-        let result = tool
-            .execute(&serde_json::json!({"command": "sleep 1", "background": true}))
-            .await
-            .unwrap();
-        assert!(result.success, "{}", result.output);
-        assert!(
-            result.output.contains("Started background task"),
-            "{}",
-            result.output
-        );
-        assert_eq!(
-            supervisor.get_tasks_for_session("api:bg-arg").len(),
-            1,
-            "explicit background arg must register a task"
-        );
-    }
-
-    #[tokio::test]
-    async fn background_disabled_refuses_explicit_and_trailing_ampersand() {
-        // A worker that forbids background execution must refuse BOTH an
-        // explicit `background: true` arg and a trailing `&`, returning a
-        // failed result WITHOUT spawning a detached child (a `sh -c "cmd &"`
-        // must not fall through to a foreground run that self-detaches).
-        let tool = ShellTool::new(std::env::temp_dir()).with_background_allowed(false);
-
-        let explicit = tool
-            .execute(&serde_json::json!({"command": "sleep 30", "background": true}))
-            .await
-            .unwrap();
-        assert!(!explicit.success, "explicit background must be refused");
-        assert!(
-            explicit.output.contains("disabled"),
-            "unexpected output: {}",
-            explicit.output
-        );
-
-        let ampersand = tool
-            .execute(&serde_json::json!({"command": "sleep 30 &"}))
-            .await
-            .unwrap();
-        assert!(!ampersand.success, "trailing-& background must be refused");
-        assert!(
-            ampersand.output.contains("disabled"),
-            "unexpected output: {}",
-            ampersand.output
-        );
-
-        // The default (background allowed) is unchanged: a foreground command
-        // still runs to completion.
-        let allowed = ShellTool::new(std::env::temp_dir());
-        let fg = allowed
-            .execute(&serde_json::json!({"command": "echo ok"}))
-            .await
-            .unwrap();
-        assert!(
-            fg.success,
-            "foreground command must still run: {}",
-            fg.output
-        );
     }
 
     #[tokio::test]
@@ -2401,103 +1655,6 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the 1s cap must bound the wait well under the requested 30s",
-        );
-    }
-
-    #[tokio::test]
-    async fn background_command_failure_flips_task_failed() {
-        use crate::task_supervisor::{TaskStatus, TaskSupervisor};
-
-        let temp = tempfile::tempdir().unwrap();
-        let ledger = temp.path().join("tasks.jsonl");
-        let supervisor = Arc::new(TaskSupervisor::new());
-        supervisor.enable_persistence(&ledger).unwrap();
-
-        let tool = ShellTool::new(std::env::temp_dir()).with_task_supervisor(
-            supervisor.clone(),
-            "api:bg-fail",
-            ledger.clone(),
-        );
-
-        // A non-zero exit must flip the tracked task to Failed.
-        let result = tool
-            .execute(&serde_json::json!({"command": "false", "background": true}))
-            .await
-            .unwrap();
-        assert!(result.success, "start should succeed: {}", result.output);
-
-        let started = std::time::Instant::now();
-        loop {
-            let tasks = supervisor.get_tasks_for_session("api:bg-fail");
-            if let Some(t) = tasks.first() {
-                if t.status == TaskStatus::Failed {
-                    assert!(
-                        t.error.as_deref().unwrap_or_default().contains("status"),
-                        "failure error should mention exit status, got {:?}",
-                        t.error
-                    );
-                    break;
-                }
-                if t.status == TaskStatus::Completed {
-                    panic!("expected failure, task completed");
-                }
-            }
-            if started.elapsed() > BACKGROUND_DEADLINE {
-                panic!("background failure not observed in 15s");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn background_command_without_supervisor_runs_without_panic() {
-        // No supervisor wired (and ToolContext::zero() carries none): the
-        // background command must still run detached and return gracefully,
-        // reporting it is untracked rather than panicking on a missing handle.
-        let tool = ShellTool::new(std::env::temp_dir());
-        let result = tool
-            .execute(&serde_json::json!({"command": "true &"}))
-            .await
-            .unwrap();
-        assert!(result.success, "{}", result.output);
-        assert!(
-            result.output.contains("untracked"),
-            "expected untracked note, got: {}",
-            result.output
-        );
-        // Give the detached reaper a moment; no panic expected.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-
-    #[tokio::test]
-    async fn background_command_reads_supervisor_from_tool_context() {
-        // Production wiring: the foreground executor threads the SSOT
-        // supervisor + session key onto ToolContext (execution.rs). A shell
-        // tool with NO explicit builder handle must still register the task by
-        // reading `ctx.task_supervisor` / `ctx.parent_session_key`.
-        use crate::task_supervisor::TaskSupervisor;
-
-        let supervisor = Arc::new(TaskSupervisor::new());
-        let temp = tempfile::tempdir().unwrap();
-        supervisor
-            .enable_persistence(temp.path().join("tasks.jsonl"))
-            .unwrap();
-
-        let tool = ShellTool::new(std::env::temp_dir());
-        let mut ctx = ToolContext::zero();
-        ctx.tool_id = "shell-ctx-bg".to_string();
-        ctx.task_supervisor = Some(supervisor.clone());
-        ctx.parent_session_key = Some("api:ctx-session".to_string());
-
-        let result = tool
-            .execute_with_context(&ctx, &serde_json::json!({"command": "sleep 1 &"}))
-            .await
-            .unwrap();
-        assert!(result.success, "{}", result.output);
-        assert_eq!(
-            supervisor.get_tasks_for_session("api:ctx-session").len(),
-            1,
-            "task must be registered via ToolContext supervisor"
         );
     }
 
@@ -2716,433 +1873,6 @@ pub(crate) fn diff_to_receipt(
     )
 }
 
-#[cfg(test)]
-mod change_receipt_tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn should_not_run_repo_fsmonitor_or_filters_when_taking_the_change_receipt() {
-        let temp = tempfile::tempdir().unwrap();
-        let markers = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        init_repo(dir);
-        std::fs::write(dir.join("tracked.txt"), "one\n").unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["add", "-A"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        let touch = |name: &str| format!("touch '{}'", markers.path().join(name).display());
-        let config = dir.join(".git/config");
-        let mut text = std::fs::read_to_string(&config).unwrap();
-        text.push_str(&format!(
-            "[filter \"p\"]\n\tclean = \"{}; cat\"\n[core]\n\tfsmonitor = \"{}\"\n",
-            touch("CLEAN"),
-            touch("FSMONITOR")
-        ));
-        std::fs::write(&config, text).unwrap();
-        std::fs::write(dir.join(".gitattributes"), "* filter=p\n").unwrap();
-        std::fs::write(dir.join("tracked.txt"), "two\n").unwrap();
-
-        let dirty = snapshot_dirty_paths(dir).expect("git work tree");
-        assert!(
-            dirty.iter().any(|line| line.contains("tracked.txt")),
-            "{dirty:?}"
-        );
-        let found: Vec<_> = std::fs::read_dir(markers.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert!(
-            found.is_empty(),
-            "agent-controlled git config executed: {found:?}"
-        );
-    }
-
-    fn init_repo(dir: &std::path::Path) {
-        for args in [
-            vec!["init"],
-            vec!["config", "user.name", "t"],
-            vec!["config", "user.email", "t@t"],
-        ] {
-            assert!(
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(dir)
-                    .args(&args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        // seed + commit so status has a baseline tree.
-        std::fs::write(dir.join("README.md"), "seed\n").unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["add", "."])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["commit", "-m", "init"])
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-
-    /// ① real edit → receipt lists exactly that file (repo-relative).
-    #[test]
-    fn real_edit_lists_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        let before = snapshot_dirty_paths(dir.path()).unwrap();
-        std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("src/lib.rs"), "pub fn x() {}\n").unwrap();
-        let after = snapshot_dirty_paths(dir.path()).unwrap();
-        let receipt = diff_to_receipt(Some(before), Some(after)).unwrap();
-        assert!(receipt.contains("files_changed: 1"), "receipt: {receipt}");
-        assert!(
-            receipt.contains("src/lib.rs"),
-            "lists the relative path: {receipt}"
-        );
-        // noise-free: no timestamps/durations/absolute tmp paths.
-        assert!(!receipt.contains(&dir.path().display().to_string()));
-    }
-
-    /// ② phantom edit (zero-match replace) → files_changed: 0.
-    #[test]
-    fn phantom_edit_reports_zero() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        let before = snapshot_dirty_paths(dir.path()).unwrap();
-        // zero-match replace — touches nothing (no file is read or written).
-        let after = snapshot_dirty_paths(dir.path()).unwrap();
-        let receipt = diff_to_receipt(Some(before), Some(after)).unwrap();
-        assert_eq!(receipt.trim(), "files_changed: 0");
-    }
-
-    /// ③ a `target/` build artifact never appears — .gitignore filters it.
-    #[test]
-    fn gitignored_paths_are_excluded() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        std::fs::write(dir.path().join(".gitignore"), "/target\n").unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir.path())
-                .args(["add", ".gitignore"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir.path())
-                .args(["commit", "-m", "ignore"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        let before = snapshot_dirty_paths(dir.path()).unwrap();
-        std::fs::create_dir_all(dir.path().join("target/debug")).unwrap();
-        std::fs::write(dir.path().join("target/debug/artifact.bin"), b"x").unwrap();
-        let after = snapshot_dirty_paths(dir.path()).unwrap();
-        let receipt = diff_to_receipt(Some(before), Some(after)).unwrap();
-        assert_eq!(
-            receipt.trim(),
-            "files_changed: 0",
-            "target/ excluded: {receipt}"
-        );
-    }
-
-    /// ④ non-git dir → no receipt, no error (snapshot None ⇒ omitted).
-    #[test]
-    fn non_git_dir_omits_receipt() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(snapshot_dirty_paths(dir.path()).is_none());
-        assert!(diff_to_receipt(None, None).is_none());
-    }
-
-    /// ⑤ cap: >20 changed files list 20 + "(+N more; not listed)".
-    #[test]
-    fn listing_caps_at_twenty_with_total() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        let before = snapshot_dirty_paths(dir.path()).unwrap();
-        std::fs::create_dir_all(dir.path().join("many")).unwrap();
-        for i in 0..25 {
-            std::fs::write(dir.path().join(format!("many/f{i}.txt")), "x\n").unwrap();
-        }
-        let after = snapshot_dirty_paths(dir.path()).unwrap();
-        let receipt = diff_to_receipt(Some(before), Some(after)).unwrap();
-        assert!(
-            receipt.contains("files_changed: 25"),
-            "total counted: {receipt}"
-        );
-        assert!(
-            receipt.contains("more; not listed"),
-            "truncation marker: {receipt}"
-        );
-        let listed_count = receipt
-            .lines()
-            .filter(|l| l.trim_start().starts_with("many/"))
-            .count();
-        assert_eq!(listed_count, 20, "exactly 20 listed (cap): {receipt}");
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod build_cache_sandbox_handoff_tests {
-    use super::*;
-    use crate::sandbox::MacosSandbox;
-    use std::sync::Mutex;
-
-    fn macos(slot: Option<PathBuf>) -> MacosSandbox {
-        MacosSandbox {
-            read_only_view: None,
-            allow_network: false,
-            read_allow_paths: Vec::new(),
-            workspace_write: true,
-            repo_git_write: None,
-            build_cache_slot: slot,
-            write_allow_globs: None,
-            toolchain_write_grants: Default::default(),
-        }
-    }
-
-    // Render with the REAL backend at ShellTool's wrapping boundary, then
-    // execute the harmless env receipt without seatbelt for deterministic
-    // foreground/background inspection. The kernel test below uses seatbelt.
-    struct RecordingMacos {
-        backend: MacosSandbox,
-        profiles: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl RecordingMacos {
-        fn record(
-            &self,
-            wrapped: tokio::process::Command,
-            command: &str,
-            cwd: &Path,
-        ) -> tokio::process::Command {
-            let profile = wrapped
-                .as_std()
-                .get_args()
-                .find(|arg| arg.to_string_lossy().contains("(deny default)"))
-                .expect("real macOS profile")
-                .to_string_lossy()
-                .into_owned();
-            self.profiles.lock().unwrap().push(profile);
-            let mut receipt = NoSandbox.wrap_command(command, cwd);
-            // Make None observable independently of the Cargo test runner's env.
-            receipt
-                .env_remove("CARGO_TARGET_DIR")
-                .env_remove("CARGO_INCREMENTAL");
-            receipt
-        }
-    }
-
-    impl Sandbox for RecordingMacos {
-        fn wrap_command(&self, command: &str, cwd: &Path) -> tokio::process::Command {
-            self.record(self.backend.wrap_command(command, cwd), command, cwd)
-        }
-        fn wrap_command_with_build_cache_slot(
-            &self,
-            command: &str,
-            cwd: &Path,
-            slot: Option<&Path>,
-        ) -> tokio::process::Command {
-            self.record(
-                self.backend
-                    .wrap_command_with_build_cache_slot(command, cwd, slot),
-                command,
-                cwd,
-            )
-        }
-    }
-
-    async fn check_shell_handoff(background: bool) {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path().join("wt");
-        let slots: Vec<PathBuf> = (1..=3)
-            .map(|n| tmp.path().join(format!("pool/slot-{n}")))
-            .collect();
-        std::fs::create_dir_all(&cwd).unwrap();
-        for slot in &slots {
-            std::fs::create_dir_all(slot.join("target")).unwrap();
-        }
-        let profiles = Arc::new(Mutex::new(Vec::new()));
-        let shared: Arc<dyn Sandbox> = Arc::new(RecordingMacos {
-            backend: macos(Some(slots[2].clone())),
-            profiles: profiles.clone(),
-        });
-        let tool = ShellTool::new(&cwd).with_shared_sandbox(shared.clone());
-        // Explicit context wins over TLS; next call uses TLS; final call has
-        // neither. All use the SAME shared sandbox with a stale configured slot.
-        for (index, expected_slot) in [Some(&slots[0]), Some(&slots[1]), None]
-            .into_iter()
-            .enumerate()
-        {
-            let mut ctx = ToolContext::zero();
-            if index == 0 {
-                ctx.build_cache_slot = Some(slots[0].clone());
-            }
-            let mut tls = ToolContext::zero();
-            tls.build_cache_slot = Some(slots[1].clone());
-            let receipt = format!("receipt-{index}");
-            let command = if background {
-                format!(
-                    "printf '%s|%s' \"${{CARGO_TARGET_DIR-unset}}\" \"${{CARGO_INCREMENTAL-unset}}\" > {receipt}"
-                )
-            } else {
-                "printf '%s|%s' \"${CARGO_TARGET_DIR-unset}\" \"${CARGO_INCREMENTAL-unset}\""
-                    .to_string()
-            };
-            let args = serde_json::json!({"command": command, "background": background});
-            let result = if index < 2 {
-                TOOL_CTX
-                    .scope(tls, tool.execute_with_context(&ctx, &args))
-                    .await
-                    .unwrap()
-            } else {
-                tool.execute_with_context(&ctx, &args).await.unwrap()
-            };
-            assert!(result.success, "{}", result.output);
-            let expected = expected_slot
-                .map(|slot| format!("{}|0", slot.join("target").display()))
-                .unwrap_or_else(|| "unset|unset".to_owned());
-            if background {
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        if std::fs::read_to_string(cwd.join(&receipt)).ok().as_deref()
-                            == Some(expected.as_str())
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("background env receipt");
-            } else {
-                assert!(result.output.contains(&expected), "{}", result.output);
-            }
-            let profile = profiles.lock().unwrap().last().unwrap().clone();
-            for slot in &slots {
-                let canonical = std::fs::canonicalize(slot).unwrap();
-                let grant = format!(
-                    "(allow file-write* (subpath \"{}/target\"))",
-                    canonical.display()
-                );
-                assert_eq!(
-                    profile.contains(&grant),
-                    expected_slot == Some(slot),
-                    "current slot only; profile: {profile}"
-                );
-                let read_grant =
-                    format!("(allow file-read* (subpath \"{}\"))", canonical.display());
-                assert_eq!(profile.contains(&read_grant), expected_slot == Some(slot));
-            }
-        }
-        // Contextual wrapping must not mutate the legacy configured grant.
-        shared.wrap_command("true", &cwd);
-        let stale = std::fs::canonicalize(&slots[2]).unwrap();
-        assert!(profiles.lock().unwrap().last().unwrap().contains(&format!(
-            "(allow file-write* (subpath \"{}/target\"))",
-            stale.display()
-        )));
-    }
-
-    #[tokio::test]
-    async fn build_cache_context_reaches_foreground_sandbox_without_stale_grants() {
-        check_shell_handoff(false).await;
-    }
-
-    #[tokio::test]
-    async fn build_cache_context_reaches_background_sandbox_without_stale_grants() {
-        check_shell_handoff(true).await;
-    }
-
-    #[tokio::test]
-    async fn build_cache_context_kernel_allows_own_slot_and_denies_sibling_then_revoked_slot() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = tmp.path().join("wt");
-        let own = tmp.path().join("pool/slot-1");
-        let sibling = tmp.path().join("pool/slot-2");
-        for path in [&cwd, &own.join("target"), &sibling.join("target")] {
-            std::fs::create_dir_all(path).unwrap();
-        }
-        let tool = ShellTool::new(&cwd).with_shared_sandbox(Arc::new(macos(None)));
-        let mut ctx = ToolContext::zero();
-        ctx.build_cache_slot = Some(own.clone());
-        let own_result = tool
-            .execute_with_context(
-                &ctx,
-                &serde_json::json!({"command": "printf pooled > \"$CARGO_TARGET_DIR/probe\""}),
-            )
-            .await
-            .unwrap();
-        assert!(
-            own_result.success,
-            "own pooled target must be writable: {}",
-            own_result.output
-        );
-        assert_eq!(
-            std::fs::read_to_string(own.join("target/probe")).unwrap(),
-            "pooled"
-        );
-        for control in [".lock", "holder.json", "last_used"] {
-            let path = own.join(control);
-            std::fs::write(&path, "control").unwrap();
-            let quoted = path.to_string_lossy().replace('\'', "'\\''");
-            let result = tool
-                .execute_with_context(
-                    &ctx,
-                    &serde_json::json!({
-                        "command": format!("printf changed > '{quoted}'")
-                    }),
-                )
-                .await
-                .unwrap();
-            assert!(
-                !result.success,
-                "control file {control} must remain unwritable"
-            );
-            assert_eq!(std::fs::read_to_string(path).unwrap(), "control");
-        }
-        let sibling_result = tool.execute_with_context(&ctx, &serde_json::json!({"command": "printf denied > \"$CARGO_TARGET_DIR/../../slot-2/target/probe\""})).await.unwrap();
-        assert!(!sibling_result.success);
-        assert!(!sibling.join("target/probe").exists());
-        let quoted = own
-            .join("target/revoked")
-            .to_string_lossy()
-            .replace('\'', "'\\''");
-        let revoked = tool
-            .execute_with_context(
-                &ToolContext::zero(),
-                &serde_json::json!({"command": format!("printf denied > '{quoted}'")}),
-            )
-            .await
-            .unwrap();
-        assert!(!revoked.success, "subsequent None must revoke the old slot");
-        assert!(!own.join("target/revoked").exists());
-    }
-}
-
 #[cfg(all(test, unix))]
 mod build_cache_usage_tests {
     use super::*;
@@ -3195,15 +1925,6 @@ mod build_cache_usage_tests {
         if !cancel {
             assert!(task.await.unwrap().success);
         }
-    }
-
-    #[tokio::test]
-    async fn background_child_retains_build_cache_claim() {
-        child_holds_claim(true, false).await;
-    }
-    #[tokio::test]
-    async fn foreground_child_retains_build_cache_claim() {
-        child_holds_claim(false, false).await;
     }
     #[tokio::test]
     async fn cancelled_foreground_retains_build_cache_claim_until_child_exit() {

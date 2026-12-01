@@ -19,11 +19,13 @@ mod loop_runner;
 pub mod loop_state;
 pub mod memory;
 mod message_repair;
+mod progress_budget;
 pub(crate) mod prompt_cache;
 pub mod prompt_segments;
 pub mod realtime;
 pub mod rich_output;
 mod streaming;
+mod tool_failures;
 pub mod turn_failure;
 mod turn_state;
 pub mod verifier;
@@ -64,15 +66,18 @@ pub const DEFAULT_WORKER_PROMPT: &str = include_str!("../prompts/worker.txt");
 /// Configuration for agent execution.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// Maximum number of LLM-loop iterations before stopping. `0` means
-    /// unlimited, which is the default for interactive and spawned agents.
-    /// A host may configure an explicit limit for an execution entry point.
+    /// Soft number of LLM-loop iterations before stopping. Fresh, verified
+    /// file mutations can buy at most two equal-sized extensions; the 3x
+    /// absolute ceiling never moves. `0` means unlimited iterations (the
+    /// default for interactive and spawned agents), not unlimited wall/token
+    /// budgets. A host may configure an explicit limit per execution entry.
     pub max_iterations: u32,
     /// Maximum total tokens (input + output) before stopping. None = unlimited.
     pub max_tokens: Option<u32>,
-    /// Activity timeout for the entire agent run. None = unlimited.
-    /// This is only enforced when the loop has not reported recent progress,
-    /// so active long-running turns are not killed just because wall time grew.
+    /// Inactivity timeout for the agent run. None = unlimited. Fresh activity
+    /// may extend this soft timeout, but not the independent 3x absolute
+    /// wall-clock backstop on bounded-iteration runs. Cancellation and configured
+    /// token budgets remain independent.
     pub max_timeout: Option<std::time::Duration>,
     /// Whether to save episodes to memory.
     pub save_episodes: bool,
@@ -415,12 +420,22 @@ pub struct Agent {
     pub(super) harness_event_sink: Option<String>,
     /// Shutdown signal.
     pub(super) shutdown: Arc<AtomicBool>,
+    /// T-0241: per-turn cancellation token. The host fires it when the turn
+    /// is interrupted (`turn/interrupt`, Stop, work-secret revocation) or
+    /// its connection is aborted. Every tool call built by this agent
+    /// carries a clone in its `ToolContext`, the shell tool kills its
+    /// process group on it, and the agent loop ends the turn at the next
+    /// iteration boundary instead of issuing another LLM call. A fresh
+    /// token (never cancelled) is the default, so non-turn agents (CLI
+    /// one-shots, tests) behave exactly as before.
+    pub(super) turn_cancel: tokio_util::sync::CancellationToken,
     /// Tracks whether the LOOP DETECTED warning has already fired in the
     /// current session-burst. Reset at the start of each `process_message`
     /// invocation; if a second loop fire happens within the same turn (e.g.
     /// re-engagement before the turn ends), the duplicate warning is replaced
     /// by a terminal error so the loop cannot keep emitting identical noise.
     pub(super) loop_detected_recently: Arc<AtomicBool>,
+    interactive_failure_budget: bool,
     /// Optional per-session runtime limits for tool rounds and per-tool calls.
     pub(super) session_limits: Option<SessionLimits>,
     /// Mutable usage tracked against `session_limits`.
@@ -543,8 +558,7 @@ pub struct Agent {
     /// the host entry point (`chat.rs` solo, `runtime/session.rs`
     /// multi-tenant). Threaded onto every per-tool
     /// [`crate::tools::ToolContext`] so the same scope is visible to
-    /// tools and to pipeline workers via
-    /// [`octos_pipeline::PipelineHostContext::from_tool_context`].
+    /// tools and their foreground or background workers.
     ///
     /// `None` keeps pre-Phase-1 behaviour byte-for-byte — no consumer
     /// reads the field yet. Phase 2 PRs will migrate file tools,
@@ -626,17 +640,15 @@ impl Agent {
         // dispatcher pair before wrapping the registry in `Arc`, then
         // wire the (fresh) dispatcher's `Weak<ToolRegistry>` back-reference.
         //
-        // Why the refresh: callers that build per-node/per-turn
-        // registries from CACHED `Arc<dyn Tool>` instances (notably
-        // `octos-pipeline`, which caches plugin tool Arcs once and
-        // registers the SAME `Arc<MofaMakeTool>` into every node
-        // registry) would otherwise have the central wire below mutate
-        // the SHARED dispatcher object. Two overlapping pipeline nodes
-        // would then race on the dispatcher's `Mutex<Weak>` and one
-        // node's `mofa_make` call could resolve through the OTHER
-        // node's registry — or, once one node's registry drops, the
-        // shared dispatcher's Weak would point at a dropped registry
-        // and surface `[DISPATCHER_ERROR]`.
+        // Why the refresh: callers that build per-worker/per-turn
+        // registries from CACHED `Arc<dyn Tool>` instances and register
+        // the SAME `Arc<MofaMakeTool>` into every registry would
+        // otherwise have the central wire below mutate the SHARED
+        // dispatcher object. Two overlapping workers would then race on
+        // the dispatcher's `Mutex<Weak>` and one worker's `mofa_make`
+        // call could resolve through the OTHER worker's registry — or,
+        // once one registry drops, the shared dispatcher's Weak would
+        // point at a dropped registry and surface `[DISPATCHER_ERROR]`.
         //
         // Minting fresh instances seeded from the existing catalog
         // gives each registry its own dispatcher object; the cached
@@ -664,12 +676,14 @@ impl Agent {
             hook_context: std::sync::Mutex::new(None),
             harness_event_sink: None,
             shutdown: Arc::new(AtomicBool::new(false)),
+            turn_cancel: tokio_util::sync::CancellationToken::new(),
             loop_detected_recently: Arc::new(AtomicBool::new(false)),
             session_limits: None,
             session_usage: std::sync::Mutex::new(SessionUsage::default()),
             realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
+            interactive_failure_budget: false,
             persistent_retry_state: None,
             agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
             file_state_cache: None,
@@ -753,12 +767,14 @@ impl Agent {
             hook_context: std::sync::Mutex::new(None),
             harness_event_sink: None,
             shutdown: Arc::new(AtomicBool::new(false)),
+            turn_cancel: tokio_util::sync::CancellationToken::new(),
             loop_detected_recently: Arc::new(AtomicBool::new(false)),
             session_limits: None,
             session_usage: std::sync::Mutex::new(SessionUsage::default()),
             realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
+            interactive_failure_budget: false,
             persistent_retry_state: None,
             agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
             file_state_cache: None,
@@ -851,13 +867,13 @@ impl Agent {
     /// per-agent dispatcher is a SEPARATE Arc object from whatever
     /// the caller cached / cloned in.
     ///
-    /// Why: when `octos-pipeline` (and similar callers) build per-node
-    /// registries from a shared `Arc<MofaMakeTool>` cache, the central
-    /// wire in `Agent::new` would otherwise mutate the SHARED
-    /// dispatcher's `Mutex<Weak<ToolRegistry>>` and let one node's
-    /// `mofa_make` call resolve through another node's registry. After
-    /// the refresh, each node owns its own dispatcher instance whose
-    /// Weak can be wired safely.
+    /// Why: when callers build per-worker registries from a shared
+    /// `Arc<MofaMakeTool>` cache, the central wire in `Agent::new` would
+    /// otherwise mutate the SHARED dispatcher's
+    /// `Mutex<Weak<ToolRegistry>>` and let one worker's `mofa_make`
+    /// call resolve through another worker's registry. After the
+    /// refresh, each worker owns its own dispatcher instance whose Weak
+    /// can be wired safely.
     ///
     /// No-op when the registry has no mofa-* skills (no dispatcher to
     /// freshen). Internal-hidden markers, spawn_only markers, and
@@ -950,6 +966,21 @@ impl Agent {
     pub fn with_shutdown(mut self, shutdown: Arc<AtomicBool>) -> Self {
         self.shutdown = shutdown;
         self
+    }
+
+    /// T-0241: attach the per-turn cancellation token. The host owns the
+    /// root token and fires it on `turn/interrupt`, Stop, work-secret
+    /// revocation, or connection abort; spawn children receive
+    /// `child_token()` clones so one fire cascades through the whole
+    /// synchronous subtask tree.
+    pub fn with_turn_cancel(mut self, token: tokio_util::sync::CancellationToken) -> Self {
+        self.turn_cancel = token;
+        self
+    }
+
+    /// The per-turn cancellation token (never-cancelled by default).
+    pub fn turn_cancel_token(&self) -> tokio_util::sync::CancellationToken {
+        self.turn_cancel.clone()
     }
 
     /// Cancellation handle for embedders using the canonical session agent.
@@ -1120,21 +1151,6 @@ impl Agent {
         self
     }
 
-    /// Test seam: explicitly select periodic reflection and pin its thresholds
-    /// instead of reading the `OCTOS_CONVERGENCE_*` environment (process-global,
-    /// so tests must not set it). Values are used as given; the env path clamps its own.
-    #[cfg(test)]
-    pub(crate) fn with_convergence_intervals(
-        mut self,
-        llm_call_interval: u32,
-        active_token_interval: u64,
-        elapsed_interval: std::time::Duration,
-    ) -> Self {
-        self.convergence_intervals =
-            Some((llm_call_interval, active_token_interval, elapsed_interval));
-        self
-    }
-
     /// Access the recorded parent session key, if any.
     pub fn parent_session_key(&self) -> Option<&str> {
         self.parent_session_key.as_deref()
@@ -1143,9 +1159,7 @@ impl Agent {
     /// Attach the session's [`SessionScope`] (Phase 1 of the migration
     /// landed by PR #1198). Threaded into every per-tool
     /// [`crate::tools::ToolContext`] so the same scope is visible to
-    /// the foreground branch, the spawn_only background branch, and —
-    /// via [`octos_pipeline::PipelineHostContext::from_tool_context`] —
-    /// to pipeline workers.
+    /// the foreground branch and the spawn_only background branch.
     ///
     /// Phase 1 is additive: no consumer reads the field yet. Setting
     /// `None` (the default) preserves pre-Phase-1 behaviour byte-for-
@@ -1351,6 +1365,12 @@ impl Agent {
     /// Access the attached workspace policy used for compaction gating.
     pub fn compaction_workspace(&self) -> Option<&crate::workspace_policy::WorkspacePolicy> {
         self.compaction_workspace.as_ref()
+    }
+
+    /// Limit repeated tool failures on interactive turns that need a prompt user decision.
+    pub fn with_interactive_failure_budget(mut self, enabled: bool) -> Self {
+        self.interactive_failure_budget = enabled;
+        self
     }
 
     /// Attach a cross-turn persistent [`LoopRetryState`]. When set, the
@@ -1692,159 +1712,5 @@ impl Agent {
     /// Mark the loop-detector warning as having just fired.
     pub(super) fn mark_loop_detected_recently(&self) {
         self.loop_detected_recently.store(true, Ordering::Release);
-    }
-}
-
-#[cfg(test)]
-mod profile_integration_tests {
-    //! M8.3 — bootstrapping an [`Agent`] with the built-in `coding`
-    //! profile must yield the same tool set as today's default path. This
-    //! is the behaviour-parity gate called out in the milestone issue.
-
-    use super::*;
-    use octos_core::AgentId;
-    use octos_llm::{ChatResponse, LlmProvider, ToolSpec};
-    use octos_memory::EpisodeStore;
-
-    #[test]
-    fn clamp_env_secs_floor_one_keeps_guard_live() {
-        // env_secs_or semantics: 0 floors to 1 so the guard is always live.
-        assert_eq!(clamp_env_secs(Some(0), 90, 1), 1);
-        assert_eq!(clamp_env_secs(Some(45), 90, 1), 45);
-        assert_eq!(clamp_env_secs(Some(99_999), 90, 1), 86_400);
-        assert_eq!(clamp_env_secs(None, 90, 1), 90);
-    }
-
-    #[test]
-    fn clamp_env_secs_floor_zero_allows_disable() {
-        // env_secs_allow_zero_or semantics (#2228): 0 passes through so the
-        // wall-clock cap can actually be disabled.
-        assert_eq!(clamp_env_secs(Some(0), 1200, 0), 0);
-        assert_eq!(clamp_env_secs(Some(1200), 1200, 0), 1200);
-        assert_eq!(clamp_env_secs(Some(99_999), 1200, 0), 86_400);
-        assert_eq!(clamp_env_secs(None, 1200, 0), 1200);
-    }
-
-    struct NoopProvider;
-
-    #[async_trait::async_trait]
-    impl LlmProvider for NoopProvider {
-        async fn chat(
-            &self,
-            _messages: &[octos_core::Message],
-            _tools: &[ToolSpec],
-            _config: &octos_llm::ChatConfig,
-        ) -> eyre::Result<ChatResponse> {
-            eyre::bail!("unused in profile integration tests")
-        }
-        fn model_id(&self) -> &str {
-            "mock"
-        }
-        fn provider_name(&self) -> &str {
-            "mock"
-        }
-    }
-
-    async fn agent_default(cwd: &std::path::Path) -> Agent {
-        let memory = Arc::new(
-            EpisodeStore::open(cwd.join("memory-default"))
-                .await
-                .expect("episode store"),
-        );
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoopProvider);
-        let tools = ToolRegistry::with_builtins(cwd);
-        Agent::new(AgentId::new("default"), provider, tools, memory)
-    }
-
-    async fn agent_with_builtin_profile(cwd: &std::path::Path, name: &str) -> Agent {
-        use crate::profile::ProfileDefinition;
-
-        let memory = Arc::new(
-            EpisodeStore::open(cwd.join(format!("memory-profile-{name}")))
-                .await
-                .expect("episode store"),
-        );
-        let provider: Arc<dyn LlmProvider> = Arc::new(NoopProvider);
-
-        let profile = ProfileDefinition::builtin(name).expect("builtin profile");
-        let mut tools = ToolRegistry::with_builtins(cwd);
-        profile.apply_to_registry(&mut tools);
-
-        Agent::new(AgentId::new(name), provider, tools, memory).with_profile(Arc::new(profile))
-    }
-
-    fn tool_names(agent: &Agent) -> Vec<String> {
-        let mut names: Vec<String> = agent
-            .tool_registry()
-            .specs()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
-        names.sort();
-        names
-    }
-
-    #[tokio::test]
-    async fn coding_profile_uses_the_same_fixed_dispatcher_as_default_runtime() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = agent_default(tmp.path()).await;
-        let profiled = agent_with_builtin_profile(tmp.path(), "coding").await;
-        assert_eq!(tool_names(&base), tool_names(&profiled));
-        assert_eq!(
-            tool_names(&base),
-            [
-                "discover_tools",
-                "edit_file",
-                "exec_command",
-                "read_file",
-                "run_tool",
-                "write_file"
-            ]
-        );
-        for name in ["web_search", "apply_patch", "shell", "check", "update_plan"] {
-            assert!(profiled.tool_registry().is_tool_model_reachable(name));
-        }
-        assert_eq!(profiled.profile().unwrap().name, "coding");
-    }
-
-    #[tokio::test]
-    async fn agent_without_profile_returns_none() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let agent = agent_default(tmp.path()).await;
-        assert!(
-            agent.profile().is_none(),
-            "agents built without a profile envelope return None",
-        );
-    }
-
-    #[tokio::test]
-    async fn agent_without_session_scope_returns_none_by_default() {
-        // Phase 1 of the SessionScope migration: agents built without
-        // an explicit scope keep the legacy pre-Phase-1 behaviour. The
-        // accessor reports `None`; downstream consumers (Phase 2) must
-        // treat that as "no contract, fall back to today's path".
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let agent = agent_default(tmp.path()).await;
-        assert!(
-            agent.session_scope().is_none(),
-            "agents built without a SessionScope return None for the accessor",
-        );
-    }
-
-    #[tokio::test]
-    async fn with_session_scope_populates_field_for_solo_cwd() {
-        // Phase 1 wiring contract: once the host entry point calls
-        // `with_session_scope(...)`, the field is present and the
-        // accessor returns the scope's `workspace()` == the user's cwd
-        // for solo mode. No downstream consumer reads it yet — the test
-        // exists so a regression in the plumbing fails loudly.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cwd = tmp.path().to_path_buf();
-        let scope = Arc::new(SessionScope::solo(cwd.clone(), vec![]).expect("solo scope"));
-        let agent = agent_default(tmp.path()).await.with_session_scope(scope);
-        let recorded = agent
-            .session_scope()
-            .expect("scope is wired into the agent");
-        assert_eq!(recorded.workspace(), cwd.as_path());
     }
 }

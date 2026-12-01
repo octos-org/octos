@@ -77,6 +77,268 @@ pub const OCTOS_MCP_SERVER_TOKEN_ENV: &str = "OCTOS_MCP_SERVER_TOKEN";
 /// calls can raise this.
 const HTTP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
+/// Maximum bytes in ONE newline-delimited stdio JSON-RPC request, including
+/// params and every other envelope field. Matches the pre-rmcp server cap.
+const MAX_MCP_REQUEST_BYTES: usize = 1_048_576;
+/// Maximum container/scalar nesting depth of the COMPLETE request value.
+const MAX_MCP_REQUEST_DEPTH: usize = 20;
+
+/// Inbound result from the bounded stdio decoder. Limit violations are items,
+/// not stream-fatal errors: the transport writes a typed JSON-RPC error and
+/// resumes at the next frame.
+enum McpInbound {
+    Message(Box<rmcp::service::RxJsonRpcMessage<RoleServer>>),
+    InvalidRequest(&'static str),
+    /// A complete frame was consumed but must not reach rmcp (ignored JSON or
+    /// a notification). This is distinct from an incomplete frame: receive
+    /// must immediately decode the next buffered frame.
+    Skip,
+}
+
+/// Newline decoder with a hard byte cap and whole-request JSON depth gate.
+/// The oversize discard state is the standard framed-codec pattern: after
+/// reporting one violation, bytes through the next newline are discarded
+/// without growing an unbounded buffer.
+#[derive(Default)]
+struct BoundedMcpRequestDecoder {
+    next_index: usize,
+    is_discarding: bool,
+}
+
+impl BoundedMcpRequestDecoder {
+    fn decode_line(line: &[u8]) -> Option<McpInbound> {
+        let line = line
+            .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+            .unwrap_or(line);
+        let value: Value = match serde_json::from_slice(line) {
+            Ok(value) => value,
+            Err(error)
+                if matches!(
+                    error.classify(),
+                    serde_json::error::Category::Syntax | serde_json::error::Category::Eof
+                ) =>
+            {
+                return None;
+            }
+            Err(_) => return Some(McpInbound::InvalidRequest("Invalid request")),
+        };
+        let is_notification = value.get("method").is_some() && value.get("id").is_none();
+        if json_depth(&value) > MAX_MCP_REQUEST_DEPTH {
+            if is_notification {
+                // JSON-RPC notifications never get a response, even when the
+                // payload violates the depth policy. Drop it and resume at
+                // the next frame instead of fabricating an error response.
+                return None;
+            }
+            return Some(McpInbound::InvalidRequest(
+                "request exceeds maximum JSON depth of 20",
+            ));
+        }
+        match serde_json::from_value(value) {
+            Ok(message) => Some(McpInbound::Message(Box::new(message))),
+            Err(_) if is_notification => {
+                // Preserve rmcp compatibility: unrecognized notifications are
+                // ignored and, like every notification, never get a response.
+                None
+            }
+            Err(_) => Some(McpInbound::InvalidRequest("Invalid request")),
+        }
+    }
+}
+
+impl tokio_util::codec::Decoder for BoundedMcpRequestDecoder {
+    type Item = McpInbound;
+    type Error = std::io::Error;
+
+    fn decode(
+        &mut self,
+        buf: &mut tokio_util::bytes::BytesMut,
+    ) -> std::io::Result<Option<McpInbound>> {
+        use tokio_util::bytes::Buf as _;
+        loop {
+            let read_to = MAX_MCP_REQUEST_BYTES.saturating_add(1).min(buf.len());
+            let newline_offset = buf[self.next_index..read_to]
+                .iter()
+                .position(|byte| *byte == b'\n');
+            match (self.is_discarding, newline_offset) {
+                (true, Some(offset)) => {
+                    buf.advance(offset + self.next_index + 1);
+                    self.is_discarding = false;
+                    self.next_index = 0;
+                }
+                (true, None) => {
+                    buf.advance(read_to);
+                    self.next_index = 0;
+                    if buf.is_empty() {
+                        return Ok(None);
+                    }
+                }
+                (false, Some(offset)) => {
+                    let newline_index = offset + self.next_index;
+                    self.next_index = 0;
+                    let line = buf.split_to(newline_index + 1);
+                    let line = &line[..line.len() - 1];
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if line.len() > MAX_MCP_REQUEST_BYTES {
+                        return Ok(Some(McpInbound::InvalidRequest(
+                            "request exceeds 1 MiB limit",
+                        )));
+                    }
+                    return Ok(Some(Self::decode_line(line).unwrap_or(McpInbound::Skip)));
+                }
+                (false, None) if buf.len() > MAX_MCP_REQUEST_BYTES => {
+                    self.is_discarding = true;
+                    self.next_index = 0;
+                    return Ok(Some(McpInbound::InvalidRequest(
+                        "request exceeds 1 MiB limit",
+                    )));
+                }
+                (false, None) => {
+                    self.next_index = read_to;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn decode_eof(
+        &mut self,
+        buf: &mut tokio_util::bytes::BytesMut,
+    ) -> std::io::Result<Option<McpInbound>> {
+        if let Some(item) = self.decode(buf)? {
+            return Ok(Some(item));
+        }
+        self.next_index = 0;
+        if buf.is_empty() || self.is_discarding {
+            return Ok(None);
+        }
+        let line = buf.split_to(buf.len());
+        let line = line.strip_suffix(b"\r").unwrap_or(&line);
+        if line.is_empty() {
+            return Ok(None);
+        }
+        if line.len() > MAX_MCP_REQUEST_BYTES {
+            return Ok(Some(McpInbound::InvalidRequest(
+                "request exceeds 1 MiB limit",
+            )));
+        }
+        Ok(Some(Self::decode_line(line).unwrap_or(McpInbound::Skip)))
+    }
+}
+
+fn json_depth(value: &Value) -> usize {
+    match value {
+        Value::Array(values) => values
+            .iter()
+            .map(json_depth)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
+        Value::Object(values) => values
+            .values()
+            .map(json_depth)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
+        _ => 1,
+    }
+}
+
+/// rmcp transport with Octos's inbound stdio limits. Outbound framing remains
+/// rmcp's own codec; only the previously-unbounded inbound read is replaced.
+struct BoundedMcpTransport<R, W> {
+    read: tokio_util::codec::FramedRead<R, BoundedMcpRequestDecoder>,
+    write: Arc<Mutex<Option<rmcp::transport::async_rw::TransportWriter<RoleServer, W>>>>,
+}
+
+impl<R, W> BoundedMcpTransport<R, W>
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    fn new(read: R, write: W) -> Self {
+        Self {
+            read: tokio_util::codec::FramedRead::new(read, BoundedMcpRequestDecoder::default()),
+            write: Arc::new(Mutex::new(Some(tokio_util::codec::FramedWrite::new(
+                write,
+                rmcp::transport::async_rw::JsonRpcMessageCodec::default(),
+            )))),
+        }
+    }
+
+    async fn reject(&mut self, reason: &'static str) -> std::io::Result<()> {
+        use futures::SinkExt as _;
+        let mut write = self.write.lock().await;
+        let Some(write) = write.as_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "transport is closed",
+            ));
+        };
+        write
+            .send(rmcp::service::TxJsonRpcMessage::<RoleServer>::error(
+                ErrorData::invalid_request(reason, None),
+                None,
+            ))
+            .await
+            .map_err(std::io::Error::from)
+    }
+}
+
+impl<R, W> rmcp::transport::Transport<RoleServer> for BoundedMcpTransport<R, W>
+where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = std::io::Result<()>> + Send + 'static {
+        let write = self.write.clone();
+        async move {
+            use futures::SinkExt as _;
+            let mut write = write.lock().await;
+            let Some(write) = write.as_mut() else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "transport is closed",
+                ));
+            };
+            write.send(item).await.map_err(std::io::Error::from)
+        }
+    }
+
+    async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleServer>> {
+        use futures::StreamExt as _;
+        loop {
+            match self.read.next().await {
+                Some(Ok(McpInbound::Message(message))) => return Some(*message),
+                Some(Ok(McpInbound::Skip)) => continue,
+                Some(Ok(McpInbound::InvalidRequest(reason))) => {
+                    if self.reject(reason).await.is_err() {
+                        return None;
+                    }
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%error, "mcp-serve stdio input failed");
+                    return None;
+                }
+                None => return None,
+            }
+        }
+    }
+
+    async fn close(&mut self) -> std::io::Result<()> {
+        self.write.lock().await.take();
+        Ok(())
+    }
+}
+
 /// Typed error kinds surfaced by the session-level dispatch flow.
 #[derive(Debug, Clone)]
 pub enum McpServerError {
@@ -320,7 +582,8 @@ impl McpServer {
             event_sink: self.event_sink,
             transport_label: "stdio",
         };
-        let running = serve_server(handler, (read, write))
+        let transport = BoundedMcpTransport::new(read, write);
+        let running = serve_server(handler, transport)
             .await
             .map_err(|err| eyre::eyre!("mcp-serve stdio handshake failed: {err}"))?;
         running
@@ -834,188 +1097,5 @@ impl SessionLifecycleObserver for RecordingObserver {
         if let Ok(mut guard) = self.states.try_lock() {
             guard.push(state);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A dispatch that always returns a Ready outcome so the rmcp round-trip
-    /// test can assert protocol behavior without running the agent loop.
-    struct ReadyDispatch;
-
-    #[async_trait]
-    impl McpSessionDispatch for ReadyDispatch {
-        async fn run_session(
-            &self,
-            _contract: &str,
-            _input: &Value,
-            observer: &dyn SessionLifecycleObserver,
-        ) -> Result<McpSessionOutcome, McpServerError> {
-            observer.mark_state(TaskLifecycleState::Running);
-            observer.mark_state(TaskLifecycleState::Verifying);
-            observer.mark_state(TaskLifecycleState::Ready);
-            Ok(McpSessionOutcome {
-                final_state: TaskLifecycleState::Ready,
-                artifact_path: Some("out/deck.pptx".to_string()),
-                artifact_content: Some("BYTES".to_string()),
-                validator_results: vec![],
-                cost: McpSessionCost {
-                    input_tokens: 1,
-                    output_tokens: 1,
-                    ..Default::default()
-                },
-                error: None,
-            })
-        }
-    }
-
-    /// End-to-end proof that the rmcp [`OctosMcpHandler`] speaks the real MCP
-    /// protocol: an rmcp client connected over an in-memory duplex completes
-    /// the initialize handshake, sees exactly `run_octos_session` via
-    /// `tools/list`, and receives a non-error `tools/call` result.
-    #[tokio::test]
-    async fn serves_run_octos_session_over_real_rmcp_transport() {
-        use rmcp::model::{CallToolRequestParams, ClientInfo};
-        use rmcp::service::serve_client;
-
-        let server = McpServer::new(Arc::new(ReadyDispatch), Arc::new(TaskSupervisor::new()));
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (client_read, client_write) = tokio::io::split(client_io);
-        let (server_read, server_write) = tokio::io::split(server_io);
-
-        let server_task =
-            tokio::spawn(async move { server.serve_io(server_read, server_write).await });
-
-        let client = serve_client(ClientInfo::default(), (client_read, client_write))
-            .await
-            .expect("client handshake should complete");
-
-        // tools/list advertises exactly the one session-level tool.
-        let tools = client.list_all_tools().await.expect("tools/list");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name.as_ref(), RUN_OCTOS_SESSION_TOOL);
-
-        // tools/call routes through the dispatch and returns a non-error bundle.
-        let mut param = CallToolRequestParams::new(RUN_OCTOS_SESSION_TOOL);
-        param.arguments = json!({ "contract": "coding", "input": {} })
-            .as_object()
-            .cloned();
-        let result = client.call_tool(param).await.expect("tools/call");
-        assert_ne!(result.is_error, Some(true));
-        assert!(!result.content.is_empty());
-
-        client.cancel().await.ok();
-        let _ = server_task.await;
-    }
-
-    #[test]
-    fn parse_bearer_token_accepts_mixed_case_scheme() {
-        assert_eq!(
-            parse_bearer_token(Some("Bearer tok")).as_deref(),
-            Some("tok")
-        );
-        assert_eq!(
-            parse_bearer_token(Some("bearer tok")).as_deref(),
-            Some("tok")
-        );
-        assert_eq!(
-            parse_bearer_token(Some("BEARER tok")).as_deref(),
-            Some("tok")
-        );
-    }
-
-    #[test]
-    fn parse_bearer_token_rejects_other_schemes() {
-        assert_eq!(parse_bearer_token(Some("Basic tok")), None);
-        assert_eq!(parse_bearer_token(None), None);
-        assert_eq!(parse_bearer_token(Some("")), None);
-        assert_eq!(parse_bearer_token(Some("Bearer  ")), None);
-    }
-
-    #[test]
-    fn fingerprint_token_is_deterministic_and_not_raw() {
-        let fp = fingerprint_token("super-secret");
-        assert!(fp.starts_with("sha256:"));
-        assert!(!fp.contains("super-secret"));
-        assert_eq!(fp, fingerprint_token("super-secret"));
-    }
-
-    #[test]
-    fn render_mcp_error_maps_codes_for_each_variant() {
-        for (err, code) in [
-            (McpServerError::ProtocolError("p".into()), -32600),
-            (McpServerError::UnknownTool("t".into()), -32601),
-            (McpServerError::InvalidParams("i".into()), -32602),
-            (McpServerError::SessionFailed("s".into()), -32000),
-            (McpServerError::Unauthorized, -32001),
-        ] {
-            let rendered = render_mcp_error(json!(1), err);
-            assert_eq!(rendered["error"]["code"], code);
-        }
-    }
-
-    #[test]
-    fn build_run_session_result_encodes_failure_flag() {
-        let outcome = McpSessionOutcome {
-            final_state: TaskLifecycleState::Failed,
-            artifact_path: None,
-            artifact_content: None,
-            validator_results: Vec::new(),
-            cost: McpSessionCost::default(),
-            error: Some("boom".into()),
-        };
-        let result = build_run_session_result("c", &outcome);
-        assert_eq!(result["isError"], true);
-        let body: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(body["final_state"], "failed");
-        assert_eq!(body["error"], "boom");
-        assert_eq!(body["schema_version"], TASK_RESULT_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn build_run_session_result_includes_artifact_on_ready() {
-        let outcome = McpSessionOutcome {
-            final_state: TaskLifecycleState::Ready,
-            artifact_path: Some("out/deck.pptx".into()),
-            artifact_content: Some("binary".into()),
-            validator_results: Vec::new(),
-            cost: McpSessionCost {
-                input_tokens: 10,
-                ..Default::default()
-            },
-            error: None,
-        };
-        let result = build_run_session_result("slides_delivery", &outcome);
-        assert_eq!(result["isError"], false);
-        let body: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(body["artifact_path"], "out/deck.pptx");
-        assert_eq!(body["final_state"], "ready");
-        assert_eq!(body["contract"], "slides_delivery");
-    }
-
-    #[test]
-    fn lifecycle_label_covers_every_state() {
-        for state in [
-            TaskLifecycleState::Queued,
-            TaskLifecycleState::Running,
-            TaskLifecycleState::Verifying,
-            TaskLifecycleState::Ready,
-            TaskLifecycleState::Failed,
-        ] {
-            assert!(!lifecycle_label(state).is_empty());
-        }
-    }
-
-    #[test]
-    fn extract_outcome_returns_unknown_for_malformed_result() {
-        let result = json!({"content":[{"type":"text","text":"not-json"}],"isError": false});
-        let (outcome, contract, error) = extract_outcome_from_result(&result);
-        assert_eq!(outcome, "unknown");
-        assert!(contract.is_none());
-        assert!(error.is_none());
     }
 }

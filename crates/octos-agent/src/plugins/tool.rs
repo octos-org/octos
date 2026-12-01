@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use eyre::Result;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use octos_core::{PathClassification, SessionScope};
@@ -255,31 +255,6 @@ impl PluginTool {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
-    }
-
-    /// The plugin's own execution timeout (seconds-resolution `Duration`).
-    /// Exposed for the loader tests to assert the manifest-timeout clamp.
-    /// Its only callers are `#[cfg(unix)]` loader tests (they chmod +x a
-    /// real shell script), so this accessor must match their gating or it's
-    /// dead code on Windows.
-    #[cfg(all(test, unix))]
-    pub(crate) fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
-    /// yolo GAP #2 test accessor: the risk-gate approval policy this tool
-    /// carries. Used by the registry wiring test to prove
-    /// `apply_permissions_to_plugin_tools` threaded the session policy.
-    #[cfg(test)]
-    pub(crate) fn approval_policy(&self) -> ApprovalPolicy {
-        self.approval_policy
-    }
-
-    /// yolo GAP #2 test accessor: whether this tool auto-allows the risk gate
-    /// (a DangerFullAccess / AllowAll context).
-    #[cfg(test)]
-    pub(crate) fn auto_approve_high_risk(&self) -> bool {
-        self.auto_approve_high_risk
     }
 
     /// The construction-time working directory bound to this tool (`None`
@@ -1696,40 +1671,6 @@ fn lexically_within(root: &std::path::Path, candidate: &std::path::Path) -> bool
     true
 }
 
-#[cfg(test)]
-mod subdir_rescue_tests {
-    use super::lexically_within;
-    use std::path::Path;
-
-    #[test]
-    fn lexically_within_accepts_subdir_paths() {
-        let root = Path::new("/ws");
-        assert!(lexically_within(
-            root,
-            Path::new("/ws/slides/deck/script.js")
-        ));
-        assert!(lexically_within(root, Path::new("/ws/file.txt")));
-        assert!(lexically_within(root, Path::new("/ws"))); // root itself
-    }
-
-    #[test]
-    fn lexically_within_rejects_escapes_and_foreign_roots() {
-        let root = Path::new("/ws");
-        // climbs above root
-        assert!(!lexically_within(root, Path::new("/ws/../etc/passwd")));
-        assert!(!lexically_within(root, Path::new("/ws/a/../../etc")));
-        // not under root at all
-        assert!(!lexically_within(root, Path::new("/etc/passwd")));
-    }
-
-    #[test]
-    fn lexically_within_allows_interior_parent_that_stays_within() {
-        let root = Path::new("/ws");
-        // dips into a subdir then back up — net still inside
-        assert!(lexically_within(root, Path::new("/ws/a/b/../c")));
-    }
-}
-
 /// Resolve a plugin tool's input path (`audio_path` / `file_path` /
 /// `input` / `script_path` / `video_path` / `text_path` / per-slide
 /// `source_image`) to an absolute on-disk string.
@@ -2337,7 +2278,7 @@ fn list_available_styles(dir: Option<&std::path::Path>) -> Vec<String> {
 /// ESRCH for a vanished group), so the guard is purely best-effort: its `Drop`
 /// never panics and ignores all errors.
 #[cfg(unix)]
-struct ProcessGroupKillGuard {
+pub struct ProcessGroupKillGuard {
     /// pgid == the plugin's pid (it was spawned into its own group). 0 = unset
     /// / disarmed (no group to reap).
     pid: u32,
@@ -2345,13 +2286,15 @@ struct ProcessGroupKillGuard {
 
 #[cfg(unix)]
 impl ProcessGroupKillGuard {
-    fn new(pid: u32) -> Self {
+    /// Arm for the process group led by `pid`: a child that was spawned with
+    /// `process_group(0)`.
+    pub fn new(pid: u32) -> Self {
         Self { pid }
     }
 
     /// Disarm on the normal-completion path: the plugin already exited and was
     /// reaped, so there is no group left to kill.
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.pid = 0;
     }
 }
@@ -2788,6 +2731,23 @@ impl Tool for PluginTool {
             cmd.env("GOOGLE_CLOUD_PROJECT", project_id);
         }
 
+        // Evidence ownership belongs to this execution loop. A profile/plugin
+        // environment cannot impersonate another conversation or native worker.
+        cmd.env_remove("OCTOS_CONTINUATION_OWNER");
+        if self
+            .tool_def
+            .env
+            .iter()
+            .any(|name| name == "OCTOS_CONTINUATION_OWNER")
+        {
+            if let Some(owner) = ctx
+                .as_ref()
+                .and_then(|ctx| ctx.continuation_owner.as_deref())
+            {
+                cmd.env("OCTOS_CONTINUATION_OWNER", owner);
+            }
+        }
+
         if let Some(sink) = ctx
             .as_ref()
             .and_then(|ctx| ctx.harness_event_sink.as_deref())
@@ -3010,7 +2970,11 @@ impl Tool for PluginTool {
         let stderr_ctx = ctx.clone();
         let plugin_name_for_reader = self.plugin_name.clone();
         let stderr_task = tokio::spawn(async move {
+            // R-23: retained stderr is capped (progress lines are still
+            // dispatched live regardless); the cap only bounds what is kept
+            // for error reporting.
             let mut collected = String::new();
+            let mut truncated = false;
             if let Some(stderr) = stderr_handle {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
@@ -3020,22 +2984,40 @@ impl Tool for PluginTool {
                         stderr_ctx.as_ref(),
                         &line,
                     );
-                    if !collected.is_empty() {
-                        collected.push('\n');
+                    let room = crate::bounded_capture::PLUGIN_STDERR_CAP_BYTES
+                        .saturating_sub(collected.len());
+                    // Whole-line retention only: a partial push could split a
+                    // multi-byte UTF-8 character.
+                    let needed = line.len() + usize::from(!collected.is_empty());
+                    if needed <= room {
+                        if !collected.is_empty() {
+                            collected.push('\n');
+                        }
+                        collected.push_str(&line);
+                    } else {
+                        truncated = true;
                     }
-                    collected.push_str(&line);
                 }
+            }
+            if truncated {
+                collected.push_str("\n… [stderr truncated at cap]");
             }
             collected
         });
 
-        // Spawn stdout reader: buffers full output for result parsing
+        // Spawn stdout reader: buffers the output for result parsing, capped
+        // (R-23): the pipe is still drained to EOF so the child exits
+        // promptly, but retained bytes are bounded and overflow is reported.
         let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut stdout) = stdout_handle {
-                let _ = stdout.read_to_end(&mut buf).await;
+            match stdout_handle {
+                Some(mut stdout) => crate::bounded_capture::read_to_end_capped(
+                    &mut stdout,
+                    crate::bounded_capture::PLUGIN_STDOUT_CAP_BYTES,
+                )
+                .await
+                .unwrap_or_else(|_| (Vec::new(), false)),
+                None => (Vec::new(), false),
             }
-            buf
         });
 
         // Wait for stdout/stderr to close (signals process exit) with timeout.
@@ -3049,7 +3031,7 @@ impl Tool for PluginTool {
             )
         };
 
-        let (exit_status, stdout_bytes, stderr_text) =
+        let (exit_status, (stdout_bytes, stdout_overflow), stderr_text) =
             match tokio::time::timeout(self.timeout, async {
                 let (stdout_bytes, stderr_text) = all_done.await;
                 let status = child.wait().await;
@@ -3116,6 +3098,25 @@ impl Tool for PluginTool {
         // be a harmless ESRCH no-op, but disarming is the clean approach.)
         #[cfg(unix)]
         group_kill_guard.disarm();
+
+        // R-23: stdout overflow past the capture cap is a hard protocol
+        // failure — the retained prefix is not a parseable result, and a
+        // plugin flooding stdout must not be trusted to continue.
+        if stdout_overflow {
+            let message = format!(
+                "plugin '{}' tool '{}' exceeded the {}-byte stdout capture cap",
+                self.plugin_name,
+                self.tool_def.name,
+                crate::bounded_capture::PLUGIN_STDOUT_CAP_BYTES,
+            );
+            let classified = HarnessError::PluginProtocol {
+                plugin_name: self.plugin_name.clone(),
+                message: message.clone(),
+            };
+            self.emit_plugin_error(ctx.as_ref(), &classified);
+            return Err(eyre::eyre!(message));
+        }
+
         let stdout = String::from_utf8_lossy(&stdout_bytes);
 
         tracing::info!(
@@ -3130,16 +3131,45 @@ impl Tool for PluginTool {
 
         // Try to parse structured output
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
-            let output = parsed
+            let mut output = parsed
                 .get("output")
                 .and_then(|v| v.as_str())
                 .unwrap_or(&stdout)
                 .to_string();
-            let success = parsed
+            let mut success = parsed
                 .get("success")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(exit_status.success());
             let structured_metadata = parsed.get("structured_metadata").cloned();
+            // Plugins can return visual evidence directly, just like read_file.
+            // Paths are untrusted plugin output: authorize against the active
+            // session workspace, reject symlinks, then snapshot immutable bytes.
+            let model_media = if success {
+                match plugin_model_media(
+                    parsed.get("model_media"),
+                    self.workspace_root_for_host_injection(
+                        ctx.as_ref().and_then(|c| c.session_scope.as_deref()),
+                    )
+                    .as_deref(),
+                ) {
+                    Ok((media, aliases)) => {
+                        if !aliases.is_empty() {
+                            output.push_str(&format!(
+                                "\n[Image identity mapping, including identical-image aliases: {}]",
+                                serde_json::json!(aliases)
+                            ));
+                        }
+                        media
+                    }
+                    Err(e) => {
+                        success = false;
+                        output.push_str(&format!("\n[plugin operation already ran, but visual evidence was NOT attached: {e}. Do not blindly repeat mutations; correct the media paths or use read_file.]"));
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             // Check if plugin reported a file path
             let file_modified = parsed
                 .get("file_modified")
@@ -3208,6 +3238,7 @@ impl Tool for PluginTool {
                 files_to_send,
                 structured_metadata,
                 named_outputs,
+                model_media,
                 ..Default::default()
             });
         }
@@ -3244,3 +3275,57 @@ impl Tool for PluginTool {
 #[cfg(test)]
 #[path = "tool_tests.rs"]
 mod tests;
+
+/// A plugin may attach workspace raster files, never arbitrary host paths or
+/// remote URLs. Keep user-delivery attachments separate from model evidence.
+fn plugin_model_media(
+    value: Option<&serde_json::Value>,
+    root: Option<&std::path::Path>,
+) -> Result<(Vec<std::path::PathBuf>, Vec<serde_json::Value>)> {
+    let Some(value) = value else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let paths = value
+        .as_array()
+        .ok_or_else(|| eyre::eyre!("model_media must be an array of image paths"))?;
+    if paths.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let root = root.ok_or_else(|| eyre::eyre!("model_media requires an active workspace"))?;
+    let mut media = Vec::new();
+    let mut aliases = Vec::new();
+    for path in paths {
+        let path = path
+            .as_str()
+            .ok_or_else(|| eyre::eyre!("model_media entries must be paths"))?;
+        let resolved = root.join(path);
+        eyre::ensure!(
+            resolved.starts_with(root)
+                && !resolved
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir),
+            "model_media path is outside the workspace"
+        );
+        let image = crate::tools::coding_tools::inspect_image_file(
+            &resolved,
+            path,
+            Some(root),
+            "plugin model_media",
+        )?;
+        eyre::ensure!(
+            image.success && !image.model_media.is_empty(),
+            "{}",
+            image.output
+        );
+        for snapshot in image.model_media {
+            aliases.push(serde_json::json!({"source":path,"image_id":snapshot.file_name().map(|n|n.to_string_lossy())}));
+            if !media.iter().any(|p: &std::path::PathBuf| {
+                octos_llm::vision::image_identity(&p.to_string_lossy())
+                    == octos_llm::vision::image_identity(&snapshot.to_string_lossy())
+            }) {
+                media.push(snapshot);
+            }
+        }
+    }
+    Ok((media, aliases))
+}

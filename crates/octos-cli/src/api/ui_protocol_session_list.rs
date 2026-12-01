@@ -21,6 +21,20 @@ async fn handle_session_list(
         );
         return;
     }
+    if params.work_mode.is_some() {
+        match chat_session_list(state, connection_profile_id, features, &params).await {
+            Ok(result) => send_aux_rpc_result(
+                ws,
+                id,
+                octos_core::ui_protocol::methods::SESSION_LIST,
+                result,
+            ),
+            Err(error) => {
+                let _ = send_rpc_error(ws, Some(id), error);
+            }
+        }
+        return;
+    }
     if features.workspace_session_refs_v1 {
         return handle_session_ref_list(
             ws,
@@ -67,29 +81,32 @@ async fn handle_session_list(
         .as_ref()
         .map(|scope| scope.profile_id.as_str())
         .or(connection_profile_id);
-    let identity_ext = identity.cloned().map(Extension);
     // Per-session busy state. Read from the PROCESS-global registry, not this
     // connection's `connection_turns`, so the flag is honest about a session
     // another client — the TUI next to this browser tab — is mid-turn in but
     // this connection never opened. Taken as one snapshot BEFORE the listing
     // so no sessions lock is ever held while the registry lock is.
     let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
-    let response = super::handlers::list_sessions(
-        State(state.clone()),
-        headers.clone(),
-        identity_ext,
-        connection_profile_id,
-        cwd_scope.as_ref().map(|scope| scope.sessions_root.clone()),
-        &busy_sessions,
-    )
-    .await;
+    let result = super::handlers::SessionQueryService::new(state.clone())
+        .list(
+            headers,
+            identity,
+            connection_profile_id,
+            cwd_scope.as_ref().map(|scope| scope.sessions_root.clone()),
+            &busy_sessions,
+        )
+        .await;
     let method = octos_core::ui_protocol::methods::SESSION_LIST;
     // Collection endpoint — no addressable session id. Treat any
     // (unexpected) 404 as a generic resource-not-found rather than
     // an `UNKNOWN_SESSION` miss.
     let context = RestResourceContext::resource("session", "");
-    match rest_response_to_rpc_value(response, method, context).await {
-        Ok(sessions) => {
+    match result {
+        Ok(mut sessions) => {
+            if let Some(scope) = cwd_scope.as_ref() {
+                remember_listed_session_workspaces(&sessions, scope);
+            }
+            stamp_session_work_modes(&mut sessions, features.session_work_mode_v1);
             send_aux_rpc_result(
                 ws,
                 id,
@@ -98,7 +115,11 @@ async fn handle_session_list(
             );
         }
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
         }
     }
 }
@@ -114,23 +135,12 @@ async fn handle_session_ref_list(
 ) {
     let profile_id = connection_profile_id.unwrap_or(MAIN_PROFILE_ID);
     let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
-    let response = super::handlers::list_sessions(
-        State(state.clone()),
-        headers.clone(),
-        identity.cloned().map(Extension),
-        connection_profile_id,
-        None,
-        &busy_sessions,
-    )
-    .await;
+    let result = super::handlers::SessionQueryService::new(state.clone())
+        .list(headers, identity, connection_profile_id, None, &busy_sessions)
+        .await;
+    let method = octos_core::ui_protocol::methods::SESSION_LIST;
     let context = RestResourceContext::resource("session", "");
-    let global = match rest_response_to_rpc_value(
-        response,
-        octos_core::ui_protocol::methods::SESSION_LIST,
-        context,
-    )
-    .await
-    {
+    let global = match result {
         Ok(value) => match serde_json::from_value::<Vec<super::handlers::SessionInfo>>(value) {
             Ok(sessions) => sessions,
             Err(error) => {
@@ -143,7 +153,11 @@ async fn handle_session_ref_list(
             }
         },
         Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                session_query_error_to_rpc(method, &error, &context),
+            );
             return;
         }
     };
@@ -329,6 +343,54 @@ struct SessionListScope {
     profile_id: String,
 }
 
+/// A sidebar mutation need not open the listed session first. Preserve the
+/// location attested by an authorized, cwd-scoped listing across that gap,
+/// including after a server restart. An explicit live open always wins.
+fn remember_listed_session_workspaces(sessions: &Value, scope: &SessionListScope) {
+    let Some(rows) = sessions.as_array() else {
+        return;
+    };
+    for row in rows {
+        let Some(id) = row.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let parsed = SessionKey(id.to_owned());
+        if parsed.base_key().is_empty() {
+            continue;
+        }
+        let key = if !parsed.base_key().contains(':') {
+            SessionKey::with_profile(&scope.profile_id, "api", id)
+        } else if parsed.profile_id() == Some(scope.profile_id.as_str())
+            && parsed.channel() == "api"
+        {
+            parsed
+        } else {
+            // Listing a foreign/legacy channel row must not create a new
+            // cross-profile or cross-channel mutation binding.
+            continue;
+        };
+        session_workspaces().set_if_absent(
+            &scope.profile_id,
+            key,
+            scope.workspace_root.clone(),
+            Some(scope.workspace_root.clone()),
+        );
+    }
+}
+
+/// UPCR-2026-R6982BEFC: with `session.work_mode.v1` every row names its mode
+/// (a row without one, e.g. from a gateway, is Code); without it none does.
+fn stamp_session_work_modes(sessions: &mut Value, negotiated: bool) {
+    let rows = sessions.as_array_mut().into_iter().flatten();
+    for row in rows.filter_map(Value::as_object_mut) {
+        if negotiated {
+            row.entry("work_mode").or_insert_with(|| json!(WorkMode::Code));
+        } else {
+            row.remove("work_mode");
+        }
+    }
+}
+
 /// The `session/list` result body. A scoped listing attests the root and
 /// profile it read (see `SessionListResult::workspace_root`); a legacy
 /// listing stays the byte-identical `{ sessions }` it always was, which is
@@ -340,6 +402,7 @@ fn session_list_result_value(sessions: Value, scope: Option<&SessionListScope>) 
         profile_id: scope.map(|scope| scope.profile_id.clone()),
         next_cursor: None,
         scope: None,
+        work_mode: None,
     })
     .unwrap_or_else(|_| json!({}))
 }

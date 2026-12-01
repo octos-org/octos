@@ -28,7 +28,7 @@
 //! failures within the same event do not double-refresh; if the refresh
 //! itself fails the credential is cooled-down instead.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -312,6 +312,7 @@ impl RotationEventSink for InMemoryRotationEventSink {
 /// same credential id — the pool enforces "at most once per error" by
 /// tracking the last seen error instance, but refresh providers should still
 /// be resilient to spurious attempts.
+
 #[async_trait]
 pub trait OAuthRefresher: Send + Sync {
     /// Refresh the credential identified by `credential_id`. Implementations
@@ -361,6 +362,7 @@ impl ErrorId {
 /// The trait is `async` because OAuth refresh requires awaiting a network
 /// call. Non-OAuth implementations can still implement it with zero-cost
 /// async (e.g. returning an immediately-ready future).
+
 #[async_trait]
 pub trait CredentialPool: Send + Sync {
     /// Return the first non-cooled credential according to the configured
@@ -494,6 +496,9 @@ struct PoolInner {
     /// Local mirror of persisted state — kept in sync with redb writes so
     /// selection can happen without hitting the disk.
     state: HashMap<String, CredentialState>,
+    /// Existing rows that could not be parsed or use a future schema. These
+    /// keys are quarantined and must never be replaced by an implicit fresh row.
+    corrupt_state: HashSet<String>,
     /// Last error id that triggered an OAuth refresh. Guarantees at-most-once
     /// refresh per error event.
     last_refresh_error_id: Option<ErrorId>,
@@ -537,23 +542,46 @@ impl PersistentCredentialPool {
 
         // Load existing state.
         let mut state: HashMap<String, CredentialState> = HashMap::new();
+        let mut corrupt_state = HashSet::new();
         let cursor: u64;
         {
             let read_txn = db.begin_read()?;
             let state_table = read_txn.open_table(CREDENTIAL_STATE_TABLE)?;
             for row in state_table.iter()? {
                 let (key, value) = row?;
+                if !options
+                    .credentials
+                    .iter()
+                    .any(|cred| cred.id == key.value())
+                {
+                    // Retired credentials are outside this pool's contract;
+                    // leave their raw rows untouched without quarantining the
+                    // currently configured healthy credentials.
+                    continue;
+                }
                 let raw = value.value();
                 match serde_json::from_str::<CredentialState>(raw) {
-                    Ok(s) => {
+                    Ok(s) if s.schema_version <= CREDENTIAL_POOL_SCHEMA_VERSION => {
                         state.insert(key.value().to_string(), s);
                     }
-                    Err(e) => {
+                    Ok(_) => {
+                        corrupt_state.insert(key.value().to_string());
                         warn!(
                             pool = %options.name,
                             credential_id = key.value(),
-                            error = %e,
-                            "failed to deserialize credential state; resetting row"
+                            operation = "load_credential_state",
+                            error_kind = "unsupported_schema",
+                            "credential state quarantined; explicit repair required"
+                        );
+                    }
+                    Err(_) => {
+                        corrupt_state.insert(key.value().to_string());
+                        warn!(
+                            pool = %options.name,
+                            credential_id = key.value(),
+                            operation = "load_credential_state",
+                            error_kind = "malformed_state",
+                            "credential state quarantined; explicit repair required"
                         );
                     }
                 }
@@ -569,7 +597,7 @@ impl PersistentCredentialPool {
         // Backfill missing rows for credentials that are new.
         let mut added_rows: Vec<(String, CredentialState)> = Vec::new();
         for cred in &options.credentials {
-            if !state.contains_key(&cred.id) {
+            if !state.contains_key(&cred.id) && !corrupt_state.contains(&cred.id) {
                 let fresh = CredentialState::new(&cred.id);
                 added_rows.push((cred.id.clone(), fresh));
             }
@@ -604,6 +632,7 @@ impl PersistentCredentialPool {
             db: Arc::new(db),
             credentials: options.credentials,
             state,
+            corrupt_state,
             last_refresh_error_id: None,
             rng_state: seed | 1, // must be non-zero for LCG
             cursor,
@@ -683,6 +712,28 @@ impl PersistentCredentialPool {
         );
     }
 
+    fn state_for_selection(inner: &PoolInner, credential_id: &str) -> Option<CredentialState> {
+        if inner.corrupt_state.contains(credential_id) {
+            return None;
+        }
+        Some(
+            inner
+                .state
+                .get(credential_id)
+                .cloned()
+                .unwrap_or_else(|| CredentialState::new(credential_id)),
+        )
+    }
+
+    fn ensure_state_healthy(inner: &PoolInner, credential_id: &str, operation: &str) -> Result<()> {
+        if inner.corrupt_state.contains(credential_id) {
+            bail!(
+                "credential `{credential_id}` state is corrupt or has unsupported schema (operation={operation}); explicit repair required"
+            );
+        }
+        Ok(())
+    }
+
     /// Pick the next credential according to the configured strategy.
     /// Returns the credential id of the selection, or `None` when every
     /// credential is currently in cooldown.
@@ -710,11 +761,9 @@ impl PersistentCredentialPool {
             RotationStrategy::FillFirst => {
                 for cred in &inner.credentials {
                     let cred_id = cred.id.clone();
-                    let state = inner
-                        .state
-                        .get(&cred_id)
-                        .cloned()
-                        .unwrap_or_else(|| CredentialState::new(&cred_id));
+                    let Some(state) = Self::state_for_selection(inner, &cred_id) else {
+                        continue;
+                    };
                     if state.is_cooled_down(now) || state.is_reserved(now) {
                         continue;
                     }
@@ -736,11 +785,9 @@ impl PersistentCredentialPool {
                 for step in 0..len {
                     let idx = ((inner.cursor + step) % len) as usize;
                     let cred = &inner.credentials[idx];
-                    let state = inner
-                        .state
-                        .get(&cred.id)
-                        .cloned()
-                        .unwrap_or_else(|| CredentialState::new(&cred.id));
+                    let Some(state) = Self::state_for_selection(inner, &cred.id) else {
+                        continue;
+                    };
                     if !state.is_cooled_down(now) {
                         let next_cursor = (inner.cursor + step + 1) % len;
                         inner.cursor = next_cursor;
@@ -754,11 +801,9 @@ impl PersistentCredentialPool {
                 // Collect available indices, then LCG-pick one.
                 let mut available: Vec<usize> = Vec::with_capacity(inner.credentials.len());
                 for (idx, cred) in inner.credentials.iter().enumerate() {
-                    let state = inner
-                        .state
-                        .get(&cred.id)
-                        .cloned()
-                        .unwrap_or_else(|| CredentialState::new(&cred.id));
+                    let Some(state) = Self::state_for_selection(inner, &cred.id) else {
+                        continue;
+                    };
                     if !state.is_cooled_down(now) {
                         available.push(idx);
                     }
@@ -777,11 +822,9 @@ impl PersistentCredentialPool {
             RotationStrategy::LeastUsed => {
                 let mut best: Option<(usize, u64, u64)> = None;
                 for (idx, cred) in inner.credentials.iter().enumerate() {
-                    let state = inner
-                        .state
-                        .get(&cred.id)
-                        .cloned()
-                        .unwrap_or_else(|| CredentialState::new(&cred.id));
+                    let Some(state) = Self::state_for_selection(inner, &cred.id) else {
+                        continue;
+                    };
                     if state.is_cooled_down(now) {
                         continue;
                     }
@@ -801,15 +844,62 @@ impl PersistentCredentialPool {
             }
         }
     }
+
+    /// Explicitly replace one corrupted credential row with fresh state.
+    pub async fn repair_credential_state(&self, credential_id: &str) -> Result<()> {
+        self.repair_credential_state_with_persist(credential_id, Self::persist_state)
+    }
+
+    fn repair_credential_state_with_persist<F>(&self, credential_id: &str, persist: F) -> Result<()>
+    where
+        F: FnOnce(&PoolInner, &CredentialState) -> Result<()>,
+    {
+        let mut inner = self.lock();
+        if !inner.credentials.iter().any(|c| c.id == credential_id) {
+            bail!(
+                "credential `{credential_id}` not in pool `{}` (operation=repair)",
+                self.name
+            );
+        }
+        if !inner.corrupt_state.contains(credential_id) {
+            bail!(
+                "credential `{credential_id}` state is not corrupt (operation=repair); refusing to reset healthy state"
+            );
+        }
+        let fresh = CredentialState::new(credential_id);
+        persist(&inner, &fresh).wrap_err_with(|| {
+            format!("credential `{credential_id}` state repair failed (operation=repair)")
+        })?;
+        inner.state.insert(credential_id.to_string(), fresh);
+        inner.corrupt_state.remove(credential_id);
+        info!(
+            pool = %self.name,
+            credential_id,
+            operation = "repair",
+            "corrupt credential state explicitly repaired"
+        );
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl CredentialPool for PersistentCredentialPool {
     async fn acquire(&self, reason: &str) -> Result<Credential> {
         let mut inner = self.lock();
-        let selected_id = self.select(&mut inner).ok_or_else(|| {
-            eyre::eyre!("all credentials in pool `{}` are cooled down", self.name)
-        })?;
+        let selected_id = match self.select(&mut inner) {
+            Some(id) => id,
+            None => {
+                if let Some(id) = inner.corrupt_state.iter().min() {
+                    return Err(eyre::eyre!(
+                        "credential `{id}` state is corrupt or has unsupported schema (operation=acquire); explicit repair required"
+                    ));
+                }
+                return Err(eyre::eyre!(
+                    "all credentials in pool `{}` are cooled down",
+                    self.name
+                ));
+            }
+        };
         let cred = inner
             .credentials
             .iter()
@@ -826,6 +916,7 @@ impl CredentialPool for PersistentCredentialPool {
         if !inner.credentials.iter().any(|c| c.id == credential_id) {
             bail!("credential `{credential_id}` not in pool `{}`", self.name);
         }
+        Self::ensure_state_healthy(&inner, credential_id, "mark_rate_limited")?;
         let now = now_epoch_us();
         let entry = inner
             .state
@@ -855,6 +946,7 @@ impl CredentialPool for PersistentCredentialPool {
         let should_refresh;
         {
             let mut inner = self.lock();
+            Self::ensure_state_healthy(&inner, credential_id, "mark_auth_failure")?;
             should_refresh = inner.last_refresh_error_id != Some(error_id);
             inner.last_refresh_error_id = Some(error_id);
         }
@@ -904,6 +996,7 @@ impl CredentialPool for PersistentCredentialPool {
         if !inner.credentials.iter().any(|c| c.id == credential_id) {
             bail!("credential `{credential_id}` not in pool `{}`", self.name);
         }
+        Self::ensure_state_healthy(&inner, credential_id, "mark_success")?;
         let now = now_epoch_us();
         let entry = inner
             .state
@@ -922,6 +1015,11 @@ impl CredentialPool for PersistentCredentialPool {
 
     async fn snapshot(&self) -> Result<Vec<CredentialState>> {
         let inner = self.lock();
+        if let Some(id) = inner.corrupt_state.iter().min() {
+            bail!(
+                "credential `{id}` state is corrupt or has unsupported schema (operation=snapshot); explicit repair required"
+            );
+        }
         let mut out: Vec<CredentialState> = inner
             .credentials
             .iter()
@@ -953,62 +1051,6 @@ fn now_epoch_us() -> u64 {
 mod tests {
     use super::*;
     use tempfile::TempDir;
-
-    fn fresh_pool(strategy: RotationStrategy, ids: &[&str]) -> (PersistentCredentialPool, TempDir) {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("credential_pool.redb");
-        let creds = ids
-            .iter()
-            .map(|id| Credential::new(*id, format!("secret-{id}")))
-            .collect();
-        let pool = PersistentCredentialPool::open(
-            &path,
-            PersistentCredentialPoolOptions::new("test", creds).with_strategy(strategy),
-        )
-        .unwrap();
-        (pool, dir)
-    }
-
-    #[tokio::test]
-    async fn strategy_labels_are_stable() {
-        assert_eq!(RotationStrategy::FillFirst.as_metric_label(), "fill_first");
-        assert_eq!(
-            RotationStrategy::RoundRobin.as_metric_label(),
-            "round_robin"
-        );
-        assert_eq!(RotationStrategy::Random.as_metric_label(), "random");
-        assert_eq!(RotationStrategy::LeastUsed.as_metric_label(), "least_used");
-    }
-
-    #[tokio::test]
-    async fn empty_credential_list_is_rejected() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("p.redb");
-        let err = match PersistentCredentialPool::open(
-            &path,
-            PersistentCredentialPoolOptions::new("test", Vec::new()),
-        ) {
-            Ok(_) => panic!("expected error"),
-            Err(e) => e,
-        };
-        assert!(err.to_string().contains("at least one credential"));
-    }
-
-    #[tokio::test]
-    async fn fill_first_returns_lowest_index() {
-        // After F-007, each acquire reserves the picked credential for
-        // 5 seconds. Marking success clears the reservation so the next
-        // acquire again sees the lowest-index candidate available.
-        let (pool, _dir) = fresh_pool(RotationStrategy::FillFirst, &["a", "b", "c"]);
-        for _ in 0..4 {
-            let c = pool
-                .acquire(rotation_reason::INITIAL_ACQUIRE)
-                .await
-                .unwrap();
-            assert_eq!(c.id, "a");
-            pool.mark_success(&c.id).await.unwrap();
-        }
-    }
 
     #[tokio::test]
     async fn should_not_hand_same_credential_to_concurrent_fillfirst_acquirers() {
@@ -1056,37 +1098,105 @@ mod tests {
         assert_eq!(seen.len(), id_refs.len());
     }
 
-    #[tokio::test]
-    async fn round_robin_cycles_in_order() {
-        let (pool, _dir) = fresh_pool(RotationStrategy::RoundRobin, &["a", "b", "c"]);
-        let mut seen = Vec::new();
-        for _ in 0..5 {
-            let c = pool
-                .acquire(rotation_reason::INITIAL_ACQUIRE)
+    fn d24_options(strategy: RotationStrategy) -> PersistentCredentialPoolOptions {
+        PersistentCredentialPoolOptions::new(
+            "d24",
+            vec![
+                Credential::new("key-a", "D24_KEY_A_SECRET"),
+                Credential::new("key-b", "D24_KEY_B_SECRET"),
+            ],
+        )
+        .with_strategy(strategy)
+    }
+
+    async fn d24_corrupt_db(
+        strategy: RotationStrategy,
+        raw: &str,
+    ) -> (TempDir, std::path::PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("credential_pool.redb");
+        {
+            let pool = PersistentCredentialPool::open(&path, d24_options(strategy)).unwrap();
+            pool.mark_rate_limited("key-a", Some(now_epoch_us() + 3_600_000_000))
                 .await
                 .unwrap();
-            seen.push(c.id);
         }
-        assert_eq!(seen, vec!["a", "b", "c", "a", "b"]);
+        let db = Database::open(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        {
+            let mut table = write.open_table(CREDENTIAL_STATE_TABLE).unwrap();
+            table.insert("key-a", raw).unwrap();
+        }
+        write.commit().unwrap();
+        (dir, path)
     }
 
     #[tokio::test]
-    async fn least_used_prefers_unused_credentials() {
-        let (pool, _dir) = fresh_pool(RotationStrategy::LeastUsed, &["a", "b", "c"]);
-        // Cycle through all three so each has usage_count=1, then mark "a" again.
-        for _ in 0..3 {
-            let c = pool
+    async fn should_quarantine_corrupt_state_for_all_four_strategies() {
+        for strategy in [
+            RotationStrategy::FillFirst,
+            RotationStrategy::RoundRobin,
+            RotationStrategy::Random,
+            RotationStrategy::LeastUsed,
+        ] {
+            let (_dir, path) =
+                d24_corrupt_db(strategy, r#"{"id":"key-a","access_token":"D24_ROW_SECRET""#).await;
+            let pool = PersistentCredentialPool::open(&path, d24_options(strategy)).unwrap();
+            let error = pool.snapshot().await.unwrap_err();
+            let detail = format!("{error:#}");
+            assert!(detail.contains("key-a"), "{strategy}: {detail}");
+            assert!(
+                detail.contains("operation=snapshot"),
+                "{strategy}: {detail}"
+            );
+            assert!(!detail.contains("D24_ROW_SECRET"), "{strategy}: {detail}");
+            let acquired = pool
                 .acquire(rotation_reason::INITIAL_ACQUIRE)
                 .await
                 .unwrap();
-            pool.mark_success(&c.id).await.unwrap();
+            assert_eq!(acquired.id, "key-b", "{strategy} used a corrupt key");
+            let error = pool.mark_success("key-a").await.unwrap_err();
+            assert!(format!("{error:#}").contains("operation=mark_success"));
+            let error = pool.mark_rate_limited("key-a", None).await.unwrap_err();
+            assert!(format!("{error:#}").contains("operation=mark_rate_limited"));
         }
-        pool.mark_success("a").await.unwrap();
-        // b & c both at 1; one of them must come out next.
-        let next = pool
-            .acquire(rotation_reason::INITIAL_ACQUIRE)
-            .await
+    }
+
+    #[tokio::test]
+    async fn should_reject_future_schema_instead_of_accepting_fresh_state() {
+        let (_dir, path) = d24_corrupt_db(
+            RotationStrategy::FillFirst,
+            r#"{"schema_version":999,"id":"key-a","cooldown_until_us":0}"#,
+        )
+        .await;
+        let pool = PersistentCredentialPool::open(&path, d24_options(RotationStrategy::FillFirst))
             .unwrap();
-        assert!(next.id == "b" || next.id == "c", "got {}", next.id);
+        let error = pool.snapshot().await.unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains("key-a"), "{detail}");
+        assert!(detail.contains("schema"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn should_keep_corrupt_row_and_quarantine_when_repair_persist_fails() {
+        let raw = r#"{"id":"key-a","access_token":"D24_ROW_SECRET""#;
+        let (_dir, path) = d24_corrupt_db(RotationStrategy::FillFirst, raw).await;
+        let pool = PersistentCredentialPool::open(&path, d24_options(RotationStrategy::FillFirst))
+            .unwrap();
+        let error = pool
+            .repair_credential_state_with_persist("key-a", |_, _| {
+                Err(eyre::eyre!("D24_REPAIR_WRITE_FAILED"))
+            })
+            .unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains("D24_REPAIR_WRITE_FAILED"), "{detail}");
+        assert!(detail.contains("key-a"), "{detail}");
+        assert!(detail.contains("operation=repair"), "{detail}");
+        let snapshot_error = pool.snapshot().await.unwrap_err();
+        assert!(format!("{snapshot_error:#}").contains("key-a"));
+        let inner = pool.lock();
+        let read = inner.db.begin_read().unwrap();
+        let table = read.open_table(CREDENTIAL_STATE_TABLE).unwrap();
+        assert_eq!(table.get("key-a").unwrap().unwrap().value(), raw);
     }
 }

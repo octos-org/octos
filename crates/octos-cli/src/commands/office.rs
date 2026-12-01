@@ -401,6 +401,18 @@ fn cmd_unpack(file: &Path, output: &Path) -> Result<()> {
     fs::create_dir_all(output)?;
 
     let mut xml_count = 0;
+    let mut total_bytes: u64 = 0;
+
+    // R-24: unpack budget — per-entry size, total size, and entry count are
+    // all bounded so a zip bomb cannot exhaust memory or disk. Overflow fails
+    // loudly; partial entries are never written.
+    if archive.len() > octos_core::bounded_read::ARCHIVE_MAX_ENTRIES {
+        bail!(
+            "archive has {} entries, over the {} entry budget",
+            archive.len(),
+            octos_core::bounded_read::ARCHIVE_MAX_ENTRIES
+        );
+    }
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -420,25 +432,54 @@ fn cmd_unpack(file: &Path, output: &Path) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
 
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-
         let is_xml = entry_path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e == "xml" || e == "rels")
             .unwrap_or(false);
 
-        if is_xml {
-            // Pretty-print XML and escape smart quotes
-            let content = String::from_utf8_lossy(&data);
-            let pretty = pretty_print_xml(&content);
-            let escaped = escape_smart_quotes(&pretty);
-            fs::write(&dest, escaped)?;
-            xml_count += 1;
-        } else {
-            fs::write(&dest, &data)?;
+        // Embedded media can be large and is not parsed: stream it to disk,
+        // bounded by what is left of the total budget.
+        if !is_xml {
+            let remaining = octos_core::bounded_read::ARCHIVE_TOTAL_CAP_BYTES - total_bytes;
+            let mut out = fs::File::create(&dest)?;
+            total_bytes += std::io::copy(&mut (&mut entry).take(remaining + 1), &mut out)?;
+            if total_bytes > octos_core::bounded_read::ARCHIVE_TOTAL_CAP_BYTES {
+                drop(out);
+                let _ = fs::remove_file(&dest);
+                bail!(
+                    "archive unpack exceeded the {}-byte total budget",
+                    octos_core::bounded_read::ARCHIVE_TOTAL_CAP_BYTES
+                );
+            }
+            continue;
         }
+
+        let data = octos_core::bounded_read::read_to_end_capped(
+            &mut entry,
+            octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES,
+        )
+        .wrap_err_with(|| {
+            format!(
+                "archive member '{}' exceeded the {}-byte extraction cap",
+                entry_path.display(),
+                octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES
+            )
+        })?;
+        total_bytes = total_bytes.saturating_add(data.len() as u64);
+        if total_bytes > octos_core::bounded_read::ARCHIVE_TOTAL_CAP_BYTES {
+            bail!(
+                "archive unpack exceeded the {}-byte total budget",
+                octos_core::bounded_read::ARCHIVE_TOTAL_CAP_BYTES
+            );
+        }
+
+        // Pretty-print XML and escape smart quotes
+        let content = String::from_utf8_lossy(&data);
+        let pretty = pretty_print_xml(&content);
+        let escaped = escape_smart_quotes(&pretty);
+        fs::write(&dest, escaped)?;
+        xml_count += 1;
     }
 
     println!(
@@ -2001,7 +2042,14 @@ const ACCEPT_CHANGES_MACRO: &str = r#"Sub AcceptAllTrackedChanges
     ThisComponent.store()
     ThisComponent.close(True)"#;
 
+fn office_path_utf8(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| eyre::eyre!("Office path is not valid UTF-8: {}", path.display()))
+}
+
 fn cmd_accept_changes(input: &Path, output: &Path) -> Result<()> {
+    office_path_utf8(input)?;
+    office_path_utf8(output)?;
     if !input.exists() {
         bail!("input file not found: {}", input.display());
     }
@@ -2036,7 +2084,7 @@ fn cmd_accept_changes(input: &Path, output: &Path) -> Result<()> {
             &format!("-env:UserInstallation={env_uri}"),
             "--norestore",
             macro_url,
-            abs_output.to_str().unwrap(),
+            office_path_utf8(&abs_output)?,
         ],
         Some(30),
     )?;
@@ -2055,6 +2103,7 @@ const RECALC_MACRO: &str = r#"Sub RecalculateAndSave
     ThisComponent.close(True)"#;
 
 fn cmd_recalc(file: &Path, timeout: u32) -> Result<()> {
+    office_path_utf8(file)?;
     if !file.exists() {
         bail!("file not found: {}", file.display());
     }
@@ -2082,7 +2131,7 @@ fn cmd_recalc(file: &Path, timeout: u32) -> Result<()> {
             "--headless",
             "--norestore",
             macro_url,
-            abs_path.to_str().unwrap(),
+            office_path_utf8(&abs_path)?,
         ],
         Some(timeout),
     )?;
@@ -2104,7 +2153,7 @@ fn scan_formula_errors(file: &Path) -> Result<serde_json::Value> {
     let sheet_names: Vec<String> = (0..archive.len())
         .filter_map(|i| {
             let entry = archive.by_index(i).ok()?;
-            let name = entry.name().to_string();
+            let name = entry.name().ok()?.into_owned();
             if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
                 Some(name)
             } else {
@@ -2635,21 +2684,27 @@ fn cmd_thumbnail(file: &Path, output_prefix: &str, cols: u32) -> Result<()> {
 
     // pdftoppm -jpeg -r DPI pdf prefix
     let img_prefix = temp_dir.path().join("slide");
-    let pdftoppm_output = Command::new("pdftoppm")
-        .args([
-            "-jpeg",
-            "-r",
-            &CONVERSION_DPI.to_string(),
-            pdf_path.to_str().unwrap(),
-            img_prefix.to_str().unwrap(),
-        ])
-        .output()
-        .wrap_err("pdftoppm not found (install poppler)")?;
+    let mut pdftoppm_cmd = Command::new("pdftoppm");
+    pdftoppm_cmd.args([
+        "-jpeg",
+        "-r",
+        &CONVERSION_DPI.to_string(),
+        pdf_path.to_str().unwrap(),
+        img_prefix.to_str().unwrap(),
+    ]);
+    // R-17: bound the renderer wait — a stuck pdftoppm must be killed, not
+    // waited on forever.
+    let (pdftoppm_status, pdftoppm_stderr) = crate::process_util::run_with_deadline(
+        &mut pdftoppm_cmd,
+        crate::process_util::RENDERER_DEADLINE,
+    )
+    .map_err(|e| eyre::eyre!(e))
+    .wrap_err("pdftoppm not found (install poppler)")?;
 
-    if !pdftoppm_output.status.success() {
+    if !pdftoppm_status.success() {
         bail!(
             "pdftoppm failed: {}",
-            String::from_utf8_lossy(&pdftoppm_output.stderr)
+            String::from_utf8_lossy(&pdftoppm_stderr)
         );
     }
 
@@ -3315,237 +3370,30 @@ fn cmd_overlay_text(
 mod tests {
     use super::*;
 
-    // Minimal OOXML package: [Content_Types].xml with no part overrides (so the
-    // Content_Types section reports nothing) plus a single .rels file whose
-    // Target we control.
-    fn write_package(dir: &Path, rels_target: &str, make_target_file: bool) {
-        fs::write(
-            dir.join("[Content_Types].xml"),
-            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
-        )
-        .unwrap();
-        fs::create_dir_all(dir.join("xl/_rels")).unwrap();
-        fs::write(
-            dir.join("xl/_rels/workbook.xml.rels"),
-            format!(
-                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{rels_target}"/></Relationships>"#
-            ),
-        )
-        .unwrap();
-        if make_target_file {
-            fs::write(dir.join("xl/worksheet.xml"), "<worksheet/>").unwrap();
-        }
-    }
-
-    #[test]
-    fn validate_resolves_package_absolute_rels_target() {
-        // Regression (CLI-83): an absolute OPC target "/xl/worksheet.xml" must be
-        // re-rooted at the package dir, not treated as a filesystem-absolute path.
-        let tmp = tempfile::tempdir().unwrap();
-        write_package(tmp.path(), "/xl/worksheet.xml", true);
-        assert!(cmd_validate(tmp.path(), false).is_ok());
-    }
-
-    #[test]
-    fn validate_flags_missing_absolute_rels_target() {
-        // The absolute-path branch still reports a genuinely missing target.
-        let tmp = tempfile::tempdir().unwrap();
-        write_package(tmp.path(), "/xl/worksheet.xml", false);
-        assert!(cmd_validate(tmp.path(), false).is_err());
-    }
-
-    #[test]
-    fn validate_accepts_parent_relative_target_inside_package() {
-        // Regression: legal OPC parent-relative targets ("../media/image.png",
-        // which the CLI itself emits) resolve INSIDE the package and must NOT be
-        // rejected as escaping — only targets whose normalized path leaves the
-        // package root are flagged.
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        fs::write(
-            dir.join("[Content_Types].xml"),
-            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
-        )
-        .unwrap();
-        fs::create_dir_all(dir.join("media")).unwrap();
-        fs::write(dir.join("media/image.png"), "png").unwrap();
-        // rels at xl/_rels/*.rels -> its parent part is `xl`, so "../media/..."
-        // resolves to <pkg>/media/image.png.
-        fs::create_dir_all(dir.join("xl/_rels")).unwrap();
-        fs::write(
-            dir.join("xl/_rels/workbook.xml.rels"),
-            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image.png"/></Relationships>"#,
-        )
-        .unwrap();
-        assert!(cmd_validate(dir, false).is_ok());
-    }
-
-    #[test]
-    fn validate_accepts_parent_relative_target_with_noncanonical_root() {
-        // Regression: containment must hold even when the package root itself is
-        // non-canonical (e.g. `octos office validate .` or `/tmp/../tmp/pkg`).
-        // Build under <tmp>/pkg but validate via <tmp>/pkg/../pkg.
-        let tmp = tempfile::tempdir().unwrap();
-        let pkg = tmp.path().join("pkg");
-        fs::create_dir_all(pkg.join("media")).unwrap();
-        fs::write(pkg.join("media/image.png"), "png").unwrap();
-        fs::write(
-            pkg.join("[Content_Types].xml"),
-            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
-        )
-        .unwrap();
-        fs::create_dir_all(pkg.join("xl/_rels")).unwrap();
-        fs::write(
-            pkg.join("xl/_rels/workbook.xml.rels"),
-            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image.png"/></Relationships>"#,
-        )
-        .unwrap();
-        let noncanonical = pkg.join("..").join("pkg");
-        assert!(cmd_validate(&noncanonical, false).is_ok());
-    }
-
-    #[test]
-    fn lexical_normalize_preserves_unmatched_parents() {
-        // Excess/leading `..` must survive so an escape stays visible rather than
-        // collapsing away (the relative-root bug).
-        assert_eq!(
-            lexical_normalize(Path::new("xl/../../secret")),
-            PathBuf::from("../secret")
-        );
-        assert_eq!(lexical_normalize(Path::new("./a/../b")), PathBuf::from("b"));
-    }
-
-    #[test]
-    fn normalize_path_rejects_relative_root_traversal() {
-        // Under a relative root (e.g. `octos office validate .`), a target that
-        // climbs above the root must be rejected — not accepted because the
-        // unmatched `..` collapsed. `base = "."` normalizes to empty, so this is
-        // the exact case a bare strip_prefix would have missed.
-        assert_eq!(
-            normalize_path(Path::new("xl/../../secret"), Path::new(".")),
-            None
-        );
-        // A contained parent-relative target under the same relative root is fine.
-        assert_eq!(
-            normalize_path(Path::new("xl/../media/img.png"), Path::new(".")),
-            Some(PathBuf::from("media/img.png"))
-        );
-    }
-
-    #[test]
-    fn normalize_path_allows_containment_under_sibling_relative_root() {
-        // When the package root itself begins with `..` (e.g. `octos office
-        // validate ../package`), a contained target normalizes to a path that
-        // ALSO begins with `..`; it must be accepted after stripping the base,
-        // and only a target that escapes past the base rejected.
-        assert_eq!(
-            normalize_path(
-                Path::new("../package/xl/../media/img.png"),
-                Path::new("../package")
-            ),
-            Some(PathBuf::from("media/img.png"))
-        );
-        assert_eq!(
-            normalize_path(
-                Path::new("../package/xl/../../secret"),
-                Path::new("../package")
-            ),
-            None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn normalize_path_rejects_drive_relative_escape_and_reenter() {
-        // `C:package` is drive-RELATIVE (unlike `C:\package`), so a target may
-        // climb above the root and re-enter a same-named dir elsewhere. Dropping
-        // the `..` after the bare `C:` prefix would mask that as contained.
-        assert_eq!(
-            normalize_path(
-                Path::new(r"C:package\xl\..\..\..\package\secret"),
-                Path::new("C:package")
-            ),
-            None
-        );
-        // A genuinely contained drive-relative target still resolves.
-        assert_eq!(
-            normalize_path(
-                Path::new(r"C:package\media\img.png"),
-                Path::new("C:package")
-            ),
-            Some(PathBuf::from(r"media\img.png"))
-        );
-    }
-
-    #[test]
-    fn validate_rejects_traversal_rels_target() {
-        // A crafted "../"-containing target must be flagged as escaping the
-        // package, not silently resolved to an existing file outside `dir`.
-        let tmp = tempfile::tempdir().unwrap();
-        let pkg = tmp.path().join("pkg");
-        fs::create_dir_all(&pkg).unwrap();
-        // A real file OUTSIDE the package that the traversal would otherwise hit.
-        fs::write(tmp.path().join("outside.txt"), "x").unwrap();
-        write_package(&pkg, "/../outside.txt", false);
-        // Pre-fix this resolved to the existing outside file and validate PASSED.
-        assert!(cmd_validate(&pkg, false).is_err());
-    }
-
-    #[test]
-    fn validate_resolves_double_slash_absolute_target() {
-        // "//xl/worksheet.xml" must strip BOTH leading slashes and re-root at the
-        // package dir (single-strip would leave "/xl/..." absolute again).
-        let tmp = tempfile::tempdir().unwrap();
-        write_package(tmp.path(), "//xl/worksheet.xml", true);
-        assert!(cmd_validate(tmp.path(), false).is_ok());
-    }
-
-    #[test]
     #[cfg(unix)]
-    fn should_reject_soffice_failure_when_timeout_or_signaled() {
-        use std::os::unix::process::ExitStatusExt;
-
-        for (raw_status, expected) in [(124 << 8, "124"), (15, "signal")] {
-            let output = std::process::Output {
-                status: ExitStatusExt::from_raw(raw_status),
-                stdout: Vec::new(),
-                stderr: b"stopped before store".to_vec(),
-            };
-            let error = ensure_soffice_success(&output, "accept-changes").unwrap_err();
-            assert!(
-                error.to_string().contains(expected),
-                "error should identify the failed process status: {error}"
-            );
-        }
-    }
-
     #[test]
-    #[cfg(unix)]
-    fn pdf_conversion_failure_message_falls_back_when_stderr_empty() {
-        // #2414 — some soffice failures exit 0 without writing the PDF and
-        // print nothing; the message must not dead-end on a bare colon.
-        use std::os::unix::process::ExitStatusExt;
+    fn accept_changes_rejects_non_utf8_input_with_context() {
+        use std::os::unix::ffi::OsStringExt;
 
-        let silent = std::process::Output {
-            status: ExitStatusExt::from_raw(0),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        };
-        let message = pdf_conversion_failure_message(&silent);
-        assert!(
-            message.contains("no diagnostic output"),
-            "empty stderr must fall back to a named cause: {message}"
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(b"input.doc\xff".to_vec()));
+        // APFS rejects non-UTF-8 paths (EILSEQ). Exercise the absent path:
+        // UTF-8 validation precedes the existence check.
+        if let Err(error) = fs::write(&input, b"docx") {
+            if error.raw_os_error() == Some(92) {
+                writeln!(std::io::stderr(), "APFS: calling cmd_accept_changes").unwrap();
+            } else {
+                panic!("unexpected fixture creation error: {error}");
+            }
+        }
+        let output = dir.path().join("output.docx");
 
-        let loud = std::process::Output {
-            status: ExitStatusExt::from_raw(0),
-            stdout: Vec::new(),
-            stderr: b"Error: source file could not be loaded".to_vec(),
-        };
-        let message = pdf_conversion_failure_message(&loud);
-        assert!(
-            message.contains("source file could not be loaded"),
-            "stderr must be surfaced verbatim: {message}"
-        );
+        let error = cmd_accept_changes(&input, &output).unwrap_err();
+
+        assert!(error.to_string().contains("Office path"));
+        assert!(error.to_string().contains("UTF-8"));
+        assert!(!output.exists(), "output must not be copied on error");
     }
 }

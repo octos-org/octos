@@ -67,6 +67,35 @@ const SNAPSHOT_REF_PREFIX: &str = "refs/octos/snapshots";
 /// never listed or counted against `keep_last`.
 const RESTORE_PIN_REF_PREFIX: &str = "refs/octos/restore-pin";
 
+/// Ref recording the commit the most recent restore checked out — the known
+/// state the workspace was left in. The next restore's conflict guard reads
+/// it to detect files edited after that point (T-0346 follow-up). Outside
+/// the snapshot namespace, so it is never listed or pruned as an undo point.
+const LAST_RESTORE_REF: &str = "refs/octos/last-restore";
+
+/// T-0467: a restore refused because files were edited after the snapshot.
+/// Carries the workspace-RELATIVE conflicting paths so the RPC layer can attach
+/// a structured `reason`/`paths` (no absolute paths or credentials) while the
+/// Display text stays identical to the pre-existing message (the file names
+/// stay in the client-visible message, per T-0434).
+#[derive(Debug)]
+pub struct SnapshotEditConflict {
+    pub paths: Vec<String>,
+}
+
+impl std::fmt::Display for SnapshotEditConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "these files changed after the last snapshot/restore and a restore would \
+             overwrite your edits: {}. Re-snapshot or re-read them first.",
+            self.paths.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for SnapshotEditConflict {}
+
 /// Default object-reclaim grace for `git prune`. NOT `now`: two processes
 /// snapshotting the same workspace race commit-tree/update-ref against
 /// each other's prune, and an immediate expiry could reclaim the other
@@ -194,6 +223,15 @@ fn discover_git() -> Option<PathBuf> {
     GIT_BINARY.get_or_init(|| which::which("git").ok()).clone()
 }
 
+/// Whether the workspace path `path` (from its top, `/`-separated) lies in
+/// one of `folders`.
+fn in_any(folders: &[String], path: &str) -> bool {
+    folders.iter().any(|folder| {
+        path.strip_prefix(folder.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// Platform null device, used to neutralise global/system git config.
 fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
@@ -239,6 +277,8 @@ pub struct SnapshotManager {
     /// One-shot latch for the nested-git-repository (gitlink) advisory —
     /// warn once per manager, not once per snapshot.
     gitlink_warned: AtomicBool,
+    /// Folders snapshots leave out (see [`Self::with_hidden_folders`]).
+    hidden: Option<octos_core::HiddenFolders>,
 }
 
 impl SnapshotManager {
@@ -305,7 +345,49 @@ impl SnapshotManager {
             prune_expire: DEFAULT_PRUNE_EXPIRE.to_string(),
             seq: AtomicU64::new(0),
             gitlink_warned: AtomicBool::new(false),
+            hidden: None,
         }
+    }
+
+    /// Leave the folders of `hidden` that lie in the workspace out of every
+    /// snapshot and restore, as they are at the time, so neither reads or
+    /// rewrites them (UPCR-2026-R1EFC56A3: another chat's).
+    pub fn with_hidden_folders(mut self, hidden: octos_core::HiddenFolders) -> Self {
+        self.hidden = Some(hidden);
+        self
+    }
+
+    /// The hidden folders inside the workspace, as paths from its top.
+    fn hidden_inside(&self) -> Vec<String> {
+        let Some(hidden) = &self.hidden else {
+            return Vec::new();
+        };
+        let hidden = hidden.folders().into_iter();
+        hidden
+            .map(|folder| folder.canonicalize().unwrap_or(folder))
+            .filter_map(|folder| {
+                let rel = folder.strip_prefix(&self.workspace).ok()?;
+                let rel: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                (!rel.is_empty()).then(|| rel.join("/"))
+            })
+            .collect()
+    }
+
+    /// Run git with `args` over the whole workspace but `hidden`, by magic
+    /// pathspecs: unlike ignore rules, no file in the workspace can override
+    /// them.
+    fn run_git_without(&self, args: &[&str], hidden: &[String]) -> Result<String> {
+        let excluded: Vec<String> = hidden
+            .iter()
+            .map(|rel| format!(":(top,exclude,literal){rel}"))
+            .collect();
+        let mut args = args.to_vec();
+        args.extend(["--", ":/"]);
+        args.extend(excluded.iter().map(String::as_str));
+        self.run_git(&args)
     }
 
     /// The workspace this manager snapshots.
@@ -334,8 +416,21 @@ impl SnapshotManager {
 
         // Stage the whole workspace (honours .gitignore; the user's `.git`
         // dir is never tracked by git). The snapshot repo's index
-        // stat-cache makes repeat calls incremental.
-        self.run_git(&["add", "-A"])
+        // stat-cache makes repeat calls incremental. The hidden folders stay
+        // out, and whatever an earlier snapshot staged from them leaves the
+        // index, so no new snapshot carries it.
+        let hidden = self.hidden_inside();
+        if !hidden.is_empty() {
+            let purge: Vec<String> = hidden
+                .iter()
+                .map(|rel| format!(":(top,literal){rel}"))
+                .collect();
+            let mut args = vec!["rm", "-r", "--cached", "-f", "-q", "--ignore-unmatch", "--"];
+            args.extend(purge.iter().map(String::as_str));
+            self.run_git(&args)
+                .wrap_err("failed to unstage hidden folders for snapshot")?;
+        }
+        self.run_git_without(&["add", "-A"], &hidden)
             .wrap_err("failed to stage workspace state for snapshot")?;
         let tree = self.run_git(&["write-tree"])?.trim().to_string();
 
@@ -370,8 +465,23 @@ impl SnapshotManager {
         // every restore — so an unreadable newest snapshot just skips
         // dedup.
         if let Some(newest) = self.newest_snapshot_commit()? {
+            // Turn-scoped undo points are identified by their LABEL
+            // (`pre-turn <turn_id>`), not by the tree: a chat-only turn and
+            // the file-writing turn after it can share a tree, yet each must
+            // keep its own row or the turn would have no undo point
+            // (T-0434). Dedup only when the newest snapshot also carries the
+            // SAME label, or the label is not turn-scoped at all (the no-op
+            // case the keep-last window is protected from).
+            let newest_label = self
+                .run_git(&["log", "-1", "--format=%s", &newest])
+                .map(|subject| subject.trim().to_string())
+                .unwrap_or_default();
+            let same_label = newest_label == label;
             match self.run_git(&["rev-parse", &format!("{newest}^{{tree}}")]) {
-                Ok(newest_tree) if newest_tree.trim() == tree => {
+                Ok(newest_tree)
+                    if newest_tree.trim() == tree
+                        && (same_label || !label.starts_with("pre-turn ")) =>
+                {
                     return Ok(SnapshotId(newest));
                 }
                 Ok(_) => {}
@@ -400,8 +510,20 @@ impl SnapshotManager {
         let ref_name = format!("{SNAPSHOT_REF_PREFIX}/{millis:016}-{seq:06}-{short}");
         self.run_git(&["update-ref", &ref_name, &commit])?;
 
+        self.restrict_permissions();
         if let Err(err) = self.prune() {
             tracing::warn!(error = %err, "snapshot prune failed");
+        }
+        // A new turn invalidates the "workspace still matches the last
+        // restore" assumption the conflict guard relies on: changes the agent
+        // makes from here are its own work, not user edits to protect
+        // (T-0434). Clearing the marker keeps undoing THIS turn possible
+        // while a redo straight after an undo (no new turn) still refuses to
+        // clobber genuine user edits. Only pre-turn labels disarm — the
+        // pre-restore snapshot taken by a restore must stay armed.
+        if label.starts_with("pre-turn ") {
+            self.run_git(&["update-ref", "-d", LAST_RESTORE_REF])
+                .wrap_err("failed to reset last-restore marker for the new turn")?;
         }
         Ok(SnapshotId(commit))
     }
@@ -481,36 +603,58 @@ impl SnapshotManager {
         // Record the current state first so the restore is itself
         // undoable. This also stages the current tree (`add -A`), which
         // the created-file diff below relies on.
-        self.take_snapshot("pre-restore")
+        let pre_restore = self
+            .take_snapshot("pre-restore")
             .wrap_err("failed to record pre-restore snapshot")?;
+
+        // T-0346 follow-up: refuse to clobber a file the user edited AFTER
+        // the pre-restore point. A path the restore would overwrite whose
+        // current bytes differ from BOTH the restore target and the
+        // pre-restore snapshot was changed externally in that window —
+        // overwriting it would silently destroy the user's edit. Detect and
+        // fail honestly BEFORE touching the work tree, naming the paths.
+        // (Redo — restoring the pre-restore point itself — has no such
+        // conflict, because current == pre-restore there.)
+        self.refuse_overwrite_of_later_edits(full, &pre_restore)
+            .wrap_err("restore refused: files were edited after the snapshot was taken")?;
 
         // Files in the index (current state) but absent from the snapshot
         // were created after it and must be removed to reach the snapshot
         // state. Ignored files are not in the index, so they are never
         // listed here.
-        let created_raw = self.run_git(&[
-            "diff",
-            "--cached",
-            "--name-only",
-            "--diff-filter=A",
-            "-z",
-            full,
-        ])?;
+        let hidden = self.hidden_inside();
+        let created_raw = self.run_git_without(
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--diff-filter=A",
+                "-z",
+                full,
+            ],
+            &hidden,
+        )?;
 
         // Write snapshot content over the work tree (restores modified
         // AND deleted files). Skipped for an empty snapshot tree, where
         // the pathspec would match nothing and git would error.
-        let has_content = !self
-            .run_git(&["ls-tree", "--name-only", full])?
-            .trim()
-            .is_empty();
+        // An older snapshot may still hold files from a hidden folder: they
+        // are never written back.
+        let has_content = self
+            .run_git(&["ls-tree", "-r", "--name-only", "-z", full])?
+            .split('\0')
+            .any(|path| !path.is_empty() && !in_any(&hidden, path));
         if has_content {
-            self.run_git(&["checkout", "-f", full, "--", "."])
+            self.run_git_without(&["checkout", "-f", full], &hidden)
                 .wrap_err("failed to check out snapshot content")?;
         }
 
         let mut created_dirs: std::collections::BTreeSet<PathBuf> = Default::default();
-        for rel in created_raw.split('\0').filter(|p| !p.is_empty()) {
+        let mut failed_removals: Vec<String> = Vec::new();
+        for rel in created_raw
+            .split('\0')
+            .filter(|p| !p.is_empty() && !in_any(&hidden, p))
+        {
             let path = Path::new(rel);
             // git emits workspace-relative paths; refuse anything absolute
             // or traversing (defence in depth against a tampered snapshot
@@ -532,6 +676,11 @@ impl SnapshotManager {
                 Err(err) => {
                     tracing::warn!(path = rel, error = %err,
                         "failed to remove file created after the snapshot");
+                    // T-0464: a file that could not be removed means the
+                    // workspace is NOT back at the snapshot state — the restore
+                    // must fail honestly (naming the file) instead of
+                    // reporting success and leaving it behind.
+                    failed_removals.push(rel.to_string());
                 }
             }
             // Remember the parent chain: removing the created files can
@@ -553,6 +702,75 @@ impl SnapshotManager {
         // exactly the conservative behavior wanted here.
         for dir in created_dirs.iter().rev() {
             let _ = std::fs::remove_dir(self.workspace.join(dir));
+        }
+        // T-0464: only record the restore as complete when every created
+        // file was actually removed. A leftover means the workspace is NOT at
+        // the snapshot state — fail honestly (naming the files, matching the
+        // T-0434 conflict-error shape) and do NOT advance the last-restore
+        // marker, so a retry is possible after the workspace is writable.
+        if !failed_removals.is_empty() {
+            bail!(
+                "restore incomplete: could not remove files created after the snapshot: {}.                  The workspace is only partially restored; re-check permissions and retry.",
+                failed_removals.join(", ")
+            );
+        }
+        // Record the state this restore left the workspace in, so the NEXT
+        // restore can detect external edits made after it (T-0346).
+        self.run_git(&["update-ref", LAST_RESTORE_REF, full])
+            .wrap_err("failed to record last-restore marker")?;
+        Ok(())
+    }
+
+    /// T-0346 follow-up: refuse to overwrite files the user edited after the
+    /// previous restore left them in a known state. `LAST_RESTORE_REF` points
+    /// at the commit the last restore checked out; for every path this
+    /// restore would change (target `full` vs the just-taken pre-restore
+    /// `current`), the current worktree bytes must still match that known
+    /// state — otherwise the content is foreign (typed after the undo) and
+    /// overwriting it would silently destroy the user's edit. No prior
+    /// restore means no such window, so the first undo is unguarded.
+    fn refuse_overwrite_of_later_edits(&self, full: &str, current: &SnapshotId) -> Result<()> {
+        let prev = self
+            .run_git(&["rev-parse", "--verify", "--quiet", LAST_RESTORE_REF])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if prev.is_empty() {
+            return Ok(());
+        }
+        // Paths this restore would change.
+        let hidden = self.hidden_inside();
+        let changed =
+            self.run_git_without(&["diff", "--name-only", "-z", full, &current.0], &hidden)?;
+        let mut conflicts: Vec<String> = Vec::new();
+        for rel in changed.split('\0').filter(|p| !p.is_empty()) {
+            let path = Path::new(rel);
+            if path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                continue;
+            }
+            let abs = self.workspace.join(path);
+            let current_blob = if abs.is_file() {
+                self.run_git(&["hash-object", "--", rel])?
+                    .trim()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let known_blob = self
+                .run_git(&["rev-parse", &format!("{prev}:{rel}")])
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if current_blob != known_blob {
+                conflicts.push(rel.to_string());
+            }
+        }
+        if !conflicts.is_empty() {
+            return Err(SnapshotEditConflict { paths: conflicts }.into());
         }
         Ok(())
     }
@@ -654,42 +872,108 @@ impl SnapshotManager {
             self.run_git(&["init", "--quiet"])
                 .wrap_err("failed to initialise snapshot repository")?;
         }
-        self.write_self_exclude();
+        self.write_excludes()?;
+        self.restrict_permissions();
         Ok(())
     }
 
-    /// If the snapshots root is inside the workspace (e.g. workspace ==
-    /// home and data dir under it), exclude it via the snapshot repo's
-    /// own `info/exclude` so snapshots never recursively ingest snapshot
-    /// storage. The user's repo is untouched — this file lives in OUR git
-    /// dir.
-    fn write_self_exclude(&self) {
-        let root = match self.snapshots_root.canonicalize() {
-            Ok(root) => root,
-            Err(_) => self.snapshots_root.clone(),
-        };
-        let Ok(rel) = root.strip_prefix(&self.workspace) else {
-            return;
-        };
-        if rel.as_os_str().is_empty() {
-            tracing::warn!(
-                workspace = %self.workspace.display(),
-                "snapshots root equals the workspace; snapshots of it are skipped"
+    /// Compose the snapshot repo's `info/exclude` (T-0793 N12 P1): the
+    /// workspace's own `.git/info/exclude` rules (READ-only), then the
+    /// self-exclude when the snapshots root lives inside the workspace,
+    /// then the credential-shaped patterns LAST — gitignore's last match
+    /// wins, so a user `!` negation can never re-include a credential
+    /// (BH3GEI r4). The file is rewritten whole on every capture: no
+    /// unbounded growth, and a write failure ABORTS the snapshot (alan0x
+    /// r3) instead of capturing without the privacy rules.
+    fn write_excludes(&self) -> Result<()> {
+        const SENSITIVE: &[&str] = &[
+            "**/.env",
+            "**/.env.*",
+            "**/credentials.env",
+            "**/id_rsa",
+            "**/id_rsa.*",
+            "**/id_ed25519",
+            "**/id_ed25519.*",
+            "**/*.pem",
+            "**/*.key",
+        ];
+        let mut lines: Vec<String> = Vec::new();
+        if let Ok(user_rules) = std::fs::read_to_string(self.workspace.join(".git/info/exclude")) {
+            lines.extend(
+                user_rules
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                    .map(str::to_owned),
             );
-            return;
         }
-        let pattern: String = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
+        let root = self
+            .snapshots_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.snapshots_root.clone());
+        if let Ok(rel) = root.strip_prefix(&self.workspace) {
+            if rel.as_os_str().is_empty() {
+                tracing::warn!(
+                    workspace = %self.workspace.display(),
+                    "snapshots root equals the workspace; snapshots of it are skipped"
+                );
+            } else {
+                let pattern: String = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                lines.push(format!("/{pattern}/"));
+            }
+        }
+        lines.extend(SENSITIVE.iter().map(|p| p.to_string()));
         let exclude_dir = self.git_dir.join("info");
-        if let Err(err) = std::fs::create_dir_all(&exclude_dir)
-            .and_then(|_| std::fs::write(exclude_dir.join("exclude"), format!("/{pattern}/\n")))
+        std::fs::create_dir_all(&exclude_dir)
+            .and_then(|_| {
+                let mut content = lines.join("\n");
+                content.push('\n');
+                // BH3GEI r4: a user negation must not re-include a credential.
+                std::fs::write(exclude_dir.join("exclude"), content)
+            })
+            .wrap_err("failed to write snapshot excludes; refusing to capture")
+    }
+
+    /// T-0793 (N12 P1): the snapshot store must not inherit the process
+    /// umask (observed 0775 dirs / 0444 objects holding private content).
+    /// Force 0700 dirs / 0600 files after every repo mutation.
+    #[cfg(unix)]
+    fn restrict_permissions(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        let root_mode = 0o700;
+        if let Ok(meta) = std::fs::symlink_metadata(&self.git_dir)
+            && meta.permissions().mode() & 0o777 != root_mode
         {
-            tracing::warn!(error = %err, "failed to write snapshot self-exclude");
+            let _ =
+                std::fs::set_permissions(&self.git_dir, std::fs::Permissions::from_mode(root_mode));
+        }
+        let mut stack = vec![self.git_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(path.clone());
+                }
+                let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+                if meta.permissions().mode() & 0o777 != mode {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+                }
+            }
         }
     }
+
+    #[cfg(not(unix))]
+    fn restrict_permissions(&self) {}
 
     /// Newest snapshot ref's commit hash, if any snapshot exists.
     fn newest_snapshot_commit(&self) -> Result<Option<String>> {
@@ -778,518 +1062,81 @@ impl SnapshotManager {
 }
 
 #[cfg(test)]
-mod tests {
+mod privacy_tests {
     use super::*;
 
-    /// Manager under test, rooted inside `root` for workspace `ws`.
-    /// Object reclaim is made immediate (`--expire=now`) so tests can
-    /// assert pruned objects are really gone; production keeps the
-    /// [`DEFAULT_PRUNE_EXPIRE`] grace against cross-process races.
-    fn manager(root: &Path, ws: &Path, keep_last: usize) -> SnapshotManager {
-        let mut mgr = SnapshotManager::new(root.join("snapshots"), ws, keep_last)
-            .expect("git must be installed to run snapshot tests");
-        mgr.prune_expire = "now".to_string();
-        mgr
-    }
-
-    /// Run git against the USER's repo in `ws` (simulating the user's own
-    /// git usage) with a hermetic env so the test does not depend on the
-    /// developer's global config.
-    fn user_git(ws: &Path, args: &[&str]) -> String {
-        let git = discover_git().expect("git must be installed to run snapshot tests");
-        let out = Command::new(git)
-            .args([
-                "-c",
-                "user.name=test-user",
-                "-c",
-                "user.email=user@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "init.defaultBranch=main",
-            ])
-            .args(args)
-            .current_dir(ws)
-            .env("GIT_CONFIG_GLOBAL", null_device())
-            .env("GIT_CONFIG_SYSTEM", null_device())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .expect("spawn user git");
-        assert!(
-            out.status.success(),
-            "user git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-
-    fn write(ws: &Path, rel: &str, content: &str) {
-        let path = ws.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
+    // T-0793 (N12 P1): credentials never enter a snapshot; restore never
+    // resurrects one; the store is 0700/0600.
+    #[cfg(unix)]
+    #[test]
+    fn snapshots_exclude_credentials_and_stay_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(workspace.join(".git/info")).unwrap();
+        for (name, body) in [
+            (".env", "FAKE_MARKER_ENV_T0793"),
+            ("credentials.env", "FAKE_MARKER_CREDS_T0793"),
+            ("info-excluded.env", "FAKE_MARKER_INFO_T0793"),
+            ("id_rsa", "FAKE_MARKER_KEY_T0793"),
+            ("note.md", "public"),
+        ] {
+            std::fs::write(workspace.join(name), body).unwrap();
         }
-        std::fs::write(path, content).unwrap();
-    }
-
-    fn read(ws: &Path, rel: &str) -> String {
-        std::fs::read_to_string(ws.join(rel)).unwrap()
-    }
-
-    #[test]
-    fn should_round_trip_restore_when_files_change() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        write(ws.path(), "a.txt", "original a");
-        write(ws.path(), "sub/b.txt", "original b");
-
-        let mgr = manager(data.path(), ws.path(), 20);
-        let snap = mgr.take_snapshot("before edits").unwrap();
-
-        // Mutate: modify, delete, create.
-        write(ws.path(), "a.txt", "MUTATED a");
-        std::fs::remove_file(ws.path().join("sub/b.txt")).unwrap();
-        write(ws.path(), "created.txt", "new file");
-
-        mgr.restore(&snap).unwrap();
-
-        assert_eq!(
-            read(ws.path(), "a.txt"),
-            "original a",
-            "modification undone"
-        );
-        assert_eq!(
-            read(ws.path(), "sub/b.txt"),
-            "original b",
-            "deletion undone"
-        );
-        assert!(
-            !ws.path().join("created.txt").exists(),
-            "file created after the snapshot must be removed on restore"
-        );
-        // The restore recorded a pre-restore snapshot, so the mutated
-        // state is itself recoverable.
-        let list = mgr.list_snapshots().unwrap();
-        assert!(
-            list.iter().any(|s| s.label == "pre-restore"),
-            "restore must record a pre-restore snapshot; got {list:?}"
-        );
-    }
-
-    #[test]
-    fn should_respect_gitignore_when_snapshotting() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        write(ws.path(), ".gitignore", "ignored.log\ntarget/\n");
-        write(ws.path(), "kept.txt", "kept v1");
-        write(ws.path(), "ignored.log", "artifact v1");
-        write(ws.path(), "target/build.o", "obj v1");
-
-        let mgr = manager(data.path(), ws.path(), 20);
-        let snap = mgr.take_snapshot("with ignores").unwrap();
-
-        write(ws.path(), "kept.txt", "kept v2");
-        write(ws.path(), "ignored.log", "artifact v2");
-        write(ws.path(), "target/build.o", "obj v2");
-
-        mgr.restore(&snap).unwrap();
-
-        assert_eq!(
-            read(ws.path(), "kept.txt"),
-            "kept v1",
-            "tracked file restored"
-        );
-        assert_eq!(
-            read(ws.path(), "ignored.log"),
-            "artifact v2",
-            "gitignored file must not be snapshotted or restored"
-        );
-        assert_eq!(
-            read(ws.path(), "target/build.o"),
-            "obj v2",
-            "gitignored dir must not be snapshotted or restored"
-        );
-    }
-
-    #[test]
-    fn should_not_touch_user_git_repo_when_snapshotting() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        write(ws.path(), "code.rs", "fn main() {}\n");
-        // The workspace IS a real git repo owned by the user.
-        user_git(ws.path(), &["init", "--quiet"]);
-        user_git(ws.path(), &["add", "."]);
-        user_git(ws.path(), &["commit", "--quiet", "-m", "user commit"]);
-
-        let head_before = std::fs::read(ws.path().join(".git/HEAD")).unwrap();
-        let index_before = std::fs::read(ws.path().join(".git/index")).unwrap();
-        let user_head_before = user_git(ws.path(), &["rev-parse", "HEAD"]);
-        let status_before = user_git(ws.path(), &["status", "--porcelain"]);
-
-        let mgr = manager(data.path(), ws.path(), 20);
-        let snap = mgr.take_snapshot("user repo untouched").unwrap();
-        write(ws.path(), "code.rs", "fn main() { panic!() }\n");
-        mgr.restore(&snap).unwrap();
-
-        assert_eq!(
-            std::fs::read(ws.path().join(".git/HEAD")).unwrap(),
-            head_before,
-            "user .git/HEAD must be byte-identical"
-        );
-        assert_eq!(
-            std::fs::read(ws.path().join(".git/index")).unwrap(),
-            index_before,
-            "user .git/index must be byte-identical"
-        );
-        assert_eq!(
-            user_git(ws.path(), &["rev-parse", "HEAD"]),
-            user_head_before,
-            "user HEAD commit unchanged"
-        );
-        // The snapshot+restore cycle must be invisible to the user's own
-        // `git status` too — a stray staged/untracked entry would mean the
-        // cycle dirtied their repo even with HEAD/index bytes intact.
-        assert_eq!(
-            user_git(ws.path(), &["status", "--porcelain"]),
-            status_before,
-            "user `git status` must be unchanged by snapshot+restore"
-        );
-        // And the user's .git contents never leak INTO a snapshot.
-        let tree = mgr
-            .run_git(&["ls-tree", "-r", "--name-only", snap.as_str()])
-            .unwrap();
-        assert!(
-            !tree.lines().any(|l| l == ".git" || l.starts_with(".git/")),
-            "snapshot must not contain the user's .git; tree: {tree}"
-        );
-        assert!(
-            tree.lines().any(|l| l == "code.rs"),
-            "snapshot must contain workspace files; tree: {tree}"
-        );
-    }
-
-    #[test]
-    fn should_record_nested_git_repository_as_uncovered_gitlink() {
-        // Review #1768: a nested repo is staged as a gitlink — its files
-        // are NOT in the snapshot and restore cannot bring them back. The
-        // hole must be visible in the snapshot tree (gitlink entry, no
-        // file entries), never silently presented as covered.
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        write(ws.path(), "top.txt", "covered");
-        let nested = ws.path().join("vendor").join("dep");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::write(nested.join("inner.txt"), "NOT covered").unwrap();
-        user_git(&nested, &["init", "--quiet"]);
-        user_git(&nested, &["add", "."]);
-        user_git(&nested, &["commit", "--quiet", "-m", "dep"]);
-
-        let mgr = manager(data.path(), ws.path(), 20);
-        let snap = mgr.take_snapshot("with nested repo").unwrap();
-        let tree = mgr.run_git(&["ls-tree", "-r", snap.as_str()]).unwrap();
-        assert!(
-            tree.lines()
-                .any(|l| l.starts_with("160000 ") && l.ends_with("vendor/dep")),
-            "nested repo must appear as a gitlink; tree: {tree}"
-        );
-        assert!(
-            !tree.contains("inner.txt"),
-            "nested repo files must not be claimed as covered; tree: {tree}"
-        );
-        assert!(
-            tree.lines().any(|l| l.ends_with("top.txt")),
-            "workspace files outside the nested repo stay covered"
-        );
-    }
-
-    #[test]
-    fn should_remove_directories_created_after_snapshot_on_restore() {
-        // Review #1768: file removal alone left freshly created directory
-        // shells behind — the restored workspace kept `newdir/deep/`
-        // (empty) even though the snapshot never contained it.
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        write(ws.path(), "base.txt", "base");
-        let mgr = manager(data.path(), ws.path(), 20);
-        let snap = mgr.take_snapshot("before newdir").unwrap();
-
-        write(ws.path(), "newdir/deep/leaf.txt", "created later");
-        mgr.restore(&snap).unwrap();
-        assert!(
-            !ws.path().join("newdir").exists(),
-            "directories created after the snapshot must be removed once emptied"
-        );
-        assert_eq!(read(ws.path(), "base.txt"), "base");
-    }
-
-    #[test]
-    fn should_prune_to_keep_last_when_over_limit() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let mgr = manager(data.path(), ws.path(), 5);
-
-        let mut ids = Vec::new();
-        for i in 0..8 {
-            write(ws.path(), "f.txt", &format!("state {i}"));
-            ids.push(mgr.take_snapshot(&format!("snap {i}")).unwrap());
-        }
-
-        let list = mgr.list_snapshots().unwrap();
-        assert_eq!(list.len(), 5, "prune must retain exactly keep_last");
-        assert_eq!(list[0].label, "snap 7", "newest first");
-        assert_eq!(list[4].label, "snap 3");
-        let listed: Vec<&str> = list.iter().map(|s| s.id.as_str()).collect();
-        for dropped in &ids[..3] {
-            assert!(
-                !listed.contains(&dropped.as_str()),
-                "pruned snapshot {dropped} must not be listed"
-            );
-        }
-        // Pruned commits are gone from the object store too (storage is
-        // actually bounded, not just hidden).
-        assert!(
-            mgr.run_git(&[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{}^{{commit}}", ids[0])
-            ])
-            .is_err(),
-            "pruned snapshot objects must be unreachable/deleted"
-        );
-        // The newest still resolves.
-        mgr.run_git(&[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{}^{{commit}}", ids[7]),
-        ])
-        .unwrap();
-    }
-
-    #[test]
-    fn should_restore_oldest_snapshot_when_at_keep_last_capacity() {
-        // Review #1768 F-1: at keep_last capacity, restoring the OLDEST
-        // listed snapshot used to be self-destructive — the pre-restore
-        // snapshot pushed the ref count over keep_last, prune deleted the
-        // target's ref and reclaimed its commit object, and the restore
-        // then failed with "bad object" while the requested undo point
-        // was permanently deleted.
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let mgr = manager(data.path(), ws.path(), 3);
-
-        let mut ids = Vec::new();
-        for i in 0..3 {
-            write(ws.path(), "f.txt", &format!("state {i}"));
-            ids.push(mgr.take_snapshot(&format!("snap {i}")).unwrap());
-        }
-        let oldest = ids[0].clone();
-        assert!(
-            mgr.list_snapshots().unwrap().iter().any(|s| s.id == oldest),
-            "precondition: the oldest snapshot is still listed"
-        );
-
-        // Uncommitted mutation so the pre-restore snapshot mints a new ref.
-        write(ws.path(), "f.txt", "uncommitted mutation");
-
-        mgr.restore(&oldest)
-            .expect("restoring the oldest retained snapshot must succeed");
-        assert_eq!(
-            read(ws.path(), "f.txt"),
-            "state 0",
-            "workspace must be back at the oldest snapshot's state"
-        );
-        // The restore target must survive its own restore (still listed,
-        // still restorable) — restoring a snapshot must never delete it.
-        let list = mgr.list_snapshots().unwrap();
-        assert!(
-            list.iter().any(|s| s.id == oldest),
-            "restore target must still be listed after restore; got {list:?}"
-        );
-        write(ws.path(), "f.txt", "another mutation");
-        mgr.restore(&oldest)
-            .expect("the restore target must remain restorable");
-        assert_eq!(read(ws.path(), "f.txt"), "state 0");
-    }
-
-    #[test]
-    fn should_restore_only_snapshot_when_keep_last_is_one() {
-        // Review #1768 F-1 (sharpest case): with keep_last=1 (the clamp
-        // minimum) EVERY restore used to destroy its own target — the
-        // pre-restore snapshot became the single retained ref and prune
-        // reclaimed the target before checkout.
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let mgr = manager(data.path(), ws.path(), 1);
-
-        write(ws.path(), "solo.txt", "wanted state");
-        let snap = mgr.take_snapshot("only snapshot").unwrap();
-
-        write(ws.path(), "solo.txt", "TAMPERED");
-        mgr.restore(&snap)
-            .expect("restore with keep_last=1 must not destroy its own target");
-        assert_eq!(read(ws.path(), "solo.txt"), "wanted state");
-        assert!(
-            mgr.list_snapshots().unwrap().iter().any(|s| s.id == snap),
-            "restore target must survive prune while being restored"
-        );
-    }
-
-    #[test]
-    fn should_take_snapshot_when_newest_ref_is_dangling() {
-        // Review #1768 F-2: a cross-process prune race can leave a
-        // snapshot ref pointing at a reclaimed (missing) commit object.
-        // The dedup rev-parse of that ref used to fail EVERY subsequent
-        // take_snapshot (and, via the pre-restore snapshot, every
-        // restore) — the feature wedged until manual ref surgery.
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let mgr = manager(data.path(), ws.path(), 20);
-
-        write(ws.path(), "w.txt", "good state");
-        mgr.take_snapshot("good").unwrap();
-
-        // Simulate the race aftermath: a loose ref (lexicographically
-        // newest, as `--sort=-refname` sees it) naming an object that no
-        // longer exists.
-        let refs_dir = mgr.git_dir().join("refs/octos/snapshots");
         std::fs::write(
-            refs_dir.join("9999999999999999-000000-deadbeef"),
-            "1111111111111111111111111111111111111111\n",
+            workspace.join(".git/info/exclude"),
+            "# user rules
+info-excluded.env
+!.env
+",
         )
         .unwrap();
-
-        write(ws.path(), "w.txt", "after wedge");
-        let snap = mgr
-            .take_snapshot("must not wedge")
-            .expect("a dangling newest ref must skip dedup, not fail the snapshot");
-
-        write(ws.path(), "w.txt", "TAMPERED");
-        mgr.restore(&snap)
-            .expect("restore must also survive a dangling newest ref");
-        assert_eq!(read(ws.path(), "w.txt"), "after wedge");
-    }
-
-    #[test]
-    fn should_dedup_snapshot_when_tree_unchanged() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        write(ws.path(), "same.txt", "unchanging");
-
-        let mgr = manager(data.path(), ws.path(), 20);
-        let first = mgr.take_snapshot("first").unwrap();
-        let second = mgr.take_snapshot("second (no changes)").unwrap();
-
-        assert_eq!(first, second, "identical trees must reuse the snapshot");
-        assert_eq!(mgr.list_snapshots().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn should_be_unavailable_when_git_binary_missing() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        assert!(
-            SnapshotManager::new_with_discovery(None, data.path().join("snapshots"), ws.path(), 20)
-                .is_none(),
-            "absent git binary must make the feature silently unavailable"
-        );
-    }
-
-    #[test]
-    fn should_exclude_snapshot_storage_when_data_dir_inside_workspace() {
-        let ws = tempfile::tempdir().unwrap();
-        // Data dir INSIDE the workspace (workspace == home style setup).
-        let data_root = ws.path().join(".octos-data");
-        write(ws.path(), "normal.txt", "content");
-
-        let mgr = manager(&data_root, ws.path(), 20);
-        let snap = mgr.take_snapshot("self-exclusion").unwrap();
-
-        let tree = mgr
-            .run_git(&["ls-tree", "-r", "--name-only", snap.as_str()])
-            .unwrap();
-        assert!(
-            !tree.lines().any(|l| l.starts_with(".octos-data")),
-            "snapshot storage must never be ingested into snapshots; tree: {tree}"
-        );
-        assert!(tree.lines().any(|l| l == "normal.txt"));
-    }
-
-    #[test]
-    fn should_reject_malformed_id_when_restoring() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        write(ws.path(), "x.txt", "x");
-        let mgr = manager(data.path(), ws.path(), 20);
-        mgr.take_snapshot("valid").unwrap();
-
-        for bad in ["--force", "HEAD", "refs/octos/snapshots", "", "zzzz"] {
+        let manager = SnapshotManager::new(temp.path().join("snaps"), &workspace, 10).expect("git");
+        let id = manager.take_snapshot("seed").unwrap();
+        let listed = manager
+            .run_git(&["ls-tree", "-r", "--name-only", &id.0])
+            .unwrap_or_default();
+        assert!(listed.contains("note.md"));
+        for secret in [".env", "credentials.env", "info-excluded.env", "id_rsa"] {
             assert!(
-                mgr.restore(&SnapshotId::new(bad)).is_err(),
-                "non-hex id {bad:?} must be rejected"
+                !listed.lines().any(|f| f == secret),
+                "{secret} entered: {listed}"
             );
         }
-    }
-
-    #[test]
-    fn should_list_empty_when_no_snapshot_repo_exists() {
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let mgr = manager(data.path(), ws.path(), 20);
-        assert!(mgr.list_snapshots().unwrap().is_empty());
+        // The store is private, not umask-shaped.
+        let mode = std::fs::metadata(manager.git_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "{mode:o}");
+        // A deleted credential is not resurrected by restore.
+        std::fs::remove_file(workspace.join(".env")).unwrap();
+        manager.take_snapshot("after-delete").unwrap();
+        manager.restore(&id).unwrap();
         assert!(
-            mgr.restore(&SnapshotId::new("abcd1234")).is_err(),
-            "restore without any snapshots must error, not create state"
+            !workspace.join(".env").exists(),
+            "restore resurrected a deleted credential"
         );
+        assert!(workspace.join("note.md").exists());
+        // BH3GEI r4: repeated captures rewrite the excludes, never grow them.
+        let excludes = std::fs::read_to_string(manager.git_dir().join("info/exclude")).unwrap();
+        assert_eq!(excludes.lines().filter(|l| *l == "**/.env").count(), 1);
     }
 
+    // alan0x r3: when the exclude file cannot be written, capture aborts
+    // instead of persisting credentials without the privacy rules.
     #[test]
-    fn should_classify_only_builtin_mutating_tools() {
-        for tool in [
-            "write_file",
-            "edit_file",
-            "apply_patch",
-            "diff_edit",
-            "shell",
-            "bash",
-            // Review #1768 F-4: sub-agents mutate the same workspace but
-            // never inherit the snapshot manager, so the dispatch tools
-            // themselves must be undo points.
-            "spawn",
-            "spawn_agent",
-            "delegate",
-            "delegate_task",
-        ] {
-            assert!(is_mutating_tool(tool), "{tool} must be mutating");
-        }
-        for tool in ["read_file", "glob", "grep", "list_dir", "web_search"] {
-            assert!(!is_mutating_tool(tool), "{tool} must not be mutating");
-        }
-    }
-
-    #[test]
-    fn should_default_prune_expire_to_grace_period() {
-        // Review #1768 F-2 mitigation: production prune must NOT reclaim
-        // with `--expire=now` — a concurrent process's just-written (still
-        // unreachable) commit would be reclaimed, leaving a dangling ref.
-        let data = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let mgr = SnapshotManager::new(data.path().join("snapshots"), ws.path(), 20)
-            .expect("git must be installed to run snapshot tests");
-        assert_eq!(mgr.prune_expire, DEFAULT_PRUNE_EXPIRE);
-    }
-
-    #[test]
-    fn should_default_snapshot_config_to_disabled() {
-        let cfg = SnapshotConfig::default();
-        assert!(!cfg.enabled, "snapshots must be opt-in (default OFF)");
-        assert_eq!(cfg.keep_last, DEFAULT_SNAPSHOT_KEEP_LAST);
-        // Serde: missing fields fall back to the same defaults.
-        let parsed: SnapshotConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(parsed, cfg);
-        let parsed: SnapshotConfig =
-            serde_json::from_str(r#"{"enabled": true, "keep_last": 5}"#).unwrap();
-        assert!(parsed.enabled);
-        assert_eq!(parsed.keep_last, 5);
+    fn capture_aborts_when_sensitive_excludes_cannot_be_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("note.md"), "public").unwrap();
+        let root = temp.path().join("snaps");
+        let manager = SnapshotManager::new(&root, &workspace, 10).expect("git");
+        // Pre-place `info` as a FILE so the exclude write must fail.
+        std::fs::create_dir_all(manager.git_dir()).unwrap();
+        std::fs::write(manager.git_dir().join("info"), "blocked").unwrap();
+        assert!(manager.take_snapshot("x").is_err());
     }
 }

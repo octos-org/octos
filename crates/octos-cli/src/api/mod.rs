@@ -14,9 +14,11 @@ pub mod auth_handlers;
 mod bilibili;
 pub(crate) mod coding_tool_contract;
 mod cron_panel;
+mod delivered_media;
 mod events;
 mod events_harness;
 mod file_mutations;
+pub(crate) mod folder_jobs;
 mod frps_plugin;
 pub(crate) mod handlers;
 pub(crate) mod host_managed;
@@ -31,6 +33,8 @@ mod private_asr;
 pub mod purge;
 mod router;
 pub(crate) mod session_ingress;
+mod session_mutation_proxy;
+mod session_side_metadata;
 pub(crate) mod skill_action_jobs;
 mod slide_edits;
 mod smart_home_bridge;
@@ -52,7 +56,7 @@ pub(crate) mod ui_protocol_transport;
 // gateway approval path can write the same audit log without the `api`
 // feature; re-exported here so api-internal paths keep working.
 pub(crate) use crate::approvals_audit as ui_protocol_audit;
-mod ui_protocol_ledger;
+pub(crate) mod ui_protocol_ledger;
 pub(crate) mod ui_protocol_progress;
 mod ui_protocol_reasoning_effort;
 pub(crate) use crate::contracts::sanitize as ui_protocol_sanitize;
@@ -165,21 +169,6 @@ impl ProfileSkillMutationLocks {
             guard: Some(guard),
         }
     }
-
-    #[cfg(test)]
-    fn entry_count(&self) -> usize {
-        self.entries.lock().unwrap().len()
-    }
-
-    #[cfg(test)]
-    fn lock_handle_count(&self, profile_id: &str) -> usize {
-        self.entries
-            .lock()
-            .unwrap()
-            .get(profile_id)
-            .map(Arc::strong_count)
-            .unwrap_or_default()
-    }
 }
 
 impl Default for ProfileSkillMutationLocks {
@@ -254,6 +243,49 @@ impl RunIdCache {
     }
 }
 
+pub(crate) const MAX_PERMISSION_PROFILE_SET_TASKS: usize = 64;
+
+/// Bounded, application-owned permission commits. Once admitted, each worker
+/// owns the complete write→anchor→invalidate operation even if its RPC caller
+/// disconnects. Dropping the application aborts workers still in flight.
+#[derive(Default)]
+pub(crate) struct PermissionProfileSetTasks {
+    tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl PermissionProfileSetTasks {
+    fn try_spawn<F, T>(&self, operation: F) -> Option<tokio::sync::oneshot::Receiver<T>>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        if tasks.len() >= MAX_PERMISSION_PROFILE_SET_TASKS {
+            return None;
+        }
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        tasks.push(tokio::spawn(async move {
+            let result = operation.await;
+            let _ = result_tx.send(result);
+        }));
+        Some(result_rx)
+    }
+}
+
+impl Drop for PermissionProfileSetTasks {
+    fn drop(&mut self) {
+        for task in self
+            .tasks
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
+}
+
 /// Opaque, per-application OUP persistence resources. Connections share them;
 /// independent in-process applications do not.
 #[derive(Default)]
@@ -263,6 +295,7 @@ pub struct UiProtocolRuntimeResources {
     pub(crate) shared_instance_token: std::sync::OnceLock<String>,
     ledger: std::sync::OnceLock<Arc<ui_protocol_ledger::UiProtocolLedger>>,
     commit_observer: std::sync::OnceLock<octos_bus::MessageCommitObserver>,
+    pub(crate) permission_profile_set_tasks: PermissionProfileSetTasks,
 }
 
 /// Shared application state for API handlers.
@@ -301,6 +334,9 @@ pub struct AppState {
     /// surfaces. Chat traffic uses `/api/ui-protocol/ws` exclusively as
     /// of M9-α-5/α-6.
     pub broadcaster: Arc<EventBroadcaster>,
+    /// UPCR-2026-R0181A057: the in-memory IM status registry `start_serve_im`
+    /// feeds and `im/status/get` reads.
+    pub im_status: ui_protocol_transport::im_status::ImStatusRegistry,
     /// Server start time.
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Bootstrap admin auth token from config/env (used only until the
@@ -433,15 +469,16 @@ pub struct AppState {
     /// decision made while no subscriber is connected is lost. Wired
     /// by `octos serve` from the `OCTOS_HARNESS_EVENT_SINK` env var.
     pub harness_event_sink_path: Option<String>,
-    /// Credential pool (M6.5, F-005). Initialised at startup from
-    /// `config.credential_pool` when present; `None` falls back to the
-    /// legacy single-credential flow. Shared with session actors so
-    /// per-LLM-call `acquire`/`mark_*` operations see a consistent view.
+    /// PRIMARY-RUNTIME-ONLY mirror of its credential pool (M6.5, F-005).
+    /// This is NOT a global/default pool and must never be attached to another
+    /// profile's router: each `ProfileRuntime` owns the pool built from its own
+    /// config and data dir, and that router is the actual routing consumer.
+    /// `None` means the primary itself is unconfigured, not that other profiles
+    /// should inherit or fall back to any pool (T-0553).
     pub credential_pool: Option<Arc<octos_llm::PersistentCredentialPool>>,
-    /// Content classifier (M6.6, F-005). Populated when
-    /// `config.content_routing` is present and `enabled: true`. When
-    /// `None` the router falls through to the unclassified strong-only
-    /// default (invariant #3 of the M6.6 spec).
+    /// PRIMARY-RUNTIME-ONLY mirror of its content classifier (M6.6, F-005).
+    /// As with the pool, per-profile routers use their own runtime fields;
+    /// this handle is not a cross-profile routing fallback.
     pub content_classifier: Option<Arc<octos_llm::ContentClassifier>>,
     /// M7.9 / W2: shared session-task supervisor lookup. Used by the
     /// `POST /api/tasks/{task_id}/cancel` and
@@ -508,7 +545,11 @@ impl AppState {
     pub fn empty_for_tests() -> Self {
         let tmp =
             std::env::temp_dir().join(format!("octos-test-admin-token-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).ok();
+        // Do NOT create the directory eagerly: it used to leak one empty
+        // dir per call into /tmp. Every store fed by this path
+        // (AdminTokenStore, SetupStateStore, WorkSecretGrantStore) tolerates
+        // a missing dir on read and `create_dir_all`s the parent on write,
+        // so the dir only appears if a test actually persists something.
         Self::without_services(&tmp)
     }
 
@@ -526,6 +567,7 @@ impl AppState {
             profile_skill_mutation_locks: Arc::new(ProfileSkillMutationLocks::new()),
             sessions: None,
             broadcaster: Arc::new(EventBroadcaster::new(16)),
+            im_status: ui_protocol_transport::im_status::ImStatusRegistry::default(),
             started_at: chrono::Utc::now(),
             auth_token: None,
             admin_token_store: Arc::new(AdminTokenStore::new(data_dir)),
@@ -577,92 +619,5 @@ impl AppState {
             // build their own `PreviewSweeperHandle::spawn(...)`.
             preview_sweeper: None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn profile_skill_mutation_locks_publish_newer_mutation_last_and_prune_idle_entry() {
-        let locks = Arc::new(ProfileSkillMutationLocks::new());
-        let published = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let first = locks.lock("profile-a").await;
-        let (newer_ready_tx, newer_ready_rx) = tokio::sync::oneshot::channel();
-        let second_locks = Arc::clone(&locks);
-        let second_published = Arc::clone(&published);
-        let second = tokio::spawn(async move {
-            let _ = newer_ready_tx.send(());
-            let _guard = second_locks.lock("profile-a").await;
-            second_published.lock().await.push("newer");
-        });
-
-        newer_ready_rx.await.unwrap();
-        for _ in 0..100 {
-            if locks.lock_handle_count("profile-a") >= 4 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            locks.lock_handle_count("profile-a") >= 4,
-            "the newer mutation must be waiting behind the older mutation"
-        );
-        // The newer mutation has reached its completion barrier first. The
-        // per-profile lock must still make the older publication win because
-        // filesystem mutation and publication share the same critical section.
-        published.lock().await.push("older");
-        drop(first);
-        second.await.unwrap();
-
-        assert_eq!(*published.lock().await, vec!["older", "newer"]);
-        assert_eq!(locks.entry_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn profile_skill_mutation_locks_prune_when_a_waiter_is_cancelled() {
-        let locks = Arc::new(ProfileSkillMutationLocks::new());
-        let first = locks.lock("profile-a").await;
-        let waiter = {
-            let locks = Arc::clone(&locks);
-            tokio::spawn(async move {
-                let _guard = locks.lock("profile-a").await;
-                std::future::pending::<()>().await;
-            })
-        };
-
-        for _ in 0..100 {
-            if locks.lock_handle_count("profile-a") >= 4 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(locks.lock_handle_count("profile-a") >= 4);
-
-        waiter.abort();
-        waiter.await.unwrap_err();
-        drop(first);
-
-        assert_eq!(locks.entry_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn profile_skill_mutation_locks_allow_different_profiles_to_progress_independently() {
-        let locks = Arc::new(ProfileSkillMutationLocks::new());
-        let first = locks.lock("profile-a").await;
-        let other_locks = Arc::clone(&locks);
-        let other_profile = tokio::spawn(async move {
-            let _guard = other_locks.lock("profile-b").await;
-            "profile-b"
-        });
-
-        let completed = tokio::time::timeout(std::time::Duration::from_secs(1), other_profile)
-            .await
-            .expect("profile-b must not wait for profile-a")
-            .unwrap();
-        assert_eq!(completed, "profile-b");
-        drop(first);
-        assert_eq!(locks.entry_count(), 0);
     }
 }

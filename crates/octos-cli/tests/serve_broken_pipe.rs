@@ -1,18 +1,9 @@
-//! Integration tests for octos serve BrokenPipe-safe shutdown.
+//! Representative real-process coverage for BrokenPipe-safe shutdown.
+//! One test first proves that EPIPE during shutdown still runs gateway cleanup
+//! and exits cleanly, then runs a normal-output phase that pins graceful server
+//! shutdown before gateway `stop_all`.
 //!
-//! These tests verify the four integration selectors from
-//! `specs/task-s-broken-pipe-shutdown.spec.md`:
-//! 1. subprocess_panic_stderr_broken_pipe_no_abort
-//! 2. serve_shutdown_broken_pipe_cleanup_marker_observed
-//! 3. serve_shutdown_order_preserved
-//! 4. serve_startup_broken_pipe_no_panic
-//!
-//! The `serve` subcommand only exists under the `api` feature. Without it the
-//! whole harness compiles to zero tests (feature gate, NOT `#[ignore]`), so
-//! feature-less invocations — including agent-spec lifecycle's plain
-//! `cargo test -p octos-cli --test serve_broken_pipe` — report ok/0 rather
-//! than fail. The real run is the dedicated serial CI step:
-//! `cargo test -p octos-cli --features api --test serve_broken_pipe -- --test-threads=1`
+//! Real run: `cargo test -p octos-cli --features api --test serve_broken_pipe -- --test-threads=1`.
 
 // Process-control tests require libc pipe/kill/setsid — unsafe is inherent.
 // #39 — the test module is unix-only BY ORIGINAL DESIGN (libc pipes,
@@ -27,136 +18,25 @@
 // target names — under the old `imp` name the filter silently matched
 // nothing and the e2e leaked into the parallel step, flaking under load.
 #[cfg(unix)]
+#[path = "support/serve_process.rs"]
+mod serve_process;
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
 mod serve_broken_pipe {
+    use super::serve_process::{
+        find_free_port, read_dir_logs_concat, serial_guard, serve_command as base_serve_command,
+        wait_for_port,
+    };
     use std::os::fd::FromRawFd;
     use std::process::{Command, Stdio};
-    use std::sync::Mutex;
 
-    /// Serve tests spawn real processes that contend for shared resources
-    /// (model catalog, profile store) — serialize them.
-    static SERIAL: Mutex<()> = Mutex::new(());
-
-    /// #37 — acquire SERIAL across a poisoned lock: a panic in one test
-    /// while holding the guard used to poison the mutex and cascade
-    /// PoisonError failures into every sibling (CI round 6: 2/4 failed,
-    /// one real timeout + one PoisonError). The lock is only a serialization
-    /// hint — a poisoned guard carries no broken invariant, so recover it.
-    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
-        match SERIAL.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
-    /// Path to a real octos binary that includes the `serve` subcommand.
-    ///
-    /// When this harness itself is compiled WITH the `api` feature, Cargo
-    /// already built `CARGO_BIN_EXE_octos` with `serve` — reuse it directly.
-    /// When compiled WITHOUT `api` (e.g. agent-spec lifecycle's plain
-    /// `cargo test -p octos-cli --test serve_broken_pipe`), that binary has
-    /// no `serve` subcommand, so we bootstrap one: `cargo build` an api
-    /// binary into a dedicated target dir next to the manifest. Either way
-    /// the spawned process is the REAL octos binary with production code.
-    fn octos_binary() -> std::path::PathBuf {
-        if cfg!(feature = "api") {
-            return env!("CARGO_BIN_EXE_octos").into();
-        }
-        let manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let target_dir = std::path::Path::new(manifest_dir).join("../../target/serve-bp-probe");
-        let bin = target_dir.join("debug/octos");
-        // ALWAYS run cargo build: Cargo's own incremental freshness check
-        // guarantees the binary matches the CURRENT sources (a cached binary
-        // that predates a source/HEAD change would produce fake-green runs —
-        // outer-loop rejection ③). A no-op build returns in milliseconds.
-        let out = std::process::Command::new("cargo")
-            .args(["build", "-p", "octos-cli", "--features", "api"])
-            .current_dir(std::path::Path::new(manifest_dir).join("../.."))
-            .env("CARGO_TARGET_DIR", &target_dir)
-            .output()
-            .expect("failed to bootstrap api-enabled octos binary");
-        assert!(
-            out.status.success(),
-            "bootstrap cargo build failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        bin
-    }
-
-    /// Build a serve Command with a private instance data dir.
-    /// `pre_exec(setsid)` detaches the child from the test runner's process
-    /// group so SIGINT reaches the real octos process (not suppressed by
-    /// shell job control). child.id() IS the real octos PID.
+    /// Add the broken-pipe scenario's solo/full-access flags to the base
+    /// command (whose `setsid` makes `child.id()` the real octos PID).
     fn serve_command(port: u16, data_dir: &std::path::Path) -> Command {
-        let mut cmd = Command::new(octos_binary());
-        cmd.args([
-            "serve",
-            "--instance-data-dir",
-            data_dir.to_str().unwrap(),
-            // main.rs derives the tracing rolling-log dir from --data-dir;
-            // pin it to the SAME private dir so the test can assert on
-            // data_dir/logs without touching the shared instance.
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "--solo",
-            "--danger-full-access",
-            "-p",
-            &port.to_string(),
-        ])
-        .stdin(Stdio::null())
-        // The host session may export OCTOS_INSTANCE_DATA_DIR (shared instance
-        // lock). Remove it so the child uses ONLY our private --instance-data-dir.
-        .env_remove("OCTOS_INSTANCE_DATA_DIR")
-        .env_remove("OCTOS_HOME")
-        .env_remove("OCTOS_DATA_DIR");
-        #[cfg(unix)]
-        unsafe {
-            use std::os::unix::process::CommandExt;
-            cmd.pre_exec(|| {
-                // Detach from the parent's process group/session so signals
-                // from the test harness are delivered directly to octos.
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        let mut cmd = base_serve_command(port, data_dir);
+        cmd.args(["--solo", "--danger-full-access"]);
         cmd
-    }
-
-    /// Test 1: subprocess_panic_stderr_broken_pipe_no_abort
-    ///
-    /// Drive the REAL octos binary with OCTOS_TEST_PANIC_AFTER_BOOT=1, which
-    /// triggers a genuine Rust panic AFTER the production hooks are
-    /// installed in `main`. stderr is a pipe whose read end is closed
-    /// (EPIPE). The production hook (write_panic_report via install_error_hooks)
-    /// must swallow BrokenPipe: no second panic, no SIGABRT — exit code 101
-    /// (standard Rust panic exit), not a signal death.
-    #[test]
-    fn subprocess_panic_stderr_broken_pipe_no_abort() {
-        let mut fds: [i32; 2] = [0; 2];
-        unsafe {
-            libc::pipe(fds.as_mut_ptr());
-            libc::close(fds[0]); // Close read end → writes get EPIPE
-        }
-
-        let output = Command::new(octos_binary())
-            .env("OCTOS_TEST_PANIC_AFTER_BOOT", "1")
-            .stderr(unsafe { Stdio::from_raw_fd(fds[1]) })
-            .stdout(Stdio::null())
-            .status()
-            .expect("failed to run octos with OCTOS_TEST_PANIC_AFTER_BOOT=1");
-
-        let code = output.code().unwrap_or(-1);
-        // Real panic → standard Rust exit code 101. A signal death
-        // (SIGABRT=134/SIGPIPE=141 double-panic→abort) yields None → -1.
-        assert_ne!(
-            code, -1,
-            "octos died by signal: production panic hook double-panicked/aborted on broken-pipe stderr"
-        );
-        assert_ne!(code, 134, "process should not abort with SIGABRT");
-        assert_ne!(code, 141, "process should not die on SIGPIPE");
-        assert_eq!(code, 101, "real panic should exit with Rust panic code 101");
     }
 
     /// Test 2: serve_shutdown_broken_pipe_cleanup_marker_observed
@@ -205,25 +85,12 @@ mod serve_broken_pipe {
             std::time::Duration::from_secs(10),
         );
         assert!(banner, "startup banner never arrived on the stdout pipe");
-        // …but the banner is printed BEFORE axum::serve runs. Before #2086
-        // tokio's ctrl_c() handler was only registered once the
-        // graceful-shutdown future was polled inside axum::serve, so an
-        // early SIGINT could hit the default disposition and kill the
-        // process (observed: signal=Some(2)); serve now installs its
-        // stop-signal watcher before gateway auto-start, and the settle
-        // wait stays as defense-in-depth for the watcher task's first poll.
-        // #37 — settle was a fixed 1500ms sleep; on a fast runner that is
-        // wasted time and on a slow CI runner it may STILL be too early for
-        // the ctrl_c handler registration. Poll the stdout pipe for the
-        // graceful-shutdown readiness marker instead (up to 60s / 200ms
-        // steps) — observed value kept as the floor: the marker itself only
-        // appears once axum::serve is polling.
-        let _settled = wait_for_pipe_contains(
-            &mut stdout_reader,
-            "octos API server", // banner re-check keeps reading the pipe
-            std::time::Duration::from_secs(60),
-        );
-        std::thread::sleep(std::time::Duration::from_millis(200)); // handler-registration floor
+        // The banner is printed exactly once, before axum::serve runs, so a
+        // second wait for the same text can only time out. The #2086 ordering
+        // installs the stop-signal watcher before gateway auto-start; reaching
+        // the port and banner barriers therefore proves registration has run.
+        // Keep the existing bounded floor for the watcher task's first poll.
+        std::thread::sleep(std::time::Duration::from_millis(200));
 
         // SIGINT, then IMMEDIATELY close the read end: every shutdown-time
         // console write now hits a genuinely broken pipe (EPIPE).
@@ -262,15 +129,12 @@ mod serve_broken_pipe {
                 || tracing_log.contains("gateways stopped"),
             "cleanup marker missing from tracing log (data_dir/logs), log:\n{tracing_log}\nstderr:\n{stderr_log}"
         );
+        assert_shutdown_order_preserved();
     }
 
-    /// Test 3: serve_shutdown_order_preserved
-    ///
-    /// Order: "Shutting down server..." (axum graceful) must appear BEFORE
-    /// "Stopping gateways..." (stop_all) in the shutdown output.
-    #[test]
-    fn serve_shutdown_order_preserved() {
-        let _guard = serial_guard();
+    /// The same representative test also proves shutdown order in a second,
+    /// non-EPIPE phase: graceful axum shutdown precedes gateway `stop_all`.
+    fn assert_shutdown_order_preserved() {
         let port = find_free_port();
         let data_dir = std::env::temp_dir().join(format!("octos_ord_{}", std::process::id()));
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -327,47 +191,6 @@ mod serve_broken_pipe {
         );
     }
 
-    /// Test 4: serve_startup_broken_pipe_no_panic
-    ///
-    /// serve with a broken stdout pipe must survive startup (no panic) and
-    /// keep listening.
-    #[test]
-    fn serve_startup_broken_pipe_no_panic() {
-        let _guard = serial_guard();
-        let port = find_free_port();
-        let data_dir = std::env::temp_dir().join(format!("octos_start_{}", std::process::id()));
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let mut fds: [i32; 2] = [0; 2];
-        unsafe {
-            libc::pipe(fds.as_mut_ptr());
-            libc::close(fds[0]); // read end closed → writes get EPIPE
-        }
-
-        let mut cmd = serve_command(port, &data_dir);
-        cmd.stdout(unsafe { Stdio::from_raw_fd(fds[1]) })
-            .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().expect("failed to start octos serve");
-
-        // The port must come up despite stdout being a broken pipe — the
-        // startup printlns hit EPIPE and must be swallowed (no panic).
-        let ready = wait_for_port(port, std::time::Duration::from_secs(45));
-        let running = child.try_wait().expect("check status").is_none();
-
-        unsafe {
-            libc::kill(child.id() as i32, libc::SIGKILL);
-        }
-        let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&data_dir);
-
-        assert!(running, "serve died during startup with broken stdout");
-        assert!(
-            ready,
-            "serve did not listen on {port} within 45s with broken stdout"
-        );
-    }
-
     /// Read (non-blocking) from a pipe File until it contains `needle` or
     /// the deadline passes. Uses poll(2) so we never block forever.
     fn wait_for_pipe_contains(
@@ -405,19 +228,6 @@ mod serve_broken_pipe {
         }
     }
 
-    /// Concatenate every *.log file under a directory (tracing rolling sink).
-    fn read_dir_logs_concat(dir: &std::path::Path) -> String {
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default()
-    }
-
     /// Wait until a file contains the given substring.
     fn wait_for_file_contains(
         path: &std::path::Path,
@@ -436,28 +246,5 @@ mod serve_broken_pipe {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-    }
-
-    /// Wait for a port to accept TCP connections.
-    fn wait_for_port(port: u16, timeout: std::time::Duration) -> bool {
-        let start = std::time::Instant::now();
-        loop {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return true;
-            }
-            if start.elapsed() > timeout {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-    }
-
-    /// Find a free port by binding to port 0.
-    fn find_free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
     }
 }

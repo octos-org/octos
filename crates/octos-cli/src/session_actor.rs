@@ -4,7 +4,7 @@
 //! `set_context()` race condition where shared tools could route messages
 //! to the wrong chat.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +32,7 @@ use octos_agent::{
 };
 use octos_bus::{
     ActiveSessionStore, SessionHandle, SessionManager,
+    construction_fence::ConstructionTicket,
     session::{
         ChildSessionContract, ChildSessionFailureAction as PersistedChildSessionFailureAction,
         ChildSessionJoinState, ChildSessionTerminalState,
@@ -47,7 +48,7 @@ use octos_llm::{
     ResponsivenessObserver, pricing::model_pricing,
 };
 use octos_memory::{EpisodeStore, MemoryStore};
-use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -57,7 +58,7 @@ use crate::autonomy::master_continuation_scheduler::{
 };
 use crate::config::QueueMode;
 use crate::context_manager::{
-    CompactContextPolicy, ContextManager, ForkPolicy, PromptBuildPolicy,
+    CompactContextPolicy, ContextManager, ForkPolicy, PromptBuildPolicy, context_ledger_path,
     covered_prompt_message_indices, load_or_rebuild_context_manager,
     persist_context_manager_snapshot, prompt_message_matches,
 };
@@ -104,14 +105,16 @@ pub struct DispatchParams<'a> {
 }
 
 /// Parameters for spawning a new session actor.
-struct SpawnParams<'a> {
+pub(crate) struct SpawnParams<'a> {
     session_key: SessionKey,
     channel: &'a str,
     chat_id: &'a str,
     semaphore: Arc<Semaphore>,
+    construction_semaphore: Arc<Semaphore>,
     status_indicator: Option<Arc<StatusComposer>>,
     system_prompt_override: Option<String>,
     sender_user_id: Option<String>,
+    ticket: Arc<ConstructionTicket>,
     /// Resolved DISPATCH profile = the authoritative owning tenant for this
     /// actor (#1377 codex P1.2). NOT the top-level factory's `profile_id`,
     /// which is `None` for the current-profile gateway — `resolve_dispatch_
@@ -132,17 +135,50 @@ struct ForwarderParams {
     sender_user_id: Option<String>,
 }
 
+type ActorPublish = Box<dyn FnOnce() + Send + Sync + 'static>;
+
+pub(crate) struct ActorParts {
+    tx: mpsc::Sender<ActorMessage>,
+    cancelled: bool,
+    actor: Option<SessionActor>,
+    forwarder: Option<ForwarderParams>,
+    start: Option<oneshot::Sender<()>>,
+    #[cfg(test)]
+    test_events: Option<Arc<StdMutex<Vec<String>>>>,
+}
+
+impl ActorParts {
+    fn cancelled() -> Self {
+        let (tx, _rx) = mpsc::channel(1);
+        Self {
+            tx,
+            cancelled: true,
+            actor: None,
+            forwarder: None,
+            start: None,
+            #[cfg(test)]
+            test_events: None,
+        }
+    }
+}
+
+pub(crate) trait ActorSpawnFactory: Send + Sync + 'static {
+    fn spawn(&self, params: SpawnParams<'_>) -> ActorParts;
+}
+
 /// Default actor inbox capacity.
 const ACTOR_INBOX_SIZE: usize = 32;
+const MAX_STARTING_ACTORS: usize = 64;
+const MAX_CONCURRENT_FACTORIES: usize = 8;
+/// Global pre-inbox admission and fallback terminal-delivery budget. At the
+/// limit the gateway stops receiving new work; accepted work stays bounded.
+const MAX_OUTSTANDING_DISPATCH_TERMINALS: usize = MAX_STARTING_ACTORS * ACTOR_INBOX_SIZE;
 
 /// Default idle timeout before an actor shuts down (30 minutes).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800;
 
 /// Maximum concurrent overflow tasks per session.
 const MAX_OVERFLOW_TASKS: u32 = 5;
-
-/// Maximum number of pending messages buffered per inactive session.
-const MAX_PENDING_PER_SESSION: usize = 50;
 
 /// #2003 — how often a running turn re-stamps its in-flight marker, gated on
 /// the turn actually producing tokens. Comfortably under
@@ -229,9 +265,15 @@ const MAX_CONSECUTIVE_RECOVERY_TURNS: u32 = 2;
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct PersistedSessionMessage {
-    seq: usize,
+    /// Always `Some` on success: seq is resolved pre-append (#2987), so a
+    /// committed row always knows its sequence.
+    seq: Option<usize>,
     timestamp: chrono::DateTime<chrono::Utc>,
 }
+
+// Since #2987 the canonical writer resolves the committed seq BEFORE the
+// append and fails closed, so bus persist Err always means NOT committed;
+// the old committed-but-seq-unknown case no longer exists.
 
 /// Review A F-015: resolve the JSON sidecar path for a session's persistent
 /// retry-bucket state. Lives under `{data_dir}/sessions/retry_state_{id}.json`
@@ -397,19 +439,58 @@ fn publish_context_manager_status(session_key: &SessionKey, manager: &ContextMan
     let _ = (session_key, manager);
 }
 
+fn try_persist_context_manager_snapshot_for_session(
+    data_dir: &Path,
+    session_key: &SessionKey,
+    manager: &ContextManager,
+) -> Result<PathBuf, String> {
+    persist_context_manager_snapshot(data_dir, &session_key.to_string(), manager)
+}
+
 fn persist_context_manager_snapshot_for_session(
     data_dir: &Path,
     session_key: &SessionKey,
     manager: &ContextManager,
 ) {
     if let Err(error) =
-        persist_context_manager_snapshot(data_dir, &session_key.to_string(), manager)
+        try_persist_context_manager_snapshot_for_session(data_dir, session_key, manager)
     {
         warn!(
             session = %session_key,
             error = %error,
             "failed to persist context manager snapshot"
         );
+    }
+}
+
+/// Keep an automatic compaction usable in memory without claiming that its
+/// unpersisted generation is installed. The shared status store preserves
+/// this marker across later ordinary context publications for the same record.
+fn mark_context_manager_compaction_persistence_failed(
+    data_dir: &Path,
+    session_key: &SessionKey,
+    manager: &mut ContextManager,
+    operation: &str,
+    error: &str,
+) {
+    let path = context_ledger_path(data_dir, &session_key.to_string());
+    let detail = format!(
+        "persistence_failed operation={operation} session={} path={} error={error}",
+        session_key.0,
+        path.display()
+    );
+    manager.mark_last_compaction_failed(detail);
+    #[cfg(feature = "api")]
+    {
+        let mut status = context_manager_status_value(manager);
+        status["degraded"] = serde_json::Value::Bool(true);
+        status["persistence_failed"] = serde_json::json!({
+            "operation": operation,
+            "session": session_key.to_string(),
+            "path": path,
+            "error": error,
+        });
+        crate::api::ui_protocol_transport::update_session_context_status(session_key, status);
     }
 }
 
@@ -492,6 +573,8 @@ pub(crate) fn build_session_actor_delegate_tool_factory(
                 child_session_key,
                 parent_data_dir.clone(),
                 Arc::new(StdMutex::new(child_manager)),
+                // Child/spawn bridges do not hand off Conversation episodes.
+                None,
             )) as Arc<dyn PromptContextManager>)
         },
     )
@@ -599,6 +682,9 @@ struct SessionActorPromptContextBridge {
     data_dir: PathBuf,
     context_manager: Arc<StdMutex<ContextManager>>,
     scratch: StdMutex<Option<LoopPromptContextScratch>>,
+    /// #1620: session memory wiring for the once-per-session Conversation
+    /// episode handoff after an installed compaction.
+    episode_handoff: Option<crate::conversation_episode::BridgeMemoryContext>,
 }
 
 impl SessionActorPromptContextBridge {
@@ -606,12 +692,14 @@ impl SessionActorPromptContextBridge {
         session_key: SessionKey,
         data_dir: PathBuf,
         context_manager: Arc<StdMutex<ContextManager>>,
+        episode_handoff: Option<crate::conversation_episode::BridgeMemoryContext>,
     ) -> Self {
         Self {
             session_key,
             data_dir,
             context_manager,
             scratch: StdMutex::new(None),
+            episode_handoff,
         }
     }
 
@@ -762,10 +850,42 @@ impl PromptContextManager for SessionActorPromptContextBridge {
                 .unwrap_or_else(|error| error.into_inner());
             *canonical = scratch.manager.clone();
             publish_context_manager_status(&self.session_key, &canonical);
-            persist_context_manager_snapshot_for_session(
+            if let Err(error) = try_persist_context_manager_snapshot_for_session(
                 &self.data_dir,
                 &self.session_key,
                 &canonical,
+            ) {
+                warn!(
+                    session = %self.session_key,
+                    error = %error,
+                    "failed to persist automatic in-loop compaction snapshot"
+                );
+                if compaction_performed {
+                    mark_context_manager_compaction_persistence_failed(
+                        &self.data_dir,
+                        &self.session_key,
+                        &mut canonical,
+                        "session_actor_in_loop_snapshot",
+                        &error,
+                    );
+                    scratch.manager = canonical.clone();
+                }
+            }
+        }
+        // #1620: hand the installed compaction summary off as the session's
+        // single Conversation episode. Best-effort (never fails the turn);
+        // the durable-id check makes reconnects/restarts idempotent.
+        if let Some(handoff) = self.episode_handoff.as_ref() {
+            crate::conversation_episode::handoff_conversation_episode(
+                &self.context_manager,
+                &self.session_key,
+                &handoff.profile_id,
+                &handoff.workspace_root,
+                &handoff.memory,
+                handoff.memory_enabled,
+                &handoff.embedder,
+                &handoff.recall,
+                compaction_performed,
             );
         }
         Ok(PromptContextReport {
@@ -776,6 +896,32 @@ impl PromptContextManager for SessionActorPromptContextBridge {
             token_estimate: Some(frame.report.token_estimate),
             generation: Some(frame.context_state.generation),
         })
+    }
+}
+
+#[cfg(test)]
+mod conversation_episode_bridge_tests {
+    use super::*;
+    use crate::conversation_episode::test_support::{
+        CountingEmbedder, assert_bridge_handed_off, bridge_memory, compacting_turn_start,
+        conversation_messages,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_bridge_hands_installed_compaction_to_conversation_memory() {
+        let temp = tempfile::tempdir().unwrap();
+        let session_key = SessionKey("gateway-episode-bridge".to_owned());
+        let store = Arc::new(EpisodeStore::in_memory().unwrap());
+        let embedder = Arc::new(CountingEmbedder::new());
+        let manager = ContextManager::new(session_key.0.clone(), None);
+        let (workspace, manager) = (temp.path().to_path_buf(), Arc::new(StdMutex::new(manager)));
+        let memory = Some(bridge_memory(&store, &embedder, temp.path()));
+        let bridge =
+            SessionActorPromptContextBridge::new(session_key.clone(), workspace, manager, memory);
+        let mut messages = conversation_messages();
+        let report = bridge.prepare_prompt(compacting_turn_start(), &mut messages);
+        assert!(report.unwrap().compaction_performed);
+        assert_bridge_handed_off(&store, &embedder, &session_key, temp.path()).await;
     }
 }
 
@@ -872,29 +1018,11 @@ async fn persist_assistant_message(
     assistant_msg.media = media;
     let timestamp = assistant_msg.timestamp;
 
-    // Funnel through the canonical helper so the per-key Tokio mutex
-    // serialises this write with `ApiChannel::persist_to_session` (and any
-    // other caller). Pre-fix, the actor opened its OWN `SessionHandle` and
-    // called `add_message_with_seq` directly — the channel and actor each
-    // observed their independent in-memory `len = N`, both returned the
-    // same `seq = N`, and the duplicate seqs broke watcher correlation.
-    //
-    // Holding `session_handle.lock()` across the canonical-helper call is
-    // safe (the helper's per-key map is independent of the actor's per-actor
-    // mutex; no deadlock) and serialises this write with the actor's other
-    // in-memory operations (read history, summary update, etc.). After the
-    // disk write commits we mirror the message into the actor's local Vec
-    // so subsequent `get_history` reads stay consistent.
+    // The owned handle keeps this actor's deletion generation. Its append
+    // already takes the canonical persist lock and derives seq from disk.
     let mut handle = session_handle.lock().await;
-    match octos_bus::session::persist_message_through_canonical_path(
-        data_dir,
-        session_key,
-        assistant_msg.clone(),
-    )
-    .await
-    {
+    match handle.add_message_with_seq(assistant_msg.clone()).await {
         Ok(seq) => {
-            handle.push_message_in_memory(assistant_msg.clone());
             drop(handle);
             if let Some(context_manager) = context_manager {
                 record_context_manager_message(
@@ -905,7 +1033,10 @@ async fn persist_assistant_message(
                     seq,
                 );
             }
-            Some(PersistedSessionMessage { seq, timestamp })
+            Some(PersistedSessionMessage {
+                seq: Some(seq),
+                timestamp,
+            })
         }
         Err(error) => {
             warn!(
@@ -1490,7 +1621,7 @@ async fn persist_child_session_lifecycle(
 ) -> eyre::Result<bool> {
     let parent_key = SessionKey(payload.parent_session_key.clone());
     let child_key = SessionKey(payload.child_session_key.clone());
-    let parent_exists = SessionHandle::session_exists(data_dir, &parent_key);
+    let parent_exists = SessionHandle::try_session_exists(data_dir, &parent_key)?;
 
     match payload.kind {
         ChildSessionLifecycleKind::Spawned => {
@@ -1503,7 +1634,7 @@ async fn persist_child_session_lifecycle(
             .await?;
 
             let note = child_session_spawn_note(payload);
-            let mut child = SessionHandle::open(data_dir, &child_key);
+            let mut child = SessionHandle::try_open(data_dir, &child_key)?;
             let exists = child
                 .session()
                 .messages
@@ -1570,7 +1701,7 @@ async fn persist_child_session_lifecycle(
                 ChildSessionJoinState::Orphaned
             };
             let note = child_session_terminal_note(payload, join_state.clone());
-            let mut child = SessionHandle::open(data_dir, &child_key);
+            let mut child = SessionHandle::try_open(data_dir, &child_key)?;
             let exists =
                 child.session().messages.iter().any(|message| {
                     message.role == MessageRole::Assistant && message.content == note
@@ -1676,9 +1807,7 @@ fn resolve_builtin_slides_styles_dir(data_dir: &std::path::Path) -> Option<std::
     candidates.into_iter().find(|candidate| candidate.is_dir())
 }
 
-/// Shared buffer of outbound messages from inactive sessions, keyed by session key string.
-/// Flushed when the user switches to that session via `/s`.
-pub type PendingMessages = Arc<Mutex<HashMap<String, Vec<OutboundMessage>>>>;
+pub(crate) use crate::pending_messages::{PendingBufferResult, PendingMessages};
 
 /// Shared lookup table for session-scoped background task supervisors.
 #[derive(Default, Clone)]
@@ -2578,8 +2707,13 @@ pub enum ActorMessage {
 /// Handle to a running session actor.
 pub struct ActorHandle {
     pub tx: mpsc::Sender<ActorMessage>,
+    startup_complete: Arc<AtomicBool>,
     pub created_at: Instant,
     join_handle: JoinHandle<()>,
+    /// Outbound proxy consumer; aborted and joined before delete clears pending.
+    forwarder_join_handle: JoinHandle<()>,
+    /// Older proxy generations whose producers can still hold proxy senders.
+    retired_forwarders: Vec<JoinHandle<()>>,
     /// Profile system prompt override — preserved for respawn on actor death.
     system_prompt_override: Option<String>,
     /// Sender user ID for outbound identity assertion — preserved for respawn.
@@ -2593,18 +2727,120 @@ impl ActorHandle {
     pub fn is_finished(&self) -> bool {
         self.join_handle.is_finished()
     }
+
+    fn is_fully_finished(&self) -> bool {
+        self.is_finished()
+            && self.forwarder_join_handle.is_finished()
+            && self.retired_forwarders.iter().all(JoinHandle::is_finished)
+    }
+
+    fn prune_finished_forwarders(&mut self) {
+        self.retired_forwarders
+            .retain(|forwarder| !forwarder.is_finished());
+    }
+
+    fn into_forwarders(mut self) -> Vec<JoinHandle<()>> {
+        self.prune_finished_forwarders();
+        let mut forwarders = self.retired_forwarders;
+        if !self.forwarder_join_handle.is_finished() {
+            forwarders.push(self.forwarder_join_handle);
+        }
+        forwarders
+    }
+}
+
+async fn abort_and_join_forwarders(forwarders: Vec<JoinHandle<()>>) {
+    for forwarder in &forwarders {
+        forwarder.abort();
+    }
+    for forwarder in forwarders {
+        let _ = forwarder.await;
+    }
 }
 
 // ── ActorRegistry ───────────────────────────────────────────────────────────
 
-/// Manages the lifecycle of session actors.
+/// One admitted inbound's right to reach an actor inbox or a terminal reply.
+/// Dropping it after fast delivery returns capacity and wakes the gateway's
+/// inbound gate; a full outbound fallback carries it into its single task.
+pub(crate) struct ActorDeliveryPermit {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    wake: Arc<Notify>,
+}
+
+impl Drop for ActorDeliveryPermit {
+    fn drop(&mut self) {
+        // Drop impls run before their fields: release the semaphore FIRST, then
+        // publish capacity so the gateway cannot consume a stale zero-capacity wake.
+        drop(self.permit.take());
+        self.wake.notify_one();
+    }
+}
+
+struct QueuedActorMessage {
+    message: ActorMessage,
+    reply_channel: String,
+    reply_chat_id: String,
+    sender_user_id: Option<String>,
+    delivery_permit: ActorDeliveryPermit,
+}
+
+struct StartingActor {
+    generation: u64,
+    ticket: Arc<ConstructionTicket>,
+    queued: VecDeque<QueuedActorMessage>,
+    started_at: Instant,
+    retired_forwarders: Vec<JoinHandle<()>>,
+    system_prompt_override: Option<String>,
+    sender_user_id: Option<String>,
+    factory_profile_id: Option<String>,
+    session_key: SessionKey,
+    profile_id: Option<String>,
+}
+
+enum ActorSlot {
+    Running(ActorHandle),
+    Starting(StartingActor),
+}
+
+pub(crate) struct ConstructionDone {
+    key: String,
+    generation: u64,
+    result: Result<ActorParts, tokio::task::JoinError>,
+}
+
+struct ConstructionRequest {
+    factory: Arc<dyn ActorSpawnFactory>,
+    session_key: SessionKey,
+    admission: Option<octos_bus::channel::InboundDispatchGuard>,
+    reply_channel: String,
+    reply_chat_id: String,
+    status_indicator: Option<Arc<StatusComposer>>,
+    system_prompt_override: Option<String>,
+    sender_user_id: Option<String>,
+    tenant_id: Option<String>,
+    profile_id: Option<String>,
+    factory_profile_id: Option<String>,
+    retired_forwarders: Vec<JoinHandle<()>>,
+    first: QueuedActorMessage,
+}
+
+/// Manages the lifecycle of session actors. All slot transitions are owned by
+/// the dispatcher loop; background factories only produce `ActorParts`.
 pub struct ActorRegistry {
-    actors: HashMap<String, ActorHandle>,
-    factory: Arc<ActorFactory>,
-    profile_factories: HashMap<String, Arc<ActorFactory>>,
+    actors: HashMap<String, ActorSlot>,
+    factory: Arc<dyn ActorSpawnFactory>,
+    profile_factories: HashMap<String, Arc<dyn ActorSpawnFactory>>,
     semaphore: Arc<Semaphore>,
+    factory_semaphore: Arc<Semaphore>,
     out_tx: mpsc::Sender<OutboundMessage>,
     pending_messages: PendingMessages,
+    delivery_slots: Arc<Semaphore>,
+    delivery_wake: Arc<Notify>,
+    next_gen: u64,
+    construction_inflight: usize,
+    construction_tx: mpsc::Sender<ConstructionDone>,
+    construction_rx: mpsc::Receiver<ConstructionDone>,
 }
 
 impl ActorRegistry {
@@ -2614,13 +2850,33 @@ impl ActorRegistry {
         out_tx: mpsc::Sender<OutboundMessage>,
         pending_messages: PendingMessages,
     ) -> Self {
+        Self::new_with_factory(factory, semaphore, out_tx, pending_messages)
+    }
+
+    pub(crate) fn new_with_factory<F>(
+        factory: F,
+        semaphore: Arc<Semaphore>,
+        out_tx: mpsc::Sender<OutboundMessage>,
+        pending_messages: PendingMessages,
+    ) -> Self
+    where
+        F: ActorSpawnFactory,
+    {
+        let (construction_tx, construction_rx) = mpsc::channel(128);
         Self {
             actors: HashMap::new(),
             factory: Arc::new(factory),
             profile_factories: HashMap::new(),
             semaphore,
+            factory_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FACTORIES)),
             out_tx,
             pending_messages,
+            delivery_slots: Arc::new(Semaphore::new(MAX_OUTSTANDING_DISPATCH_TERMINALS)),
+            delivery_wake: Arc::new(Notify::new()),
+            next_gen: 0,
+            construction_inflight: 0,
+            construction_tx,
+            construction_rx,
         }
     }
 
@@ -2629,6 +2885,16 @@ impl ActorRegistry {
         profile_id: impl Into<String>,
         factory: ActorFactory,
     ) {
+        self.register_profile_factory_with(profile_id, factory);
+    }
+
+    pub(crate) fn register_profile_factory_with<F>(
+        &mut self,
+        profile_id: impl Into<String>,
+        factory: F,
+    ) where
+        F: ActorSpawnFactory,
+    {
         self.profile_factories
             .insert(profile_id.into(), Arc::new(factory));
     }
@@ -2645,7 +2911,10 @@ impl ActorRegistry {
         }
     }
 
-    fn resolve_factory(&self, profile_id: Option<&str>) -> (Arc<ActorFactory>, Option<String>) {
+    fn resolve_factory(
+        &self,
+        profile_id: Option<&str>,
+    ) -> (Arc<dyn ActorSpawnFactory>, Option<String>) {
         if let Some(profile_id) = profile_id {
             if let Some(factory) = self.profile_factories.get(profile_id) {
                 return (factory.clone(), Some(profile_id.to_string()));
@@ -2654,8 +2923,62 @@ impl ActorRegistry {
         (self.factory.clone(), None)
     }
 
+    pub(crate) fn delivery_available(&self) -> bool {
+        self.delivery_slots.available_permits() > 0
+    }
+
+    pub(crate) fn try_acquire_delivery_permit(&self) -> Option<ActorDeliveryPermit> {
+        let permit = self.delivery_slots.clone().try_acquire_owned().ok()?;
+        Some(ActorDeliveryPermit {
+            permit: Some(permit),
+            wake: self.delivery_wake.clone(),
+        })
+    }
+
+    async fn acquire_delivery_permit(&self) -> ActorDeliveryPermit {
+        let permit = self
+            .delivery_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("delivery semaphore is never closed");
+        ActorDeliveryPermit {
+            permit: Some(permit),
+            wake: self.delivery_wake.clone(),
+        }
+    }
+
+    pub(crate) fn delivery_capacity_changed(
+        &self,
+    ) -> impl std::future::Future<Output = ()> + 'static {
+        let wake = self.delivery_wake.clone();
+        async move { wake.notified().await }
+    }
+
     /// Route an inbound message to the correct actor, creating one if needed.
+    /// Direct callers use the same bounded admission semantics as the gateway;
+    /// production avoids this wait by disabling its inbound select arm at cap.
     pub async fn dispatch(&mut self, params: DispatchParams<'_>) {
+        self.dispatch_admitted(params, None).await;
+    }
+
+    /// The channel lease covers actor incarnation capture, not inbox pressure.
+    pub async fn dispatch_admitted(
+        &mut self,
+        params: DispatchParams<'_>,
+        admission: Option<octos_bus::channel::InboundDispatchGuard>,
+    ) {
+        let delivery_permit = self.acquire_delivery_permit().await;
+        self.dispatch_admitted_with_permit(params, admission, delivery_permit)
+            .await;
+    }
+
+    pub(crate) async fn dispatch_admitted_with_permit(
+        &mut self,
+        params: DispatchParams<'_>,
+        admission: Option<octos_bus::channel::InboundDispatchGuard>,
+        delivery_permit: ActorDeliveryPermit,
+    ) {
         let DispatchParams {
             message,
             image_media,
@@ -2671,54 +2994,6 @@ impl ActorRegistry {
             sender_user_id,
         } = params;
         let key_str = Self::actor_key(&session_key, profile_id);
-
-        // If actor exists but has finished (idle-timeout/panic), remove it
-        if let Some(handle) = self.actors.get(&key_str) {
-            if handle.is_finished() {
-                self.actors.remove(&key_str);
-            }
-        }
-
-        // Create actor if needed
-        if !self.actors.contains_key(&key_str) {
-            let (factory, factory_profile_id) = self.resolve_factory(profile_id);
-            let (tx, join_handle) = factory.spawn(SpawnParams {
-                session_key: session_key.clone(),
-                channel: reply_channel,
-                chat_id: reply_chat_id,
-                semaphore: self.semaphore.clone(),
-                status_indicator: status_indicator.clone(),
-                system_prompt_override: system_prompt_override.clone(),
-                sender_user_id: sender_user_id.clone(),
-                // #1377 P1.2: the ISOLATION tenant (falls back to the gateway
-                // profile; never None on a profiled gateway), not the routing
-                // profile_id which is None for the current-profile gateway.
-                tenant_id: tenant_id.map(|s| s.to_string()),
-            });
-            // #436 — register peer inbox for cross-session messaging.
-            // Only peer sessions (topic `peer-<slug>`) get registered.
-            if let Some(topic) = session_key.topic() {
-                if let Some(slug) = topic.strip_prefix("peer-") {
-                    let registry = peer_inbox_registry();
-                    let key = peer_inbox_key(profile_id.unwrap_or(MAIN_PROFILE_ID), slug);
-                    registry.lock().unwrap().insert(key, tx.clone());
-                }
-            }
-
-            self.actors.insert(
-                key_str.clone(),
-                ActorHandle {
-                    tx,
-                    created_at: Instant::now(),
-                    join_handle,
-                    system_prompt_override,
-                    sender_user_id: sender_user_id.clone(),
-                    factory_profile_id,
-                },
-            );
-        }
-
-        let handle = self.actors.get(&key_str).unwrap();
         let actor_msg = ActorMessage::Inbound {
             message,
             image_media,
@@ -2726,10 +3001,102 @@ impl ActorRegistry {
             attachment_prompt,
         };
 
-        match handle.tx.try_send(actor_msg) {
+        if matches!(self.actors.get(&key_str), Some(ActorSlot::Starting(_))) {
+            let queued = QueuedActorMessage {
+                message: actor_msg,
+                reply_channel: reply_channel.to_owned(),
+                reply_chat_id: reply_chat_id.to_owned(),
+                sender_user_id,
+                delivery_permit,
+            };
+            let full = match self.actors.get(&key_str) {
+                Some(ActorSlot::Starting(starting)) => starting.queued.len() >= ACTOR_INBOX_SIZE,
+                _ => unreachable!("slot changed while dispatching"),
+            };
+            if full {
+                drop(admission);
+                self.reject_queued(queued, "session actor is starting; retry")
+                    .await;
+            } else if let Some(ActorSlot::Starting(starting)) = self.actors.get_mut(&key_str) {
+                starting.queued.push_back(queued);
+                // Admission protects slot capture, not the factory's storage I/O.
+                // Once queued, key+generation and delete own invalidation.
+                drop(admission);
+            }
+            return;
+        }
+
+        // Retire a finished actor, preserving every proxy generation. A later
+        // Done event is handled only by this same dispatcher loop.
+        let mut retired_forwarders = Vec::new();
+        if matches!(
+            self.actors.get(&key_str),
+            Some(ActorSlot::Running(handle)) if handle.is_finished()
+        ) {
+            if let Some(ActorSlot::Running(handle)) = self.actors.remove(&key_str) {
+                retired_forwarders = handle.into_forwarders();
+            }
+        }
+
+        if !self.actors.contains_key(&key_str) {
+            let (factory, factory_profile_id) = self.resolve_factory(profile_id);
+            self.begin_construction(
+                key_str,
+                ConstructionRequest {
+                    factory,
+                    session_key,
+                    admission,
+                    reply_channel: reply_channel.to_owned(),
+                    reply_chat_id: reply_chat_id.to_owned(),
+                    status_indicator,
+                    system_prompt_override,
+                    sender_user_id: sender_user_id.clone(),
+                    tenant_id: tenant_id.map(ToOwned::to_owned),
+                    profile_id: profile_id.map(ToOwned::to_owned),
+                    factory_profile_id,
+                    retired_forwarders,
+                    first: QueuedActorMessage {
+                        message: actor_msg,
+                        reply_channel: reply_channel.to_owned(),
+                        reply_chat_id: reply_chat_id.to_owned(),
+                        sender_user_id,
+                        delivery_permit,
+                    },
+                },
+            )
+            .await;
+            return;
+        }
+
+        let result = match self.actors.get(&key_str) {
+            Some(ActorSlot::Running(handle)) => handle.tx.try_send(actor_msg),
+            _ => unreachable!("starting slots return above"),
+        };
+        match result {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(actor_msg)) => {
-                // Actor inbox is full — send backpressure feedback
+                let startup_pending = match self.actors.get(&key_str) {
+                    Some(ActorSlot::Running(handle)) => {
+                        !handle.startup_complete.load(Ordering::Acquire)
+                    }
+                    _ => unreachable!("running slot changed while dispatching"),
+                };
+                if startup_pending {
+                    drop(admission);
+                    self.reject_queued(
+                        QueuedActorMessage {
+                            message: actor_msg,
+                            reply_channel: reply_channel.to_owned(),
+                            reply_chat_id: reply_chat_id.to_owned(),
+                            sender_user_id,
+                            delivery_permit,
+                        },
+                        "session actor is starting; retry",
+                    )
+                    .await;
+                    return;
+                }
+                drop(admission);
                 let _ = self
                     .out_tx
                     .send(OutboundMessage {
@@ -2741,52 +3108,400 @@ impl ActorRegistry {
                         metadata: system_notice_metadata(sender_user_id.as_deref()),
                     })
                     .await;
-                // Now block until space is available
-                let handle = self.actors.get(&key_str).unwrap();
+                let handle = match self.actors.get(&key_str) {
+                    Some(ActorSlot::Running(handle)) => handle,
+                    _ => unreachable!("running slot changed while dispatching"),
+                };
                 let _ = handle.tx.send(actor_msg).await;
             }
             Err(mpsc::error::TrySendError::Closed(actor_msg)) => {
-                // Actor died — retrieve profile overrides, then respawn
                 let dead = self.actors.remove(&key_str);
-                let (prompt_override, uid_override, factory_profile_id) = dead
-                    .map(|h| {
-                        (
-                            h.system_prompt_override,
-                            h.sender_user_id,
-                            h.factory_profile_id,
-                        )
-                    })
-                    .unwrap_or((None, None, None));
+                let (prompt_override, uid_override, factory_profile_id, retired_forwarders) =
+                    match dead {
+                        Some(ActorSlot::Running(handle)) => {
+                            let prompt = handle.system_prompt_override.clone();
+                            let uid = handle.sender_user_id.clone();
+                            let factory = handle.factory_profile_id.clone();
+                            (prompt, uid, factory, handle.into_forwarders())
+                        }
+                        _ => (None, None, None, Vec::new()),
+                    };
                 let factory = factory_profile_id
                     .as_deref()
                     .and_then(|pid| self.profile_factories.get(pid))
                     .cloned()
                     .unwrap_or_else(|| self.factory.clone());
-                let (tx, join_handle) = factory.spawn(SpawnParams {
-                    session_key,
-                    channel: reply_channel,
-                    chat_id: reply_chat_id,
-                    semaphore: self.semaphore.clone(),
-                    status_indicator,
-                    system_prompt_override: prompt_override.clone(),
-                    sender_user_id: uid_override.clone(),
-                    // #1377 P1.2: isolation tenant (gateway-profile fallback).
-                    tenant_id: tenant_id.map(|s| s.to_string()),
-                });
-                let _ = tx.send(actor_msg).await;
-                self.actors.insert(
+                self.begin_construction(
                     key_str,
-                    ActorHandle {
-                        tx,
-                        created_at: Instant::now(),
-                        join_handle,
+                    ConstructionRequest {
+                        factory,
+                        session_key,
+                        admission,
+                        reply_channel: reply_channel.to_owned(),
+                        reply_chat_id: reply_chat_id.to_owned(),
+                        status_indicator,
                         system_prompt_override: prompt_override,
-                        sender_user_id: uid_override,
+                        sender_user_id: uid_override.clone(),
+                        tenant_id: tenant_id.map(ToOwned::to_owned),
+                        profile_id: profile_id.map(ToOwned::to_owned),
                         factory_profile_id,
+                        retired_forwarders,
+                        first: QueuedActorMessage {
+                            message: actor_msg,
+                            reply_channel: reply_channel.to_owned(),
+                            reply_chat_id: reply_chat_id.to_owned(),
+                            sender_user_id: uid_override,
+                            delivery_permit,
+                        },
                     },
-                );
+                )
+                .await;
             }
         }
+    }
+
+    async fn begin_construction(&mut self, key: String, request: ConstructionRequest) {
+        if self.construction_inflight >= MAX_STARTING_ACTORS {
+            self.reject_construction_request(
+                request,
+                "too many session actors are starting; retry",
+            )
+            .await;
+            return;
+        }
+        let Some(ticket) = ConstructionTicket::register(&request.session_key).await else {
+            self.reject_construction_request(request, "session is being deleted; retry")
+                .await;
+            return;
+        };
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        let ConstructionRequest {
+            factory,
+            session_key,
+            admission,
+            reply_channel,
+            reply_chat_id,
+            status_indicator,
+            system_prompt_override,
+            sender_user_id,
+            tenant_id,
+            profile_id,
+            factory_profile_id,
+            retired_forwarders,
+            first,
+        } = request;
+        self.actors.insert(
+            key.clone(),
+            ActorSlot::Starting(StartingActor {
+                generation,
+                ticket: ticket.clone(),
+                queued: VecDeque::from([first]),
+                started_at: Instant::now(),
+                retired_forwarders,
+                system_prompt_override: system_prompt_override.clone(),
+                sender_user_id: sender_user_id.clone(),
+                factory_profile_id,
+                session_key: session_key.clone(),
+                profile_id,
+            }),
+        );
+        // The ticket is registered and the Starting slot is visible before
+        // API deletion may acquire its admission write lock.
+        drop(admission);
+        self.construction_inflight += 1;
+        let semaphore = self.factory_semaphore.clone();
+        let turn_semaphore = self.semaphore.clone();
+        let done_tx = self.construction_tx.clone();
+        tokio::spawn(async move {
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("factory semaphore remains open");
+            let result = tokio::task::spawn_blocking(move || {
+                factory.spawn(SpawnParams {
+                    session_key,
+                    channel: &reply_channel,
+                    chat_id: &reply_chat_id,
+                    semaphore: turn_semaphore,
+                    construction_semaphore: semaphore,
+                    status_indicator,
+                    system_prompt_override,
+                    sender_user_id,
+                    ticket,
+                    tenant_id,
+                })
+            })
+            .await;
+            drop(permit);
+            let _ = done_tx
+                .send(ConstructionDone {
+                    key,
+                    generation,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    async fn reject_construction_request(&self, request: ConstructionRequest, reason: &str) {
+        let ConstructionRequest {
+            admission,
+            first,
+            retired_forwarders,
+            ..
+        } = request;
+        drop(admission);
+        self.reject_queued(first, reason).await;
+        abort_and_join_forwarders(retired_forwarders).await;
+    }
+
+    async fn reject_queued(&self, queued: QueuedActorMessage, reason: &str) {
+        self.reject_queued_with_retry(queued, reason, true).await;
+    }
+
+    async fn reject_queued_with_retry(
+        &self,
+        queued: QueuedActorMessage,
+        reason: &str,
+        retryable: bool,
+    ) {
+        let QueuedActorMessage {
+            message,
+            reply_channel,
+            reply_chat_id,
+            sender_user_id,
+            delivery_permit,
+        } = queued;
+        let inbound = match &message {
+            ActorMessage::Inbound { message, .. } => Some(message),
+            _ => None,
+        };
+        let is_api = reply_channel == "api";
+        let mut metadata = system_notice_metadata(sender_user_id.as_deref());
+        metadata["retryable"] = retryable.into();
+        if is_api {
+            metadata["_completion"] = true.into();
+            metadata["thread_id"] = inbound.and_then(inbound_client_message_id).into();
+            metadata["outcome"] = "incomplete".into();
+            metadata["truncated"] = true.into();
+            metadata["error_code"] = "session_actor_starting".into();
+            metadata["error"] = reason.into();
+            metadata["_history_persisted"] = false.into();
+        } else {
+            metadata["error"] = "session_actor_starting".into();
+        }
+        let outbound = OutboundMessage {
+            channel: reply_channel,
+            chat_id: reply_chat_id,
+            content: if is_api {
+                String::new()
+            } else {
+                format!("⏳ {reason}")
+            },
+            reply_to: if is_api {
+                inbound.and_then(|message| message.message_id.clone())
+            } else {
+                None
+            },
+            media: vec![],
+            metadata,
+        };
+        match self.out_tx.try_send(outbound) {
+            Ok(()) => drop(delivery_permit),
+            Err(mpsc::error::TrySendError::Full(outbound)) => {
+                // Rejection is terminal API delivery, so it cannot be dropped.
+                // The reserved permit bounds every fallback message/sender/task.
+                let out_tx = self.out_tx.clone();
+                tokio::spawn(async move {
+                    let _delivery_permit = delivery_permit;
+                    let _ = out_tx.send(outbound).await;
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => drop(delivery_permit),
+        }
+    }
+
+    pub(crate) async fn next_construction_done(&mut self) -> Option<ConstructionDone> {
+        self.construction_rx.recv().await
+    }
+
+    pub(crate) async fn finish_construction(&mut self, done: ConstructionDone) {
+        self.construction_inflight = self.construction_inflight.saturating_sub(1);
+        let ConstructionDone {
+            key,
+            generation,
+            result,
+        } = done;
+        if !matches!(
+            self.actors.get(&key),
+            Some(ActorSlot::Starting(starting)) if starting.generation == generation
+        ) {
+            // Delete/rebuild/shutdown invalidated this generation. Its ticket
+            // fences later write stages; unstarted parts are now discarded.
+            drop(result);
+            return;
+        }
+        let Some(ActorSlot::Starting(starting)) = self.actors.remove(&key) else {
+            unreachable!("generation was checked before removing the slot");
+        };
+        if starting.ticket.is_cancelled() {
+            drop(result);
+            for queued in starting.queued {
+                self.reject_queued_with_retry(queued, "session was deleted", false)
+                    .await;
+            }
+            abort_and_join_forwarders(starting.retired_forwarders).await;
+            return;
+        }
+        let parts = match result {
+            Ok(parts) => parts,
+            Err(error) => {
+                warn!(%key, generation, %error, "session actor factory failed");
+                for queued in starting.queued {
+                    self.reject_queued(queued, "session actor failed to start; retry")
+                        .await;
+                }
+                abort_and_join_forwarders(starting.retired_forwarders).await;
+                return;
+            }
+        };
+        if parts.cancelled {
+            for queued in starting.queued {
+                self.reject_queued(queued, "session construction was cancelled; retry")
+                    .await;
+            }
+            abort_and_join_forwarders(starting.retired_forwarders).await;
+            return;
+        }
+        debug!(%key, generation, elapsed = ?starting.started_at.elapsed(), "session actor construction finished");
+        #[cfg(test)]
+        let test_events = parts.test_events.clone();
+        let ActorParts {
+            tx,
+            cancelled: _,
+            actor,
+            forwarder,
+            start,
+            #[cfg(test)]
+                test_events: _,
+        } = parts;
+        #[cfg(test)]
+        if let Some(events) = &test_events {
+            events.lock().unwrap().push("actor_start".into());
+        }
+        let startup_complete = actor
+            .as_ref()
+            .map(|actor| actor.startup_complete.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+        let join_handle = actor
+            .map(|actor| tokio::spawn(actor.run()))
+            .unwrap_or_else(|| tokio::spawn(std::future::pending()));
+        let forwarder_join_handle = forwarder
+            .map(|params| tokio::spawn(outbound_forwarder(params)))
+            .unwrap_or_else(|| tokio::spawn(std::future::pending()));
+        let mut start = start;
+        let mut queued = starting.queued;
+        while let Some(next) = queued.pop_front() {
+            let QueuedActorMessage {
+                message,
+                reply_channel,
+                reply_chat_id,
+                sender_user_id,
+                delivery_permit,
+            } = next;
+            let mut message = message;
+            loop {
+                match tx.try_send(message) {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        if let Some(events) = &test_events {
+                            events.lock().unwrap().push("queued".into());
+                        }
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Full(returned)) => {
+                        if let Some(gate) = start.take() {
+                            let _ = gate.send(());
+                        }
+                        message = returned;
+                        match tx.send(message).await {
+                            Ok(()) => {
+                                break;
+                            }
+                            Err(error) => {
+                                message = error.0;
+                            }
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(returned)) => {
+                        message = returned;
+                    }
+                }
+                if tx.is_closed() {
+                    self.reject_queued(
+                        QueuedActorMessage {
+                            message,
+                            reply_channel,
+                            reply_chat_id,
+                            sender_user_id,
+                            delivery_permit,
+                        },
+                        "session actor stopped during startup; retry",
+                    )
+                    .await;
+                    for remaining in queued {
+                        self.reject_queued(
+                            remaining,
+                            "session actor stopped during startup; retry",
+                        )
+                        .await;
+                    }
+                    join_handle.abort();
+                    forwarder_join_handle.abort();
+                    let _ = join_handle.await;
+                    let _ = forwarder_join_handle.await;
+                    abort_and_join_forwarders(starting.retired_forwarders).await;
+                    return;
+                }
+            }
+        }
+        if let Some(gate) = start.take() {
+            #[cfg(test)]
+            if let Some(events) = &test_events {
+                events.lock().unwrap().push("gate_open".into());
+            }
+            let _ = gate.send(());
+        }
+        if let Some(topic) = starting.session_key.topic() {
+            if let Some(slug) = topic.strip_prefix("peer-") {
+                let registry = peer_inbox_registry();
+                let peer_key = peer_inbox_key(
+                    starting.profile_id.as_deref().unwrap_or(MAIN_PROFILE_ID),
+                    slug,
+                );
+                registry.lock().unwrap().insert(peer_key, tx.clone());
+                #[cfg(test)]
+                if let Some(events) = &test_events {
+                    events.lock().unwrap().push("peer_registered".into());
+                }
+            }
+        }
+        self.actors.insert(
+            key,
+            ActorSlot::Running(ActorHandle {
+                tx,
+                startup_complete,
+                created_at: Instant::now(),
+                join_handle,
+                forwarder_join_handle,
+                retired_forwarders: starting.retired_forwarders,
+                system_prompt_override: starting.system_prompt_override,
+                sender_user_id: starting.sender_user_id,
+                factory_profile_id: starting.factory_profile_id,
+            }),
+        );
     }
 
     /// Returns the dispatch keys of all active actors (for testing).
@@ -2797,14 +3512,22 @@ impl ActorRegistry {
 
     /// Remove actors whose tasks have completed.
     pub fn reap_dead_actors(&mut self) {
-        self.actors.retain(|key, handle| {
-            if handle.is_finished() {
-                debug!(session = %key, "reaping completed actor");
-                false
-            } else {
-                true
+        self.actors.retain(|key, slot| match slot {
+            ActorSlot::Running(handle) => {
+                handle.prune_finished_forwarders();
+                if handle.is_fully_finished() {
+                    debug!(session = %key, "reaping completed actor and all proxy generations");
+                    false
+                } else {
+                    true
+                }
             }
+            ActorSlot::Starting(_) => true,
         });
+        // Idle/dead-actor reaping also expires old inactive-session buffers.
+        // Live, unexpired entries remain replayable; a closed sender alone is
+        // not a reason to discard a message the user can still flush.
+        self.pending_messages.prune_expired();
         // #436 — purge closed senders from the peer inbox registry
         peer_inbox_registry()
             .lock()
@@ -2812,38 +3535,49 @@ impl ActorRegistry {
             .retain(|_, tx| !tx.is_closed());
     }
 
-    /// Stop and remove a session actor. Drops the sender so the actor's run
-    /// loop exits on the next recv(). Used when a session is deleted — the
-    /// actor must not survive and serve stale context to new messages.
-    pub fn remove_session(&mut self, session_key: &str) {
-        let scoped_suffix = format!(":{session_key}");
+    /// Remove a deleted session's actor from routing while its current request
+    /// can acknowledge its caller; persistence rejects the old incarnation.
+    /// Join outbound forwarders before clearing pending output so late output
+    /// cannot reinsert the deleted key.
+    pub async fn remove_session(&mut self, session_key: &str) {
+        let mut forwarders = Vec::new();
         let keys_to_remove: Vec<String> = self
             .actors
             .keys()
-            .filter(|key| key.as_str() == session_key || key.ends_with(&scoped_suffix))
+            .filter(|key| crate::pending_messages::matches_deleted_session_key(key, session_key))
             .cloned()
             .collect();
         for key in keys_to_remove {
-            if let Some(handle) = self.actors.remove(&key) {
+            if let Some(slot) = self.actors.remove(&key) {
                 debug!(session = %key, "removing session actor on delete");
-                // #436/#437 — drop the peer inbox registry's strong `Sender`
-                // clone for THIS actor's channel BEFORE dropping `handle.tx`.
-                // `dispatch` inserted a `tx.clone()` for peer sessions, so the
-                // registry itself holds a live sender: `is_closed()` can never
-                // fire while that clone is alive, which is why the trailing
-                // `retain(!is_closed)` below cannot evict the entry here. A
-                // stale entry keeps the deleted peer injectable (breaking
-                // `peer_close`) AND keeps the actor's `recv()` from ever
-                // returning `None`, leaking the actor past deletion until its
-                // idle timeout. Purge by `same_channel` so exactly this
-                // actor's entry is removed regardless of its registry key;
-                // dropping `handle.tx` next leaves no senders, so the run loop
-                // exits promptly.
-                peer_inbox_registry()
-                    .lock()
-                    .unwrap()
-                    .retain(|_, reg_tx| !reg_tx.same_channel(&handle.tx));
-                drop(handle.tx); // no senders remain → recv() returns None → run loop exits
+                match slot {
+                    ActorSlot::Starting(starting) => {
+                        starting.ticket.cancel().await;
+                        for queued in starting.queued {
+                            self.reject_queued_with_retry(queued, "session was deleted", false)
+                                .await;
+                        }
+                        for forwarder in &starting.retired_forwarders {
+                            forwarder.abort();
+                        }
+                        forwarders.extend(starting.retired_forwarders);
+                    }
+                    ActorSlot::Running(handle) => {
+                        // #436/#437 — purge this actor's peer sender before the
+                        // registry sender is dropped, so the actor can exit.
+                        peer_inbox_registry()
+                            .lock()
+                            .unwrap()
+                            .retain(|_, reg_tx| !reg_tx.same_channel(&handle.tx));
+                        handle.forwarder_join_handle.abort();
+                        for forwarder in &handle.retired_forwarders {
+                            forwarder.abort();
+                        }
+                        forwarders.push(handle.forwarder_join_handle);
+                        forwarders.extend(handle.retired_forwarders);
+                        drop(handle.tx);
+                    }
+                }
             }
         }
         // Defensive sweep: evict any registry entry whose receiver has already
@@ -2852,6 +3586,10 @@ impl ActorRegistry {
             .lock()
             .unwrap()
             .retain(|_, tx| !tx.is_closed());
+        for forwarder in forwarders {
+            let _ = forwarder.await;
+        }
+        self.pending_messages.remove_session(session_key);
     }
 
     /// Cancel a specific session actor.
@@ -2861,7 +3599,10 @@ impl ActorRegistry {
             .actors
             .iter()
             .filter(|(key, _)| key.as_str() == session_key || key.ends_with(&scoped_suffix))
-            .map(|(_, handle)| handle.tx.clone())
+            .filter_map(|(_, slot)| match slot {
+                ActorSlot::Running(handle) => Some(handle.tx.clone()),
+                ActorSlot::Starting(_) => None,
+            })
             .collect();
         for tx in handles {
             let _ = tx.send(ActorMessage::Cancel).await;
@@ -2869,31 +3610,69 @@ impl ActorRegistry {
     }
 
     /// Shut down all actors gracefully.
-    pub async fn shutdown_all(self) {
-        // Drop all senders — actors will exit on recv() returning None
-        let handles: Vec<_> = self
-            .actors
-            .into_values()
-            .map(|h| {
-                drop(h.tx);
-                h.join_handle
-            })
-            .collect();
-
-        for h in handles {
-            let _ = h.await;
+    pub async fn shutdown_all(mut self) {
+        let mut handles = Vec::new();
+        let mut retired_starting = Vec::new();
+        let mut closing = Vec::new();
+        let mut closing_tickets = Vec::new();
+        for (_, slot) in self.actors.drain() {
+            match slot {
+                ActorSlot::Starting(starting) => {
+                    closing_tickets.push(starting.ticket.clone());
+                    closing.extend(starting.queued);
+                    for forwarder in &starting.retired_forwarders {
+                        forwarder.abort();
+                    }
+                    retired_starting.extend(starting.retired_forwarders);
+                }
+                ActorSlot::Running(handle) => {
+                    drop(handle.tx);
+                    handles.push((
+                        handle.join_handle,
+                        handle.forwarder_join_handle,
+                        handle.retired_forwarders,
+                    ));
+                }
+            }
         }
+        for ticket in closing_tickets {
+            ticket.cancel().await;
+        }
+        for queued in closing {
+            self.reject_queued_with_retry(queued, "gateway is shutting down", false)
+                .await;
+        }
+        // Running actors continue their normal shutdown while construction
+        // results are drained independently. Late parts are never published.
+        let running = tokio::spawn(async move {
+            for (actor, forwarder, retired) in handles {
+                let _ = actor.await;
+                let _ = forwarder.await;
+                for forwarder in retired {
+                    let _ = forwarder.await;
+                }
+            }
+            for forwarder in retired_starting {
+                let _ = forwarder.await;
+            }
+        });
+        let drain = async {
+            while self.construction_inflight > 0 {
+                let Some(done) = self.construction_rx.recv().await else {
+                    break;
+                };
+                self.construction_inflight = self.construction_inflight.saturating_sub(1);
+                drop(done.result);
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), drain).await;
+        let _ = running.await;
     }
 
     /// Flush buffered messages for a session key (called on `/s` switch).
     /// Returns the number of messages flushed.
     pub async fn flush_pending(&self, session_key: &str) -> usize {
-        let messages = self
-            .pending_messages
-            .lock()
-            .await
-            .remove(session_key)
-            .unwrap_or_default();
+        let messages = self.pending_messages.take(session_key);
         let count = messages.len();
         for msg in messages {
             let _ = self.out_tx.send(msg).await;
@@ -2903,12 +3682,15 @@ impl ActorRegistry {
 
     /// Number of active actors.
     pub fn len(&self) -> usize {
-        self.actors.len()
+        self.actors
+            .values()
+            .filter(|slot| matches!(slot, ActorSlot::Running(_)))
+            .count()
     }
 
     /// Whether there are no active actors.
     pub fn is_empty(&self) -> bool {
-        self.actors.is_empty()
+        self.len() == 0
     }
 }
 
@@ -2924,8 +3706,8 @@ pub struct ActorFactory {
     /// #1935 — the INDEPENDENT goal-completion verifier lane (profile
     /// `sub_providers` key `goal_verifier`, resolved at factory build via
     /// `crate::runtime::profile::build_goal_verifier_provider`). `None` ⇒
-    /// the sentinel accountant grades on the session's own provider — the
-    /// pre-#1935 behavior, kept as the back-compat default.
+    /// genuinely unconfigured, so the pre-#1935 self-grading default remains;
+    /// configured construction failures are persistent fail-closed providers.
     pub goal_verifier_llm: Option<Arc<dyn LlmProvider>>,
     pub memory: Arc<EpisodeStore>,
     pub system_prompt: Arc<std::sync::RwLock<crate::commands::gateway::prompt::GatewayPromptParts>>,
@@ -3191,18 +3973,31 @@ pub(crate) fn build_gateway_session_scope(
 }
 
 impl ActorFactory {
-    /// Spawn a new session actor, returning its inbox sender and join handle.
-    fn spawn(&self, params: SpawnParams<'_>) -> (mpsc::Sender<ActorMessage>, JoinHandle<()>) {
+    /// Construct a new session actor without starting its run loop or
+    /// forwarder. The dispatcher alone publishes and starts these parts.
+    fn spawn(&self, params: SpawnParams<'_>) -> ActorParts {
         let SpawnParams {
             session_key,
             channel,
             chat_id,
             semaphore,
+            construction_semaphore,
             status_indicator,
             system_prompt_override,
             sender_user_id,
+            ticket,
             tenant_id,
         } = params;
+        macro_rules! fenced {
+            ($write:expr) => {{
+                let Some(stage) = ticket.read_stage() else {
+                    return ActorParts::cancelled();
+                };
+                let result = $write;
+                drop(stage);
+                result
+            }};
+        }
         let (tx, rx) = mpsc::channel(ACTOR_INBOX_SIZE);
 
         // Create a per-session proxy channel. ALL outbound messages from this
@@ -3225,7 +4020,7 @@ impl ActorFactory {
             .join("workspace");
         // Create the per-actor session handle early so we can derive the
         // background task ledger path before any worker can mutate state.
-        let mut session_handle = SessionHandle::open(&self.data_dir, &session_key);
+        let mut session_handle = fenced!(SessionHandle::open(&self.data_dir, &session_key));
         // M8 fix-first item 8 (gap 1): construct the per-actor
         // FileStateCache BEFORE sanitize so the resume hand-off can seed
         // it directly. The same Arc is later wired into Agent::new so the
@@ -3254,7 +4049,7 @@ impl ActorFactory {
         } else {
             None
         };
-        match session_handle.sanitize_loaded_messages(None, workspace_root_for_sanitize) {
+        match fenced!(session_handle.sanitize_loaded_messages(None, workspace_root_for_sanitize)) {
             Ok((report, refs)) => {
                 if report.input_len != report.output_len
                     || report.content_replacements_restored > 0
@@ -3306,9 +4101,10 @@ impl ActorFactory {
                         "resume sanitize refused: worktree missing at {}",
                         path.display()
                     );
-                    parent_marked_failed = self
-                        .task_query_store
-                        .mark_child_session_failed(&session_key.to_string(), &failure_reason);
+                    parent_marked_failed = fenced!(
+                        self.task_query_store
+                            .mark_child_session_failed(&session_key.to_string(), &failure_reason)
+                    );
                 }
                 warn!(
                     session = %session_key,
@@ -3322,25 +4118,29 @@ impl ActorFactory {
         }
         // Recreate the per-user workspace AFTER sanitize so the resume
         // refusal above had a chance to detect the missing-on-disk state.
-        if let Err(e) = std::fs::create_dir_all(&user_workspace) {
+        if let Err(e) = fenced!(std::fs::create_dir_all(&user_workspace)) {
             warn!(
                 session = %session_key,
                 path = %user_workspace.display(),
                 "failed to create per-user workspace: {e}, falling back to shared cwd"
             );
         }
-        let (initial_context_manager, context_ledger_status) = load_or_rebuild_context_manager(
-            &self.data_dir,
-            session_key.to_string(),
-            None,
-            &session_handle.session().messages,
-        );
+        let (initial_context_manager, context_ledger_status) =
+            fenced!(load_or_rebuild_context_manager(
+                &self.data_dir,
+                session_key.to_string(),
+                None,
+                &session_handle.session().messages,
+            ));
         let context_manager = Arc::new(StdMutex::new(initial_context_manager));
         {
             let guard = context_manager.lock().unwrap_or_else(|e| e.into_inner());
             let state = guard.state();
-            publish_context_manager_status(&session_key, &guard);
-            persist_context_manager_snapshot_for_session(&self.data_dir, &session_key, &guard);
+            fenced!(persist_context_manager_snapshot_for_session(
+                &self.data_dir,
+                &session_key,
+                &guard
+            ));
             info!(
                 session = %session_key,
                 generation = state.generation,
@@ -3356,7 +4156,7 @@ impl ActorFactory {
         let session_policy_path = workspace_policy_path(&user_workspace);
         let desired_session_policy = WorkspacePolicy::for_session();
         let active_workspace_policy: Option<WorkspacePolicy> =
-            match read_workspace_policy(&user_workspace) {
+            fenced!(match read_workspace_policy(&user_workspace) {
                 Ok(Some(mut existing_policy)) => {
                     let mut updated = false;
                     for (name, pattern) in &desired_session_policy.artifacts.entries {
@@ -3409,12 +4209,13 @@ impl ActorFactory {
                     );
                     None
                 }
-            };
+            });
 
         // send_file resolves relative paths against user_workspace (same as
         // write_file/read_file) so the LLM can write+send in one flow.
         // data_dir is an extra allowed directory for pipeline-generated files.
         let send_file_tool = SendFileTool::with_context(proxy_tx.clone(), channel, chat_id)
+            .with_required_turn_scope()
             .with_topic(session_key.topic().map(str::to_string))
             .with_base_dir(&user_workspace)
             .with_extra_allowed_dir(&self.data_dir);
@@ -3463,111 +4264,130 @@ impl ActorFactory {
         // lands. Both producers share the `external/<kind>/<session>/<task>`
         // dedupe key, so an acked failure (where both fire) still yields
         // exactly one continuation.
-        let failure_session_key = session_key.clone();
-        let failure_profile_id = session_key
-            .profile_id()
-            .unwrap_or(MAIN_PROFILE_ID)
-            .to_owned();
-        supervisor.set_on_failure_signal(move |signal| {
-            let outcome = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                .enqueue_spawn_only_failure_continuation(
-                    &failure_session_key,
-                    &failure_profile_id,
-                    signal,
-                );
-            if outcome.is_duplicate() {
-                debug!(
-                    session = %failure_session_key,
-                    task_id = %signal.task_id,
-                    tool = %signal.tool_name,
-                    "spawn_only failure recovery continuation suppressed (duplicate dedupe key)"
-                );
-            } else {
-                info!(
-                    session = %failure_session_key,
-                    task_id = %signal.task_id,
-                    tool = %signal.tool_name,
-                    "spawn_only failure recovery continuation queued (gateway path)"
-                );
-            }
-        });
-        // Wire supervisor on_change callback to push task status via SSE,
-        // ALSO before `enable_persistence` (see the combined ordering note
-        // above). M9-06: terminal lifecycle states (Completed/Failed/
-        // Cancelled) MUST NOT be silently dropped under inbox backpressure
-        // (32 slots), or the UI / SSE consumers stay stuck on `running`.
-        // See [`forward_task_status_to_actor_inbox`].
-        install_gateway_task_status_sinks(
-            &supervisor,
-            tx.clone(),
-            self.data_dir.clone(),
-            default_agent_orchestrator().clone(),
-        );
-        // #2055 — create the goal-ledger task row at registration time,
-        // wired next to the unified terminal sink above (whose settle half,
-        // #2054, flips the row at terminal). The gateway actor wires its
-        // callbacks ONCE at init while goals come and go over the session's
-        // life, so the goal binding resolves at CALLBACK time via
-        // `active_goal_id` — the same resolver the #1935 interactive
-        // binding snapshot uses on the WS path. No active goal ⇒ no row;
-        // that is correct behavior, not an error. The recorder swallows
-        // every ledger error (registration must never fail, block, or panic
-        // on ledger I/O). `self.data_dir` is the profile data dir this path
-        // already hands to the goal-ledger sync (see
-        // `maybe_advance_goal_runtime_after_turn`).
-        // Round 3 — the SHARED installer wires both halves (recorder +
-        // change-feed settle listener), so this site cannot drift from the
-        // WS / cached-supervisor wiring or from the effect tests. The settle
-        // rides the change feed as a NAMED listener (not the `on_terminal`
-        // sink below): `cancel` emits only `notify_change`, and the sink's
-        // once-per-task dedupe would swallow the owner's failed→complete
-        // correction. Inherited by nested child supervisors.
-        // #8 — the COMPOSED restore observer: the gateway supervisor is the
-        // one peer tasks register against (`bind_peer_supervised_task`), so
-        // its restore must also adopt parked `peer_handoff` orphans whose
-        // `result.md` already sits on the blackboard. Same goal resolvers,
-        // one shared `on_restore` callback.
-        // #15 RA-1 — this path INTENTIONALLY stays on the UNSTAMPED
-        // `bind_peer_supervised_task` (no `_with_workspace`): the actor's
-        // `ActorFactory` carries `self.data_dir` (the profile data dir), NOT
-        // the session's workspace root — that value only exists per-turn on
-        // the WS `emit_staged` registration site (`ui_protocol_transport`),
-        // which DOES stamp it. Gateway-registered peer tasks therefore keep
-        // the pre-#13r2 `output_files`-derived cwd, and the /stop purge
-        // matches them only under a `workspace: None` scope — see the
-        // unstamped-registration comment in
-        // `clear_pending_terminal_continuations_for_session`.
-        crate::autonomy::agent_orchestrator::install_peer_restore_observers_resolving_at_callback(
+        let publish_supervisor = supervisor.clone();
+        let publish_session_key = session_key.clone();
+        let publish_data_dir = self.data_dir.clone();
+        let publish_task_state_path = task_state_path.clone();
+        let publish_task_query_store = self.task_query_store.clone();
+        let publish_context_manager = context_manager.clone();
+        let publish_tx = tx.clone();
+        let publish: ActorPublish = Box::new(move || {
+            let supervisor = publish_supervisor;
+            let session_key = publish_session_key;
+            let data_dir = publish_data_dir;
+            let task_state_path = publish_task_state_path;
+            let task_query_store = publish_task_query_store;
+            let tx = publish_tx;
+            let context = publish_context_manager
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            publish_context_manager_status(&session_key, &context);
+            drop(context);
+            let failure_session_key = session_key.clone();
+            let failure_profile_id = session_key
+                .profile_id()
+                .unwrap_or(MAIN_PROFILE_ID)
+                .to_owned();
+            supervisor.set_on_failure_signal(move |signal| {
+                let outcome = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                    .enqueue_spawn_only_failure_continuation(
+                        &failure_session_key,
+                        &failure_profile_id,
+                        signal,
+                    );
+                if outcome.is_duplicate() {
+                    debug!(
+                        session = %failure_session_key,
+                        task_id = %signal.task_id,
+                        tool = %signal.tool_name,
+                        "spawn_only failure recovery continuation suppressed (duplicate dedupe key)"
+                    );
+                } else {
+                    info!(
+                        session = %failure_session_key,
+                        task_id = %signal.task_id,
+                        tool = %signal.tool_name,
+                        "spawn_only failure recovery continuation queued (gateway path)"
+                    );
+                }
+            });
+            // Wire supervisor on_change callback to push task status via SSE,
+            // ALSO before `enable_persistence` (see the combined ordering note
+            // above). M9-06: terminal lifecycle states (Completed/Failed/
+            // Cancelled) MUST NOT be silently dropped under inbox backpressure
+            // (32 slots), or the UI / SSE consumers stay stuck on `running`.
+            // See [`forward_task_status_to_actor_inbox`].
+            install_gateway_task_status_sinks(
+                &supervisor,
+                tx.clone(),
+                data_dir.clone(),
+                default_agent_orchestrator().clone(),
+            );
+            // #2055 — create the goal-ledger task row at registration time,
+            // wired next to the unified terminal sink above (whose settle half,
+            // #2054, flips the row at terminal). The gateway actor wires its
+            // callbacks ONCE at init while goals come and go over the session's
+            // life, so the goal binding resolves at CALLBACK time via
+            // `active_goal_id` — the same resolver the #1935 interactive
+            // binding snapshot uses on the WS path. No active goal ⇒ no row;
+            // that is correct behavior, not an error. The recorder swallows
+            // every ledger error (registration must never fail, block, or panic
+            // on ledger I/O). `self.data_dir` is the profile data dir this path
+            // already hands to the goal-ledger sync (see
+            // `maybe_advance_goal_runtime_after_turn`).
+            // Round 3 — the SHARED installer wires both halves (recorder +
+            // change-feed settle listener), so this site cannot drift from the
+            // WS / cached-supervisor wiring or from the effect tests. The settle
+            // rides the change feed as a NAMED listener (not the `on_terminal`
+            // sink below): `cancel` emits only `notify_change`, and the sink's
+            // once-per-task dedupe would swallow the owner's failed→complete
+            // correction. Inherited by nested child supervisors.
+            // #8 — the COMPOSED restore observer: the gateway supervisor is the
+            // one peer tasks register against (`bind_peer_supervised_task`), so
+            // its restore must also adopt parked `peer_handoff` orphans whose
+            // `result.md` already sits on the blackboard. Same goal resolvers,
+            // one shared `on_restore` callback.
+            // #15 RA-1 — this path INTENTIONALLY stays on the UNSTAMPED
+            // `bind_peer_supervised_task` (no `_with_workspace`): the actor's
+            // `ActorFactory` carries `self.data_dir` (the profile data dir), NOT
+            // the session's workspace root — that value only exists per-turn on
+            // the WS `emit_staged` registration site (`ui_protocol_transport`),
+            // which DOES stamp it. Gateway-registered peer tasks therefore keep
+            // the pre-#13r2 `output_files`-derived cwd, and the /stop purge
+            // matches them only under a `workspace: None` scope — see the
+            // unstamped-registration comment in
+            // `clear_pending_terminal_continuations_for_session`.
+            crate::autonomy::agent_orchestrator::install_peer_restore_observers_resolving_at_callback(
             &supervisor,
             &session_key,
             session_key.profile_id().unwrap_or(MAIN_PROFILE_ID),
-            &self.data_dir,
+            &data_dir,
         );
-        // Both task-status sinks are installed above, before the composed
-        // restore observer: installing that observer may synchronously adopt
-        // a task from a restore that already happened.
-        if let Err(error) = crate::peers::enable_peer_task_persistence(
-            &supervisor,
-            &task_state_path,
-            &self.data_dir.join("peers"),
-            session_key.profile_id().unwrap_or(MAIN_PROFILE_ID),
-            &session_key.0,
-        ) {
-            warn!(
-                session = %session_key,
-                error = %error,
-                "failed to enable task supervisor persistence"
-            );
-        }
-        // Issue #1920: start the heartbeat-based in-flight orphan reaper.
-        // The startup sweep above only reaps orphans left by a process
-        // restart; this periodic reaper covers the long-running-supervisor
-        // case where a worker future is alive but permanently stuck (never
-        // bumps `updated_at`, never reaches a terminal state). Idempotent,
-        // so a re-initialized session on a shared supervisor is safe.
-        supervisor.start_reaper();
-        self.task_query_store
-            .register(&session_key, &supervisor, &self.data_dir);
+            // Both task-status sinks are installed above, before the composed
+            // restore observer: installing that observer may synchronously adopt
+            // a task from a restore that already happened.
+            if let Err(error) = crate::peers::enable_peer_task_persistence(
+                &supervisor,
+                &task_state_path,
+                &data_dir.join("peers"),
+                session_key.profile_id().unwrap_or(MAIN_PROFILE_ID),
+                &session_key.0,
+            ) {
+                warn!(
+                    session = %session_key,
+                    error = %error,
+                    "failed to enable task supervisor persistence"
+                );
+            }
+            // Issue #1920: start the heartbeat-based in-flight orphan reaper.
+            // The startup sweep above only reaps orphans left by a process
+            // restart; this periodic reaper covers the long-running-supervisor
+            // case where a worker future is alive but permanently stuck (never
+            // bumps `updated_at`, never reaches a terminal state). Idempotent,
+            // so a re-initialized session on a shared supervisor is safe.
+            supervisor.start_reaper();
+            task_query_store.register(&session_key, &supervisor, &data_dir);
+        });
         tools.rebind_plugin_work_dirs(&user_workspace);
         tools.set_session_key(session_key.to_string());
         tools.register(CheckBackgroundTasksTool::new(
@@ -3700,6 +4520,7 @@ impl ActorFactory {
                     factory_channel.clone(),
                     factory_chat_id.clone(),
                 )
+                .with_required_turn_scope()
                 .with_topic(factory_topic.clone())
                 .with_base_dir(factory_base.clone())
                 .with_extra_allowed_dir(factory_extra.clone());
@@ -3760,6 +4581,8 @@ impl ActorFactory {
                     child_session_key,
                     child_context_data_dir.clone(),
                     Arc::new(StdMutex::new(child_manager)),
+                    // Child/spawn bridges do not hand off Conversation episodes.
+                    None,
                 )) as Arc<dyn PromptContextManager>)
             },
         ));
@@ -3881,9 +4704,10 @@ impl ActorFactory {
             } else {
                 project_name
             };
-            if let Err(error) =
-                crate::project_templates::scaffold_slides_project(&user_workspace, project_name)
-            {
+            if let Err(error) = fenced!(crate::project_templates::scaffold_slides_project(
+                &user_workspace,
+                project_name
+            )) {
                 warn!(session = %session_key, "slides scaffold failed in workspace: {error}");
             }
 
@@ -3892,7 +4716,7 @@ impl ActorFactory {
             let builtin_styles = resolve_builtin_slides_styles_dir(&self.data_dir);
             let ws_styles = user_workspace.join("styles");
             if let Some(builtin_styles) = builtin_styles {
-                std::fs::create_dir_all(&ws_styles).ok();
+                fenced!(std::fs::create_dir_all(&ws_styles)).ok();
                 if let Ok(entries) = std::fs::read_dir(&builtin_styles) {
                     for entry in entries.flatten() {
                         let src = entry.path();
@@ -3900,7 +4724,7 @@ impl ActorFactory {
                             let dst = ws_styles.join(entry.file_name());
                             // Don't overwrite custom styles the user created
                             if !dst.exists() {
-                                std::fs::copy(&src, &dst).ok();
+                                fenced!(std::fs::copy(&src, &dst)).ok();
                             }
                         }
                     }
@@ -3908,7 +4732,7 @@ impl ActorFactory {
                 let cyberpunk_alias = ws_styles.join("cyberpunk-neon.toml");
                 let blade_runner = ws_styles.join("nb-br.toml");
                 if !cyberpunk_alias.exists() && blade_runner.is_file() {
-                    std::fs::copy(&blade_runner, &cyberpunk_alias).ok();
+                    fenced!(std::fs::copy(&blade_runner, &cyberpunk_alias)).ok();
                 }
             } else {
                 warn!(
@@ -3923,13 +4747,13 @@ impl ActorFactory {
         if is_site {
             let topic = session_key.topic().unwrap_or("site");
             let profile_id = session_key.profile_id().unwrap_or(MAIN_PROFILE_ID);
-            if let Err(error) = crate::project_templates::scaffold_site_project(
+            if let Err(error) = fenced!(crate::project_templates::scaffold_site_project(
                 &user_workspace,
                 profile_id,
                 crate::project_templates::preview_session_id(&session_key),
                 topic,
                 &self.data_dir,
-            ) {
+            )) {
                 warn!(session = %session_key, "site scaffold failed in workspace: {error}");
             }
         }
@@ -4001,11 +4825,27 @@ impl ActorFactory {
         // Per-session cancellation flag: shared with the agent so that
         // interrupt mode can stop a running agent loop mid-iteration.
         let cancelled = Arc::new(AtomicBool::new(false));
+        let episode_handoff = crate::conversation_episode::BridgeMemoryContext {
+            profile_id: self.profile_id.clone().unwrap_or_else(|| {
+                session_key
+                    .profile_id()
+                    .unwrap_or(MAIN_PROFILE_ID)
+                    .to_owned()
+            }),
+            workspace_root: user_workspace.clone(),
+            memory: self.memory.clone(),
+            memory_enabled: self.agent_config.save_episodes,
+            embedder: self.embedder.clone(),
+            recall: self.recall.clone(),
+        };
         let prompt_context_bridge: Arc<dyn PromptContextManager> =
             Arc::new(SessionActorPromptContextBridge::new(
                 session_key.clone(),
                 self.data_dir.clone(),
                 context_manager.clone(),
+                // #1620: gateway bridge hands the installed compaction
+                // summary off as this session's Conversation episode.
+                Some(episode_handoff.clone()),
             ));
 
         // Codex round-2 MAJOR 3 (PR #1327 review): construct a
@@ -4152,7 +4992,13 @@ impl ActorFactory {
         // Load per-user status configuration
         let user_status_config = UserStatusConfig::load(&self.data_dir, session_key.base_key());
 
+        let (start_tx, start_rx) = oneshot::channel();
         let actor = SessionActor {
+            start: Some(start_rx),
+            publish: Some(publish),
+            startup_complete: Arc::new(AtomicBool::new(false)),
+            ticket: Some(ticket.clone()),
+            construction_semaphore: Some(construction_semaphore),
             session_key: session_key.clone(),
             channel: channel.to_string(),
             chat_id: chat_id.to_string(),
@@ -4198,6 +5044,7 @@ impl ActorFactory {
             )),
             persistent_retry_state,
             context_manager,
+            episode_handoff: Some(episode_handoff),
             retry_state_path: Some(retry_state_path),
             recovered_tasks: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             consecutive_recovery_turns: Arc::new(StdMutex::new(0)),
@@ -4213,7 +5060,7 @@ impl ActorFactory {
         let fwd_pending = self.pending_messages.clone();
         let fwd_channel = channel.to_string();
         let fwd_chat_id = chat_id.to_string();
-        tokio::spawn(outbound_forwarder(ForwarderParams {
+        let forwarder = ForwarderParams {
             proxy_rx,
             out_tx: fwd_out_tx,
             session_key: fwd_session_key,
@@ -4222,12 +5069,24 @@ impl ActorFactory {
             active_sessions: fwd_active,
             pending_messages: fwd_pending,
             sender_user_id,
-        }));
+        };
 
-        let join_handle = tokio::spawn(actor.run());
+        info!(session = %session_key, channel, chat_id, "constructed session actor");
+        ActorParts {
+            tx,
+            cancelled: false,
+            actor: Some(actor),
+            forwarder: Some(forwarder),
+            start: Some(start_tx),
+            #[cfg(test)]
+            test_events: None,
+        }
+    }
+}
 
-        info!(session = %session_key, channel, chat_id, "spawned session actor");
-        (tx, join_handle)
+impl ActorSpawnFactory for ActorFactory {
+    fn spawn(&self, params: SpawnParams<'_>) -> ActorParts {
+        ActorFactory::spawn(self, params)
     }
 }
 
@@ -4265,29 +5124,35 @@ async fn outbound_forwarder(params: ForwarderParams) {
             .get_active_topic(&base_key)
             .to_string();
 
-        if my_topic == active_topic {
-            // Session is active — deliver immediately
-            let _ = out_tx.send(msg).await;
-        } else {
-            // Session is inactive — buffer the message
-            let mut pending = pending_messages.lock().await;
-            let buf = pending.entry(key_str.clone()).or_default();
-            let is_first = buf.is_empty();
-            if buf.len() < MAX_PENDING_PER_SESSION {
-                buf.push(msg);
-            } else {
-                warn!(session = %session_key, "pending buffer full, dropping message");
-                // Replace the last buffered message with a truncation notice so the
-                // user sees feedback when they switch to this session.
-                if let Some(last) = buf.last_mut() {
-                    last.content = format!(
-                        "{}\n\n⚠️ Buffer full ({MAX_PENDING_PER_SESSION} messages). \
-                         Some responses were dropped. Switch to this session to continue.",
-                        last.content,
+        // API requests have their own topic/thread-bound SSE stream. The
+        // single visible-topic switch is for shared chat transports; buffering
+        // API completions here leaves their HTTP requests open indefinitely.
+        if channel == "api" || my_topic == active_topic {
+            if channel == "api" {
+                if let (Some(topic), Some(metadata)) =
+                    (session_key.topic(), msg.metadata.as_object_mut())
+                {
+                    metadata.insert(
+                        "topic".to_string(),
+                        serde_json::Value::String(topic.to_owned()),
                     );
                 }
             }
-            drop(pending); // release lock before sending notification
+            // Deliver with the actor's exact topic and original thread owner.
+            let _ = out_tx.send(msg).await;
+        } else {
+            // Session is inactive — buffer within global key/byte/TTL bounds.
+            let result = pending_messages.push(key_str.clone(), msg);
+            let is_first = matches!(result, PendingBufferResult::Buffered { is_first: true });
+            match result {
+                PendingBufferResult::SessionFull => {
+                    warn!(session = %session_key, "pending buffer full, dropping message");
+                }
+                PendingBufferResult::GlobalFull => {
+                    warn!(session = %session_key, "global pending budget full, dropping message");
+                }
+                PendingBufferResult::Buffered { .. } => {}
+            }
 
             if is_first {
                 let topic_label = if my_topic.is_empty() {
@@ -4324,31 +5189,6 @@ pub(crate) struct FailoverForwarderParams {
     /// #48a — profile data dir for the OLP observability event sink
     /// (`events.jsonl`). Passed from the actor's own `data_dir` at spawn.
     profile_data_dir: std::path::PathBuf,
-}
-
-/// Wave-4 B3.4 — long-lived task that forwards `RouterFailoverEvent`
-/// notices from the adaptive router onto the bus channel for this
-/// session. Runs *concurrently* with the actor's main loop so the push
-/// lands *mid-conversation* — the actor's outer select is not polled
-/// while `process_inbound().await` runs, so an in-loop branch could not
-/// deliver during a turn.
-///
-/// Filtering rules:
-/// - Events stamped with `originating_session_id == Some(other_session)`
-///   are dropped (we're not this session).
-/// - Events stamped with `None` are also dropped — the gateway agent
-///   call MUST wrap in `with_router_context` so its failovers are
-///   attributable. `None` would otherwise leak failovers across every
-///   session on a profile-scoped router.
-/// - Events with our own `session_id` go through the debounce.
-///
-/// Lifecycle: terminates when the broadcast channel closes (Closed) or
-/// the actor's `out_tx` closes (send returns Err). `Lagged(n)` is logged
-/// but DOES NOT terminate — the next `recv()` returns the next live
-/// event.
-#[cfg(test)]
-pub(crate) async fn forward_router_failovers_for_test(params: FailoverForwarderParams) {
-    forward_router_failovers(params).await
 }
 
 async fn forward_router_failovers(params: FailoverForwarderParams) {
@@ -4585,6 +5425,13 @@ fn master_continuation_prompt(continuation: &QueuedMasterContinuation) -> String
 
 /// Long-lived task that processes all messages for one session.
 struct SessionActor {
+    /// Closed by the dispatcher only after construction is accepted. Dropping
+    /// the sender without a signal cancels a stale/deleted actor before replay.
+    start: Option<oneshot::Receiver<()>>,
+    publish: Option<ActorPublish>,
+    startup_complete: Arc<AtomicBool>,
+    ticket: Option<Arc<ConstructionTicket>>,
+    construction_semaphore: Option<Arc<Semaphore>>,
     session_key: SessionKey,
     channel: String,
     chat_id: String,
@@ -4684,6 +5531,9 @@ struct SessionActor {
     /// It is not yet the production prompt source; it gives SessionActor a
     /// canonical model-visible transcript boundary to compare against.
     context_manager: Arc<StdMutex<ContextManager>>,
+    /// #1620: shared with this actor's prompt bridge so pre-turn compactions
+    /// use the same Conversation-episode handoff as in-loop compactions.
+    episode_handoff: Option<crate::conversation_episode::BridgeMemoryContext>,
     /// Path of the retry-state JSON sidecar on disk. `None` when the path
     /// could not be resolved (e.g. unusual test data dirs); in that case
     /// the in-memory state still accumulates within this actor's lifetime
@@ -5072,10 +5922,39 @@ impl SessionActor {
                 "context manager compact_context installed before model prompt"
             );
             publish_context_manager_status(&self.session_key, &manager);
-            persist_context_manager_snapshot_for_session(
+            if let Err(error) = try_persist_context_manager_snapshot_for_session(
                 &self.data_dir,
                 &self.session_key,
                 &manager,
+            ) {
+                warn!(
+                    session = %self.session_key,
+                    error = %error,
+                    "failed to persist automatic pre-turn compaction snapshot"
+                );
+                mark_context_manager_compaction_persistence_failed(
+                    &self.data_dir,
+                    &self.session_key,
+                    &mut manager,
+                    "session_actor_pre_turn_snapshot",
+                    &error,
+                );
+            }
+        }
+        // #1620: pre-turn compaction happens before the in-loop bridge and
+        // must use the same handoff. Only an Installed durable record is
+        // accepted; failed snapshot writes cannot become the episode.
+        if let Some(handoff) = self.episode_handoff.as_ref() {
+            crate::conversation_episode::handoff_conversation_episode_from_manager(
+                &manager,
+                &self.session_key,
+                &handoff.profile_id,
+                &handoff.workspace_root,
+                &handoff.memory,
+                handoff.memory_enabled,
+                &handoff.embedder,
+                &handoff.recall,
+                true,
             );
         }
         let frame = manager.for_prompt(&policy);
@@ -5396,6 +6275,9 @@ impl SessionActor {
             bound_goal_id,
             tokens_consumed,
             elapsed_seconds,
+            // #2083 — the turn's charge settles additively into the durable
+            // goal ledger (the same dir the terminal reconcile below uses).
+            Some(&self.data_dir),
         ) {
             // #1982 — reconcile the durable ledger after a mid-turn completion so
             // its `tokens_used` reflects the goal's true final cost.
@@ -5440,11 +6322,12 @@ impl SessionActor {
         if let Some(snapshot) = verification {
             // #1935 — grade on the INDEPENDENT verifier lane when the profile
             // configures one (`sub_providers` key `goal_verifier`); otherwise
-            // the session's own provider, unchanged.
-            let verifier_provider = self
-                .goal_verifier_llm
-                .clone()
-                .unwrap_or_else(|| self.agent.llm_provider());
+            // the session's own provider, unchanged. A configured construction
+            // failure is a fail-closed provider, not an unconfigured `None`.
+            let verifier_provider = crate::runtime::profile::select_goal_verifier_provider(
+                &self.goal_verifier_llm,
+                self.agent.llm_provider(),
+            );
             // #1958 (codex #3) — restore originating-session attribution around
             // the sentinel verifier (it runs outside the turn's routing scopes),
             // so a failover attributes to this session instead of publishing
@@ -5507,16 +6390,18 @@ impl SessionActor {
                     snapshot.revision,
                 );
                 let note_id = format!("goal-verifier-note:v1:{}:{digest}", snapshot.goal_id);
-                match octos_bus::session::persist_system_note_once_through_canonical_path(
-                    &self.data_dir,
-                    &self.session_key,
-                    octos_core::Message::system(format!(
-                        "goal completion not verified — {outcome}"
-                    )),
-                    &note_id,
-                )
-                .await
-                {
+                let note_result = {
+                    let handle = self.session_handle.lock().await;
+                    handle
+                        .persist_system_note_once(
+                            octos_core::Message::system(format!(
+                                "goal completion not verified — {outcome}"
+                            )),
+                            &note_id,
+                        )
+                        .await
+                };
+                match note_result {
                     Ok(durable_row) => {
                         // Mirror the durable row into RAM only when this
                         // actor's mirror lacks a System row with the same
@@ -5645,8 +6530,11 @@ impl SessionActor {
     /// learns the real result (review finding #5).
     async fn persist_approval_outcome(&self, content: String) {
         let mut handle = self.session_handle.lock().await;
-        if let Err(e) = handle.add_message_with_seq(Message::system(content)).await {
-            warn!(session = %self.session_key, error = %e, "failed to persist approval outcome to history");
+        match handle.add_message_with_seq(Message::system(content)).await {
+            Ok(_) => {}
+            Err(error) => {
+                warn!(session = %self.session_key, error = %error, "failed to persist approval outcome to history");
+            }
         }
     }
 
@@ -5917,7 +6805,90 @@ impl SessionActor {
         }
     }
 
+    async fn fail_queued_start(&mut self, reason: &str) {
+        self.inbox.close();
+        while let Ok(actor_message) = self.inbox.try_recv() {
+            let ActorMessage::Inbound { message, .. } = actor_message else {
+                continue;
+            };
+            let metadata = serde_json::json!({
+                "_completion": self.channel == "api",
+                "thread_id": inbound_client_message_id(&message),
+                "outcome": "incomplete",
+                "truncated": true,
+                "retryable": true,
+                "error_code": "session_actor_starting",
+                "error": reason,
+                "_history_persisted": false,
+            });
+            let _ = self
+                .out_tx
+                .send(OutboundMessage {
+                    channel: self.channel.clone(),
+                    chat_id: self.chat_id.clone(),
+                    content: if self.channel == "api" {
+                        String::new()
+                    } else {
+                        reason.to_owned()
+                    },
+                    reply_to: message.message_id.clone(),
+                    media: vec![],
+                    metadata,
+                })
+                .await;
+        }
+    }
+
     async fn run(mut self) {
+        if let Some(start) = self.start.take() {
+            if start.await.is_err() {
+                debug!(session = %self.session_key, "discarding stale session actor before replay");
+                return;
+            }
+        }
+        // Accepted-generation publication runs before replay but only after the
+        // dispatcher opens the gate. Stale parts drop this closure unexecuted.
+        if let Some(publish) = self.publish.take() {
+            let _permit = self
+                .construction_semaphore
+                .clone()
+                .expect("a publishable actor retains its construction semaphore")
+                .acquire_owned()
+                .await
+                .expect("construction semaphore remains open");
+            let ticket = self
+                .ticket
+                .clone()
+                .expect("a publishable actor retains its construction ticket");
+            let stage_ticket = ticket.clone();
+            let published = tokio::task::spawn_blocking(move || {
+                let Some(_stage) = stage_ticket.read_stage() else {
+                    return false;
+                };
+                publish();
+                true
+            })
+            .await;
+            // Blocking publication is done; outbound backpressure must not
+            // retain a construction permit while errors are delivered.
+            drop(_permit);
+            match published {
+                Ok(true) if !ticket.is_cancelled() => {}
+                Ok(_) => {
+                    self.fail_queued_start("session was deleted during startup; retry")
+                        .await;
+                    return;
+                }
+                Err(error) => {
+                    warn!(session = %self.session_key, %error, "actor publication failed");
+                    self.fail_queued_start("session actor failed to start; retry")
+                        .await;
+                    return;
+                }
+            }
+        }
+        self.ticket = None;
+        // Startup hydration/resume replay always precedes the first inbox read.
         self.hydrate_session_usage_from_ledger().await;
         self.emit_resume_hook().await;
         // Wave-4 B3.4 — surface adaptive-router failovers on the bus so
@@ -5950,6 +6921,7 @@ impl SessionActor {
                 profile_data_dir,
             }))
         });
+        self.startup_complete.store(true, Ordering::Release);
         let idle_sleep = tokio::time::sleep(self.idle_timeout);
         tokio::pin!(idle_sleep);
         let mut continuation_tick = tokio::time::interval(Duration::from_secs(2));
@@ -7071,6 +8043,7 @@ impl SessionActor {
             "_history_persisted": true,
             "_session_result": {
                 "seq": persisted_message.seq,
+                "seq_unknown": persisted_message.seq.is_none(),
                 "role": "assistant",
                 "content": content.clone(),
                 "timestamp": persisted_message.timestamp.to_rfc3339(),
@@ -7616,6 +8589,44 @@ impl SessionActor {
             .set_host_tool_allowlist(allowed.as_deref());
     }
 
+    async fn admit_turn_incarnation(&self, inbound: &InboundMessage) -> bool {
+        let checked = self.session_handle.lock().await.check_incarnation().await;
+        let Err(error) = checked else {
+            return true;
+        };
+        warn!(session = %self.session_key, %error, "cannot start queued session turn");
+        let message =
+            format!("Session could not start: {error:#}. Retry when storage is available.");
+        // Use the existing error completion, without persisting a synthetic
+        // model reply or keeping a failed admission's SSE sender alive.
+        let metadata = serde_json::json!({
+            "_completion": self.channel == "api",
+            "thread_id": inbound_client_message_id(inbound),
+            "outcome": "incomplete", "truncated": true,
+            "error_code": "session_unavailable", "error": message,
+            "_history_persisted": false,
+        });
+        if let Err(send_error) = self
+            .out_tx
+            .send(OutboundMessage {
+                channel: self.channel.clone(),
+                chat_id: self.chat_id.clone(),
+                content: if self.channel == "api" {
+                    String::new()
+                } else {
+                    message
+                },
+                reply_to: inbound.message_id.clone(),
+                media: vec![],
+                metadata,
+            })
+            .await
+        {
+            warn!(session = %self.session_key, %send_error, "could not deliver session admission error");
+        }
+        false
+    }
+
     async fn process_inbound_speculative(
         &mut self,
         inbound: InboundMessage,
@@ -7659,6 +8670,9 @@ impl SessionActor {
             Ok(p) => p,
             Err(_) => return,
         };
+        if !self.admit_turn_incarnation(&inbound).await {
+            return;
+        }
 
         if self
             .maybe_start_forced_background_workflow(
@@ -7807,10 +8821,14 @@ impl SessionActor {
         // carries `thread_id`. Speculative overflow + forced-background paths
         // construct their own reporter with their own cmid below — the same
         // event types flow through, just tagged with a different thread_id.
-        let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
         let reporter = Arc::new(
-            crate::stream_reporter::ChannelStreamReporter::new(stream_tx.clone())
-                .with_thread_id(client_message_id.clone()),
+            crate::stream_reporter::ChannelStreamReporter::new(
+                stream_tx
+                    .clone()
+                    .with_cancel_flag(Arc::clone(&self.cancelled)),
+            )
+            .with_thread_id(client_message_id.clone()),
         );
         self.agent.set_reporter(reporter);
 
@@ -7819,8 +8837,9 @@ impl SessionActor {
         if let Some(ref router) = self.adaptive_router {
             let status_tx = stream_tx.clone();
             router.set_status_callback(Some(Arc::new(move |message: String| {
-                let _ = status_tx
-                    .send(crate::stream_reporter::StreamProgressEvent::LlmStatus { message });
+                status_tx.send_noncritical(
+                    crate::stream_reporter::StreamProgressEvent::LlmStatus { message },
+                );
             })));
         }
 
@@ -7841,7 +8860,7 @@ impl SessionActor {
                 let cancel_status = status_handle.as_ref().map(|h| Arc::clone(&h.cancelled));
                 let status_msg_id = status_handle.as_ref().map(|h| Arc::clone(&h.status_msg_id));
                 let op_updater = status_handle.as_ref().map(|h| h.operation_updater());
-                Some(tokio::spawn(crate::stream_reporter::run_stream_forwarder(
+                Some(crate::stream_reporter::spawn_stream_forwarder(
                     stream_rx,
                     channel,
                     self.chat_id.clone(),
@@ -7860,7 +8879,7 @@ impl SessionActor {
                     // bubble.
                     client_message_id.clone(),
                     Arc::clone(&app_reply_tools),
-                )))
+                ))
             } else {
                 drop(stream_rx);
                 None
@@ -7960,6 +8979,16 @@ impl SessionActor {
                         Err(e) => {
                             warn!(session = %self.session_key, error = %e, "agent task panicked");
                             self.send_reply("Internal error during processing.").await;
+                            // Do NOT set `cancelled` here: the panicked task
+                            // WAS the producer, and any straggler send is
+                            // released by the forwarder abort → receiver close.
+                            // Setting the flag would also break the actor loop
+                            // (this arm returns before the per-turn reset),
+                            // silently turning a recoverable panic into actor
+                            // teardown — a behavior change main never had.
+                            if let Some(ref handle) = stream_forwarder {
+                                handle.abort();
+                            }
                             // Clean up reporter + status + callback
                             self.agent.set_reporter(Arc::new(octos_agent::SilentReporter));
                             if let Some(ref router) = self.adaptive_router {
@@ -8002,8 +9031,16 @@ impl SessionActor {
                                     elapsed_ms = elapsed.as_millis(),
                                     "interrupt: aborting primary task for new message"
                                 );
-                                agent_task.abort();
+                                // Set the flag BEFORE the aborts: abort cannot
+                                // reach code parked inside block_in_place, so
+                                // the flag stops the agent loop at its next
+                                // check; the forwarder abort closes the receiver
+                                // and releases any blocked reliable send.
                                 self.cancelled.store(true, Ordering::Release);
+                                agent_task.abort();
+                                if let Some(ref handle) = stream_forwarder {
+                                    handle.abort();
+                                }
 
                                 // Process the interrupting message as overflow
                                 // (same as speculative, but the primary is now dead)
@@ -8069,9 +9106,21 @@ impl SessionActor {
                         }
                         Some(ActorMessage::Cancel) => {
                             self.cancelled.store(true, Ordering::Release);
+                            if let Some(ref handle) = stream_forwarder {
+                                handle.abort();
+                            }
                         }
                         None => {
-                            // All senders dropped — actor shutting down
+                            // All senders dropped — actor shutting down. Set the
+                            // cancel flag FIRST so the agent loop stops at its
+                            // next check (abort alone cannot reach code parked
+                            // inside block_in_place); the forwarder abort closes
+                            // the receiver and releases any blocked reliable send.
+                            self.cancelled.store(true, Ordering::Release);
+                            agent_task.abort();
+                            if let Some(ref handle) = stream_forwarder {
+                                handle.abort();
+                            }
                             self.agent.set_reporter(Arc::new(octos_agent::SilentReporter));
                             if let Some(ref router) = self.adaptive_router {
                                 router.set_status_callback(None);
@@ -8477,15 +9526,12 @@ impl SessionActor {
                     // During concurrent speculative overflow, overflow responses
                     // may have been inserted before the primary call's messages.
                     if turn_persistence_error.is_none() {
+                        // Sort only this actor's in-memory mirror. A full-file
+                        // rewrite can erase concurrent ApiChannel media commits.
                         handle.sort_by_timestamp();
-                        if let Err(e) = handle.rewrite().await {
-                            turn_persistence_error = Some(format!(
-                                "operation=rewrite session={} turn={}: {e:#}",
-                                self.session_key.0,
-                                client_message_id.as_deref().unwrap_or("<linear>"),
-                            ));
-                            warn!(session = %self.session_key, error = %e, "failed to rewrite session after sort");
-                        }
+                        // Every row above is already durable. Keep sorting local:
+                        // a whole-file rewrite would erase independent delivery
+                        // rows and could resurrect a transcript deleted mid-turn.
                     }
 
                     // M16-D2: ContextManager owns production prompt
@@ -9004,10 +10050,12 @@ impl SessionActor {
             // streaming tokens to the right per-thread bubble. This is the
             // critical bit that makes overflow stop being a special case —
             // same code path, same events, just a different thread_id.
-            let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
             let overflow_reporter: Arc<dyn octos_agent::ProgressReporter> = Arc::new(
-                crate::stream_reporter::ChannelStreamReporter::new(stream_tx)
-                    .with_thread_id(overflow_client_message_id.clone()),
+                crate::stream_reporter::ChannelStreamReporter::new(
+                    stream_tx.with_cancel_flag(Arc::clone(&overflow_cancelled)),
+                )
+                .with_thread_id(overflow_client_message_id.clone()),
             );
 
             // Spawn stream forwarder — edits its OWN message, not the primary's
@@ -9016,7 +10064,7 @@ impl SessionActor {
                 let cancel_status = status_handle.as_ref().map(|h| Arc::clone(&h.cancelled));
                 let status_msg_id = status_handle.as_ref().map(|h| Arc::clone(&h.status_msg_id));
                 let op_updater = status_handle.as_ref().map(|h| h.operation_updater());
-                Some(tokio::spawn(crate::stream_reporter::run_stream_forwarder(
+                Some(crate::stream_reporter::spawn_stream_forwarder(
                     stream_rx,
                     fwd_channel,
                     chat_id.clone(),
@@ -9034,7 +10082,7 @@ impl SessionActor {
                     // the bubble of whichever turn arrived last.
                     overflow_client_message_id.clone(),
                     Arc::clone(&app_reply_tools),
-                )))
+                ))
             } else {
                 drop(stream_rx);
                 None
@@ -9287,17 +10335,7 @@ impl SessionActor {
                     let final_reply_for_context = final_reply.clone();
                     let committed_seq = {
                         let mut handle = session_handle.lock().await;
-                        match handle
-                            .add_message_with_seq(final_reply)
-                            .await
-                            .map_err(|error| {
-                                warn!(
-                                    session = %session_key,
-                                    error = %error,
-                                    "failed to persist overflow assistant message"
-                                );
-                                error
-                            }) {
+                        match handle.add_message_with_seq(final_reply).await {
                             Ok(seq) => {
                                 let committed = committed_message_or_fallback(
                                     &handle,
@@ -9313,7 +10351,14 @@ impl SessionActor {
                                 );
                                 Some(seq)
                             }
-                            Err(_) => None,
+                            Err(error) => {
+                                warn!(
+                                    session = %session_key,
+                                    error = %error,
+                                    "failed to persist overflow assistant message"
+                                );
+                                None
+                            }
                         }
                     };
 
@@ -9386,7 +10431,7 @@ impl SessionActor {
                         let mut metadata = serde_json::Map::new();
                         metadata.insert(
                             "_history_persisted".to_string(),
-                            serde_json::Value::Bool(committed_seq.is_some()),
+                            serde_json::Value::Bool(have_durable_metadata),
                         );
                         if let Some(topic) = session_key.topic() {
                             metadata.insert("topic".to_string(), serde_json::Value::from(topic));
@@ -9561,6 +10606,9 @@ impl SessionActor {
             Ok(p) => p,
             Err(_) => return, // semaphore closed
         };
+        if !self.admit_turn_incarnation(&inbound).await {
+            return;
+        }
 
         // M8.6 per-turn worktree-missing check: the spawn-time sanitize runs
         // exactly once when the actor is created and cached in
@@ -9675,10 +10723,14 @@ impl SessionActor {
         // are non-API channels (telegram/etc) where cmid is None, but
         // the recovery-hint path here is also reached from the API
         // channel and must thread cmid through for parity.
-        let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
         let reporter = Arc::new(
-            crate::stream_reporter::ChannelStreamReporter::new(stream_tx.clone())
-                .with_thread_id(client_message_id.clone()),
+            crate::stream_reporter::ChannelStreamReporter::new(
+                stream_tx
+                    .clone()
+                    .with_cancel_flag(Arc::clone(&self.cancelled)),
+            )
+            .with_thread_id(client_message_id.clone()),
         );
         self.agent.set_reporter(reporter);
 
@@ -9686,8 +10738,9 @@ impl SessionActor {
         if let Some(ref router) = self.adaptive_router {
             let status_tx = stream_tx.clone();
             router.set_status_callback(Some(Arc::new(move |message: String| {
-                let _ = status_tx
-                    .send(crate::stream_reporter::StreamProgressEvent::LlmStatus { message });
+                status_tx.send_noncritical(
+                    crate::stream_reporter::StreamProgressEvent::LlmStatus { message },
+                );
             })));
         }
 
@@ -9710,7 +10763,7 @@ impl SessionActor {
                 let cancel_status = status_handle.as_ref().map(|h| Arc::clone(&h.cancelled));
                 let status_msg_id = status_handle.as_ref().map(|h| Arc::clone(&h.status_msg_id));
                 let op_updater = status_handle.as_ref().map(|h| h.operation_updater());
-                Some(tokio::spawn(crate::stream_reporter::run_stream_forwarder(
+                Some(crate::stream_reporter::spawn_stream_forwarder(
                     stream_rx,
                     channel,
                     self.chat_id.clone(),
@@ -9724,7 +10777,7 @@ impl SessionActor {
                     // cmid so streaming chunks stamp it on the wire.
                     client_message_id.clone(),
                     Arc::clone(&app_reply_tools),
-                )))
+                ))
             } else {
                 drop(stream_rx);
                 None
@@ -10438,6 +11491,11 @@ pub(crate) fn session_actor_for_goal_test(
         mpsc::Receiver<ActorMessage>,
     ) = mpsc::channel(1);
     let actor = SessionActor {
+        start: None,
+        publish: None,
+        startup_complete: Arc::new(AtomicBool::new(false)),
+        ticket: None,
+        construction_semaphore: None,
         session_key,
         channel: "api".to_owned(),
         chat_id: String::new(),
@@ -10482,6 +11540,7 @@ pub(crate) fn session_actor_for_goal_test(
         )),
         persistent_retry_state: Arc::new(std::sync::Mutex::new(LoopRetryState::default())),
         context_manager: Arc::new(std::sync::Mutex::new(ContextManager::new("gap67", None))),
+        episode_handoff: None,
         retry_state_path: Some(data_dir.clone().join("retry_state.json")),
         recovered_tasks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         consecutive_recovery_turns: Arc::new(std::sync::Mutex::new(0)),
