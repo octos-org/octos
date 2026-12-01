@@ -272,7 +272,7 @@ async fn should_record_success_failure_attempts_with_run_attribution() {
     assert_eq!(events[1].session_id.as_deref(), Some("session-a"));
     assert_eq!(events[1].run_id.as_deref(), Some("run-a"));
     let json = serde_json::to_string(&*events).unwrap();
-    assert!(!json.contains("429") && !json.contains("rate limited"));
+    assert!(!json.contains("API error") && !json.contains("rate limited"));
     history.full.store(true, Ordering::Relaxed);
     tokio::time::timeout(
         Duration::from_millis(100),
