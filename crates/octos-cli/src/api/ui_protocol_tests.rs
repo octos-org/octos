@@ -3321,6 +3321,36 @@ fn reviewed_install_keeps_the_existing_profile_isolation_scope() {
 }
 
 #[test]
+fn catalog_reports_only_declared_model_capabilities() {
+    let catalog = raw_catalog_result(&AppState::empty_for_tests(), None).unwrap();
+    let families = &catalog["families"];
+    let vertex = families["vertex"].as_object().unwrap();
+    assert!(!vertex.contains_key("default_base_url"));
+    assert_eq!(
+        families["openrouter"]["default_base_url"],
+        "https://openrouter.ai/api/v1"
+    );
+    for (family, model, vision, tools) in [
+        ("moonshot", "kimi-k3", Some(true), Some(true)),
+        (
+            "openrouter",
+            "deepseek/deepseek-v4-flash",
+            Some(false),
+            Some(true),
+        ),
+        ("ollama", "llama3.2", None, None),
+    ] {
+        let rows = families[family]["models"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == model).unwrap();
+        assert_eq!(
+            row.get("supports_vision"),
+            vision.map(|v| json!(v)).as_ref()
+        );
+        assert_eq!(row.get("supports_tools"), tools.map(|v| json!(v)).as_ref());
+    }
+}
+
+#[test]
 fn catalog_bootstrap_requires_explicit_capability_and_preserves_ingress_scope() {
     use octos_core::ui_protocol::{CatalogBootstrapParams, methods};
 

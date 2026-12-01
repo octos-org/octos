@@ -2095,6 +2095,11 @@ Clients must use that method list to enable or disable slash commands.
 - returns the dashboard provider catalog, including model family, model name,
   official provider routes, alternate provider routes such as AutoDL or
   WiseModel, and custom OpenAI-compatible route support
+- A family's model row can include optional booleans `supports_vision` (image
+  input) and `supports_tools` (function calling) for its official route. A
+  missing field means unknown. An explicit false means unsupported. These
+  declarations describe model features. A family's optional `default_base_url`
+  identifies its registered endpoint when set. Session permissions govern tool use.
 
 `profile/llm/upsert`:
 
