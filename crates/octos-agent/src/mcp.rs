@@ -1083,31 +1083,19 @@ mod tests {
     }
 
     fn cfg() -> McpServerConfig {
-        McpServerConfig {
-            id: None,
-            name: None,
-            enabled: true,
-            allowlist_entry_id: None,
-            command: Some("echo".into()),
-            args: vec![],
-            env: HashMap::new(),
-            url: None,
-            headers: HashMap::new(),
-            oauth: false,
-            scopes: vec![],
-            concurrency_class: None,
-        }
+        serde_json::from_value(serde_json::json!({ "command": "echo" })).unwrap()
     }
 
     #[test]
     fn chat_ids_select_only_unambiguous_persisted_management_rows() {
-        let configs = [Some("dup"), Some("dup"), Some("legacy"), None, Some("ok")].map(|id| {
+        let mut configs = [Some("dup"), Some("dup"), Some("legacy"), None, Some("ok")].map(|id| {
             McpServerConfig {
                 id: id.map(str::to_owned),
                 name: Some("legacy".into()),
                 ..cfg()
             }
         });
+        configs[1].enabled = false;
         assert_eq!(
             unique_chat_connector_ids(&configs),
             HashSet::from(["ok".to_owned()])
