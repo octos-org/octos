@@ -382,39 +382,47 @@ fn should_not_split_a_live_persist_lock_while_pruning() {
     drop(guard);
 }
 
-/// BH3GEI r7: nested forks keep the grandparent's binding (never rebind).
+/// r8/r9: grants bind through row provenance; unknown provenance loses the grant.
 #[tokio::test]
-async fn nested_fork_keeps_the_grandparent_binding_for_shared_paths() {
+async fn nested_fork_binds_media_through_row_provenance() {
     let temp = TempDir::new().unwrap();
     let mut manager = SessionManager::open(temp.path()).unwrap();
-    let authored = |media: &str| Message {
+    let authored = |media: &str, id: &str| Message {
         media: vec![media.to_owned()],
+        client_message_id: Some(id.to_owned()),
         ..make_message(MessageRole::User, "with attachment")
     };
     let g = SessionKey("local:g".into());
-    for _ in 0..2 {
+    for id in ["g1", "g2"] {
         manager
-            .add_message(&g, authored("shared.txt"))
+            .add_message(&g, authored("shared.txt", id))
             .await
             .unwrap();
     }
+    // G's attachment on an assistant row — no client id, the common agent case.
+    let no_id = |media: &str| Message {
+        media: vec![media.to_owned()],
+        ..make_message(MessageRole::Assistant, "see report")
+    };
+    manager.add_message(&g, no_id("report.md")).await.unwrap();
     let p = manager.fork(&g, "p", 100).await.unwrap();
-    manager.add_message(&p, authored("pown.txt")).await.unwrap();
     manager
-        .add_message(&p, authored("shared.txt"))
+        .add_message(&p, authored("shared.txt", "p2"))
         .await
         .unwrap();
-    let c = manager.fork(&p, "c", 100).await.unwrap();
 
-    let mut grants: Vec<(String, String)> =
-        SessionManager::session_media_references(temp.path(), &c)
+    let grants = |key: &SessionKey| {
+        SessionManager::session_media_references(temp.path(), key)
             .into_iter()
             .map(|g| (g.path, g.source_session))
-            .collect();
-    grants.sort();
-    let expect = [
-        ("pown.txt".to_string(), p.0),
-        ("shared.txt".to_string(), g.0),
-    ];
-    assert_eq!(grants, expect);
+            .collect::<Vec<_>>()
+    };
+    // shared.txt ambiguous (inherited + authored); report.md unprovenanced.
+    let c = manager.fork(&p, "c", 100).await.unwrap();
+    assert!(
+        grants(&c).is_empty(),
+        "ambiguous and unprovenanced paths lose the grant"
+    );
+    let c2 = manager.fork(&p, "c2", 1).await.unwrap();
+    assert_eq!(grants(&c2), [("shared.txt".to_string(), p.0.clone())]);
 }

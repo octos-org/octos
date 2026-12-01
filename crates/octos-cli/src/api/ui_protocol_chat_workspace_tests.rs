@@ -675,12 +675,10 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
         Some("late.txt"),
     )
     .unwrap();
-    // An unrelated parent file created after the fork: the child must NOT
-    // read it (alan0x P1 — the grant is reference-level, not folder-level).
+    // An unrelated parent file: the grant is reference-level, not folder-level.
     let unrelated = root.join("parent-only.txt");
     std::fs::write(&unrelated, "not inherited").unwrap();
-    // alan0x r3: the reference names sub/att.png; the same-named file at
-    // the ancestor ROOT is a different file and stays closed.
+    // alan0x r3: the same-named file at the ancestor ROOT stays closed.
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("sub/att.png"), "referenced").unwrap();
     std::fs::write(root.join("att.png"), "unrelated").unwrap();
@@ -688,8 +686,7 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
     assert_eq!(direct.as_ref(), Some(&parent), "direct lineage");
     let owner = memory_user(PROFILE);
     let path = "alpha-output.md".to_string();
-    // Parent and fork child read the attachment; an unrelated chat and a
-    // plain (non-fork) session do not.
+    // Parent and child read it; unrelated and plain sessions do not.
     for (session, expected) in [
         (Some(&parent), Ok(b"ALPHA".as_ref())),
         (Some(&child), Ok(b"ALPHA".as_ref())),
@@ -734,18 +731,15 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
         download_file(&state, &owner, Some(&child), &root_att).await,
         Err(axum::http::StatusCode::FORBIDDEN)
     );
-    // alan0x r6: the parent-bound grant must never resolve the grandparent's
-    // same-named file, nor fall back to it when the bound file is deleted.
+    // alan0x r6: never resolve the grandparent's same-named file, nor fall back.
     let grandparent = chat_key("grandparent");
     let g_root = create_chat(&state, grandparent.clone()).await.unwrap();
     std::fs::write(g_root.join("dup.txt"), "grandparent's").unwrap();
     super::test_support::write_session_meta(&profile.data_dir, &parent, &grandparent).unwrap();
     std::fs::write(root.join("dup.txt"), "parent's").unwrap();
     let dup = "dup.txt".to_string();
-    assert_eq!(
-        download_file(&state, &owner, Some(&child), &dup).await,
-        Ok(b"parent's".to_vec())
-    );
+    let got_dup = download_file(&state, &owner, Some(&child), &dup).await;
+    assert_eq!(got_dup, Ok(b"parent's".to_vec()));
     std::fs::remove_file(root.join("dup.txt")).unwrap();
     assert_eq!(
         download_file(&state, &owner, Some(&child), &dup).await,
