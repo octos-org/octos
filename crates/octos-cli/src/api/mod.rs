@@ -18,6 +18,7 @@ mod delivered_media;
 mod events;
 mod events_harness;
 mod file_mutations;
+pub(crate) mod folder_jobs;
 mod frps_plugin;
 pub(crate) mod handlers;
 pub(crate) mod host_managed;
@@ -333,6 +334,9 @@ pub struct AppState {
     /// surfaces. Chat traffic uses `/api/ui-protocol/ws` exclusively as
     /// of M9-α-5/α-6.
     pub broadcaster: Arc<EventBroadcaster>,
+    /// UPCR-2026-R0181A057: the in-memory IM status registry `start_serve_im`
+    /// feeds and `im/status/get` reads.
+    pub im_status: ui_protocol_transport::im_status::ImStatusRegistry,
     /// Server start time.
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Bootstrap admin auth token from config/env (used only until the
@@ -563,6 +567,7 @@ impl AppState {
             profile_skill_mutation_locks: Arc::new(ProfileSkillMutationLocks::new()),
             sessions: None,
             broadcaster: Arc::new(EventBroadcaster::new(16)),
+            im_status: ui_protocol_transport::im_status::ImStatusRegistry::default(),
             started_at: chrono::Utc::now(),
             auth_token: None,
             admin_token_store: Arc::new(AdminTokenStore::new(data_dir)),

@@ -540,9 +540,9 @@ pub struct Agent {
 }
 
 pub struct AgentConfig {
-    pub max_iterations: u32,          // default: 0 (interactive = unlimited)
-    pub max_tokens: Option<u32>,      // None = unlimited
-    pub max_timeout: Option<Duration>,// default: 1800s inactivity-aware timeout
+    pub max_iterations: u32,          // default: 0; positive = soft cap, max two mutation extensions
+    pub max_tokens: Option<u32>,      // None = unlimited; otherwise an absolute cap
+    pub max_timeout: Option<Duration>,// default: 1800s inactivity; bounded runs add 3x wall backstop
     pub save_episodes: bool,          // default: true
 }
 ```
@@ -551,8 +551,10 @@ pub struct AgentConfig {
 
 ```
 1. Build messages: system prompt + profile prompt + history + memory + input
-2. Loop (unlimited by default; explicit caps for unattended workers):
-   a. Check shutdown flag and token budget; emit activity heartbeat
+2. Loop (unlimited by default; explicit soft caps for unattended workers):
+   a. Check shutdown, absolute token/wall/iteration budgets and the soft cap;
+      only changed, previously unseen successful file-mutation fingerprints buy
+      up to two soft-cap extensions, then force tools-disabled final synthesis
    b. trim_to_context_window() — three-tier compaction if needed (M8.5)
    c. Call LLM via chat_stream() (llm_call.rs)
    d. Consume stream → accumulate text, tool_calls, tokens (streaming.rs)

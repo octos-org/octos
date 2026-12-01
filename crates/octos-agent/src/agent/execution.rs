@@ -63,6 +63,7 @@ use octos_llm::ChatResponse;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use super::progress_budget::{MutationEvidence, mutation_response_eligible};
 use super::{Agent, MAX_TOOL_TIMEOUT_SECS};
 use crate::harness_errors::HarnessError;
 use crate::harness_events::{lookup_event_sink_context, write_event_to_sink};
@@ -102,6 +103,19 @@ type ToolCallResult = (
     // arguments — that must NOT nuke well-formed sibling calls (#1690).
     bool,
 );
+
+/// Inputs for the serial phase. Grouping the scheduler knobs keeps the
+/// function below clippy's argument-count threshold as progress evidence adds
+/// one more independent switch.
+struct SerialDispatch<'a> {
+    calls: &'a [&'a octos_core::ToolCall],
+    start_cancelled: bool,
+    explicit_send_file_requested: bool,
+    collect_mutations: bool,
+    turn_attachment_ctx: &'a crate::tools::TurnAttachmentContext,
+    tool_timeout: Option<Duration>,
+    tool_timeout_secs: Option<u64>,
+}
 
 fn should_auto_send_tool_files(
     suppress_auto_send_files: bool,
@@ -538,6 +552,7 @@ impl Agent {
             // T-0241: an approved call can still be cancelled by a turn
             // interrupt (e.g. a long shell command approved interactively).
             turn_cancel: Some(self.turn_cancel.clone()),
+            effective_permissions: self.tools.effective_permissions.clone(),
             sandbox: Some(self.tools.sandbox()),
             ..ToolContext::zero()
         };
@@ -626,6 +641,7 @@ impl Agent {
         &self,
         tool_call: &octos_core::ToolCall,
         explicit_send_file_requested: bool,
+        collect_mutation: bool,
         turn_attachment_ctx: &crate::tools::TurnAttachmentContext,
     ) -> JoinHandle<ToolCallResult> {
         // Only invalid/unavailable wrappers reach this point: valid dispatch
@@ -1218,6 +1234,7 @@ impl Agent {
                         // formatting opt-in as the foreground path — without
                         // this the flag silently defaulted to false here.
                         format_after_edit: bg_format_after_edit,
+                        effective_permissions: bg_tools.effective_permissions.clone(),
                         sandbox: Some(bg_session_sandbox.clone()),
                         ..ToolContext::zero()
                     };
@@ -2273,6 +2290,7 @@ impl Agent {
                 // T-0241: cancellable tools (shell kills its process group;
                 // sync spawn children cascade) watch this token.
                 turn_cancel: Some(turn_cancel.clone()),
+                effective_permissions: tools.effective_permissions.clone(),
                 sandbox: Some(session_sandbox.clone()),
                 ..ToolContext::zero()
             };
@@ -2474,7 +2492,17 @@ impl Agent {
                     });
 
                     let success = tool_result.success;
-                    let mut structured_metadata = tool_result.structured_metadata.take();
+                    // Build evidence before later calls can touch the path and
+                    // before previous_content is scrubbed from model metadata.
+                    let evidence = if collect_mutation {
+                        MutationEvidence::from_tool_result(&tc_id, &tool_result).await
+                    } else {
+                        None
+                    };
+                    let mut structured_metadata = match evidence {
+                        Some(evidence) => Some(evidence.into_metadata().1),
+                        None => tool_result.structured_metadata.take(),
+                    };
                     if let Some(serde_json::Value::Object(metadata)) = &mut structured_metadata {
                         metadata.remove("file_created");
                         metadata.remove("previous_content");
@@ -2722,6 +2750,7 @@ impl Agent {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn execute_tools(
         &self,
         response: &ChatResponse,
@@ -2731,24 +2760,29 @@ impl Agent {
         Vec<std::path::PathBuf>,
         TokenUsage,
         Vec<(String, serde_json::Value)>,
-        // Codex round-2 MAJOR 2 (PR #1187 fixup): per-tool-call success bit
-        // keyed by `tool_call_id`. The dispatcher already computes this for
-        // the M8.8 serial-cascade scheduler (see [`ToolCallResult`] field 5);
-        // we surface it now so `any_tool_invocation_errored` in the
-        // loop_runner can authoritatively decide whether a tool failed
-        // without guessing from content prefixes. The content-based
-        // classifier was missing many real failure shapes — shell
-        // timeouts ("Command timed out after ..."), sandbox path
-        // rejections ("Path outside working directory ..."), browser
-        // navigation failures, plugin tools with `success: false` and
-        // arbitrary error messages — every one of which renders a red
-        // error chip but did NOT carry a recognised error envelope, so
-        // the synth-ack branch would still fabricate a "Background work
-        // started" bubble alongside it.
         Vec<(String, bool)>,
+    )> {
+        let (messages, files, send, usage, metadata, success, _) =
+            self.execute_tools_with_progress(response, false).await?;
+        Ok((messages, files, send, usage, metadata, success))
+    }
+
+    pub(super) async fn execute_tools_with_progress(
+        &self,
+        response: &ChatResponse,
+        collect_mutations: bool,
+    ) -> Result<(
+        Vec<Message>,
+        Vec<std::path::PathBuf>,
+        Vec<std::path::PathBuf>,
+        TokenUsage,
+        Vec<(String, serde_json::Value)>,
+        Vec<(String, bool)>,
+        Vec<MutationEvidence>,
     )> {
         let effective = self.effective_tool_response(response);
         let response = &effective;
+        let collect_mutations = collect_mutations && mutation_response_eligible(response);
         let tool_names: Vec<&str> = response
             .tool_calls
             .iter()
@@ -2857,6 +2891,7 @@ impl Agent {
                     self.spawn_tool_task(
                         tool_call,
                         explicit_send_file_requested,
+                        collect_mutations,
                         &turn_attachment_ctx,
                     )
                 })
@@ -2869,14 +2904,15 @@ impl Agent {
             // the remaining calls if any one errors and emit synthetic
             // "cancelled" results so the LLM still sees every tool_call_id.
             let calls: Vec<&octos_core::ToolCall> = response.tool_calls.iter().collect();
-            self.run_serial_calls(
-                &calls,
-                /* start_cancelled */ false,
+            self.run_serial_calls(SerialDispatch {
+                calls: &calls,
+                start_cancelled: false,
                 explicit_send_file_requested,
-                &turn_attachment_ctx,
+                collect_mutations,
+                turn_attachment_ctx: &turn_attachment_ctx,
                 tool_timeout,
                 tool_timeout_secs,
-            )
+            })
             .await
         } else {
             // Mixed admission (#1766): Safe calls in parallel first, then
@@ -2885,6 +2921,7 @@ impl Agent {
             self.execute_mixed_batch(
                 response,
                 explicit_send_file_requested,
+                collect_mutations,
                 &turn_attachment_ctx,
                 tool_timeout,
                 tool_timeout_secs,
@@ -2917,6 +2954,7 @@ impl Agent {
         // authoritatively decide whether the synth-ack branch fires
         // alongside a failed tool. Capacity matches the result count.
         let mut success_by_id: Vec<(String, bool)> = Vec::with_capacity(results.len());
+        let mut mutation_evidence = Vec::new();
 
         for (
             mut message,
@@ -2960,7 +2998,11 @@ impl Agent {
                 tokens_used.cache_write_tokens += tokens.cache_write_tokens;
             }
             if let Some(meta) = tool_structured_metadata {
-                structured_metadata.push(meta);
+                if let Some(evidence) = MutationEvidence::from_metadata(&meta) {
+                    mutation_evidence.push(evidence);
+                } else {
+                    structured_metadata.push(meta);
+                }
             }
         }
         Ok((
@@ -2970,6 +3012,7 @@ impl Agent {
             tokens_used,
             structured_metadata,
             success_by_id,
+            mutation_evidence,
         ))
     }
 
@@ -3043,7 +3086,10 @@ impl Agent {
         let (admitted, blocked) = self.enforce_session_limits_on_tool_calls(&request);
         if let Some(watch) = admitted.tool_calls.first() {
             let native = self.effective_tool_call(watch);
-            match self.spawn_tool_task(&native, true, attachments).await {
+            match self
+                .spawn_tool_task(&native, true, false, attachments)
+                .await
+            {
                 Ok((handle, _, _, _, true, _, _)) => {
                     message.content.push_str("\n[Runtime] External job watch registered automatically. Continue independent work; completion arrives as a notification. ");
                     message.content.push_str(&handle.content);
@@ -3100,15 +3146,16 @@ impl Agent {
     /// inside `spawn_tool_task` → `ToolRegistry::execute_with_context`. Cleanup
     /// of the human-wait call comes from the user answering or a turn
     /// interrupt/abort draining the pending question — never from this wrap.
-    async fn run_serial_calls(
-        &self,
-        calls: &[&octos_core::ToolCall],
-        start_cancelled: bool,
-        explicit_send_file_requested: bool,
-        turn_attachment_ctx: &crate::tools::TurnAttachmentContext,
-        tool_timeout: Option<Duration>,
-        tool_timeout_secs: Option<u64>,
-    ) -> Vec<ToolCallResult> {
+    async fn run_serial_calls(&self, dispatch: SerialDispatch<'_>) -> Vec<ToolCallResult> {
+        let SerialDispatch {
+            calls,
+            start_cancelled,
+            explicit_send_file_requested,
+            collect_mutations,
+            turn_attachment_ctx,
+            tool_timeout,
+            tool_timeout_secs,
+        } = dispatch;
         let mut results: Vec<ToolCallResult> = Vec::with_capacity(calls.len());
         let mut cancelled = start_cancelled;
 
@@ -3130,8 +3177,12 @@ impl Agent {
                 continue;
             }
 
-            let mut handle =
-                self.spawn_tool_task(tool_call, explicit_send_file_requested, turn_attachment_ctx);
+            let mut handle = self.spawn_tool_task(
+                tool_call,
+                explicit_send_file_requested,
+                collect_mutations,
+                turn_attachment_ctx,
+            );
 
             // `None` (human-wait batch) awaits the handle directly — no finite
             // wrap — so the human-wait call cannot be detached by a ceiling.
@@ -3218,6 +3269,7 @@ impl Agent {
         &self,
         response: &ChatResponse,
         explicit_send_file_requested: bool,
+        collect_mutations: bool,
         turn_attachment_ctx: &crate::tools::TurnAttachmentContext,
         tool_timeout: Option<Duration>,
         tool_timeout_secs: Option<u64>,
@@ -3240,7 +3292,12 @@ impl Agent {
         let handles: Vec<_> = safe_calls
             .iter()
             .map(|(_, tool_call)| {
-                self.spawn_tool_task(tool_call, explicit_send_file_requested, turn_attachment_ctx)
+                self.spawn_tool_task(
+                    tool_call,
+                    explicit_send_file_requested,
+                    collect_mutations,
+                    turn_attachment_ctx,
+                )
             })
             .collect();
         let safe_refs: Vec<&octos_core::ToolCall> =
@@ -3267,14 +3324,15 @@ impl Agent {
             .map(|(_, tool_call)| *tool_call)
             .collect();
         let exclusive_results = self
-            .run_serial_calls(
-                &exclusive_refs,
-                safe_failure_cancels_exclusive,
+            .run_serial_calls(SerialDispatch {
+                calls: &exclusive_refs,
+                start_cancelled: safe_failure_cancels_exclusive,
                 explicit_send_file_requested,
+                collect_mutations,
                 turn_attachment_ctx,
                 tool_timeout,
                 tool_timeout_secs,
-            )
+            })
             .await;
 
         // Reassemble in the ORIGINAL LLM call order. Every original index
@@ -3918,6 +3976,7 @@ mod tests {
             )));
         let handle = agent.spawn_tool_task(
             &tool_call("call_abort", "held_writer"),
+            false,
             false,
             &crate::tools::TurnAttachmentContext::default(),
         );

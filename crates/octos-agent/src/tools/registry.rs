@@ -190,12 +190,9 @@ pub const RESERVED_BUILTIN_TOOL_NAMES: &[&str] = &[
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
     workspace_root: Option<PathBuf>,
-    /// The filesystem reach the cwd-bound tools were registered with. The
-    /// request build reads this (#2480) so media paths are only re-walked
-    /// against the workspace root when the tool-time validation also walked
-    /// them — a Host-scope read never got the ancestor walk and must not be
-    /// held to it at render.
-    filesystem_scope: FilesystemScope,
+    /// Shared by per-turn snapshots. Rebinding the tools or sandbox creates a
+    /// new grant so retained native workers cannot replay under stale authority.
+    pub(crate) effective_permissions: Option<Arc<EffectivePermissions>>,
     /// Provider-specific policy that filters specs() output without removing tools.
     provider_policy: Option<ToolPolicy>,
     /// Context-based tag filter: only tools with matching tags appear in specs().
@@ -354,7 +351,7 @@ impl ToolRegistry {
             internal_hidden: HashSet::new(),
             dispatch_surface_excluded: HashSet::new(),
             direct_surface_extra: std::collections::HashSet::new(),
-            filesystem_scope: FilesystemScope::Workspace,
+            effective_permissions: None,
             // #1607: default to a no-op sandbox. Constructors that receive a
             // real sandbox (`with_builtins_and_permissions`,
             // `rebind_cwd_with_permissions`) overwrite this below.
@@ -554,7 +551,9 @@ impl ToolRegistry {
     /// request build consults this (#2480): media paths are re-walked only
     /// when the tool-time validation walked them too.
     pub fn filesystem_scope(&self) -> FilesystemScope {
-        self.filesystem_scope
+        self.effective_permissions
+            .as_ref()
+            .map_or(FilesystemScope::Workspace, |p| p.filesystem_scope)
     }
 
     /// Record a workspace cwd on this registry without re-creating the
@@ -1334,7 +1333,7 @@ impl ToolRegistry {
             // the original registry drops. Cheap — one Arc per server.
             mcp_services: self.mcp_services.clone(),
             workspace_root: self.workspace_root.clone(),
-            filesystem_scope: self.filesystem_scope,
+            effective_permissions: self.effective_permissions.clone(),
             provider_policy: self.provider_policy.clone(),
             context_filter: self.context_filter.clone(),
             active_context: self.active_context.clone(),
@@ -1552,6 +1551,21 @@ impl ToolRegistry {
         // and both degrade to a failed ToolResult. The timeout wraps the
         // catch_unwind so an elapsed timeout drops the (possibly panicking)
         // tool future entirely and returns a fresh failure.
+        // Agent contexts already hold this grant. Direct registry callers may
+        // omit it. A populated grant from a different binding is stale.
+        let bound;
+        let ctx = match (&ctx.effective_permissions, &self.effective_permissions) {
+            (Some(caller), Some(current)) if Arc::ptr_eq(caller, current) => ctx,
+            (None, Some(_)) => {
+                bound = super::ToolContext {
+                    effective_permissions: self.effective_permissions.clone(),
+                    ..ctx.clone()
+                };
+                &bound
+            }
+            (None, None) => ctx,
+            _ => eyre::bail!("tool context belongs to a different permission binding"),
+        };
         let invocation = tool.execute_with_context(ctx, args);
         let guarded = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(invocation));
 
@@ -1657,7 +1671,7 @@ impl ToolRegistry {
         // `Self::sandbox`). Kept in lockstep with the shell/exec/bash tools
         // registered just below.
         registry.sandbox = sandbox.clone();
-        registry.filesystem_scope = permissions.filesystem_scope;
+        registry.effective_permissions = Some(Arc::new(permissions));
         registry.register(
             ShellTool::new(cwd)
                 .with_shared_sandbox(sandbox.clone())
@@ -1909,7 +1923,7 @@ impl ToolRegistry {
         // validator path confines command validators to the same sandbox as
         // the shell/exec/bash tools re-registered just below.
         registry.sandbox = sandbox.clone();
-        registry.filesystem_scope = permissions.filesystem_scope;
+        registry.effective_permissions = Some(Arc::new(permissions));
         // Re-register cwd-bound tools with the new workspace
         if self.get("watch_external_job").is_some() {
             registry.register(

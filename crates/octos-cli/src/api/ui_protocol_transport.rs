@@ -12,10 +12,19 @@ mod external_turns;
 mod im_bridge;
 #[path = "ui_protocol_im_config.rs"]
 mod im_config;
+#[path = "ui_protocol_im_feishu.rs"]
+mod im_feishu;
+#[path = "ui_protocol_transport/im_status.rs"]
+pub(crate) mod im_status;
 #[path = "ui_protocol_im_telegram.rs"]
 mod im_telegram;
 #[path = "ui_protocol_memory_entries.rs"]
 mod memory_entries;
+#[path = "ui_protocol_memory_profile.rs"]
+mod memory_profile;
+#[path = "ui_protocol_memory_records.rs"]
+mod memory_records;
+use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
 #[path = "ui_protocol_session_turn_service.rs"]
@@ -167,7 +176,7 @@ use super::ws_slash;
 use crate::contracts::approvals::PendingApprovalStore;
 use crate::contracts::diff::PendingDiffPreviewStore;
 use crate::contracts::questions::PendingQuestionStore;
-use crate::contracts::scope::ScopePolicy;
+use crate::contracts::scope::{MatchKey, ScopePolicy};
 use crate::contracts::voice_admission::VoiceAdmissionClaim;
 use crate::contracts::{UiProtocolContractStores, contract_stores};
 // Phase 3 (goal-in-chat): the peer staging / addressing / parked-prompt layer
@@ -476,6 +485,7 @@ const APPUI_METHOD_SNAPSHOT_RESTORE: &str = "snapshot/restore";
 /// returned cwd/topic, so the peer is an ordinary sovereign session whose
 /// contract survives on disk (reviewable, diffable, respawnable).
 const APPUI_METHOD_PEER_PREPARE: &str = "peer/prepare";
+const APPUI_FEATURE_PEER_PREPARE_INPUTS: &str = "peer.prepare.inputs.v1";
 /// `peer/gather` (#1801 v2): read the profile's peer blackboard — every
 /// staged peer's brief + latest result file (written on the peer's turn
 /// terminals). The manual fan-in: `/gather` composes these into the caller's
@@ -528,6 +538,9 @@ const APPUI_METHOD_PEER_TOOLS_UNREGISTER: &str = "peer/tools/unregister";
 const APPUI_METHOD_TURN_STEER: &str = "turn/steer";
 #[path = "session_history.rs"]
 mod session_history;
+#[path = "session_history_search.rs"]
+mod session_history_search;
+const APPUI_METHOD_SESSION_HISTORY_SEARCH: &str = "session/history/search";
 const APPUI_METHOD_SESSION_HISTORY_LIST: &str = "session/history/list";
 const APPUI_METHOD_PROFILE_SKILLS_LIST: &str = "profile/skills/list";
 const APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH: &str = "profile/skills/registry/search";
@@ -667,6 +680,7 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_PEER_TOOLS_UNREGISTER,
     APPUI_METHOD_TURN_STEER,
     APPUI_METHOD_SESSION_HISTORY_LIST,
+    APPUI_METHOD_SESSION_HISTORY_SEARCH,
     APPUI_METHOD_PROFILE_SKILLS_LIST,
     APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH,
     APPUI_METHOD_PROFILE_SKILLS_INSTALL,
@@ -701,6 +715,9 @@ const APPUI_STDIO_AUTH_BOUND_UNAVAILABLE_METHODS: &[&str] = &[
     octos_core::ui_protocol::methods::MEMORY_ENTRIES,
     octos_core::ui_protocol::methods::MEMORY_EDIT,
     octos_core::ui_protocol::methods::MEMORY_DELETE,
+    octos_core::ui_protocol::methods::MEMORY_RECORDS,
+    octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES,
+    octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE,
     octos_core::ui_protocol::methods::CRON_LIST,
     octos_core::ui_protocol::methods::CRON_TOGGLE,
     octos_core::ui_protocol::methods::WORKSPACE_LIST,
@@ -897,6 +914,7 @@ pub(crate) struct WsConnection {
     /// forwarder task's lifetime, so the synchronous send helpers can tell
     /// whether an untagged ledger append will reach this connection.
     live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, usize>>>,
+    search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
 }
 
 /// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
@@ -937,6 +955,7 @@ impl WsConnection {
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            search_cursors: Arc::default(),
         }
     }
 
@@ -968,6 +987,7 @@ impl WsConnection {
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            search_cursors: Arc::default(),
         }
     }
 
@@ -2724,6 +2744,10 @@ impl ConnectionUiFeatures {
             &mut capabilities.supported_features,
             workspace_team::FEATURE,
         );
+        push_capability_feature(
+            &mut capabilities.supported_features,
+            APPUI_FEATURE_PEER_PREPARE_INPUTS,
+        );
         for method in APPUI_EXTRA_METHODS {
             if *method == APPUI_METHOD_PROFILE_LOCAL_CREATE
                 && !supports_local_solo_profile_create(state)
@@ -2747,6 +2771,11 @@ impl ConnectionUiFeatures {
                     | APPUI_METHOD_ONBOARDING_WORKSPACE_LIST
                     | APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE
             ) && !supports_local_solo_profile_create(state)
+            {
+                continue;
+            }
+            if *method == APPUI_METHOD_SESSION_HISTORY_SEARCH
+                && !session_history_search::available(state, self)
             {
                 continue;
             }
@@ -3503,7 +3532,13 @@ fn persist_appui_context_transition(
 }
 
 fn appui_context_status_value(manager: &ContextManager) -> Value {
-    let state = manager.state();
+    appui_context_status_with_state(manager, &manager.state())
+}
+
+fn appui_context_status_with_state(
+    manager: &ContextManager,
+    state: &crate::context_manager::ContextState,
+) -> Value {
     let last_compaction = manager.compactions().last().map(|record| {
         json!({
             "compaction_id": record.compaction_id.as_str(),
@@ -3620,7 +3655,13 @@ fn context_recovery_state_string(state: &impl Serialize) -> String {
 }
 
 fn ui_context_state_for(session_id: &SessionKey, manager: &ContextManager) -> UiContextState {
-    let state = manager.state();
+    ui_context_state_from_snapshot(session_id, manager.state())
+}
+
+fn ui_context_state_from_snapshot(
+    session_id: &SessionKey,
+    state: crate::context_manager::ContextState,
+) -> UiContextState {
     UiContextState {
         session_id: session_id.clone(),
         thread_id: state.thread_id,
@@ -3742,15 +3783,7 @@ fn appui_context_inspection_snapshot(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        publish_appui_context_status(session_id, &manager);
-        let status = if session_id.profile_id().is_some() {
-            session_context_statuses()
-                .get(session_id)
-                .unwrap_or_else(|| appui_context_status_value(&manager))
-        } else {
-            appui_context_status_value(&manager)
-        };
-        return (status, ui_context_state_for(session_id, &manager));
+        return appui_context_reports(session_id, &manager, true);
     }
     let _persist_guard = persist_guard;
     let (manager, ledger_status) =
@@ -3760,28 +3793,38 @@ fn appui_context_inspection_snapshot(
         ledger_status = ?ledger_status,
         "appui context manager loaded for inspection"
     );
-    if session_id.profile_id().is_some() {
-        publish_appui_context_status(session_id, &manager);
-        if let Err(error) =
+    // A read may migrate or repair a ledger. A verified, unchanged checkpoint
+    // already contains this exact state, just as it does on session/open.
+    if session_id.profile_id().is_some()
+        && (ledger_status != crate::context_manager::ContextLedgerLoadStatus::Loaded
+            || manager.snapshot_repaired())
+        && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
-        {
-            warn!(
-                session = %session_id.0,
-                error = %error,
-                "failed to persist appui context manager inspection snapshot"
-            );
+    {
+        warn!(
+            session = %session_id.0,
+            error = %error,
+            "failed to persist appui context manager inspection snapshot"
+        );
+    }
+    appui_context_reports(session_id, &manager, session_id.profile_id().is_some())
+}
+
+/// Produce legacy status and the typed view from the same semantic projection.
+fn appui_context_reports(
+    session_id: &SessionKey,
+    manager: &ContextManager,
+    publish: bool,
+) -> (Value, UiContextState) {
+    let state = manager.state();
+    let mut status = appui_context_status_with_state(manager, &state);
+    if publish {
+        update_session_context_status(session_id, status.clone());
+        if let Some(published) = session_context_statuses().get(session_id) {
+            status = published;
         }
     }
-    (
-        if session_id.profile_id().is_some() {
-            session_context_statuses()
-                .get(session_id)
-                .unwrap_or_else(|| appui_context_status_value(&manager))
-        } else {
-            appui_context_status_value(&manager)
-        },
-        ui_context_state_for(session_id, &manager),
-    )
+    (status, ui_context_state_from_snapshot(session_id, state))
 }
 
 fn appui_context_status_snapshot_for_session(
@@ -4302,19 +4345,12 @@ fn appui_context_open_snapshot(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        publish_appui_context_status(session_id, &manager);
-        let status = if session_id.profile_id().is_some() {
-            session_context_statuses()
-                .get(session_id)
-                .unwrap_or_else(|| appui_context_status_value(&manager))
-        } else {
-            appui_context_status_value(&manager)
-        };
-        return (
-            status,
-            ui_context_state_for(session_id, &manager),
-            Vec::new(),
-        );
+        let scoped = session_id.profile_id().is_some();
+        let (status, state) = appui_context_reports(session_id, &manager, scoped);
+        if !scoped {
+            update_session_context_status(session_id, status.clone());
+        }
+        return (status, state, Vec::new());
     }
     let _persist_guard = persist_guard;
     let (mut manager, ledger_status) =
@@ -4334,7 +4370,7 @@ fn appui_context_open_snapshot(
         ),
         None => Vec::new(),
     };
-    publish_appui_context_status(session_id, &manager);
+    let (mut status, mut state) = appui_context_reports(session_id, &manager, true);
     // Rewriting the snapshot costs a full serialize + fsync of a ledger that
     // reaches tens of MB on a long session. A ledger that loaded clean, took
     // no compaction and learned nothing new is byte-identical to what is
@@ -4342,10 +4378,7 @@ fn appui_context_open_snapshot(
     let snapshot_is_worth_writing = ledger_status
         != crate::context_manager::ContextLedgerLoadStatus::Loaded
         || !lifecycle_notifications.is_empty()
-        || manager.source_history_adopted();
-    let mut status = session_context_statuses()
-        .get(session_id)
-        .unwrap_or_else(|| appui_context_status_value(&manager));
+        || manager.snapshot_repaired();
     if snapshot_is_worth_writing
         && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
@@ -4364,6 +4397,7 @@ fn appui_context_open_snapshot(
                 "open_snapshot",
                 &error,
             );
+            state = ui_context_state_for(session_id, &manager);
         }
     }
     if let Some(handoff) = episode_handoff {
@@ -4379,11 +4413,7 @@ fn appui_context_open_snapshot(
             true,
         );
     }
-    (
-        status,
-        ui_context_state_for(session_id, &manager),
-        lifecycle_notifications,
-    )
+    (status, state, lifecycle_notifications)
 }
 
 fn appui_context_history_for_agent(
@@ -8419,6 +8449,16 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
+            UiCommand::ApprovalScopesRevoke(params) => {
+                handle_approval_scopes_revoke(
+                    &ws,
+                    &contracts.scopes,
+                    connection_profile_id,
+                    id,
+                    params,
+                )
+                .await;
+            }
             UiCommand::UserQuestionRespond(params) => {
                 handle_user_question_respond(
                     &ws,
@@ -8726,6 +8766,10 @@ async fn ui_protocol_connection(
             UiCommand::SystemStatusGet(params) => {
                 handle_system_status_get(&ws, &state, id, params).await;
             }
+            UiCommand::ImStatusGet(params) => {
+                im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
+                    .await;
+            }
             UiCommand::ContentList(params) => {
                 handle_content_list(
                     &ws,
@@ -8855,6 +8899,19 @@ async fn ui_protocol_connection(
                     true,
                     id,
                     params,
+                )
+                .await;
+            }
+            command @ (UiCommand::MemoryRecords(_)
+            | UiCommand::MemoryRecordSources(_)
+            | UiCommand::MemoryRecordDelete(_)) => {
+                memory_records::handle(
+                    &ws,
+                    &state,
+                    &connection_headers,
+                    connection_identity.as_ref(),
+                    id,
+                    command,
                 )
                 .await;
             }
@@ -9582,6 +9639,16 @@ where
                     )
                     .await;
                 }
+                UiCommand::ApprovalScopesRevoke(params) => {
+                    handle_approval_scopes_revoke(
+                        &ws,
+                        &contracts.scopes,
+                        connection_profile_id_owned.as_deref(),
+                        id,
+                        params,
+                    )
+                    .await;
+                }
                 UiCommand::UserQuestionRespond(params) => {
                     handle_user_question_respond(
                         &ws,
@@ -9890,6 +9957,10 @@ where
                 UiCommand::SystemStatusGet(params) => {
                     handle_system_status_get(&ws, &state, id, params).await;
                 }
+                UiCommand::ImStatusGet(params) => {
+                    im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
+                        .await;
+                }
                 UiCommand::ContentList(params) => {
                     handle_content_list(&ws, &state, &connection_headers, None, false, id, params)
                         .await;
@@ -9981,6 +10052,11 @@ where
                 UiCommand::MemoryEdit(params) => {
                     handle_memory_edit(&ws, &state, &connection_headers, None, false, id, params)
                         .await;
+                }
+                command @ (UiCommand::MemoryRecords(_)
+                | UiCommand::MemoryRecordSources(_)
+                | UiCommand::MemoryRecordDelete(_)) => {
+                    let _ = send_rpc_error(&ws, Some(id), auth_unavailable_error(command.method()));
                 }
                 UiCommand::MemoryDelete(params) => {
                     handle_memory_delete(&ws, &state, &connection_headers, None, false, id, params)
@@ -12954,29 +13030,24 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
     //
     // Families with no registry entry have no key-env/route metadata and can't
     // be onboarded, so they're skipped.
-    let canonical: octos_llm::QosCatalog = serde_json::from_str(CANONICAL_MODEL_CATALOG)
+    #[derive(Deserialize)]
+    struct Catalog {
+        models: Vec<CatalogModel>,
+    }
+    #[derive(Deserialize)]
+    struct CatalogModel {
+        #[serde(flatten)]
+        entry: octos_llm::ModelCatalogEntry,
+        endpoints: Option<Value>,
+        supports_vision: Option<bool>,
+        supports_tools: Option<bool>,
+    }
+    let canonical: Catalog = serde_json::from_str(CANONICAL_MODEL_CATALOG)
         .map_err(|error| RpcError::internal_error(format!("canonical model catalog: {error}")))?;
 
-    // `endpoints` (alternative provisioning routes — e.g. AutoDL/WiseModel) is
-    // onboarding metadata that `ModelCatalogEntry` doesn't model, so read it
-    // straight from the canonical JSON keyed by `provider`. This keeps the TUI
-    // onboarding route-picker (Official + alternatives) that the retired
-    // providers.json used to supply, without polluting the routing catalog type.
-    let endpoints_by_provider: std::collections::HashMap<String, Value> =
-        serde_json::from_str::<Value>(CANONICAL_MODEL_CATALOG)
-            .ok()
-            .and_then(|catalog| catalog.get("models").and_then(Value::as_array).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|model| {
-                let provider = model.get("provider")?.as_str()?.to_owned();
-                let endpoints = model.get("endpoints")?.clone();
-                Some((provider, endpoints))
-            })
-            .collect();
-
     let mut families = serde_json::Map::new();
-    for entry in &canonical.models {
+    for model in canonical.models {
+        let entry = model.entry;
         let Some((family_id, model_id)) = entry.provider.split_once('/') else {
             continue;
         };
@@ -12986,9 +13057,16 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
         let Some(reg) = octos_llm::registry::lookup(family_id) else {
             continue;
         };
-        let family = families
-            .entry(reg.name.to_owned())
-            .or_insert_with(|| json!({ "env": reg.api_key_env.unwrap_or(""), "models": [] }));
+        let family = families.entry(reg.name.to_owned()).or_insert_with(|| {
+            let mut family = json!({
+                "env": reg.api_key_env.unwrap_or(""),
+                "models": []
+            });
+            if let Some(url) = reg.default_base_url {
+                family["default_base_url"] = json!(url);
+            }
+            family
+        });
         let Some(models) = family.get_mut("models").and_then(Value::as_array_mut) else {
             continue;
         };
@@ -13003,8 +13081,14 @@ fn raw_catalog_result(_state: &AppState, _profile_id: Option<&str>) -> Result<Va
                 "max_output": entry.max_output,
                 "context_window": entry.context_window,
             });
-            if let Some(endpoints) = endpoints_by_provider.get(&entry.provider) {
-                model_json["endpoints"] = endpoints.clone();
+            if let Some(endpoints) = model.endpoints {
+                model_json["endpoints"] = endpoints;
+            }
+            if let Some(vision) = model.supports_vision {
+                model_json["supports_vision"] = json!(vision);
+            }
+            if let Some(tools) = model.supports_tools {
+                model_json["supports_tools"] = json!(tools);
             }
             models.push(model_json);
         }
@@ -16310,6 +16394,8 @@ async fn raw_snapshot_restore(
 
 #[derive(Debug, Deserialize)]
 struct RawPeerPrepareParams {
+    #[serde(default)]
+    inputs: Option<Value>,
     /// The durable task contract for the peer session.
     brief: String,
     /// Optional cumulative token allowance for each staged peer. Omitted
@@ -16554,6 +16640,13 @@ async fn raw_peer_prepare(
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawPeerPrepareParams = parse_raw_params(request)?;
+    let inputs = octos_core::task_inputs::parse_declared_inputs(params.inputs.as_ref())
+        .map_err(RpcError::invalid_params)?;
+    if !inputs.is_empty() && (params.memory_namespace.is_some() || params.resume) {
+        return Err(RpcError::invalid_params(
+            "declared inputs require an ordinary staged peer",
+        ));
+    }
     let brief = params.brief.trim();
     if brief.is_empty() {
         return Err(RpcError::invalid_params("brief is required"));
@@ -16655,6 +16748,29 @@ async fn raw_peer_prepare(
         }
     };
 
+    let input_scope =
+        if inputs.is_empty() {
+            None
+        } else {
+            let owner = params.session_id.as_ref().ok_or_else(|| {
+                RpcError::invalid_params("declared inputs require an open owning session")
+            })?;
+            let owner_root = session_workspace_root_for_state(state, owner).ok_or_else(|| {
+                RpcError::invalid_params("open the owning session before staging inputs")
+            })?;
+            let owner_root = dunce::canonicalize(owner_root)
+                .map_err(|_| RpcError::invalid_params("owning workspace is unavailable"))?;
+            if dunce::canonicalize(&workspace_root).ok().as_ref() != Some(&owner_root) {
+                return Err(RpcError::invalid_params(
+                    "stage inputs in the owning session's workspace",
+                ));
+            }
+            let runtime =
+                session_runtime_with_effective_permissions(state, owner, Some(&profile_id)).await?;
+            Some(runtime.agent.session_scope().cloned().ok_or_else(|| {
+                RpcError::invalid_params("owning session has no active input scope")
+            })?)
+        };
     let seed = params
         .title
         .as_deref()
@@ -16811,8 +16927,10 @@ async fn raw_peer_prepare(
             .as_ref()
             .map(|session| session.to_string());
         let member_host_binding = host_binding.clone();
+        let member_inputs = inputs.clone();
+        let member_scope = input_scope.clone();
         let member = tokio::task::spawn_blocking(move || {
-            stage_peer_with_budget(
+            crate::peers::stage_peer_with_inputs(
                 &member_peers_root,
                 &member_workspace_root,
                 &member_seed,
@@ -16828,6 +16946,8 @@ async fn raw_peer_prepare(
                 None,
                 member_token_budget,
                 member_host_binding.as_ref(),
+                &member_inputs,
+                member_scope,
             )
         })
         .await
@@ -21615,11 +21735,14 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 params.profile_id.as_deref(),
                 connection_profile_id,
             )?;
-            orchestrator.list_agent_artifacts(AgentRequest {
-                agent_id: params.agent_id,
-                session_id: params.session_id,
-                profile_id,
-            })
+            orchestrator.list_agent_artifacts(
+                AgentRequest {
+                    agent_id: params.agent_id,
+                    session_id: params.session_id,
+                    profile_id,
+                },
+                None,
+            )
         }
         AutonomyCommand::TaskArtifactList(params) => {
             // Spec-conforming clients (UPCR-2026-019 / M13) pass `task_id`;
@@ -21630,11 +21753,14 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
                 params.profile_id.as_deref(),
                 connection_profile_id,
             )?;
-            orchestrator.list_agent_artifacts(AgentRequest {
-                agent_id,
-                session_id: params.session_id,
-                profile_id,
-            })
+            orchestrator.list_agent_artifacts(
+                AgentRequest {
+                    agent_id,
+                    session_id: params.session_id,
+                    profile_id,
+                },
+                params.task_id.as_deref(),
+            )
         }
         AutonomyCommand::AgentArtifactRead(params) => {
             let profile_id = resolve_autonomy_profile_id(
@@ -22202,6 +22328,9 @@ async fn handle_raw_appui_rpc_with_identity(
             ))
             .await
         }
+        APPUI_METHOD_SESSION_HISTORY_SEARCH => {
+            session_history_search::page(ws, state, request, connection_profile_id, features).await
+        }
         APPUI_METHOD_SESSION_HISTORY_LIST => {
             session_history::list(state, request, connection_profile_id).await
         }
@@ -22726,6 +22855,9 @@ fn route_rpc_command(
         | octos_core::ui_protocol::methods::MEMORY_ENTRIES
         | octos_core::ui_protocol::methods::MEMORY_EDIT
         | octos_core::ui_protocol::methods::MEMORY_DELETE
+        | octos_core::ui_protocol::methods::MEMORY_RECORDS
+        | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
+        | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
         | octos_core::ui_protocol::methods::CRON_CREATE
         | octos_core::ui_protocol::methods::CRON_DELETE
         | octos_core::ui_protocol::methods::CRON_LIST
@@ -22817,6 +22949,7 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_SERVER_SHUTDOWN
             | APPUI_METHOD_SESSION_STATUS_READ
             | APPUI_METHOD_SESSION_HISTORY_LIST
+            | APPUI_METHOD_SESSION_HISTORY_SEARCH
             | APPUI_METHOD_PROFILE_LLM_CATALOG
             | APPUI_METHOD_PROFILE_LLM_LIST
             | APPUI_METHOD_PROFILE_LLM_UPSERT
@@ -22909,6 +23042,7 @@ fn session_ingress_callable_method(method: &str) -> bool {
             | APPUI_METHOD_SERVER_SHUTDOWN
             | octos_core::ui_protocol::methods::SESSION_LIST
             | octos_core::ui_protocol::methods::SYSTEM_STATUS_GET
+            | octos_core::ui_protocol::methods::IM_STATUS_GET
             | octos_core::ui_protocol::methods::CONTENT_LIST
             | octos_core::ui_protocol::methods::CONTENT_DELETE
             | octos_core::ui_protocol::methods::CONTENT_BULK_DELETE
@@ -22922,6 +23056,9 @@ fn session_ingress_callable_method(method: &str) -> bool {
             | octos_core::ui_protocol::methods::MEMORY_ENTRIES
             | octos_core::ui_protocol::methods::MEMORY_EDIT
             | octos_core::ui_protocol::methods::MEMORY_DELETE
+            | octos_core::ui_protocol::methods::MEMORY_RECORDS
+            | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
+            | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
             | octos_core::ui_protocol::methods::CRON_LIST
             | octos_core::ui_protocol::methods::CRON_TOGGLE
             | octos_core::ui_protocol::methods::SESSION_FORK
@@ -22940,6 +23077,19 @@ fn filter_capabilities_for_session_ingress(capabilities: &mut UiProtocolCapabili
     capabilities
         .supported_methods
         .retain(|method| session_ingress_callable_method(method));
+    filter_peer_prepare_inputs_capability(capabilities);
+}
+
+fn filter_peer_prepare_inputs_capability(capabilities: &mut UiProtocolCapabilities) {
+    if !capabilities
+        .supported_methods
+        .iter()
+        .any(|m| m == APPUI_METHOD_PEER_PREPARE)
+    {
+        capabilities
+            .supported_features
+            .retain(|f| f != APPUI_FEATURE_PEER_PREPARE_INPUTS);
+    }
 }
 
 /// Host-managed external credentials share the exact allowlist used by the
@@ -22948,6 +23098,7 @@ fn filter_capabilities_for_host_managed_external(capabilities: &mut UiProtocolCa
     capabilities.supported_methods.retain(|method| {
         crate::api::host_managed::EXTERNAL_ALLOWED_METHODS.contains(&method.as_str())
     });
+    filter_peer_prepare_inputs_capability(capabilities);
     if !capabilities.supported_methods.iter().any(|method| {
         matches!(
             method.as_str(),
@@ -22985,6 +23136,7 @@ fn validate_session_ingress_command_scope(
         | UiCommand::LaunchResolve(_)
         | UiCommand::SessionList(_)
         | UiCommand::SystemStatusGet(_)
+        | UiCommand::ImStatusGet(_)
         | UiCommand::ContentList(_)
         | UiCommand::ContentDelete(_)
         | UiCommand::ContentBulkDelete(_)
@@ -22998,6 +23150,9 @@ fn validate_session_ingress_command_scope(
         | UiCommand::MemoryEntries(_)
         | UiCommand::MemoryEdit(_)
         | UiCommand::MemoryDelete(_)
+        | UiCommand::MemoryRecords(_)
+        | UiCommand::MemoryRecordSources(_)
+        | UiCommand::MemoryRecordDelete(_)
         | UiCommand::CronCreate(_)
         | UiCommand::CronDelete(_)
         | UiCommand::CronList(_)
@@ -23031,6 +23186,7 @@ fn validate_session_ingress_command_scope(
         UiCommand::ApprovalRespond(params) => params.session_id.clone(),
         UiCommand::UserQuestionRespond(params) => params.session_id.clone(),
         UiCommand::ApprovalScopesList(params) => params.session_id.clone(),
+        UiCommand::ApprovalScopesRevoke(params) => params.session_id.clone(),
         UiCommand::PermissionProfileList(params) => params.session_id.clone(),
         UiCommand::PermissionProfileSet(params) => params.session_id.clone(),
         UiCommand::DiffPreviewGet(params) => params.session_id.clone(),
@@ -26268,9 +26424,131 @@ fn insert_profile_runtime_if_current(
     true
 }
 
+/// T-0718: an EXTERNAL installer (`octos skills` runs in its own process)
+/// cannot raise the in-process skill-mutation event, so before handing out
+/// a cached runtime, compare its skill fingerprint against a fresh scan
+/// and rebuild when it drifted. The web install/remove path already
+/// rebuilds eagerly; both paths converge on the same runtime state. On a
+/// rebuild error the stale runtime keeps serving (logged) — a half-written
+/// skill tree must not take chat down.
+/// alan0x r4 (P2): the recursive fingerprint scan walks and stats every
+/// file under every plugin root — it runs on a blocking thread, and
+/// concurrent requests for the same profile coalesce onto one scan.
+fn skill_scan_inflight() -> &'static tokio::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<u64>>>,
+> {
+    static INFLIGHT: std::sync::OnceLock<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<u64>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(Default::default)
+}
+
+async fn skills_layer_fingerprint_async(profile_id: &str, dirs: Vec<std::path::PathBuf>) -> u64 {
+    let fallback = dirs.clone();
+    let mut rx = {
+        let mut map = skill_scan_inflight().lock().await;
+        match map.get(profile_id) {
+            Some(rx) => rx.clone(),
+            None => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                map.insert(profile_id.to_owned(), rx.clone());
+                let profile = profile_id.to_owned();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        crate::runtime::profile::skills_layer_fingerprint(&dirs)
+                    })
+                    .await
+                    .ok();
+                    let _ = tx.send(result);
+                    skill_scan_inflight().lock().await.remove(&profile);
+                });
+                rx
+            }
+        }
+    };
+    let result = rx
+        .wait_for(|result| result.is_some())
+        .await
+        .ok()
+        .and_then(|guard| *guard);
+    match result {
+        Some(fingerprint) => fingerprint,
+        // The scanner task vanished without a result (join failure); scan
+        // inline rather than stall the request.
+        None => crate::runtime::profile::skills_layer_fingerprint(&fallback),
+    }
+}
+
+async fn ensure_profile_runtime_skills_fresh(
+    state: &AppState,
+    profile_id: &str,
+    runtime: Arc<crate::runtime::ProfileRuntime>,
+) -> Arc<crate::runtime::ProfileRuntime> {
+    // Startup-pinned profiles (no dynamic store) keep restart semantics —
+    // the same answer the committed-runtime race gives them today.
+    if dynamic_profile_runtime_key(state, profile_id).is_none() {
+        return runtime;
+    }
+    let dirs = runtime
+        .plugin_dirs
+        .iter()
+        .cloned()
+        .chain([runtime.data_dir.join("skills")])
+        .collect::<Vec<_>>();
+    let fresh = skills_layer_fingerprint_async(profile_id, dirs).await;
+    if fresh == runtime.skills_fingerprint {
+        return runtime;
+    }
+    tracing::info!(
+        profile_id = %profile_id,
+        "skill inputs changed since the runtime was assembled; rebuilding"
+    );
+    // Boxed: rebuild re-enters the runtime lookup, and the compiler needs
+    // the indirection to break the type-level future cycle.
+    if let Err(error) = Box::pin(rebuild_profile_runtime_after_skill_mutation(
+        state, profile_id,
+    ))
+    .await
+    {
+        tracing::warn!(error = ?error, profile_id = %profile_id, "skill refresh rebuild failed");
+        return runtime;
+    }
+    let key = dynamic_profile_runtime_key(state, profile_id);
+    if let Some(key) = key
+        && let Some(replacement) = dynamic_profile_runtimes()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+        && !Arc::ptr_eq(&replacement, &runtime)
+    {
+        return replacement;
+    }
+    // Startup-pinned (or a lost race): re-read the pinned slot; fall back to
+    // what we had when nothing was replaced.
+    state
+        .profiles
+        .get(profile_id)
+        .cloned()
+        .filter(|pinned| !Arc::ptr_eq(pinned, &runtime))
+        .unwrap_or(runtime)
+}
+
 pub(crate) async fn ensure_session_profile_runtime(
     state: &AppState,
     active_profile_id: Option<&str>,
+) -> Result<Option<Arc<crate::runtime::ProfileRuntime>>, RpcError> {
+    ensure_session_profile_runtime_inner(state, active_profile_id, true).await
+}
+
+/// `refresh_skills=false` for the skill-mutation rebuild itself — running
+/// the freshness check there would recurse.
+async fn ensure_session_profile_runtime_inner(
+    state: &AppState,
+    active_profile_id: Option<&str>,
+    refresh_skills: bool,
 ) -> Result<Option<Arc<crate::runtime::ProfileRuntime>>, RpcError> {
     let profile_id = active_profile_id.unwrap_or(MAIN_PROFILE_ID);
     if let Some(host_profile) = crate::runtime::host_scope::profile() {
@@ -26296,16 +26574,31 @@ pub(crate) async fn ensure_session_profile_runtime(
     let bootstrap_lock = profile_bootstrap_lock(&key);
     let _bootstrap_guard = bootstrap_lock.lock().await;
 
-    if let Some(runtime) = dynamic_profile_runtimes()
+    let cached = dynamic_profile_runtimes()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&key)
-        .cloned()
-    {
-        return Ok(Some(runtime));
+        .cloned();
+    if let Some(runtime) = cached {
+        if !refresh_skills {
+            return Ok(Some(runtime));
+        }
+        // The refresh path re-enters this function inside the mutation
+        // rebuild; the bootstrap lock is not reentrant, and the cached
+        // runtime is already in hand, so drop the guard first.
+        drop(_bootstrap_guard);
+        return Ok(Some(
+            ensure_profile_runtime_skills_fresh(state, profile_id, runtime).await,
+        ));
     }
     if let Some(runtime) = state.profiles.get(profile_id) {
-        return Ok(Some(runtime.clone()));
+        if !refresh_skills {
+            return Ok(Some(runtime.clone()));
+        }
+        drop(_bootstrap_guard);
+        return Ok(Some(
+            ensure_profile_runtime_skills_fresh(state, profile_id, runtime.clone()).await,
+        ));
     }
 
     // #2164: a profile/llm select/upsert/delete that commits while this
@@ -26440,7 +26733,7 @@ fn replace_profile_runtime_if_current(
 }
 
 async fn rebuild_profile_runtime_after_skill_mutation(
-    state: &Arc<AppState>,
+    state: &AppState,
     profile_id: &str,
 ) -> Result<(), RpcError> {
     // #2186: capture the key and generation BEFORE fetching the runtime. The
@@ -26453,7 +26746,9 @@ async fn rebuild_profile_runtime_after_skill_mutation(
     // against profile/llm commits, which is the race this guards.
     let key = dynamic_profile_runtime_key(state, profile_id);
     let generation = key.as_deref().map(current_profile_runtime_generation);
-    let Some(current) = ensure_session_profile_runtime(state, Some(profile_id)).await? else {
+    let Some(current) =
+        ensure_session_profile_runtime_inner(state, Some(profile_id), false).await?
+    else {
         return Ok(());
     };
     let key = key.ok_or_else(|| {
@@ -26562,12 +26857,7 @@ pub(crate) fn session_workspace_root_for_state(
 
 /// Append the per-session workspace-root hint to the system prompt.
 ///
-/// M11-F: the base prompt comes from the SessionRuntime's agent only
-/// (legacy `state.agent` was deleted), so this helper takes the
-/// resolved `String` rather than an `Agent` reference. The text
-/// appended is identical to the pre-M11-E `session_system_prompt`
-/// wording — the SPA's reducer matches on it heuristically and must
-/// not change.
+/// Preserve the workspace marker and path wording that the SPA recognizes.
 fn append_workspace_root_hint(mut prompt: String, workspace_root: Option<&Path>) -> String {
     // Prompt-cache stability opt-out: the per-session workspace path embeds
     // the session id, so this hint is the ONLY volatile byte in an otherwise
@@ -26584,7 +26874,9 @@ fn append_workspace_root_hint(mut prompt: String, workspace_root: Option<&Path>)
         prompt.push_str("\n\nAppUi session workspace root: ");
         prompt.push_str(&workspace_root.to_string_lossy());
         prompt.push_str(
-            "\nThe server approved this cwd for the current session. Resolve relative shell and file-tool paths against this workspace.",
+            "\nThe server approved this cwd for the current session. Resolve relative shell and file-tool paths against this workspace. \
+             Create requested attachments here in the requested format. If a dependency, download, or delivery fails, \
+             explain what failed and ask before substituting another format, a script, or base64 text.",
         );
     }
     prompt
@@ -29975,6 +30267,54 @@ async fn handle_approval_scopes_list(
     }
 }
 
+/// `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0): remove one remembered
+/// scope entry for the caller's session. Same ownership validation as the
+/// list; a malformed `(scope, scope_match)` pair is invalid params, an
+/// absent entry is an honest `revoked: false` receipt, and a revoked
+/// `tool`/`session` entry makes the next matching request ask again.
+async fn handle_approval_scopes_revoke(
+    ws: &WsConnection,
+    scopes: &ScopePolicy,
+    connection_profile_id: Option<&str>,
+    id: String,
+    params: octos_core::ui_protocol::ApprovalScopesRevokeParams,
+) {
+    if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
+        send_scope_error(ws, id, error);
+        return;
+    }
+    let kind = ApprovalScopeKind::from_scope_str(&params.scope);
+    let Some(match_key) = MatchKey::from_wire_parts(kind, &params.scope_match) else {
+        let _ = send_rpc_error(
+            ws,
+            Some(id),
+            RpcError::invalid_params(format!(
+                "approval/scopes/revoke: no entry can match scope {:?} with match {:?}",
+                params.scope, params.scope_match
+            ))
+            .with_data(json!({ "kind": "invalid_params" })),
+        );
+        return;
+    };
+    let result = octos_core::ui_protocol::ApprovalScopesRevokeResult {
+        revoked: scopes.revoke(&params.session_id, kind, &match_key),
+    };
+    match serde_json::to_value(result) {
+        Ok(result) => {
+            let _ = send_rpc_result(ws, id, result);
+        }
+        Err(error) => {
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::internal_error(format!(
+                    "failed to serialize approval/scopes/revoke result: {error}"
+                )),
+            );
+        }
+    }
+}
+
 async fn handle_diff_preview_get(
     ws: &WsConnection,
     diff_previews: &PendingDiffPreviewStore,
@@ -30019,8 +30359,19 @@ async fn handle_task_output_read(
         send_scope_error(ws, id, error);
         return;
     }
-
-    match ui_protocol_task_output::read_task_output(state, params).await {
+    let Some(sessions) =
+        resolve_session_transcript_manager(state, connection_profile_id, None, &params.session_id)
+            .await
+    else {
+        let _ = send_rpc_error(
+            ws,
+            Some(id),
+            runtime_unavailable_error("Session storage unavailable"),
+        );
+        return;
+    };
+    let data_dir = sessions.lock().await.data_dir();
+    match ui_protocol_task_output::read_task_output_from_data_dir(&data_dir, params) {
         Ok(result) => match serde_json::to_value(result) {
             Ok(result) => {
                 let _ = send_rpc_result(ws, id, result);
@@ -30595,20 +30946,16 @@ async fn handle_task_restart_from_node(
 /// `None` for every other row and for a result whose call the transcript no
 /// longer holds. One pass over the whole transcript, so a hydrate `after`
 /// cursor that skips the call row still names its result.
-fn hydrated_tool_names(messages: &[Message]) -> Vec<Option<String>> {
+fn hydrated_tool_names(messages: &[Message]) -> impl Iterator<Item = Option<&str>> {
     let mut names: HashMap<&str, &str> = HashMap::new();
-    messages
-        .iter()
-        .map(|msg| {
-            for call in msg.tool_calls.iter().flatten() {
-                names.insert(call.id.as_str(), call.name.as_str());
-            }
-            msg.tool_call_id
-                .as_deref()
-                .and_then(|id| names.get(id))
-                .map(|name| (*name).to_owned())
-        })
-        .collect()
+    messages.iter().map(move |msg| {
+        for call in msg.tool_calls.iter().flatten() {
+            names.insert(call.id.as_str(), call.name.as_str());
+        }
+        msg.tool_call_id
+            .as_deref()
+            .and_then(|id| names.get(id).copied())
+    })
 }
 
 /// A transcript row's tool calls as hydrate carries them (UPCR-2026-039):
@@ -30991,8 +31338,12 @@ async fn handle_session_rollback(
                 reasoning_content: None,
                 media: msg.media.clone(),
                 tool_call_id: msg.tool_call_id.clone(),
-                tool_name,
+                tool_name: tool_name.map(str::to_owned),
                 tool_calls: hydrated_tool_calls(msg),
+                // UPCR-2026-086: rollback's thread rows share the hydrate
+                // shape; the rollback path scans no retained references, so
+                // the outcome stays unknown rather than guessed.
+                is_error: None,
             })
             .collect::<Vec<_>>();
         let (threads, orphans) = build_thread_graph_entries(session);
@@ -31023,6 +31374,7 @@ async fn handle_session_rollback(
         .collect::<Vec<_>>();
 
     let thread = SessionHydrateResult {
+        message_chunk: None,
         file_mutations: None,
         session_id: params.session_id.clone(),
         cursor: head_cursor,
@@ -31181,7 +31533,17 @@ async fn handle_session_fork(
         return;
     };
 
-    let (new_key, copied) = {
+    let resolved_profile_id = params
+        .session_id
+        .profile_id()
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            connection_profile_id
+                .or(routed_profile_id)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| session_open_profiles().lookup(&params.session_id));
+    let (new_key, copied, inherit, fork_profile) = {
         let mut sessions_guard = sessions.lock().await;
         // Reserve the child key across the whole check-then-write: the
         // durable `session_known` check below cannot see a concurrent
@@ -31235,6 +31597,117 @@ async fn handle_session_fork(
             .copy_messages
             .map(|n| n as usize)
             .unwrap_or(usize::MAX);
+        // T-0751 (P1, N13/T-0746): the child inherits the parent's EXPLICIT
+        // permission selection — without a record the fresh key falls
+        // through to the Code defaults (workspace_write/allow), silently
+        // widening a read_only/deny parent. The child's record is persisted
+        // BEFORE fork publishes the transcript (a process interruption can
+        // never leave a durable child without its record), and the data dir
+        // comes from the held guard or the resolved runtime — never a
+        // contended fallback to the process cwd. A poisoned parent record
+        // refuses the fork; an orphan record after a failed fork is inert
+        // (it keys a session that does not exist).
+        let expected_child = params.session_id.fork_child(&params.new_chat_id);
+        let fork_profile = expected_child
+            .profile_id()
+            .map(ToOwned::to_owned)
+            .or_else(|| resolved_profile_id.clone());
+        // alan0x r3: after a restart the in-memory store is cold — a parent
+        // whose explicit selection lives only on disk must still be
+        // inherited. Load the durable record on a warm-cache miss; a poisoned
+        // record fails closed either way.
+        let inherit_data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+            .map(|runtime| runtime.data_dir.clone())
+            .unwrap_or_else(|| sessions_guard.data_dir());
+        let parent_state = session_permission_profiles()
+            .get_state_explicit(&params.session_id, fork_profile.as_deref())
+            .map(Some)
+            .unwrap_or_else(|| {
+                crate::runtime::session_permissions::load_session_permission(
+                    &inherit_data_dir,
+                    fork_profile.as_deref(),
+                    &params.session_id,
+                )
+                .transpose()
+            });
+        let inherit = match parent_state {
+            Some(parent_state) => {
+                let stored = match parent_state {
+                    Ok(stored) => stored,
+                    Err(error) => {
+                        drop(sessions_guard);
+                        let _ = send_rpc_error(
+                            ws,
+                            Some(id),
+                            RpcError::internal_error(format!(
+                                "{method}: failed to read the parent's permission profile: {}",
+                                error.detail
+                            ))
+                            .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                        );
+                        return;
+                    }
+                };
+                let data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+                    .map(|runtime| runtime.data_dir.clone())
+                    .unwrap_or_else(|| sessions_guard.data_dir());
+                let key = expected_child.clone();
+                let profile = fork_profile.clone();
+                let persisted = tokio::task::spawn_blocking(move || {
+                    crate::runtime::session_permissions::persist_session_permission(
+                        &data_dir,
+                        profile.as_deref(),
+                        &key,
+                        stored,
+                    )
+                })
+                .await;
+                if !matches!(persisted, Ok(Ok(()))) {
+                    drop(sessions_guard);
+                    let _ = send_rpc_error(
+                        ws,
+                        Some(id),
+                        RpcError::internal_error(format!(
+                            "{method}: failed to inherit the parent's permission profile"
+                        ))
+                        .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                    );
+                    return;
+                }
+                Some(stored)
+            }
+            None => None,
+        };
+        // alan0x r5 (P1): with no parent selection to inherit, clear any
+        // ORPHAN record a crashed earlier fork left for this child key
+        // BEFORE the transcript is published — a crash between publish and
+        // a post-hoc clear would leave a live child stuck on a stale
+        // profile, and a clear failure is refused rather than logged.
+        if inherit.is_none() {
+            let orphan_key = candidate_key.clone();
+            let orphan_profile = fork_profile.clone();
+            let data_dir = inherit_data_dir.clone();
+            let cleared = tokio::task::spawn_blocking(move || {
+                crate::runtime::session_permissions::clear_session_permission(
+                    &data_dir,
+                    orphan_profile.as_deref(),
+                    &orphan_key,
+                )
+            })
+            .await;
+            if !matches!(cleared, Ok(Ok(()))) {
+                drop(sessions_guard);
+                let _ = send_rpc_error(
+                    ws,
+                    Some(id),
+                    RpcError::internal_error(format!(
+                        "{method}: failed to clear a stale permission record for the child"
+                    ))
+                    .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                );
+                return;
+            }
+        }
         let copied_upper = {
             let parent = sessions_guard.get_or_create(&params.session_id).await;
             parent.messages.len().min(copy)
@@ -31243,7 +31716,7 @@ async fn handle_session_fork(
             .fork(&params.session_id, &params.new_chat_id, copy)
             .await
         {
-            Ok(new_key) => (new_key, copied_upper as u32),
+            Ok(new_key) => (new_key, copied_upper as u32, inherit, fork_profile),
             Err(error) => {
                 drop(sessions_guard);
                 let _ = send_rpc_error(
@@ -31262,22 +31735,21 @@ async fn handle_session_fork(
     // as `session/open`'s record (a canonical child carries its own
     // profile; an unmaterialized runtime leaves parent and lookups on the
     // shared process-wide manager).
-    let resolved_profile_id = params
-        .session_id
-        .profile_id()
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            connection_profile_id
-                .or(routed_profile_id)
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| session_open_profiles().lookup(&params.session_id));
     if new_key.profile_id().is_none() {
         if let Some(profile_id) = resolved_profile_id.as_deref() {
             if resolve_session_profile_runtime(state, Some(profile_id)).is_some() {
                 session_open_profiles().record(new_key.clone(), profile_id);
             }
         }
+    }
+
+    if let Some(stored) = inherit {
+        session_permission_profiles().set(
+            new_key.clone(),
+            fork_profile.as_deref(),
+            stored.selection,
+            stored.approval_policy,
+        );
     }
 
     let result = octos_core::ui_protocol::SessionForkResult {
@@ -33632,94 +34104,6 @@ const MEMORY_INGEST_EMBED_BATCH: usize = 16;
 const MEMORY_INGEST_KNOWLEDGE_REFUSAL: &str =
     "knowledge pages are written through save_memory / the memory bank, not ingest";
 
-/// Resolve an explicit session through the same scope rules as session/open
-/// and file reads. Omitting it preserves the auth-bound `/api/my/*` contract.
-fn resolve_memory_profile_id(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: &AuthIdentity,
-    session_id: Option<&str>,
-    method: &str,
-) -> Result<String, RpcError> {
-    let Some(profile_store) = state.profile_store.as_ref() else {
-        return Err(RpcError::runtime_not_ready(format!(
-            "{method}: profile store not configured on this server"
-        )));
-    };
-    let status_error = |status| {
-        rest_status_to_rpc_error(
-            method,
-            status,
-            None,
-            &RestResourceContext::resource("profile", ""),
-        )
-    };
-    let Some(session_id) = session_id else {
-        return super::auth_handlers::resolve_my_profile_id(
-            identity,
-            profile_store,
-            state,
-            headers,
-        )
-        .map_err(status_error);
-    };
-    if session_id.trim().is_empty() {
-        return Err(RpcError::invalid_params("session_id cannot be empty"));
-    }
-    let key = SessionKey(session_id.to_owned());
-    let routed = super::handlers::routed_profile_id_from_headers(state, headers);
-    // User identity wins; a routed admin remains confined to its tenant.
-    let profile_id = validate_session_scope(
-        &key,
-        None,
-        authenticated_profile_id(identity).or(routed.as_deref()),
-    )?
-    .ok_or_else(|| RpcError::not_found("session", session_id))?;
-    // Unknown raw ids must not fall back to the requester's default memory.
-    if session_bound_profile_id(&key).is_none() {
-        return Err(RpcError::not_found("session", session_id));
-    }
-    let profile = profile_store
-        .get(&profile_id)
-        .map_err(|_| RpcError::internal_error("could not read profile"))?
-        .ok_or_else(|| RpcError::not_found("profile", &profile_id))?;
-    // App peers have a separate namespace and token contract. This feature
-    // supports profile memory only; never substitute the profile's store.
-    if crate::peers::app_binding::resolve_session_app_binding(
-        &profile_store.resolve_data_dir(&profile).join("peers"),
-        &key,
-    )
-    .is_bound_or_refused()
-    {
-        return Err(RpcError::invalid_params(
-            "session memory belongs to an app namespace",
-        ));
-    }
-    Ok(profile_id)
-}
-
-async fn resolve_memory_profile_runtime(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: &AuthIdentity,
-    session_id: Option<&str>,
-    method: &str,
-) -> Result<(String, Arc<crate::runtime::ProfileRuntime>), RpcError> {
-    let profile_id = resolve_memory_profile_id(state, headers, identity, session_id, method)?;
-    // Boxed on purpose: the runtime lookup embeds the whole cold-bootstrap
-    // future (`ProfileRuntime::bootstrap_with_host_plugins`), and the three
-    // Recall handlers are inlined into the WS and stdio dispatch state
-    // machines. Keeping that future on the heap keeps the dispatch futures
-    // — which tests await on a 2 MiB thread stack — from growing by three
-    // bootstraps.
-    match Box::pin(ensure_session_profile_runtime(state, Some(&profile_id))).await? {
-        Some(runtime) => Ok((profile_id, runtime)),
-        None => Err(runtime_unavailable_error(
-            profile_runtime_unavailable_message(state, &profile_id),
-        )),
-    }
-}
-
 /// Parse a `since` / `until` bound: RFC 3339 (any offset, normalised to
 /// UTC) or a bare `YYYY-MM-DD`. A bare date is the START of that UTC day
 /// for `since` and its END (23:59:59.999999) for `until`, so
@@ -34387,8 +34771,7 @@ async fn handle_cron_list(
         .await;
     match result {
         Ok(result) => {
-            // The application result is forwarded field-for-field per
-            // `CronListResult`; the RPC envelope carries success.
+            // The RPC envelope carries success; the result follows CronListResult.
             let jobs = result.jobs;
             let count = result.count;
             let gateway_running = result.gateway_running;
@@ -34404,6 +34787,7 @@ async fn handle_cron_list(
                     "jobs": jobs,
                     "count": count,
                     "gateway_running": gateway_running,
+                    "folder_trigger_supported": result.folder_trigger_supported,
                     "truncated": truncated,
                 }),
             );
@@ -34585,11 +34969,14 @@ fn task_artifact_list_result(
         params.agent_id.as_deref(),
     )?;
     if let Some(agent_id) = agent_id {
-        let result = orchestrator.list_agent_artifacts(AgentRequest {
-            agent_id: agent_id.clone(),
-            session_id: Some(params.session_id.clone()),
-            profile_id,
-        })?;
+        let result = orchestrator.list_agent_artifacts(
+            AgentRequest {
+                agent_id: agent_id.clone(),
+                session_id: Some(params.session_id.clone()),
+                profile_id,
+            },
+            Some(&params.task_id.to_string()),
+        )?;
         let artifacts = result
             .get("artifacts")
             .and_then(Value::as_array)
@@ -35832,7 +36219,7 @@ async fn run_m9_fixture_turn(
         }
         M9ProtocolFixture::TaskOutput => {
             match seed_m9_task_output_fixture(
-                state.as_ref(),
+                &state,
                 &session_id,
                 runtime_profile_id,
                 ws.clone(),
@@ -38303,7 +38690,7 @@ print(f"{agent_id}: {finding}")
 
 #[cfg(any(test, feature = "transport-test-fixtures"))]
 async fn seed_m9_task_output_fixture(
-    state: &AppState,
+    state: &Arc<AppState>,
     session_id: &SessionKey,
     resolved_profile_id: Option<&str>,
     ws: WsConnection,
@@ -38313,7 +38700,14 @@ async fn seed_m9_task_output_fixture(
     // fixture's own events on a non-`_main` connection.
     runtime_profile_id: Option<&str>,
 ) -> Result<TaskId, String> {
-    let Some(sessions) = &state.sessions else {
+    let Some(sessions) = resolve_session_transcript_manager(
+        state,
+        runtime_profile_id,
+        resolved_profile_id,
+        session_id,
+    )
+    .await
+    else {
         return Err("Sessions not available".to_owned());
     };
     let (data_dir, session_path) = {
@@ -41243,7 +41637,8 @@ async fn run_standalone_turn(
         super::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
     // A chat's turn keeps only the chat tools, whatever was registered above.
-    if session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id) {
+    let chat_turn = session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id);
+    if chat_turn {
         chat_workspace::confine_chat_tools(&mut tool_registry);
     }
     let tool_registry = Arc::new(tool_registry);
@@ -41319,8 +41714,41 @@ async fn run_standalone_turn(
         system_prompt_base.clone(),
         workspace_root.as_deref().filter(|_| app_context_allowed),
     );
+    if chat_turn {
+        let can_deliver_docx = can_deliver_chat_docx(
+            session_runtime.permissions.file_access.allows_write(),
+            |name| tool_registry.is_tool_model_reachable(name),
+        );
+        append_chat_delivery_guidance(&mut stable_system_prompt, can_deliver_docx);
+    }
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
+    if session_runtime.chat_root.is_some() {
+        stable_system_prompt.push_str(
+            "\n\nFor a download, honor the requested file format. Use send_file on the finished \
+             artifact and confirm delivery only after it succeeds. If a table request is ambiguous, \
+             provide a file or ask whether the user wants a workbook. A script or inline table \
+             does not fulfill a workbook request. This Chat has no verified PDF renderer. For PDF, \
+             explain the limitation and ask before creating anything in a different format.",
+        );
+        if !session_runtime.permissions.file_access.allows_write() {
+            stable_system_prompt.push_str(
+                " This Chat is read-only. If the request needs a new file, immediately explain \
+                 that generation is unavailable. Keep the current permissions and ask whether \
+                 the user wants an inline result. Do not search for another writer.",
+            );
+        } else if tool_registry.get_tool("create_office_file").is_some() {
+            stable_system_prompt.push_str(
+                " Use create_office_file for native Excel (.xlsx), Word (.docx), and PowerPoint \
+                 (.pptx). Use numeric cells and formula objects for calculated values.",
+            );
+        } else {
+            stable_system_prompt.push_str(
+                " Native Office generation is unavailable in this Chat. Explain this up front \
+                 and ask before offering an alternative. Do not probe for another generator.",
+            );
+        }
+    }
 
     // Only the dedicated steer continuation consumes its sidecar receipt.
     // Keep this bookkeeping out of the stable system prompt/cache prefix.
@@ -41500,6 +41928,7 @@ async fn run_standalone_turn(
         tool_registry.clone(),
         memory_store.clone(),
     )
+    .with_interactive_failure_budget(!internal_master_continuation)
     .with_config(agent_config.clone())
     .with_system_prompt(stable_system_prompt)
     .with_prompt_cache_epoch_id(prompt_cache_epoch_id)
@@ -42451,9 +42880,15 @@ async fn run_standalone_turn(
 
         // Reuse the canonical persistence path for actual truncated output,
         // without turning an incomplete model response into a successful turn.
+        let rate_limit_exhausted = result
+            .as_ref()
+            .err()
+            .is_some_and(octos_llm::LlmError::rate_limit_retries_exhausted);
         let terminal_error_code = if result.as_ref().err().is_some_and(|error|
             error.downcast_ref::<octos_agent::IncompleteResponseError>().is_some()) {
             "output_truncated"
+        } else if rate_limit_exhausted {
+            "rate_limited"
         } else {
             "turn_failed"
         };
@@ -43218,6 +43653,7 @@ async fn run_standalone_turn(
                     });
                 let error = json!({
                     "type": "error",
+                    "code": if rate_limit_exhausted { terminal_error_code } else { "runtime_error" },
                     "message": wire_message,
                     "tokens_in": err_tokens_in,
                     "tokens_out": err_tokens_out,
@@ -46396,10 +46832,9 @@ fn frame_text_within_cap(text: String) -> Option<String> {
 /// NO session/owner scoping (that whole class of complexity is intentionally
 /// avoided — it is the entire point of this approach).
 ///
-/// Because EVERY outbound frame flows through [`frame_for`], this covers
-/// every oversized frame type: `assistant_persisted` / `message_delta`
-/// notifications, `tool_end` errors, the retired persisted-message /
-/// `ToolCompleted` notifications, and `session/hydrate` RPC results.
+/// This is the generic preview used by [`frame_for`], including message and
+/// tool notifications. Session hydration uses [`hydrate_frame`] to preserve
+/// complete transcript rows and authoritative snapshot fields.
 ///
 /// Algorithm (serialized frame `> MAX_TEXT_FRAME_BYTES`):
 ///   1. Parse the frame JSON. Parse failure -> return the original unchanged;

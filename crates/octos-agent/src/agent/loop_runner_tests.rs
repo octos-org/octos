@@ -122,6 +122,41 @@ impl LlmProvider for MixedTerminalScript {
     }
 }
 
+#[tokio::test]
+async fn exhausted_provider_rate_limit_ends_the_turn_without_resubmitting() {
+    let script = Arc::new(MixedTerminalScript(StdMutex::new(VecDeque::from([
+        Err(LlmError::rate_limited(Some(0)).into()),
+        Err(LlmError::rate_limited(Some(0)).into()),
+        Ok(end_turn("unexpected extra request", 1, 1)),
+    ]))));
+    let provider =
+        octos_llm::RetryProvider::new(script.clone()).with_config(octos_llm::RetryConfig {
+            max_retries: 1,
+            max_delay: std::time::Duration::ZERO,
+            ..Default::default()
+        });
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
+    let agent = Agent::new(
+        AgentId::new("rate-limit"),
+        Arc::new(provider),
+        ToolRegistry::new(),
+        memory,
+    );
+    let result = agent
+        .process_message("summarize the meeting", &[], vec![])
+        .await;
+    assert_eq!(
+        script.0.lock().unwrap().len(),
+        1,
+        "the next user turn owns the next request"
+    );
+    assert!(matches!(
+        HarnessError::classify_report(&result.unwrap_err(), None),
+        HarnessError::RateLimited { .. }
+    ));
+}
+
 fn mixed_terminal_response(content: &str, input: u32, output: u32) -> ChatResponse {
     let mut response = end_turn(content, input, output);
     response.reasoning_content = Some("Still inspecting the image.".into());
@@ -1149,6 +1184,67 @@ async fn fixed_dispatcher_keeps_terminal_native_failure_across_entry_points() {
     );
 }
 
+#[tokio::test]
+async fn tool_failure_budget_on_chat_delivery_and_code_iterations() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = ToolRegistry::with_builtins(dir.path());
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    tools.register(crate::tools::SendFileTool::new(tx).with_base_dir(dir.path()));
+    let mut script = Vec::new();
+    let mut call = |name: &str, args| {
+        let id = format!("call-{}", script.len());
+        script.push(tool_use(vec![tool_call(&id, name, args)], 1, 1));
+    };
+    let note = json!({"path":"notes.txt","content":"partial work"});
+    call("write_file", note);
+    for path in ["first.xlsx", "next.xlsx", "last.xlsx"] {
+        call("read_file", json!({"path":"notes.txt"}));
+        call("send_file", json!({"file_path":path}));
+    }
+    for attempt in 1..=5 {
+        call("exec_command", json!({"cmd":"exit 1","timeout_secs":300}));
+        call(
+            "write_file",
+            json!({"path":"notes.txt","content":format!("edit {attempt}")}),
+        );
+    }
+    script.push(end_turn("Finished iterations", 1, 1));
+    let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
+    let agent = Agent::new(
+        AgentId::new("turns"),
+        Arc::new(ScriptedProvider::new(script)),
+        tools,
+        memory,
+    )
+    .with_interactive_failure_budget(true);
+    let error = agent
+        .process_message("deliver the workbook", &[], vec![])
+        .await
+        .unwrap_err();
+    let progress = error
+        .downcast_ref::<super::super::FailedConversationProgress>()
+        .unwrap();
+    assert!(error.to_string().contains("last.xlsx"));
+    let messages = &progress.partial.messages;
+    let tool_rows = messages.iter().filter(|m| m.role == MessageRole::Tool);
+    assert_eq!(tool_rows.count(), 7);
+    let file = dir.path().join("notes.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "partial work");
+
+    let response = agent
+        .process_message("fix the failing test", &[], vec![])
+        .await
+        .unwrap();
+    let failed_commands = response
+        .messages
+        .iter()
+        .filter(|m| m.content.contains("Exit code: 1"));
+    assert_eq!(failed_commands.count(), 5);
+    assert_eq!(response.content, "Finished iterations");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "edit 5");
+}
+
 fn continuation_fixture(root: &std::path::Path, owner: &str) {
     std::fs::create_dir_all(root.join(".octos")).unwrap();
     std::fs::write(
@@ -1299,4 +1395,52 @@ async fn continuation_tool_identity_matches_conversation_and_native_observers() 
             )]
         );
     }
+}
+
+#[tokio::test]
+async fn should_extend_real_mutations_only_to_absolute_cap_then_synthesize() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("progress.txt");
+    std::fs::write(&path, "seed").unwrap();
+    let requests = RecordedRequests::default();
+    let responses = (0..3)
+        .map(|revision| {
+            tool_use(
+                vec![tool_call(
+                    &format!("edit-{revision}"),
+                    "write_file",
+                    serde_json::json!({"path": path, "content": format!("revision {revision}")}),
+                )],
+                0,
+                0,
+            )
+        })
+        .chain(std::iter::once(end_turn("final synthesis", 0, 0)))
+        .collect();
+    let provider = Arc::new(RequestRecordingProvider::new(responses, requests.clone()));
+    let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
+    let agent = Agent::new(
+        AgentId::new("progress-budget"),
+        provider,
+        ToolRegistry::with_builtins(dir.path()),
+        memory,
+    )
+    .with_config(AgentConfig {
+        max_iterations: 1,
+        save_episodes: false,
+        ..Default::default()
+    });
+    let result = agent
+        .process_message("make progress", &[], vec![])
+        .await
+        .unwrap();
+    assert_eq!(result.content, "final synthesis");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "revision 2");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[..3].iter().all(|(_, tools)| !tools.is_empty()));
+    assert!(
+        requests[3].1.is_empty(),
+        "absolute cap must synthesize tools-disabled"
+    );
 }

@@ -1405,13 +1405,6 @@ pub struct PaginationParams {
     pub topic: Option<String>,
 }
 
-#[allow(dead_code)]
-#[derive(Deserialize)]
-pub struct TopicQueryParams {
-    #[serde(default)]
-    pub topic: Option<String>,
-}
-
 // `SessionEventStreamQueryParams` and the `/api/sessions/{id}/events/stream`
 // route it served were deleted in M9-α-5/α-6 (ADR PR #830 / audit issue
 // #845). Every session-event subscriber now consumes the
@@ -1664,30 +1657,6 @@ pub struct MessageInfo {
     pub source: Option<String>,
 }
 
-// Helper for `ui_protocol_transport::handle_session_status_get` (M12 Phase D-5).
-// The REST route `GET /api/sessions/{id}/status` was retired; this
-// function survives as the implementation backing the WS
-// `session/status.get` RPC method.
-/// Backing impl for the WS `session/status.get` RPC method.
-#[allow(dead_code)]
-pub async fn session_status(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    identity: Option<Extension<AuthIdentity>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Query(params): axum::extract::Query<TopicQueryParams>,
-) -> Response {
-    let result = SessionQueryService::new(state)
-        .status(
-            &headers,
-            identity.as_ref().map(|ext| &ext.0),
-            &id,
-            params.topic,
-        )
-        .await;
-    session_query_json_response(result)
-}
-
 async fn session_status_response(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -1716,30 +1685,6 @@ async fn session_status_response(
         "active": false,
     }))
     .into_response()
-}
-
-// Helper for `ui_protocol_transport::handle_session_tasks_list` (M12 Phase D-5).
-// The REST route `GET /api/sessions/{id}/tasks` was retired; this
-// function survives as the implementation backing the WS
-// `session/tasks.list` RPC method.
-/// Backing impl for the WS `session/tasks.list` RPC method.
-#[allow(dead_code)]
-pub async fn session_tasks(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    identity: Option<Extension<AuthIdentity>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Query(params): axum::extract::Query<TopicQueryParams>,
-) -> Response {
-    let result = SessionQueryService::new(state)
-        .tasks(
-            &headers,
-            identity.as_ref().map(|ext| &ext.0),
-            &id,
-            params.topic,
-        )
-        .await;
-    session_query_json_response(result)
 }
 
 async fn session_tasks_response(
@@ -3053,7 +2998,7 @@ pub async fn delete_session(
                 "failed to remove deleted session's session_ref registry rows");
         }
         super::ui_protocol_transport::restore_session_chat_folder(&state, &key);
-        let Some(sessions) = super::ui_protocol_transport::resolve_sessions_for_delete(
+        let Some(sessions) = super::ui_protocol_transport::resolve_session_transcript_manager(
             &state,
             None,
             routed_profile_id.as_deref(),
@@ -3144,9 +3089,28 @@ pub async fn delete_session(
         // A chat's folder goes before its transcript and its record after it,
         // so a folder that cannot be removed leaves the whole chat, and
         // deleting it again retries (UPCR-2026-R1EFC56A3).
+        // BH3GEI r4: derive by record roots + key hash — a broken/missing
+        // folder or an already-removed record (delete retry) must not skip
+        // the store.
+        let chat_snapshot_dirs =
+            crate::runtime::chat_workspace::chat_snapshot_dirs(&sess.data_dir(), &key);
         if let Err(error) = super::ui_protocol_transport::remove_session_chat_folder(&state, &key) {
             tracing::warn!(session_key = %key, %error, "failed to remove the chat workspace");
             return chat_workspace_not_deleted();
+        }
+        // T-0793 (N12 P1): the chat's snapshot store keeps plaintext copies
+        // OUTSIDE the chat folder and must not survive the delete. Chat
+        // folders are per-session, so only this session's snapshot dir goes
+        // — never another session's or workspace's store. (Code sessions
+        // share a workspace's snapshot store by design; that boundary is
+        // recorded in the task.)
+        for dir in chat_snapshot_dirs {
+            if dir.is_dir()
+                && let Err(error) = std::fs::remove_dir_all(&dir)
+            {
+                tracing::warn!(session_key = %key, %error, "failed to remove the chat snapshot store");
+                return chat_workspace_not_deleted();
+            }
         }
         let existed = match sess.clear_existing(&key).await {
             Ok(existed) => existed,

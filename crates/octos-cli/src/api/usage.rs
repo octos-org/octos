@@ -13,12 +13,14 @@ use super::AppState;
 use super::auth_handlers;
 use super::router::AuthIdentity;
 use crate::profiles::ProfileStore;
-use crate::usage_ledger::{PersistentUsageLedger, UsageAnalytics, UsageQuery};
+use crate::usage_ledger::{PersistentUsageLedger, QosAnalytics, UsageAnalytics, UsageQuery};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageApiQuery {
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
     #[serde(default)]
     pub from: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -30,6 +32,7 @@ impl UsageApiQuery {
         UsageQuery {
             profile_id,
             session_id: self.session_id,
+            provider: self.provider,
             from: self.from,
             to: self.to,
         }
@@ -126,15 +129,27 @@ pub(crate) async fn aggregate_profiles_usage(
         .list()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut aggregate = UsageAnalytics::default();
+    let mut qos_events = Vec::new();
     for profile in profiles {
         let data_dir = store.resolve_data_dir(&profile);
-        let analytics = usage_for_data_dir(
-            &data_dir,
-            query.clone().into_ledger_query(Some(profile.id.clone())),
-        )
-        .await?;
-        aggregate.merge(analytics);
+        let ledger = PersistentUsageLedger::open(&data_dir)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let ledger_query = query.clone().into_ledger_query(Some(profile.id.clone()));
+        aggregate.merge(
+            ledger
+                .analytics(ledger_query.clone())
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        );
+        qos_events.extend(
+            ledger
+                .qos_events(ledger_query)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        );
     }
+    aggregate.qos = QosAnalytics::from_events(&qos_events);
     Ok(aggregate)
 }
 

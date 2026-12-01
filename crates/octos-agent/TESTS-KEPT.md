@@ -222,3 +222,11 @@
 | `tools::peer_handoff::tests::should_hand_declared_inputs_to_the_host_when_the_handoff_names_them` | 2 | `peer_handoff` offers `inputs` in its schema and passes the parsed declaration to the host. |
 | `tools::peer_handoff::tests::should_stage_nothing_when_the_declared_inputs_are_malformed` | 5 | A malformed declaration fails the handoff before the host stages anything. |
 | `tools::peer_send_input::tests::should_hand_a_messages_declared_inputs_to_the_host_and_send_nothing_malformed` | 2 | `peer_send_input` passes a message's declared inputs to the host and says in its result that they go with the message; a malformed declaration sends nothing. |
+
+## T-0400 真实 mutation 有限续期与绝对预算
+
+| 测试名 | 类别 | 守护性质 |
+|---|---|---|
+| `agent::loop_runner::tests::should_extend_real_mutations_only_to_absolute_cap_then_synthesize` | 1 | 连续真实写入可延长软 cap，但绝对 iteration cap 后第四个模型请求必须 tools-disabled 并产出最终 synthesis |
+| `agent::progress_budget::tests::should_extend_only_new_mutations_and_stop_at_absolute_budgets` | 5 | read/no-op/失败 mutation 不续期，重复与回滚指纹不重复计进展，fresh mutation 最多两次续期，absolute iteration/wall 不可延长 |
+| `agent::progress_budget::tests::should_grant_absolute_final_synthesis_once_without_tool_history` | 4 | 无工具历史时 absolute token/wall/iteration 仍仅获得一次最终 synthesis，shutdown/普通 activity timeout 不混入该通道 |

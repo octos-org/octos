@@ -119,10 +119,10 @@ pub(crate) async fn make_m11e_profile_with_llm_and_sandbox(
             .await
             .expect("tool config store"),
     );
-    let base_tools = octos_agent::ToolRegistry::with_builtins_and_sandbox(
+    let base_tools = Arc::new(octos_agent::ToolRegistry::with_builtins_and_sandbox(
         data_dir,
         octos_agent::create_sandbox(&sandbox),
-    );
+    ));
     let recall = Arc::new(
         octos_memory::RecallStore::open(data_dir, octos_memory::RecallConfig::default())
             .expect("recall store"),
@@ -143,6 +143,10 @@ pub(crate) async fn make_m11e_profile_with_llm_and_sandbox(
         provider_name: "stub".to_string(),
         credentials: HashMap::new(),
         skills_dir: None,
+        skills_fingerprint: crate::runtime::profile::skills_layer_fingerprint(&[
+            data_dir.join("skills")
+        ]),
+        fingerprint_moved: false,
         plugin_env_template: Vec::new(),
         tool_policy: None,
         default_sandbox: sandbox,
@@ -151,12 +155,27 @@ pub(crate) async fn make_m11e_profile_with_llm_and_sandbox(
         agent_profile: None,
         format_after_edit: false,
         snapshots: None,
-        tool_specs: Arc::new(base_tools),
+        tool_specs: Arc::clone(&base_tools),
         plugin_tool_names: Vec::new(),
         skill_actions: Vec::new(),
         mcp_client: None,
-        plugin_reload: None,
-        plugin_dirs: Vec::new(),
+        plugin_reload: Some(Arc::new(
+            crate::runtime::profile::ProfilePluginReloadConfig {
+                base_tools: Arc::clone(&base_tools),
+                plugin_dirs: vec![data_dir.join("skills")],
+                plugin_env: Vec::new(),
+                work_dir: data_dir.to_path_buf(),
+                synthesis_config: None,
+                require_signed: false,
+                verified_cache_dir: data_dir.join("verified-cache"),
+                tool_policy: None,
+                context_filter: Vec::new(),
+                host_hooks: Vec::new(),
+                gateway_system_prompt: None,
+                skill_filter: None,
+            },
+        )),
+        plugin_dirs: vec![data_dir.join("skills")],
         plugin_prompt_fragments: Vec::new(),
         plugin_hooks: Vec::new(),
         review_config: None,
@@ -297,7 +316,11 @@ pub(crate) async fn state_with_profile_llm(
     data_dir: &std::path::Path,
     profile_id: &str,
     llm: Arc<dyn octos_llm::LlmProvider>,
-) -> (Arc<AppState>, Arc<crate::runtime::ProfileRuntime>) {
+) -> (
+    Arc<AppState>,
+    Arc<crate::runtime::ProfileRuntime>,
+    crate::runtime::chat_workspace::HiddenFixtureCleanup,
+) {
     state_with_profile_llm_and_sandbox(
         data_dir,
         profile_id,
@@ -496,13 +519,22 @@ pub(crate) fn with_profile_store(
     Arc::get_mut(state).expect("unshared state").profile_store = Some(Arc::new(store));
 }
 
+/// Bootstrapping a profile runtime registers its chats root in the
+/// process-global hidden-folder set. The returned cleanup handle removes
+/// those registrations when it drops — bind it (e.g. `_hidden`) so it
+/// outlives the test's tempdir usage but not the tempdir itself (T-0700).
 pub(crate) async fn state_with_profile_llm_and_sandbox(
     data_dir: &std::path::Path,
     profile_id: &str,
     llm: Arc<dyn octos_llm::LlmProvider>,
     sandbox: octos_agent::SandboxConfig,
-) -> (Arc<AppState>, Arc<crate::runtime::ProfileRuntime>) {
+) -> (
+    Arc<AppState>,
+    Arc<crate::runtime::ProfileRuntime>,
+    crate::runtime::chat_workspace::HiddenFixtureCleanup,
+) {
     std::fs::create_dir_all(data_dir).expect("data dir");
+    let cleanup = crate::runtime::chat_workspace::hidden_fixture_cleanup(data_dir);
 
     let sessions = Arc::new(tokio::sync::Mutex::new(
         octos_bus::SessionManager::open(data_dir).expect("session manager"),
@@ -521,7 +553,7 @@ pub(crate) async fn state_with_profile_llm_and_sandbox(
         ..AppState::empty_for_tests()
     });
 
-    (state, profile_runtime)
+    (state, profile_runtime, cleanup)
 }
 
 /// T-0636: a `TurnCaller` with no socket. A durable event is appended to the
@@ -1302,6 +1334,16 @@ pub(crate) async fn g1_raise_approval(
     panic!("the approval never became pending");
 }
 
+pub(crate) async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..1000 {
+        if let Some(done) = ready() {
+            return done;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what} did not happen");
+}
+
 /// The approval ids `session/open` lists as pending for `connection`.
 pub(crate) async fn g1_opened_pending(
     state: &Arc<AppState>,
@@ -1461,4 +1503,266 @@ pub(crate) fn stub_tool_call(id: &str, name: &str, arguments: Value) -> octos_co
         arguments,
         metadata: None,
     }
+}
+
+// ---- T-0752: shared ledger-event constructors for hydrate tests ----
+
+/// A v2 projection envelope for `thread`/`turn` carrying `payload`.
+pub(crate) fn envelope_v2(
+    session: &SessionKey,
+    thread: &str,
+    turn: &octos_core::ui_protocol::TurnId,
+    payload: octos_core::ui_protocol::PayloadV2,
+) -> octos_core::ui_protocol::UiNotification {
+    use octos_core::ui_protocol::{EnvelopeV2, EnvelopeV2Notification, UiNotification};
+    UiNotification::EnvelopeV2(EnvelopeV2Notification {
+        session_id: session.clone(),
+        topic: None,
+        envelope: EnvelopeV2 {
+            thread_id: thread.to_owned(),
+            seq: 0,
+            cursor: None,
+            turn_id: turn.0.to_string(),
+            client_message_id: None,
+            payload,
+        },
+    })
+}
+
+/// A tool-start envelope for `call`.
+pub(crate) fn tool_start_envelope(
+    session: &SessionKey,
+    thread: &str,
+    turn: &octos_core::ui_protocol::TurnId,
+    call: &str,
+) -> octos_core::ui_protocol::UiNotification {
+    envelope_v2(
+        session,
+        thread,
+        turn,
+        octos_core::ui_protocol::PayloadV2::ToolStart {
+            tool_call_id: call.into(),
+            name: "write_file".into(),
+            arguments_preview: None,
+            write_path: None,
+        },
+    )
+}
+
+/// A progress notification carrying a file mutation for `call`.
+pub(crate) fn file_mutation_progress(
+    session: &SessionKey,
+    turn: &octos_core::ui_protocol::TurnId,
+    call: &str,
+    path: &str,
+) -> octos_core::ui_protocol::UiNotification {
+    use octos_core::ui_protocol::{
+        UiFileMutationNotice, UiNotification, UiProgressEvent, UiProgressMetadata,
+    };
+    UiNotification::ProgressUpdated(UiProgressEvent::new(
+        session.clone(),
+        Some(turn.clone()),
+        UiProgressMetadata {
+            file_mutation: Some(UiFileMutationNotice {
+                tool_call_id: Some(call.into()),
+                ..UiFileMutationNotice::new(path, "write")
+            }),
+            ..UiProgressMetadata::new("file")
+        },
+    ))
+}
+
+/// A turn-completed notification.
+pub(crate) fn turn_completed(
+    session: &SessionKey,
+    turn: octos_core::ui_protocol::TurnId,
+) -> octos_core::ui_protocol::UiNotification {
+    octos_core::ui_protocol::UiNotification::TurnCompleted(
+        octos_core::ui_protocol::TurnCompletedEvent {
+            session_id: session.clone(),
+            topic: None,
+            turn_id: turn,
+            cursor: None,
+            tokens_in: None,
+            tokens_out: None,
+            session_result: None,
+            token_usage: None,
+        },
+    )
+}
+
+/// A background-child completion payload on the child's own stream.
+pub(crate) fn background_child_completed(
+    parent: &str,
+    task: &str,
+) -> octos_core::ui_protocol::PayloadV2 {
+    octos_core::ui_protocol::PayloadV2::BackgroundChildCompleted {
+        parent_turn_id: format!("turn-{parent}"),
+        response_to_client_message_id: None,
+        task_id: task.to_owned(),
+        content: "done".into(),
+        tool_call_id: None,
+        message_id: format!("bgm-{task}"),
+        source: "background".into(),
+        persisted_at: chrono::Utc::now(),
+        media: vec![],
+    }
+}
+
+/// Run a hydrate request with the same wire params as a reconnecting client.
+pub(crate) async fn hydrate_now(
+    state: &std::sync::Arc<crate::api::AppState>,
+    ledger: &std::sync::Arc<super::super::UiProtocolLedger>,
+    params: serde_json::Value,
+    features: super::super::ConnectionUiFeatures,
+) -> serde_json::Value {
+    use super::super::{UiProtocolContractStores, active_turns_registry, handle_session_hydrate};
+    let stores = UiProtocolContractStores::default();
+    let (ws, mut rx) = ws_connection_for_test(8);
+    handle_session_hydrate(
+        &ws,
+        state,
+        ledger,
+        &stores.approvals,
+        &stores.user_questions,
+        &active_turns_registry(),
+        None,
+        None,
+        features,
+        "h".into(),
+        serde_json::from_value(params).expect("valid session/hydrate fixture parameters"),
+    )
+    .await;
+    let response = recv_rpc_json(&mut rx).await;
+    response["result"].clone()
+}
+
+/// A retained tool-completion notification with an explicit turn link.
+pub(crate) fn tool_completed(
+    session: &octos_core::SessionKey,
+    turn: &octos_core::ui_protocol::TurnId,
+    call_id: &str,
+    tool_name: &str,
+    success: Option<bool>,
+) -> octos_core::ui_protocol::UiNotification {
+    octos_core::ui_protocol::UiNotification::ToolCompleted(
+        octos_core::ui_protocol::ToolCompletedEvent {
+            session_id: session.clone(),
+            topic: None,
+            turn_id: turn.clone(),
+            tool_call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            success,
+            output_preview: None,
+            duration_ms: None,
+        },
+    )
+}
+
+/// Seed a user root and a tool row for one threaded turn, plus the
+/// turn's ToolStart envelope linking turn → thread; returns the turn.
+pub(crate) async fn seed_tool_turn(
+    sessions: &std::sync::Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
+    ledger: &std::sync::Arc<super::super::UiProtocolLedger>,
+    session: &octos_core::SessionKey,
+    thread: &str,
+    call_id: &str,
+    output: &str,
+) -> Result<octos_core::ui_protocol::TurnId, String> {
+    use octos_core::{ClientMessageId, Message, ThreadId};
+    let err = |e: eyre::Report| e.to_string();
+    let mut sessions = sessions.lock().await;
+    sessions
+        .add_message(
+            session,
+            Message::user_rooting_thread(format!("turn {thread}"), ClientMessageId(thread.into())),
+        )
+        .await
+        .map_err(err)?;
+    sessions
+        .add_message(
+            session,
+            Message::tool_with_thread(output.to_owned(), call_id, ThreadId(thread.into())),
+        )
+        .await
+        .map_err(err)?;
+    drop(sessions);
+    let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
+    ledger.append_notification(tool_start_envelope(session, thread, &turn, call_id));
+    Ok(turn)
+}
+
+/// Rows for a threaded tool turn WITHOUT the start envelope (its link aged
+/// out of retention, alan0x r5).
+pub(crate) async fn seed_tool_rows(
+    sessions: &std::sync::Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
+    session: &octos_core::SessionKey,
+    thread: &str,
+    call_id: &str,
+    output: &str,
+) -> Result<(), String> {
+    use octos_core::{ClientMessageId, Message, ThreadId};
+    let err = |e: eyre::Report| e.to_string();
+    let mut sessions = sessions.lock().await;
+    sessions
+        .add_message(
+            session,
+            Message::user_rooting_thread(format!("turn {thread}"), ClientMessageId(thread.into())),
+        )
+        .await
+        .map_err(err)?;
+    sessions
+        .add_message(
+            session,
+            Message::tool_with_thread(output.to_owned(), call_id, ThreadId(thread.into())),
+        )
+        .await
+        .map_err(err)
+}
+
+/// Seed the outcome table: per-id retained completions on unlinked turns
+/// (call-4 unrecorded; call-5 ambiguous; call-6 the retention boundary).
+pub(crate) fn seed_outcome_completions(
+    ledger: &std::sync::Arc<super::super::UiProtocolLedger>,
+    session: &octos_core::SessionKey,
+) {
+    for (id, name, success) in [
+        ("call-1", "exec", Some(false)),
+        ("call-2", "exec", Some(true)),
+        ("call-3", "edit_file", Some(false)),
+        ("call-5", "exec", Some(false)),
+        ("call-5", "exec", Some(true)),
+        ("call-6", "exec", Some(true)),
+    ] {
+        let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
+        ledger.append_notification(tool_completed(session, &turn, id, name, success));
+    }
+}
+
+/// record path so the clear must fail (fork fail-closed case).
+pub(crate) fn plant_permission_record(
+    data_dir: &std::path::Path,
+    key: &octos_core::SessionKey,
+    mode: octos_core::ui_protocol::PermissionProfileMode,
+    network: octos_core::ui_protocol::PermissionNetworkPolicy,
+    as_dir: bool,
+) -> Result<(), String> {
+    let stored = crate::runtime::session_permissions::StoredSessionPermissionProfile {
+        selection: octos_core::ui_protocol::PermissionProfileSelection { mode, network },
+        approval_policy: None,
+    };
+    let path = crate::runtime::session_permissions::permission_record_path(data_dir, None, key);
+    let io = |e: std::io::Error| e.to_string();
+    if path.is_dir() {
+        std::fs::remove_dir(&path).map_err(io)?;
+    }
+    if as_dir {
+        // A directory at the record path: every clear attempt must fail.
+        let parent = path.parent().ok_or_else(|| "no parent".to_string())?;
+        std::fs::create_dir_all(parent).map_err(io)?;
+        std::fs::create_dir(&path).map_err(io)?;
+        return Ok(());
+    }
+    crate::runtime::session_permissions::persist_session_permission(data_dir, None, key, stored)
+        .map_err(|e| format!("{e:?}"))
 }

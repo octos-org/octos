@@ -281,6 +281,9 @@ pub struct ToolContext {
     pub agent_definitions: Arc<AgentDefinitions>,
     /// Per-tool permission facts. M8.3 will populate this.
     pub permissions: ToolPermissions,
+    /// Effective grants of the registry handling this call. A snapshot shares
+    /// its binding with the parent, a newly rebound sandbox gets a fresh one.
+    pub effective_permissions: Option<Arc<crate::EffectivePermissions>>,
     /// File-state cache shared across tools in a turn (M8.4).
     ///
     /// File tools consult this cache on read and invalidate it on write. When
@@ -395,6 +398,35 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// The direct SDK entry point has no parent registry. Honor an ambient
+    /// model invocation first. Only standalone calls use the configured
+    /// workspace access of the tool that the host constructed.
+    fn standalone_worker(workspace_write: bool) -> Self {
+        TOOL_CTX.try_with(Clone::clone).unwrap_or_else(|_| Self {
+            effective_permissions: Some(Arc::new(if workspace_write {
+                crate::EffectivePermissions::workspace_write()
+            } else {
+                crate::EffectivePermissions::read_only()
+                    .with_approval_policy(crate::ApprovalPolicy::Never)
+            })),
+            ..Self::zero()
+        })
+    }
+
+    fn native_worker_permissions(&self) -> eyre::Result<crate::EffectivePermissions> {
+        let mut permissions = **self
+            .effective_permissions
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("native worker requires a parent permission binding"))?;
+        // Native workers historically used workspace-scoped file tools and the
+        // safe command policy, even when the parent had full host access.
+        if permissions.is_dangerous() {
+            permissions.permission_profile = crate::PermissionProfile::WorkspaceWrite;
+        }
+        permissions.filesystem_scope = crate::FilesystemScope::Workspace;
+        Ok(permissions)
+    }
+
     /// Zero-value context suitable for unit tests and tools that do not need
     /// live executor wiring. Uses a [`crate::progress::SilentReporter`] and
     /// leaves every M8.x placeholder at its default.
@@ -429,6 +461,7 @@ impl ToolContext {
             file_attachment_paths: Vec::new(),
             agent_definitions: Arc::new(AgentDefinitions::new()),
             permissions: ToolPermissions::default(),
+            effective_permissions: None,
             file_state_cache: None,
             notifications: Arc::new(Notifications::new()),
             app_state: AppStateHandle::new(),

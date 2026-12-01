@@ -16,8 +16,6 @@ use octos_core::{SessionKey, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::AppState;
-
 const DEFAULT_LIMIT_BYTES: usize = 64 * 1024;
 const MAX_LIMIT_BYTES: usize = 1024 * 1024;
 const TASK_LEDGER_SCHEMA_MAX: u32 = 1;
@@ -29,23 +27,7 @@ struct PersistedTaskRecord {
     task: octos_agent::BackgroundTask,
 }
 
-pub(crate) async fn read_task_output(
-    state: &AppState,
-    params: TaskOutputReadParams,
-) -> Result<TaskOutputReadResult, RpcError> {
-    let Some(sessions) = &state.sessions else {
-        return Err(RpcError::internal_error("Sessions not available"));
-    };
-
-    let data_dir = {
-        let sessions = sessions.lock().await;
-        sessions.data_dir()
-    };
-
-    read_task_output_from_data_dir(&data_dir, params)
-}
-
-fn read_task_output_from_data_dir(
+pub(crate) fn read_task_output_from_data_dir(
     data_dir: &Path,
     params: TaskOutputReadParams,
 ) -> Result<TaskOutputReadResult, RpcError> {
@@ -117,7 +99,11 @@ fn read_latest_task_snapshot(
         {
             continue;
         }
-        latest = Some(record.task);
+        if latest.as_ref().is_none_or(|existing| {
+            octos_agent::task_supervisor::task_snapshot_advances(&record.task, existing)
+        }) {
+            latest = Some(record.task);
+        }
     }
     Ok(latest)
 }
@@ -204,6 +190,12 @@ fn projection_text(
                 out.push('\n');
             }
         }
+    }
+
+    if let Some(preview) = &task.shell_output_preview {
+        out.push_str("shell output (first 4096 bytes):\n");
+        out.push_str(preview);
+        out.push('\n');
     }
 
     if !output_files.is_empty() {

@@ -17,6 +17,7 @@ use super::convergence::{CheckpointReason, ConvergenceController, active_tokens}
 use super::loop_compaction::{prepare_conversation_messages, prepare_task_messages};
 use super::loop_state::{LoopDecision, LoopRetryState, SHELL_SPIRAL_VARIANT};
 use super::message_repair::sanitize_tool_call_id;
+use super::progress_budget::mutation_response_eligible;
 use super::turn_state::{LoopRetryReason, LoopTurnState, attach_partial_usage};
 use super::verifier::{TurnLedger, ledger_entry_from_tool_result};
 use super::{Agent, AssistantSegmentProvenance, ConversationResponse, TASK_REPORTER, TokenTracker};
@@ -661,6 +662,9 @@ impl Agent {
         messages: &mut Vec<Message>,
     ) -> LoopErrorAction {
         let classified = self.classify_loop_error(error, None);
+        if octos_llm::LlmError::rate_limit_retries_exhausted(error) {
+            return LoopErrorAction::Bail;
+        }
         let decision = self.dispatch_loop_error(&classified, retry_state, iteration);
         match decision {
             LoopDecision::Continue => {
@@ -770,28 +774,28 @@ impl Agent {
         true
     }
 
-    /// Budget grace-call dispatch (M6.2). When the loop hits a hard iteration
-    /// or token budget, this asks the retry state machine whether to grant
-    /// one free iteration past budget. Only `MaxIterations` and `MaxTokens`
-    /// stops are eligible — `Shutdown`, `ActivityTimeout`, and
-    /// `IdleProgressTimeout` are always hard stops so stalled loops and
-    /// operator shutdowns terminate immediately.
+    /// Absolute iteration/token/wall exhaustion reserves one tools-disabled
+    /// final synthesis per turn, independent of tool history and the
+    /// session-persistent generic retry state. Soft iteration caps, shutdown,
+    /// inactivity, and idle stops never buy another model call.
     ///
     /// Returns `true` iff a grace call was granted; the caller should skip
     /// its budget-stop return path and proceed with one more iteration.
     pub(super) fn try_budget_grace_call(
         &self,
         stop: &BudgetStop,
+        turn: &mut LoopTurnState,
         retry_state: &mut LoopRetryState,
         iteration: u32,
     ) -> bool {
-        if !matches!(
-            stop,
-            BudgetStop::MaxIterations { .. } | BudgetStop::MaxTokens { .. }
-        ) {
+        if !stop.is_absolute() {
             return false;
         }
-        let decision = retry_state.observe_budget_exhaustion();
+        let decision = if turn.claim_absolute_synthesis() {
+            LoopDecision::Grace
+        } else {
+            LoopDecision::Escalate
+        };
         if let Some(sink) = self.harness_event_sink.as_deref() {
             let (session_id, task_id) = self.harness_error_context();
             let event = retry_state.emit_event(
@@ -811,7 +815,7 @@ impl Agent {
             LoopDecision::Grace => {
                 tracing::warn!(
                     iteration,
-                    "budget exhausted; granting one grace call via LoopRetryState"
+                    "absolute budget exhausted; granting one per-turn synthesis call"
                 );
                 true
             }
@@ -1233,7 +1237,7 @@ impl Agent {
                 // `done` event for the W1.G4 cost panel.
                 let mut tool_structured_metadata: Vec<(String, serde_json::Value)> = Vec::new();
                 let turn_started_at = Instant::now();
-                let mut turn = LoopTurnState::new(turn_started_at);
+                let mut turn = LoopTurnState::new_with_budget(turn_started_at, &self.config);
                 let mut convergence = match self.convergence_intervals {
                     Some((llm_calls, active_tokens, elapsed)) => ConvergenceController::new(
                         turn_started_at,
@@ -1266,6 +1270,12 @@ impl Agent {
                 // arguments is still the same terminal operation and must
                 // not execute again.
                 let mut terminal_tools_for_turn = HashSet::new();
+                let mut tool_failures = self.interactive_failure_budget.then(|| {
+                    super::tool_failures::ToolFailures::new(
+                        retry_state.limits.tool_execution,
+                        self.config.default_interactive_tool_timeout_secs,
+                    )
+                });
                 let mut turn_ledger = self.new_turn_ledger();
                 // #1691 (codex gap G6): fire the in-band budget reminder once,
                 // when the run first crosses ~80% of its iteration cap.
@@ -1440,6 +1450,7 @@ impl Agent {
                         let stop_iteration = turn.iteration();
                         if !self.try_budget_grace_call(
                             &stop,
+                            &mut turn,
                             &mut retry_state,
                             stop_iteration,
                         ) {
@@ -1982,7 +1993,7 @@ impl Agent {
                             // loop again; the top-of-loop drain folds the
                             // steer in as a plain user message and the
                             // steer gets a response inside the SAME turn.
-                            if self.steer_input_pending() {
+                            if self.steer_input_pending() && !grace_iteration {
                                 if !content.trim().is_empty() {
                                     let mut assistant_row = Message::assistant(content.clone());
                                     assistant_row.reasoning_content =
@@ -2050,6 +2061,18 @@ impl Agent {
                             // pre-execution stops belong to legacy periodic mode.
                             for raw_call in &response.tool_calls {
                                 let tc = self.effective_tool_call(raw_call);
+                                if let Some(reason) = tool_failures.as_ref()
+                                    .and_then(|guard| guard.before_command(&tc))
+                                {
+                                    return Err(attach_evidence_progress(
+                                        eyre::eyre!(reason),
+                                        &turn,
+                                        &turn_output_log,
+                                        &files_modified,
+                                        &files_to_send,
+                                        &tool_structured_metadata,
+                                    ));
+                                }
                                 if terminal_tools_for_turn.contains(&tc.name) {
                                     self.emit_cost_update(&turn, &response, attributed_cost);
                                     warn!(
@@ -2330,6 +2353,7 @@ impl Agent {
                             // duplicate) — and the content-fallback in the
                             // gate also keys on the original id, so it
                             // misses too. See doc on `handle_tool_use`.
+                            let log_start = turn_output_log.messages.len();
                             let mut iter_pending_approval: Option<
                                 crate::approval::PendingApprovalDraft,
                             > = None;
@@ -2428,6 +2452,22 @@ impl Agent {
                                 });
                             }
 
+                            if let Some(guard) = &mut tool_failures
+                                && let Some(reason) = guard.observe(
+                                    &sanitized_response.tool_calls,
+                                    &iter_tool_success,
+                                    &turn_output_log.messages[log_start..],
+                                )
+                            {
+                                return Err(attach_evidence_progress(
+                                    eyre::eyre!(reason),
+                                    &turn,
+                                    &turn_output_log,
+                                    &files_modified,
+                                    &files_to_send,
+                                    &tool_structured_metadata,
+                                ));
+                            }
                             if let Err(e) = self
                                 .maybe_run_verifier_after_tool_batch(
                                     &mut messages,
@@ -2860,7 +2900,7 @@ impl Agent {
             let mut steer_log = TurnOutputLog::new(Message::user(""));
             let mut files_modified = Vec::new();
             let mut files_to_send = Vec::new();
-            let mut turn = LoopTurnState::new(task_start);
+            let mut turn = LoopTurnState::new_with_budget(task_start, &self.config);
             let mut max_token_continuations = 0usize;
             let mut max_token_fragments = Vec::new();
             // M6.2: per-run retry-bucket state machine. Same instance lives
@@ -2895,6 +2935,7 @@ impl Agent {
                     let stop_iteration = turn.iteration();
                     if !self.try_budget_grace_call(
                         &stop,
+                        &mut turn,
                         &mut retry_state,
                         stop_iteration,
                     ) {
@@ -3726,6 +3767,8 @@ impl Agent {
         let (limited_response, blocked_messages) =
             self.enforce_session_limits_on_tool_calls(&wire_response);
         let limited_response = self.effective_tool_response(&limited_response);
+        let collect_mutations =
+            turn.mutation_progress_enabled() && mutation_response_eligible(&limited_response);
         let tool_batches = split_tool_calls(
             &limited_response.tool_calls,
             MAX_PARALLEL_TOOL_CALLS_PER_BATCH,
@@ -3751,6 +3794,7 @@ impl Agent {
         // from content prefixes (which missed shell timeouts, sandbox
         // path rejections, browser nav failures, etc.).
         let mut tool_success: Vec<(String, bool)> = Vec::new();
+        let mut tool_mutations = Vec::new();
         for batch in tool_batches {
             let mut batch_response = limited_response.clone();
             batch_response.tool_calls = batch.to_vec();
@@ -3761,7 +3805,10 @@ impl Agent {
                 batch_tokens,
                 batch_metadata,
                 batch_success,
-            ) = self.execute_tools(&batch_response).await?;
+                batch_mutations,
+            ) = self
+                .execute_tools_with_progress(&batch_response, collect_mutations)
+                .await?;
             tool_messages.extend(batch_messages);
             tool_files.extend(batch_files);
             tool_send_files.extend(batch_send_files);
@@ -3771,7 +3818,9 @@ impl Agent {
             tool_tokens.cache_write_tokens += batch_tokens.cache_write_tokens;
             tool_metadata.extend(batch_metadata);
             tool_success.extend(batch_success);
+            tool_mutations.extend(batch_mutations);
         }
+        turn.observe_mutations(tool_mutations);
         if let Some(terminal_tools) = terminal_tools_for_turn {
             let tool_name_by_id: HashMap<&str, &str> = limited_response
                 .tool_calls
@@ -3939,7 +3988,7 @@ impl Agent {
 /// `spawn_only_message`) and for every regular successful tool body, so the
 /// detector never produces a false positive that suppresses the ack for a
 /// genuinely-started background task.
-fn is_error_tool_message(content: &str) -> bool {
+pub(super) fn is_error_tool_message(content: &str) -> bool {
     let trimmed = content.trim_start();
     if trimmed.is_empty() {
         return false;

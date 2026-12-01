@@ -656,6 +656,13 @@ impl SessionRuntime {
         // RFC-0 (#1289): the `activate_tools` meta-tool was removed — every
         // enabled tool is emitted every turn, so there is no per-session
         // meta-tool to re-register or wire.
+        if let Some(root) = &chat_root
+            && !super::host_scope::active()
+            && permissions.file_access.allows_write()
+            && tools.origin("write_file") == Some(octos_agent::ToolOrigin::Builtin)
+        {
+            tools.register(super::chat_office::ChatOffice(root.clone()));
+        }
         profile.apply_tool_envelope(&mut tools);
         if super::host_scope::active() {
             // Replace only tools the profile already retained. Their opens
@@ -991,7 +998,13 @@ impl SessionRuntime {
         // (chat.rs parity). Separate git dir under `<data_dir>/snapshots/` —
         // the session's own repo/index is never touched; silently unavailable
         // without a git binary (`SnapshotManager::new` returns None, logs once).
-        if let Some(snapshot_cfg) = profile.snapshots.as_ref().filter(|cfg| cfg.enabled) {
+        // T-0793 (N12 P1): a CHAT never mounts the snapshot manager — its
+        // 0700 folder would otherwise be copied to a `snapshots/<hash>` dir
+        // OUTSIDE the chat-workspaces hidden root at process-umask modes
+        // (0775/0444), surviving `session/delete`. `snapshot/list` for a
+        // chat therefore honestly reports none.
+        if !is_chat && let Some(snapshot_cfg) = profile.snapshots.as_ref().filter(|cfg| cfg.enabled)
+        {
             if let Some(manager) = octos_agent::SnapshotManager::new(
                 profile.data_dir.join("snapshots"),
                 workspace_root.clone(),

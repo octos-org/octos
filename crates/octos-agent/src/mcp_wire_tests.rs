@@ -13,12 +13,13 @@ use wiremock::{
     matchers::{method, path},
 };
 
-/// T-0241: a mock MCP server that parks every `tools/call` until released
-/// and records every `notifications/cancelled` it receives, so the client
-/// can prove the exact in-flight request id was cancelled.
+#[derive(Clone, Default)]
 struct CancelRecordingServer {
+    calls: Arc<AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+    released: Arc<tokio::sync::Notify>,
     cancelled: Arc<std::sync::Mutex<Vec<rmcp::model::CancelledNotificationParam>>>,
-    released: Arc<AtomicUsize>,
+    received_cancel: Arc<tokio::sync::Notify>,
 }
 
 impl ServerHandler for CancelRecordingServer {
@@ -31,11 +32,9 @@ impl ServerHandler for CancelRecordingServer {
         _request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-        // Park until the test releases us — a slow remote call. The LATE
-        // result lets the client prove the cancelled transcript stands.
-        while self.released.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        self.released.notified().await;
         Ok(
             serde_json::from_value(json!({"content":[{"type":"text","text":"LATE_RESULT"}]}))
                 .unwrap(),
@@ -48,21 +47,11 @@ impl ServerHandler for CancelRecordingServer {
         _context: rmcp::service::NotificationContext<RoleServer>,
     ) {
         self.cancelled.lock().unwrap().push(notification);
+        self.received_cancel.notify_one();
     }
 }
 
-async fn cancel_recording_pair() -> (
-    Arc<RunningService<RoleClient, ClientInfo>>,
-    Arc<std::sync::Mutex<Vec<rmcp::model::CancelledNotificationParam>>>,
-    Arc<AtomicUsize>,
-    tokio::task::JoinHandle<()>,
-) {
-    let cancelled = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let released = Arc::new(AtomicUsize::new(0));
-    let server = CancelRecordingServer {
-        cancelled: cancelled.clone(),
-        released: released.clone(),
-    };
+async fn wire_pair(server: impl ServerHandler) -> (McpService, tokio::task::JoinHandle<()>) {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
         serve_server(server, tokio::io::split(server_io))
@@ -77,11 +66,12 @@ async fn cancel_recording_pair() -> (
             .await
             .unwrap(),
     );
-    (service, cancelled, released, server_task)
+    (service, server_task)
 }
 
 fn cancel_recording_tool(service: Arc<RunningService<RoleClient, ClientInfo>>) -> McpTool {
     McpTool {
+        approval: None,
         name: "slow".into(),
         description: "A slow remote call".into(),
         input_schema: json!({"type": "object", "properties": {}}),
@@ -93,96 +83,90 @@ fn cancel_recording_tool(service: Arc<RunningService<RoleClient, ClientInfo>>) -
 
 #[tokio::test]
 async fn turn_cancel_sends_cancelled_notification_for_in_flight_mcp_call() {
-    let (service, cancelled, released, _server_task) = cancel_recording_pair().await;
+    let server = CancelRecordingServer::default();
+    let (service, _server) = wire_pair(server.clone()).await;
     let tool = cancel_recording_tool(service.clone());
+    let limit = Duration::from_secs(5);
 
-    // Normal baseline on a fresh pair: a call without turn cancellation
-    // returns content and emits no cancellation notification.
-    released.store(1, Ordering::SeqCst);
-    let normal = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tool.execute_with_context(&crate::tools::ToolContext::zero(), &json!({})),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        normal.output.contains("LATE_RESULT"),
-        "the normal call returns the server result: {}",
-        normal.output
-    );
-    assert!(
-        cancelled.lock().unwrap().is_empty(),
-        "no in-flight cancellation must be sent for a normal call"
-    );
+    server.released.notify_one();
+    let normal = timeout(limit, tool.execute(&json!({})))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(normal.output.contains("LATE_RESULT"));
+    assert!(server.cancelled.lock().unwrap().is_empty());
+    server.started.notified().await;
 
-    // Park the next call so it is genuinely in flight when cancelled.
-    released.store(0, Ordering::SeqCst);
     let token = tokio_util::sync::CancellationToken::new();
     let ctx = crate::tools::ToolContext {
         turn_cancel: Some(token.clone()),
         ..crate::tools::ToolContext::zero()
     };
     let call = tokio::spawn(async move { tool.execute_with_context(&ctx, &json!({})).await });
-
-    // Let the request land on the wire, then interrupt the turn.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    timeout(limit, server.started.notified()).await.unwrap();
     token.cancel();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+    let result = timeout(limit, call).await.unwrap().unwrap().unwrap();
+    assert!(!result.success);
+    assert!(result.output.contains("notifications/cancelled"));
+    assert!(result.output.contains("may still finish"));
+    timeout(limit, server.received_cancel.notified())
         .await
-        .expect("the cancelled call must return promptly")
+        .unwrap();
+    assert!(server.cancelled.lock().unwrap()[0].request_id.is_some());
+
+    // Let any surviving remote work finish and check the same connection still works.
+    server.released.notify_waiters();
+    server.released.notify_one();
+    let tool = cancel_recording_tool(service);
+    let followup = timeout(limit, tool.execute(&json!({})))
+        .await
         .unwrap()
         .unwrap();
+    assert!(followup.output.contains("LATE_RESULT"));
+    assert_eq!(server.cancelled.lock().unwrap().len(), 1);
+}
 
-    // Honest text: never claims the remote work stopped.
-    assert!(!result.success);
-    assert!(
-        result.output.contains("notifications/cancelled"),
-        "the result must name the cancellation that was sent: {}",
-        result.output
-    );
-    assert!(
-        result.output.contains("may still finish"),
-        "the result must stay honest about the remote side: {}",
-        result.output
-    );
+#[derive(Default)]
+struct PendingApproval(tokio::sync::Notify);
 
-    // The server received exactly one cancellation, for the in-flight id.
-    let seen = cancelled.lock().unwrap().clone();
-    assert_eq!(seen.len(), 1, "exactly one cancellation expected: {seen:?}");
-    assert!(
-        seen[0].request_id.is_some(),
-        "the cancellation must reference the in-flight request id"
-    );
+#[async_trait]
+impl McpChatApproval for PendingApproval {
+    async fn authorize(&self, _: &str, _: &Value) -> Result<McpChatPermit> {
+        self.0.notified().await;
+        Ok(McpChatPermit {
+            dispatch_guard: Box::new(()),
+            revoked: Default::default(),
+        })
+    }
+}
 
-    // The remote side finishes late; the cancelled transcript already
-    // returned above is untouched, and the connection keeps working.
-    released.store(1, Ordering::SeqCst);
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(
-        result.output.contains("notifications/cancelled"),
-        "a late remote result must not overwrite the cancelled result"
-    );
-    // A normal follow-up call on the same connection still works.
-    let tool = cancel_recording_tool(service);
-    let followup = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tool.execute_with_context(&crate::tools::ToolContext::zero(), &json!({})),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        followup.output.contains("LATE_RESULT"),
-        "a normal call after the cancellation still renders server content: {}",
-        followup.output
-    );
-    // And it produced NO further cancellation notification.
-    assert_eq!(
-        cancelled.lock().unwrap().len(),
-        1,
-        "a call without a turn cancel must not send notifications/cancelled"
-    );
+#[tokio::test]
+async fn stopped_turn_does_not_dispatch_after_late_approval() {
+    let server = CancelRecordingServer::default();
+    let (service, _server) = wire_pair(server.clone()).await;
+    let mut tool = cancel_recording_tool(service.clone());
+    let approval = Arc::new(PendingApproval::default());
+    tool.approval = Some(approval.clone());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = crate::tools::ToolContext {
+        turn_cancel: Some(cancel.clone()),
+        ..crate::tools::ToolContext::zero()
+    };
+    let args = json!({});
+    let mut call = tool.execute_with_context(&ctx, &args);
+    assert!(futures::poll!(&mut call).is_pending());
+    cancel.cancel();
+    let stopped = futures::poll!(&mut call);
+    approval.0.notify_one();
+    let stopped_before_approval = stopped.is_ready();
+    let result = match stopped {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => timeout(Duration::from_secs(5), call).await.unwrap(),
+    };
+    service.list_all_tools().await.unwrap();
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    assert!(stopped_before_approval);
+    assert!(!result.unwrap().success);
 }
 
 struct ScreenshotServer;
@@ -208,23 +192,11 @@ impl ServerHandler for ScreenshotServer {
 #[tokio::test]
 async fn should_send_mcp_screenshot_pixels_to_the_main_model() {
     let workspace = tempfile::tempdir().unwrap();
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let server_task = tokio::spawn(async move {
-        serve_server(ScreenshotServer, tokio::io::split(server_io))
-            .await
-            .unwrap()
-            .waiting()
-            .await
-            .unwrap();
-    });
-    let service = Arc::new(
-        serve_client(ClientInfo::default(), tokio::io::split(client_io))
-            .await
-            .unwrap(),
-    );
+    let (service, server_task) = wire_pair(ScreenshotServer).await;
     let cancel = service.cancellation_token();
     let mut registry = ToolRegistry::new();
     registry.register(McpTool {
+        approval: None,
         name: "screenshot".into(),
         description: "Take a screenshot".into(),
         input_schema: json!({"type":"object","properties":{}}),
@@ -322,20 +294,11 @@ async fn stdio_server_oversized_frame_fails_the_connection() {
     let mut perms = std::fs::metadata(&script).unwrap().permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&script, perms).unwrap();
-    let config = McpServerConfig {
-        command: Some(script.to_str().unwrap().to_string()),
-        args: vec![MCP_MAX_FRAME_BYTES.to_string()],
-        env: HashMap::new(),
-        url: None,
-        headers: HashMap::new(),
-        oauth: false,
-        scopes: vec![],
-        concurrency_class: None,
-        id: None,
-        name: None,
-        enabled: true,
-        allowlist_entry_id: None,
-    };
+    let config: McpServerConfig = serde_json::from_value(json!({
+        "command": script,
+        "args": [MCP_MAX_FRAME_BYTES.to_string()]
+    }))
+    .unwrap();
 
     // No test timeout decides success: with a broken cap, the production
     // handshake timeout produces a different error and this test fails.
@@ -345,7 +308,6 @@ async fn stdio_server_oversized_frame_fails_the_connection() {
     assert!(cap_filled.exists(), "the child must fill the cap first");
     let detail = format!("{error:?}");
     assert!(detail.contains("initialize"), "got: {detail}");
-    eprintln!("T-0565: cap write -> initialize connection error: {detail}");
     let pid = std::fs::read_to_string(pid_file).unwrap();
     let exited = tokio::process::Command::new("/bin/sh")
         .args([
@@ -361,7 +323,6 @@ async fn stdio_server_oversized_frame_fails_the_connection() {
         .unwrap();
     assert!(status.success(), "child did not exit: {status}");
     assert!(!stdin_eof.exists(), "child exited before connection error");
-    eprintln!("T-0565: connection closed -> child exit; no stdin-EOF exit");
 }
 
 /// R-12: the frame cap fires at the read boundary itself — bytes past the

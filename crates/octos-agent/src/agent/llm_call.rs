@@ -519,6 +519,7 @@ impl Agent {
                     }
                     tokio::time::sleep(delay).await;
                 }
+                Err(e) if octos_llm::LlmError::rate_limit_retries_exhausted(&e) => return Err(e),
                 Err(e) => {
                     if attempt < retry_max && Self::is_retryable_stream_error(&e) {
                         let delay = Duration::from_secs(1 << attempt);

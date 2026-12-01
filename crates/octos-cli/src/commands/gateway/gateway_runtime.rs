@@ -1309,6 +1309,16 @@ impl GatewayRuntime {
                 .await
                 .wrap_err("failed to open usage ledger")?,
         );
+        if let Some(ref router) = adaptive_router_ref {
+            router.set_qos_history_recorder(Arc::new(
+                crate::qos_history::PersistentQosHistoryRecorder::new(
+                    profile_id
+                        .clone()
+                        .unwrap_or_else(|| octos_core::MAIN_PROFILE_ID.to_owned()),
+                    usage_ledger.clone(),
+                ),
+            ));
+        }
 
         // Build ActorFactory with all shared resources
         let actor_factory = ActorFactory {
@@ -1495,11 +1505,11 @@ impl GatewayRuntime {
         let mut channel_mgr = ChannelManager::new();
         // T-0654: the bots this gateway's channels consume stay locked to it
         // until it exits.
-        #[cfg(feature = "telegram")]
+        #[cfg(any(feature = "telegram", feature = "feishu"))]
         let mut bot_owners = Vec::new();
-        #[cfg(feature = "telegram")]
+        #[cfg(any(feature = "telegram", feature = "feishu"))]
         let bot_owner_dir = crate::bot_owner::default_dir();
-        #[cfg(feature = "telegram")]
+        #[cfg(any(feature = "telegram", feature = "feishu"))]
         let bot_holder = format!(
             "octos gateway, profile {}",
             profile_id.as_deref().unwrap_or("(none)")
@@ -1567,7 +1577,7 @@ impl GatewayRuntime {
                 })),
                 #[cfg(feature = "matrix")]
                 matrix_channel: &mut matrix_channel,
-                #[cfg(feature = "telegram")]
+                #[cfg(any(feature = "telegram", feature = "feishu"))]
                 bot_owners: adapters::BotOwners {
                     dir: bot_owner_dir.as_deref(),
                     holder: &bot_holder,

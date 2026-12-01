@@ -106,6 +106,7 @@ pub(crate) fn canonical_search_env(provider_id: &str) -> Option<&'static str> {
         "brave" => Some("BRAVE_API_KEY"),
         "you" => Some("YDC_API_KEY"),
         "serper" => Some("SERPER_API_KEY"),
+        "keenable" => Some("KEENABLE_API_KEY"),
         // Not a secret: the base URL of a self-hosted SearXNG instance
         // (profile `search.providers.searxng.api_key_env` names the variable).
         "searxng" => Some("SEARXNG_URL"),
@@ -1037,6 +1038,14 @@ impl ProfileActorFactoryBuilder {
             crate::usage_ledger::PersistentUsageLedger::open_sync(&profile_data_dir)
                 .wrap_err("failed to open profile usage ledger")?,
         );
+        if let Some(ref router) = adaptive_router {
+            router.set_qos_history_recorder(Arc::new(
+                crate::qos_history::PersistentQosHistoryRecorder::new(
+                    profile_id,
+                    usage_ledger.clone(),
+                ),
+            ));
+        }
 
         Ok(ActorFactory {
             agent_config: self.agent_config.clone(),

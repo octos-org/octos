@@ -19,11 +19,13 @@ mod loop_runner;
 pub mod loop_state;
 pub mod memory;
 mod message_repair;
+mod progress_budget;
 pub(crate) mod prompt_cache;
 pub mod prompt_segments;
 pub mod realtime;
 pub mod rich_output;
 mod streaming;
+mod tool_failures;
 pub mod turn_failure;
 mod turn_state;
 pub mod verifier;
@@ -64,15 +66,18 @@ pub const DEFAULT_WORKER_PROMPT: &str = include_str!("../prompts/worker.txt");
 /// Configuration for agent execution.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// Maximum number of LLM-loop iterations before stopping. `0` means
-    /// unlimited, which is the default for interactive and spawned agents.
-    /// A host may configure an explicit limit for an execution entry point.
+    /// Soft number of LLM-loop iterations before stopping. Fresh, verified
+    /// file mutations can buy at most two equal-sized extensions; the 3x
+    /// absolute ceiling never moves. `0` means unlimited iterations (the
+    /// default for interactive and spawned agents), not unlimited wall/token
+    /// budgets. A host may configure an explicit limit per execution entry.
     pub max_iterations: u32,
     /// Maximum total tokens (input + output) before stopping. None = unlimited.
     pub max_tokens: Option<u32>,
-    /// Activity timeout for the entire agent run. None = unlimited.
-    /// This is only enforced when the loop has not reported recent progress,
-    /// so active long-running turns are not killed just because wall time grew.
+    /// Inactivity timeout for the agent run. None = unlimited. Fresh activity
+    /// may extend this soft timeout, but not the independent 3x absolute
+    /// wall-clock backstop on bounded-iteration runs. Cancellation and configured
+    /// token budgets remain independent.
     pub max_timeout: Option<std::time::Duration>,
     /// Whether to save episodes to memory.
     pub save_episodes: bool,
@@ -430,6 +435,7 @@ pub struct Agent {
     /// re-engagement before the turn ends), the duplicate warning is replaced
     /// by a terminal error so the loop cannot keep emitting identical noise.
     pub(super) loop_detected_recently: Arc<AtomicBool>,
+    interactive_failure_budget: bool,
     /// Optional per-session runtime limits for tool rounds and per-tool calls.
     pub(super) session_limits: Option<SessionLimits>,
     /// Mutable usage tracked against `session_limits`.
@@ -677,6 +683,7 @@ impl Agent {
             realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
+            interactive_failure_budget: false,
             persistent_retry_state: None,
             agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
             file_state_cache: None,
@@ -767,6 +774,7 @@ impl Agent {
             realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
+            interactive_failure_budget: false,
             persistent_retry_state: None,
             agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
             file_state_cache: None,
@@ -1357,6 +1365,12 @@ impl Agent {
     /// Access the attached workspace policy used for compaction gating.
     pub fn compaction_workspace(&self) -> Option<&crate::workspace_policy::WorkspacePolicy> {
         self.compaction_workspace.as_ref()
+    }
+
+    /// Limit repeated tool failures on interactive turns that need a prompt user decision.
+    pub fn with_interactive_failure_budget(mut self, enabled: bool) -> Self {
+        self.interactive_failure_budget = enabled;
+        self
     }
 
     /// Attach a cross-turn persistent [`LoopRetryState`]. When set, the

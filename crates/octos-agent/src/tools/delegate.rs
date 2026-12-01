@@ -541,10 +541,9 @@ impl Tool for DelegateTool {
     }
 
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        // M8.1: legacy entry point. Re-enter via execute_with_context with
-        // the zero-value context so out-of-band callers (tests, integrations
-        // that have not been updated) still exercise the same code path.
-        self.execute_with_context(&ToolContext::zero(), args).await
+        // Preserve the standalone SDK entry point and any ambient model grant.
+        let ctx = ToolContext::standalone_worker(self.sandbox.workspace_write);
+        self.execute_with_context(&ctx, args).await
     }
 
     async fn execute_with_context(
@@ -602,6 +601,8 @@ impl Tool for DelegateTool {
             }
         };
 
+        let child_permissions = ctx.native_worker_permissions()?;
+
         // Step 2: register the child task so the operator dashboard and
         // persistence ledger see the new lineage. `register` mints a
         // fresh TaskId v7 inside the session — invariant #6.
@@ -655,9 +656,12 @@ impl Tool for DelegateTool {
         // escape the sandbox and execute on the host. On hosts without a real
         // backend `create_sandbox` yields `NoSandbox` and the validator runs the
         // argv directly (unchanged).
-        let mut tools = ToolRegistry::with_builtins_and_sandbox(
+        let mut sandbox = self.sandbox.clone();
+        child_permissions.constrain_workspace_writes(&mut sandbox);
+        let mut tools = ToolRegistry::with_builtins_and_permissions(
             &self.working_dir,
-            create_sandbox(&self.sandbox),
+            create_sandbox(&sandbox),
+            child_permissions,
         );
         tools.clear_spawn_only();
 
@@ -678,8 +682,8 @@ impl Tool for DelegateTool {
             worker_config: self.worker_config.clone(),
             embedder: self.embedder.clone(),
             child_prompt_context_manager_factory: self.child_prompt_context_manager_factory.clone(),
-            // #1607: the re-registered child delegate inherits the same sandbox.
-            sandbox: self.sandbox.clone(),
+            // The next delegation inherits this worker's sandbox.
+            sandbox,
             require_shared_write_claims: self.require_shared_write_claims.clone(),
         };
         tools.register_arc(Arc::new(child_delegate));
@@ -816,7 +820,7 @@ impl Tool for DelegateTool {
                             "delegate",
                             ValidatorPhase::Completion,
                             None,
-                            std::sync::Arc::from(create_sandbox(&self.sandbox)),
+                            child_tools_handle.sandbox(),
                         )
                         .await
                         .err()

@@ -11,12 +11,11 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::post};
 use octos_bus::telegram_api::Update;
 
-use super::super::external_turns::tests::{restart, scripted, serve, unique};
+use super::super::external_turns::tests::{Fixture, restart, scripted, serve, unique};
 use super::super::im_bridge::tests::ME;
-use super::super::im_config::start;
-use super::super::tests::test_support::*;
+use super::super::im_config::{ServeIm, start, tests::config};
+use super::super::tests::test_support::until;
 use super::*;
-use crate::config::{ServeImBinding, ServeImChannel, ServeImPlatform};
 
 const TOKEN: &str = "900:fake-secret";
 const GROUP: i64 = -100_200;
@@ -178,31 +177,25 @@ fn env(name: &str) -> Option<String> {
     (name == "TG").then(|| TOKEN.to_owned())
 }
 
-/// My direct chat with bot 900, bound to `session`.
-fn entries(session: &SessionKey) -> Vec<ServeImChannel> {
-    let binding = ServeImBinding {
-        chat: ME,
-        sender: ME,
-        profile: CHAT_PROFILE.into(),
-        session: session.0.clone(),
-    };
-    vec![ServeImChannel {
-        platform: ServeImPlatform::Telegram,
-        token_env: "TG".into(),
-        allowed_senders: vec![ME],
-        ttl_secs: 600,
-        bindings: vec![binding],
-    }]
-}
-
-async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-    for _ in 0..1000 {
-        if let Some(done) = ready() {
-            return done;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("{what} did not happen");
+/// Start the fake Telegram transport for this fixture's bound chat.
+async fn start_telegram(
+    fx: &Fixture,
+    chat: &SessionKey,
+    owners: &std::path::Path,
+    api: &str,
+) -> ServeIm {
+    let entries = config(ME, chat, |_| {}).unwrap();
+    start(
+        &fx.state,
+        &entries,
+        env,
+        owners,
+        "serve",
+        api,
+        super::super::im_feishu::API,
+    )
+    .await
+    .unwrap()
 }
 
 #[test]
@@ -264,16 +257,7 @@ async fn a_direct_message_runs_once_across_a_redelivery_and_a_restart() {
     fake.answer_next("getUpdates", Some((StatusCode::BAD_GATEWAY, "Bad Gateway")));
     fake.push(update(50, ME, "private", "hello"));
     fake.push(update(51, GROUP, "group", "hello all"));
-    let im = start(
-        &fx.state,
-        &entries(&chat),
-        env,
-        owners.path(),
-        "serve",
-        &url,
-    )
-    .await;
-    let im = im.unwrap();
+    let im = start_telegram(&fx, &chat, owners.path(), &url).await;
     let sends = until("both replies", || {
         Some(fake.sends()).filter(|s| s.len() == 2)
     })
@@ -306,16 +290,7 @@ async fn a_direct_message_runs_once_across_a_redelivery_and_a_restart() {
     fake.push(update(50, ME, "private", "hello"));
     fake.push(update(52, ME, "private", "again"));
     let fx = restart(dir.path(), llm.clone()).await;
-    let im = start(
-        &fx.state,
-        &entries(&chat),
-        env,
-        owners.path(),
-        "serve",
-        &url,
-    )
-    .await;
-    let _im = im.unwrap();
+    let _im = start_telegram(&fx, &chat, owners.path(), &url).await;
     until("asking from 53", || fake.asked_from(53).then_some(())).await;
     let sends = until("the reply", || Some(fake.sends()).filter(|s| !s.is_empty())).await;
     assert_eq!(sends, [(ME, "reply: again".into(), Some(52), true)]);
@@ -337,16 +312,7 @@ async fn a_rate_limited_refusal_does_not_hold_up_the_next_stop() {
     fake.answer_next("sendMessage", Some(slow_down));
     fake.push(update(70, GROUP, "group", "hello all"));
     fake.push(update(71, ME, "private", "/stop"));
-    let im = start(
-        &fx.state,
-        &entries(&chat),
-        env,
-        owners.path(),
-        "serve",
-        &url,
-    )
-    .await;
-    let _im = im.unwrap();
+    let _im = start_telegram(&fx, &chat, owners.path(), &url).await;
     let sends = until("the /stop's answer", || {
         Some(fake.sends()).filter(|s| s.len() == 2)
     })
@@ -454,7 +420,7 @@ async fn neither_an_unreadable_update_nor_a_panic_holds_up_the_bot_and_it_is_pol
                 assert_ne!(message.text, "panic", "a bug that panics on one message");
             }
         };
-        poll_with(&bot, handle).await
+        poll_with(&bot, &Default::default(), handle, |_| async {}).await
     });
     until("asking from 64", || fake.asked_from(64).then_some(())).await;
     assert_eq!(*seen.lock().unwrap(), ["one", "panic", "two"]);
@@ -469,4 +435,38 @@ async fn neither_an_unreadable_update_nor_a_panic_holds_up_the_bot_and_it_is_pol
     );
     assert_eq!(fake.most_polling.load(Ordering::SeqCst), 1);
     poller.abort();
+}
+
+#[tokio::test]
+async fn approval_buttons_press_and_edit_through_the_bot_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = scripted();
+    let fx = serve(dir.path(), llm.clone()).await;
+    let chat = fx.chat(&unique("approval-bot")).await;
+    let (api, url) = FakeTelegram::start().await;
+    let im = start_telegram(&fx, chat.session_id(), dir.path(), &url).await;
+    let call = |method: &str| {
+        api.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, ..)| m == method)
+            .map(|(_, body, _)| body.clone())
+    };
+    api.push(update(8, ME, "private", "hold"));
+    until("admitted turn", || api.asked_from(9).then_some(())).await;
+    let approval = super::super::im_bridge::tests::raise(&im.bridges[0], &chat, "low");
+    let sent = until("keyboard", || call("sendMessage")).await;
+    let data = &sent["reply_markup"]["inline_keyboard"][0][0]["callback_data"];
+    let message = json!({ "message_id": 42, "date": 1, "chat": { "id": ME, "type": "private" } });
+    api.push(json!({ "update_id": 9, "callback_query": {
+        "id": "cb-9", "from": { "id": ME, "is_bot": false }, "data": data, "message": message
+    }}));
+    let ack = until("callback ACK", || call("answerCallbackQuery")).await;
+    assert_eq!(ack["callback_query_id"], "cb-9");
+    assert_eq!(approval.await.unwrap(), ToolApprovalDecision::Approve);
+    let edit = until("original message edit", || call("editMessageText")).await;
+    assert_eq!(edit["message_id"], 1);
+    assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
+    llm.release.add_permits(1);
 }

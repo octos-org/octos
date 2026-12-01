@@ -9,6 +9,7 @@
 //! its whole run — so a direct edit/delete can never be clobbered by an
 //! in-progress consolidation (see `memory_consolidate/direct.rs`).
 
+use super::memory_profile::auth_or_error;
 use super::*;
 use crate::memory_consolidate::direct::{self, DirectError};
 use octos_core::ui_protocol::{
@@ -98,23 +99,6 @@ fn direct_outcome_to_rpc<T>(
             }))
         }
     }
-}
-
-fn auth_or_error(
-    ws: &WsConnection,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: &str,
-    method: &str,
-) -> Option<AuthIdentity> {
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id.to_string()), auth_unavailable_error(method));
-        return None;
-    };
-    Some(identity)
 }
 
 pub(super) async fn handle_memory_entries(

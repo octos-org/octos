@@ -74,6 +74,7 @@ pub(crate) const CHAT_TOOLS: &[&str] = &[
     "glob",
     "grep",
     "write_file",
+    "create_office_file",
     "edit_file",
     "diff_edit",
     "apply_patch",
@@ -549,6 +550,67 @@ pub(crate) fn hidden_fixture_guard(root: &Path) -> HiddenFixtureGuard {
     }
 }
 
+/// T-0700: a lock-free cleanup handle for fixture-built profile runtimes.
+/// [`HiddenFixtureGuard`] serializes the whole test through the global
+/// fixture lock; a test that only bootstraps a profile runtime writes no
+/// shared singletons — its registrations are keyed per profile — so it needs
+/// only the drop-time cleanup. Holding this until after the tempdir would
+/// drop closes the leak: another test's backend never meets a registered
+/// root whose folder is already gone ("cannot be accounted for" refusals
+/// under parallel suites on bwrap and AppContainer).
+#[cfg(test)]
+pub(crate) struct HiddenFixtureCleanup {
+    root: PathBuf,
+}
+
+#[cfg(test)]
+pub(crate) fn hidden_fixture_cleanup(root: &Path) -> HiddenFixtureCleanup {
+    HiddenFixtureCleanup {
+        root: canonical_dir(root),
+    }
+}
+
+#[cfg(test)]
+impl Drop for HiddenFixtureCleanup {
+    fn drop(&mut self) {
+        cleanup_registered_under(&self.root);
+    }
+}
+
+#[cfg(test)]
+fn cleanup_registered_under(root: &Path) {
+    let mut layout = layout_write();
+    layout
+        .legacy_profiles
+        .retain(|data_dir, _| !data_dir.starts_with(root));
+    layout
+        .profile_server_roots
+        .retain(|data_dir, _| !data_dir.starts_with(root));
+    layout
+        .healable_server_roots
+        .retain(|r| !r.starts_with(root));
+    layout
+        .server_root_identities
+        .retain(|r, _| !r.starts_with(root));
+    layout
+        .populated_server_roots
+        .retain(|r| !r.starts_with(root));
+    if layout
+        .server_root
+        .as_ref()
+        .is_some_and(|r| r.starts_with(root))
+    {
+        layout.server_root = None;
+    }
+    drop(layout);
+    let reserved = reserved_folders();
+    for folder in reserved.folders() {
+        if canonical_dir(&folder).starts_with(root) {
+            reserved.remove(&folder);
+        }
+    }
+}
+
 #[cfg(all(test, feature = "api"))]
 pub(crate) fn tempdir_with_hidden_guard() -> (tempfile::TempDir, HiddenFixtureGuard) {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -559,36 +621,7 @@ pub(crate) fn tempdir_with_hidden_guard() -> (tempfile::TempDir, HiddenFixtureGu
 #[cfg(all(test, feature = "api"))]
 impl Drop for HiddenFixtureGuard {
     fn drop(&mut self) {
-        let mut layout = layout_write();
-        layout
-            .legacy_profiles
-            .retain(|data_dir, _| !data_dir.starts_with(&self.root));
-        layout
-            .profile_server_roots
-            .retain(|data_dir, _| !data_dir.starts_with(&self.root));
-        layout
-            .healable_server_roots
-            .retain(|root| !root.starts_with(&self.root));
-        layout
-            .server_root_identities
-            .retain(|root, _| !root.starts_with(&self.root));
-        layout
-            .populated_server_roots
-            .retain(|root| !root.starts_with(&self.root));
-        if layout
-            .server_root
-            .as_ref()
-            .is_some_and(|root| root.starts_with(&self.root))
-        {
-            layout.server_root = None;
-        }
-        drop(layout);
-        let reserved = reserved_folders();
-        for folder in reserved.folders() {
-            if canonical_dir(&folder).starts_with(&self.root) {
-                reserved.remove(&folder);
-            }
-        }
+        cleanup_registered_under(&self.root);
     }
 }
 
@@ -739,6 +772,43 @@ fn read_record(
         found = Some((record, root));
     }
     Ok(found)
+}
+
+/// Candidate snapshot-store dirs for `session_id`'s chat (T-0793, BH3GEI
+/// r4): derived from the record roots and the key-derived folder name, so
+/// deletion finds the store even when the record is gone (a retry after a
+/// partial delete) or the folder is missing or a replaced symlink. The
+/// hash input at capture time was the canonical folder; when the folder
+/// itself cannot be canonicalized its PARENT is, and a symlink is never
+/// followed.
+#[cfg(feature = "api")]
+pub(crate) fn chat_snapshot_dirs(data_dir: &Path, session_id: &SessionKey) -> Vec<PathBuf> {
+    if !may_be_chat(session_id) {
+        return Vec::new();
+    }
+    let name = folder_name(data_dir, session_id);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for (root, _) in record_candidates(data_dir, session_id) {
+        let folder = root.join(&name);
+        let canonical = match std::fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone())
+            }
+            _ => match (folder.parent(), folder.file_name()) {
+                (Some(parent), Some(leaf)) => std::fs::canonicalize(parent)
+                    .map(|p| p.join(leaf))
+                    .unwrap_or_else(|_| folder.clone()),
+                _ => folder.clone(),
+            },
+        };
+        let dir = data_dir
+            .join("snapshots")
+            .join(octos_agent::snapshot::workspace_hash(&canonical));
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 fn unusable(why: &str) -> std::io::Error {
@@ -1139,7 +1209,10 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
 /// Cut a registry down to the compiled-in [`CHAT_TOOLS`]: a plugin or MCP tool
 /// that takes one of their names is dropped too.
 pub(crate) fn confine_chat_tools(tools: &mut octos_agent::ToolRegistry) {
-    tools.retain_builtin(|name| CHAT_TOOLS.contains(&name));
+    let writable = tools.origin("write_file") == Some(octos_agent::ToolOrigin::Builtin);
+    tools.retain_builtin(|name| {
+        CHAT_TOOLS.contains(&name) && (name != "create_office_file" || writable)
+    });
 }
 
 #[cfg(all(test, feature = "api"))]
