@@ -592,8 +592,10 @@ impl Tool for SendFileTool {
             output.push_str(
                 "\nFor a text table, read the saved file with read_file before reporting counts or \
                  totals unless you already checked this final version. If you cannot verify a figure, \
-                 refer to the attachment. A short handoff is enough for a brief. Preserve its source \
-                 qualifications if summarizing it.",
+                 refer to the attachment. For a brief, a delivery acknowledgment is enough unless \
+                 the user asked for a recap. In a recap, reuse the sources' descriptions of the figures. \
+                 If they give no reason for a discrepancy, report the arithmetic difference and say \
+                 the cause is unknown. Do not introduce an owner, a wider scope or a likely cause.",
             );
         }
         Ok(ToolResult {

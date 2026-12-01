@@ -39,10 +39,13 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          quoting counts, groups or totals, or use a reproducible calculation on the exact records \
          delivered. If verification is unavailable, refer to the file and omit unverified numbers. \
          Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
-         For comparisons from sources, quote each figure's stated measure and name its source. \
-         If coverage is missing, say it is unspecified without adding a broader label anywhere in \
-         the file or handoff. The publisher identifies the source, not the population. Keep possible \
-         causes, overlap and other interpretations separate from the quotations, labeled as hypotheses. \
+         Compare source figures in this order in both the brief and the reply. First give each \
+         source and its exact counting phrase. Then give the arithmetic difference. Finally state \
+         what explains it, citing the source that says so. Without that evidence, finish with what \
+         remains unknown and what records would settle it. Use neutral headings in the user's \
+         language. In headings, tables and recaps, describe a difference in wording as such. \
+         Being listed in a bulletin establishes neither citywide coverage nor different counting rules. \
+         Keep ownership and overlap open as well. Label hypotheses locally when explicitly requested. \
          When a user confirms the format in a later turn, reopen the original sources before writing. \
          Your previous draft is not a source.\n\n\
          For a file the user wants to forward or share, honor any specified format. ",
