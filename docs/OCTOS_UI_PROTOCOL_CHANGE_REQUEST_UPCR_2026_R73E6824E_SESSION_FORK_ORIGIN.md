@@ -1,10 +1,10 @@
-# UPCR-2026-R73E6824E — Show conversation forks across clients
+# UPCR-2026-R73E6824E — Expose durable session fork provenance
 
 Status: proposed
 
-## User-visible behavior
+## Decision record
 
-A user who forks on one device can open the same workspace on another device, see which conversations branched from the current one and at which turn, and select a branch using the normal session-open flow. Each sibling retains its own subsequent history. A client can show the origin after either conversation has changed.
+An authorized reader of a workspace session list can recover the parent and the creation-time checkpoint of a fork created by another client. The relationship remains meaningful after either session changes or Core restarts.
 
 ## Existing behavior
 
@@ -25,12 +25,12 @@ Add an optional `fork_origin` object to a row in an authorized, workspace- and p
 }
 ```
 
-`parent_session_id` is the actual wire identity used by session navigation. `copied_messages` is the count acknowledged at creation. `after_turn` is the one-based ordinal of the parent user-rooted turn at the fork boundary. Zero identifies a fork before any user turn. Omit the ordinal when the store cannot establish it, including historical data without a proven checkpoint. A client may show the copied count in that case.
+`parent_session_id` is the parent session’s wire ID. `copied_messages` is the count acknowledged at creation. `after_turn` is the one-based ordinal of the parent user-rooted turn at the fork boundary. Zero identifies a fork before any user turn. Omit the ordinal when the store cannot establish it, including historical data without a proven checkpoint. The copied count remains valid independently of the ordinal.
 
-Record fork-specific origin atomically with successful child creation and preserve it through later turns, rewind, rename, store migration and restart. Count the boundary against the parent history at the point of the copy, including partial-copy requests. A fork can itself be a parent. Never infer or backfill a fork from a generic parent key used for agents, a title, a session ID pattern, matching text, or the current message count. Without fork-specific evidence omit the object. A deleted or inaccessible parent must not be exposed, including when the same textual ID later belongs to another session. Clients may omit a relationship when its parent row is unavailable.
+Record fork-specific origin atomically with successful child creation and preserve it through later turns, rewind, rename, store migration and restart. The [fork operation](../crates/octos-bus/src/session.rs) copies the last requested messages. For a nonempty partial copy, the ordinal refers to the end of that suffix in the original parent history. For example, copying the last two messages of a six-user-turn parent can yield `copied_messages: 2` and `after_turn: 6`. Do not count just the turns visible in the child. An empty copy alone does not prove an ordinal of zero. A fork can itself be a parent. Never infer or backfill a fork from a generic parent key used for agents, a title, a session ID pattern, matching text, or the current message count. Without fork-specific evidence omit the object. A deleted or inaccessible parent must not be exposed, including when the same textual ID later belongs to another session.
 
-The addition is read-only. Field presence on an attested row is sufficient for discovery. An older client ignores it, and an older server can still support a local view of forks confirmed to the current tab. Existing authorization, opening, copying, rollback and deletion semantics apply.
+The addition is read-only. Field presence on an attested row is sufficient for discovery. Older clients can ignore the field. An absent field conveys no fork provenance. Existing authorization, opening, copying, rollback and deletion semantics apply.
 
 ## Verification
 
-Using two separately authenticated clients, fork twice from a parent, fork a grandchild, add turns and rewind one sibling. From a fresh tab verify the original fork points, current selection and ordinary branch navigation. Restart Core and repeat. Cover same textual IDs in different workspace/profile scopes, a removed parent, legacy sessions, a partial copy and an unavailable ordinal. Confirm no additional conversation history or prompt content is needed to render the relationship.
+Create siblings and a grandchild using one client. From an independently authenticated connection in the same workspace, list the sessions and verify their persisted origins before and after a parent rewind and a server restart. Check full and partial copies, zero copied messages, an unknown ordinal and a legacy child with only a generic parent key. Verify that deletion, parent ID reuse and a different workspace or profile never disclose a parent. These checks need only the list response, without fetching either transcript.
