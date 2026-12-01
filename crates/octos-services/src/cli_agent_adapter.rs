@@ -280,6 +280,11 @@ impl CliAgentProcess {
     }
 }
 
+/// Spawn and wait for a CLI-agent command in one call.
+pub async fn run_cli_agent_command(config: CliAgentCommandConfig) -> Result<CliAgentRunResult> {
+    CliAgentProcess::spawn(config)?.wait().await
+}
+
 fn exit_termination(status: ExitStatus) -> CliAgentTermination {
     CliAgentTermination::Exited {
         code: status.code(),
@@ -352,4 +357,206 @@ async fn task_utf8(task: JoinHandle<PipeCapture>) -> Result<(String, bool)> {
         String::from_utf8_lossy(&capture.bytes).into_owned(),
         capture.truncated,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn write_executable(dir: &tempfile::TempDir, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn shell_fixture_config(script: &std::path::Path) -> CliAgentCommandConfig {
+        CliAgentCommandConfig::new("/bin/sh").arg(script.to_string_lossy())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_declared_artifacts_resolve_against_child_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable(
+            &dir,
+            "relative-artifact-agent",
+            r#"#!/bin/sh
+printf '# report\n' > report.md
+"#,
+        );
+
+        let result = run_cli_agent_command(
+            shell_fixture_config(&script)
+                .cwd(dir.path())
+                .declared_artifact("report.md"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            result.artifacts,
+            vec![CliAgentArtifact {
+                path: dir.path().join("report.md"),
+                exists: true
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transcript_capture_is_bounded_and_marks_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable(
+            &dir,
+            "large-output-agent",
+            r#"#!/bin/sh
+perl -e 'print "x" x (1024 * 1024 + 64)'
+"#,
+        );
+
+        let result = run_cli_agent_command(shell_fixture_config(&script))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.transcript.stdout.len(),
+            MAX_TRANSCRIPT_BYTES_PER_STREAM
+        );
+        assert!(result.transcript.stdout_truncated);
+        assert!(!result.transcript.stderr_truncated);
+    }
+
+    /// Timeout and explicit cancel are the two early-termination triggers of
+    /// the same child-lifecycle chain; both must reap the real process and
+    /// report their distinct status. Shares one slow-child fixture.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_and_cancel_both_stop_the_child_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable(
+            &dir,
+            "slow-agent",
+            r#"#!/bin/sh
+sleep 2
+printf done > "$1"
+"#,
+        );
+
+        // Timeout: run_cli_agent_command enforces the deadline itself.
+        let timed_out = dir.path().join("timed-out");
+        let result = run_cli_agent_command(
+            shell_fixture_config(&script)
+                .arg(timed_out.to_string_lossy())
+                .timeout(Duration::from_millis(100)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.termination, CliAgentTermination::TimedOut);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !timed_out.exists(),
+            "timed-out child should not keep running"
+        );
+
+        // Cancel: the caller aborts an in-flight spawn.
+        let cancelled = dir.path().join("cancelled");
+        let mut process = CliAgentProcess::spawn(
+            shell_fixture_config(&script)
+                .arg(cancelled.to_string_lossy())
+                .timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+        process.cancel().await.unwrap();
+        let result = process.wait().await.unwrap();
+        assert_eq!(result.termination, CliAgentTermination::Cancelled);
+        assert!(
+            !cancelled.exists(),
+            "cancelled child should not keep running"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn argv_config_does_not_invoke_shell_metacharacters() {
+        let dir = tempfile::tempdir().unwrap();
+        let injected = dir.path().join("pwned");
+        let script = write_executable(
+            &dir,
+            "echo-argv",
+            r#"#!/bin/sh
+printf '%s\n' "$1"
+"#,
+        );
+
+        let payload = format!("literal; touch {}", injected.display());
+        let result = run_cli_agent_command(shell_fixture_config(&script).arg(payload.clone()))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.termination,
+            CliAgentTermination::Exited { code: Some(0) }
+        );
+        assert_eq!(result.transcript.stdout, format!("{payload}\n"));
+        assert!(
+            !injected.exists(),
+            "argv payload must not be shell-evaluated"
+        );
+    }
+
+    /// Injection-class vars must not reach the child even when the operator
+    /// config reintroduces them: the trailing blocklist strip always wins,
+    /// mirroring the MCP dispatch backends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blocked_env_vars_do_not_reach_child_via_config_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable(
+            &dir,
+            "env-dump-agent",
+            r#"#!/bin/sh
+printf 'NODE_OPTIONS=%s\n' "${NODE_OPTIONS:-<unset>}"
+"#,
+        );
+
+        let result = run_cli_agent_command(
+            shell_fixture_config(&script).env("NODE_OPTIONS", "--require /tmp/evil"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.transcript.stdout, "NODE_OPTIONS=<unset>\n");
+    }
+
+    /// Re-exec harness for [`cli_agent_child_inherited_env_inner`]: runs that
+    /// test in a fresh test-binary process whose environment carries
+    /// injection-class vars, so the inherited-parent-env surface is exercised
+    /// without mutating this process's own (thread-shared) environment.
+    #[cfg(unix)]
+    #[test]
+    fn blocked_parent_env_vars_are_scrubbed_but_inheritance_survives() {
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .arg("cli_agent_child_inherited_env_inner")
+            .arg("--nocapture")
+            .env("NODE_OPTIONS", "--require /tmp/evil")
+            .env("PYTHONSTARTUP", "/tmp/evil.py")
+            .env("OCTOS_CLI_AGENT_ENV_TEST_MARKER", "present")
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "inner test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

@@ -6441,7 +6441,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
+ "tokio-test",
  "tracing",
  "uuid",
 ]
@@ -6578,6 +6580,7 @@ dependencies = [
 name = "octos-services"
 version = "2.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "dirs",
  "eyre",
@@ -6594,9 +6597,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
