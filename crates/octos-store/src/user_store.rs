@@ -132,15 +132,46 @@ impl UserStore {
         Ok(())
     }
 
-    /// Delete a user by ID.
+    /// Delete a user by ID. The id is tombstoned: self-registration must
+    /// never re-issue it, so a deleted identity cannot be silently rebuilt
+    /// from a surviving invitation (T-0923).
     pub fn delete(&self, id: &str) -> Result<bool> {
         validate_user_id(id)?;
+        // Tombstone BEFORE removing the record (alan0x P1): a crash or a
+        // failed marker write must never leave the id reusable — the record
+        // survives a failed tombstone, and a retry after an interrupted
+        // delete (record gone, marker missing) repairs the marker.
+        self.tombstone(id)?;
         let path = self.user_path(id);
         if !path.exists() {
             return Ok(false);
         }
         std::fs::remove_file(&path).wrap_err_with(|| format!("failed to delete user: {id}"))?;
         Ok(true)
+    }
+
+    /// Record `id` as deleted. Idempotent; the marker is a small JSON file
+    /// under `.deleted/` (skipped by `list`, which only reads `*.json`).
+    pub fn tombstone(&self, id: &str) -> Result<()> {
+        validate_user_id(id)?;
+        let dir = self.users_dir.join(".deleted");
+        std::fs::create_dir_all(&dir).wrap_err("failed to create tombstone dir")?;
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            format!("{{\"deleted_at\":\"{}\"}}", Utc::now().to_rfc3339()),
+        )
+        .wrap_err_with(|| format!("failed to tombstone user: {id}"))
+    }
+
+    /// Whether `id` was deleted before (tombstoned). Registration treats a
+    /// tombstoned id as taken, advancing to the suffix candidates.
+    pub fn is_tombstoned(&self, id: &str) -> bool {
+        validate_user_id(id).is_ok()
+            && self
+                .users_dir
+                .join(".deleted")
+                .join(format!("{id}.json"))
+                .exists()
     }
 
     fn user_path(&self, id: &str) -> PathBuf {
@@ -227,6 +258,62 @@ fn validate_user_id(id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_tombstones_the_id_forever() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::open(temp.path()).unwrap();
+        let user = User {
+            id: "alice".into(),
+            email: "alice@x.io".into(),
+            name: "Alice".into(),
+            role: UserRole::User,
+            created_at: Utc::now(),
+            last_login_at: None,
+        };
+        store.save(&user).unwrap();
+        assert!(!store.is_tombstoned("alice"));
+        assert!(store.delete("alice").unwrap());
+        assert!(store.get("alice").unwrap().is_none());
+        assert!(store.is_tombstoned("alice"));
+        // Tombstones survive a restart and stay invisible to list().
+        let store = UserStore::open(temp.path()).unwrap();
+        assert!(store.is_tombstoned("alice"));
+        assert!(store.list().unwrap().is_empty());
+        // An explicit admin save still works; the tombstone outlives it.
+        store.save(&user).unwrap();
+        assert!(store.get("alice").unwrap().is_some());
+        assert!(store.is_tombstoned("alice"));
+    }
+
+    /// alan0x P1: an interrupted delete (record gone, marker missing) is
+    /// repaired by a retry, and a failed tombstone write keeps the record.
+    #[test]
+    fn interrupted_delete_repairs_and_failed_tombstone_keeps_the_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::open(temp.path()).unwrap();
+        let user = User {
+            id: "carol".into(),
+            email: "carol@x.io".into(),
+            name: "Carol".into(),
+            role: UserRole::User,
+            created_at: Utc::now(),
+            last_login_at: None,
+        };
+        store.save(&user).unwrap();
+        // Simulate a crash between remove_file and the tombstone write.
+        std::fs::remove_file(temp.path().join("users/carol.json")).unwrap();
+        assert!(!store.delete("carol").unwrap(), "record already gone");
+        assert!(store.is_tombstoned("carol"), "retry repaired the marker");
+
+        // A tombstone write that cannot succeed blocks the delete.
+        store.save(&user).unwrap();
+        let marker_dir = temp.path().join("users/.deleted");
+        std::fs::remove_dir_all(&marker_dir).unwrap();
+        std::fs::write(&marker_dir, "a file blocks the directory").unwrap();
+        assert!(store.delete("carol").is_err(), "tombstone write failed");
+        assert!(store.get("carol").unwrap().is_some(), "record kept");
+    }
 
     #[test]
     fn test_validate_user_id() {
