@@ -1184,6 +1184,67 @@ async fn fixed_dispatcher_keeps_terminal_native_failure_across_entry_points() {
     );
 }
 
+#[tokio::test]
+async fn tool_failure_budget_on_chat_delivery_and_code_iterations() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = ToolRegistry::with_builtins(dir.path());
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    tools.register(crate::tools::SendFileTool::new(tx).with_base_dir(dir.path()));
+    let mut script = Vec::new();
+    let mut call = |name: &str, args| {
+        let id = format!("call-{}", script.len());
+        script.push(tool_use(vec![tool_call(&id, name, args)], 1, 1));
+    };
+    let note = json!({"path":"notes.txt","content":"partial work"});
+    call("write_file", note);
+    for path in ["first.xlsx", "next.xlsx", "last.xlsx"] {
+        call("read_file", json!({"path":"notes.txt"}));
+        call("send_file", json!({"file_path":path}));
+    }
+    for attempt in 1..=5 {
+        call("exec_command", json!({"cmd":"exit 1","timeout_secs":300}));
+        call(
+            "write_file",
+            json!({"path":"notes.txt","content":format!("edit {attempt}")}),
+        );
+    }
+    script.push(end_turn("Finished iterations", 1, 1));
+    let memory = Arc::new(EpisodeStore::open(dir.path().join("memory")).await.unwrap());
+    let agent = Agent::new(
+        AgentId::new("turns"),
+        Arc::new(ScriptedProvider::new(script)),
+        tools,
+        memory,
+    )
+    .with_interactive_failure_budget(true);
+    let error = agent
+        .process_message("deliver the workbook", &[], vec![])
+        .await
+        .unwrap_err();
+    let progress = error
+        .downcast_ref::<super::super::FailedConversationProgress>()
+        .unwrap();
+    assert!(error.to_string().contains("last.xlsx"));
+    let messages = &progress.partial.messages;
+    let tool_rows = messages.iter().filter(|m| m.role == MessageRole::Tool);
+    assert_eq!(tool_rows.count(), 7);
+    let file = dir.path().join("notes.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "partial work");
+
+    let response = agent
+        .process_message("fix the failing test", &[], vec![])
+        .await
+        .unwrap();
+    let failed_commands = response
+        .messages
+        .iter()
+        .filter(|m| m.content.contains("Exit code: 1"));
+    assert_eq!(failed_commands.count(), 5);
+    assert_eq!(response.content, "Finished iterations");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "edit 5");
+}
+
 fn continuation_fixture(root: &std::path::Path, owner: &str) {
     std::fs::create_dir_all(root.join(".octos")).unwrap();
     std::fs::write(
