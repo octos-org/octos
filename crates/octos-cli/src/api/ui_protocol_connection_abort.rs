@@ -105,9 +105,8 @@ async fn abort_connection_turns(
             // connection is torn down. Bounded grace before the abort.
             active.turn_cancel.cancel();
             if let Some(prompt) = active.dispatched_prompt {
-                let _ =
-                    tokio::time::timeout(TURN_TOOL_CANCEL_GRACE, prompt.agent_finished.clone())
-                        .await;
+                let _ = tokio::time::timeout(TURN_TOOL_CANCEL_GRACE, prompt.agent_finished.clone())
+                    .await;
                 prompt.abort_and_wait(Some(&active.abort)).await;
                 prompt.persist(&session_id).await;
             } else {
@@ -226,9 +225,8 @@ async fn lock_background_grant_observation(
     session: &SessionKey,
     profile: &str,
 ) -> tokio::sync::OwnedMutexGuard<()> {
-    type GrantLocks = std::sync::Mutex<
-        HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>,
-    >;
+    type GrantLocks =
+        std::sync::Mutex<HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>;
     static LOCKS: std::sync::OnceLock<GrantLocks> = std::sync::OnceLock::new();
     let key = (session.0.clone(), profile.to_owned());
     let lock = {
@@ -382,31 +380,20 @@ async fn reject_ingress_bind(
 }
 
 #[cfg(test)]
-fn test_ingress_bind_read_gates() -> &'static std::sync::Mutex<
-    HashMap<SessionKey, Arc<tokio::sync::Semaphore>>,
-> {
+fn test_ingress_bind_read_gates()
+-> &'static std::sync::Mutex<HashMap<SessionKey, Arc<tokio::sync::Semaphore>>> {
     static GATES: std::sync::OnceLock<
         std::sync::Mutex<HashMap<SessionKey, Arc<tokio::sync::Semaphore>>>,
     > = std::sync::OnceLock::new();
     GATES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// Delay one test socket immediately before its bind-time grant read. This
-/// replaces the old active-turn lock barrier, which cannot order a read that
-/// now deliberately happens before that lock.
-#[cfg(test)]
-fn install_ingress_bind_read_gate(session: &SessionKey) -> Arc<tokio::sync::Semaphore> {
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    test_ingress_bind_read_gates()
-        .lock()
-        .unwrap()
-        .insert(session.clone(), gate.clone());
-    gate
-}
-
 #[cfg(test)]
 async fn await_ingress_bind_read_gate(session: &SessionKey) {
-    let gate = test_ingress_bind_read_gates().lock().unwrap().remove(session);
+    let gate = test_ingress_bind_read_gates()
+        .lock()
+        .unwrap()
+        .remove(session);
     if let Some(gate) = gate {
         let _permit = gate.acquire().await.expect("test bind gate remains open");
     }
@@ -419,26 +406,11 @@ async fn await_ingress_bind_read_gate(_session: &SessionKey) {}
 type IngressAdmissionGate = (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>);
 
 #[cfg(test)]
-fn test_ingress_bind_admission_gates() -> &'static std::sync::Mutex<
-    HashMap<SessionKey, IngressAdmissionGate>,
-> {
-    static GATES: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<SessionKey, IngressAdmissionGate>>,
-    > = std::sync::OnceLock::new();
+fn test_ingress_bind_admission_gates()
+-> &'static std::sync::Mutex<HashMap<SessionKey, IngressAdmissionGate>> {
+    static GATES: std::sync::OnceLock<std::sync::Mutex<HashMap<SessionKey, IngressAdmissionGate>>> =
+        std::sync::OnceLock::new();
     GATES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-#[cfg(test)]
-fn install_ingress_bind_admission_gate(session: &SessionKey) -> IngressAdmissionGate {
-    let gate = (
-        Arc::new(tokio::sync::Semaphore::new(0)),
-        Arc::new(tokio::sync::Semaphore::new(0)),
-    );
-    test_ingress_bind_admission_gates()
-        .lock()
-        .unwrap()
-        .insert(session.clone(), gate.clone());
-    gate
 }
 
 #[cfg(test)]
@@ -449,7 +421,10 @@ async fn await_ingress_bind_admission_gate(session: &SessionKey) {
         .remove(session);
     if let Some((entered, release)) = gate {
         entered.add_permits(1);
-        let _permit = release.acquire().await.expect("admission gate remains open");
+        let _permit = release
+            .acquire()
+            .await
+            .expect("admission gate remains open");
     }
 }
 
@@ -488,7 +463,15 @@ async fn bind_ingress_generation(
     ) {
         Ok(grant) if grant.created_at == scope.grant_created_at => grant,
         Ok(_) | Err(_) => {
-            return Err(reject_ingress_bind(active, contracts, ledger, scope, profile, turn_profile).await);
+            return Err(reject_ingress_bind(
+                active,
+                contracts,
+                ledger,
+                scope,
+                profile,
+                turn_profile,
+            )
+            .await);
         }
     };
     let observed = match observe_background_grant_snapshot(
@@ -502,7 +485,15 @@ async fn bind_ingress_generation(
     ) {
         Ok(observed) => observed,
         Err(_) => {
-            return Err(reject_ingress_bind(active, contracts, ledger, scope, profile, turn_profile).await);
+            return Err(reject_ingress_bind(
+                active,
+                contracts,
+                ledger,
+                scope,
+                profile,
+                turn_profile,
+            )
+            .await);
         }
     };
     let continuation = observed

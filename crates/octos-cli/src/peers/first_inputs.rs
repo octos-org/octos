@@ -446,25 +446,6 @@ fn undeclared_notice(why: &str) -> String {
     )
 }
 
-/// What each message of `slug`'s conversation that was due declared inputs
-/// carried of them, oldest first: `(delivered, report)`.
-#[cfg(test)]
-pub(crate) fn delivery_records(peers_root: &Path, slug: &str) -> Vec<(bool, InputReport)> {
-    let body = super::staged_peer_dir(peers_root, slug).and_then(|dir| {
-        peer_io::read_peer_file(&dir, REPORT_LEAF, peer_io::PEER_FILE_READ_CAP_LARGE)
-    });
-    body.iter()
-        .flat_map(|body| body.lines())
-        .map(|line| {
-            let value: serde_json::Value = serde_json::from_str(line).unwrap();
-            (
-                value["delivered"].as_bool().unwrap(),
-                serde_json::from_value(value["report"].clone()).unwrap(),
-            )
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

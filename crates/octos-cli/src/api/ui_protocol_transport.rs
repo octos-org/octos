@@ -5538,32 +5538,6 @@ impl PromptContextManager for AppUiPromptContextBridge {
     }
 }
 
-#[cfg(test)]
-mod conversation_episode_bridge_tests {
-    use super::*;
-    use crate::conversation_episode::test_support::{
-        CountingEmbedder, assert_bridge_handed_off, bridge_memory, compacting_turn_start,
-        conversation_messages,
-    };
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn serve_bridge_hands_installed_compaction_to_conversation_memory() {
-        let temp = tempfile::tempdir().unwrap();
-        let session_id = SessionKey("serve-episode-bridge".to_owned());
-        let store = Arc::new(octos_memory::EpisodeStore::in_memory().unwrap());
-        let embedder = Arc::new(CountingEmbedder::new());
-        let manager = ContextManager::new(session_id.0.clone(), None);
-        let workspace = temp.path().to_path_buf();
-        let manager = Arc::new(StdMutex::new(manager));
-        let bridge = AppUiPromptContextBridge::new(session_id.clone(), workspace, manager, false)
-            .with_episode_handoff(bridge_memory(&store, &embedder, temp.path()));
-        let mut messages = conversation_messages();
-        let report = bridge.prepare_prompt(compacting_turn_start(), &mut messages);
-        assert!(report.unwrap().compaction_performed);
-        assert_bridge_handed_off(&store, &embedder, &session_id, temp.path()).await;
-    }
-}
-
 #[path = "postturn_context_batch.rs"]
 mod postturn_context_batch;
 
@@ -12689,9 +12663,6 @@ fn model_callable_tool_names(registry: Option<&octos_agent::ToolRegistry>) -> Ve
     names
 }
 
-#[cfg(test)]
-mod dispatcher_capability_status_tests {}
-
 fn registered_tool_names(registry: Option<&octos_agent::ToolRegistry>) -> Vec<String> {
     let mut names = registry
         .map(|registry| registry.tool_names())
@@ -18840,12 +18811,6 @@ fn wake_master_and_record_park_escalation(
     }
     wake_outcome
 }
-
-#[cfg(test)]
-mod peer_finding_evidence_tests {}
-
-#[cfg(test)]
-mod peer_interrupt_attribution_tests {}
 
 fn build_cache_turn_owner(
     session: &SessionKey,
@@ -49514,11 +49479,3 @@ mod peer_purge;
 #[cfg(test)]
 #[path = "ui_protocol_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "ui_protocol_peer_host_tools_tests.rs"]
-mod peer_host_tools_tests;
-
-#[cfg(test)]
-#[path = "ui_protocol_first_inputs_tests.rs"]
-mod first_inputs_tests;

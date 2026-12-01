@@ -2695,37 +2695,6 @@ impl InProcessAgentOrchestrator {
         Ok(autonomy_agent_json(&agent))
     }
 
-    /// #2066 round 3 (codex fix 2) — TEST ONLY: the non-atomic pop lost its
-    /// last production caller when the AppUI runner moved to
-    /// [`Self::drain_and_claim_ready_continuation_for_session`]. Popping
-    /// without claiming is exactly the pop-before-claim hazard fix 2 removed
-    /// (a dispatcher that pops and then loses the claim race completes the
-    /// popped one-shot unexecuted), so no production path may use this; the
-    /// AppUI source guard additionally forbids it at the runner site. Tests
-    /// keep it as a convenient queue-inspection harness.
-    #[cfg(test)]
-    pub(crate) fn drain_ready_continuations_for_session(
-        &self,
-        session_id: &SessionKey,
-        profile_id: &str,
-        runtime_state: MasterContinuationRuntimeState,
-        max_items: usize,
-    ) -> Vec<QueuedMasterContinuation> {
-        let mut state = self.state();
-        // #27 (round-4, #18 SF3) — retry site 3: re-attempt any scatter whose
-        // persist failed before this turn drains the queue, so a recovered
-        // store durably records the join BEFORE the in-memory item is consumed
-        // (consuming it would otherwise drop the last in-process retry hook).
-        retry_pending_unpersisted_scatters(&mut state);
-        Self::drain_ready_continuations_locked(
-            &mut state,
-            session_id,
-            profile_id,
-            runtime_state,
-            max_items,
-        )
-    }
-
     /// Atomic drain-and-claim for the cross-subsystem occupancy race (#1529).
     /// Runs the enqueue + pop AND the in-flight claim under a SINGLE state
     /// lock, returning the drained continuations plus a clearing guard when
@@ -9499,17 +9468,6 @@ impl InProcessAgentOrchestrator {
             }
         }
         out
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_continuation_count_for_session_for_test(
-        &self,
-        session_id: &SessionKey,
-        profile_id: &str,
-    ) -> usize {
-        self.state()
-            .continuations
-            .pending_count_for_session(&session_id.to_string(), profile_id)
     }
 
     /// #977 Bullet 4 — self-paced "model selects next delay".

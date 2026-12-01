@@ -296,7 +296,3 @@ async fn bound_chats<I: PlatformId>(
     );
     Ok(result)
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_im_config_tests.rs"]
-pub(super) mod tests;

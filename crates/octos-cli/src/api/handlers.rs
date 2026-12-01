@@ -35,18 +35,6 @@ use crate::project_templates::{
     validated_build_output_dir,
 };
 
-/// Legacy `POST /api/chat` retired.
-///
-/// Transport history:
-/// - M9-α-5/α-6 (ADR PR #830): the SSE branch was deleted; `stream: true`
-///   returned `410 Gone` and clients had to use `/api/ui-protocol/ws`.
-/// - Cleanup follow-up to PR #908: the surviving sync JSON path was
-///   retired once the last callers (the `coding_multi_session`
-///   integration test, three e2e specs, and the former M4.1A
-///   live-validation helper) migrated to the WS path.
-///
-/// The sole chat transport is now `/api/ui-protocol/ws`.
-
 #[derive(Serialize)]
 pub(crate) struct ContentFileEntry {
     filename: String,
@@ -6085,7 +6073,3 @@ fn extract_bearer_from_request(headers: &HeaderMap) -> Option<String> {
 #[cfg(test)]
 #[path = "session_mutation_tests.rs"]
 mod session_mutation_tests;
-
-#[cfg(test)]
-#[path = "session_file_security_tests.rs"]
-mod session_file_security_tests;

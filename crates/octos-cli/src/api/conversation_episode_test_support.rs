@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use octos_agent::{PromptContextPhase, PromptContextRequest};
 use octos_core::{Message, MessageRole, SessionKey};
 use octos_llm::EmbeddingProvider;
-use octos_memory::{Episode, EpisodeSource, EpisodeStore, RecallConfig, RecallStore};
+use octos_memory::{Episode, EpisodeSource, EpisodeStore};
 
 use super::{BridgeMemoryContext, conversation_episode_id};
 
@@ -31,10 +31,6 @@ impl CountingEmbedder {
             texts: Mutex::new(Vec::new()),
             width,
         }
-    }
-
-    pub(crate) fn texts(&self) -> Vec<String> {
-        self.texts.lock().unwrap().clone()
     }
 }
 
@@ -91,56 +87,6 @@ pub(crate) fn bridge_memory(
     }
 }
 
-/// A canonical recall index in `dir`, as wide as [`CountingEmbedder`]'s vectors.
-pub(crate) fn canonical_recall(dir: &Path) -> Arc<RecallStore> {
-    canonical_recall_at(dir, 3)
-}
-
-/// [`canonical_recall`] for vectors `dimension` wide.
-pub(crate) fn canonical_recall_at(dir: &Path, dimension: usize) -> Arc<RecallStore> {
-    let config = RecallConfig {
-        dimension,
-        ..RecallConfig::default()
-    };
-    Arc::new(RecallStore::open(dir.join("recall"), config).unwrap())
-}
-
-/// The recall store at `dir/recall` as a second process gets it while the
-/// canonical handle holds `recall.redb`: in memory only.
-pub(crate) fn degraded_recall(dir: &Path) -> Arc<RecallStore> {
-    let recall = RecallStore::open_or_degraded(dir.join("recall"), test_recall_config());
-    let recall = Arc::new(recall.unwrap());
-    assert!(recall.is_degraded());
-    recall
-}
-
-fn test_recall_config() -> RecallConfig {
-    RecallConfig {
-        dimension: 3,
-        ..RecallConfig::default()
-    }
-}
-
-/// The episode's stored body, its recall record and both vectors all come
-/// from `text`, and the episode needs no vector backfill (#3228 review).
-pub(crate) async fn assert_indexes_agree(
-    store: &EpisodeStore,
-    recall: &RecallStore,
-    episode_id: &str,
-    text: &str,
-) {
-    let stored = store.get_by_id(episode_id).await.unwrap().unwrap();
-    assert_eq!(stored.summary, text);
-    let record = recall
-        .get(&format!("episode:{episode_id}"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.abstract_, text);
-    assert_eq!(recall.needs_vectors(&[record]).unwrap(), [false]);
-    let pending = store.episodes_needing_vectors().await.unwrap();
-    assert!(pending.iter().all(|(id, _)| id != episode_id));
-}
-
 /// A turn-start request with a one-token window, so any history compacts.
 pub(crate) fn compacting_turn_start() -> PromptContextRequest {
     PromptContextRequest {
@@ -188,14 +134,4 @@ pub(crate) async fn wait_for_embed_calls(embedder: &CountingEmbedder, expected: 
     .await
     .expect("conversation episode embedding did not finish within 30s");
     assert_eq!(embedder.calls.load(Ordering::SeqCst), expected);
-}
-
-pub(crate) async fn wait_for_store_idle(store: &Arc<EpisodeStore>) {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while Arc::strong_count(store) != 1 {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("conversation episode handoff tasks did not finish within 30s");
 }

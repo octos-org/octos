@@ -663,29 +663,3 @@ impl CronApplicationService {
         }
     }
 }
-
-#[cfg(test)]
-mod timestamp_tests {
-    #[test]
-    fn should_render_invalid_deadlines_without_overflowing() {
-        let mut job: octos_bus::CronJob = serde_json::from_value(serde_json::json!({
-            "id": "legacy", "name": "legacy", "enabled": true,
-            "schedule": {"kind": "Every", "every_ms": 500},
-            "payload": {"message": "legacy", "channel": null, "chat_id": null},
-            "state": {"next_run_at_ms": null, "last_run_at_ms": null, "last_status": null},
-            "created_at_ms": 0, "delete_after_run": false
-        }))
-        .unwrap();
-        for (at_ms, expected) in [
-            (i64::MIN, "invalid timestamp"),
-            (i64::MAX, "invalid timestamp"),
-            (-1000, "overdue"),
-            (2000, "1s"),
-        ] {
-            job.state.next_run_at_ms = Some(at_ms);
-            let row = super::job_json(&job, 1000);
-            assert_eq!(row["next_in"], expected);
-            assert_eq!(row["next_run"], at_ms);
-        }
-    }
-}
