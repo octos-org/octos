@@ -14,7 +14,7 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "moduleDetection": "force",
-    "types": ["node", "vitest/globals"]
+    "types": ["node"]
   },
   "include": ["src"]
 }
