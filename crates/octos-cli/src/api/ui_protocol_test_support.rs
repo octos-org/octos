@@ -1620,7 +1620,7 @@ pub(crate) async fn hydrate_now(
         None,
         features,
         "h".into(),
-        serde_json::from_value(params).unwrap(),
+        serde_json::from_value(params).expect("valid session/hydrate fixture parameters"),
     )
     .await;
     let response = recv_rpc_json(&mut rx).await;
