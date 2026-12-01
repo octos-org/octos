@@ -85,47 +85,6 @@ impl Error {
             .with_suggestion("Run 'octos list' to see available tasks")
     }
 
-    /// API key not set error.
-    pub fn api_key_not_set(provider: impl Into<String>, env_var: impl Into<String>) -> Self {
-        let provider = provider.into();
-        let env_var = env_var.into();
-        Self::new(ErrorKind::ApiKeyNotSet {
-            provider: provider.clone(),
-            env_var: env_var.clone(),
-        })
-        .with_suggestion(format!(
-            "Set the API key:\n    export {env_var}=your-api-key\n  Or add to .octos/config.json:\n    {{\"api_key_env\": \"{env_var}\"}}"
-        ))
-    }
-
-    /// Unknown provider error.
-    pub fn unknown_provider(provider: impl Into<String>) -> Self {
-        Self::new(ErrorKind::UnknownProvider(provider.into()))
-            .with_suggestion("Supported providers: 'anthropic', 'openai'")
-    }
-
-    /// API error.
-    pub fn api_error(provider: impl Into<String>, status: u16, body: impl Into<String>) -> Self {
-        let provider = provider.into();
-        let body = body.into();
-
-        let suggestion = match status {
-            401 => "Check that your API key is valid and not expired",
-            403 => "Check that your API key has the required permissions",
-            429 => "Rate limited. Wait a moment and try again, or reduce request frequency",
-            504 => "Gateway timeout. The provider may be overloaded, try again later",
-            500..=599 => "Server error on provider side. Try again later",
-            _ => "Check the provider's API documentation for this error code",
-        };
-
-        Self::new(ErrorKind::ApiError {
-            provider,
-            status,
-            body,
-        })
-        .with_suggestion(suggestion)
-    }
-
     /// Tool error.
     pub fn tool_error(tool: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(ErrorKind::ToolError {
@@ -153,14 +112,6 @@ impl Error {
     pub fn llm_error(provider: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(ErrorKind::LlmError {
             provider: provider.into(),
-            message: message.into(),
-        })
-    }
-
-    /// Channel error.
-    pub fn channel_error(channel: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::ChannelError {
-            channel: channel.into(),
             message: message.into(),
         })
     }
@@ -247,28 +198,5 @@ impl From<serde_json::Error> for Error {
 impl From<eyre::Report> for Error {
     fn from(e: eyre::Report) -> Self {
         Self::new(ErrorKind::Other(e))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_error_display_truncates_long_body() {
-        let long_body = "x".repeat(500);
-        let err = Error::api_error("test", 400, &long_body);
-        let msg = err.to_string();
-        // Body should be truncated
-        assert!(msg.contains("..."));
-        assert!(msg.len() < long_body.len() + 100);
-    }
-
-    #[test]
-    fn test_source_returns_io_error() {
-        use std::error::Error as StdError;
-        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
-        let err: Error = io_err.into();
-        assert!(err.source().is_some());
     }
 }

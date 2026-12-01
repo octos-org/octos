@@ -17,7 +17,6 @@ use crate::{Message, SessionKey, TaskId};
 /// Stable app UI API identifier.
 pub const APP_UI_API_V1: &str = "octos-app-ui/v1alpha1";
 
-pub type AppUiInputItem = ui_protocol::InputItem;
 pub type AppUiOpenSession = SessionOpenParams;
 pub type AppUiSubmitPrompt = TurnStartParams;
 pub type AppUiInterruptTurn = TurnInterruptParams;
@@ -30,16 +29,7 @@ pub type AppUiRestartTaskFromNode = TaskRestartFromNodeParams;
 pub type AppUiReadTaskOutput = TaskOutputReadParams;
 pub type AppUiBackendEvent = UiNotification;
 pub type AppUiProgress = UiProgressEvent;
-pub type AppUiCommandResult = ui_protocol::UiRpcResult;
 pub type AppUiCommandResultKind = ui_protocol::UiResultKind;
-pub type AppUiSessionOpened = ui_protocol::SessionOpened;
-pub type AppUiTurnStarted = ui_protocol::TurnStartedEvent;
-pub type AppUiTurnCompleted = ui_protocol::TurnCompletedEvent;
-pub type AppUiTurnError = ui_protocol::TurnErrorEvent;
-pub type AppUiMessageDelta = ui_protocol::MessageDeltaEvent;
-pub type AppUiTaskUpdated = ui_protocol::TaskUpdatedEvent;
-pub type AppUiTaskOutputDelta = ui_protocol::TaskOutputDeltaEvent;
-pub type AppUiWarning = ui_protocol::WarningEvent;
 
 /// Launch-time client preferences for an app UI backend.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -139,10 +129,6 @@ impl AppUiCommand {
         }
     }
 
-    pub fn first_server_result_kind(&self) -> Option<AppUiCommandResultKind> {
-        ui_protocol::first_server_result_kind_for_method(self.method())
-    }
-
     pub fn into_protocol(self) -> UiCommand {
         match self {
             Self::OpenSession(params) => UiCommand::SessionOpen(params),
@@ -182,13 +168,6 @@ impl AppUiEvent {
         Self::Protocol(notification)
     }
 
-    pub fn as_protocol(&self) -> Option<&AppUiBackendEvent> {
-        match self {
-            Self::Protocol(notification) => Some(notification),
-            _ => None,
-        }
-    }
-
     pub fn into_protocol(self) -> Option<AppUiBackendEvent> {
         match self {
             Self::Protocol(notification) => Some(notification),
@@ -198,28 +177,6 @@ impl AppUiEvent {
 
     pub fn from_progress(progress: AppUiProgress) -> Self {
         Self::Progress(progress)
-    }
-
-    pub fn as_progress(&self) -> Option<&AppUiProgress> {
-        match self {
-            Self::Progress(progress) => Some(progress),
-            _ => None,
-        }
-    }
-
-    pub fn into_progress(self) -> Option<AppUiProgress> {
-        match self {
-            Self::Progress(progress) => Some(progress),
-            _ => None,
-        }
-    }
-
-    pub fn protocol_method(&self) -> Option<&'static str> {
-        match self {
-            Self::Protocol(notification) => Some(notification.method()),
-            Self::Progress(progress) => Some(progress.method()),
-            Self::Snapshot(_) | Self::Status(_) | Self::Error(_) => None,
-        }
     }
 
     pub fn status(message: impl Into<String>) -> Self {
