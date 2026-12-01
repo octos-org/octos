@@ -92,10 +92,20 @@ fn render_contained_file_as_additions(root: &Path, relative: &Path) -> Option<St
         cap_primitives::fs::open_ambient_dir(root, cap_primitives::ambient_authority()).ok()?;
     let mut options = cap_primitives::fs::OpenOptions::new();
     options.read(true);
+    // O_NONBLOCK: an untracked FIFO must not block this thread in open()
+    // waiting for a writer; the handle check below then refuses it.
+    #[cfg(unix)]
+    cap_primitives::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
     let file = cap_primitives::fs::open(&root_dir, relative, &options).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
         return None;
     }
+    #[cfg(unix)]
+    let executable = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    let executable = false;
+    let mode = if executable { "100755" } else { "100644" };
     let mut bytes = Vec::new();
     file.take(MAX_DIFF_PREVIEW_BYTES as u64)
         .read_to_end(&mut bytes)
@@ -114,10 +124,18 @@ fn render_contained_file_as_additions(root: &Path, relative: &Path) -> Option<St
         }
         Err(_) => return None,
     };
-    let quoted = display_path.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut diff = format!(
-        "diff --git \"a/{quoted}\" \"b/{quoted}\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/{quoted}\"\n"
-    );
+    // Quote like git: only paths with `"`, `\` or non-printable-ASCII bytes.
+    let (a, b) = if display_path
+        .bytes()
+        .all(|b| b.is_ascii_graphic() || b == b' ')
+        && !display_path.contains(['"', '\\'])
+    {
+        (format!("a/{display_path}"), format!("b/{display_path}"))
+    } else {
+        let escaped = display_path.replace('\\', "\\\\").replace('"', "\\\"");
+        (format!("\"a/{escaped}\""), format!("\"b/{escaped}\""))
+    };
+    let mut diff = format!("diff --git {a} {b}\nnew file mode {mode}\n--- /dev/null\n+++ {b}\n");
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if !lines.is_empty() {
         diff.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
@@ -172,7 +190,14 @@ mod file_mutation_diff_toctou_tests {
         let root = repo.canonicalize().unwrap();
         let relative = std::path::Path::new("app/new.txt");
         let diff = super::render_contained_file_as_additions(&root, relative).unwrap();
-        assert!(diff.contains("new file mode 100644\n--- /dev/null\n+++ \"b/app/new.txt\""));
+        assert!(diff.contains("new file mode 100644\n--- /dev/null\n+++ b/app/new.txt"));
+        // An untracked FIFO is refused without blocking in open().
+        std::process::Command::new("mkfifo")
+            .arg(repo.join("app/pipe"))
+            .status()
+            .unwrap();
+        let fifo = std::path::Path::new("app/pipe");
+        assert_eq!(super::render_contained_file_as_additions(&root, fifo), None);
         assert!(diff.contains("@@ -0,0 +1,2 @@\n+SAFE_IN_REPO\n+end\n\\ No newline"));
         std::fs::rename(repo.join("app"), repo.join("app.bak")).unwrap();
         std::os::unix::fs::symlink(&outside, repo.join("app")).unwrap();
