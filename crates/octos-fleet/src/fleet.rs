@@ -33,11 +33,11 @@ use octos_core::task_inputs::DeclaredInput;
 
 use crate::grant::WorkerGrant;
 use crate::records::{
-    AcceptanceCriterion, AcceptanceVerdict, ChildStatus, DecisionKind, DurablePlan,
-    EscalationRequest, EvidenceRef, FailingTest, FleetBudget, FleetChildRecord, FleetStatus,
-    PlanTask, SCHEMA_VERSION, Verifier,
+    AcceptanceCriterion, AcceptanceVerdict, ChildResultSnapshot, ChildStatus, DecisionKind,
+    DurablePlan, EscalationRequest, EvidenceRef, FailingTest, FleetBudget, FleetChildRecord,
+    FleetStatus, PlanTask, SCHEMA_VERSION, Verifier,
 };
-use crate::store::{FleetKernelStore, PlanMutateOutcome};
+use crate::store::{CompleteOutcome, FleetKernelStore, PlanMutateOutcome};
 
 // ---------------------------------------------------------------------------
 // Inputs
@@ -546,6 +546,56 @@ impl Fleet {
         Ok(outcome)
     }
 
+    /// Record an executor result for one attempt: persist the
+    /// [`AcceptanceVerdict`] (which carries evidence) via the store's
+    /// four-part `complete_child` CAS, append a `Complete`
+    /// [`DecisionEntry`], and re-resolve dependents' readiness so a
+    /// newly-`Succeeded` task unblocks the tasks that depend on it.
+    ///
+    /// Returns the typed [`CompleteOutcome`]: `Superseded` (a stale / late
+    /// attempt failing the CAS predicate) changes nothing and appends no
+    /// decision.
+    ///
+    /// PR-2 has no executor, so the store's `result_snapshot` is synthesized
+    /// from the verdict + `actual_tokens`; PR 3's executor threads the real
+    /// `TaskResult` snapshot.
+    pub async fn record_outcome(
+        &self,
+        task_id: &str,
+        attempt_id: &str,
+        verdict: AcceptanceVerdict,
+        actual_tokens: u64,
+        owner_epoch: u64,
+        now_ms: u64,
+    ) -> Result<CompleteOutcome> {
+        let snapshot = snapshot_from_verdict(&verdict, actual_tokens);
+        let note = describe_verdict(task_id, &verdict);
+
+        let outcome = self
+            .store
+            .complete_child(
+                &self.fleet_id,
+                task_id,
+                attempt_id,
+                verdict,
+                snapshot,
+                actual_tokens,
+                owner_epoch,
+                now_ms,
+            )
+            .await?;
+
+        // The completion is durable. Both follow-ons are best-effort — the
+        // decision log is advisory, and the eager readiness promotion is only
+        // an optimization (ready_tasks self-heals a miss). Neither may turn a
+        // committed completion into an Err (round-2 P2).
+        if outcome == CompleteOutcome::Completed {
+            self.note(DecisionKind::Complete, &note, now_ms).await;
+            self.resolve_ready(now_ms).await;
+        }
+        Ok(outcome)
+    }
+
     /// True iff every task in the current plan has an `Accepted` child
     /// (`ChildStatus::Succeeded`). A `Failed` / `Cancelled` task is terminal
     /// but *not* accepted, so it holds completion open. An empty plan is
@@ -616,6 +666,39 @@ impl Fleet {
                 "octos-fleet: decision-log append failed for fleet {} (non-fatal): {e}",
                 self.fleet_id
             );
+        }
+    }
+
+    /// Eagerly re-resolve readiness after a completion: promote every
+    /// `Planned` child whose deps are now all `Succeeded` (via the store's
+    /// `mark_ready`, a no-op otherwise). Best-effort — a missed promotion is
+    /// self-healed by [`Fleet::ready_tasks`] (round-2 P1), so this is only an
+    /// optimization to show `Ready` promptly in `view`/`summary`; a failure
+    /// must not fail the committed completion (round-2 P2).
+    async fn resolve_ready(&self, now_ms: u64) {
+        let children = match self.store.list_children(&self.fleet_id).await {
+            Ok(children) => children,
+            Err(e) => {
+                eprintln!(
+                    "octos-fleet: eager readiness resolve skipped for fleet {} (non-fatal): {e}",
+                    self.fleet_id
+                );
+                return;
+            }
+        };
+        for c in &children {
+            if c.status == ChildStatus::Planned {
+                if let Err(e) = self
+                    .store
+                    .mark_ready(&self.fleet_id, &c.child_id, now_ms)
+                    .await
+                {
+                    eprintln!(
+                        "octos-fleet: eager mark_ready({}) failed (non-fatal): {e}",
+                        c.child_id
+                    );
+                }
+            }
         }
     }
 
@@ -960,6 +1043,39 @@ fn verdict_evidence(verdict: Option<&AcceptanceVerdict>) -> Vec<EvidenceRef> {
     match verdict {
         Some(AcceptanceVerdict::Accepted { evidence }) => evidence.clone(),
         _ => Vec::new(),
+    }
+}
+
+/// Synthesize the store's `result_snapshot` from a verdict (PR-2 stand-in;
+/// PR 3's executor supplies the real `TaskResult` snapshot).
+fn snapshot_from_verdict(verdict: &AcceptanceVerdict, tokens: u64) -> ChildResultSnapshot {
+    match verdict {
+        AcceptanceVerdict::Accepted { .. } => ChildResultSnapshot {
+            output: "accepted".into(),
+            success: true,
+            tokens_used: tokens,
+            files: Vec::new(),
+            error: None,
+        },
+        AcceptanceVerdict::Rejected { reason } | AcceptanceVerdict::Terminated { reason } => {
+            ChildResultSnapshot {
+                output: String::new(),
+                success: false,
+                tokens_used: tokens,
+                files: Vec::new(),
+                error: Some(reason.clone()),
+            }
+        }
+    }
+}
+
+fn describe_verdict(task_id: &str, verdict: &AcceptanceVerdict) -> String {
+    match verdict {
+        AcceptanceVerdict::Accepted { evidence } => {
+            format!("{task_id}: accepted ({} evidence)", evidence.len())
+        }
+        AcceptanceVerdict::Rejected { reason } => format!("{task_id}: rejected — {reason}"),
+        AcceptanceVerdict::Terminated { reason } => format!("{task_id}: terminated — {reason}"),
     }
 }
 

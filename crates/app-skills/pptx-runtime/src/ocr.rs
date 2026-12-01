@@ -48,7 +48,7 @@ pub fn recognize(ctx: &Context, req: &Value) -> Result<Value> {
     Ok(result)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn pixel_quad(points: [[f64; 2]; 4], width: u32, height: u32) -> Result<([[f64; 2]; 4], [f64; 4])> {
     ensure!(
         points.iter().flatten().all(|n| n.is_finite()),

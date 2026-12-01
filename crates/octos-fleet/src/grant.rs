@@ -215,6 +215,24 @@ impl WorkerGrant {
         }
     }
 
+    /// #1976 — whether this grant carries a per-path write fence.
+    /// `Some(_)` (even the empty read-only list) is a fence; `None` is the
+    /// pre-#1976 binary behaviour.
+    pub fn has_write_fence(&self) -> bool {
+        self.write_paths.is_some()
+    }
+
+    /// The granted tool names, deduplicated + sorted — the closed-worker audit
+    /// key. The built registry's `tool_names()` must equal this exactly ("what
+    /// the operator granted, nothing more"). Dedup matches the registry, which
+    /// keys tools by name, so a grant that repeats a name still audits cleanly.
+    pub fn sorted_tools(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tools.clone();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// Reject a grant the host cannot honor:
     /// - a tool outside [`GRANTABLE_TOOLS`] (the host cannot build it),
     /// - a web tool under [`NetworkGrant::None`] (a network tool with no

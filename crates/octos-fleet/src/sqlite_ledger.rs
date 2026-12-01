@@ -708,6 +708,116 @@ impl GoalLedger {
         Ok(())
     }
 
+    /// #1957 — upsert the goal row with its REAL fields. `create_goal` was the
+    /// only writer and callers used a placeholder (objective empty, status
+    /// stale, tokens 0) purely to satisfy the findings/escalations FK, so an
+    /// audit of the ledger saw no real goal state. This writes the authoritative
+    /// objective/status/tokens/budget on first use AND keeps them fresh on every
+    /// later call. `created_at_ms` and `revision` are preserved on conflict.
+    ///
+    /// #1957 codex #2 — the UPDATE is GUARDED so a stale snapshot cannot undo a
+    /// newer one. Three clauses:
+    ///  1. `updated_at_ms >=`: only overwrite when the incoming snapshot is at
+    ///     least as new as the stored row. Both producers (the transition sync
+    ///     and the finding/escalation path) capture `status` and `updated_at_ms`
+    ///     together under the orchestrator state lock, so a stale status always
+    ///     carries a stale timestamp and this clause rejects it. `>=` (not `>`)
+    ///     keeps same-instant re-writes of the SAME state idempotent.
+    ///  2. `tokens_used >=` (#1965 codex round): the counter is MONOTONIC per
+    ///     `goal_id` — every in-memory writer only ever `saturating_add`s, a
+    ///     replacement goal mints a FRESH goal_id (different ledger file), and
+    ///     re-activation never resets counters. Two peers finishing in the
+    ///     SAME millisecond tie on clause 1, so without this clause the
+    ///     smaller charge upserting second would roll the durable counter
+    ///     backwards while memory holds the higher total.
+    ///  3. never downgrade a `complete` row to a non-`complete` status. This is
+    ///     defence-in-depth against the millisecond-resolution tie the `>=`
+    ///     clause alone cannot break: `complete` is terminal for a given
+    ///     `goal_id` (re-activation mints a FRESH goal_id), so no legitimate
+    ///     writer ever moves an existing `complete` row back to active/blocked.
+    ///     `blocked` is deliberately NOT protected — a blocked goal is
+    ///     user-resumable to `active` under the same id.
+    ///     #2066 round 2 (codex R3) — `cleared` joins `complete` as an
+    ///     immutable STATUS: an under-budget snapshot must not resurrect a
+    ///     cleared row to `active`. Counters on a cleared row may still
+    ///     accrue via [`Self::settle_cleared_goal_cost_delta`] (the
+    ///     post-clear settle path), which never touches status.
+    ///
+    /// #1973 fix-round — returns whether the write was ADMITTED (`true`: the
+    /// row was inserted, or the guarded update fired), via SQLite's
+    /// rows-changed count. A guarded rejection returns `false`, so an
+    /// administrative STATUS sync (park/clear) whose snapshot carries stale
+    /// lower counters can detect the loss and retry once with max'd monotonic
+    /// fields — instead of silently leaving the row on its old status while a
+    /// decision row claims the transition happened.
+    /// #2063 — the VALUES status expression enforces the activation guard on
+    /// the snapshot's OWN arithmetic (`active` while `tokens_used >=
+    /// token_budget` lands `budget_limited`); `excluded.status` picks up the
+    /// transformed value, so the guard covers the insert arm AND the update
+    /// arm with one expression. Defense-in-depth here — the reachable hole is
+    /// the status-only [`Self::cas_goal_status`] — but the invariant lives in
+    /// every write of this family, not in its callers.
+    /// #2068 — `time_used_seconds` joins the SET list as a per-column
+    /// MAX-merge, and the three admission clauses above are deliberately left
+    /// alone. Adding a fourth (`excluded.time_used_seconds >=
+    /// goals.time_used_seconds`) would make the guard STRICTER and newly
+    /// REJECT whole writes that land today: the counters are advanced
+    /// independently by each process's own in-memory record, so a peer
+    /// snapshot can legitimately carry higher tokens and lower seconds, and a
+    /// row-level rejection would throw away its token update too. The
+    /// MAX-merge gives the new dimension the same monotonic protection clause
+    /// 2 gives tokens, without touching WHICH writes are admitted.
+    ///
+    /// ## KNOWN LOSS — a stale writer base drops an increment (#2083)
+    ///
+    /// The MAX-merge keeps the stored value from going BACKWARDS; it does not
+    /// guarantee the increment lands. This upsert takes an ABSOLUTE snapshot,
+    /// so when the writer's own base lags the durable row the increment is
+    /// unrecoverable from the two values SQL can see. Reachable today:
+    /// `persist_goal_state_with_store` discards store-write errors
+    /// (`let _ = store.append_event(…)`) and goal restoration trusts the
+    /// supervisor metadata it finds (`supervisor_metadata_u64(…,
+    /// "time_used_seconds").unwrap_or(0)`), so memory can restart behind the
+    /// ledger. Row `time = 20`, memory restored at `10`, a turn adds `5`
+    /// (`charge_goal_tokens_gated`) → snapshot `15`, admitted because the
+    /// TOKEN clause passes, and `MAX(20, 15)` stores `20` when the true
+    /// cumulative value is `25`.
+    ///
+    /// This is a property of the absolute-snapshot sync, not of time: a
+    /// lagging TOKEN base makes clause 2 reject the whole write instead, which
+    /// also fails to record the increment. Fixing it properly means
+    /// delta-aware settlement, or reconciling the writer's base against the
+    /// durable row inside one transaction — a change to how the orchestrator
+    /// syncs, tracked in #2083 and deliberately out of scope here. Until then,
+    /// ordinary NON-cleared time accounting can under-count by one turn's
+    /// increment whenever the supervisor base lags the ledger. The cleared-goal
+    /// settle path does NOT have this hole: it writes true deltas
+    /// ([`Self::settle_cleared_goal_cost_delta`]).
+    pub fn upsert_goal(&self, goal: &Goal) -> Result<bool> {
+        const TAIL: &str = "
+             ON CONFLICT(goal_id) DO UPDATE SET
+                 objective = excluded.objective,
+                 status = excluded.status,
+                 tokens_used = excluded.tokens_used,
+                 token_budget = excluded.token_budget,
+                 continuations_used = excluded.continuations_used,
+                 time_used_seconds = MAX(goals.time_used_seconds, excluded.time_used_seconds),
+                 updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= goals.updated_at_ms
+               AND excluded.tokens_used >= goals.tokens_used
+               AND NOT (goals.status = 'complete' AND excluded.status <> 'complete')
+               AND NOT (goals.status = 'cleared' AND excluded.status <> 'cleared')";
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::ensure_goals_time_column(&tx)?;
+        let admitted = tx.execute(
+            &format!("{}{TAIL}", Self::GOALS_INSERT_HEAD),
+            Self::goals_insert_params(goal).as_slice(),
+        )?;
+        tx.commit()?;
+        Ok(admitted > 0)
+    }
+
     /// Upsert a goal snapshot whose token/time values are a STABLE counter
     /// base, excluding every delta owned by [`Self::charge_goal_counters`].
     /// Unlike [`Self::upsert_goal`], this writer MAX-merges both cost columns
@@ -885,6 +995,21 @@ impl GoalLedger {
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    /// #1973 fix-round — number of decision rows recorded for `goal_id`. The
+    /// audit-side counterpart to [`Self::append_decision`]: the transition
+    /// sync appends a decision ONLY when the goals-row actually reflects the
+    /// transition, and this reader lets callers (and tests) verify the two
+    /// never diverge.
+    pub fn count_decisions(&self, goal_id: &str) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM decisions WHERE goal_id = ?1",
+            params![goal_id],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
     }
 
     /// Get a goal by ID.
@@ -1124,6 +1249,76 @@ impl GoalLedger {
         Ok(rows.next().transpose()?)
     }
 
+    /// #2054 — settle a task's status. This is the writer whose absence left
+    /// every row frozen on the `"running"` FK stub it was inserted with, so
+    /// `task_status_counts` could only ever answer `{"running": N}` and a goal
+    /// could never observe its own work finishing.
+    ///
+    /// Returns `Ok(true)` when the row actually moved, `Ok(false)` for an
+    /// accepted no-op. A no-op is NOT an error: the caller is
+    /// `TaskSupervisor`'s terminal sink, which legitimately fires for tasks
+    /// that have no ledger row (never bound to a goal) and can fire more than
+    /// once for one task, because the strangler wiring keeps the legacy
+    /// `on_change` / `on_failure` callbacks alive alongside `on_terminal`.
+    ///
+    /// The guard is deliberately a first-terminal-wins rule rather than a
+    /// caller-supplied CAS pair like [`Self::cas_goal_status`]. The terminal
+    /// sink does not know what the ledger currently holds — it knows only what
+    /// just happened to the task — so demanding an `expected_status` would
+    /// force a read-then-write race at exactly the layer that must stay
+    /// fire-and-forget. Encoding the rule in the `WHERE` clause makes
+    /// redelivery and out-of-order delivery both harmless in one statement:
+    ///
+    /// - absent row                   → 0 rows → `false`
+    /// - no verdict (`-1`) → any rank → 1 row  → `true`
+    /// - equal rank redelivery        → guard excludes → `false` (first wins)
+    /// - lower rank after higher      → guard excludes → `false`
+    /// - higher rank after lower      → 1 row  → `true`
+    /// - non-terminal refresh after any verdict → guard excludes → `false`
+    ///
+    /// #2055 review round 4 — terminal writes route through
+    /// [`Self::settle_task_status`]'s authority-rank rule (see
+    /// [`TaskSettleAuthority`]); this string-status compatibility form maps
+    /// `"complete"` → `Completion` and `"failed"` → `FinalFailure`
+    /// (owner-final — the historical semantics of this API), and treats any
+    /// other status as a non-terminal refresh admitted only while the row
+    /// carries no terminal verdict.
+    ///
+    /// Requires the migrated schema: every statement here references the
+    /// `authority` column, so production callers reach this only through
+    /// connections opened by [`Self::open_with_busy_retry`] (which runs the
+    /// migration) or on databases created by the current schema batch.
+    ///
+    /// Fidelity note: cancellation is collapsed into failure upstream
+    /// (`TerminalOutcome` has no `Cancelled`; the change-feed settle maps
+    /// `TaskStatus::Cancelled` to `FinalFailure` too), so a cancelled task
+    /// lands here as `"failed"` and the two are indistinguishable in the
+    /// ledger — distinguishable only through the authority rank.
+    pub fn update_task_status(
+        &self,
+        task_id: &str,
+        new_status: &str,
+        updated_at_ms: u64,
+    ) -> Result<bool> {
+        match new_status {
+            "complete" => {
+                self.settle_task_status(task_id, TaskSettleAuthority::Completion, updated_at_ms)
+            }
+            "failed" => {
+                self.settle_task_status(task_id, TaskSettleAuthority::FinalFailure, updated_at_ms)
+            }
+            _ => {
+                let conn = self.conn.lock().unwrap();
+                let changed = conn.execute(
+                    "UPDATE tasks SET status = ?1, updated_at_ms = ?2
+                     WHERE task_id = ?3 AND authority < 0",
+                    params![new_status, updated_at_ms, task_id],
+                )?;
+                Ok(changed > 0)
+            }
+        }
+    }
+
     /// #2055 review round 4 — the ONE terminal admission rule: the write
     /// lands iff its authority rank is STRICTLY greater than the row's
     /// stored rank (first-wins within equal rank), and both the status and
@@ -1152,6 +1347,34 @@ impl GoalLedger {
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    /// #2055 review round 3 — every task row bound to `goal_id`, oldest
+    /// first. Read-side companion to [`Self::task_status_counts`] for
+    /// callers that need titles/status rather than aggregates.
+    pub fn tasks_for_goal(&self, goal_id: &str) -> Result<Vec<Task>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT task_id, goal_id, title, detail, status, assigned_peer, created_at_ms, updated_at_ms
+             FROM tasks WHERE goal_id = ?1 ORDER BY created_at_ms, task_id",
+        )?;
+        let rows = stmt.query_map(params![goal_id], |row| {
+            Ok(Task {
+                task_id: row.get(0)?,
+                goal_id: row.get(1)?,
+                title: row.get(2)?,
+                detail: row.get(3)?,
+                status: row.get(4)?,
+                assigned_peer: row.get(5)?,
+                created_at_ms: row.get(6)?,
+                updated_at_ms: row.get(7)?,
+            })
+        })?;
+        let mut tasks = Vec::new();
+        for task in rows {
+            tasks.push(task?);
+        }
+        Ok(tasks)
     }
 
     /// #2056 — every task row of `goal_id` a reconciliation pass may still
@@ -1220,6 +1443,19 @@ impl GoalLedger {
             tasks.push(task?);
         }
         Ok(tasks)
+    }
+
+    /// #2056 — the persisted terminal-authority rank of one task row, or
+    /// `None` when the row does not exist. `-1` means no terminal verdict has
+    /// been recorded; see [`TaskSettleAuthority::rank`] for the ordering.
+    pub fn task_authority(&self, task_id: &str) -> Result<Option<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT authority FROM tasks WHERE task_id = ?1")?;
+        let mut rows = stmt.query(params![task_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
     }
 
     /// #2056 — SQLite's `PRAGMA data_version` for this connection: a counter
@@ -1300,6 +1536,12 @@ impl GoalLedger {
             |row| row.get(0),
         )?;
         Ok(stored)
+    }
+
+    /// #20b — convenience readers for the main-tree owner goal. `None` until
+    /// a goal claims the tree; persists across restarts with the ledger file.
+    pub fn main_tree_owner_goal(&self) -> Result<Option<String>> {
+        self.kv_get(Self::MAIN_TREE_OWNER_KEY)
     }
 
     /// #20b — claim main-tree ownership for `goal_id`, first-writer-wins.

@@ -136,6 +136,16 @@ impl Reader {
         }
     }
 
+    /// Whether robots.txt is being applied.
+    pub fn respects_robots(&self) -> bool {
+        self.cfg.respect_robots
+    }
+
+    /// Origins whose robots.txt was requested (0 when robots is off).
+    pub fn robots_origins_requested(&self) -> usize {
+        self.robots.origins_requested()
+    }
+
     /// robots.txt decision for `url`: `Ok(crawl_delay)` or `Err(reason)`
     /// (`robots`, `robots_unreachable`, `invalid_url`). Always `Ok(None)`
     /// without any request when robots is off.

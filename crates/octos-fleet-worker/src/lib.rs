@@ -155,6 +155,18 @@ impl AgentFactory {
         }
     }
 
+    /// Override the agent-loop iteration ceiling.
+    pub fn with_max_iterations(mut self, max_iterations: u32) -> Self {
+        self.max_iterations = max_iterations;
+        self
+    }
+
+    /// Override the per-attempt total-token ceiling (`None` = unlimited).
+    pub fn with_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
     /// #1976 — set the `[denied]` write-grant violation sink threaded onto
     /// every AGENT registry (fenced write_file / edit_file record here on a
     /// refusal). The host builds one that appends a `[denied]`-class finding
