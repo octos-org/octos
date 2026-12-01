@@ -631,7 +631,7 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// does not see it keeps the typed-path form and hides every browsing
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
-use octos_core::ui_protocol::delivered_text::FEATURE as EDIT_FEATURE;
+use octos_core::ui_protocol::delivered_text::{FEATURE as EDIT_FEATURE, HTML_FEATURE};
 const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
 const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
 
@@ -2189,6 +2189,7 @@ pub(crate) struct ConnectionUiFeatures {
     /// UPCR-2026-057: bounded read-only chunks from a session workspace.
     session_files_read_v1: bool,
     delivered_text_edit: bool,
+    delivered_html: bool,
     /// UPCR-2026-067: actual backend/image/tool facts from one session runtime.
     session_execution_environment_v1: bool,
     /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
@@ -2349,6 +2350,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             delivered_text_edit: has_ui_feature(headers, query, EDIT_FEATURE),
+            delivered_html: has_ui_feature(headers, query, HTML_FEATURE),
             session_files_read_v1: has_ui_feature(
                 headers,
                 query,
@@ -2430,6 +2432,7 @@ impl ConnectionUiFeatures {
             session_work_mode_v1: false,
             session_chat_workspace_v1: false,
             delivered_text_edit: false,
+            delivered_html: false,
             session_files_read_v1: true,
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
@@ -2501,6 +2504,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             delivered_text_edit: has(EDIT_FEATURE),
+            delivered_html: has(HTML_FEATURE),
             session_files_read_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             ),
@@ -2727,6 +2731,9 @@ impl ConnectionUiFeatures {
         let mut capabilities = self.negotiated_capabilities();
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
             push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
+            if self.delivered_html {
+                push_capability_feature(&mut capabilities.supported_features, HTML_FEATURE);
+            }
         }
         if crate::runtime::host_scope::active() {
             push_capability_feature(
@@ -22099,7 +22106,14 @@ async fn handle_raw_appui_rpc_with_identity(
             if !features.delivered_text_edit || features.stdio_transport {
                 Err(RpcError::method_not_supported(&request.method))
             } else {
-                delivered_text::rpc(ws, state, request, connection_profile_id).await
+                delivered_text::rpc(
+                    ws,
+                    state,
+                    request,
+                    connection_profile_id,
+                    features.delivered_html,
+                )
+                .await
             }
         }
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
