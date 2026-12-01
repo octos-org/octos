@@ -18,6 +18,11 @@ mod im_feishu;
 mod im_telegram;
 #[path = "ui_protocol_memory_entries.rs"]
 mod memory_entries;
+#[path = "ui_protocol_memory_profile.rs"]
+mod memory_profile;
+#[path = "ui_protocol_memory_records.rs"]
+mod memory_records;
+use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
 #[path = "ui_protocol_session_turn_service.rs"]
@@ -704,6 +709,9 @@ const APPUI_STDIO_AUTH_BOUND_UNAVAILABLE_METHODS: &[&str] = &[
     octos_core::ui_protocol::methods::MEMORY_ENTRIES,
     octos_core::ui_protocol::methods::MEMORY_EDIT,
     octos_core::ui_protocol::methods::MEMORY_DELETE,
+    octos_core::ui_protocol::methods::MEMORY_RECORDS,
+    octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES,
+    octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE,
     octos_core::ui_protocol::methods::CRON_LIST,
     octos_core::ui_protocol::methods::CRON_TOGGLE,
     octos_core::ui_protocol::methods::WORKSPACE_LIST,
@@ -8875,6 +8883,19 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
+            command @ (UiCommand::MemoryRecords(_)
+            | UiCommand::MemoryRecordSources(_)
+            | UiCommand::MemoryRecordDelete(_)) => {
+                memory_records::handle(
+                    &ws,
+                    &state,
+                    &connection_headers,
+                    connection_identity.as_ref(),
+                    id,
+                    command,
+                )
+                .await;
+            }
             UiCommand::MemoryDelete(params) => {
                 handle_memory_delete(
                     &ws,
@@ -10008,6 +10029,11 @@ where
                 UiCommand::MemoryEdit(params) => {
                     handle_memory_edit(&ws, &state, &connection_headers, None, false, id, params)
                         .await;
+                }
+                command @ (UiCommand::MemoryRecords(_)
+                | UiCommand::MemoryRecordSources(_)
+                | UiCommand::MemoryRecordDelete(_)) => {
+                    let _ = send_rpc_error(&ws, Some(id), auth_unavailable_error(command.method()));
                 }
                 UiCommand::MemoryDelete(params) => {
                     handle_memory_delete(&ws, &state, &connection_headers, None, false, id, params)
@@ -22795,6 +22821,9 @@ fn route_rpc_command(
         | octos_core::ui_protocol::methods::MEMORY_ENTRIES
         | octos_core::ui_protocol::methods::MEMORY_EDIT
         | octos_core::ui_protocol::methods::MEMORY_DELETE
+        | octos_core::ui_protocol::methods::MEMORY_RECORDS
+        | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
+        | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
         | octos_core::ui_protocol::methods::CRON_CREATE
         | octos_core::ui_protocol::methods::CRON_DELETE
         | octos_core::ui_protocol::methods::CRON_LIST
@@ -22991,6 +23020,9 @@ fn session_ingress_callable_method(method: &str) -> bool {
             | octos_core::ui_protocol::methods::MEMORY_ENTRIES
             | octos_core::ui_protocol::methods::MEMORY_EDIT
             | octos_core::ui_protocol::methods::MEMORY_DELETE
+            | octos_core::ui_protocol::methods::MEMORY_RECORDS
+            | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
+            | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
             | octos_core::ui_protocol::methods::CRON_LIST
             | octos_core::ui_protocol::methods::CRON_TOGGLE
             | octos_core::ui_protocol::methods::SESSION_FORK
@@ -23081,6 +23113,9 @@ fn validate_session_ingress_command_scope(
         | UiCommand::MemoryEntries(_)
         | UiCommand::MemoryEdit(_)
         | UiCommand::MemoryDelete(_)
+        | UiCommand::MemoryRecords(_)
+        | UiCommand::MemoryRecordSources(_)
+        | UiCommand::MemoryRecordDelete(_)
         | UiCommand::CronCreate(_)
         | UiCommand::CronDelete(_)
         | UiCommand::CronList(_)
@@ -33910,94 +33945,6 @@ const MEMORY_INGEST_EMBED_BATCH: usize = 16;
 /// `memory_ingest_rejects_knowledge_records`.
 const MEMORY_INGEST_KNOWLEDGE_REFUSAL: &str =
     "knowledge pages are written through save_memory / the memory bank, not ingest";
-
-/// Resolve an explicit session through the same scope rules as session/open
-/// and file reads. Omitting it preserves the auth-bound `/api/my/*` contract.
-fn resolve_memory_profile_id(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: &AuthIdentity,
-    session_id: Option<&str>,
-    method: &str,
-) -> Result<String, RpcError> {
-    let Some(profile_store) = state.profile_store.as_ref() else {
-        return Err(RpcError::runtime_not_ready(format!(
-            "{method}: profile store not configured on this server"
-        )));
-    };
-    let status_error = |status| {
-        rest_status_to_rpc_error(
-            method,
-            status,
-            None,
-            &RestResourceContext::resource("profile", ""),
-        )
-    };
-    let Some(session_id) = session_id else {
-        return super::auth_handlers::resolve_my_profile_id(
-            identity,
-            profile_store,
-            state,
-            headers,
-        )
-        .map_err(status_error);
-    };
-    if session_id.trim().is_empty() {
-        return Err(RpcError::invalid_params("session_id cannot be empty"));
-    }
-    let key = SessionKey(session_id.to_owned());
-    let routed = super::handlers::routed_profile_id_from_headers(state, headers);
-    // User identity wins; a routed admin remains confined to its tenant.
-    let profile_id = validate_session_scope(
-        &key,
-        None,
-        authenticated_profile_id(identity).or(routed.as_deref()),
-    )?
-    .ok_or_else(|| RpcError::not_found("session", session_id))?;
-    // Unknown raw ids must not fall back to the requester's default memory.
-    if session_bound_profile_id(&key).is_none() {
-        return Err(RpcError::not_found("session", session_id));
-    }
-    let profile = profile_store
-        .get(&profile_id)
-        .map_err(|_| RpcError::internal_error("could not read profile"))?
-        .ok_or_else(|| RpcError::not_found("profile", &profile_id))?;
-    // App peers have a separate namespace and token contract. This feature
-    // supports profile memory only; never substitute the profile's store.
-    if crate::peers::app_binding::resolve_session_app_binding(
-        &profile_store.resolve_data_dir(&profile).join("peers"),
-        &key,
-    )
-    .is_bound_or_refused()
-    {
-        return Err(RpcError::invalid_params(
-            "session memory belongs to an app namespace",
-        ));
-    }
-    Ok(profile_id)
-}
-
-async fn resolve_memory_profile_runtime(
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: &AuthIdentity,
-    session_id: Option<&str>,
-    method: &str,
-) -> Result<(String, Arc<crate::runtime::ProfileRuntime>), RpcError> {
-    let profile_id = resolve_memory_profile_id(state, headers, identity, session_id, method)?;
-    // Boxed on purpose: the runtime lookup embeds the whole cold-bootstrap
-    // future (`ProfileRuntime::bootstrap_with_host_plugins`), and the three
-    // Recall handlers are inlined into the WS and stdio dispatch state
-    // machines. Keeping that future on the heap keeps the dispatch futures
-    // — which tests await on a 2 MiB thread stack — from growing by three
-    // bootstraps.
-    match Box::pin(ensure_session_profile_runtime(state, Some(&profile_id))).await? {
-        Some(runtime) => Ok((profile_id, runtime)),
-        None => Err(runtime_unavailable_error(
-            profile_runtime_unavailable_message(state, &profile_id),
-        )),
-    }
-}
 
 /// Parse a `since` / `until` bound: RFC 3339 (any offset, normalised to
 /// UTC) or a bare `YYYY-MM-DD`. A bare date is the START of that UTC day

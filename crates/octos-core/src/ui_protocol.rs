@@ -510,6 +510,9 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         | methods::MEMORY_ENTRIES
         | methods::MEMORY_EDIT
         | methods::MEMORY_DELETE
+        | methods::MEMORY_RECORDS
+        | methods::MEMORY_RECORD_SOURCES
+        | methods::MEMORY_RECORD_DELETE
         | methods::CRON_CREATE
         | methods::CRON_DELETE
         | methods::CRON_LIST
@@ -1486,6 +1489,9 @@ pub mod methods {
     /// a completed id-bound forget (archived copies naming the id are
     /// removed too — nothing is left).
     pub const MEMORY_DELETE: &str = "memory/delete";
+    pub const MEMORY_RECORDS: &str = "memory/records";
+    pub const MEMORY_RECORD_SOURCES: &str = "memory/record_sources";
+    pub const MEMORY_RECORD_DELETE: &str = "memory/record_delete";
     /// Replaces `GET /api/my/cron` — cron panel job listing.
     pub const CRON_CREATE: &str = "cron/create";
     pub const CRON_DELETE: &str = "cron/delete";
@@ -1694,6 +1700,9 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::MEMORY_ENTRIES,
     methods::MEMORY_EDIT,
     methods::MEMORY_DELETE,
+    methods::MEMORY_RECORDS,
+    methods::MEMORY_RECORD_SOURCES,
+    methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
     methods::CRON_DELETE,
     methods::CRON_LIST,
@@ -1847,6 +1856,9 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::MEMORY_ENTRIES,
     methods::MEMORY_EDIT,
     methods::MEMORY_DELETE,
+    methods::MEMORY_RECORDS,
+    methods::MEMORY_RECORD_SOURCES,
+    methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
     methods::CRON_DELETE,
     methods::CRON_LIST,
@@ -4700,6 +4712,62 @@ pub struct MemoryDeleteResult {
     pub version: String,
 }
 
+/// Browse mutable Recall records in id order (UPCR-2026-RB971189D).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordsParams {
+    #[serde(flatten)]
+    pub page: MemoryRecordSourcesParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordSourcesParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordDeleteParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordItem {
+    pub id: String,
+    pub kind: String,
+    pub source: String,
+    pub title: String,
+    #[serde(rename = "abstract")]
+    pub abstract_: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordsResult {
+    pub records: Vec<MemoryRecordItem>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordSourcesResult {
+    pub sources: Vec<String>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecordDeleteResult {
+    pub id: String,
+    pub version: String,
+}
+
 /// Params for `cron/list`. Omitting `session_id` preserves the original
 /// identity/tenant profile list; supplying it selects the same session-derived
 /// effective profile as create/delete/toggle.
@@ -5245,6 +5313,9 @@ pub enum UiCommand {
     MemoryEntries(MemoryEntriesParams),
     MemoryEdit(MemoryEditParams),
     MemoryDelete(MemoryDeleteParams),
+    MemoryRecords(MemoryRecordsParams),
+    MemoryRecordSources(MemoryRecordSourcesParams),
+    MemoryRecordDelete(MemoryRecordDeleteParams),
     CronCreate(CronCreateParams),
     CronDelete(CronDeleteParams),
     CronList(CronListParams),
@@ -5320,6 +5391,9 @@ impl UiCommand {
             Self::MemoryEntries(_) => methods::MEMORY_ENTRIES,
             Self::MemoryEdit(_) => methods::MEMORY_EDIT,
             Self::MemoryDelete(_) => methods::MEMORY_DELETE,
+            Self::MemoryRecords(_) => methods::MEMORY_RECORDS,
+            Self::MemoryRecordSources(_) => methods::MEMORY_RECORD_SOURCES,
+            Self::MemoryRecordDelete(_) => methods::MEMORY_RECORD_DELETE,
             Self::CronCreate(_) => methods::CRON_CREATE,
             Self::CronDelete(_) => methods::CRON_DELETE,
             Self::CronList(_) => methods::CRON_LIST,
@@ -5396,6 +5470,9 @@ impl UiCommand {
             Self::MemoryEntries(params) => serde_json::to_value(params),
             Self::MemoryEdit(params) => serde_json::to_value(params),
             Self::MemoryDelete(params) => serde_json::to_value(params),
+            Self::MemoryRecords(params) => serde_json::to_value(params),
+            Self::MemoryRecordSources(params) => serde_json::to_value(params),
+            Self::MemoryRecordDelete(params) => serde_json::to_value(params),
             Self::CronCreate(params) => serde_json::to_value(params),
             Self::CronDelete(params) => serde_json::to_value(params),
             Self::CronList(params) => serde_json::to_value(params),
@@ -5533,6 +5610,15 @@ impl UiCommand {
             }
             methods::MEMORY_EDIT => Ok(Self::MemoryEdit(decode_params(method, params)?)),
             methods::MEMORY_DELETE => Ok(Self::MemoryDelete(decode_params(method, params)?)),
+            methods::MEMORY_RECORDS => {
+                Ok(Self::MemoryRecords(decode_optional_params(method, params)?))
+            }
+            methods::MEMORY_RECORD_SOURCES => Ok(Self::MemoryRecordSources(
+                decode_optional_params(method, params)?,
+            )),
+            methods::MEMORY_RECORD_DELETE => {
+                Ok(Self::MemoryRecordDelete(decode_params(method, params)?))
+            }
             methods::CRON_CREATE => Ok(Self::CronCreate(decode_params(method, params)?)),
             methods::CRON_DELETE => Ok(Self::CronDelete(decode_params(method, params)?)),
             methods::CRON_LIST => Ok(Self::CronList(decode_optional_params(method, params)?)),

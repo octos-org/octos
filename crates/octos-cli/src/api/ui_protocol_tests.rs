@@ -2521,6 +2521,82 @@ async fn memory_delete(
     recv_rpc_json(&mut rx).await
 }
 
+#[tokio::test]
+async fn recall_records_page_and_delete_only_the_authorized_persisted_version() {
+    use octos_memory::{RecallStore, Record, RecordKind};
+    let (dir, state, _) = memory_state(&[]);
+    let open = || RecallStore::open(dir.path(), Default::default()).unwrap();
+    let store = open();
+    let doc = Record::new(
+        "doc:mail:1",
+        RecordKind::Document,
+        "mail",
+        chrono::Utc::now(),
+        "first",
+        "",
+    );
+    let mut changed = doc.clone();
+    changed.body = Some("edited".into());
+    let peer = Record::new(
+        "episode:2",
+        RecordKind::Episode,
+        "episodes",
+        doc.timestamp,
+        "",
+        "",
+    );
+    let bank = Record::new(
+        "bank:saved",
+        RecordKind::Knowledge,
+        "bank",
+        doc.timestamp,
+        "",
+        "",
+    );
+    store.upsert(vec![doc, peer, bank], vec![]).unwrap();
+    let cmd = |m, p| UiCommand::from_method_and_params(m, p).unwrap();
+    let call = |m, p| memory_records::execute(&store, cmd(m, p));
+    let page = call("memory/records", json!({"limit":1})).unwrap();
+    let old = &page["records"][0]["version"];
+    assert_eq!(page["next_cursor"], "doc:mail:1");
+    let tail = call("memory/records", json!({"cursor":page["next_cursor"]})).unwrap();
+    assert_eq!(tail["records"][0]["id"], "episode:2");
+    assert!(tail["next_cursor"].is_null());
+    assert_eq!(
+        call("memory/record_sources", json!({})).unwrap()["sources"],
+        json!(["episodes", "mail"])
+    );
+    store.upsert(vec![changed], vec![]).unwrap();
+    let del =
+        |id, version: &Value| call("memory/record_delete", json!({"id":id,"version":version}));
+    let stale = del("doc:mail:1", old).unwrap_err();
+    assert_eq!(stale.code, -32171);
+    let version = &stale.data.unwrap()["current_version"];
+    let (ws, mut rx) = ws_connection_for_test(8);
+    let foreign = SessionKey::with_profile("grace", "local", "web");
+    let params = json!({"id":"doc:mail:1","version":version,"session_id":foreign});
+    memory_records::handle(
+        &ws,
+        &state,
+        &HeaderMap::new(),
+        Some(&memory_user("ada")),
+        "deny".into(),
+        cmd("memory/record_delete", params),
+    )
+    .await;
+    let denied = recv_rpc_json(&mut rx).await;
+    assert_eq!(denied["error"]["code"], -32602);
+    assert_eq!(denied["error"]["data"]["auth_scope_violation"], true);
+    assert_eq!(del("bank:saved", version).unwrap_err().code, -32170);
+    store.touch("doc:mail:1").unwrap();
+    assert_eq!(del("doc:mail:1", version).unwrap()["version"], *version);
+    assert_eq!(del("doc:mail:1", version).unwrap_err().code, -32170);
+    drop(store);
+    let persisted = open();
+    assert!(persisted.get("doc:mail:1").unwrap().is_none());
+    assert!(persisted.get("bank:saved").unwrap().is_some());
+}
+
 const MEM_E1: &str = "likes green tea (updated: 2026-01-01) ^m4k2abq";
 const MEM_E2: &str = "lives in Lisbon (updated: 2026-01-05) ^mzzzzz2";
 
