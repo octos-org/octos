@@ -53,62 +53,83 @@ fn finish_diff_preview(stdout: Vec<u8>) -> Option<String> {
     (!diff.is_empty()).then_some(diff)
 }
 
-/// Render a newly-created UNTRACKED file as an all-additions diff via
-/// `git diff --no-index /dev/null <file>` (read-only — it never touches the
-/// index). `--no-index` exits 1 when the two paths differ (the normal case),
-/// so a renderable diff is judged by non-empty output rather than the exit
-/// code. `/dev/null` is Unix-only; on other platforms the file keeps today's
-/// behavior (empty preview, no regression).
-#[cfg(unix)]
+/// Render a newly-created UNTRACKED file as an all-additions diff.
+///
+/// The bytes are read through a handle opened *beneath* a directory handle
+/// for the canonical git root (cap-primitives: `openat2(RESOLVE_BENEATH)` on
+/// Linux, per-component `O_NOFOLLOW` walk elsewhere), and the diff is
+/// synthesized from those bytes. Nothing re-opens the file by path after the
+/// containment check, so swapping a parent directory for an outside-pointing
+/// symlink between validation and read cannot leak outside content (#1646).
 fn render_untracked_file_as_additions(
     git_root: &Path,
     relative_path: &Path,
     absolute_path: &Path,
 ) -> Option<String> {
-    if !absolute_path.is_file() || !file_is_untracked(git_root, relative_path) {
+    if !file_is_untracked(git_root, relative_path) {
         return None;
     }
-    // Containment guard: this fallback reads the file directly, so a notice
-    // path that escapes the repo — a `..` component, or a symlinked directory
-    // that the lexical `strip_prefix` accepted — must NOT be read. Resolve BOTH
-    // sides (so a symlinked repo root, e.g. macOS `/tmp` -> `/private/tmp`,
-    // still matches) and derive the repo-relative path from the *canonical*
-    // file. `strip_prefix` succeeds only when the file lives below the real git
-    // root, so it doubles as the containment check.
+    // Resolve BOTH sides (so a symlinked repo root, e.g. macOS `/tmp` ->
+    // `/private/tmp`, still matches) and derive the repo-relative path from the
+    // canonical file: `strip_prefix` rejects `..` and pre-existing escaping
+    // symlinks up front. The beneath-only open below enforces it again.
     let canonical_root = git_root.canonicalize().ok()?;
     let canonical_file = absolute_path.canonicalize().ok()?;
     let safe_relative = canonical_file.strip_prefix(&canonical_root).ok()?;
-    // Diff the SYMLINK-FREE canonical path (relative to the canonical root) so
-    // git does not re-follow a symlink we already resolved, and the preview
-    // still shows the tidy repo-relative path.
-    //
-    // Residual TOCTOU (accepted): a concurrent process could swap one of the
-    // now-real parent directories for an outside-pointing symlink between this
-    // check and git's open. Closing that fully needs `openat2(RESOLVE_BENEATH)`
-    // / a capability-`Dir`, which this `deny(unsafe_code)` crate can't express
-    // without a carve-out; in the multi-tenant deployment the sandbox's
-    // per-tenant FS isolation bounds that race, and the static `..`/symlink
-    // vectors (the reachable ones) are closed above.
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&canonical_root)
-        .arg("diff")
-        .arg("--no-index")
-        .arg("--")
-        .arg("/dev/null")
-        .arg(safe_relative)
-        .output()
-        .ok()?;
-    finish_diff_preview(output.stdout)
+    render_contained_file_as_additions(&canonical_root, safe_relative)
 }
 
-#[cfg(not(unix))]
-fn render_untracked_file_as_additions(
-    _git_root: &Path,
-    _relative_path: &Path,
-    _absolute_path: &Path,
-) -> Option<String> {
-    None
+fn render_contained_file_as_additions(root: &Path, relative: &Path) -> Option<String> {
+    use std::io::Read;
+    let display_path = relative.to_str()?;
+    #[cfg(windows)]
+    let display_path = &display_path.replace('\\', "/");
+    // Control characters in a unified header could forge files or hunks.
+    if display_path.chars().any(char::is_control) {
+        return None;
+    }
+    let root_dir =
+        cap_primitives::fs::open_ambient_dir(root, cap_primitives::ambient_authority()).ok()?;
+    let mut options = cap_primitives::fs::OpenOptions::new();
+    options.read(true);
+    let file = cap_primitives::fs::open(&root_dir, relative, &options).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_DIFF_PREVIEW_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        // Only a multi-byte character cut by the size cap is tolerated.
+        Err(error) if error.utf8_error().error_len().is_none() => {
+            let valid = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).ok()?
+        }
+        Err(_) => return None,
+    };
+    let quoted = display_path.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut diff = format!(
+        "diff --git \"a/{quoted}\" \"b/{quoted}\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/{quoted}\"\n"
+    );
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if !lines.is_empty() {
+        diff.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+        for line in &lines {
+            diff.push('+');
+            diff.push_str(line);
+        }
+        if !text.ends_with('\n') {
+            diff.push_str("\n\\ No newline at end of file\n");
+        }
+    }
+    finish_diff_preview(diff.into_bytes())
 }
 
 /// True when git is not tracking `relative_path` (newly created, never
@@ -116,7 +137,6 @@ fn render_untracked_file_as_additions(
 /// tracked, 1 when it is not, and 128 on a genuine git error. Treat ONLY the
 /// explicit unmatched code (1) as untracked, so a repo-level failure is never
 /// mistaken for "new file" (which would wrongly render it as wholly-added).
-#[cfg(unix)]
 fn file_is_untracked(git_root: &Path, relative_path: &Path) -> bool {
     Command::new("git")
         .arg("-C")
@@ -136,4 +156,29 @@ fn find_git_root_for_path(path: &Path) -> Option<PathBuf> {
         .ancestors()
         .find(|ancestor| ancestor.join(".git").exists())
         .map(Path::to_path_buf)
+}
+
+#[cfg(all(test, unix))]
+mod file_mutation_diff_toctou_tests {
+    // #1646: validate, THEN swap `app/` for an outside symlink, THEN read.
+    #[test]
+    fn untracked_preview_never_follows_a_parent_swapped_after_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, outside) = (tmp.path().join("repo"), tmp.path().join("outside"));
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(repo.join("app/new.txt"), "SAFE_IN_REPO\nend").unwrap();
+        std::fs::write(outside.join("new.txt"), "OUTSIDE_SECRET\n").unwrap();
+        let root = repo.canonicalize().unwrap();
+        let relative = std::path::Path::new("app/new.txt");
+        let diff = super::render_contained_file_as_additions(&root, relative).unwrap();
+        assert!(diff.contains("new file mode 100644\n--- /dev/null\n+++ \"b/app/new.txt\""));
+        assert!(diff.contains("@@ -0,0 +1,2 @@\n+SAFE_IN_REPO\n+end\n\\ No newline"));
+        std::fs::rename(repo.join("app"), repo.join("app.bak")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("app")).unwrap();
+        assert_eq!(
+            super::render_contained_file_as_additions(&root, relative),
+            None
+        );
+    }
 }

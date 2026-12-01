@@ -525,3 +525,9 @@ Creation admission also retains these persistence regressions (T-0323):
 | Cat. | Exact test | Guard |
 |---|---|---|
 | 3 | `commands::mcp_serve::http_limit_tests::slow_clients_time_out_and_connections_are_capped` | An unauthenticated client that connects and sends nothing cannot hold a connection slot (HTTP/1-only, header read timeout). Connections over the cap wait instead of being served, and an authenticated client trickling its body gets 408 instead of pinning the slot. |
+
+## Diff-preview untracked fallback TOCTOU (#1646)
+
+| Cat. | Exact test | Guard |
+|---|---|---|
+| 3 | `api::ui_protocol_transport::file_mutation_diff_toctou_tests::untracked_preview_never_follows_a_parent_swapped_after_validation` | After the canonical containment check, swapping a repo directory for an outside symlink cannot put outside bytes into the untracked-file preview; the in-repo file still renders as an added file. |
