@@ -123,7 +123,8 @@ pub use swarm::{
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use crate::admin_audit_store::AdminAuditStore;
 use crate::admin_token_store::AdminTokenStore;
@@ -195,6 +196,50 @@ impl Drop for ProfileSkillMutationGuard {
         {
             entries.remove(&self.profile_id);
         }
+    }
+}
+
+/// Cached mapping from frps `run_id` to the authenticated tenant ID.
+///
+/// Retained for diagnostics after Login verification. NewProxy authorization
+/// revalidates the control session metadata token and never trusts this cache.
+#[derive(Default)]
+pub struct RunIdCache {
+    entries: RwLock<HashMap<String, RunIdEntry>>,
+}
+
+struct RunIdEntry {
+    tenant_id: String,
+    expires_at: Instant,
+}
+
+impl RunIdCache {
+    pub fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn insert(&self, run_id: String, tenant_id: String, ttl: std::time::Duration) {
+        let mut map = self.entries.write().unwrap();
+        map.insert(
+            run_id,
+            RunIdEntry {
+                tenant_id,
+                expires_at: Instant::now() + ttl,
+            },
+        );
+    }
+
+    pub fn get_tenant(&self, run_id: &str) -> Option<String> {
+        let map = self.entries.read().unwrap();
+        map.get(run_id).and_then(|entry| {
+            if Instant::now() < entry.expires_at {
+                Some(entry.tenant_id.clone())
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -331,6 +376,8 @@ pub struct AppState {
     pub sysinfo: tokio::sync::Mutex<sysinfo::System>,
     /// Tenant store for tunnel management.
     pub tenant_store: Option<Arc<TenantStore>>,
+    /// Cache of frps run_id → tenant_id from Login verification.
+    pub run_id_cache: Arc<RunIdCache>,
     /// Tunnel domain (e.g. "octos-cloud.org").
     pub tunnel_domain: Option<String>,
     /// Public-facing base domain each mini serves profiles under
@@ -538,6 +585,7 @@ impl AppState {
             alerts_enabled: None,
             sysinfo: tokio::sync::Mutex::new(crate::sysinfo_budget::new_metrics_system()),
             tenant_store: None,
+            run_id_cache: Arc::new(RunIdCache::new()),
             tunnel_domain: None,
             base_domain: None,
             appui_allowed_origins: Vec::new(),
