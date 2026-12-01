@@ -961,6 +961,7 @@ mod tests {
         assert_eq!(sessions.rollback_last_n_user_turns(&session, 1).await?, 1);
         let mut sessions = crate::SessionManager::open(tenant.path())?;
         let edit = DeliveryEditRequest {
+            allow_html: false,
             reference: reference.clone(),
             expected_revision: revisions[0].clone(),
             operation_id: uuid::Uuid::now_v7(),
