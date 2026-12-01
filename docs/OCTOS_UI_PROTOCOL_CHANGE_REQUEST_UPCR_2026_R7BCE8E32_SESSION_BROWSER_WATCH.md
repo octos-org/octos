@@ -23,9 +23,9 @@ The facility is off by default. An operator enables it in the server configurati
 
 While it is on:
 
-1. **One browser per session.** The browser tool resolves its browser from the authenticated profile and the canonical session key the tool call runs under. Each session gets its own process, its own disposable user-data directory and one page. Another session, a fork or an imported conversation starts with a fresh browser. A session never sees another session's page, cookies or site storage.
+1. **One browser per session.** The browser tool resolves its browser from the admitted session store binding that the tool call runs under. Each session gets its own process, its own disposable user-data directory and one page. Another session, a fork or an imported conversation starts with a fresh browser. A session never sees another session's page, cookies or site storage.
 2. **Debugging stays local.** The DevTools endpoint stays on loopback inside the worker. Core never returns, logs or forwards its address. Viewers receive frames only through Core.
-3. **Lifetime.** A browser stops five minutes after its last tool action. A timer enforces this; it is not checked only on the next call. Watching does not extend the lifetime. Deleting the session stops its browser and ends its watches. A stopped browser's directory is deleted.
+3. **Lifetime.** A browser stops five minutes after its last tool action. A timer enforces this; it is not checked only on the next call. Watching does not extend the lifetime. Deleting the resolved session stops its browser and ends only watches for that same store binding. A stopped browser's directory is deleted.
 4. **Navigation allowlist.** Following ADR 0023's rollout rule, the session browser loads top-level documents only from the operator's `browser_view.allowed_origins`. Enabling requires a non-empty list. Core checks the target before navigating, and checks the committed main-frame origin after every navigation, including redirects. A document from any other origin is replaced with `about:blank`, and the tool call fails with a clear error. Subresources are not restricted by this record.
 5. **Limits.** Core enforces the limits below and advertises their effective values. An operator may lower any of them.
 
@@ -41,17 +41,17 @@ While it is on:
 
 ## Wire contract
 
-`session.browser_view.v1` is a strict opt-in feature. It is excluded from the first-server slice, and a connection that did not negotiate it gets `METHOD_NOT_SUPPORTED` (-32004). The methods are advertised only on authenticated WebSocket connections. Session-ingress and host-managed external connections are refused, and so is stdio in this record.
+`session.browser_view.v1` is a strict opt-in feature. It is excluded from the first-server slice, and a connection that did not negotiate it gets `METHOD_NOT_SUPPORTED` (-32004). The feature requires `workspace.session_refs.v1` from [UPCR-2026-060](OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_060_WORKSPACE_SESSION_REFS.md). The methods are advertised only on authenticated WebSocket connections that negotiated both features. Session-ingress and host-managed external connections are refused, and so is stdio in this record.
 
 | Method | Request | Successful result |
 | --- | --- | --- |
-| `session/browser/read` | `{session_id}` | `BrowserViewState` |
-| `session/browser/watch` | `{session_id}` | `{watch_id, state: BrowserViewState}` |
+| `session/browser/read` | `{session_ref}` | `BrowserViewState` |
+| `session/browser/watch` | `{session_ref}` | `{watch_id, state: BrowserViewState}` |
 | `session/browser/unwatch` | `{watch_id}` | `{watch_id, ended}` |
 
 ```json
 {
-  "session_id": "…",
+  "session_ref": "…",
   "state": "running",
   "reason": null,
   "browser_generation": 3,
@@ -85,9 +85,9 @@ Notifications go only to the connection holding the watch. They are ephemeral: t
 
 | Notification | Params |
 | --- | --- |
-| `session/browser/frame` | `{watch_id, session_id, browser_generation, page_generation, sequence, captured_at, viewport: {width, height}, origin, mime: "image/jpeg", data_base64}` |
+| `session/browser/frame` | `{watch_id, session_ref, browser_generation, page_generation, sequence, captured_at, viewport: {width, height}, origin, mime: "image/jpeg", data_base64}` |
 | `session/browser/updated` | `{watch_id, state: BrowserViewState}`, sent when the state, reason, a generation or the origin changes |
-| `session/browser/watch_ended` | `{watch_id, session_id, reason}`, where `reason` is `replaced`, `access_revoked`, `session_deleted`, `disabled` or `server_stopping` |
+| `session/browser/watch_ended` | `{watch_id, session_ref, reason}`, where `reason` is `replaced`, `access_revoked`, `session_deleted`, `disabled` or `server_stopping` |
 
 `sequence` increases with every frame captured within a `browser_generation`. A gap means frames were dropped.
 
@@ -108,7 +108,8 @@ Notifications go only to the connection holding the watch. They are ephemeral: t
 
 ### Authorization and revocation
 
-- The caller must be authorized for the session's owning profile by the same rule as `session/hydrate`, and the session must exist. A transcript share, a peer, or a delegated or read-only reader gets no live access.
+- For read and watch, resolve the server-issued `session_ref` through the authorized Workspace catalog. Check the caller's access to the resolved Workspace and profile and its right to view this live session. A bare legacy session ID is insufficient. An unknown ref fails closed. Authorization for a different store with the same profile and session key grants no access.
+- Use the exact catalog binding (Workspace, profile, session key, storage kind and store root) for browser lookup, frame routing, watch re-authorization and deletion. Keep that binding for the life of the watch. If it disappears, changes, or ceases to be authorized, end the watch before sending another frame; a reconnect requires a fresh resolution. A transcript share, a peer, or a delegated or read-only reader gets no live access.
 - Core re-resolves the credential the connection authenticated with:
   - before a watch starts;
   - at least every 5 seconds while the watch is active, before further frames are sent.
@@ -129,7 +130,7 @@ Nothing existing changes on the wire. A client that does not negotiate the featu
 
 Verify with a real browser:
 
-- Two sessions of one profile open the same local site, and show different pictures and separate cookies and storage.
+- In two Workspaces of one profile, create the same legacy session ID and resolve its two distinct SessionRefs. Open the same local site with independently identifiable frames and stored data. Verify that each authorized watch sees its own session, a Workspace-scoped credential can watch only its own ref, and deleting or revoking one binding leaves the other watch and browser intact.
 - Opening a watch starts no process and sends no input. Measure this with process counts and a page that records input events.
 - Exercise all of these:
   - idle;
