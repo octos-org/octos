@@ -86,14 +86,6 @@ impl ModelCatalog {
             .collect()
     }
 
-    /// Find models with a specific capability.
-    pub fn with_capability(&self, filter: impl Fn(&ModelCapabilities) -> bool) -> Vec<&ModelInfo> {
-        self.models
-            .iter()
-            .filter(|m| filter(&m.capabilities))
-            .collect()
-    }
-
     /// Number of registered models.
     pub fn len(&self) -> usize {
         self.models.len()

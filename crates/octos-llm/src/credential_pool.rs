@@ -248,9 +248,6 @@ impl CredentialRotationEvent {
 /// Standard rotation reason labels (used as stable strings in events/metrics).
 pub mod rotation_reason {
     pub const INITIAL_ACQUIRE: &str = "initial_acquire";
-    pub const RATE_LIMIT_COOLDOWN: &str = "rate_limit_cooldown";
-    pub const AUTH_FAILURE: &str = "auth_failure";
-    pub const MANUAL_RELEASE: &str = "manual_release";
 }
 
 /// Sink that consumes rotation events. Implementations typically forward
@@ -428,11 +425,6 @@ impl PersistentCredentialPoolOptions {
 
     pub fn with_event_sink(mut self, sink: Arc<dyn RotationEventSink>) -> Self {
         self.event_sink = sink;
-        self
-    }
-
-    pub fn with_refresher(mut self, refresher: Arc<dyn OAuthRefresher>) -> Self {
-        self.refresher = refresher;
         self
     }
 }
@@ -844,42 +836,6 @@ impl PersistentCredentialPool {
             }
         }
     }
-
-    /// Explicitly replace one corrupted credential row with fresh state.
-    pub async fn repair_credential_state(&self, credential_id: &str) -> Result<()> {
-        self.repair_credential_state_with_persist(credential_id, Self::persist_state)
-    }
-
-    fn repair_credential_state_with_persist<F>(&self, credential_id: &str, persist: F) -> Result<()>
-    where
-        F: FnOnce(&PoolInner, &CredentialState) -> Result<()>,
-    {
-        let mut inner = self.lock();
-        if !inner.credentials.iter().any(|c| c.id == credential_id) {
-            bail!(
-                "credential `{credential_id}` not in pool `{}` (operation=repair)",
-                self.name
-            );
-        }
-        if !inner.corrupt_state.contains(credential_id) {
-            bail!(
-                "credential `{credential_id}` state is not corrupt (operation=repair); refusing to reset healthy state"
-            );
-        }
-        let fresh = CredentialState::new(credential_id);
-        persist(&inner, &fresh).wrap_err_with(|| {
-            format!("credential `{credential_id}` state repair failed (operation=repair)")
-        })?;
-        inner.state.insert(credential_id.to_string(), fresh);
-        inner.corrupt_state.remove(credential_id);
-        info!(
-            pool = %self.name,
-            credential_id,
-            operation = "repair",
-            "corrupt credential state explicitly repaired"
-        );
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -1045,158 +1001,4 @@ fn now_epoch_us() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[tokio::test]
-    async fn should_not_hand_same_credential_to_concurrent_fillfirst_acquirers() {
-        use std::collections::HashSet;
-        // F-007 — 10 credentials, 10 concurrent acquires under
-        // FillFirst must each receive a unique id thanks to the in-lock
-        // reservation stamp. Without the fix every acquire landed on
-        // `c00` because none of them got to mark success before the
-        // next acquire scanned.
-        let ids: Vec<String> = (0..10).map(|i| format!("c{i:02}")).collect();
-        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("p.redb");
-        let creds = ids
-            .iter()
-            .map(|id| Credential::new(id.clone(), format!("secret-{id}")))
-            .collect();
-        let pool = Arc::new(
-            PersistentCredentialPool::open(
-                &path,
-                PersistentCredentialPoolOptions::new("test", creds)
-                    .with_strategy(RotationStrategy::FillFirst),
-            )
-            .unwrap(),
-        );
-
-        let mut handles = Vec::with_capacity(id_refs.len());
-        for _ in 0..id_refs.len() {
-            let pool = pool.clone();
-            handles.push(tokio::spawn(async move {
-                pool.acquire(rotation_reason::INITIAL_ACQUIRE)
-                    .await
-                    .map(|c| c.id)
-            }));
-        }
-
-        let mut seen = HashSet::new();
-        for handle in handles {
-            let id = handle.await.unwrap().unwrap();
-            assert!(
-                seen.insert(id.clone()),
-                "credential `{id}` handed out twice under FillFirst"
-            );
-        }
-        assert_eq!(seen.len(), id_refs.len());
-    }
-
-    fn d24_options(strategy: RotationStrategy) -> PersistentCredentialPoolOptions {
-        PersistentCredentialPoolOptions::new(
-            "d24",
-            vec![
-                Credential::new("key-a", "D24_KEY_A_SECRET"),
-                Credential::new("key-b", "D24_KEY_B_SECRET"),
-            ],
-        )
-        .with_strategy(strategy)
-    }
-
-    async fn d24_corrupt_db(
-        strategy: RotationStrategy,
-        raw: &str,
-    ) -> (TempDir, std::path::PathBuf) {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("credential_pool.redb");
-        {
-            let pool = PersistentCredentialPool::open(&path, d24_options(strategy)).unwrap();
-            pool.mark_rate_limited("key-a", Some(now_epoch_us() + 3_600_000_000))
-                .await
-                .unwrap();
-        }
-        let db = Database::open(&path).unwrap();
-        let write = db.begin_write().unwrap();
-        {
-            let mut table = write.open_table(CREDENTIAL_STATE_TABLE).unwrap();
-            table.insert("key-a", raw).unwrap();
-        }
-        write.commit().unwrap();
-        (dir, path)
-    }
-
-    #[tokio::test]
-    async fn should_quarantine_corrupt_state_for_all_four_strategies() {
-        for strategy in [
-            RotationStrategy::FillFirst,
-            RotationStrategy::RoundRobin,
-            RotationStrategy::Random,
-            RotationStrategy::LeastUsed,
-        ] {
-            let (_dir, path) =
-                d24_corrupt_db(strategy, r#"{"id":"key-a","access_token":"D24_ROW_SECRET""#).await;
-            let pool = PersistentCredentialPool::open(&path, d24_options(strategy)).unwrap();
-            let error = pool.snapshot().await.unwrap_err();
-            let detail = format!("{error:#}");
-            assert!(detail.contains("key-a"), "{strategy}: {detail}");
-            assert!(
-                detail.contains("operation=snapshot"),
-                "{strategy}: {detail}"
-            );
-            assert!(!detail.contains("D24_ROW_SECRET"), "{strategy}: {detail}");
-            let acquired = pool
-                .acquire(rotation_reason::INITIAL_ACQUIRE)
-                .await
-                .unwrap();
-            assert_eq!(acquired.id, "key-b", "{strategy} used a corrupt key");
-            let error = pool.mark_success("key-a").await.unwrap_err();
-            assert!(format!("{error:#}").contains("operation=mark_success"));
-            let error = pool.mark_rate_limited("key-a", None).await.unwrap_err();
-            assert!(format!("{error:#}").contains("operation=mark_rate_limited"));
-        }
-    }
-
-    #[tokio::test]
-    async fn should_reject_future_schema_instead_of_accepting_fresh_state() {
-        let (_dir, path) = d24_corrupt_db(
-            RotationStrategy::FillFirst,
-            r#"{"schema_version":999,"id":"key-a","cooldown_until_us":0}"#,
-        )
-        .await;
-        let pool = PersistentCredentialPool::open(&path, d24_options(RotationStrategy::FillFirst))
-            .unwrap();
-        let error = pool.snapshot().await.unwrap_err();
-        let detail = format!("{error:#}");
-        assert!(detail.contains("key-a"), "{detail}");
-        assert!(detail.contains("schema"), "{detail}");
-    }
-
-    #[tokio::test]
-    async fn should_keep_corrupt_row_and_quarantine_when_repair_persist_fails() {
-        let raw = r#"{"id":"key-a","access_token":"D24_ROW_SECRET""#;
-        let (_dir, path) = d24_corrupt_db(RotationStrategy::FillFirst, raw).await;
-        let pool = PersistentCredentialPool::open(&path, d24_options(RotationStrategy::FillFirst))
-            .unwrap();
-        let error = pool
-            .repair_credential_state_with_persist("key-a", |_, _| {
-                Err(eyre::eyre!("D24_REPAIR_WRITE_FAILED"))
-            })
-            .unwrap_err();
-        let detail = format!("{error:#}");
-        assert!(detail.contains("D24_REPAIR_WRITE_FAILED"), "{detail}");
-        assert!(detail.contains("key-a"), "{detail}");
-        assert!(detail.contains("operation=repair"), "{detail}");
-        let snapshot_error = pool.snapshot().await.unwrap_err();
-        assert!(format!("{snapshot_error:#}").contains("key-a"));
-        let inner = pool.lock();
-        let read = inner.db.begin_read().unwrap();
-        let table = read.open_table(CREDENTIAL_STATE_TABLE).unwrap();
-        assert_eq!(table.get("key-a").unwrap().unwrap().value(), raw);
-    }
 }

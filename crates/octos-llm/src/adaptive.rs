@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::ChatConfig;
 use crate::content_classifier::{ClassificationDecision, ContentClassifier};
-use crate::credential_pool::{CredentialPool, ErrorId, rotation_reason};
+use crate::credential_pool::{CredentialPool, ErrorId};
 use crate::provider::{
     LANE_FAILED_FAIL_FAST, LANES_EXHAUSTED, LaneFailure, LlmProvider, attribute_lane_failures,
 };
@@ -1021,27 +1021,6 @@ impl AdaptiveRouter {
         });
     }
 
-    /// Wave-4 B3: synthesize and broadcast a `FailoverEvent` to all
-    /// `subscribe_failover()` listeners. Wraps the internal
-    /// `publish_failover` so out-of-band callers — gateway tests,
-    /// synthetic monitoring — can drive the failover stream without
-    /// going through the chat loop.
-    ///
-    /// **Gated behind `feature = "test-utils"`** so production builds
-    /// can never synthesize false failovers. Downstream crates that
-    /// need the helper in their integration tests enable the feature
-    /// via `[dev-dependencies] octos-llm = { features = ["test-utils"] }`.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn publish_failover_for_subscribers(
-        &self,
-        from_provider: &str,
-        to_provider: &str,
-        reason: &str,
-        elapsed_ms: u64,
-    ) {
-        self.publish_failover(from_provider, to_provider, reason, elapsed_ms);
-    }
-
     /// Wave4-A: snapshot per-lane scores keyed by
     /// `"<provider_name>/<model_id>"`. Returned as a `BTreeMap` so the
     /// caller can hand it straight to the UI protocol layer without
@@ -1176,36 +1155,6 @@ impl AdaptiveRouter {
         }
     }
 
-    /// Report a successful request for slot `idx` to its credential pool.
-    pub async fn notify_credential_success(&self, idx: usize) {
-        let pool = {
-            let pools = self.credential_pools.read().unwrap();
-            pools.get(idx).and_then(|opt| opt.clone())
-        };
-        let Some(pool) = pool else {
-            return;
-        };
-        let cred_id = {
-            let ids = self
-                .current_credential_ids
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            ids.get(idx).and_then(|slot| slot.clone())
-        };
-        let Some(cred_id) = cred_id else {
-            return;
-        };
-        if let Err(e) = pool.mark_success(&cred_id).await {
-            warn!(idx, cred_id, error = %e, "mark_success failed");
-        }
-    }
-
-    /// Convenience: acquire the initial credential for slot `idx`.
-    pub async fn acquire_initial_credential(&self, idx: usize) -> Option<String> {
-        self.acquire_credential(idx, rotation_reason::INITIAL_ACQUIRE)
-            .await
-    }
-
     /// Set initial adaptive mode and QoS toggle from config.
     /// Uses atomic stores (interior mutability) so `mut` is not required.
     pub fn with_adaptive_config(self, mode: AdaptiveMode, qos_ranking: bool) -> Self {
@@ -1248,14 +1197,6 @@ impl AdaptiveRouter {
     /// Snapshot the current auto-escalation tunables (clone).
     pub fn auto_escalation_config(&self) -> AutoEscalationConfig {
         self.auto_escalation_config.read().unwrap().clone()
-    }
-
-    /// Install a callback invoked when the router auto-escalates or
-    /// recovers. `None` clears it. Wired by gateway to send the
-    /// "⚡ Detected slow responses…" notification; wired by serve to feed
-    /// telemetry.
-    pub fn set_auto_escalation_callback(&self, cb: Option<AutoEscalationCallback>) {
-        *self.auto_escalation_callback.write().unwrap() = cb;
     }
 
     /// Record a turn's end-to-end LLM latency for a session and let the
@@ -1380,33 +1321,6 @@ impl AdaptiveRouter {
             return true;
         }
         latency_ms <= ceiling
-    }
-
-    /// Latency baseline learned for `session_id`, if any. Exposed so
-    /// gateway-side code (the speculative-overflow "patience" computation
-    /// in `session_actor.rs`) can read the same baseline the router used
-    /// to decide on escalation, instead of carrying its own observer.
-    pub fn session_latency_baseline(&self, session_id: &str) -> Option<Duration> {
-        let state_map = self
-            .auto_escalation_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state_map
-            .get(session_id)
-            .and_then(|state| state.observer.baseline())
-    }
-
-    /// Number of latency samples recorded for `session_id`. Mirrors
-    /// `ResponsivenessObserver::sample_count` for the per-session entry.
-    pub fn session_latency_samples(&self, session_id: &str) -> usize {
-        let state_map = self
-            .auto_escalation_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state_map
-            .get(session_id)
-            .map(|state| state.observer.sample_count())
-            .unwrap_or(0)
     }
 
     /// Drop the per-session auto-escalation state. Callers should call
@@ -1749,42 +1663,6 @@ impl AdaptiveRouter {
                 )
             })
             .collect()
-    }
-
-    /// Export metrics in the shared file format (sorted by score, lowest first).
-    pub fn export_shared_metrics(&self) -> SharedMetrics {
-        let mut providers: Vec<SharedProviderMetrics> = self
-            .slots
-            .iter()
-            .map(|s| SharedProviderMetrics {
-                provider: s.provider.provider_name().to_string(),
-                model: s.provider.model_id().to_string(),
-                score: self.score(s),
-                metrics: s.metrics.snapshot(),
-            })
-            .collect();
-        providers.sort_by(|a, b| {
-            a.score
-                .partial_cmp(&b.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        SharedMetrics {
-            updated_at: chrono::Utc::now().to_rfc3339(),
-            policy: SharedPolicy {
-                ema_alpha: self.config.ema_alpha,
-                failure_threshold: self.config.failure_threshold,
-                latency_threshold_ms: self.config.latency_threshold_ms,
-                error_rate_threshold: self.config.error_rate_threshold,
-                probe_probability: self.config.probe_probability,
-                probe_interval_secs: self.config.probe_interval_secs,
-                weight_latency: self.config.weight_latency,
-                weight_error_rate: self.config.weight_error_rate,
-                weight_priority: self.config.weight_priority,
-                weight_cost: self.config.weight_cost,
-            },
-            providers,
-        }
     }
 
     /// Normalized cost for a slot (0..1). Providers with unknown cost (0.0) get 0.

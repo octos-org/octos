@@ -173,21 +173,6 @@ impl ProviderRouter {
             .collect()
     }
 
-    /// Register a sub-provider with metadata for LLM-visible tool schemas.
-    ///
-    /// Stores the provider and auto-derives cost info from `pricing::model_pricing()`.
-    /// If `default_context_window` is set, sub-agents using this provider get that
-    /// context budget automatically (unless the LLM explicitly overrides it).
-    pub fn register_with_meta(
-        &self,
-        key: &str,
-        provider: Arc<dyn LlmProvider>,
-        description: Option<String>,
-        default_context_window: Option<u32>,
-    ) {
-        self.register_with_full_meta(key, provider, description, default_context_window, None);
-    }
-
     /// Register with all metadata fields, including optional max_output_tokens override.
     pub fn register_with_full_meta(
         &self,
@@ -271,50 +256,6 @@ impl ProviderRouter {
                 scores.insert(model.to_string(), *score);
             }
         }
-    }
-
-    /// Find fallback providers compatible with the given key's output capacity.
-    /// Sorted by QoS score (best first), excludes cooled-down models and self.
-    pub fn compatible_fallbacks(&self, key: &str) -> Vec<Arc<dyn LlmProvider>> {
-        let metadata = self.metadata.read().unwrap_or_else(|e| e.into_inner());
-        let providers = self.providers.read().unwrap_or_else(|e| e.into_inner());
-        let qos = self.qos_scores.read().unwrap_or_else(|e| e.into_inner());
-
-        // Resolve the actual metadata key
-        let resolved_key = if metadata.contains_key(key) {
-            key.to_string()
-        } else {
-            key.split_once('/')
-                .map(|(k, _)| k.to_string())
-                .unwrap_or_else(|| key.to_string())
-        };
-
-        let min_output = metadata
-            .get(&resolved_key)
-            .map(|m| m.max_output_tokens)
-            .unwrap_or(0);
-
-        // Exclude self and cooled-down models
-        let mut candidates: Vec<(&str, f64)> = metadata
-            .iter()
-            .filter(|(k, m)| {
-                k.as_str() != resolved_key
-                    && m.max_output_tokens >= min_output
-                    && !self.is_cooled_down(k)
-            })
-            .map(|(k, _)| {
-                let score = qos.get(k.as_str()).copied().unwrap_or(0.0);
-                (k.as_str(), score)
-            })
-            .collect();
-
-        // Sort by score ascending (lower = better, best fallback first)
-        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        candidates
-            .into_iter()
-            .filter_map(|(k, _)| providers.get(k).cloned())
-            .collect()
     }
 
     /// Get the active sub-provider, if any.

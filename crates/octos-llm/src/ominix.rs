@@ -365,12 +365,6 @@ impl VoicesRegistry {
             .unwrap_or(false)
     }
 
-    /// Voices the engine can actually synthesize (ref audio present), sorted by
-    /// id for a stable client-facing list.
-    pub fn synthesizable(&self) -> Vec<VoiceInfo> {
-        self.synthesizable_visible(|_| true)
-    }
-
     /// Like [`synthesizable`](Self::synthesizable), but only voices whose
     /// `ref_audio` path satisfies `is_visible`. Callers use this to scope the
     /// listing to a single tenant (shared presets + that tenant's own clones)

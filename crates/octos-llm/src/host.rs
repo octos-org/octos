@@ -11,9 +11,6 @@ use crate::{ChatConfig, ToolSpec};
 
 pub const VERSION: u32 = 1;
 pub const CAPABILITY_KEY: &str = "octos.hostManaged";
-pub const MODEL_METHOD: &str = "_octos/host/model";
-pub const TOOLS_LIST_METHOD: &str = "_octos/host/tools/list";
-pub const TOOLS_CALL_METHOD: &str = "_octos/host/tools/call";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MESSAGES: usize = 4096;
 pub const MAX_TOOLS: usize = 256;

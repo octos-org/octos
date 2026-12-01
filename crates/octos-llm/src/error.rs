@@ -179,12 +179,6 @@ impl LlmError {
             || body_lower.contains("credit")
     }
 
-    /// Classify an HTTP status code into an error kind (legacy 2-arg form
-    /// kept for tests and downstream callers without a provider label).
-    pub fn from_status(status: u16, body: &str) -> Self {
-        Self::from_status_with_label(status, body, "")
-    }
-
     /// Classify an HTTP status code into an error kind, capturing the
     /// operator-visible provider/model label for user-facing messages.
     /// Primary entry point for provider HTTP error handlers — replaces the
@@ -461,19 +455,4 @@ impl From<StreamError> for LlmError {
         };
         LlmError::new(kind, message).with_source(err)
     }
-}
-
-#[cfg(test)]
-mod tests {
-
-    // ──────────────────────────────────────────────────────────────────────
-    // Codex round-2 MAJOR 1: 429 quota disambiguation. 429 is overloaded
-    // — providers use it for both throttling and exhausted billing. The
-    // body markers tell them apart.
-    // ──────────────────────────────────────────────────────────────────────
-
-    // ──────────────────────────────────────────────────────────────────────
-    // StreamError — typed boundary for the streaming layer. See ADR
-    // docs/STREAMING-TRANSACTIONAL-BOUNDARY-ADR.md.
-    // ──────────────────────────────────────────────────────────────────────
 }
