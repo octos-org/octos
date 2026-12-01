@@ -14,7 +14,7 @@
 //! hand-rolled client's spec gaps (missing `initialized`, hardcoded version,
 //! one-line-per-request desync).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -476,6 +476,21 @@ struct McpToolSpec {
     concurrency_class: crate::tools::ConcurrencyClass,
 }
 
+/// A Chat grant must identify exactly one management row, including offline and legacy rows.
+fn unique_chat_connector_ids(configs: &[McpServerConfig]) -> HashSet<String> {
+    let mut eligible = HashMap::new();
+    for config in configs {
+        eligible
+            .entry(config.connector_id())
+            .and_modify(|unique| *unique = false)
+            .or_insert_with(|| config.id.as_ref().is_some_and(|id| !id.trim().is_empty()));
+    }
+    eligible
+        .into_iter()
+        .filter_map(|(id, unique)| unique.then_some(id))
+        .collect()
+}
+
 /// A running set of MCP server connections and the tools they expose.
 #[derive(Clone)]
 pub struct McpClient {
@@ -548,6 +563,7 @@ impl McpClient {
         let mut tools = Vec::new();
         let mut statuses = Vec::new();
 
+        let chat_ids = unique_chat_connector_ids(configs);
         for config in configs {
             let server_name = config.display_name().to_string();
             if !config.enabled {
@@ -623,7 +639,11 @@ impl McpClient {
                             continue;
                         }
                         tools.push(McpToolSpec {
-                            connector_id: config.id.clone(),
+                            connector_id: config
+                                .id
+                                .as_ref()
+                                .filter(|id| chat_ids.contains(*id))
+                                .cloned(),
                             name: tool.name.to_string(),
                             description: tool
                                 .description
@@ -884,6 +904,7 @@ impl McpToolSpec {
 /// owns durable grants and the interactive approval channel.
 #[async_trait]
 pub trait McpChatApproval: Send + Sync {
+    /// Refuse a grant already revoked when acquiring the dispatch guard.
     async fn authorize(&self, tool: &str, args: &serde_json::Value) -> Result<McpChatPermit>;
 }
 
@@ -1062,20 +1083,23 @@ mod tests {
     }
 
     fn cfg() -> McpServerConfig {
-        McpServerConfig {
-            id: None,
-            name: None,
-            enabled: true,
-            allowlist_entry_id: None,
-            command: Some("echo".into()),
-            args: vec![],
-            env: HashMap::new(),
-            url: None,
-            headers: HashMap::new(),
-            oauth: false,
-            scopes: vec![],
-            concurrency_class: None,
-        }
+        serde_json::from_value(serde_json::json!({ "command": "echo" })).unwrap()
+    }
+
+    #[test]
+    fn chat_ids_select_only_unambiguous_persisted_management_rows() {
+        let mut configs = [Some("dup"), Some("dup"), Some("legacy"), None, Some("ok")].map(|id| {
+            McpServerConfig {
+                id: id.map(str::to_owned),
+                name: Some("legacy".into()),
+                ..cfg()
+            }
+        });
+        configs[1].enabled = false;
+        assert_eq!(
+            unique_chat_connector_ids(&configs),
+            HashSet::from(["ok".to_owned()])
+        );
     }
 
     /// T-0538: the runtime statuses() path must surface the config's oauth
