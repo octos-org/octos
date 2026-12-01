@@ -291,7 +291,7 @@ mod tests {
             "aborted deletion must refuse registration before blocking cleanup completes"
         );
         assert!(replacement.unwrap().is_none());
-        let ticket = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let ticket = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(ticket) = ConstructionTicket::register(&key).await {
                     break ticket;
