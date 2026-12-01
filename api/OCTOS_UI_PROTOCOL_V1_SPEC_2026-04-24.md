@@ -606,6 +606,7 @@ Router (Wave4-A):
 
 Cross-project history (raw AppUI, advertised in `supported_methods`):
 
+- `session/history/search` (scoped visible conversation text, UPCR-2026-R0181EB25)
 - `session/history/list` (UPCR-2026-040 — authorized profile and known project stores)
 
 M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
@@ -1259,6 +1260,34 @@ Missing projects are reported in `unavailable_workspaces`, never recreated.
 The catalog does not recursively scan the filesystem. Older projects can be
 included by adding their workspace once. Runtime startup does not register
 app-owned or ephemeral stores as project history.
+
+### `session/history/search`
+
+An optional raw AppUI read for one profile and one negotiated catalog.
+Send `{profile_id, scope, query, limit?, cursor?}`. Use
+`{work_mode:"code", cwd}` for a cwd-scoped Code store or `{work_mode:"chat"}`
+for the profile's Chat catalog. The trimmed literal query accepts 1–256 UTF-8
+bytes and matches case-insensitively. The limit defaults to 25 and clamps to 1–50.
+See the [request and result example](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R0181EB25_SCOPED_SESSION_TEXT_SEARCH.md).
+
+The first page fixes the candidate order by descending catalog update time,
+then ascending full session ID. Later additions are outside this search.
+Each page rechecks the profile, workspace and current candidate membership
+and searches the then-visible, rollback-folded history. A title match wins over
+the newest matching user or assistant message. Results include the full
+`(profile_id, workspace_root, id)`, `work_mode`, nullable title, `matched`
+and a plain-text excerpt of at most 240 UTF-8 bytes.
+
+Follow `next_cursor` even when `matches` is empty. Opaque, single-use
+continuations are bound to the connection, profile, canonical scope and query.
+The connection retains its eight newest unfinished searches. Invalid or
+expired cursors require a new search. A scope denial returns an error.
+When a storage or resource bound prevents complete coverage, `incomplete`
+stays true through the final page. Each page inspects at most 32 candidate
+transcripts, each up to 16 MiB across both layouts. Discovery inspects
+at most 8192 directory entries and retains up to 1 MiB of candidate identity text. Session-ingress and host-managed external
+connections cannot search. Clients without this method may filter catalog
+titles and last-prompt previews.
 
 ### `session/hydrate`
 
