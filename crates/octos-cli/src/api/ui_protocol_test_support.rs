@@ -1738,3 +1738,31 @@ pub(crate) fn seed_outcome_completions(
         ledger.append_notification(tool_completed(session, &turn, id, name, success));
     }
 }
+
+/// record path so the clear must fail (fork fail-closed case).
+pub(crate) fn plant_permission_record(
+    data_dir: &std::path::Path,
+    key: &octos_core::SessionKey,
+    mode: octos_core::ui_protocol::PermissionProfileMode,
+    network: octos_core::ui_protocol::PermissionNetworkPolicy,
+    as_dir: bool,
+) -> Result<(), String> {
+    let stored = crate::runtime::session_permissions::StoredSessionPermissionProfile {
+        selection: octos_core::ui_protocol::PermissionProfileSelection { mode, network },
+        approval_policy: None,
+    };
+    let path = crate::runtime::session_permissions::permission_record_path(data_dir, None, key);
+    let io = |e: std::io::Error| e.to_string();
+    if path.is_dir() {
+        std::fs::remove_dir(&path).map_err(io)?;
+    }
+    if as_dir {
+        // A directory at the record path: every clear attempt must fail.
+        let parent = path.parent().ok_or_else(|| "no parent".to_string())?;
+        std::fs::create_dir_all(parent).map_err(io)?;
+        std::fs::create_dir(&path).map_err(io)?;
+        return Ok(());
+    }
+    crate::runtime::session_permissions::persist_session_permission(data_dir, None, key, stored)
+        .map_err(|e| format!("{e:?}"))
+}

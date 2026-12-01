@@ -31521,7 +31521,17 @@ async fn handle_session_fork(
         return;
     };
 
-    let (new_key, copied) = {
+    let resolved_profile_id = params
+        .session_id
+        .profile_id()
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            connection_profile_id
+                .or(routed_profile_id)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| session_open_profiles().lookup(&params.session_id));
+    let (new_key, copied, inherit, fork_profile) = {
         let mut sessions_guard = sessions.lock().await;
         // Reserve the child key across the whole check-then-write: the
         // durable `session_known` check below cannot see a concurrent
@@ -31575,6 +31585,117 @@ async fn handle_session_fork(
             .copy_messages
             .map(|n| n as usize)
             .unwrap_or(usize::MAX);
+        // T-0751 (P1, N13/T-0746): the child inherits the parent's EXPLICIT
+        // permission selection — without a record the fresh key falls
+        // through to the Code defaults (workspace_write/allow), silently
+        // widening a read_only/deny parent. The child's record is persisted
+        // BEFORE fork publishes the transcript (a process interruption can
+        // never leave a durable child without its record), and the data dir
+        // comes from the held guard or the resolved runtime — never a
+        // contended fallback to the process cwd. A poisoned parent record
+        // refuses the fork; an orphan record after a failed fork is inert
+        // (it keys a session that does not exist).
+        let expected_child = params.session_id.fork_child(&params.new_chat_id);
+        let fork_profile = expected_child
+            .profile_id()
+            .map(ToOwned::to_owned)
+            .or_else(|| resolved_profile_id.clone());
+        // alan0x r3: after a restart the in-memory store is cold — a parent
+        // whose explicit selection lives only on disk must still be
+        // inherited. Load the durable record on a warm-cache miss; a poisoned
+        // record fails closed either way.
+        let inherit_data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+            .map(|runtime| runtime.data_dir.clone())
+            .unwrap_or_else(|| sessions_guard.data_dir());
+        let parent_state = session_permission_profiles()
+            .get_state_explicit(&params.session_id, fork_profile.as_deref())
+            .map(Some)
+            .unwrap_or_else(|| {
+                crate::runtime::session_permissions::load_session_permission(
+                    &inherit_data_dir,
+                    fork_profile.as_deref(),
+                    &params.session_id,
+                )
+                .transpose()
+            });
+        let inherit = match parent_state {
+            Some(parent_state) => {
+                let stored = match parent_state {
+                    Ok(stored) => stored,
+                    Err(error) => {
+                        drop(sessions_guard);
+                        let _ = send_rpc_error(
+                            ws,
+                            Some(id),
+                            RpcError::internal_error(format!(
+                                "{method}: failed to read the parent's permission profile: {}",
+                                error.detail
+                            ))
+                            .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                        );
+                        return;
+                    }
+                };
+                let data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+                    .map(|runtime| runtime.data_dir.clone())
+                    .unwrap_or_else(|| sessions_guard.data_dir());
+                let key = expected_child.clone();
+                let profile = fork_profile.clone();
+                let persisted = tokio::task::spawn_blocking(move || {
+                    crate::runtime::session_permissions::persist_session_permission(
+                        &data_dir,
+                        profile.as_deref(),
+                        &key,
+                        stored,
+                    )
+                })
+                .await;
+                if !matches!(persisted, Ok(Ok(()))) {
+                    drop(sessions_guard);
+                    let _ = send_rpc_error(
+                        ws,
+                        Some(id),
+                        RpcError::internal_error(format!(
+                            "{method}: failed to inherit the parent's permission profile"
+                        ))
+                        .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                    );
+                    return;
+                }
+                Some(stored)
+            }
+            None => None,
+        };
+        // alan0x r5 (P1): with no parent selection to inherit, clear any
+        // ORPHAN record a crashed earlier fork left for this child key
+        // BEFORE the transcript is published — a crash between publish and
+        // a post-hoc clear would leave a live child stuck on a stale
+        // profile, and a clear failure is refused rather than logged.
+        if inherit.is_none() {
+            let orphan_key = candidate_key.clone();
+            let orphan_profile = fork_profile.clone();
+            let data_dir = inherit_data_dir.clone();
+            let cleared = tokio::task::spawn_blocking(move || {
+                crate::runtime::session_permissions::clear_session_permission(
+                    &data_dir,
+                    orphan_profile.as_deref(),
+                    &orphan_key,
+                )
+            })
+            .await;
+            if !matches!(cleared, Ok(Ok(()))) {
+                drop(sessions_guard);
+                let _ = send_rpc_error(
+                    ws,
+                    Some(id),
+                    RpcError::internal_error(format!(
+                        "{method}: failed to clear a stale permission record for the child"
+                    ))
+                    .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                );
+                return;
+            }
+        }
         let copied_upper = {
             let parent = sessions_guard.get_or_create(&params.session_id).await;
             parent.messages.len().min(copy)
@@ -31583,7 +31704,7 @@ async fn handle_session_fork(
             .fork(&params.session_id, &params.new_chat_id, copy)
             .await
         {
-            Ok(new_key) => (new_key, copied_upper as u32),
+            Ok(new_key) => (new_key, copied_upper as u32, inherit, fork_profile),
             Err(error) => {
                 drop(sessions_guard);
                 let _ = send_rpc_error(
@@ -31602,22 +31723,21 @@ async fn handle_session_fork(
     // as `session/open`'s record (a canonical child carries its own
     // profile; an unmaterialized runtime leaves parent and lookups on the
     // shared process-wide manager).
-    let resolved_profile_id = params
-        .session_id
-        .profile_id()
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            connection_profile_id
-                .or(routed_profile_id)
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| session_open_profiles().lookup(&params.session_id));
     if new_key.profile_id().is_none() {
         if let Some(profile_id) = resolved_profile_id.as_deref() {
             if resolve_session_profile_runtime(state, Some(profile_id)).is_some() {
                 session_open_profiles().record(new_key.clone(), profile_id);
             }
         }
+    }
+
+    if let Some(stored) = inherit {
+        session_permission_profiles().set(
+            new_key.clone(),
+            fork_profile.as_deref(),
+            stored.selection,
+            stored.approval_policy,
+        );
     }
 
     let result = octos_core::ui_protocol::SessionForkResult {

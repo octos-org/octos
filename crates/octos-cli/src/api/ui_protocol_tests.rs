@@ -1111,6 +1111,148 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     stamp_session_work_modes(&mut rows, false);
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
+// T-0751 (N13 P1): a fork inherits the parent's explicit permission selection
+// — never silently widens read_only/deny into the defaults. The table covers
+// all three explicit modes, the no-record default, and the execution gate.
+#[tokio::test]
+async fn fork_inherits_the_parents_explicit_permission_profile() {
+    use octos_core::ui_protocol::{
+        PermissionNetworkPolicy as Net, PermissionProfileMode as Mode, PermissionProfileSelection,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = state_with_sessions(temp.path());
+    let sessions = state.sessions.as_ref().unwrap().clone();
+    let data_dir = temp.path().to_path_buf();
+    let stored = |mode, network| StoredSessionPermissionProfile {
+        selection: PermissionProfileSelection { mode, network },
+        approval_policy: None,
+    };
+    let cases = [
+        (
+            "ro",
+            Some((Mode::ReadOnly, Net::Deny)),
+            Mode::ReadOnly,
+            octos_agent::FileAccessMode::ReadOnly,
+            false,
+        ),
+        (
+            "ww",
+            Some((Mode::WorkspaceWrite, Net::Deny)),
+            Mode::WorkspaceWrite,
+            octos_agent::FileAccessMode::ReadWrite,
+            false,
+        ),
+        (
+            "full",
+            Some((Mode::DangerFullAccess, Net::Allow)),
+            Mode::DangerFullAccess,
+            octos_agent::FileAccessMode::ReadWrite,
+            true,
+        ),
+        (
+            "plain",
+            None,
+            Mode::WorkspaceWrite,
+            octos_agent::FileAccessMode::ReadWrite,
+            true,
+        ),
+    ];
+    for (name, selection, expect_mode, expect_access, expect_net) in cases {
+        let parent = SessionKey(format!("local:{name}"));
+        sessions
+            .lock()
+            .await
+            .add_message(&parent, octos_core::Message::user("root"))
+            .await
+            .unwrap();
+        if let Some((mode, network)) = selection {
+            let stored = stored(mode, network);
+            crate::runtime::session_permissions::persist_session_permission(
+                &data_dir, None, &parent, stored,
+            )
+            .unwrap();
+            session_permission_profiles().set(parent.clone(), None, stored.selection, None);
+            // alan0x r3: the ro row simulates a restart — cold cache, the
+            // selection survives only on disk and must still be inherited.
+            if name == "ro" {
+                session_permission_profiles().remove(&parent, None);
+            }
+        }
+        // alan0x r5: the plain case plants an ORPHAN record at the child
+        // key — first a DIRECTORY so the clear fails and the fork is refused
+        // (fail closed), then a clearable record that must be cleared.
+        let params = |suffix: &str| octos_core::ui_protocol::SessionForkParams {
+            session_id: parent.clone(),
+            new_chat_id: format!("{name}-{suffix}"),
+            copy_messages: None,
+        };
+        if selection.is_none() {
+            let orphan = parent.fork_child(&format!("{name}-child"));
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, true).unwrap();
+            let (ws, mut rx) = ws_connection_for_test(8);
+            handle_session_fork(&ws, &state, None, None, "f0".into(), params("child")).await;
+            let refused = recv_rpc_json(&mut rx).await;
+            assert_eq!(
+                refused["error"]["data"]["kind"],
+                "fork_permission_inherit_failed"
+            );
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, false).unwrap();
+        }
+        let (ws, _rx) = ws_connection_for_test(8);
+        handle_session_fork(&ws, &state, None, None, "f".into(), params("child")).await;
+        let child = parent.fork_child(&format!("{name}-child"));
+        let stored = effective_session_permission_state(&state, &child, None).unwrap();
+        assert_eq!(stored.selection.mode, expect_mode, "{name}: mode");
+        // alan0x P1: the child's record is DURABLE by the time fork returns
+        // (persisted before the transcript was published).
+        if selection.is_some() {
+            let disk = crate::runtime::session_permissions::load_session_permission(
+                &data_dir, None, &child,
+            );
+            assert!(
+                matches!(disk, Ok(Some(_))),
+                "{name}: no durable record for the child"
+            );
+        }
+        // The execution gate rejects danger_full_access in Local (non-solo)
+        // runtime mode by design — the inherited selection is what matters
+        // there; the executable gate is exercised for the safe modes below.
+        if expect_mode == Mode::DangerFullAccess {
+            continue;
+        }
+        let perms = effective_permissions_for_session(&state, &child, None)
+            .await
+            .unwrap();
+        assert_eq!(perms.file_access, expect_access, "{name}: file access");
+        assert_eq!(
+            perms.network == octos_agent::NetworkPolicy::Allowed,
+            expect_net,
+            "{name}: network"
+        );
+    }
+
+    // Execution-level deny regression (T-0746's write proof): the forked
+    // read_only child's real effective permissions feed the write tool — the
+    // write is refused and no file is created.
+    let child = SessionKey("local:ro".into()).fork_child("ro-child");
+    let perms = effective_permissions_for_session(&state, &child, None)
+        .await
+        .unwrap();
+    let target = temp.path().join("fork-probe-746.md");
+    let result = octos_agent::Tool::execute(
+        &octos_agent::WriteFileTool::new(temp.path()).with_file_access(perms.file_access),
+        &serde_json::json!({"path": target.display().to_string(), "content": "FORK_ONLY_746"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !result.success,
+        "a read_only fork child must not write: {}",
+        result.output
+    );
+    assert!(!target.exists(), "the refused write must leave no file");
+}
 
 // UPCR-2026-086: hydrate tool rows carry the ledger's recorded outcome, so
 // a reloaded client no longer guesses success/failure from the output text —
