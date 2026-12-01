@@ -193,10 +193,11 @@ mod file_mutation_diff_toctou_tests {
         let diff = super::render_contained_file_as_additions(&root, relative).unwrap();
         assert!(diff.contains("new file mode 100644\n--- /dev/null\n+++ b/app/new.txt"));
         // An untracked FIFO is refused without blocking in open().
-        std::process::Command::new("mkfifo")
+        let mkfifo = std::process::Command::new("mkfifo")
             .arg(repo.join("app/pipe"))
             .status()
             .unwrap();
+        assert!(mkfifo.success(), "mkfifo failed: {mkfifo}");
         let fifo = std::path::Path::new("app/pipe");
         assert_eq!(super::render_contained_file_as_additions(&root, fifo), None);
         assert!(diff.contains("@@ -0,0 +1,2 @@\n+SAFE_IN_REPO\n+end\n\\ No newline"));
