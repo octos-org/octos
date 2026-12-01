@@ -269,17 +269,40 @@ mod tests {
         }
     }
 
+    async fn test_state(
+        model: &Arc<Model>,
+        data: &Path,
+        workspace: &Path,
+    ) -> Arc<crate::api::AppState> {
+        TestAgentFactory::new(model.clone(), data.to_owned(), workspace.to_owned())
+            .oup_state()
+            .await
+            .unwrap()
+    }
+
+    fn stage_peer(root: &Path, cwd: &Path, name: &str, owner: &str) -> crate::peers::StagedPeer {
+        crate::peers::stage_peer_with_budget(
+            root,
+            cwd,
+            name,
+            Some(name),
+            Some(owner),
+            "make a document",
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn terminal_restore_reconnects_same_peer_without_replaying_brief() {
         let data = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let model = Arc::new(Model(AtomicUsize::new(0)));
-        let factory = TestAgentFactory::new(
-            model.clone(),
-            data.path().to_owned(),
-            workspace.path().to_owned(),
-        );
-        let state = factory.oup_state().await.unwrap();
+        let state = test_state(&model, data.path(), workspace.path()).await;
         let root = data.path().join("peers");
         let master = SessionKey::with_profile(octos_core::MAIN_PROFILE_ID, "cli", "restore-peer");
         use crate::runtime::session_permissions::{
@@ -294,20 +317,7 @@ mod tests {
             approval_policy: Some(octos_agent::ApprovalPolicy::Never),
         };
         persist_session_permission(data.path(), scope, &master, parent_policy).unwrap();
-        let staged = crate::peers::stage_peer_with_budget(
-            &root,
-            workspace.path(),
-            "maker",
-            Some("maker"),
-            Some(&master.0),
-            "make a document",
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let staged = stage_peer(&root, workspace.path(), "maker", &master.0);
         // The binding owns the selection from staging even if the parent changes.
         persist_session_permission(data.path(), scope, &master, Default::default()).unwrap();
         let first = OupPeerHost::new(state.clone());
@@ -341,18 +351,16 @@ mod tests {
         assert_eq!(second.restore(&master, workspace.path()).await.unwrap(), 0);
         assert_eq!(
             crate::peers::peer_trusted_session(octos_core::MAIN_PROFILE_ID, &staged.slug),
-            Some(SessionKey(format!("{}#peer-{}", master.0, staged.slug)))
+            Some(peer.clone())
         );
         assert_eq!(
             model.0.load(Ordering::SeqCst),
             1,
             "restoring a completed peer must not run the original brief again"
         );
-        let peer_key =
-            crate::peers::peer_trusted_session(octos_core::MAIN_PROFILE_ID, &staged.slug).unwrap();
         let queued = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
             .enqueue_peer_send_input_continuation(
-                &peer_key,
+                &peer,
                 octos_core::MAIN_PROFILE_ID,
                 &staged.slug,
                 "restore-followup",
@@ -380,12 +388,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let other_workspace = tempfile::tempdir().unwrap();
         let model = Arc::new(Model(AtomicUsize::new(0)));
-        let factory = TestAgentFactory::new(
-            model.clone(),
-            data.path().to_owned(),
-            workspace.path().to_owned(),
-        );
-        let state = factory.oup_state().await.unwrap();
+        let state = test_state(&model, data.path(), workspace.path()).await;
         let root = data.path().join("peers");
         let master = SessionKey::with_profile(octos_core::MAIN_PROFILE_ID, "cli", "owner");
         for (name, owner, cwd) in [
@@ -393,20 +396,7 @@ mod tests {
             ("closed", master.0.as_str(), workspace.path()),
             ("other-workspace", master.0.as_str(), other_workspace.path()),
         ] {
-            let staged = crate::peers::stage_peer_with_budget(
-                &root,
-                cwd,
-                name,
-                Some(name),
-                Some(owner),
-                "do not execute",
-                false,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+            let staged = stage_peer(&root, cwd, name, owner);
             if name == "closed" {
                 crate::peers::peer_io::write_peer_file_atomic(
                     &root.join(staged.slug),
@@ -427,45 +417,14 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let model = Arc::new(Model(AtomicUsize::new(0)));
-        let factory = TestAgentFactory::new(
-            model.clone(),
-            data.path().to_owned(),
-            workspace.path().to_owned(),
-        );
-        let state = factory.oup_state().await.unwrap();
+        let state = test_state(&model, data.path(), workspace.path()).await;
         let root = data.path().join("peers");
         let master = SessionKey::with_profile(octos_core::MAIN_PROFILE_ID, "cli", "legacy-owner");
-        let legacy = crate::peers::stage_peer_with_budget(
-            &root,
-            workspace.path(),
-            "legacy",
-            Some("legacy"),
-            Some(&master.0),
-            "do not execute",
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let legacy = stage_peer(&root, workspace.path(), "legacy", &master.0);
         std::fs::remove_file(root.join(&legacy.slug).join("workspace-root")).unwrap();
         let host = OupPeerHost::new(state);
         assert_eq!(host.restore(&master, workspace.path()).await.unwrap(), 0);
-        let fenced = crate::peers::stage_peer_with_budget(
-            &root,
-            workspace.path(),
-            "lost-fence",
-            Some("lost-fence"),
-            Some(&master.0),
-            "do not execute",
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let fenced = stage_peer(&root, workspace.path(), "lost-fence", &master.0);
         crate::peers::peer_io::write_peer_file_atomic(
             &root.join(&fenced.slug),
             "workspace-mode",
