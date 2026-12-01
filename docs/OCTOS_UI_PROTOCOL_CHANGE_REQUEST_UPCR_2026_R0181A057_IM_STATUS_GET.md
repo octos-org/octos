@@ -23,13 +23,16 @@ stand-ins; an unconfigured serve answers `200` with `bots: []`.
   recorded. Never an absolute operator path beyond the home prefix.
 - `bots[]` — per bot:
   - `platform` (e.g. `"telegram"`), `account_label` — a display alias or a
-    masked numeric id (`"…4821"`), never a token or env var.
+    masked platform id (`"…4821"`), never a token or env var.
   - `state` — `connecting` (no successful poll yet), `ok` (a poll succeeded
     within the reachability window), `error` (the latest poll failed but a
     success exists inside the window), `unreachable` (no successful poll for
     longer than the window: three poll cycles since the last success or
     startup, whichever the record shows). An empty successful poll proves
-    transport health but updates no timestamps.
+    transport health but updates no message timestamps. For a Feishu webhook,
+    `ok` reports that its local callback listener is listening. A listener
+    failure reports `unreachable` and `callback_stopped`. There is no polling
+    deadline or remote reachability measurement for this transport.
   - `last_received_at` — the latest INBOUND business message the bridge
     handled, or `null`.
   - `last_sent_at` — the latest OUTBOUND delivery the channel confirmed, or
@@ -37,11 +40,12 @@ stand-ins; an unconfigured serve answers `200` with `bots: []`.
   - `unconfirmed_outbound_count` — logical outbound deliveries that ended
     unconfirmed since this serve started; restart resets it (documented).
   - `last_error` — `null` or `{ at, code }` with a STABLE code
-    (`auth_failed`, `poll_unreachable`, `rate_limited`, `delivery_unconfirmed`,
+    (`auth_failed`, `poll_unreachable`, `rate_limited`, `callback_stopped`,
+    `delivery_unconfirmed`,
     `internal`), translated client-side. Raw API bodies, log lines and
     credentialed URLs are never transmitted.
   - `bindings[]` — `{ target_label }`: a MASKED binding target (only its
-    last four characters, e.g. `…lpha`); the raw session/chat identifier
+    last four characters, e.g. `…lpha`; short IDs are masked in full); the raw session/chat identifier
     never leaves the server.
 
 ### Authorization

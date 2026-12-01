@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use octos_core::ui_protocol::{ImBotState, ImBotStatus, ImStatusBinding, ImStatusError};
 use octos_core::ui_protocol::{ImStatusGetParams, methods};
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -39,21 +40,20 @@ impl ImStatusRegistry {
         self.records.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn key<I: std::fmt::Display>(id: &ImChannelId<I>) -> String {
+    fn key(id: &ImChannelId<impl Display>) -> String {
         format!("{}:{}", id.platform, id.bot)
     }
 
-    pub(crate) fn register<I: std::fmt::Display>(
-        &self,
-        id: &ImChannelId<I>,
-        account_label: String,
-        bindings: Vec<(String, String)>,
-    ) {
+    pub(crate) fn register(&self, id: &ImChannelId<impl Display>, bindings: Vec<(String, String)>) {
         self.lock().insert(
             Self::key(id),
             BotStatusRecord {
                 platform: id.platform.clone(),
-                account_label,
+                account_label: format!(
+                    "{}{}",
+                    id.platform,
+                    masked_target_label(&id.bot.to_string())
+                ),
                 bindings,
                 started_at: Utc::now(),
                 last_poll_ok_at: None,
@@ -67,31 +67,31 @@ impl ImStatusRegistry {
 
     /// A poll succeeded — even an empty one proves transport health, so this
     /// updates no message timestamps.
-    pub(crate) fn poll_ok(&self, id: &ImChannelId) {
+    pub(crate) fn poll_ok(&self, id: &ImChannelId<impl Display>) {
         if let Some(record) = self.lock().get_mut(&Self::key(id)) {
             record.last_poll_ok_at = Some(Utc::now());
         }
     }
 
-    pub(crate) fn poll_error(&self, id: &ImChannelId, code: &str) {
+    pub(crate) fn transport_error(&self, id: &ImChannelId<impl Display>, code: &str) {
         if let Some(record) = self.lock().get_mut(&Self::key(id)) {
             record.last_error = Some((Utc::now(), code.to_owned()));
         }
     }
 
-    pub(crate) fn received<I: std::fmt::Display>(&self, id: &ImChannelId<I>) {
+    pub(crate) fn received(&self, id: &ImChannelId<impl Display>) {
         if let Some(record) = self.lock().get_mut(&Self::key(id)) {
             record.last_received_at = Some(Utc::now());
         }
     }
 
-    pub(crate) fn sent<I: std::fmt::Display>(&self, id: &ImChannelId<I>) {
+    pub(crate) fn sent(&self, id: &ImChannelId<impl Display>) {
         if let Some(record) = self.lock().get_mut(&Self::key(id)) {
             record.last_sent_at = Some(Utc::now());
         }
     }
 
-    pub(crate) fn unconfirmed<I: std::fmt::Display>(&self, id: &ImChannelId<I>) {
+    pub(crate) fn unconfirmed(&self, id: &ImChannelId<impl Display>) {
         if let Some(record) = self.lock().get_mut(&Self::key(id)) {
             record.unconfirmed_outbound += 1;
         }
@@ -122,6 +122,10 @@ impl ImStatusRegistry {
                 let window = chrono::Duration::from_std(REACHABILITY_WINDOW)
                     .unwrap_or_else(|_| chrono::Duration::seconds(96));
                 let state = match record.last_poll_ok_at {
+                    _ if record.platform == "feishu" => match &record.last_error {
+                        Some((_, code)) if code == "callback_stopped" => ImBotState::Unreachable,
+                        _ => ImBotState::Ok,
+                    },
                     None if now - record.started_at <= window => ImBotState::Connecting,
                     None => ImBotState::Unreachable,
                     Some(ok) if now - ok > window => ImBotState::Unreachable,
@@ -168,16 +172,10 @@ impl ImStatusRegistry {
 /// A masked binding target: the raw session identifier never leaves the
 /// server — only its last four characters (BH3GEI r2).
 pub(crate) fn masked_target_label(target: &str) -> String {
-    let chars: Vec<char> = target.chars().collect();
-    let tail: String = chars.iter().skip(chars.len().saturating_sub(4)).collect();
-    format!("…{tail}")
-}
-
-/// `"4821…"` → `"…4821"`: a masked id, never a full account number.
-pub(crate) fn masked_label<I: std::fmt::Display>(id: &ImChannelId<I>) -> String {
-    let digits = id.bot.to_string();
-    let tail = &digits[digits.len().saturating_sub(4)..];
-    format!("{}…{tail}", id.platform)
+    match target.char_indices().rev().nth(3) {
+        Some((start, _)) if start > 0 => format!("…{}", &target[start..]),
+        _ => "…".into(),
+    }
 }
 
 /// `im/status/get` (UPCR-2026-R0181A057): the redacted snapshot the caller is
@@ -246,74 +244,79 @@ fn display_path(path: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::test_support::{
+        recv_rpc_json, state_with_sessions, ws_connection_for_test,
+    };
     use super::*;
+    use octos_core::ui_protocol::UiProtocolCapabilities;
 
-    fn id(bot: i64) -> ImChannelId {
-        ImChannelId {
+    #[tokio::test]
+    async fn im_status_get_reports_observations_only_in_the_callers_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_sessions(dir.path());
+        let registry = &state.im_status;
+        let query = async |profile, scope: Option<&str>| {
+            let (ws, mut rx) = ws_connection_for_test(8);
+            let params = ImStatusGetParams {
+                scope: scope.map(str::to_owned),
+            };
+            handle_im_status_get(&ws, &state, profile, "q".into(), params).await;
+            recv_rpc_json(&mut rx).await
+        };
+        let caps = UiProtocolCapabilities::first_server_slice();
+        assert!(caps.supports_method(methods::IM_STATUS_GET));
+        assert_eq!(query(None, None).await["result"]["bots"], json!([]));
+        let id: ImChannelId = ImChannelId {
             platform: "telegram".into(),
-            bot,
-        }
-    }
-
-    #[test]
-    fn the_state_machine_follows_poll_observations() {
-        let registry = ImStatusRegistry::default();
-        registry.register(&id(12344821), masked_label(&id(12344821)), vec![]);
-        let mut bots = registry.snapshot(None);
-        assert_eq!(bots[0].state, ImBotState::Connecting);
-        registry.poll_ok(&id(12344821));
-        registry.poll_error(&id(12344821), "poll_unreachable");
-        bots = registry.snapshot(None);
-        assert_eq!(bots[0].state, ImBotState::Error);
+            bot: 12344821,
+        };
+        assert_eq!(masked_target_label("短字"), "…");
+        let bindings = vec![
+            ("coding".into(), masked_target_label("chat-alpha")),
+            ("other".into(), "…beta".into()),
+        ];
+        registry.register(&id, bindings);
+        let bot = || registry.snapshot(None).remove(0);
+        assert_eq!(bot().state, ImBotState::Connecting);
+        registry.poll_ok(&id);
+        assert_eq!(bot().state, ImBotState::Ok);
+        assert!(bot().last_received_at.is_none());
+        registry.received(&id);
+        registry.sent(&id);
+        registry.unconfirmed(&id);
+        registry.transport_error(&id, "rate_limited");
+        let global = &query(None, None).await["result"]["bots"][0];
+        assert_eq!(global["bindings"].as_array().unwrap().len(), 2);
+        assert_eq!(global["last_error"]["code"], "rate_limited");
+        assert_eq!(global["unconfirmed_outbound_count"], 1);
+        assert!(global["last_received_at"].is_string() && global["last_sent_at"].is_string());
+        let scoped = query(Some("coding"), None).await;
         assert_eq!(
-            bots[0].last_error.as_ref().unwrap().code,
-            "poll_unreachable"
+            scoped["result"]["bots"],
+            json!([{
+                "platform": "telegram",
+                "account_label": "telegram…4821",
+                "state": "error",
+                "bindings": [{"target_label": "…lpha"}],
+                "last_received_at": null,
+                "last_sent_at": null,
+                "last_error": null,
+                "unconfirmed_outbound_count": 0
+            }])
         );
-        registry.poll_ok(&id(12344821));
-        bots = registry.snapshot(None);
-        assert_eq!(bots[0].state, ImBotState::Ok);
-        // An empty poll is health only: no message timestamps moved.
-        registry.received(&id(12344821));
-        assert!(registry.snapshot(None)[0].last_received_at.is_some());
-    }
-
-    #[test]
-    fn a_silent_bot_eventually_reads_unreachable() {
-        let registry = ImStatusRegistry::default();
-        let window = chrono::Duration::from_std(REACHABILITY_WINDOW).unwrap();
-        registry.lock().insert(
-            "telegram:1".into(),
-            BotStatusRecord {
-                platform: "telegram".into(),
-                account_label: "telegram…0001".into(),
-                bindings: vec![],
-                started_at: Utc::now() - window * 2,
-                last_poll_ok_at: Some(Utc::now() - window * 2),
-                last_received_at: None,
-                last_sent_at: None,
-                unconfirmed_outbound: 0,
-                last_error: None,
-            },
-        );
-        assert_eq!(registry.snapshot(None)[0].state, ImBotState::Unreachable);
-    }
-
-    #[test]
-    fn a_scoped_snapshot_keeps_only_the_callers_bindings() {
-        let registry = ImStatusRegistry::default();
-        registry.register(
-            &id(1),
-            "telegram…0001".into(),
-            vec![("coding".into(), "chat-a".into())],
-        );
-        registry.register(
-            &id(2),
-            "telegram…0002".into(),
-            vec![("other".into(), "chat-b".into())],
-        );
-        let scoped = registry.snapshot(Some("coding"));
-        assert_eq!(scoped.len(), 1);
-        assert_eq!(scoped[0].account_label, "telegram…0001");
+        assert_eq!(query(None, None).await["result"]["bots"][0], *global);
         assert!(registry.snapshot(Some("nobody")).is_empty());
+        for (scope, kind) in [
+            ("global", "im_status_scope_forbidden"),
+            ("group", "invalid_params"),
+        ] {
+            assert_eq!(
+                query(Some("coding"), Some(scope)).await["error"]["data"]["kind"],
+                kind
+            );
+        }
+        registry.lock().values_mut().next().unwrap().last_poll_ok_at =
+            Some(Utc::now() - chrono::Duration::hours(1));
+        assert_eq!(bot().state, ImBotState::Unreachable);
     }
 }

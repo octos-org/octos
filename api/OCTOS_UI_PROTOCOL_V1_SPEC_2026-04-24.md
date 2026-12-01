@@ -2660,8 +2660,11 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   the query never triggers a poll, probe send, redelivery, config reload
   or write. Unknowns are `null`; an unconfigured serve answers `bots: []`.
   Per-bot `state` is `connecting | ok | error | unreachable` (unreachable:
-  no successful poll for three poll cycles); `last_error` is a stable code
-  (`auth_failed`, `poll_unreachable`, `rate_limited`,
+  no successful Telegram poll for three poll cycles). For Feishu webhooks,
+  `ok` describes the local callback listener and `unreachable` means it
+  stopped with `callback_stopped`. Idle time has no bearing on listener state.
+  `last_error` is a stable code
+  (`auth_failed`, `poll_unreachable`, `rate_limited`, `callback_stopped`,
   `delivery_unconfirmed`, `internal`), never raw API text.
 - Authorization: an admin connection gets the global view; a profile-scoped
   connection gets only bots with bindings targeting its profile, filtered

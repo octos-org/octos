@@ -29,21 +29,23 @@ use super::*;
 /// What `serve.im` made, kept while serve runs.
 pub(crate) struct ServeIm {
     pub(crate) bridges: Vec<Arc<ServeImBridge>>,
-    pub(super) callbacks: Vec<(tokio::net::TcpListener, axum::Router)>,
+    pub(super) callbacks: Vec<(tokio::net::TcpListener, axum::Router, ImChannelId<String>)>,
     pollers: Vec<tokio::task::JoinHandle<()>>,
     shutdown: tokio_util::sync::CancellationToken,
     _owners: Vec<BotOwner>,
 }
 
 impl ServeIm {
-    pub(super) fn listen_feishu(&mut self) {
-        for (listener, router) in self.callbacks.drain(..) {
+    pub(super) fn listen_feishu(&mut self, status: &super::im_status::ImStatusRegistry) {
+        for (listener, router, id) in self.callbacks.drain(..) {
+            let status = status.clone();
             let shutdown = self.shutdown.clone();
             tokio::spawn(async move {
                 if let Err(error) = axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown.cancelled_owned())
                     .await
                 {
+                    status.transport_error(&id, "callback_stopped");
                     tracing::error!(%error, "serve.im: Feishu callback listener stopped");
                 }
             });
@@ -123,7 +125,7 @@ pub(crate) async fn start(
         })
     }));
     im.pollers = pollers;
-    im.listen_feishu();
+    im.listen_feishu(&status);
     Ok(im)
 }
 
@@ -174,21 +176,6 @@ pub(crate) async fn assemble(
                 if !bots.insert((id.platform.clone(), bot.to_string())) {
                     return Err(refuse(format!("telegram bot {bot} is listed twice")));
                 }
-                // UPCR-2026-R0181A057: the bot exists for `im/status/get` from
-                // its config entry, before any poll succeeded (`connecting`).
-                state.im_status.register(
-                    &id,
-                    super::im_status::masked_label(&id),
-                    bindings
-                        .iter()
-                        .map(|binding| {
-                            (
-                                binding.profile.clone(),
-                                super::im_status::masked_target_label(&binding.session),
-                            )
-                        })
-                        .collect(),
-                );
                 im._owners.push(
                     BotOwner::claim(owners_dir, "telegram", bot, holder, HANDOFF)
                         .map_err(refuse)?,
@@ -242,24 +229,9 @@ pub(crate) async fn assemble(
                     platform: "feishu".into(),
                     bot: app_id.clone(),
                 };
-                // UPCR-2026-R0181A057: the bot exists for `im/status/get` from
-                // its config entry, before any poll succeeded (`connecting`).
-                state.im_status.register(
-                    &id,
-                    super::im_status::masked_label(&id),
-                    bindings
-                        .iter()
-                        .map(|binding| {
-                            (
-                                binding.profile.clone(),
-                                super::im_status::masked_target_label(&binding.session),
-                            )
-                        })
-                        .collect(),
-                );
                 let bindings = bound_chats(state, &id, bindings).await.map_err(refuse)?;
                 let bot = FeishuBot {
-                    id,
+                    id: id.clone(),
                     shutdown: im.shutdown.clone(),
                     api: octos_bus::FeishuChannel::serve_bot(app_id, &app_secret, feishu_api),
                 };
@@ -279,6 +251,7 @@ pub(crate) async fn assemble(
                 im.callbacks.push((
                     listener,
                     im_feishu::router(app_id.clone(), key, token, bridge, im.shutdown.clone()),
+                    id,
                 ));
             }
         }
@@ -308,6 +281,19 @@ async fn bound_chats<I: PlatformId>(
             target,
         });
     }
+    // UPCR-2026-R0181A057: register verified bindings before the transport starts.
+    state.im_status.register(
+        id,
+        entries
+            .iter()
+            .map(|binding| {
+                (
+                    binding.profile.clone(),
+                    super::im_status::masked_target_label(&binding.session),
+                )
+            })
+            .collect(),
+    );
     Ok(result)
 }
 

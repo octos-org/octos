@@ -225,7 +225,11 @@ fn im_poll_error_code(error: &ApiError) -> &'static str {
 }
 
 /// Give `bot`'s messages to `bridge` until aborted.
-pub(crate) async fn poll(bridge: Arc<ServeImBridge>, bot: Arc<TelegramBot>, status: super::im_status::ImStatusRegistry) {
+pub(crate) async fn poll(
+    bridge: Arc<ServeImBridge>,
+    bot: Arc<TelegramBot>,
+    status: super::im_status::ImStatusRegistry,
+) {
     poll_with(
         &bot,
         &status,
@@ -269,7 +273,7 @@ pub(crate) async fn poll_with<F, Fut, G, Gut>(
                 updates
             }
             Err(error) => {
-                status.poll_error(&bot.id, im_poll_error_code(&error));
+                status.transport_error(&bot.id, im_poll_error_code(&error));
                 warn!(bot = bot.id.bot, %error, "serve.im: Telegram getUpdates failed; asking again");
                 let wait = match &error {
                     ApiError::Refused {
@@ -310,7 +314,6 @@ pub(crate) async fn poll_with<F, Fut, G, Gut>(
                 }
             }
             if let Some(message) = &update.message {
-                status.received(&bot.id);
                 let handled = AssertUnwindSafe(async { handle(im_message(message)).await });
                 if handled.catch_unwind().await.is_err() {
                     tracing::error!(

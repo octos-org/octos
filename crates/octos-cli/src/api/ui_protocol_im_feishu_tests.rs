@@ -18,7 +18,7 @@ async fn signed_private_message_replies_to_its_parent_once() {
     let session = unique("feishu");
     fx.chat(&session).await;
     let config: Vec<crate::config::ServeImChannel> = serde_json::from_value(json!([{
-        "type": "feishu", "app_id": "cli_fixture", "webhook_port": 0,
+        "type": "feishu", "app_id": "cli_fixture4821", "webhook_port": 0,
         "app_secret_env": "SECRET", "encrypt_key_env": "KEY", "verification_token_env": "TOKEN",
         "allowed_senders": ["ou_owner"],
         "bindings": [{"chat": "oc_dm", "sender": "ou_owner", "profile": CHAT_PROFILE, "session": session.0}]
@@ -50,11 +50,14 @@ async fn signed_private_message_replies_to_its_parent_once() {
     .await
     .unwrap();
     let address = service.callbacks[0].0.local_addr().unwrap();
-    service.listen_feishu();
+    service.listen_feishu(&fx.state.im_status);
+    let bot = fx.state.im_status.snapshot(Some(CHAT_PROFILE)).remove(0);
+    assert_eq!(bot.account_label, "feishu…4821");
+    assert_eq!(bot.state, octos_core::ui_protocol::ImBotState::Ok);
 
     let now = Utc::now();
     let body = json!({
-        "header": {"app_id": "cli_fixture", "token": "fixture", "event_type": "im.message.receive_v1"},
+        "header": {"app_id": "cli_fixture4821", "token": "fixture", "event_type": "im.message.receive_v1"},
         "event": {
             "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_owner"}},
             "message": {"chat_id": "oc_dm", "chat_type": "p2p", "message_id": "om_parent",
