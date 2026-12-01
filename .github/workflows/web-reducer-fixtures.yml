@@ -1,12 +1,7 @@
 name: Web reducer fixtures (Layer 1)
 
-# Layer 1 SPA reducer fixture tests. Runs deterministic UI Protocol v1
-# event fixtures against the octos-web reducer in milliseconds, no LLM,
-# no fleet, no Playwright. See crates/octos-web/src/state/__tests__/README.md
-# for the contract.
-#
-# Triggers on every PR touching octos-web, the UI protocol surface, or the
-# shared executable examples in the API spec. Total runtime target: <1s.
+# Replay the shared fixtures against the reference reducer and the product
+# reducer. The latter uses this Core checkout's Rust notification codec.
 
 on:
   pull_request:
@@ -19,6 +14,7 @@ on:
       # regressions before they reach the SPA.
       - 'crates/octos-bus/src/api_channel.rs'
       - 'crates/octos-cli/src/api/ui_protocol*.rs'
+      - 'crates/octos-cli/src/api/ui_protocol*/**'
       - 'crates/octos-cli/src/stream_reporter.rs'
       - '.github/workflows/web-reducer-fixtures.yml'
   push:
@@ -29,11 +25,28 @@ on:
       - 'api/OCTOS_UI_PROTOCOL_V1_SPEC_*.md'
       - 'crates/octos-bus/src/api_channel.rs'
       - 'crates/octos-cli/src/api/ui_protocol*.rs'
+      - 'crates/octos-cli/src/api/ui_protocol*/**'
       - 'crates/octos-cli/src/stream_reporter.rs'
       - '.github/workflows/web-reducer-fixtures.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  product-reducer:
+    name: Replay Core notifications through octoscode-web
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: 1.97.1
+      - uses: octos-org/octoscode-web/.github/actions/oup-replay@af7772a6d7fda89952573dd6df27f77bf3dd5724 # octoscode-web#616
+
   reducer-fixtures:
     name: SPA reducer fixture replay
     runs-on: ubuntu-latest
