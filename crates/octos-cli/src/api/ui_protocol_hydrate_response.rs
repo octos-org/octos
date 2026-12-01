@@ -1,7 +1,11 @@
-// Keep an authoritative Changes snapshot out of generic string/array trimming,
-// while preserving the existing record previews for long conversations.
-fn send_hydrate_result(ws: &WsConnection, id: String, result: SessionHydrateResult) {
-    if result.file_mutations.as_ref().is_none_or(Vec::is_empty) {
+// Complete exports and authoritative file mutations must bypass generic preview trimming.
+fn send_hydrate_result(
+    ws: &WsConnection,
+    id: String,
+    result: SessionHydrateResult,
+    complete_messages: bool,
+) {
+    if !complete_messages && result.file_mutations.as_ref().is_none_or(Vec::is_empty) {
         send_serialized_rpc_result(
             ws,
             id,
@@ -10,7 +14,7 @@ fn send_hydrate_result(ws: &WsConnection, id: String, result: SessionHydrateResu
         );
         return;
     }
-    match hydrate_frame_with_complete_mutations(&id, result) {
+    match encode_hydrate_frame(&id, result, complete_messages) {
         Ok(text) => {
             if let Err(error) = ws.send_lifecycle(WsMessage::text(text)) {
                 warn!(?error, "failed to deliver complete hydrate response");
@@ -22,9 +26,10 @@ fn send_hydrate_result(ws: &WsConnection, id: String, result: SessionHydrateResu
     }
 }
 
-fn hydrate_frame_with_complete_mutations(
+fn encode_hydrate_frame(
     id: &str,
     result: SessionHydrateResult,
+    complete_messages: bool,
 ) -> Result<String, RpcError> {
     let encoding_error = |error: serde_json::Error| {
         warn!(%error, "failed to encode hydrate response");
@@ -41,6 +46,9 @@ fn hydrate_frame_with_complete_mutations(
         app_ui_codec::to_compact_json(&RpcResponse::success(id, &value)).map_err(encoding_error)?;
     if original.len() <= MAX_TEXT_FRAME_BYTES {
         return Ok(original);
+    }
+    if complete_messages {
+        return Err(app_ui_codec::frame_too_large_error());
     }
 
     // The empty-array placeholder keeps its key and delimiters in the record
@@ -90,7 +98,7 @@ mod hydrate_response_security_tests {
             "modify",
         )]);
 
-        let error = hydrate_frame_with_complete_mutations("same-request-id", result)
+        let error = encode_hydrate_frame("same-request-id", result, false)
             .expect_err("an unshrinkable frame must fail instead of dropping data");
         let data = error.data.as_ref().unwrap();
         assert_eq!(data["kind"], "hydrate_references_unavailable");

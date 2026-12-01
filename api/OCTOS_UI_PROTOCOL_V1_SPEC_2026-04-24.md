@@ -1270,7 +1270,7 @@ For a conversation export, request `include: ["complete_messages"]` without
 `after` (UPCR-2026-R2B71E5ED). The `messages` result then includes the
 session's visible sealed history. A server that does not recognize this
 selection omits `messages`. A recognized selection returns an array, including
-an empty array for an empty session, or a read error.
+an empty array for an empty session, or a read error. If the encoded complete response exceeds the transport frame limit, Core returns `FRAME_TOO_LARGE` (-32005) with `data.limit_bytes` and no partial result.
 
 Optional result fields from the M16 `context.lifecycle.v1` contract:
 

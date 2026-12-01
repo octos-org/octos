@@ -420,7 +420,7 @@ class RuntimeContract(unittest.TestCase):
         return terminal["params"]
 
     def test_complete_hydrate_reads_sealed_messages(self):
-        with self.fixture("complete-history", [reply(FINAL)]) as (directory, provider, env, args):
+        with self.fixture("complete-history", [reply(FINAL), reply("Earlier meeting notes."), reply(FINAL)]) as (directory, provider, env, args):
             env.update(OCTOS_SESSION_SEGMENT_BYTES="65536", OCTOS_SESSION_LOAD_BUDGET_BYTES="8192")
             session = "oup-ci:local:archive"
             prompt = ("Meeting notes. " * 5000).rstrip()
@@ -441,6 +441,15 @@ class RuntimeContract(unittest.TestCase):
                     bodies = [row["content"] for row in history["result"]["messages"]]
                     self.assertIn(FINAL, bodies)
                     self.assertEqual(prompt in bodies, section == "complete_messages")
+                # Each request fits on the wire, but together the messages exceed one frame.
+                second = self.oup_turn(reader, session, "Second note. " * 79500)
+                self.assertEqual(second["payload"]["data"]["outcome"], "completed")
+                oversized = reader.rpc("session/hydrate", {
+                    "session_id": session, "include": ["complete_messages"],
+                })
+                self.assertFalse("result" in oversized, "oversized complete export returned a successful preview")
+                self.assertEqual(oversized["error"]["code"], -32005)
+                self.assertEqual(oversized["error"]["data"]["limit_bytes"], 1024 * 1024)
             finally:
                 reader.close()
 

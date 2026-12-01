@@ -442,5 +442,5 @@ async fn handle_session_hydrate(
         projection_thread_sequences,
         work_mode,
     };
-    send_hydrate_result(ws, id, result);
+    send_hydrate_result(ws, id, result, include_set.complete_messages);
 }
