@@ -257,6 +257,24 @@ fn receipt_path(dir: &Path, reference: &str) -> PathBuf {
     dir.join(format!("{:x}.json", Sha256::digest(reference.as_bytes())))
 }
 
+// A rollback can reuse a sequence slot for a later turn.
+fn row_receipt_path(rows: &Path, seq: usize, timestamp: DateTime<Utc>) -> PathBuf {
+    rows.join(format!(
+        "{seq}-{}-{}.json",
+        timestamp.timestamp(),
+        timestamp.timestamp_subsec_nanos()
+    ))
+}
+
+impl Receipt {
+    fn store(&self, dir: &Path) -> Result<()> {
+        let rows = receipt_path(dir, &self.reference).with_extension("rows");
+        crate::media::ensure_private_dir(&rows)?;
+        write_synced_json(&row_receipt_path(&rows, self.seq, self.timestamp), self)?;
+        lifecycle::sync_dir(dir)
+    }
+}
+
 fn write_synced_json(path: &Path, value: &impl Serialize) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -299,7 +317,6 @@ pub(super) fn record(
             continue;
         };
         crate::media::ensure_private_dir(&dir)?;
-        let path = receipt_path(&dir, reference);
         let receipt = Receipt {
             session: key.clone(),
             generation: guard.delivery_generation(),
@@ -308,7 +325,7 @@ pub(super) fn record(
             timestamp: message.timestamp,
             origin,
         };
-        write_synced_json(&path, &receipt)?;
+        receipt.store(&dir)?;
         lifecycle::sync_dir(dir.parent().expect("session lifecycle directory"))?;
     }
     Ok(())
@@ -323,51 +340,84 @@ impl SessionManager {
         workspace: &DeliveryWorkspace,
         reference: &str,
     ) -> Result<Option<WorkspaceDelivery>> {
+        Ok(self
+            .locked_delivery(key, workspace, reference)
+            .await?
+            .map(|(_, receipt)| receipt.origin))
+    }
+
+    // Keep the lifecycle guard through selection and the save's journal write.
+    async fn locked_delivery(
+        &self,
+        key: &SessionKey,
+        workspace: &DeliveryWorkspace,
+        reference: &str,
+    ) -> Result<Option<(lifecycle::Guard, Receipt)>> {
         let data_dir = self.data_dir();
-        let root = workspace.root.clone();
-        let reference = reference.to_owned();
-        let lookup_key = key.clone();
-        let Some((_guard, receipt)) = tokio::task::spawn_blocking(move || -> Result<_> {
-            if data_dir.canonicalize()?.starts_with(&root) {
-                return Ok(None);
-            }
-            let guard = lifecycle::Guard::acquire(&data_dir, &lookup_key)?;
-            let bytes = match std::fs::read(receipt_path(&guard.delivery_dir(), &reference)) {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err.into()),
-            };
-            let receipt: Receipt = serde_json::from_slice(&bytes)?;
-            Ok((guard.is_live_delivery(receipt.generation)
-                && receipt.session == lookup_key
-                && receipt.reference == reference
-                && receipt.origin.workspace == root)
-                .then_some((guard, receipt)))
-        })
-        .await??
-        else {
+        if tokio::fs::canonicalize(&data_dir)
+            .await?
+            .starts_with(&workspace.root)
+        {
             return Ok(None);
+        }
+        let guard = lifecycle::Guard::acquire_async(&data_dir, key).await?;
+        let generation = guard.delivery_generation();
+        if !guard.is_live_delivery(generation) {
+            return Ok(None);
+        }
+        let legacy_path = receipt_path(&guard.delivery_dir(), reference);
+        let rows = legacy_path.with_extension("rows");
+        let legacy: Option<Receipt> = match tokio::fs::read(&legacy_path).await {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
         };
+        if legacy.is_none() && !tokio::fs::try_exists(&rows).await? {
+            return Ok(None);
+        }
         let Some(mut session) = self.load(key).await else {
             return Ok(None);
         };
-        if receipt.seq < session.base_seq {
+        let mut before = usize::MAX;
+        loop {
+            for (index, row) in session.messages.iter().enumerate().rev() {
+                let seq = session.base_seq + index;
+                if seq >= before
+                    || row.role != MessageRole::Assistant
+                    || row.source.is_some()
+                    || !row.media.iter().any(|item| item == reference)
+                {
+                    continue;
+                }
+                let receipt: Receipt =
+                    match tokio::fs::read(row_receipt_path(&rows, seq, row.timestamp)).await {
+                        Ok(bytes) => serde_json::from_slice(&bytes)?,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            let Some(receipt) = legacy.as_ref().filter(|r| r.seq == seq) else {
+                                continue;
+                            };
+                            receipt.clone()
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                if receipt.seq == seq
+                    && receipt.generation == generation
+                    && &receipt.session == key
+                    && receipt.reference == reference
+                    && receipt.origin.workspace == workspace.root
+                    && receipt.timestamp == row.timestamp
+                {
+                    return Ok(Some((guard, receipt)));
+                }
+            }
+            if session.base_seq == 0 || session.base_seq >= before {
+                return Ok(None);
+            }
+            before = session.base_seq;
             let Some(full) = self.load_full(key).await else {
                 return Ok(None);
             };
             session = full;
         }
-        let row = receipt
-            .seq
-            .checked_sub(session.base_seq)
-            .and_then(|index| session.messages.get(index));
-        Ok(row
-            .is_some_and(|row| {
-                row.role == MessageRole::Assistant
-                    && row.source.is_none()
-                    && row.timestamp == receipt.timestamp
-                    && row.media.contains(&receipt.reference)
-            })
-            .then_some(receipt.origin))
     }
 }

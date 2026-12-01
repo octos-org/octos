@@ -224,7 +224,7 @@ impl EditingWorkspace {
         let staged = pending.staged.as_ref().ok_or(EditError::Pending)?;
         let mut updated = receipt.clone();
         updated.origin = staged.clone();
-        write_synced_json(&receipt_path(dir, &receipt.reference), &updated)?;
+        updated.store(dir)?;
         pending.published = true;
         write_synced_json(&pending_path, pending)?;
         Ok(())
@@ -316,19 +316,14 @@ impl SessionManager {
             .map(|p| p.delivery.reference.as_str())
             .or_else(|| request.map(|r| r.reference.as_str()))
             .ok_or(EditError::Ineligible)?;
-        let origin = self
-            .committed_delivery(key, &workspace.0, reference)
+        let (guard, live) = self
+            .locked_delivery(key, &workspace.0, reference)
             .await?
             .ok_or(EditError::Ineligible)?;
-        let guard = lifecycle::Guard::acquire_async(&data_dir, key).await?;
-        if !guard.is_live_delivery(generation) {
+        if live.generation != generation {
             return Err(EditError::Ineligible);
         }
-        let live: Receipt =
-            read_optional(&receipt_path(&dir, reference))?.ok_or(EditError::Ineligible)?;
-        if live.origin != origin {
-            return Err(EditError::Conflict);
-        }
+        let origin = &live.origin;
         let mut pending = match pending {
             Some(p) if p.delivery.origin.delivery_id == origin.delivery_id => p,
             Some(_) => return Err(EditError::Pending),

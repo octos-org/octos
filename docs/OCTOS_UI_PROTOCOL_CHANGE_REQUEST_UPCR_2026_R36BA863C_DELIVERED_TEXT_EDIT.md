@@ -34,6 +34,8 @@ Both methods require the negotiated feature and their advertised method names. B
 
 Core admits the save with its scope, operation ID, source and replacement revisions in a durable, access-controlled operation record. Stage the replacement with the original's permissions, commit it atomically, then append exactly one server-authored user-role message through the canonical session manager, keyed by the operation. The message identifies the workspace-relative file as user edited. Quote its name as data. Avoid copying its contents into history. Publish the committed row to live and hydrated conversation views and fold it into the active model context through the existing record-only context path. The action starts no model turn.
 
+When the same file is delivered again, select the newest qualifying delivery that survives in the transcript. Rolling back the repeated delivery restores the earlier receipt and its revision, subject to the same workspace and file identity checks.
+
 Keep subsequent turn admission ordered after reconciliation. A receipt means that both the replacement and the history row are durable. On restart, distinguish an unpublished operation from a published revision awaiting its row. Finish an interrupted commit or return a typed unresolved outcome if the original has since changed. Recovery must never replace a newer revision or append the edit twice. A permission revocation prevents any new file write, including during recovery. A write already published still needs its corresponding row. Operation metadata and any staged bytes follow the session's retention, access and deletion rules.
 
 ## Client and acceptance
