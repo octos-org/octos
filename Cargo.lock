@@ -6212,6 +6212,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "cap-primitives",
  "chacha20poly1305",
  "chrono",
  "clap",

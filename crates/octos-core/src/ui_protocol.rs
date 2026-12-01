@@ -4783,6 +4783,8 @@ pub struct CronListParams {
 /// `cron.json` (toggles are refused while it does).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CronListResult {
+    #[serde(default)]
+    pub folder_trigger_supported: bool,
     pub jobs: Value,
     pub count: usize,
     pub gateway_running: bool,
@@ -4800,6 +4802,7 @@ pub struct CronListResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum CronCreateSchedule {
+    Folder { path: String },
     At { at_ms: i64 },
     Every { every_ms: i64 },
     Cron { expr: String },

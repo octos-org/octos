@@ -146,11 +146,17 @@ pub(crate) fn skills_layer_fingerprint(dirs: &[PathBuf]) -> u64 {
 /// Shared owner for profile services whose shutdown cannot be tied to one
 /// replaceable `ProfileRuntime` allocation.
 pub struct ProfileRuntimeLifecycle {
+    #[cfg(feature = "api")]
+    folder_watcher: Option<tokio::task::JoinHandle<()>>,
     cron_service: Option<Arc<CronService>>,
 }
 
 impl Drop for ProfileRuntimeLifecycle {
     fn drop(&mut self) {
+        #[cfg(feature = "api")]
+        if let Some(handle) = &self.folder_watcher {
+            handle.abort();
+        }
         if let Some(ref cron) = self.cron_service {
             cron.shutdown_signal();
         }
@@ -1755,6 +1761,14 @@ impl ProfileRuntime {
                     cron_service.start();
                 }
                 let lifecycle = Arc::new(ProfileRuntimeLifecycle {
+                    #[cfg(feature = "api")]
+                    folder_watcher: cron_service.is_running().then(|| {
+                        crate::api::folder_jobs::start(
+                            data_dir.to_owned(),
+                            profile.id.clone(),
+                            cron_service.clone(),
+                        )
+                    }),
                     cron_service: Some(cron_service.clone()),
                 });
                 (cron_service, Some(lifecycle))
