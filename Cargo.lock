@@ -9,7 +9,6 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -4132,12 +4131,8 @@ name = "harness-starter-audio"
 version = "1.0.0"
 dependencies = [
  "eyre",
- "octos-agent",
- "octos-plugin",
  "serde",
  "serde_json",
- "tempfile",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -4145,12 +4140,8 @@ name = "harness-starter-coding"
 version = "1.0.0"
 dependencies = [
  "eyre",
- "octos-agent",
- "octos-plugin",
  "serde",
  "serde_json",
- "tempfile",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -4158,12 +4149,8 @@ name = "harness-starter-generic"
 version = "1.0.0"
 dependencies = [
  "eyre",
- "octos-agent",
- "octos-plugin",
  "serde",
  "serde_json",
- "tempfile",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -4172,12 +4159,8 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "eyre",
- "octos-agent",
- "octos-plugin",
  "serde",
  "serde_json",
- "tempfile",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -6320,7 +6303,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -6338,9 +6320,7 @@ dependencies = [
  "eyre",
  "llama-cpp-2",
  "octos-llm",
- "octos-memory",
  "self_cell",
- "serde_json",
  "tokio",
  "tracing",
 ]
@@ -6376,7 +6356,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tracing",
  "uuid",
@@ -6387,7 +6366,6 @@ name = "octos-fleet-worker"
 version = "2.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "eyre",
  "octos-agent",
  "octos-core",
@@ -6396,10 +6374,8 @@ dependencies = [
  "octos-memory",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
  "tracing",
- "wiremock",
 ]
 
 [[package]]
@@ -6462,13 +6438,10 @@ dependencies = [
  "ed25519-dalek",
  "eyre",
  "metrics",
- "octos-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
- "tokio-test",
  "tracing",
  "which 7.0.3",
 ]
@@ -6539,9 +6512,6 @@ dependencies = [
  "libc",
  "rappct",
  "seccompiler",
- "serde_json",
- "tempfile",
- "tokio",
  "windows 0.62.2",
 ]
 
@@ -6643,9 +6613,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
- "tokio-test",
  "tracing",
  "uuid",
 ]
@@ -6717,7 +6685,6 @@ dependencies = [
  "quick-xml 0.37.5",
  "serde",
  "serde_json",
- "tempfile",
  "zip",
 ]
 
@@ -9014,7 +8981,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -9083,7 +9049,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]

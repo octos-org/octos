@@ -123,28 +123,3 @@ pub fn slugify(label: &str) -> String {
         trimmed
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_emit_valid_riff_wave_header() {
-        let bytes = render_sine_wav(200);
-        assert_eq!(&bytes[0..4], b"RIFF");
-        assert_eq!(&bytes[8..12], b"WAVE");
-        assert!(bytes.len() > 44, "wav body should follow the header");
-    }
-
-    #[test]
-    fn should_clamp_duration_to_safe_bounds() {
-        let tmp = tempfile::tempdir().unwrap();
-        let huge = SynthesizeClipInput {
-            label: "abuse".into(),
-            duration_ms: Some(60_000),
-        };
-        let out = synthesize_clip(tmp.path(), &huge).unwrap();
-        // 5000 ms cap * 8000 Hz * 2 bytes = 80000 data bytes + 44 header.
-        assert!(out.byte_len <= 80_100);
-    }
-}

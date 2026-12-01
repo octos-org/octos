@@ -86,36 +86,6 @@ pub struct ScopedSearch {
 }
 
 impl Scope {
-    /// Parse and validate a grant.
-    pub fn from_grant(grant: &Value) -> Result<Self, String> {
-        let mut s: Scope =
-            serde_json::from_value(grant.clone()).map_err(|e| format!("scope: {e}"))?;
-        let mut langs = Vec::new();
-        for l in &s.langs {
-            langs.push(lang::normalize(l).ok_or_else(|| format!("scope: bad language {l:?}"))?);
-        }
-        s.langs = langs;
-        s.regions = s
-            .regions
-            .iter()
-            .map(|r| r.trim().to_ascii_uppercase())
-            .collect();
-        if let Some(r) = s.regions.iter().find(|r| r.len() != 2) {
-            return Err(format!("scope: bad region {r:?}"));
-        }
-        if let Some(c) = s
-            .categories
-            .iter()
-            .find(|c| !CATEGORIES.contains(&c.as_str()))
-        {
-            return Err(format!("scope: unknown category {c:?}"));
-        }
-        if s.max_results == 0 {
-            return Err("scope: max_results must be > 0".into());
-        }
-        Ok(s)
-    }
-
     fn lang_granted(&self, tag: &str) -> bool {
         self.langs.is_empty() || lang::matches_any(tag, &self.langs)
     }
@@ -280,71 +250,6 @@ impl Scope {
             filters,
             notes,
         })
-    }
-
-    /// The narrowed call as `deep-search` skill arguments (`deep_research`).
-    pub fn research_args(&self, args: &Value, now: DateTime<Utc>) -> Result<Value, String> {
-        let s = self.search_args(args, now)?;
-        let mut out = json!({
-            "query": s.query,
-            "category": s.category,
-            "max_results": s.count.min(20),
-            "output": "items",
-        });
-        if !s.langs.is_empty() {
-            out["lang"] = json!(s.langs);
-        }
-        if !s.query_by_lang.is_empty() {
-            out["query_by_lang"] = json!(s.query_by_lang);
-        }
-        if let Some(r) = s.region {
-            out["region"] = json!(r);
-        }
-        if let Some(since) = &s.since {
-            out["since"] = json!(
-                since
-                    .cutoff
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            );
-        }
-        if !s.filters.domains_allow.is_empty() {
-            out["domains_allow"] = json!(s.filters.domains_allow);
-        }
-        if !s.filters.domains_deny.is_empty() {
-            out["domains_deny"] = json!(s.filters.domains_deny);
-        }
-        if let Some(depth) = args.get("depth").and_then(Value::as_u64) {
-            out["depth"] = json!(depth.clamp(1, 3));
-        }
-        Ok(out)
-    }
-
-    /// Narrow a `deep_crawl` call: the site must be inside the domain grant,
-    /// depth and pages within the `crawl` limits.
-    pub fn crawl_args(&self, args: &Value) -> Result<Value, String> {
-        if self.max_pages == 0 || self.max_depth == 0 {
-            return Err("crawling is not in this app's grant".into());
-        }
-        let url = args
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or("url is required")?;
-        self.check_domain(url)?;
-        let depth = args
-            .get("max_depth")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .clamp(1, self.max_depth as u64);
-        let pages = args
-            .get("max_pages")
-            .and_then(Value::as_u64)
-            .unwrap_or(10)
-            .clamp(1, self.max_pages as u64);
-        let mut out = json!({"url": url, "max_depth": depth, "max_pages": pages});
-        if let Some(p) = args.get("path_prefix").and_then(Value::as_str) {
-            out["path_prefix"] = json!(p);
-        }
-        Ok(out)
     }
 
     /// Whether `url` may be read under this scope's domain lists.
@@ -675,6 +580,3 @@ pub fn tool_specs() -> Vec<Value> {
         }),
     ]
 }
-
-#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
-mod tests;

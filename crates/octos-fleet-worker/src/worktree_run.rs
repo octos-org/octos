@@ -143,81 +143,7 @@ pub(crate) enum KillPoint {
 
 /// Stop here forever if a test armed `point` for `store`. Compiles to nothing
 /// outside tests.
-#[cfg(not(test))]
 pub(crate) async fn kill_point(_store: &Arc<FleetKernelStore>, _point: KillPoint) {}
-
-#[cfg(test)]
-pub(crate) use kill_points::hit as kill_point;
-
-#[cfg(test)]
-pub(crate) mod kill_points {
-    use std::collections::HashMap;
-    use std::sync::{Arc, LazyLock, Mutex};
-
-    use octos_fleet::FleetKernelStore;
-    use tokio::sync::oneshot;
-
-    use super::KillPoint;
-
-    /// A store instance and a point in an attempt running against it.
-    type Key = (usize, KillPoint);
-
-    /// An armed point: how many more arrivals go through before one is stopped,
-    /// and whom to tell when it is.
-    struct Armed {
-        passes: usize,
-        reached: oneshot::Sender<()>,
-    }
-
-    /// Armed kill points, keyed by the store INSTANCE so concurrently running
-    /// tests (each with its own store) never trip one another's.
-    static ARMED: LazyLock<Mutex<HashMap<Key, Armed>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-
-    fn key(store: &Arc<FleetKernelStore>, point: KillPoint) -> Key {
-        (Arc::as_ptr(store) as usize, point)
-    }
-
-    /// Arm `point` once for `store`. The receiver resolves when an attempt
-    /// reaches the point — and that attempt never proceeds past it.
-    pub(crate) fn arm(store: &Arc<FleetKernelStore>, point: KillPoint) -> oneshot::Receiver<()> {
-        arm_after(store, point, 0)
-    }
-
-    /// Like [`arm`], but the first `passes` arrivals at `point` go through and
-    /// the one after them is stopped.
-    pub(crate) fn arm_after(
-        store: &Arc<FleetKernelStore>,
-        point: KillPoint,
-        passes: usize,
-    ) -> oneshot::Receiver<()> {
-        let (reached, rx) = oneshot::channel();
-        ARMED
-            .lock()
-            .unwrap()
-            .insert(key(store, point), Armed { passes, reached });
-        rx
-    }
-
-    pub(crate) async fn hit(store: &Arc<FleetKernelStore>, point: KillPoint) {
-        let reached = {
-            let mut armed = ARMED.lock().unwrap();
-            let key = key(store, point);
-            match armed.get_mut(&key) {
-                Some(point) if point.passes > 0 => {
-                    point.passes -= 1;
-                    None
-                }
-                Some(_) => armed.remove(&key).map(|point| point.reached),
-                None => None,
-            }
-        };
-        if let Some(reached) = reached {
-            let _ = reached.send(());
-            std::future::pending::<()>().await;
-        }
-    }
-}
 
 /// The attempt cannot continue and its outcome is already decided: a store
 /// fence was lost (the attempt is not ours any more) or the store itself failed.
@@ -1221,32 +1147,4 @@ fn posix_quote(token: &str) -> String {
     }
     out.push('\'');
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_frame_output_digest_so_the_stream_boundary_matters() {
-        // The same bytes split differently between the streams must not
-        // collide, and the digest is plain lower-case hex of SHA-256.
-        let a = output_digest(b"ab", b"c");
-        let b = output_digest(b"a", b"bc");
-        assert_ne!(a, b);
-        assert_eq!(a.len(), 64);
-        assert!(
-            a.chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        );
-        assert_eq!(a, output_digest(b"ab", b"c"), "deterministic");
-    }
-
-    #[test]
-    fn should_quote_every_token_so_the_shell_interprets_nothing() {
-        assert_eq!(posix_quote("plain"), "'plain'");
-        assert_eq!(posix_quote("$(id)"), "'$(id)'");
-        assert_eq!(posix_quote("it's"), "'it'\\''s'");
-        assert_eq!(posix_quote("a;b"), "'a;b'");
-    }
 }

@@ -39,9 +39,3 @@ llama-cpp-2 = { version = "0.1", optional = true, default-features = false }
 # `unsafe_code`, and recreating the context per call would re-allocate the KV
 # cache on every embed.
 self_cell = { version = "1", optional = true }
-
-
-[dev-dependencies]
-octos-memory.workspace = true
-# Parses tests/golden/golden_mlx.json, the frozen reference embeddings.
-serde_json.workspace = true

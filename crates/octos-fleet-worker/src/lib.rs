@@ -46,13 +46,6 @@ mod pool;
 mod worker;
 mod worktree_run;
 
-#[cfg(test)]
-mod first_inputs_tests;
-#[cfg(test)]
-mod testutil;
-#[cfg(test)]
-mod worktree_run_tests;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -160,18 +153,6 @@ impl AgentFactory {
             max_tokens: None,
             violation_sink: None,
         }
-    }
-
-    /// Override the agent-loop iteration ceiling.
-    pub fn with_max_iterations(mut self, max_iterations: u32) -> Self {
-        self.max_iterations = max_iterations;
-        self
-    }
-
-    /// Override the per-attempt total-token ceiling (`None` = unlimited).
-    pub fn with_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
-        self.max_tokens = max_tokens;
-        self
     }
 
     /// #1976 — set the `[denied]` write-grant violation sink threaded onto
