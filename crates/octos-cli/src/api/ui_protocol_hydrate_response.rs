@@ -219,7 +219,10 @@ fn hydrate_message_chunk(
         .get(cursor.offset..)
         .ok_or_else(|| RpcError::invalid_params("Invalid message byte offset"))?;
     // At most 6 JSON bytes per input byte, even for control-heavy output.
-    let size = remaining.floor_char_boundary(remaining.len().min(64 * 1024));
+    let mut size = remaining.len().min(64 * 1024);
+    while !remaining.is_char_boundary(size) {
+        size -= 1;
+    }
     let next = if size < remaining.len() {
         Some(HydrateMessageCursor {
             offset: cursor.offset + size,
