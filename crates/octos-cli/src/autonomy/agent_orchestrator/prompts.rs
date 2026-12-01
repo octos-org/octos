@@ -334,7 +334,13 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 .unwrap_or("false")
                 == "true";
             format!(
-                "[system-internal]\nA scheduled cron job {job_id} is due{}.\n\n{message}",
+                "[system-internal]\nA scheduled cron job {job_id} is due{}.\n\n\
+                 If the job compares workspace files, read the current input and its saved baseline \
+                 with tools on this run, even after repeated identical results. Report a change or \
+                 no change only from successful reads of both. If a required read fails, name the \
+                 file, explain why the comparison could not be made, and leave the baseline untouched. \
+                 If the job requests a first baseline and none exists, establish it only after reading \
+                 the current input successfully.\n\n{message}",
                 if late { " (late delivery)" } else { "" }
             )
         }
