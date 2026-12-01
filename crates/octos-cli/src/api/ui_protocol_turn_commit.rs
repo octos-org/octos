@@ -500,21 +500,25 @@ pub(super) fn hide_capability(caps: &mut UiProtocolCapabilities) {
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 mod tests {
     use super::*;
 
     #[test]
-    fn reused_turn_cannot_consume_an_older_sealed_write_set() {
+    fn capture_requires_a_supported_checkout_and_a_unique_turn() {
         let data = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let session = SessionKey("one".into());
         let turn = TurnId::new();
         let begin = || Capture::new(data.path(), "alice", &session, &turn, repo.path());
-        let first = begin().unwrap();
-        first.seal().unwrap();
-        assert!(first.directory.join("writes.json").is_file());
-        assert!(begin().is_none());
-        assert!(first.directory.join("ambiguous").is_file());
+        if cfg!(unix) {
+            let first = begin().unwrap();
+            first.seal().unwrap();
+            assert!(first.directory.join("writes.json").is_file());
+            assert!(begin().is_none());
+            assert!(first.directory.join("ambiguous").is_file());
+        } else {
+            assert!(begin().is_none());
+            assert!(!data.path().join(".turn-commits").exists());
+        }
     }
 }
