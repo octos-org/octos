@@ -191,7 +191,7 @@ jobs:
             serve_sigterm::serve_sigterm_during_startup_reaps_gateways
           run 1 "-p octos-llm --lib" \
             adaptive::tests::should_record_success_failure_attempts_with_run_attribution
-          run 1 "-p voice --bin voice" \
+          run 2 "-p voice --bin voice" \
             tests::validate_accepts_valid_wav
 
   # The user flows in e2e/smoke/smoke.mjs against the real binary and a
@@ -218,7 +218,6 @@ jobs:
       - name: Run smoke flows
         run: |
           npm install --no-save --no-package-lock --prefix e2e/smoke ws@8
-          echo "gate verification: deliberate smoke failure"; exit 1
           node e2e/smoke/smoke.mjs --bin "${CARGO_TARGET_DIR:-$PWD/target}/debug/octos"
 
   # One stable status for the merge queue and branch protection.
