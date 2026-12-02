@@ -923,14 +923,18 @@ impl McpToolSpec {
 #[async_trait]
 pub trait McpChatApproval: Send + Sync {
     /// Refuse a grant already revoked when acquiring the dispatch guard.
-    async fn authorize(&self, tool: &str, args: &serde_json::Value) -> Result<McpChatPermit>;
+    async fn authorize(
+        self: Arc<Self>,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<McpChatPermit>;
 }
 
 pub struct McpChatPermit {
     /// Held until the transport accepts this request. Revocation takes the
     /// corresponding exclusive lock, so queued calls cannot cross it.
     pub dispatch_guard: Box<dyn Send + Sync>,
-    pub revoked: tokio_util::sync::CancellationToken,
+    pub revoked: futures::future::BoxFuture<'static, ()>,
 }
 
 /// A tool backed by an MCP server session.
@@ -1005,7 +1009,7 @@ impl Tool for McpTool {
             Some(approval) => tokio::select! {
                 biased;
                 _ = &mut turn_stopped => return interrupted_before_send(),
-                permit = approval.authorize(&self.name, args) => Some(permit?),
+                permit = approval.clone().authorize(&self.name, args) => Some(permit?),
             },
             None => None,
         };
@@ -1035,13 +1039,15 @@ impl Tool for McpTool {
             }
         }
         .map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?;
-        let revoked = permit.map(|permit| permit.revoked);
+        let revoked = permit
+            .map(|permit| permit.revoked)
+            .unwrap_or_else(|| Box::pin(std::future::pending()));
         let request_id = handle.id.clone();
         let timed = timeout(TOOL_CALL_TIMEOUT, handle.await_response());
         let result = tokio::select! {
             result = timed => Ok(result),
             _ = &mut turn_stopped => Err("turn interrupted"),
-            _ = cancelled(revoked) => Err("connector access revoked"),
+            _ = revoked => Err("connector access revoked"),
         };
         let result = match result {
             Ok(result) => result,

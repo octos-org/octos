@@ -184,13 +184,47 @@ struct ConnectorToolAccess {
     binding: uuid::Uuid,
     incarnation: uuid::Uuid,
     data_dir: PathBuf,
+    revisions_file: PathBuf,
     _profile_token: Arc<tokio_util::sync::CancellationToken>,
     revoked: Arc<tokio_util::sync::CancellationToken>,
 }
 
 impl ConnectorToolAccess {
+    fn durable_grant_is_current(&self) -> bool {
+        revisions::read_revisions(&self.revisions_file)
+            .is_ok_and(|current| current.get(&self.connector) == Some(&self.binding))
+            && grants::read(&self.data_dir, &self.chat.profile, &self.chat.session).is_ok_and(
+                |grants| {
+                    grants.get(&self.connector).is_some_and(|grant| {
+                        grant.binding == self.binding && grant.incarnation == self.incarnation
+                    })
+                },
+            )
+    }
+
+    async fn wait_for_revocation(self: Arc<Self>) {
+        // Local writes signal immediately. Other processes publish to the same
+        // atomic records. Observe them only while an approval or call is pending.
+        let observe_records = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let access = self.clone();
+                let current =
+                    tokio::task::spawn_blocking(move || access.durable_grant_is_current()).await;
+                if !matches!(current, Ok(true)) {
+                    self.revoked.cancel();
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            _ = self.revoked.cancelled() => {}
+            _ = observe_records => {}
+        }
+    }
+
     fn permit(
-        &self,
+        self: &Arc<Self>,
         tool: &str,
         remember: bool,
     ) -> eyre::Result<(octos_agent::mcp::McpChatPermit, bool)> {
@@ -223,7 +257,7 @@ impl ConnectorToolAccess {
         Ok((
             octos_agent::mcp::McpChatPermit {
                 dispatch_guard: Box::new((lock, record_lock)),
-                revoked: self.revoked.as_ref().clone(),
+                revoked: Box::pin(self.clone().wait_for_revocation()),
             },
             grant.tools.contains(tool),
         ))
@@ -233,7 +267,7 @@ impl ConnectorToolAccess {
 #[async_trait::async_trait]
 impl octos_agent::mcp::McpChatApproval for ConnectorToolAccess {
     async fn authorize(
-        &self,
+        self: Arc<Self>,
         tool: &str,
         args: &Value,
     ) -> eyre::Result<octos_agent::mcp::McpChatPermit> {
@@ -272,7 +306,7 @@ impl octos_agent::mcp::McpChatApproval for ConnectorToolAccess {
         };
         let decision = tokio::select! {
             biased;
-            _ = self.revoked.cancelled() => eyre::bail!("Chat connector access revoked before sending"),
+            _ = self.clone().wait_for_revocation() => eyre::bail!("Chat connector access revoked before sending"),
             decision = r.request_event(event, true, Some(consent)) => decision,
         };
         eyre::ensure!(
@@ -325,6 +359,7 @@ pub(super) fn register(
             binding: grant.binding,
             incarnation: grant.incarnation,
             data_dir: dir.clone(),
+            revisions_file: lock.revisions.clone(),
             _profile_token: parent,
             revoked,
         });

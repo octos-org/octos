@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 pub(crate) struct ProfileLock {
     _lock: File,
-    revisions: PathBuf,
+    pub(crate) revisions: PathBuf,
 }
 
 pub(crate) fn eligible<'a>(
@@ -23,6 +23,16 @@ pub(crate) fn eligible<'a>(
     servers
         .iter()
         .find(|row| row.enabled && row.id.as_deref() == Some(id))
+}
+
+/// Writers atomically replace this file, so observers can read it without
+/// taking the exclusive lock used to serialize configuration changes.
+pub(crate) fn read_revisions(path: &Path) -> io::Result<BTreeMap<String, Uuid>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e),
+    }
 }
 
 impl ProfileLock {
@@ -45,11 +55,7 @@ impl ProfileLock {
     }
 
     pub(crate) fn read(&self) -> io::Result<BTreeMap<String, Uuid>> {
-        match std::fs::read(&self.revisions) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(e) => Err(e),
-        }
+        read_revisions(&self.revisions)
     }
 
     fn write(&self, revisions: &BTreeMap<String, Uuid>) -> io::Result<()> {
