@@ -162,6 +162,8 @@ pub(super) async fn run_admitted_turn(connection: Arc<dyn TurnConnection>, run: 
         // #436 — regular user turns already persist their prompt
         // (they are not internal continuations); no override needed.
         false,
+        // UPCR-2026-RF506E103 — the user's own prompt is not a record.
+        None,
         // #436 P1 #2 — regular turns don't gate completion on dispatch.
         None,
         // OLP-CTRL 回合 4 — an interactive turn is never a steer
