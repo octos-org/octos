@@ -2846,6 +2846,15 @@ impl ActorRegistry {
         }
     }
 
+    /// Reject everything queued behind a construction that will not start.
+    async fn abandon_start(&self, starting: StartingActor, reason: &str, retryable: bool) {
+        for queued in starting.queued {
+            self.reject_queued_with_retry(queued, reason, retryable)
+                .await;
+        }
+        abort_and_join_forwarders(starting.retired_forwarders).await;
+    }
+
     pub(crate) async fn next_construction_done(&mut self) -> Option<ConstructionDone> {
         self.construction_rx.recv().await
     }
@@ -2870,30 +2879,21 @@ impl ActorRegistry {
         };
         if starting.ticket.is_cancelled() {
             drop(result);
-            for queued in starting.queued {
-                self.reject_queued_with_retry(queued, "session was deleted", false)
-                    .await;
-            }
-            abort_and_join_forwarders(starting.retired_forwarders).await;
+            self.abandon_start(starting, "session was deleted", false)
+                .await;
             return;
         }
         let parts = match result {
             Ok(parts) => parts,
             Err(error) => {
                 warn!(%key, generation, %error, "session actor factory failed");
-                for queued in starting.queued {
-                    self.reject_queued(queued, "session actor failed to start; retry")
-                        .await;
-                }
-                abort_and_join_forwarders(starting.retired_forwarders).await;
+                self.abandon_start(starting, "session actor failed to start; retry", true)
+                    .await;
                 return;
             }
         };
         if let Some(reason) = parts.rejection {
-            for queued in starting.queued {
-                self.reject_queued(queued, reason).await;
-            }
-            abort_and_join_forwarders(starting.retired_forwarders).await;
+            self.abandon_start(starting, reason, true).await;
             return;
         }
         debug!(%key, generation, elapsed = ?starting.started_at.elapsed(), "session actor construction finished");
@@ -2916,56 +2916,26 @@ impl ActorRegistry {
             .unwrap_or_else(|| tokio::spawn(std::future::pending()));
         let mut start = start;
         let mut queued = starting.queued;
-        while let Some(next) = queued.pop_front() {
-            let QueuedActorMessage {
-                message,
-                reply_channel,
-                reply_chat_id,
-                sender_user_id,
-                delivery_permit,
-            } = next;
-            let mut message = message;
+        while let Some(mut next) = queued.pop_front() {
             loop {
-                match tx.try_send(message) {
-                    Ok(()) => {
-                        break;
-                    }
+                match tx.try_send(next.message) {
+                    Ok(()) => break,
                     Err(mpsc::error::TrySendError::Full(returned)) => {
                         if let Some(gate) = start.take() {
                             let _ = gate.send(());
                         }
-                        message = returned;
-                        match tx.send(message).await {
-                            Ok(()) => {
-                                break;
-                            }
-                            Err(error) => {
-                                message = error.0;
-                            }
+                        match tx.send(returned).await {
+                            Ok(()) => break,
+                            Err(error) => next.message = error.0,
                         }
                     }
-                    Err(mpsc::error::TrySendError::Closed(returned)) => {
-                        message = returned;
-                    }
+                    Err(mpsc::error::TrySendError::Closed(returned)) => next.message = returned,
                 }
                 if tx.is_closed() {
-                    self.reject_queued(
-                        QueuedActorMessage {
-                            message,
-                            reply_channel,
-                            reply_chat_id,
-                            sender_user_id,
-                            delivery_permit,
-                        },
-                        "session actor stopped during startup; retry",
-                    )
-                    .await;
+                    let reason = "session actor stopped during startup; retry";
+                    self.reject_queued(next, reason).await;
                     for remaining in queued {
-                        self.reject_queued(
-                            remaining,
-                            "session actor stopped during startup; retry",
-                        )
-                        .await;
+                        self.reject_queued(remaining, reason).await;
                     }
                     join_handle.abort();
                     forwarder_join_handle.abort();
