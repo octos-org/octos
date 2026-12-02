@@ -59,7 +59,7 @@ pub(super) fn run(
         cmd.stdin(Stdio::null());
     }
     cmd.args(args);
-    read_child(cmd, move |stdout, _| {
+    read_child(cmd, 15, move |stdout, _| {
         let mut bytes = Vec::new();
         stdout
             .take(limit as u64 + 1)
@@ -71,6 +71,7 @@ pub(super) fn run(
 
 fn read_child<T: Send + 'static>(
     mut cmd: Command,
+    seconds: u64,
     read: impl FnOnce(ChildStdout, Option<ChildStdin>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let mut child = cmd
@@ -80,7 +81,7 @@ fn read_child<T: Send + 'static>(
         .map_err(|_| UNAVAILABLE)?;
     let stdout = child.stdout.take().ok_or(UNAVAILABLE)?;
     let stdin = child.stdin.take();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(read(stdout, stdin));
@@ -549,7 +550,7 @@ impl Repository {
         command
             .args(["update-ref", "--no-deref", "-m", &reason, "--stdin"])
             .stdin(Stdio::piped());
-        let updated = read_child(command, move |stdout, stdin| {
+        let updated = read_child(command, 15, move |stdout, stdin| {
             let mut stdin = stdin.ok_or(UNAVAILABLE)?;
             stdin
                 .write_all(update.as_bytes())
@@ -586,22 +587,53 @@ impl Repository {
         }
     }
 
-    pub fn is_checked_out(&self, branch: &str) -> Result<bool> {
-        is_checked_out(&self.git, branch)
-    }
-
-    pub fn update_index(&self, old: &str, new: &str) -> Result<()> {
-        let index = super::files::file_path(&self.git)?.join("index");
-        // read-tree locks the live index itself. Its two-tree merge retains
-        // unrelated staging and refuses a competing edit to a reviewed path.
-        run(
-            self.command(&index),
-            &["read-tree", "-i", "-m", old, new],
-            None,
-            0,
+    pub fn update_index(&self, branch: &str, old: &str, new: &str) -> Result<()> {
+        if !is_checked_out(&self.git, branch)? || self.tip(branch)?.as_deref() != Some(new) {
+            return Ok(());
+        }
+        let git_path = super::files::file_path(&self.git)?;
+        let refs = PrivateGitDir::isolate(
+            &self.private.work_tree,
+            self.private.project_git.clone(),
+            ProjectHead::Branch(format!("refs/heads/{branch}")),
+            Some(new.to_owned()),
+            Some(self.private.dir.path()),
         )
-        .map(|_| ())
-        .map_err(|_| UNAVAILABLE)
+        .map_err(|_| UNAVAILABLE)?;
+        let mut verify = self.command(&self.index);
+        // HEAD is per checkout. Use its real directory for the native lock
+        // and the private common directory for Git's configuration and refs.
+        verify
+            .env("GIT_DIR", &git_path)
+            .env("GIT_COMMON_DIR", refs.dir.path())
+            .args(["update-ref", "--no-deref", "--stdin"])
+            .stdin(Stdio::piped());
+        let merge = self.command(&git_path.join("index"));
+        let git = self.git.try_clone().map_err(|_| UNAVAILABLE)?;
+        let (name, old, new) = (branch.to_owned(), old.to_owned(), new.to_owned());
+        let updated = read_child(verify, 30, move |stdout, stdin| {
+            let mut lock = stdin.ok_or(UNAVAILABLE)?;
+            write!(lock, "verify HEAD {new}\nprepare\n").map_err(|_| UNAVAILABLE)?;
+            let mut reply = String::new();
+            BufReader::new(stdout)
+                .read_line(&mut reply)
+                .map_err(|_| UNAVAILABLE)?;
+            if reply != "prepare: ok\n" {
+                return Err(UNAVAILABLE);
+            }
+            // Keep HEAD locked through read-tree's own live index lock. EOF
+            // aborts the verify-only ref transaction and releases HEAD.lock.
+            if is_checked_out(&git, &name)?
+                && read_tip(&git, &name)?.as_deref() == Some(new.as_str())
+            {
+                run(merge, &["read-tree", "-i", "-m", &old, &new], None, 0)?;
+            }
+            Ok(())
+        });
+        match updated {
+            Err(UNAVAILABLE) if !is_checked_out(&self.git, branch)? => Ok(()),
+            result => result,
+        }
     }
 
     pub fn tip(&self, branch: &str) -> Result<Option<String>> {

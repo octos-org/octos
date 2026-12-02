@@ -145,11 +145,8 @@ fn publish(
             return Err(error);
         }
     }
-    if confirmed.new_branch.is_none()
-        && repo.is_checked_out(&review.binding.branch)?
-        && repo.tip(branch)?.as_deref() == Some(&confirmed.commit)
-    {
-        repo.update_index(&review.binding.head, &confirmed.commit)?;
+    if confirmed.new_branch.is_none() {
+        repo.update_index(branch, &review.binding.head, &confirmed.commit)?;
     }
     let output = result(review, confirmed);
     review.confirmed.as_mut().unwrap().applied = true;
