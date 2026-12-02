@@ -494,7 +494,6 @@ pub struct ServeCommand {
     /// Disable automatic retry on transient errors.
     #[arg(long)]
     pub no_retry: bool,
-
 }
 
 /// Wire a `task_query_store` when AppUI sessions run in this process: stdio
@@ -2541,5 +2540,4 @@ impl ServeCommand {
         // guard; process::exit would discard the queued cleanup records.
         serve_result.wrap_err("HTTP serve loop failed")
     }
-
 }
