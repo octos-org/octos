@@ -236,7 +236,7 @@ def check_pr():
     if docs > MAX_DOC_LINES:
         fail(f"adds {docs} net lines of Markdown (limit {MAX_DOC_LINES})")
     if "allow-lint-ok" not in labels:
-        for f in files:
+        for f in (f for f in files if f["filename"].endswith(".rs")):
             hits = [ln[1:].strip() for ln in (f.get("patch") or "").splitlines() if LINT_DODGES.match(ln)]
             if hits:
                 fail(f"{f['filename']} adds {hits[:3]}; no todo!/unimplemented!/#[allow(dead_code|unused|clippy)] (or @{OWNER} adds `allow-lint-ok`)")
