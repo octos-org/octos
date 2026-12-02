@@ -12490,6 +12490,11 @@ fn is_bare_completed_scatter(
     })
 }
 
+fn raise_join_epoch(state: &mut AutonomyRuntimeState, cohort_key: String, epoch: u64) {
+    let join_state = state.scatter_join_state.entry(cohort_key).or_default();
+    join_state.join_epoch = join_state.join_epoch.max(epoch);
+}
+
 /// Restore child delivery and scatter joins independently. A crash
 /// between their writes can leave an entire join to reconstruct.
 fn seed_delivered_terminal_marks(
@@ -12535,25 +12540,13 @@ fn seed_delivered_terminal_marks(
                     .next()
                     .and_then(|segment| segment.parse::<u64>().ok())
                     .unwrap_or(0);
-                let cohort_key = scatter_cohort_key(
+                let scope_hash = workspace_compat.hash(
                     record.group_id.as_str(),
-                    workspace_compat.hash(
-                        record.group_id.as_str(),
-                        cwd_hash_from_join_key(&record.continuation_id),
-                    ),
+                    cwd_hash_from_join_key(&record.continuation_id),
                 );
-                let join_state = state
-                    .scatter_join_state
-                    .entry(cohort_key.clone())
-                    .or_default();
-                join_state.join_epoch = join_state.join_epoch.max(epoch);
-                let proof_key = scatter_proof_key(
-                    &record.continuation_id,
-                    workspace_compat.hash(
-                        record.group_id.as_str(),
-                        cwd_hash_from_join_key(&record.continuation_id),
-                    ),
-                );
+                let cohort_key = scatter_cohort_key(record.group_id.as_str(), scope_hash);
+                raise_join_epoch(state, cohort_key.clone(), epoch);
+                let proof_key = scatter_proof_key(&record.continuation_id, scope_hash);
                 let entry = max_epoch_per_cohort
                     .entry(cohort_key)
                     .or_insert((epoch, proof_key.clone()));
@@ -12607,8 +12600,7 @@ fn seed_delivered_terminal_marks(
                     group.group_id.as_str(),
                     workspace_compat.hash(group.group_id.as_str(), cwd_hash),
                 );
-                let join_state = state.scatter_join_state.entry(cohort_key).or_default();
-                join_state.join_epoch = join_state.join_epoch.max(max_admitted_epoch);
+                raise_join_epoch(state, cohort_key, max_admitted_epoch);
             }
         }
     }
@@ -12634,8 +12626,7 @@ fn seed_delivered_terminal_marks(
                 group.group_id.as_str(),
                 workspace_compat.hash(group.group_id.as_str(), cwd_hash),
             );
-            let join_state = state.scatter_join_state.entry(cohort_key).or_default();
-            join_state.join_epoch = join_state.join_epoch.max(marker_epoch);
+            raise_join_epoch(state, cohort_key, marker_epoch);
         }
     }
 }
@@ -13098,20 +13089,9 @@ fn coalesce_terminal_continuations(
                 profile_id = %profile_id,
                 carrier = %primary.dedupe_key.as_str(),
                 count = entries.len(),
-                "folded-extra tombstone batch failed; retrying the batch once \
-                 (already-persisted entries dedup on replay)"
+                "folded-extra tombstone batch failed; the extras may re-appear \
+                 after a restart (safe direction — duplicate, not loss)"
             );
-            if let Err(err) = store.record_continuations_coalesced(&entries) {
-                tracing::warn!(
-                    ?err,
-                    session_key = %session_id.0,
-                    profile_id = %profile_id,
-                    carrier = %primary.dedupe_key.as_str(),
-                    count = entries.len(),
-                    "folded-extra tombstone batch retry also failed; the extras may \
-                     re-appear after a restart (safe direction — duplicate, not loss)"
-                );
-            }
         }
     }
     tracing::info!(
@@ -13135,6 +13115,54 @@ fn coalesce_terminal_continuations(
     );
     others.insert(slot, primary);
     *kept = others;
+}
+
+/// Persist a queued child-terminal record at `attempt` and, once it is
+/// durable, publish the delivered mark. A failed persist or a duplicate leaves
+/// the mark unchanged so a later re-forward retries.
+fn commit_child_terminal(
+    state: &mut AutonomyRuntimeState,
+    agent: &AutonomyAgentRecord,
+    child_key: &str,
+    outcome: &MasterContinuationEnqueueOutcome,
+    attempt: u32,
+    correction: bool,
+) {
+    let MasterContinuationEnqueueOutcome::Queued(continuation) = outcome else {
+        if correction {
+            tracing::warn!(
+                agent_id = %agent.agent_id,
+                status = %agent.status,
+                attempt,
+                "terminal-status correction collapsed as Duplicate after \
+                 payload replacement; the mark stays at the old status"
+            );
+        }
+        return;
+    };
+    if let Err(err) = persist_continuation_queued_with_attempt(state, continuation, attempt) {
+        tracing::warn!(
+            ?err,
+            agent_id = %agent.agent_id,
+            status = %agent.status,
+            attempt,
+            correction,
+            "child terminal persist failed; the mark stays unchanged so a \
+             later re-forward retries"
+        );
+        return;
+    }
+    state
+        .continuation_revisions
+        .insert(child_key.to_owned(), u64::from(attempt));
+    state.delivered_child_marks.insert(
+        child_key.to_owned(),
+        DeliveredChildMark {
+            status: agent.status.clone(),
+            revision: u64::from(attempt),
+            seeded_from_store: false,
+        },
+    );
 }
 
 fn enqueue_agent_terminal_continuations(
@@ -13242,45 +13270,7 @@ fn enqueue_agent_terminal_continuations(
                 child = child.with_metadata("coalesced_correction_note", note);
             }
             let outcome = state.continuations.replace_pending_payload(child);
-            let mut delivered = false;
-            match &outcome {
-                MasterContinuationEnqueueOutcome::Queued(continuation) => {
-                    match persist_continuation_queued_with_attempt(state, continuation, revision) {
-                        Ok(()) => delivered = true,
-                        Err(err) => tracing::warn!(
-                            ?err,
-                            agent_id = %agent.agent_id,
-                            status = %agent.status,
-                            revision,
-                            "terminal-status correction persisted failed; the mark \
-                             stays at the old status so a later re-forward retries"
-                        ),
-                    }
-                }
-                MasterContinuationEnqueueOutcome::Duplicate { .. } => {
-                    tracing::warn!(
-                        agent_id = %agent.agent_id,
-                        status = %agent.status,
-                        revision,
-                        "terminal-status correction collapsed as Duplicate after \
-                         payload replacement; the mark stays at the old status"
-                    );
-                }
-            }
-            if delivered {
-                let revision = u64::from(revision);
-                state
-                    .continuation_revisions
-                    .insert(child_key.clone(), revision);
-                state.delivered_child_marks.insert(
-                    child_key.clone(),
-                    DeliveredChildMark {
-                        status: agent.status.clone(),
-                        revision,
-                        seeded_from_store: false,
-                    },
-                );
-            }
+            commit_child_terminal(state, agent, &child_key, &outcome, revision, true);
             persist_agent_terminal(state, agent);
         }
         None => {
@@ -13289,35 +13279,7 @@ fn enqueue_agent_terminal_continuations(
             let attempt = next_continuation_attempt(state, &child_key);
             let child = build_child_terminal_request(agent, &group_id, &child_key);
             let outcome = state.continuations.enqueue(child);
-            let mut delivered = false;
-            match &outcome {
-                MasterContinuationEnqueueOutcome::Queued(continuation) => {
-                    match persist_continuation_queued_with_attempt(state, continuation, attempt) {
-                        Ok(()) => delivered = true,
-                        Err(err) => tracing::warn!(
-                            ?err,
-                            agent_id = %agent.agent_id,
-                            status = %agent.status,
-                            "first-delivery terminal persist failed; the mark \
-                             stays unset so a later re-forward retries"
-                        ),
-                    }
-                }
-                MasterContinuationEnqueueOutcome::Duplicate { .. } => {}
-            }
-            if delivered {
-                state
-                    .continuation_revisions
-                    .insert(child_key.clone(), u64::from(attempt));
-                state.delivered_child_marks.insert(
-                    child_key.clone(),
-                    DeliveredChildMark {
-                        status: agent.status.clone(),
-                        revision: u64::from(attempt),
-                        seeded_from_store: false,
-                    },
-                );
-            }
+            commit_child_terminal(state, agent, &child_key, &outcome, attempt, false);
             persist_agent_terminal(state, agent);
         }
     }
