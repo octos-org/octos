@@ -43,7 +43,6 @@ e2e/test-results*/
 crates/octos-cli/static/admin/
 
 # Swarm-app build output
-crates/octos-cli/static/swarm/
 
 
 # Environment

@@ -163,7 +163,7 @@ impl ChatCommand {
         let mut config = if let Some(file) = &self.config {
             Config::from_file(file)?
         } else if let Some(profile) = &stored_profile {
-            crate::profiles::config_from_profile(profile, None, None)
+            crate::profiles::config_from_profile(profile, None)
         } else {
             Config::load_with_context(&cwd, &ctx)?
         };

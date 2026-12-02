@@ -276,16 +276,11 @@ pub async fn build_system_prompt(
 #[cfg(any(
     feature = "telegram",
     feature = "discord",
-    feature = "dingtalk",
-    feature = "slack",
-    feature = "whatsapp",
     feature = "email",
     feature = "feishu",
-    feature = "twilio",
     feature = "wecom",
     feature = "wecom-bot",
-    feature = "matrix",
-    feature = "wechat"
+    feature = "matrix"
 ))]
 pub fn settings_str(settings: &serde_json::Value, key: &str, default: &str) -> String {
     settings

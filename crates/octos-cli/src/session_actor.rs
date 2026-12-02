@@ -84,7 +84,6 @@ impl octos_agent::tools::ToolOutputLedger for SessionToolOutputLedger {
     }
 }
 use crate::usage_ledger::{PersistentUsageLedger, UsageCostSource, UsageEvent};
-use crate::workflow_runtime::{WorkflowInstance, WorkflowKind};
 
 /// Parameters for dispatching an inbound message to a session actor.
 pub struct DispatchParams<'a> {
@@ -391,45 +390,11 @@ fn context_manager_from_history(session_key: &SessionKey, messages: &[Message]) 
     ContextManager::from_session_history(session_key.to_string(), None, messages)
 }
 
-#[cfg(feature = "api")]
-fn context_manager_status_value(manager: &ContextManager) -> serde_json::Value {
-    let state = manager.state();
-    let last_compaction = manager.compactions().last().map(|record| {
-        serde_json::json!({
-            "compaction_id": record.compaction_id.as_str(),
-            "checkpoint_id": record.checkpoint_id.as_str(),
-            "status": record.status,
-            "policy_id": record.policy_id,
-            "trigger": record.trigger,
-            "input_generation": record.input_generation,
-            "output_generation": record.output_generation,
-            "input_transcript_hash": record.input_transcript_hash,
-            "replacement_transcript_hash": record.replacement_transcript_hash,
-            "installed_transcript_hash": record.installed_transcript_hash,
-            "input_item_count": record.input_item_count,
-            "retained_count": record.retained_item_ids.len(),
-            "dropped_count": record.dropped_item_ids.len(),
-            "summary_item_id": record.summary_item_id.as_ref().map(|id| id.as_str()),
-            "token_estimate_before": record.token_estimate_before,
-            "token_estimate_after": record.token_estimate_after,
-            "error": record.error,
-        })
-    });
-    serde_json::json!({
-        "schema": "octos.context.lifecycle.v1",
-        "state": state,
-        "compaction": {
-            "count": manager.compactions().len(),
-            "last": last_compaction,
-        }
-    })
-}
-
 fn publish_context_manager_status(session_key: &SessionKey, manager: &ContextManager) {
     #[cfg(feature = "api")]
     crate::api::ui_protocol_transport::update_session_context_status(
         session_key,
-        context_manager_status_value(manager),
+        crate::api::ui_protocol_transport::appui_context_status_value(manager),
     );
     #[cfg(not(feature = "api"))]
     let _ = (session_key, manager);
@@ -478,7 +443,7 @@ fn mark_context_manager_compaction_persistence_failed(
     manager.mark_last_compaction_failed(detail);
     #[cfg(feature = "api")]
     {
-        let mut status = context_manager_status_value(manager);
+        let mut status = crate::api::ui_protocol_transport::appui_context_status_value(manager);
         status["degraded"] = serde_json::Value::Bool(true);
         status["persistence_failed"] = serde_json::json!({
             "operation": operation,
@@ -1246,45 +1211,6 @@ fn runtime_inbound(
     }
 }
 
-/// Decide whether forced-workflow keyword detection may run on this turn.
-///
-/// #1455: detection must only see EXTERNAL user traffic. Synthetic
-/// self-messages (child-completion notices, master continuations, recovery
-/// turns) embed workflow labels in their text — a deep-research completion
-/// notice always contains "Deep research" — so running detection on them
-/// respawns the workflow they report on: an unbounded feedback loop that is
-/// independent of child success/failure.
-///
-/// The `_completion_review` metadata check predates `MessageOrigin` and
-/// stays as defense in depth; `origin` is the load-bearing gate because it
-/// covers every synthetic producer by construction instead of requiring
-/// each one to opt out by flag.
-fn forced_workflow_detection_allowed(
-    inbound: &InboundMessage,
-    actor_channel: &str,
-    image_media: &[String],
-    attachment_media: &[String],
-) -> bool {
-    if !image_media.is_empty() || !attachment_media.is_empty() {
-        return false;
-    }
-    if actor_channel == "system" {
-        return false;
-    }
-    if !inbound.is_external_user() {
-        return false;
-    }
-    if inbound
-        .metadata
-        .get("_completion_review")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    true
-}
-
 fn site_preview_url_for_session(session_key: &SessionKey, user_workspace: &Path) -> Option<String> {
     let topic = session_key.topic()?;
     let profile_id = session_key.profile_id().unwrap_or(MAIN_PROFILE_ID);
@@ -1699,42 +1625,24 @@ async fn persist_child_session_lifecycle(
 }
 
 fn resolve_builtin_slides_styles_dir(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let current_profile_id = data_dir
+    let styles = |root: &Path| root.join("skills").join("mofa-slides").join("styles");
+    // Family root profile: the current profile id (the data dir's parent) up to its first `--`.
+    let family_root_profile = data_dir
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
-
-    let family_root_profile = current_profile_id
-        .as_deref()
         .and_then(|value| value.split("--").next())
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
+        .filter(|value| !value.is_empty());
 
-    let octos_home = data_dir
-        .ancestors()
-        .nth(3)
-        .map(std::path::Path::to_path_buf);
-
-    let mut candidates = Vec::new();
-    candidates.push(data_dir.join("skills").join("mofa-slides").join("styles"));
-
-    if let Some(ref home) = octos_home {
-        candidates.push(home.join("skills").join("mofa-slides").join("styles"));
-
-        if let Some(ref root_profile) = family_root_profile {
-            candidates.push(
-                home.join("profiles")
-                    .join(root_profile)
-                    .join("data")
-                    .join("skills")
-                    .join("mofa-slides")
-                    .join("styles"),
-            );
+    let mut candidates = vec![styles(data_dir)];
+    if let Some(octos_home) = data_dir.ancestors().nth(3) {
+        candidates.push(styles(octos_home));
+        if let Some(root_profile) = family_root_profile {
+            candidates.push(styles(
+                &octos_home.join("profiles").join(root_profile).join("data"),
+            ));
         }
     }
-
     candidates.into_iter().find(|candidate| candidate.is_dir())
 }
 
@@ -4194,27 +4102,13 @@ impl ActorFactory {
         // an ad-hoc empty context — diverging from the AppUI path and
         // silently bypassing the fork sanitiser that drops parent
         // reasoning, tool calls, tool outputs and context injections.
-        let child_context_parent = context_manager.clone();
-        let child_context_parent_session = session_key.clone();
-        let child_context_data_dir = self.data_dir.clone();
-        spawn_tool = spawn_tool.with_child_prompt_context_manager_factory(Arc::new(
-            move |request: ChildPromptContextRequest| {
-                let (child_session_key, child_manager) =
-                    build_forked_child_context_for_session_actor(
-                        &child_context_parent,
-                        &child_context_data_dir,
-                        &child_context_parent_session,
-                        &request,
-                    );
-                Some(Arc::new(SessionActorPromptContextBridge::new(
-                    child_session_key,
-                    child_context_data_dir.clone(),
-                    Arc::new(StdMutex::new(child_manager)),
-                    // Child/spawn bridges do not hand off Conversation episodes.
-                    None,
-                )) as Arc<dyn PromptContextManager>)
-            },
-        ));
+        spawn_tool = spawn_tool.with_child_prompt_context_manager_factory(
+            build_session_actor_delegate_tool_factory(
+                context_manager.clone(),
+                self.data_dir.clone(),
+                session_key.clone(),
+            ),
+        );
 
         tools.register(spawn_tool);
 
@@ -7499,163 +7393,6 @@ impl SessionActor {
         }
     }
 
-    fn forced_background_workflow_for_turn(
-        &self,
-        inbound: &InboundMessage,
-        image_media: &[String],
-        attachment_media: &[String],
-    ) -> Option<WorkflowInstance> {
-        if !forced_workflow_detection_allowed(inbound, &self.channel, image_media, attachment_media)
-        {
-            return None;
-        }
-        WorkflowKind::detect_forced_background(&inbound.content).map(WorkflowKind::build)
-    }
-
-    async fn maybe_start_forced_background_workflow(
-        &self,
-        inbound: &InboundMessage,
-        image_media: &[String],
-        attachment_media: &[String],
-        attachment_prompt: Option<&str>,
-        persisted_user_content: &str,
-        reply_to: Option<String>,
-    ) -> bool {
-        let Some(workflow) =
-            self.forced_background_workflow_for_turn(inbound, image_media, attachment_media)
-        else {
-            return false;
-        };
-
-        let mut task = inbound.content.clone();
-        if let Some(prompt) = attachment_prompt.filter(|value| !value.trim().is_empty()) {
-            task.push_str("\n\nAttachment context:\n");
-            task.push_str(prompt);
-        }
-
-        let workflow_label = workflow.label.clone();
-        let workflow_ack = workflow.ack_message.clone();
-        let args = serde_json::json!({
-            "task": task,
-            "label": workflow_label,
-            "mode": "background",
-            "allowed_tools": workflow.allowed_tools.clone(),
-            "additional_instructions": workflow.additional_instructions.clone(),
-            "workflow": workflow.clone(),
-        });
-
-        let tool_registry = self.agent.tool_registry();
-        let spawn_result = match tool_registry.execute("spawn", &args).await {
-            Ok(result) if result.success => result,
-            Ok(result) => {
-                warn!(
-                    session = %self.session_key,
-                    workflow = %workflow.label,
-                    error = %result.output,
-                    "forced background spawn returned failure"
-                );
-                return false;
-            }
-            Err(error) => {
-                warn!(
-                    session = %self.session_key,
-                    workflow = %workflow.label,
-                    error = %error,
-                    "forced background spawn failed"
-                );
-                return false;
-            }
-        };
-
-        let client_message_id = inbound_client_message_id(inbound);
-        let (user_seq, user_msg_timestamp) = persist_user_row(
-            &self.session_handle,
-            &self.context_manager,
-            &self.session_key,
-            &self.data_dir,
-            persisted_user_content.to_string(),
-            Vec::new(),
-            client_message_id.as_deref(),
-            Some(persisted_user_content),
-        )
-        .await;
-
-        // Restore the forced-background user-message session_result emission
-        // dropped by 14ac3f3a. Same reasoning as the overflow path: the web
-        // client needs a routing signal so the workflow's spawn_only progress
-        // events bind to this user message's bubble, not a stale primary.
-        // See #616.
-        if let Some(seq) = user_seq {
-            let metadata = user_session_result_metadata(
-                &self.session_key,
-                seq,
-                persisted_user_content,
-                user_msg_timestamp,
-                client_message_id.as_deref(),
-            );
-            let _ = send_outbound_with_timeout(
-                &self.session_key,
-                &self.out_tx,
-                text_outbound(&self.channel, &self.chat_id, String::new(), None, metadata),
-                "user_message_session_result_forced_background",
-            )
-            .await;
-        }
-        let ack_content = workflow_ack;
-        let persisted = persist_assistant_message(
-            &self.session_handle,
-            Some(&self.context_manager),
-            &self.session_key,
-            &self.data_dir,
-            ack_content.clone(),
-            vec![],
-            // #649 follow-up (rapid-fire): forward THIS turn's
-            // cmid so the forwarder stamps every `send_with_id` /
-            // `edit_message` outbound with it. Concurrent overflow
-            // turns each get their OWN forwarder + their OWN
-            // cmid — under rapid-fire 5 turns that prevents the
-            // shared sticky map from collapsing them onto one
-            // bubble.
-            client_message_id.clone(),
-        )
-        .await;
-
-        // M8.10 PR #2: tag the forced-background ack and the trailing
-        // _completion with the user's cmid so the SSE events the API
-        // channel emits carry thread_id back to the web client. Same
-        // events as the speculative path — just a different thread.
-        let mut ack_metadata = serde_json::json!({
-            "_history_persisted": persisted,
-            "spawn_output": spawn_result.output,
-        });
-        set_thread_id(&mut ack_metadata, client_message_id.as_deref());
-        self.send_outbound(ack_content, reply_to, ack_metadata)
-            .await;
-
-        if self.channel == "api" {
-            let bg_tasks = tool_registry
-                .supervisor()
-                .get_tasks_for_session(&self.session_key.to_string())
-                .into_iter()
-                .filter(|task| task.status.is_active())
-                .map(|task| sanitize_task_for_response(&self.data_dir, &task))
-                .collect::<Vec<_>>();
-
-            let mut completion_metadata = serde_json::json!({
-                "_completion": true,
-                "has_bg_tasks": !bg_tasks.is_empty(),
-                "bg_tasks": bg_tasks,
-            });
-            set_thread_id(&mut completion_metadata, client_message_id.as_deref());
-            self.send_outbound(String::new(), None, completion_metadata)
-                .await;
-        }
-
-        self.emit_turn_end_hook(persisted_user_content).await;
-
-        true
-    }
-
     /// #2605 (UPCR-2026-035 "Durable host session tool list"): narrow the
     /// actor's shared registry to the host's durable, exact kernel tool list
     /// for this session, re-read at every turn start so a change applies from
@@ -8094,6 +7831,22 @@ impl SessionActor {
         .await;
     }
 
+    /// Tear down an abandoned turn's stream: abort the forwarder, detach the
+    /// reporter and stop the status bubble.
+    async fn abandon_turn_stream(
+        &self,
+        stream_forwarder: Option<&JoinHandle<StreamResult>>,
+        status_handle: Option<ComposerHandle>,
+    ) {
+        if let Some(handle) = stream_forwarder {
+            handle.abort();
+        }
+        self.detach_turn_reporter();
+        if let Some(handle) = status_handle {
+            handle.stop().await;
+        }
+    }
+
     fn detach_turn_reporter(&self) {
         self.agent
             .set_reporter(Arc::new(octos_agent::SilentReporter));
@@ -8139,16 +7892,12 @@ impl SessionActor {
         }
     }
 
-    /// Take a turn permit and admit the inbound; `None` when the turn ends here (closed actor,
-    /// stale incarnation, or a forced background workflow took it over). `check_worktree`
+    /// Take a turn permit and admit the inbound; `None` when the turn ends here (closed actor
+    /// or stale incarnation). `check_worktree`
     /// clears the transcript and recreates the workspace if it vanished since spawn.
     async fn admit_turn(
         &mut self,
         inbound: &InboundMessage,
-        image_media: &[String],
-        attachment_media: &[String],
-        attachment_prompt: Option<&str>,
-        persisted_user_content: &str,
         check_worktree: bool,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let permit = self.semaphore.clone().acquire_owned().await.ok()?;
@@ -8188,20 +7937,6 @@ impl SessionActor {
                     "per-turn worktree check: failed to recreate workspace: {e}"
                 );
             }
-        }
-        if self
-            .maybe_start_forced_background_workflow(
-                inbound,
-                image_media,
-                attachment_media,
-                attachment_prompt,
-                persisted_user_content,
-                inbound.message_id.clone(),
-            )
-            .await
-        {
-            self.cancelled.store(false, Ordering::Release);
-            return None;
         }
         Some(permit)
     }
@@ -8247,17 +7982,7 @@ impl SessionActor {
 
         // ── Setup (needs &mut self briefly for permit + reporter) ────────
 
-        let Some(_permit) = self
-            .admit_turn(
-                &inbound,
-                &image_media,
-                &attachment_media,
-                attachment_prompt.as_deref(),
-                &persisted_user_content,
-                false,
-            )
-            .await
-        else {
+        let Some(_permit) = self.admit_turn(&inbound, false).await else {
             return;
         };
 
@@ -8401,13 +8126,8 @@ impl SessionActor {
                             // (this arm returns before the per-turn reset),
                             // silently turning a recoverable panic into actor
                             // teardown — a behavior change main never had.
-                            if let Some(ref handle) = stream_forwarder {
-                                handle.abort();
-                            }
-                            self.detach_turn_reporter();
-                            if let Some(handle) = status_handle {
-                                handle.stop().await;
-                            }
+                            self.abandon_turn_stream(stream_forwarder.as_ref(), status_handle)
+                                .await;
                             return;
                         }
                     }
@@ -8501,13 +8221,8 @@ impl SessionActor {
                             // the receiver and releases any blocked reliable send.
                             self.cancelled.store(true, Ordering::Release);
                             agent_task.abort();
-                            if let Some(ref handle) = stream_forwarder {
-                                handle.abort();
-                            }
-                            self.detach_turn_reporter();
-                            if let Some(handle) = status_handle {
-                                handle.stop().await;
-                            }
+                            self.abandon_turn_stream(stream_forwarder.as_ref(), status_handle)
+                                .await;
                             return;
                         }
                     }
@@ -9395,17 +9110,7 @@ impl SessionActor {
 
         let persisted_user_content =
             Self::persisted_user_content(&inbound, &image_media, &attachment_media);
-        let Some(_permit) = self
-            .admit_turn(
-                &inbound,
-                &image_media,
-                &attachment_media,
-                attachment_prompt.as_deref(),
-                &persisted_user_content,
-                true,
-            )
-            .await
-        else {
+        let Some(_permit) = self.admit_turn(&inbound, true).await else {
             return;
         };
 

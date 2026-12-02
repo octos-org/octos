@@ -28,7 +28,7 @@ env:
   RUST_VERSION: "1.97.1"
   # embed-llama: the bundled in-process embedder (llama.cpp, needs cmake on
   # the runner). The macOS job adds Metal below.
-  FEATURES: "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3,embed-llama"
+  FEATURES: "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3,embed-llama"
   SKILL_CRATES: "-p news_fetch -p deep-search -p deep-crawl -p send-email -p voice -p weather -p office -p smart-home"
 
 jobs:
@@ -58,7 +58,7 @@ jobs:
     runs-on: macos-15
     env:
       # Apple Silicon: offload the bundled embedder to Metal.
-      FEATURES: "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3,embed-llama-metal"
+      FEATURES: "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3,embed-llama-metal"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -91,7 +91,6 @@ jobs:
           npm ci
           npm run build
           cd ..
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |
@@ -149,7 +148,6 @@ jobs:
           npm ci
           npm run build
           cd ..
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |
@@ -207,7 +205,6 @@ jobs:
           npm ci
           npm run build
           cd ..
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |
@@ -267,7 +264,6 @@ jobs:
           npm ci
           npm run build
           cd ..
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |

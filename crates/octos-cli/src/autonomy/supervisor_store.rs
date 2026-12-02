@@ -2358,8 +2358,7 @@ pub(super) const COALESCED_METADATA_KEYS: &[&str] = &[
 ];
 
 /// Canonical scope is authoritative even when two workspaces share a display
-/// path. Without a canonical key, only exact legacy path evidence is safe here;
-/// peer-stamp decoding requires the roster evidence owned by WorkspaceCompat.
+/// path. Without a canonical key, only exact legacy path evidence is safe here.
 fn continuation_workspace(record: &PendingContinuationRecord) -> Option<&serde_json::Value> {
     record
         .metadata

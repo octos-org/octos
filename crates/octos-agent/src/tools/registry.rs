@@ -1517,7 +1517,25 @@ impl ToolRegistry {
             (None, None) => ctx,
             _ => eyre::bail!("tool context belongs to a different permission binding"),
         };
-        let invocation = tool.execute_with_context(ctx, args);
+        let sink = ctx.reporter.turn_write_sink();
+        if let Some(sink) = sink {
+            if !super::turn_write::accounts_for_builtin(name, tool.as_ref())
+                || self.origin(name) != Some(ToolOrigin::Builtin)
+                || self.is_spawn_only(name)
+            {
+                sink.invalidate();
+            }
+        }
+        let invocation = async {
+            let result = tool.execute_with_context(ctx, args).await?;
+            if result.file_modified.is_some()
+                && !tool.records_turn_writes()
+                && let Some(sink) = sink
+            {
+                sink.invalidate();
+            }
+            Ok(result)
+        };
         #[cfg(unix)]
         let invocation = async {
             if self.private_chat_writers

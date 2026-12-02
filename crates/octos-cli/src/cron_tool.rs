@@ -681,7 +681,7 @@ impl Tool for CronTool {
                 },
                 "channel": {
                     "type": "string",
-                    "description": "Channel to deliver to: 'telegram', 'whatsapp', 'feishu', etc. Must match the current conversation's channel."
+                    "description": "Channel to deliver to: 'telegram', 'feishu', etc. Must match the current conversation's channel."
                 },
                 "chat_id": {
                     "type": "string",

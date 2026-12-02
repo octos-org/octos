@@ -2203,6 +2203,7 @@ pub(crate) struct ConnectionUiFeatures {
     session_work_mode_v1: bool,
     /// UPCR-2026-R1EFC56A3: `session/chat/create` and chat listings.
     session_chat_workspace_v1: bool,
+    session_turn_commit_v1: bool,
     /// UPCR-2026-057: bounded read-only chunks from a session workspace.
     session_files_read_v1: bool,
     delivered_text_edit: bool,
@@ -2374,6 +2375,11 @@ impl ConnectionUiFeatures {
             ),
             delivered_text_edit: has_ui_feature(headers, query, EDIT_FEATURE),
             delivered_html: has_ui_feature(headers, query, HTML_FEATURE),
+            session_turn_commit_v1: has_ui_feature(
+                headers,
+                query,
+                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
+            ),
             session_files_read_v1: has_ui_feature(
                 headers,
                 query,
@@ -2461,6 +2467,7 @@ impl ConnectionUiFeatures {
             session_chat_workspace_v1: false,
             delivered_text_edit: false,
             delivered_html: false,
+            session_turn_commit_v1: false,
             session_files_read_v1: true,
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
@@ -2538,6 +2545,9 @@ impl ConnectionUiFeatures {
             ),
             delivered_text_edit: has(EDIT_FEATURE),
             delivered_html: has(HTML_FEATURE),
+            session_turn_commit_v1: has(
+                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
+            ),
             session_files_read_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             ),
@@ -2571,6 +2581,7 @@ impl ConnectionUiFeatures {
     fn negotiated_capabilities(self) -> UiProtocolCapabilities {
         if !self.header_present {
             let mut capabilities = UiProtocolCapabilities::first_server_slice();
+            turn_commit::hide_capability(&mut capabilities);
             capabilities
                 .supported_features
                 .retain(|feature| feature != UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1);
@@ -2698,6 +2709,9 @@ impl ConnectionUiFeatures {
         if self.session_chat_workspace_v1 {
             requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1);
         }
+        if self.session_turn_commit_v1 {
+            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1);
+        }
         if self.session_files_read_v1 {
             requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1);
         }
@@ -2782,6 +2796,9 @@ impl ConnectionUiFeatures {
             if self.delivered_html {
                 push_capability_feature(&mut capabilities.supported_features, HTML_FEATURE);
             }
+        }
+        if self.stdio_transport || state.host_managed.is_some() || !cfg!(unix) {
+            turn_commit::hide_capability(&mut capabilities);
         }
         if crate::runtime::host_scope::active() {
             push_capability_feature(
@@ -8663,6 +8680,38 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
+            UiCommand::TurnCommitPrepare(params) => {
+                turn_commit::respond(
+                    &ws,
+                    &state,
+                    connection_profile_id,
+                    routed_profile_id.or(session_open_profile_id.as_deref()),
+                    if connection_identity.is_some() {
+                        "ws"
+                    } else {
+                        "anonymous"
+                    },
+                    id,
+                    turn_commit::Operation::Prepare(params),
+                )
+                .await;
+            }
+            UiCommand::TurnCommitApply(params) => {
+                turn_commit::respond(
+                    &ws,
+                    &state,
+                    connection_profile_id,
+                    routed_profile_id.or(session_open_profile_id.as_deref()),
+                    if connection_identity.is_some() {
+                        "ws"
+                    } else {
+                        "anonymous"
+                    },
+                    id,
+                    turn_commit::Operation::Apply(params),
+                )
+                .await;
+            }
             UiCommand::SessionFilesList(params) => {
                 handle_session_files_list(
                     &ws,
@@ -9888,6 +9937,30 @@ where
                         features,
                         id,
                         params,
+                    )
+                    .await;
+                }
+                UiCommand::TurnCommitPrepare(params) => {
+                    turn_commit::respond(
+                        &ws,
+                        &state,
+                        None,
+                        connection_profile_id_owned.as_deref(),
+                        "stdio",
+                        id,
+                        turn_commit::Operation::Prepare(params),
+                    )
+                    .await;
+                }
+                UiCommand::TurnCommitApply(params) => {
+                    turn_commit::respond(
+                        &ws,
+                        &state,
+                        None,
+                        connection_profile_id_owned.as_deref(),
+                        "stdio",
+                        id,
+                        turn_commit::Operation::Apply(params),
                     )
                     .await;
                 }
@@ -12290,156 +12363,12 @@ async fn legacy_raw_session_ownership(
     .map_err(|_| runtime_unavailable_error("Session ownership task failed"))?
 }
 
-/// Authorize an existing-session follow-up and resolve its authoritative store.
-/// UPCR-2026-RC81B9296: ownership and existence precede permission reads/writes.
-/// `authenticated_profile_id` comes only from the WS AuthIdentity; stdio's
-/// last-open profile is a trusted local routing hint, not an authenticated user.
-struct AuthorizedExistingSession {
-    profile_id: Option<String>,
-    // Hold the authoritative manager through the follow-up read/write so a
-    // concurrent DELETE cannot tombstone and clear between the check and SET.
-    _sessions_guard: tokio::sync::OwnedMutexGuard<octos_bus::SessionManager>,
-}
+#[path = "ui_protocol_turn_commit.rs"]
+mod turn_commit;
 
-async fn authorize_with_session_manager(
-    sessions: Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
-    session_id: &SessionKey,
-    active_profile_id: Option<String>,
-) -> Result<AuthorizedExistingSession, RpcError> {
-    let mut sessions_guard = match super::session_mutation_proxy::lock_sessions(sessions).await {
-        Ok(guard) => guard,
-        Err(_) => {
-            return Err(runtime_unavailable_error(
-                "Session storage is busy; please retry",
-            ));
-        }
-    };
-    match sessions_guard.session_was_deleted(session_id).await {
-        Ok(true) => return Err(RpcError::unknown_session(session_id.0.clone())),
-        Ok(false) => {}
-        Err(_) => {
-            return Err(runtime_unavailable_error(
-                "Session storage is unavailable; please retry",
-            ));
-        }
-    }
-    if !sessions_guard.session_known(session_id) {
-        return Err(RpcError::unknown_session(session_id.0.clone()));
-    }
-    Ok(AuthorizedExistingSession {
-        profile_id: active_profile_id,
-        _sessions_guard: sessions_guard,
-    })
-}
-
-async fn authorize_existing_session_scope(
-    state: &Arc<AppState>,
-    session_id: &SessionKey,
-    requested_profile_id: Option<&str>,
-    authenticated_profile_id: Option<&str>,
-    routing_profile_id: Option<&str>,
-) -> Result<AuthorizedExistingSession, RpcError> {
-    if session_id.0.trim().is_empty() {
-        return Err(RpcError::unknown_session(session_id.0.clone()));
-    }
-    let active_profile_id = validate_follow_up_session_scope(
-        session_id,
-        requested_profile_id,
-        authenticated_profile_id,
-    )?
-    .or_else(|| routing_profile_id.map(ToOwned::to_owned));
-    // The legacy flat store may contain only the base spelling while the
-    // canonical per-user store calls the same record `default`. Use one storage
-    // identity for preflight, runtime lookup, and the manager existence check.
-    let storage_session_id = crate::runtime::session_ownership::raw_storage_identity(session_id);
-    let session_id = &storage_session_id;
-    if let Some(profile_id) = active_profile_id.as_deref() {
-        ensure_known_profile(state, profile_id)?;
-    }
-    let mut profile_runtime = resolve_session_profile_runtime(state, active_profile_id.as_deref());
-    if profile_runtime.is_none()
-        && let Some(profile_id) = active_profile_id.as_deref()
-        && let Some(store) = state.profile_store.as_ref()
-    {
-        let profile = store
-            .get(profile_id)
-            .map_err(|_| runtime_unavailable_error("Profile storage unavailable"))?
-            .ok_or_else(|| profile_unresolved_error(profile_id))?;
-        if profile.parent_id.is_none() && profile.config.has_llm_selection() {
-            // A cold LLM profile may open databases/plugins during bootstrap.
-            // Prove the session exists read-only before allowing those effects.
-            let data_dir = store.resolve_data_dir(&profile);
-            let hint = session_workspaces().runtime_hint(profile_id, session_id);
-            let root = match (state.session_cache.sessions_in_cwd(), hint) {
-                (true, Some(hint)) => {
-                    let canonical = std::fs::canonicalize(&hint).unwrap_or(hint);
-                    crate::runtime::session::project_sessions_root(&canonical, profile_id)
-                }
-                _ => data_dir,
-            };
-            super::workspace_registry::preflight_session_record(&root, session_id)?;
-            profile_runtime = ensure_session_profile_runtime(state, Some(profile_id)).await?;
-        }
-    }
-    if let Some(profile_runtime) = profile_runtime {
-        let workspace_profile_id =
-            workspace_profile_scope(active_profile_id.as_deref(), session_id);
-        let hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
-        if let Some(runtime) = state
-            .session_cache
-            .get_cached_with_hint(&profile_runtime, session_id.clone(), hint.clone())
-            .await
-        {
-            return authorize_with_session_manager(
-                runtime.sessions.clone(),
-                session_id,
-                active_profile_id,
-            )
-            .await;
-        }
-        // An uncached runtime is constructed only after its exact sessions
-        // root proves the record exists. Unknown IDs create no runtime,
-        // workspace, discovery record, or policy marker.
-        let root = state
-            .session_cache
-            .sessions_root_for_hint(&profile_runtime, hint.as_deref());
-        super::workspace_registry::preflight_session_record(&root, session_id)?;
-        let permissions_epoch = state.session_cache.session_generation(session_id);
-        let permissions =
-            effective_permissions_for_session(state, session_id, active_profile_id.as_deref())
-                .await?;
-        let runtime = state
-            .session_cache
-            .get_or_init_with_permissions(
-                &profile_runtime,
-                session_id.clone(),
-                hint,
-                permissions,
-                permissions_epoch,
-            )
-            .await
-            .map_err(|_| runtime_unavailable_error("Sessions not available"))?;
-        return authorize_with_session_manager(
-            runtime.sessions.clone(),
-            session_id,
-            active_profile_id,
-        )
-        .await;
-    }
-    // `ensure_session_profile_runtime` returns Ok(None) for the same legacy
-    // no-LLM/parent-profile cases that session/open persists in state.sessions.
-    // An actual profile/runtime initialization error was returned above.
-    let sessions = state
-        .sessions
-        .clone()
-        .ok_or_else(|| runtime_unavailable_error("Sessions not available"))?;
-    if let Some(profile_id) = authenticated_profile_id
-        && session_id.profile_id().is_none()
-    {
-        legacy_raw_session_ownership(sessions.clone(), profile_id, session_id, false).await?;
-    }
-    authorize_with_session_manager(sessions, session_id, active_profile_id).await
-}
+#[path = "ui_protocol_session_authorization.rs"]
+mod session_authorization;
+use session_authorization::authorize_existing_session_scope;
 
 async fn permission_profile_list_result(
     state: &Arc<AppState>,
@@ -12453,13 +12382,22 @@ async fn permission_profile_list_result(
         None,
         authenticated_profile_id,
         routing_profile_id,
+        true,
     ))
     .await?;
+    let profile_id = _authorization.profile_id.as_deref();
+    let data_dir = resolve_session_profile_runtime(state, profile_id)
+        .map(|runtime| runtime.data_dir.clone())
+        .unwrap_or_else(|| _authorization._sessions_guard.data_dir());
+    session_permission_profiles()
+        .reread_failed_write(&data_dir, profile_id, &params.session_id)
+        .await
+        .map_err(session_permission_error_to_rpc)?;
     ensure_session_permission_loaded_with_fallback(
         state,
         &params.session_id,
         _authorization.profile_id.as_deref(),
-        Some(_authorization._sessions_guard.data_dir()),
+        Some(data_dir),
     )
     .await?;
     let current = effective_session_permission_state(
@@ -12488,6 +12426,7 @@ async fn permission_profile_set_result(
         None,
         authenticated_profile_id,
         routing_profile_id,
+        false,
     ))
     .await?;
     let storage_session_id =
@@ -13152,6 +13091,7 @@ async fn raw_session_status_result(
         params.profile_id.as_deref(),
         authenticated_profile_id,
         connection_profile_id,
+        false,
     ))
     .await?;
     let profile_id = authorization
@@ -15648,7 +15588,7 @@ fn llm_selection_activation_error(
         .route
         .as_ref()
         .and_then(|route| route.api_key_env.as_deref());
-    let config = crate::profiles::config_from_profile(profile, None, None);
+    let config = crate::profiles::config_from_profile(profile, None);
     if config.get_api_key_with_env(family, env_override).is_ok() {
         return Ok(());
     }
@@ -22876,6 +22816,10 @@ fn route_rpc_command(
         | APPUI_METHOD_MCP_OAUTH_COMPLETE
         | APPUI_METHOD_MCP_OAUTH_CANCEL
         | APPUI_METHOD_MCP_OAUTH_REVOKE => Some(features.mcp_oauth_v1),
+        octos_core::ui_protocol::methods::SESSION_TURN_COMMIT_PREPARE
+        | octos_core::ui_protocol::methods::SESSION_TURN_COMMIT_APPLY => {
+            Some(features.session_turn_commit_v1 && !features.stdio_transport && cfg!(unix))
+        }
         octos_core::ui_protocol::methods::SESSION_FILES_READ => {
             Some(features.session_files_read_v1)
         }
@@ -23053,6 +22997,8 @@ fn session_ingress_callable_method(method: &str) -> bool {
         method,
         APPUI_METHOD_PROFILE_LOCAL_CREATE
             | APPUI_METHOD_SERVER_SHUTDOWN
+            | octos_core::ui_protocol::methods::SESSION_TURN_COMMIT_PREPARE
+            | octos_core::ui_protocol::methods::SESSION_TURN_COMMIT_APPLY
             | octos_core::ui_protocol::methods::SESSION_LIST
             | octos_core::ui_protocol::methods::SYSTEM_STATUS_GET
             | octos_core::ui_protocol::methods::IM_STATUS_GET
@@ -23087,6 +23033,9 @@ fn session_ingress_callable_method(method: &str) -> bool {
 /// can actually call, closing the advertised-vs-callable gap on the
 /// `client_hello` and `session/open` responses an ingress connection receives.
 fn filter_capabilities_for_session_ingress(capabilities: &mut UiProtocolCapabilities) {
+    capabilities.supported_features.retain(|feature| {
+        feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
+    });
     capabilities
         .supported_methods
         .retain(|method| session_ingress_callable_method(method));
@@ -23108,6 +23057,9 @@ fn filter_peer_prepare_inputs_capability(capabilities: &mut UiProtocolCapabiliti
 /// Host-managed external credentials share the exact allowlist used by the
 /// execution gate. Permission UI is advertised only when its methods survive.
 fn filter_capabilities_for_host_managed_external(capabilities: &mut UiProtocolCapabilities) {
+    capabilities.supported_features.retain(|feature| {
+        feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
+    });
     capabilities.supported_methods.retain(|method| {
         crate::api::host_managed::EXTERNAL_ALLOWED_METHODS.contains(&method.as_str())
     });
@@ -23140,6 +23092,8 @@ fn validate_session_ingress_command_scope(
 ) -> Result<(), RpcError> {
     let actual = match command {
         UiCommand::ProfileLocalCreate(_)
+        | UiCommand::TurnCommitPrepare(_)
+        | UiCommand::TurnCommitApply(_)
         | UiCommand::SessionCreate(_)
         | UiCommand::SessionChatCreate(_)
         | UiCommand::WorkspaceList(_)
@@ -24934,6 +24888,7 @@ async fn open_session_result_with_mode(
     // accepted. Stays `None` when the open declared none or no runtime
     // materializes to apply them.
     let mut accepted_client_commands: Option<Vec<String>> = None;
+    let mut commit_writable = false;
     if let Some(profile_runtime) =
         resolve_session_profile_runtime(state, active_profile_id.as_deref())
     {
@@ -24968,6 +24923,8 @@ async fn open_session_result_with_mode(
             .await
         {
             Ok(runtime) => {
+                commit_writable = permissions.file_access.allows_write()
+                    && turn_commit::writable(state, &params.session_id, &runtime);
                 // Per-project ledger isolation (#1666): registered BEFORE the
                 // `replay_after_with_head` below, so this open replays (and
                 // this session's turns later append) under the per-cwd
@@ -25220,7 +25177,10 @@ async fn open_session_result_with_mode(
     // UPCR-2026-007: advertise the negotiated capability set in-band so
     // clients don't have to rely on out-of-band knowledge of which feature
     // tokens the server honours.
-    let capabilities = features.advertised_capabilities(state);
+    let mut capabilities = features.advertised_capabilities(state);
+    if !commit_writable {
+        turn_commit::hide_capability(&mut capabilities);
+    }
     // Surface the server-persisted per-session reasoning/thinking effort so a
     // restarting/reconnecting TUI can restore its local `/thinking` state and
     // mark its menu. Read from the same disk-backed store the turn path writes
@@ -28370,6 +28330,9 @@ async fn maybe_spawn_appui_master_continuation_runner(
     features: ConnectionUiFeatures,
 ) -> bool {
     let mut active = active_turns.lock().await;
+    if turn_commit::publishing(&session_id) {
+        return false;
+    }
     let occupied = match active.get(&session_id) {
         Some(existing) => {
             let existing_state = existing.state.lock().await;
@@ -28985,11 +28948,16 @@ enum TurnAdmissionRefusal {
     Occupied(TurnId),
     /// The turn id is live in another session.
     TurnIdInUse,
+    PublishingLocalCommit,
 }
 
 impl TurnAdmissionRefusal {
     fn into_error(self, external: bool) -> RpcError {
         match self {
+            Self::PublishingLocalCommit => {
+                RpcError::invalid_request("A local commit is being reviewed or published")
+                    .with_data(json!({"kind":"turn_commit_in_progress"}))
+            }
             Self::Occupied(running) => turn_in_progress_refusal((!external).then_some(&running)),
             Self::TurnIdInUse => RpcError::invalid_request(
                 "turn_id is already in use by a running turn; choose a fresh turn_id",
@@ -29010,6 +28978,9 @@ async fn turn_admission_refusal(
     turn_id: &TurnId,
     unique_turn_ids: bool,
 ) -> Option<TurnAdmissionRefusal> {
+    if turn_commit::publishing(session_id) {
+        return Some(TurnAdmissionRefusal::PublishingLocalCommit);
+    }
     if let Some(existing) = active.get(session_id) {
         let existing_state = existing.state.lock().await;
         // T-0241: an entry whose turn was CLAIMED by the connection-abort
@@ -41763,12 +41734,37 @@ async fn run_standalone_turn(
     let progress_delivery = channel_reporter.delivery.clone();
     let inner_reporter: Arc<dyn octos_agent::ProgressReporter> =
         Arc::new(MetricsReporter::new(Arc::new(channel_reporter)));
+    let turn_writes = if features.session_turn_commit_v1
+        && !features.stdio_transport
+        && !ws.is_external()
+        && !internal_master_continuation
+        && turn_commit::writable(&state, &session_id, &session_runtime)
+    {
+        crate::runtime::chat_workspace::pinned_server_root()
+            .ok()
+            .and_then(|private| {
+                turn_commit::Capture::new(
+                    &private,
+                    &profile_runtime.profile_id,
+                    &session_id,
+                    &turn_id,
+                    &session_runtime.workspace_root,
+                )
+            })
+    } else {
+        None
+    };
     let reporter: Arc<dyn octos_agent::ProgressReporter> = Arc::new(
         super::ui_protocol_alpha2_bridge::LedgerToolProgressReporter::new(
             inner_reporter,
             ledger.clone(),
             session_id.clone(),
             turn_id.clone(),
+        )
+        .with_write_sink(
+            turn_writes
+                .clone()
+                .map(|sink| sink as Arc<dyn octos_agent::progress::TurnWriteSink>),
         ),
     );
     // Rotator: emits `progress/updated{kind:"status_word"}` every 8s
@@ -44186,6 +44182,18 @@ async fn run_standalone_turn(
                     ),
                 )
                 .await;
+                if let Some(capture) = turn_writes.as_ref() {
+                    if tool_registry.spawn_only_was_invoked() {
+                        octos_agent::progress::TurnWriteSink::invalidate(capture.as_ref());
+                    }
+                    let capture = capture.clone();
+                    if let Err(err) = tokio::task::spawn_blocking(move || capture.save_images())
+                        .await
+                        .unwrap_or_else(|join| Err(std::io::Error::other(join)))
+                    {
+                        tracing::warn!(%err, "could not save turn file images");
+                    }
+                }
                 // Keep continuation admission out of the terminal→receipt gap.
                 // The dispatcher takes this same registry lock before claiming
                 // a queued synthesis. No provider work is awaited under it.

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-const FILE_MUTATION_PREVIEW_MAX_BYTES: usize = 256 * 1024;
+pub(super) const FILE_MUTATION_PREVIEW_MAX_BYTES: usize = 256 * 1024;
 
 /// Keep only bounded UTF-8 text for a non-git preview. Binary and oversized
 /// files deliberately omit the previous-content side-channel.

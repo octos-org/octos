@@ -118,6 +118,7 @@ pub(super) async fn rpc(
         None,
         connection_profile,
         None,
+        false,
     ))
     .await?;
     let profile = resolve_session_profile_runtime(state, auth.profile_id.as_deref())
