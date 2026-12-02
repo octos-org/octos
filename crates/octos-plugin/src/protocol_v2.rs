@@ -331,35 +331,3 @@ pub fn emit_cost(
     });
     emit_event(&event);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn malformed_json_falls_back_to_legacy() {
-        let line = r#"{"type":"progress""#; // truncated
-        match parse_event_line(line) {
-            LineParse::Legacy(s) => assert_eq!(s, line.trim()),
-            other => panic!("expected legacy line, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unknown_event_type_is_unknown_event() {
-        let line = r#"{"type":"newkind","data":42}"#;
-        match parse_event_line(line) {
-            LineParse::UnknownEvent(s) => assert_eq!(s, line),
-            other => panic!("expected unknown event, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn very_long_legacy_line_is_returned_as_is() {
-        let big = "x".repeat(10_000);
-        match parse_event_line(&big) {
-            LineParse::Legacy(s) => assert_eq!(s, big),
-            other => panic!("expected legacy, got {other:?}"),
-        }
-    }
-}

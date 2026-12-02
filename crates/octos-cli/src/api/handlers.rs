@@ -425,7 +425,7 @@ fn owner_profile_for_resolved_request(
     }
 }
 
-fn request_host(headers: &HeaderMap) -> Option<String> {
+pub(super) fn request_host(headers: &HeaderMap) -> Option<String> {
     let raw = headers
         .get("x-forwarded-host")
         .or_else(|| headers.get("host"))?
@@ -441,7 +441,7 @@ fn request_host(headers: &HeaderMap) -> Option<String> {
     Some(strip_port_from_host(&raw).to_string())
 }
 
-fn strip_port_from_host(host: &str) -> &str {
+pub(super) fn strip_port_from_host(host: &str) -> &str {
     if let Some(stripped) = host.strip_prefix('[') {
         return stripped.split(']').next().unwrap_or(host);
     }
@@ -453,7 +453,7 @@ fn strip_port_from_host(host: &str) -> &str {
     host
 }
 
-fn is_local_request_host(host: &str) -> bool {
+pub(super) fn is_local_request_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 

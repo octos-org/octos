@@ -240,7 +240,3 @@ async fn save_episode_once(
     }
     info!(session = %session, episode_id = %ep_id, "saved conversation episode from context bridge (#1620)");
 }
-
-#[cfg(test)]
-#[path = "conversation_episode_test_support.rs"]
-pub(crate) mod test_support;
