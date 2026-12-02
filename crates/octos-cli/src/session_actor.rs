@@ -7588,6 +7588,13 @@ impl SessionActor {
             &self.data_dir,
             ack_content.clone(),
             vec![],
+            // #649 follow-up (rapid-fire): forward THIS turn's
+            // cmid so the forwarder stamps every `send_with_id` /
+            // `edit_message` outbound with it. Concurrent overflow
+            // turns each get their OWN forwarder + their OWN
+            // cmid — under rapid-fire 5 turns that prevents the
+            // shared sticky map from collapsing them onto one
+            // bubble.
             client_message_id.clone(),
         )
         .await;
@@ -7752,6 +7759,7 @@ impl SessionActor {
             &self.session_key,
             true,
         );
+        // Set provider layer on the status composer
         if let Some(ref handle) = status_handle {
             handle.set_provider(self.agent.provider_name(), self.agent.model_id());
         }
@@ -7786,12 +7794,42 @@ impl SessionActor {
                 };
                 let mut sanitized = msg.clone();
                 sanitized.content = content.to_string();
-                // Recovery turns carry the originating cmid only in metadata.
+                // Issue #738 fix: stamp the inbound's
+                // `client_message_id` onto the persisted user
+                // Message. The agent's `process_message`
+                // builds the user Message with
+                // `client_message_id: None` so without this
+                // override, recovery turns (whose synthetic
+                // InboundMessage carries the originating cmid
+                // in metadata) lose the cmid before reaching
+                // the SessionHandle — leaving the eventual
+                // successful retry's deliverables stranded
+                // under an orphan thread_id with no DOM bubble.
                 if sanitized.client_message_id.is_none() {
                     sanitized.client_message_id = client_message_id.map(str::to_string);
                 }
                 sanitized
             } else {
+                // Issue #740 fix: pre-stamp `thread_id` on Assistant /
+                // Tool messages produced inside the agent loop. The
+                // agent builds these with `thread_id: None` and on
+                // persist `add_message_with_seq` derives thread_id
+                // from the most-recent USER message in history. Under
+                // rapid-fire fast-burst (live-overflow-stress.spec
+                // `rapid-fire-five-fast`), Q2/Q3 user rows have already
+                // been persisted to the same JSONL by the speculative-
+                // overflow tasks before THIS primary turn finalises,
+                // so derivation picks Qn's cmid instead of Q1's —
+                // mis-binding Q1's reply under Q3's bubble on reload.
+                // Pre-stamping the originating turn's cmid here pins
+                // the persisted JSONL row to the correct thread, the
+                // same fix shape PR #739 applied to the M8.9 spawn_only
+                // recovery path.
+                //
+                // PR F (M8.10): when `client_message_id` is absent
+                // (linear channels), use the cached
+                // `linear_fallback_for_turn` so intermediate
+                // Assistant/Tool rows pass the fail-closed split.
                 let mut to_save = msg.clone();
                 if to_save.thread_id.is_none()
                     && matches!(to_save.role, MessageRole::Assistant | MessageRole::Tool)
@@ -7909,9 +7947,8 @@ impl SessionActor {
         let display_content =
             append_history_persistence_warning(display_content, persistence_error);
 
-        // When inactive, skip the streaming edit so the reply goes through
-        // the proxy → pending buffer path. An app-card tool that already
-        // delivered the reply counts as replied.
+        // Skip streaming edit when session is inactive — let the
+        // reply go through proxy → pending buffer for later flush.
         let session_active = self.is_active().await;
         let app_reply_suppressed = honor_app_reply
             && persistence_error.is_none()
@@ -8048,6 +8085,14 @@ impl SessionActor {
     /// AdaptiveRouter. The gateway owns the queue-mode flip and the "⚡"
     /// notice; the router owns the global AdaptiveMode flip.
     async fn observe_turn_latency(&mut self, llm_latency: Duration) {
+        // Feed latency to the gateway-local observer + (when present)
+        // the AdaptiveRouter's per-session state machine. The gateway
+        // owns the queue_mode flip + "⚡" chat notification (preserves
+        // legacy behavior on single-provider profiles where there is no
+        // router to flip). The router (when present) owns the global
+        // AdaptiveMode flip, decoupled from the gateway-only UX so
+        // `octos serve`'s `run_standalone_turn` benefits from the same
+        // signal.
         self.responsiveness.record(llm_latency);
         if let Some(ref router) = self.adaptive_router {
             let session_id = self.session_key.to_string();
@@ -8650,9 +8695,8 @@ impl SessionActor {
                     {
                         Ok(seq) => {
                             assistant_committed_seq = seq;
-                            // Overflow turns may have landed rows mid-turn; sort
-                            // only the in-memory mirror (a full-file rewrite
-                            // could erase concurrent delivery rows).
+                            // Sort only this actor's in-memory mirror. A full-file
+                            // rewrite can erase concurrent ApiChannel media commits.
                             handle.sort_by_timestamp();
                         }
                         Err(error) => turn_persistence_error = Some(error),
@@ -9622,8 +9666,10 @@ fn start_turn_status(
     let Some(si) = status_indicator else {
         return (None, None);
     };
-    // Matrix app-reply hook: tools tagged "app_reply" produce GPU cards that
-    // replace the text reply, so matrix keeps no persistent status message.
+    // Matrix app-reply hook: tools tagged "app_reply" produce GPU cards
+    // that replace the agent's text reply on capable clients. When any
+    // such tool is registered AND we're on matrix, suppress the persistent
+    // status message and final streamed text after an app-reply succeeds.
     let app_reply_tools: Arc<HashSet<String>> = Arc::new(
         agent
             .tool_registry()
