@@ -505,8 +505,16 @@ async fn execute_peer_purge(
             false
         }
     };
-    // Workspace: all of it when the kernel provisioned it; otherwise only the kernel-made context
-    // folders inside the host's folder.
+    // Workspace: all of it when the kernel provisioned it; otherwise only the
+    // kernel-made context folders inside the host's folder.
+    // Nothing is erased through a symlink: the bound workspace must still be
+    // the real (canonical) folder it was bound as, and every removal stays
+    // inside its expected root.
+    // A workspace that is gone has nothing left to protect: an earlier
+    // attempt of this very purge may have erased it before stopping, and a
+    // retry must finish rather than fail forever on our own leftover. Only
+    // a path still on disk that is no longer its canonical form (a swapped
+    // symlink) is refused.
     let workspace_missing = std::fs::symlink_metadata(&binding.cwd)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     let workspace_is_real = !workspace_missing && is_real_path(&binding.cwd);
@@ -546,10 +554,14 @@ async fn execute_peer_purge(
         }
         "kept"
     };
-    // The slug tombstone goes down while the peer dir is still there, and the dir goes down before
-    // the token tombstone: while the peer is staged, its closed marker refuses a stale client's
-    // `#peer-<slug>` session, and the moment the dir is gone the slug tombstone does — the refusal
-    // never has a gap.
+    // The slug tombstone goes down while the peer dir is still there, and
+    // the dir goes down before the token tombstone: while the peer is
+    // staged, its closed marker refuses a stale client's `#peer-<slug>`
+    // session, and the moment the dir is gone the slug tombstone does — the
+    // refusal never has a gap. The token tombstone, which is what answers a
+    // retry `already_purged`, is only written once nothing of the peer is
+    // left: a failed removal stays retryable instead of stranding its
+    // residue behind `already_purged` (#2696).
     let purged_at = Utc::now().to_rfc3339();
     if errors.is_empty() {
         write_slug_tombstone(&peers_root, &slug, &purged_at).map_err(|error| {
@@ -620,8 +632,9 @@ async fn execute_peer_purge(
         },
     )
     .map_err(|error| RpcError::internal_error(format!("failed to record the purge: {error}")))?;
-    // The purge is complete, so the slug record reads as completed too: a peer staged under the
-    // slug again is never mistaken for this purge's debris (#2712).
+    // The purge is complete, so the slug record reads as completed too: a
+    // peer staged under the slug again is never mistaken for this purge's
+    // debris (#2712).
     finalize_slug_tombstone(&peers_root, &slug, &purged_at).map_err(|error| {
         RpcError::internal_error(format!("failed to record the purge: {error}"))
     })?;
