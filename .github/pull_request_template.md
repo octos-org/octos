@@ -7,7 +7,7 @@ the third whenever the PR deletes anything. Small, single-purpose PRs. -->
 
 ## How it was verified
 
-<!-- Real verification: commands run, smoke flows, CI run links. -->
+<!-- Real verification: commands run, real-model use, CI run links. -->
 
 ## How to Revert / Restore
 

@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 # PRs and the merge queue prove that Linux compiles, that the code is
-# formatted, and run the kept tests and the smoke user flows. Windows and
+# formatted, and run the kept tests. Windows and
 # macOS compile only after merge (push to main) and nightly, so a PR waits
 # on Linux alone. Everything else is guarded by the compiler and by a daily
 # real-model run with coverage.
@@ -209,38 +209,11 @@ jobs:
           run 1 "-p voice --bin voice" \
             tests::validate_accepts_valid_wav
 
-  # The user flows in e2e/smoke/smoke.mjs against the real binary and a
-  # local mock model.
-  smoke:
-    name: smoke (user flows)
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: smoke
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: 22
-      - name: Build octos
-        run: cargo build -p octos-cli --bin octos --locked
-      - name: Run smoke flows
-        run: |
-          npm install --no-save --no-package-lock --prefix e2e/smoke ws@8
-          # Budget: the 14 flows finish within 60 seconds.
-          timeout 60 node e2e/smoke/smoke.mjs --bin "${CARGO_TARGET_DIR:-$PWD/target}/debug/octos"
-
   # One stable status for the merge queue and branch protection.
   ci-required:
     name: CI required
     if: always()
-    needs: [check, frontend, kept-tests, smoke]
+    needs: [check, frontend, kept-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -14,8 +14,7 @@ Owner: repo maintainers. See also
 | `check-darwin` | the same compile on macOS; on `main` after merge and nightly only |
 | `frontend` | dashboard, swarm-app and octos-web typecheck; dashboard and swarm-app production builds; the embedded swarm-app assets match their build |
 | `kept-tests` | the kept Rust tests, run by exact name. Each group must pass exactly its listed count, so a deleted or renamed kept test fails the job |
-| `smoke (user flows)` | builds `octos` and runs the user flows in `e2e/smoke/smoke.mjs` against a local mock model |
-| `CI required` | succeeds only when `check`, `frontend`, `kept-tests` and `smoke (user flows)` succeeded |
+| `CI required` | succeeds only when `check`, `frontend` and `kept-tests` succeeded; also runs `scripts/ci-budget-check.py` |
 
 A PR waits on Linux only. A red `check-windows` or `check-darwin` on `main`
 is fixed at once, or the commit that broke it is reverted.
@@ -28,18 +27,16 @@ checks, behaviour is guarded by the compiler and by a daily real-model run.
 A PR and its merge-queue run must finish within 10 minutes. `CI required`
 runs `scripts/ci-budget-check.py`, which fails when:
 
-- a job other than `check`, `frontend`, `kept-tests` and `smoke` runs for
+- a job other than `check`, `frontend` and `kept-tests` runs for
   PRs or the merge queue, or `CI required` needs a different set;
 - any job that runs for PRs (in any workflow) has no `timeout-minutes` or one
   above 10;
 - `kept-tests` lists more than 30 tests.
 
-`ci.yml` itself caps the jobs (`check`, `kept-tests`, `smoke` 10 minutes,
-`frontend` 5), the kept tests' own run time at 180 seconds and the smoke
-flows at 60 seconds.
+`ci.yml` itself caps the jobs (`check` and `kept-tests` 10 minutes,
+`frontend` 5) and the kept tests' own run time at 180 seconds.
 
-A PR that changes `.github/workflows/`, `.github/CODEOWNERS`, `e2e/smoke/`
-or the budget check must be authored by @BH3GEI or carry an APPROVED review
+A PR that changes `.github/workflows/` or the budget check must be authored by @BH3GEI or carry an APPROVED review
 from @BH3GEI; after the approval, re-run the failed `CI required` job. This
 check lives in CI rather than in a code-owner rule so that ordinary PRs
 still merge with no review.
@@ -76,6 +73,8 @@ JSON, images and `crates/octos-cli/static/`.
    Evidence, Attestation, Provenance, Contract, Enforcer, Preflight or Ratchet.
 10. Only @BH3GEI, @anantheparty, @ymote and @alan0x add new files under
     `scripts/` or `.github/`.
+11. No smoke tests (Yao 12-01): no new file, CI job, test or function named
+    smoke or smoketest. Behaviour is verified by real use with a real model.
 
 Rules 8–10 skip net-deletion PRs. See also the hard rules at the top of
 `AGENTS.md`.

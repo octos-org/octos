@@ -6,7 +6,7 @@ Run by `CI required`; locally: scripts/ci-budget-check.py [--pr N]
 import json, os, re, subprocess, sys
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "octos-org/octos")
-PR_JOBS = ["check", "frontend", "kept-tests", "smoke"]
+PR_JOBS = ["check", "frontend", "kept-tests"]
 TRUSTED = {"BH3GEI", "anantheparty", "ymote"}
 REVIEWERS = TRUSTED | {"alan0x"}
 NOT_SOURCE = (".lock", ".md", ".json", ".svg", ".png", ".jpg", ".pdf")
@@ -71,9 +71,9 @@ if number:
             lines = after[0].splitlines() if after else []
             test_growth += sum(x.startswith("+") for x in lines) - sum(x.startswith("-") for x in lines)
 
-    if any(f["filename"].startswith((".github/workflows/", "e2e/smoke/", "scripts/ci-budget-check.py")) for f in files) \
+    if any(f["filename"].startswith((".github/workflows/", "scripts/ci-budget-check.py")) for f in files) \
             and author != "BH3GEI" and "BH3GEI" not in approved:
-        errors.append("changes CI or smoke files; needs BH3GEI as author or an approval from BH3GEI")
+        errors.append("changes CI files; needs BH3GEI as author or an approval from BH3GEI")
     if test_growth > 0 and "keep-test" not in labels:
         errors.append(f"adds {test_growth} net test lines; remove as many as you add (or BH3GEI adds keep-test)")
     if grows > 0 and "large-pr-ok" not in labels and (grows > 600 or len(files) > 20):
@@ -112,9 +112,13 @@ if number:
                     continue
                 if re.search(HASH_WORDS, line, re.I) and not re.search(HASH_OK_PATHS, path, re.I) and "crypto-ok" not in labels:
                     errors.append(f"{path}: adds a hash/fingerprint outside auth or crypto code: {line[1:].strip()[:100]}")
+                if re.search(r"\b(fn|struct|enum|trait|mod)\s+\w*smoke|^\+\s*(name:.*smoke|[\w-]*smoke[\w-]*:\s*$)", line, re.I):
+                    errors.append(f"{path}: no smoke tests (Yao 12-01): {line[1:].strip()[:100]}")
                 m = re.search(r"\b(struct|enum|trait|mod)\s+(\w+)", line)
                 if m and words(m.group(2)) & CEREMONY:
                     errors.append(f"{path}: new {m.group(1)} {m.group(2)}; no Gate/Latch/Receipt/Evidence/Contract-style wrappers")
+            if f["status"] == "added" and "smoke" in path.lower():
+                errors.append(f"new file {path}; no smoke tests (Yao 12-01)")
             if f["status"] == "added" and words(os.path.basename(path)) & CEREMONY:
                 errors.append(f"new file {path}; no Gate/Latch/Receipt/Evidence/Contract-style modules")
             if f["status"] == "added" and path.startswith(("scripts/", ".github/")) and author not in REVIEWERS:
