@@ -22,7 +22,7 @@ cargo clippy --workspace         # Lint
 cargo fmt --all                  # Format
 cargo fmt --all -- --check       # Check formatting
 cargo install --path crates/octos-cli \
-    --features "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
+    --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
                                           # Install CLI locally with the
                                           # canonical feature default.
                                           # Default features include
@@ -55,7 +55,7 @@ octos-memory   octos-llm  (hybrid search + memory store | LLM providers)
 ```
 
 Alongside octos-agent:
-- **octos-bus**: Message bus, 14 channels (Telegram/Discord/Slack/WhatsApp/Email/WeChat/...), sessions, coalescing, cron, heartbeat
+- **octos-bus**: Message bus, channels (Telegram/Discord/Feishu/Email/WeCom/Matrix/...), sessions, coalescing, cron, heartbeat
 - **octos-plugin**: Plugin SDK — manifest parsing, discovery, gating (binary/env/OS checks)
 
 Bundled skills in `crates/app-skills/` (weather, time, news, deep-search, etc.) and `crates/platform-skills/` (voice).
