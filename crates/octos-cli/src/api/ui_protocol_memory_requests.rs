@@ -175,7 +175,8 @@ pub(super) async fn handle_memory_request(
         let _ = send_rpc_error(ws, Some(id), error);
         return;
     }
-    // Sent again, a request that consolidation parked as failed reports so, with its reason.
+    // UPCR-2026-RDC3DC04D: sent again, a request that consolidation parked
+    // as failed reports so, with its reason.
     let failed =
         crate::memory_consolidate::failed_request(&runtime.memory_store, &params.request_id).await;
     send_aux_rpc_result(

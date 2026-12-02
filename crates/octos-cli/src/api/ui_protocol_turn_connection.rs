@@ -24,8 +24,9 @@ pub(crate) trait TurnConnection: Send + Sync {
     /// its turns keep only the external tool allowlist.
     fn is_external(&self) -> bool;
 
-    /// Whether this connection may drive only chats: its turns refuse to run in a session that is
-    /// not a chat when they start, as a deleted chat's id becomes (T-0653).
+    /// Whether this connection may drive only chats: its turns refuse to run
+    /// in a session that is not a chat when they start, as a deleted chat's
+    /// id becomes (T-0653).
     fn chats_only(&self) -> bool {
         false
     }
@@ -172,9 +173,11 @@ impl<T: TurnConnection + ?Sized> TurnConnection for Arc<T> {
     }
 }
 
-/// A connection with no client. Nothing is sent to it directly; every frame a turn would send is
-/// dropped, and the turn's durable events reach readers through the session ledger, which the turn
-/// appends to either way.
+/// A connection with no client. Nothing is sent to it directly; every frame
+/// a turn would send is dropped, and the turn's durable events reach readers
+/// through the session ledger, which the turn appends to either way. Its
+/// turns are external (UPCR-2026-036): they keep only the external tool
+/// allowlist, and the connection can interrupt and answer only for them.
 // Only `ExternalTurns` makes one, and nothing in `octos serve` calls it yet.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct LedgerConnection {

@@ -61,9 +61,10 @@ async fn handle_session_list(
         );
         return;
     }
-    // Per-project (`appui.sessions_in_cwd`) scoping. When the client sends a `cwd` AND the server
-    // flag is on AND the connection negotiated `session.workspace_cwd.v1`, the listing is scoped to
-    // `<cwd>/.octos`.
+    // Per-project (`appui.sessions_in_cwd`) scoping. When the client sends a
+    // `cwd` AND the server flag is on AND the connection negotiated
+    // `session.workspace_cwd.v1`, the listing is scoped to `<cwd>/.octos`.
+    // Absent cwd / flag off → `None` → byte-identical legacy listing.
     let cwd_scope =
         match resolve_session_list_cwd_root(state, features, connection_profile_id, &params) {
             Ok(scope) => scope,
@@ -390,7 +391,10 @@ fn stamp_session_work_modes(sessions: &mut Value, negotiated: bool) {
     }
 }
 
-/// The `session/list` result body.
+/// The `session/list` result body. A scoped listing attests the root and
+/// profile it read (see `SessionListResult::workspace_root`); a legacy
+/// listing stays the byte-identical `{ sessions }` it always was, which is
+/// how a client tells the two apart for the same `{cwd}` request.
 fn session_list_result_value(sessions: Value, scope: Option<&SessionListScope>) -> Value {
     serde_json::to_value(octos_core::ui_protocol::SessionListResult {
         sessions,

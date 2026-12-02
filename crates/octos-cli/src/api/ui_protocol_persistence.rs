@@ -74,8 +74,10 @@ pub(super) fn record_appui_context_manager_background_message(
     }
 }
 
-/// Persist one `send_file` delivery (an `OutboundMessage` from the per-turn `SendFileTool` channel)
-/// as an assistant message, after storing the browser download copies of its files.
+/// Persist one `send_file` delivery (an `OutboundMessage` from the per-turn
+/// `SendFileTool` channel) as an assistant message, after storing the browser
+/// download copies of its files. A spawn-only companion is transcript-only: the linked v2
+/// background-child payload owns its media and visible completion.
 pub(super) async fn persist_send_file_delivery(
     sessions: &Arc<TokioMutex<octos_bus::SessionManager>>,
     download_root: &Path,
@@ -96,8 +98,11 @@ pub(super) async fn persist_send_file_delivery(
         .get("spawn_complete_companion")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    // A chat's files are served from its own folder by `/api/files`, which checks the chat binding
-    // on every request (UPCR-2026-R1EFC56A3).
+    // A chat's files are served from its own folder by `/api/files`, which
+    // checks the chat binding on every request (UPCR-2026-R1EFC56A3). A copy
+    // would read each path again after `send_file` checked it against the
+    // admitted folder, and a folder replaced in between would hand over
+    // another file's bytes, so a chat, even an unusable one, gets no copies.
     let chat = crate::runtime::chat_workspace::lookup(download_root, session_id);
     if matches!(chat, Ok(None)) {
         store_delivered_media_copies(download_root, session_id, &msg.media, retention).await;
@@ -194,8 +199,12 @@ pub(super) fn merge_appui_out_of_band_row(
     );
 }
 
-/// Record an out-of-band `session/append_message` row (UPCR-2026-042) into the session's AppUI
-/// context view, tagged `external_record`.
+/// Record an out-of-band `session/append_message` row (UPCR-2026-042) into
+/// the session's AppUI context view, tagged `external_record`. Mirrors the
+/// background-row recording path (live manager first, durable snapshot
+/// otherwise) minus the per-turn fallback: a session with neither a live
+/// manager nor a snapshot has nothing to keep in sync — its next bootstrap
+/// reads the durable transcript, which already contains the row.
 pub(super) fn record_appui_context_manager_external_record(
     data_dir: &Path,
     session_id: &SessionKey,

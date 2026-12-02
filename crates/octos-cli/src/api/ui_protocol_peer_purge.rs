@@ -554,10 +554,14 @@ async fn execute_peer_purge(
         }
         "kept"
     };
-    // The slug tombstone goes down while the peer dir is still there, and the dir goes down before
-    // the token tombstone: while the peer is staged, its closed marker refuses a stale client's
-    // `#peer-<slug>` session, and the moment the dir is gone the slug tombstone does — the refusal
-    // never has a gap.
+    // The slug tombstone goes down while the peer dir is still there, and
+    // the dir goes down before the token tombstone: while the peer is
+    // staged, its closed marker refuses a stale client's `#peer-<slug>`
+    // session, and the moment the dir is gone the slug tombstone does — the
+    // refusal never has a gap. The token tombstone, which is what answers a
+    // retry `already_purged`, is only written once nothing of the peer is
+    // left: a failed removal stays retryable instead of stranding its
+    // residue behind `already_purged` (#2696).
     let purged_at = Utc::now().to_rfc3339();
     if errors.is_empty() {
         write_slug_tombstone(&peers_root, &slug, &purged_at).map_err(|error| {
@@ -628,8 +632,9 @@ async fn execute_peer_purge(
         },
     )
     .map_err(|error| RpcError::internal_error(format!("failed to record the purge: {error}")))?;
-    // The purge is complete, so the slug record reads as completed too: a peer staged under the
-    // slug again is never mistaken for this purge's debris (#2712).
+    // The purge is complete, so the slug record reads as completed too: a
+    // peer staged under the slug again is never mistaken for this purge's
+    // debris (#2712).
     finalize_slug_tombstone(&peers_root, &slug, &purged_at).map_err(|error| {
         RpcError::internal_error(format!("failed to record the purge: {error}"))
     })?;
