@@ -28269,9 +28269,10 @@ async fn handle_approval_respond(
     }
 }
 
-/// `user_question/respond` handler. Mirrors [`handle_approval_respond`]: validate session scope,
-/// resolve the pending question's oneshot (typed `user_question_unknown` / `user_question_stale` on
-/// miss), and return the ack result.
+/// UPCR-2026-023 `user_question/respond` handler. Mirrors
+/// [`handle_approval_respond`]: validate session scope, resolve the pending
+/// question's oneshot (typed `user_question_unknown` / `user_question_stale`
+/// on miss), and return the ack result.
 async fn handle_user_question_respond(
     cx: &UiCommandCx<'_>,
     external_owner: Option<ConnectionId>,
@@ -29919,9 +29920,15 @@ async fn handle_session_fork(
     send_serialized_rpc_result(ws, id, method, result);
 }
 
-/// `session/append_message` — record-only history write. Appends one row through the canonical
-/// persist path (`add_message_once_with_seq`) without starting a turn, calling a model, or running a
-/// tool.
+/// UPCR-2026-042 `session/append_message` — record-only history write.
+///
+/// Appends one row through the canonical persist path
+/// (`add_message_once_with_seq`) without starting a turn, calling a model,
+/// or running a tool. Validation is typed: role/content/source/media rules
+/// and the thread-binding matrix (assistant rows bind to an explicit or
+/// most-recent-user thread and are REFUSED, not silently minted, when the
+/// session has no user row; user rows root their own thread; system rows are
+/// not thread-scoped).
 async fn handle_session_append_message(
     cx: &UiCommandCx<'_>,
     id: String,
@@ -33641,8 +33648,13 @@ fn authorize_router_session_scope(
     ))
 }
 
-/// Handler for `router/set_mode`. Parses `params.mode` into the `AdaptiveMode` enum (lowercase
-/// string), dispatches to `AdaptiveRouter::set_mode`, and returns a typed ack.
+/// Wave4-A handler for `router/set_mode`. Parses `params.mode` into the
+/// `AdaptiveMode` enum (lowercase string), dispatches to
+/// `AdaptiveRouter::set_mode`, and returns a typed ack.
+///
+/// Returns `INVALID_PARAMS` for unknown modes and a typed
+/// `runtime_unavailable` data tag when the session has no router (so
+/// the client can disable its mode-switcher UI).
 async fn handle_router_set_mode(
     cx: &UiCommandCx<'_>,
     id: String,
@@ -33712,8 +33724,9 @@ async fn handle_router_set_mode(
     let _ = send_rpc_result(ws, id, value);
 }
 
-/// Handler for `router/get_metrics`. Returns the same payload shape as the `router/status`
-/// notification (lane scores, breaker states, mode, current provider).
+/// Wave4-A handler for `router/get_metrics`. Returns the same payload
+/// shape as the `router/status` notification (lane scores, breaker
+/// states, mode, current provider).
 async fn handle_router_get_metrics(
     cx: &UiCommandCx<'_>,
     id: String,
