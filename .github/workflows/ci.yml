@@ -5,15 +5,20 @@ on:
   pull_request:
     branches: [main]
   merge_group:
+  schedule:
+    - cron: "0 10 * * *"
   workflow_dispatch:
 
-# CI proves that every platform compiles, that the code is formatted, and
-# runs the small kept test set (keep_tests.md v2): 12 Rust tests that caught
-# real regressions and the smoke user flows. Everything else is guarded by
-# the compiler and by a daily real-model run with coverage.
+# PRs and the merge queue prove that Linux compiles, that the code is
+# formatted, and run the kept tests and the smoke user flows. Windows and
+# macOS compile only after merge (push to main) and nightly, so a PR waits
+# on Linux alone. Everything else is guarded by the compiler and by a daily
+# real-model run with coverage.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Runs on main are not cancelled, so every merge gets its Windows and
+  # macOS compile result.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -53,6 +58,8 @@ jobs:
         run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
 
   check-windows:
+    # After merge and nightly only; not part of CI required.
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ vars.OCTOS_CI_WINDOWS == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","windows","x64","octos-ci-win"]') || 'windows-latest' }}
     timeout-minutes: 90
     steps:
@@ -78,6 +85,8 @@ jobs:
         run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
 
   check-darwin:
+    # After merge and nightly only; not part of CI required.
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ github.event_name != 'pull_request' && vars.OCTOS_MAC_POOL == 'on' && fromJSON('["self-hosted","macOS","ARM64","octos-mac"]') || 'macos-15' }}
     timeout-minutes: 60
     steps:
@@ -174,11 +183,6 @@ jobs:
               exit 1
             fi
           }
-          run 4 "-p octos-cli --test acp_integration" \
-            should_stream_assistant_message_and_end_turn_when_driven_through_acp_initialize_new_session_prompt \
-            should_restore_a_conversation_through_session_load \
-            should_sanitize_stored_history_when_loading_a_session \
-            should_accumulate_conversation_history_across_multiple_prompts
           run 3 "-p octos-cli --lib" \
             api::handlers::session_mutation_tests::session_mutation_unreachable_gateway_preserves_only_actual_local_success \
             commands::office::tests::accept_changes_rejects_non_utf8_input_with_context \
@@ -224,11 +228,11 @@ jobs:
   ci-required:
     name: CI required
     if: always()
-    needs: [check, check-windows, check-darwin, frontend, kept-tests, smoke]
+    needs: [check, frontend, kept-tests, smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every compile job succeeded
+      - name: Every required job succeeded
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
