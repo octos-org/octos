@@ -7876,33 +7876,24 @@ impl SessionActor {
                     // Save only the final reply: concurrent tool_call ids could collide.
                     let final_reply_timestamp = chrono::Utc::now();
                     // Out-of-order finalisation would otherwise bind to the latest user message.
-                    let mut final_reply = match overflow_client_message_id.as_deref() {
-                        Some(tid) if !tid.is_empty() => Message::assistant_with_thread(
-                            final_content.clone(),
-                            octos_core::ThreadId::new(tid),
+                    let thread_id = match overflow_client_message_id.as_deref() {
+                        Some(tid) if !tid.is_empty() => tid.to_string(),
+                        _ => fallback_thread_id_for_assistant(
+                            &session_handle.lock().await.session().messages,
                         ),
-                        _ => {
-                            let handle = session_handle.lock().await;
-                            let tid = fallback_thread_id_for_assistant(&handle.session().messages);
-                            drop(handle);
-                            Message::assistant_with_thread(
-                                final_content.clone(),
-                                octos_core::ThreadId::new(tid),
-                            )
-                        }
                     };
+                    let mut final_reply = Message::assistant_with_thread(
+                        final_content.clone(),
+                        octos_core::ThreadId::new(thread_id),
+                    );
                     final_reply.reasoning_content = conv_response.reasoning_content.clone();
                     final_reply.timestamp = final_reply_timestamp;
-                    let final_reply_for_context = final_reply.clone();
                     let committed_seq = {
                         let mut handle = session_handle.lock().await;
-                        match handle.add_message_with_seq(final_reply).await {
+                        match handle.add_message_with_seq(final_reply.clone()).await {
                             Ok(seq) => {
-                                let committed = committed_message_or_fallback(
-                                    &handle,
-                                    seq,
-                                    &final_reply_for_context,
-                                );
+                                let committed =
+                                    committed_message_or_fallback(&handle, seq, &final_reply);
                                 record_context_manager_message(
                                     &context_manager,
                                     &session_key,
@@ -7913,11 +7904,7 @@ impl SessionActor {
                                 Some(seq)
                             }
                             Err(error) => {
-                                warn!(
-                                    session = %session_key,
-                                    error = %error,
-                                    "failed to persist overflow assistant message"
-                                );
+                                warn!(session = %session_key, error = %error, "failed to persist overflow assistant message");
                                 None
                             }
                         }
