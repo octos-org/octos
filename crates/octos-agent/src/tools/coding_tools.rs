@@ -329,7 +329,7 @@ impl ExecCommandTool {
     }
 
     /// #28d — set the bash file-writes knob (defaults to `allow`).
-    pub fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
+    pub(crate) fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
         self.bash_file_writes = mode;
         self
     }
@@ -959,7 +959,7 @@ impl SpawnAgentTool {
         Self { delegate: None }
     }
 
-    pub fn with_delegate(delegate: Arc<dyn Tool>) -> Self {
+    pub(crate) fn with_delegate(delegate: Arc<dyn Tool>) -> Self {
         Self {
             delegate: Some(delegate),
         }
@@ -2017,7 +2017,7 @@ struct BashInput {
 /// `shell` so a deny in one path denies in all three; the bash schema
 /// is intentionally minimal (`cmd` + optional `timeout_ms`) to keep the
 /// surface area visible to the model small.
-pub struct BashTool {
+pub(crate) struct BashTool {
     base_dir: PathBuf,
     filesystem_scope: FilesystemScope,
     policy: Arc<dyn CommandPolicy>,
@@ -2042,7 +2042,7 @@ impl BashTool {
     }
 
     /// #28d — set the bash file-writes knob (defaults to `allow`).
-    pub fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
+    pub(crate) fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
         self.bash_file_writes = mode;
         self
     }
@@ -2538,7 +2538,7 @@ const MAX_DELEGATE_TIMEOUT_MS: u64 = 3_600_000;
 /// the underlying `spawn_agent` delegate. When #971 fully lands, this
 /// tool will pick up policy gating "for free" through the upgraded
 /// spawn_agent contract.
-pub struct DelegateAliasTool {
+pub(crate) struct DelegateAliasTool {
     spawn_agent: Option<Arc<dyn Tool>>,
 }
 
@@ -2553,7 +2553,7 @@ impl DelegateAliasTool {
         Self { spawn_agent: None }
     }
 
-    pub fn with_spawn_agent(spawn_agent: Arc<dyn Tool>) -> Self {
+    pub(crate) fn with_spawn_agent(spawn_agent: Arc<dyn Tool>) -> Self {
         Self {
             spawn_agent: Some(spawn_agent),
         }
@@ -3142,7 +3142,7 @@ pub(crate) fn inspect_image_file(
 /// wire: GLM's coding endpoint and Kimi take a `video_url` part, DeepSeek
 /// refuses one and the provider's retry tells the model it could not watch
 /// the file, Anthropic's protocol has no video at all.
-pub struct ViewVideoTool {
+pub(crate) struct ViewVideoTool {
     base_dir: PathBuf,
     filesystem_scope: FilesystemScope,
 }

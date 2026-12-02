@@ -1,6 +1,6 @@
 # UPCR-2026-R541523F1 — Subscribe an owned resource to IM notifications
 
-Status: proposed
+Status: contract accepted in [#3467](https://github.com/octos-org/octos/pull/3467)
 
 ## Scope and capability
 
@@ -28,7 +28,7 @@ when the turn was admitted. Skip events whose owner is ambiguous. A profile may 
 eligible private destinations. Each destination must be explicitly bound to
 the same operator identity within that profile. A shared/group chat or a
 binding whose ownership cannot be established is ineligible. A client
-supplies only an opaque destination id returned by this read.
+supplies only an opaque destination id returned by this read. Core persists a random id for each owner's private binding. A TTL change preserves the subscription and applies to new approval events.
 
 * `notification/get` takes `{profile_id,source}` and returns the current
   setting, eligible destinations, and up to 20 most recent deliveries in
@@ -142,3 +142,16 @@ expired approval from a previously opened page. Verify account, profile and
 workspace isolation. The Web client can exercise the request/response shapes
 against fixtures while the proposal is under review. T-0928 covers integrated
 browser and loopback-channel acceptance.
+
+### Runtime coverage
+
+The [serve implementation](https://github.com/octos-org/octos/pull/3486)
+registers `notification/get`, `notification/set` and `notification/resolve`
+in the [OUP dispatcher](../crates/octos-cli/src/api/ui_protocol_notifications.rs).
+The [event observer](../crates/octos-cli/src/api/notification_events.rs)
+uses pending approvals and terminal events from the admitted turn. For a
+scheduled model turn it correlates that terminal event with the scheduler's
+occurrence key. Queue admission alone cannot establish success or failure.
+Failures before a turn starts and scheduled jobs that run without a model
+still need the scheduler's authoritative run outcome tracked in
+[#3461](https://github.com/octos-org/octos/pull/3461).

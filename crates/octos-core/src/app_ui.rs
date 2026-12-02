@@ -17,29 +17,19 @@ use crate::{Message, SessionKey, TaskId};
 /// Stable app UI API identifier.
 pub const APP_UI_API_V1: &str = "octos-app-ui/v1alpha1";
 
-pub type AppUiInputItem = ui_protocol::InputItem;
-pub type AppUiOpenSession = SessionOpenParams;
-pub type AppUiSubmitPrompt = TurnStartParams;
-pub type AppUiInterruptTurn = TurnInterruptParams;
-pub type AppUiRespondApproval = ApprovalRespondParams;
-pub type AppUiListApprovalScopes = ApprovalScopesListParams;
-pub type AppUiGetDiffPreview = DiffPreviewGetParams;
-pub type AppUiListTasks = TaskListParams;
-pub type AppUiCancelTask = TaskCancelParams;
-pub type AppUiRestartTaskFromNode = TaskRestartFromNodeParams;
-pub type AppUiReadTaskOutput = TaskOutputReadParams;
-pub type AppUiBackendEvent = UiNotification;
-pub type AppUiProgress = UiProgressEvent;
-pub type AppUiCommandResult = ui_protocol::UiRpcResult;
-pub type AppUiCommandResultKind = ui_protocol::UiResultKind;
-pub type AppUiSessionOpened = ui_protocol::SessionOpened;
-pub type AppUiTurnStarted = ui_protocol::TurnStartedEvent;
-pub type AppUiTurnCompleted = ui_protocol::TurnCompletedEvent;
-pub type AppUiTurnError = ui_protocol::TurnErrorEvent;
-pub type AppUiMessageDelta = ui_protocol::MessageDeltaEvent;
-pub type AppUiTaskUpdated = ui_protocol::TaskUpdatedEvent;
-pub type AppUiTaskOutputDelta = ui_protocol::TaskOutputDeltaEvent;
-pub type AppUiWarning = ui_protocol::WarningEvent;
+pub(crate) type AppUiOpenSession = SessionOpenParams;
+pub(crate) type AppUiSubmitPrompt = TurnStartParams;
+pub(crate) type AppUiInterruptTurn = TurnInterruptParams;
+pub(crate) type AppUiRespondApproval = ApprovalRespondParams;
+pub(crate) type AppUiListApprovalScopes = ApprovalScopesListParams;
+pub(crate) type AppUiGetDiffPreview = DiffPreviewGetParams;
+pub(crate) type AppUiListTasks = TaskListParams;
+pub(crate) type AppUiCancelTask = TaskCancelParams;
+pub(crate) type AppUiRestartTaskFromNode = TaskRestartFromNodeParams;
+pub(crate) type AppUiReadTaskOutput = TaskOutputReadParams;
+pub(crate) type AppUiBackendEvent = UiNotification;
+pub(crate) type AppUiProgress = UiProgressEvent;
+pub(crate) type AppUiCommandResultKind = ui_protocol::UiResultKind;
 
 /// Launch-time client preferences for an app UI backend.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

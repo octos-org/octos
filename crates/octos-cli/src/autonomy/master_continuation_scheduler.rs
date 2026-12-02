@@ -834,16 +834,6 @@ impl MasterContinuationScheduler {
         taken
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_count_for_session(&self, session_id: &str, profile_id: &str) -> usize {
-        self.pending_by_key
-            .values()
-            .filter(|item| {
-                item.session_id.as_str() == session_id && item.profile_id.as_str() == profile_id
-            })
-            .count()
-    }
-
     /// #1145 codex P1 follow-up — iterate over every pending
     /// continuation so callers can filter by reason/goal_id/loop_id
     /// before deciding to schedule a tick. The orchestrator uses this

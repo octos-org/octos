@@ -113,7 +113,7 @@ const MAX_LABEL_BYTES: usize = 200;
 /// enabled). Plugin/MCP tools are intentionally not classified here —
 /// their side effects are unknown, and snapshotting before every unknown
 /// tool would defeat the opt-in cost model.
-pub const MUTATING_TOOLS: &[&str] = &[
+pub(crate) const MUTATING_TOOLS: &[&str] = &[
     // group:fs write tools
     "write_file",
     "edit_file",
@@ -138,7 +138,7 @@ pub const MUTATING_TOOLS: &[&str] = &[
 ];
 
 /// Whether `name` is a built-in tool that can mutate workspace files.
-pub fn is_mutating_tool(name: &str) -> bool {
+pub(crate) fn is_mutating_tool(name: &str) -> bool {
     MUTATING_TOOLS.contains(&name)
 }
 
@@ -322,7 +322,7 @@ impl SnapshotManager {
     }
 
     /// Construct with an explicit git binary (bypasses discovery).
-    pub fn with_git_binary(
+    pub(crate) fn with_git_binary(
         git: PathBuf,
         snapshots_root: impl Into<PathBuf>,
         workspace: impl Into<PathBuf>,
