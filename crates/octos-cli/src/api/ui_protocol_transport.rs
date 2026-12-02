@@ -2,6 +2,9 @@
 
 use octos_core::ui_protocol::user_question_cancelled_reasons;
 
+#[cfg(unix)]
+#[path = "ui_protocol_delivered_text.rs"]
+mod delivered_text;
 #[path = "ui_protocol_transport/dto.rs"]
 mod dto;
 #[path = "ui_protocol_durable_delivery.rs"]
@@ -628,7 +631,13 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// does not see it keeps the typed-path form and hides every browsing
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
+use octos_core::ui_protocol::delivered_text::FEATURE as EDIT_FEATURE;
+const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
+const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
+
 const APPUI_EXTRA_METHODS: &[&str] = &[
+    EDIT_OPEN,
+    EDIT_SAVE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
@@ -2179,6 +2188,7 @@ pub(crate) struct ConnectionUiFeatures {
     session_chat_workspace_v1: bool,
     /// UPCR-2026-057: bounded read-only chunks from a session workspace.
     session_files_read_v1: bool,
+    delivered_text_edit: bool,
     /// UPCR-2026-067: actual backend/image/tool facts from one session runtime.
     session_execution_environment_v1: bool,
     /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
@@ -2338,6 +2348,7 @@ impl ConnectionUiFeatures {
                 query,
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
+            delivered_text_edit: has_ui_feature(headers, query, EDIT_FEATURE),
             session_files_read_v1: has_ui_feature(
                 headers,
                 query,
@@ -2418,6 +2429,7 @@ impl ConnectionUiFeatures {
             // Adds `work_mode` to replies; a stdio client must ask for it.
             session_work_mode_v1: false,
             session_chat_workspace_v1: false,
+            delivered_text_edit: false,
             session_files_read_v1: true,
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
@@ -2488,6 +2500,7 @@ impl ConnectionUiFeatures {
             session_chat_workspace_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
+            delivered_text_edit: has(EDIT_FEATURE),
             session_files_read_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             ),
@@ -2712,6 +2725,9 @@ impl ConnectionUiFeatures {
 
     fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
+        if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
+            push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
+        }
         if crate::runtime::host_scope::active() {
             push_capability_feature(
                 &mut capabilities.supported_features,
@@ -2749,6 +2765,11 @@ impl ConnectionUiFeatures {
             APPUI_FEATURE_PEER_PREPARE_INPUTS,
         );
         for method in APPUI_EXTRA_METHODS {
+            if matches!(*method, EDIT_OPEN | EDIT_SAVE)
+                && !(cfg!(unix) && self.delivered_text_edit && !self.stdio_transport)
+            {
+                continue;
+            }
             if *method == APPUI_METHOD_PROFILE_LOCAL_CREATE
                 && !supports_local_solo_profile_create(state)
             {
@@ -5545,96 +5566,6 @@ mod postturn_context_batch;
 /// (UPCR-2026-042). Load-bearing for the mid-turn deferral policy — the
 /// adoption filter and copy-back fold key on it — so it lives in one place.
 const EXTERNAL_RECORD_EVENT_KIND: &str = "external_record";
-
-fn merge_appui_out_of_band_row(
-    manager: &mut ContextManager,
-    session_id: &SessionKey,
-    message: &Message,
-    seq: usize,
-    source_event_kind: &str,
-) {
-    // An external record is not a turn boundary: unlike background rows it
-    // must never close the receiving ledger's open tool interactions.
-    let ids = if source_event_kind == EXTERNAL_RECORD_EVENT_KIND {
-        manager.record_external_message_merging_prompt_equivalent(message, seq)
-    } else {
-        manager.record_persisted_message_merging_prompt_equivalent(message, seq)
-    };
-    manager.mark_source_event_kind(&ids, source_event_kind);
-    debug!(
-        session = %session_id.0,
-        seq,
-        generated_items = ids.len(),
-        "appui context manager recorded background row"
-    );
-}
-
-/// Record an out-of-band `session/append_message` row (UPCR-2026-042) into
-/// the session's AppUI context view, tagged `external_record`. Mirrors the
-/// background-row recording path (live manager first, durable snapshot
-/// otherwise) minus the per-turn fallback: a session with neither a live
-/// manager nor a snapshot has nothing to keep in sync — its next bootstrap
-/// reads the durable transcript, which already contains the row.
-fn record_appui_context_manager_external_record(
-    data_dir: &Path,
-    session_id: &SessionKey,
-    message: &Message,
-    seq: usize,
-) {
-    if let Some(live) = live_appui_session_context_manager(session_id) {
-        let mut manager = live.lock().unwrap_or_else(|error| error.into_inner());
-        merge_appui_out_of_band_row(
-            &mut manager,
-            session_id,
-            message,
-            seq,
-            EXTERNAL_RECORD_EVENT_KIND,
-        );
-        publish_appui_context_status(session_id, &manager);
-        if let Err(error) = persist_appui_context_snapshot(data_dir, session_id, &manager) {
-            warn!(
-                session = %session_id.0,
-                error = %error,
-                "failed to persist appui external-record context boundary"
-            );
-        }
-        return;
-    }
-
-    let persist_lock = appui_context_persist_lock(session_id);
-    let _persist_guard = persist_lock
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    match load_context_manager_snapshot(data_dir, &session_id.to_string()) {
-        Ok(Some(mut manager)) => {
-            merge_appui_out_of_band_row(
-                &mut manager,
-                session_id,
-                message,
-                seq,
-                EXTERNAL_RECORD_EVENT_KIND,
-            );
-            publish_appui_context_status(session_id, &manager);
-            if let Err(error) =
-                persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
-            {
-                warn!(
-                    session = %session_id.0,
-                    error = %error,
-                    "failed to persist appui external-record context snapshot"
-                );
-            }
-        }
-        Ok(None) => {}
-        Err(error) => {
-            warn!(
-                session = %session_id.0,
-                error = %error,
-                "context ledger snapshot unreadable; external record stays transcript-only"
-            );
-        }
-    }
-}
 
 fn replace_voice_user_message_content(messages: &mut [Message], transcript: Option<&str>) {
     let Some(transcript) = transcript.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -22157,6 +22088,14 @@ async fn handle_raw_appui_rpc_with_identity(
             }
             Ok(json!({ "capabilities": capabilities }))
         }
+        #[cfg(unix)]
+        EDIT_OPEN | EDIT_SAVE => {
+            if !features.delivered_text_edit || features.stdio_transport {
+                Err(RpcError::method_not_supported(&request.method))
+            } else {
+                delivered_text::rpc(ws, state, request, connection_profile_id).await
+            }
+        }
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
             workspace_team_rpc::rpc(ws, state, request, connection_profile_id).await
         }
@@ -22912,6 +22851,9 @@ fn string_session_with_optional_topic(session_id: &str, topic: Option<&str>) -> 
 /// adding it here without a matching arm panics the `unreachable!`. Both point
 /// back to this one function.
 fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
+    if cfg!(unix) && matches!(method, EDIT_OPEN | EDIT_SAVE) {
+        return !stdio_transport;
+    }
     if method == APPUI_METHOD_REVIEW_START
         || method == APPUI_METHOD_TURN_STEER
         || is_autonomy_method(method)
@@ -32033,7 +31975,14 @@ async fn handle_session_append_message(
         ..
     } = &outcome
     {
-        record_appui_context_manager_external_record(data_dir, &params.session_id, message, *seq);
+        if let Err(error) = record_appui_context_manager_external_record(
+            data_dir,
+            &params.session_id,
+            message,
+            *seq,
+        ) {
+            warn!(session = %params.session_id.0, %error, "failed to persist external-record context snapshot");
+        }
     }
 
     let (seq, thread_id) = match outcome {
@@ -39749,6 +39698,38 @@ async fn run_standalone_turn(
             contracts.scopes.evict_turn(&session_id, &turn_id);
             return;
         }
+    };
+    #[cfg(unix)]
+    let _chat_writer = if let Some(root) = session_runtime.chat_root.as_deref() {
+        match delivered_text::admit_chat_writer(&state, &session_runtime, root).await {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                let kind = error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("runtime_unavailable");
+                try_emit_terminal(
+                    &turn_state,
+                    TerminalReason::Errored,
+                    &ws,
+                    &ledger,
+                    &session_id,
+                    &turn_id,
+                    Some((kind, &error.message)),
+                    None,
+                    steer_buffer.as_ref(),
+                    None,
+                )
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
+                contracts.scopes.evict_turn(&session_id, &turn_id);
+                return;
+            }
+        }
+    } else {
+        None
     };
     // #2244 — `on_turn_end` fires at this turn's terminal below (completed,
     // errored, or interrupted). On the done/error arms it fires BEFORE the

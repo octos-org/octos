@@ -174,16 +174,13 @@ async fn rename(
     key: &SessionKey,
     identity: Option<AuthIdentity>,
 ) -> Response {
-    update_session_title(
-        State(state.clone()),
-        HeaderMap::new(),
-        identity.map(Extension),
-        axum::extract::Path(key.0.clone()),
-        Json(UpdateTitleRequest {
-            title: "新的标题".to_owned(),
-        }),
-    )
-    .await
+    match SessionQueryService::new(state.clone())
+        .title(&HeaderMap::new(), identity.as_ref(), &key.0, "新的标题")
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 async fn delete(

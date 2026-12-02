@@ -45,11 +45,27 @@ pub async fn token_status(State(state): State<Arc<AppState>>) -> Json<TokenStatu
 /// hashed persistent record. Refuses if a record already exists (operator
 /// must `octos admin reset-token` to restart).
 pub async fn rotate_token(
+    identity: Option<axum::Extension<super::router::AuthIdentity>>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<RotateBody>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    validate_token_strength(&body.new_token)?;
+    // T-0937: audit the rotation attempt either way — never the token value.
+    let audit = |after: serde_json::Value| {
+        super::admin_audit::record_admin_action(
+            &state,
+            identity.as_ref().map(|identity| &identity.0),
+            "admin.token.rotate",
+            "admin-token",
+            None,
+            Some(after),
+        )
+    };
+    if let Err(rejection) = validate_token_strength(&body.new_token) {
+        let _ = audit(serde_json::json!({ "refused": true, "reason": rejection.1.code }));
+        return Err(rejection);
+    }
     if state.admin_token_store.exists() {
+        let _ = audit(serde_json::json!({ "refused": true, "reason": "already_rotated" }));
         return Err((
             StatusCode::CONFLICT,
             Json(ErrorBody {
@@ -67,6 +83,16 @@ pub async fn rotate_token(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody {
                 code: "save_failed",
+                message: e.to_string(),
+            }),
+        )
+    })?;
+    audit(serde_json::json!({ "rotated": true })).map_err(|e| {
+        tracing::error!(error = ?e, "failed to record admin audit entry");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                code: "admin_audit_failed",
                 message: e.to_string(),
             }),
         )
@@ -418,10 +444,41 @@ fn validate_smtp_body(body: &SmtpSettingsBody) -> Result<(), (StatusCode, Json<E
 /// POST `/api/admin/smtp` — persist the SMTP block into `config.json` and,
 /// optionally, a fresh password into `smtp_secret.json`. Returns 204.
 pub async fn post_smtp(
+    identity: Option<axum::Extension<super::router::AuthIdentity>>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<SmtpSettingsBody>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    validate_smtp_body(&body)?;
+    // T-0937: redacted summary only — host/port/from/flags, never secrets.
+    let summary = |refused: Option<&str>| {
+        let mut value = serde_json::json!({
+            "host": body.host,
+            "port": body.port,
+            "username": body.username,
+            "from_address": body.from_address,
+            "password_set": body.password.as_ref().is_some_and(|pw| !pw.is_empty()),
+            "allow_self_registration": body.allow_self_registration,
+        });
+        if let Some(reason) = refused {
+            value["refused"] = serde_json::json!(true);
+            value["reason"] = serde_json::json!(reason);
+        }
+        value
+    };
+    let audit = |after: serde_json::Value| {
+        super::admin_audit::record_admin_action(
+            &state,
+            identity.as_ref().map(|identity| &identity.0),
+            "admin.smtp.update",
+            "smtp",
+            None,
+            Some(after),
+        )
+    };
+    if let Err(rejection) = validate_smtp_body(&body) {
+        let reason = rejection.1.code;
+        let _ = audit(summary(Some(reason)));
+        return Err(rejection);
+    }
 
     if let Some(ref pw) = body.password {
         if !pw.is_empty() {
@@ -505,6 +562,16 @@ pub async fn post_smtp(
         }
     }
 
+    audit(summary(None)).map_err(|e| {
+        tracing::error!(error = ?e, "failed to record admin audit entry");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                code: "admin_audit_failed",
+                message: e.to_string(),
+            }),
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 

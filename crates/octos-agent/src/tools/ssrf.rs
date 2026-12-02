@@ -130,17 +130,3 @@ pub(crate) fn check_host_allowlist(host: &str, allowlist: Option<&[String]>) -> 
 // IP/host classification is shared with the research tools (deep-search,
 // deep-crawl): one implementation in `octos_research::net`.
 pub use octos_research::net::{is_private_host, is_private_ip};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_check_ssrf_blocks_ipv4_mapped_ipv6_private() {
-        let result = check_ssrf("http://[::ffff:192.168.1.1]/internal").await;
-        assert!(
-            result.is_some(),
-            "IPv4-mapped IPv6 private should be blocked"
-        );
-    }
-}

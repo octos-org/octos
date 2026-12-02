@@ -404,3 +404,9 @@ Creation admission also retains these persistence regressions (T-0323):
 | 4 | `conversation_episode::tests::degraded_handoffs_deduplicate_recall_and_embed_work` | Canonical and degraded handles suppress duplicate recall/embedding work in both orders; canonical backfills behind a completed degraded handoff, and reopened handles retain completion-based idempotency. |
 | 4 | `conversation_episode::tests::incomplete_handoffs_are_retried_after_permit_drop` | Dropping canonical or degraded permits without completion retries downstream work after reopen and only then publishes completion; interrupted handoffs are not falsely acknowledged, and a completed handoff is not repeated after the real redb store is reopened. |
 | 5 | `conversation_episode::tests::handoff_is_a_noop_without_compaction_memory_or_embedder` | No compaction, disabled memory, or a missing embedder cannot create an invisible or spurious Conversation episode. |
+
+## MCP HTTP slow clients and connection cap (#1598)
+
+| Cat. | Exact test | Guard |
+|---|---|---|
+| 3 | `commands::mcp_serve::http_limit_tests::slow_clients_time_out_and_connections_are_capped` | An unauthenticated client that connects and sends nothing cannot hold a connection slot (HTTP/1-only, header read timeout). Connections over the cap wait instead of being served, and an authenticated client trickling its body gets 408 instead of pinning the slot. |

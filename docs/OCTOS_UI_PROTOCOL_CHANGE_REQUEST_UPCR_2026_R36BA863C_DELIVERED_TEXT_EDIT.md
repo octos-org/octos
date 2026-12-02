@@ -34,6 +34,8 @@ Both methods require the negotiated feature and their advertised method names. B
 
 Core admits the save with its scope, operation ID, source and replacement revisions in a durable, access-controlled operation record. Stage the replacement with the original's permissions, commit it atomically, then append exactly one server-authored user-role message through the canonical session manager, keyed by the operation. The message identifies the workspace-relative file as user edited. Quote its name as data. Avoid copying its contents into history. Publish the committed row to live and hydrated conversation views and fold it into the active model context through the existing record-only context path. The action starts no model turn.
 
+When the same file is delivered again, select the newest qualifying delivery that survives in the transcript. Rolling back the repeated delivery restores the earlier receipt and its revision, subject to the same workspace and file identity checks.
+
 Keep subsequent turn admission ordered after reconciliation. A receipt means that both the replacement and the history row are durable. On restart, distinguish an unpublished operation from a published revision awaiting its row. Finish an interrupted commit or return a typed unresolved outcome if the original has since changed. Recovery must never replace a newer revision or append the edit twice. A permission revocation prevents any new file write, including during recovery. A write already published still needs its corresponding row. Operation metadata and any staged bytes follow the session's retention, access and deletion rules.
 
 ## Client and acceptance
@@ -41,5 +43,11 @@ Keep subsequent turn admission ordered after reconciliation. A receipt means tha
 The right-side preview offers editing only on a confirmed writable session with both methods and an eligible source. It uses the editor snapshot for the draft. Markdown preserves unchanged bytes such as line endings and a BOM. CSV keeps values as text, including leading zeros, quoted delimiters, newlines and empty trailing cells. Editing one cell preserves the other fields and records. A malformed, truncated or unsupported file stays in preview. Saved previews must display the acknowledged current source. A retained download remains identifiable as the historical delivery where the two differ.
 
 Verify a normal edit in both formats, the original on disk, the single user row after reload and the next turn's model input. Verify competing writes, revocation between open and save, a different session's delivery, lost replies, duplicate requests and recovery between file publication and history append. An older server continues to support preview and download with no edit control.
+
+## Initial implementation
+
+Unix WebSocket sessions advertise both methods when the client negotiates `session.delivered_text.edit.v1`. Opening an edit requires a committed delivery from a private Chat workspace with coordinated writers. An older delivery without recorded source identity remains available through the existing read and download paths. Launching an unmanaged workspace writer revokes edit eligibility.
+
+After a restart, a retry with the original operation ID can finish an already published edit by recording its user row and adopting it into context. This recovery does not write the file again. If Core cannot establish that publication occurred, normal write authority and revision checks still apply.
 
 Implementation references: [delivery persistence](../crates/octos-cli/src/api/ui_protocol_persistence.rs), [workspace and delivered readers](../crates/octos-cli/src/api/handlers.rs), [record-only append and context adoption](../crates/octos-cli/src/api/ui_protocol_transport.rs).
