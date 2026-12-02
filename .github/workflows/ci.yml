@@ -175,41 +175,42 @@ jobs:
         run: |
           set -euo pipefail
           # Budget: the tests themselves (not the build) run in at most
-          # 180 seconds in total.
-          budget=180 spent=0
+          # 180 seconds. All targets go in one cargo call, so they build in
+          # parallel with one feature set.
           run() {
-            local expected=$1 target=$2; shift 2
+            local expected=$1; shift
+            local targets="-p octos-cli -p octos-llm -p voice -p octos-agent -p octos-services -p octos-research
+              -p octos-memory --lib --bins --test serve_host_managed --test serve_host_scoped --test serve_sigterm"
             # shellcheck disable=SC2086
-            cargo test --locked $target --no-run
-            local start=$SECONDS
+            cargo test --locked $targets --no-run
             # shellcheck disable=SC2086
-            timeout $((budget - spent)) cargo test --locked $target -- --exact --test-threads=1 "$@" 2>&1 | tee kept.log
-            spent=$((spent + SECONDS - start))
-            if [ "$spent" -gt "$budget" ]; then
-              echo "::error::kept tests ran ${spent}s; the budget is ${budget}s"
-              exit 1
-            fi
-            if ! grep -q "test result: ok. $expected passed" kept.log; then
-              echo "::error::expected $expected passing kept tests for: $target"
+            timeout 180 cargo test --locked $targets -- --exact --test-threads=1 "$@" 2>&1 | tee kept.log
+            local passed
+            passed=$(grep -o "test result: ok. [0-9]* passed" kept.log | awk '{n += $4} END {print n + 0}')
+            if [ "$passed" != "$expected" ]; then
+              echo "::error::expected $expected passing kept tests, got $passed"
               exit 1
             fi
           }
-          run 5 "-p octos-cli --lib" \
+          run 18 \
             api::handlers::session_mutation_tests::session_mutation_unreachable_gateway_preserves_only_actual_local_success \
             commands::office::tests::accept_changes_rejects_non_utf8_input_with_context \
             api::ui_protocol_transport::im_bridge::tests::a_deleted_chat_runs_nothing_more \
             api::ui_protocol_transport::file_mutation_diff_toctou_tests::untracked_preview_never_follows_a_parent_swapped_after_validation \
-            commands::mcp_serve::http_limit_tests::slow_clients_time_out_and_connections_are_capped
-          run 1 "-p octos-cli --test serve_host_managed" \
-            serve_host_managed::serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools
-          run 1 "-p octos-cli --test serve_host_scoped" \
-            should_confine_real_stdio_sessions_to_the_host_profile_and_workspace
-          run 1 "-p octos-cli --test serve_sigterm" \
-            serve_sigterm::serve_sigterm_during_startup_reaps_gateways
-          run 1 "-p octos-llm --lib" \
-            adaptive::tests::should_record_success_failure_attempts_with_run_attribution
-          run 1 "-p voice --bin voice" \
-            tests::validate_accepts_valid_wav
+            commands::mcp_serve::http_limit_tests::slow_clients_time_out_and_connections_are_capped \
+            serve_host_managed::serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools \
+            should_confine_real_stdio_sessions_to_the_host_profile_and_workspace \
+            serve_sigterm::serve_sigterm_during_startup_reaps_gateways \
+            adaptive::tests::should_record_success_failure_attempts_with_run_attribution \
+            tests::validate_accepts_valid_wav \
+            sandbox::tests::deliverable_root_is_the_only_bwrap_and_macos_write_exception \
+            sandbox::macos::tests::should_never_widen_derived_read_grants_to_a_global_read \
+            sandbox::tests::should_treat_a_stalled_docker_probe_as_unavailable \
+            cli_agent_adapter::tests::argv_config_does_not_invoke_shell_metacharacters \
+            cli_agent_adapter::tests::blocked_env_vars_do_not_reach_child_via_config_env \
+            net::tests::should_block_private_urls_without_network \
+            memory_store::tests::should_guard_store_boundary_writers \
+            memory_store::tests::should_reject_injection_reconstructed_across_name_and_abstract
 
   # One stable status for the merge queue and branch protection.
   ci-required:
