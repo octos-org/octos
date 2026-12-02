@@ -1138,6 +1138,20 @@ fn site_preview_url_for_session(session_key: &SessionKey, user_workspace: &Path)
         .filter(|value| !value.trim().is_empty())
 }
 
+/// A turn's reply text: finalized unless truncated (a partial reply is shown as-is).
+fn turn_final_content(
+    session_key: &SessionKey,
+    workspace: &Path,
+    response: &ConversationResponse,
+    incomplete: bool,
+) -> String {
+    if incomplete {
+        response.content.clone()
+    } else {
+        finalize_assistant_content(session_key, workspace, &response.content)
+    }
+}
+
 fn finalize_assistant_content(
     session_key: &SessionKey,
     user_workspace: &Path,
@@ -3039,7 +3053,6 @@ pub struct ActorFactory {
     pub data_dir: std::path::PathBuf,
     /// Durable per-profile usage ledger for completed LLM runs.
     pub usage_ledger: Option<Arc<PersistentUsageLedger>>,
-    /// Shared SessionManager for gateway admin commands; not used by actors.
     pub out_tx: mpsc::Sender<OutboundMessage>,
     pub spawn_inbound_tx: mpsc::Sender<InboundMessage>,
     pub cron_service: Option<Arc<octos_bus::CronService>>,
@@ -6889,18 +6902,19 @@ impl SessionActor {
     }
 
     /// Reply for a failed (`Some(error)`) or timed-out (`None`) turn.
-    async fn reply_turn_failure(
+    /// Reply to a turn that failed (`Ok(Failed)`) or timed out (`Err`).
+    async fn reply_turn_failure<E>(
         &self,
-        error: Option<String>,
+        failed: Result<ConversationOutcome, E>,
         inbound: &InboundMessage,
         client_message_id: Option<&str>,
     ) {
-        let content = match error {
-            Some(e) => {
+        let content = match failed.ok() {
+            Some(ConversationOutcome::Failed(e)) => {
                 tracing::error!(session = %self.session_key, error = %e, "agent processing failed");
                 format!("Error: {e}")
             }
-            None => {
+            _ => {
                 record_timeout("session_turn");
                 tracing::error!(session = %self.session_key, "session processing timed out");
                 "Processing timed out. Please try again.".to_string()
@@ -7432,15 +7446,12 @@ impl SessionActor {
                     partial: conv_response,
                 },
             ) => {
-                let final_content = if incomplete {
-                    conv_response.content.clone()
-                } else {
-                    finalize_assistant_content(
-                        &self.session_key,
-                        &self.user_workspace,
-                        &conv_response.content,
-                    )
-                };
+                let final_content = turn_final_content(
+                    &self.session_key,
+                    &self.user_workspace,
+                    &conv_response,
+                    incomplete,
+                );
                 // The primary user row was saved before the agent ran.
                 let mut assistant_committed_seq: Option<u64> = None;
                 {
@@ -7530,16 +7541,8 @@ impl SessionActor {
                 )
                 .await;
             }
-            Ok(ConversationOutcome::Failed(e)) => {
-                self.reply_turn_failure(
-                    Some(e.to_string()),
-                    &inbound,
-                    client_message_id.as_deref(),
-                )
-                .await;
-            }
-            Err(_) => {
-                self.reply_turn_failure(None, &inbound, client_message_id.as_deref())
+            failed => {
+                self.reply_turn_failure(failed, &inbound, client_message_id.as_deref())
                     .await;
             }
         }
@@ -7817,15 +7820,12 @@ impl SessionActor {
                             .await;
                         return;
                     }
-                    let final_content = if incomplete {
-                        conv_response.content.clone()
-                    } else {
-                        finalize_assistant_content(
-                            &session_key,
-                            &user_workspace,
-                            &conv_response.content,
-                        )
-                    };
+                    let final_content = turn_final_content(
+                        &session_key,
+                        &user_workspace,
+                        &conv_response,
+                        incomplete,
+                    );
                     // Save only the final reply: concurrent tool_call ids could collide.
                     let final_reply_timestamp = chrono::Utc::now();
                     // Out-of-order finalisation would otherwise bind to the latest user message.
@@ -8141,7 +8141,7 @@ impl SessionActor {
                 .token_usage
                 .clone()
         });
-        let annotation_data: Option<(String, u32, u32, u64)> = result
+        let annotation_data: Option<(String, u64, u64, u64)> = result
             .as_ref()
             .ok()
             .and_then(ConversationOutcome::response)
@@ -8153,8 +8153,8 @@ impl SessionActor {
                         .unwrap_or_else(|| {
                             format!("{}/{}", self.agent.provider_name(), self.agent.model_id())
                         }),
-                    cr.token_usage.input_tokens,
-                    cr.token_usage.output_tokens,
+                    u64::from(cr.token_usage.input_tokens),
+                    u64::from(cr.token_usage.output_tokens),
                     llm_latency.as_secs(),
                 )
             });
@@ -8176,15 +8176,12 @@ impl SessionActor {
                     partial: conv_response,
                 },
             ) => {
-                let final_content = if incomplete {
-                    conv_response.content.clone()
-                } else {
-                    finalize_assistant_content(
-                        &self.session_key,
-                        &self.user_workspace,
-                        &conv_response.content,
-                    )
-                };
+                let final_content = turn_final_content(
+                    &self.session_key,
+                    &self.user_workspace,
+                    &conv_response,
+                    incomplete,
+                );
                 {
                     let mut handle = self.session_handle.lock().await;
                     {
@@ -8231,9 +8228,7 @@ impl SessionActor {
                     &final_content,
                     conv_response.reasoning_content.as_deref(),
                     incomplete,
-                    annotation_data.map(|(model, tok_in, tok_out, secs)| {
-                        (model, u64::from(tok_in), u64::from(tok_out), secs)
-                    }),
+                    annotation_data,
                     turn_persistence_error.as_deref(),
                     stream_result.as_ref(),
                     false,
@@ -8241,16 +8236,8 @@ impl SessionActor {
                 )
                 .await;
             }
-            Ok(ConversationOutcome::Failed(e)) => {
-                self.reply_turn_failure(
-                    Some(e.to_string()),
-                    &inbound,
-                    client_message_id.as_deref(),
-                )
-                .await;
-            }
-            Err(_) => {
-                self.reply_turn_failure(None, &inbound, client_message_id.as_deref())
+            failed => {
+                self.reply_turn_failure(failed, &inbound, client_message_id.as_deref())
                     .await;
             }
         }
