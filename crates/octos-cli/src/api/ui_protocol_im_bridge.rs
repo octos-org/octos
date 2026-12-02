@@ -21,8 +21,7 @@
 //!
 //! `octos serve` makes a bridge for each `serve.im` bot (T-0654), fed by
 //! Telegram polling or a Feishu callback. The tests here drive it with a
-//! fake channel. Attachments, IM approvals and an outbox that redelivers
-//! results are later work.
+//! fake channel. Telegram projects eligible approvals onto private-chat buttons.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashSet;
@@ -31,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use super::external_turns::{BoundChat, ExternalTurns, Started, TurnRecord};
 use super::*;
+use crate::contracts::approvals::ApprovalEntryState;
 
 /// Telegram accounts that speak for many people: the service account that
 /// forwards channel posts (777000), the anonymous group admin
@@ -96,6 +96,36 @@ pub(crate) struct ImChannelId<I = i64> {
 #[async_trait::async_trait]
 pub(crate) trait ImChannel<I: PlatformId = i64>: Send + Sync {
     fn id(&self) -> ImChannelId<I>;
+    /// Whether approvals may be shown as buttons. Channels without buttons
+    /// never get an approval projected: their users answer in the PWA.
+    fn buttons(&self) -> bool {
+        false
+    }
+    /// Send `text` with one row of `(label, callback data)` buttons,
+    /// returning the platform's id of the sent message for later edits.
+    async fn send_buttons(
+        &self,
+        _chat: I,
+        _text: &str,
+        _reply_to: Option<I>,
+        _buttons: &[(String, String)],
+    ) -> eyre::Result<Option<I>> {
+        eyre::bail!("this channel has no buttons")
+    }
+    /// Replace a message this channel sent (invalidate its buttons).
+    async fn edit(&self, _chat: I, _message_id: I, _text: &str) -> eyre::Result<()> {
+        eyre::bail!("this channel cannot edit")
+    }
+    /// ACK a button press. A failure is the caller's to surface truthfully;
+    /// the ACK is never retried blind.
+    async fn answer_callback(
+        &self,
+        _callback_id: &str,
+        _text: &str,
+        _alert: bool,
+    ) -> eyre::Result<()> {
+        eyre::bail!("this channel has no callbacks")
+    }
     /// Send a turn's result.
     async fn send(&self, chat: I, text: &str, reply_to: Option<I>) -> eyre::Result<()>;
     /// Answer a message while it is handled: a refusal or a command's reply.
@@ -132,6 +162,47 @@ pub(crate) struct ImMessage<I = i64> {
     pub(crate) sent_at: Option<DateTime<Utc>>,
     pub(crate) text: String,
     pub(crate) attachments: usize,
+}
+
+/// A button press on a bridge message. The platform gives no message id
+/// the press could be confused with; the callback data's nonce, not any
+/// id, names the approval.
+#[derive(Debug, Clone)]
+pub(crate) struct ImCallback<I = i64> {
+    pub(crate) chat: I,
+    pub(crate) sender: ImSender<I>,
+    /// The platform's id of the press, for the ACK.
+    pub(crate) callback_id: String,
+    pub(crate) data: String,
+}
+
+/// How long a projected approval answers button presses (T-0690).
+pub(crate) const APPROVAL_TTL: Duration = Duration::from_secs(600);
+
+/// The callback data of an approval button: `imp:<nonce>:a` (approve) or
+/// `imp:<nonce>:d` (deny). The nonce is random, one-time and bound to the
+/// approval id in the bridge's table; nothing in it is trusted alone.
+pub(crate) const CALLBACK_PREFIX: &str = "imp:";
+
+/// One approval the bridge offered as buttons, by its one-time nonce.
+#[derive(Debug, Clone)]
+struct PendingButton<I> {
+    pub(crate) approval_id: ApprovalId,
+    pub(crate) chat: I,
+    pub(crate) session_id: SessionKey,
+    pub(crate) turn_id: TurnId,
+    /// The button message's platform id, once the channel told it.
+    pub(crate) message_id: Option<I>,
+    /// When the bridge saw the approval; TTL counts from the server's event.
+    pub(crate) observed_at: DateTime<Utc>,
+}
+
+impl<I> PendingButton<I> {
+    fn expired(&self, now: DateTime<Utc>) -> bool {
+        now.signed_duration_since(self.observed_at)
+            .to_std()
+            .is_ok_and(|age| age >= APPROVAL_TTL)
+    }
 }
 
 /// A chat on the bridge's channel, its one sender, and the octos chat they
@@ -202,6 +273,8 @@ pub(crate) enum Delivery {
 pub(crate) struct ServeImBridge<I = i64> {
     turns: ExternalTurns,
     channel: Arc<dyn ImChannel<I>>,
+    /// UPCR-2026-R0181A057: where received/sent/unconfirmed counts go.
+    status: super::im_status::ImStatusRegistry,
     allowed: HashSet<I>,
     bindings: StdMutex<Vec<ImBinding<I>>>,
     /// How old a message may be, by its platform time, and still run.
@@ -212,6 +285,8 @@ pub(crate) struct ServeImBridge<I = i64> {
     /// The chats, neither bound nor direct, already told they are not
     /// linked: each is told once while the bridge runs (T-0665).
     told_unlinked: StdMutex<HashSet<I>>,
+    /// Projected approvals by their one-time callback nonce (T-0690).
+    buttons: StdMutex<HashMap<String, PendingButton<I>>>,
 }
 
 impl<I: PlatformId> ServeImBridge<I> {
@@ -223,6 +298,7 @@ impl<I: PlatformId> ServeImBridge<I> {
         allowed: Vec<I>,
         bindings: Vec<ImBinding<I>>,
         ttl: Duration,
+        status: super::im_status::ImStatusRegistry,
     ) -> Result<Arc<Self>, String> {
         if allowed.is_empty() {
             return Err("no allowed senders; list who may use the bridge".into());
@@ -262,18 +338,22 @@ impl<I: PlatformId> ServeImBridge<I> {
         Ok(Arc::new(Self {
             turns,
             channel,
+            status,
             allowed: allowed.into_iter().collect(),
             bindings: StdMutex::new(bindings),
             ttl,
             running: StdMutex::default(),
             told_unlinked: StdMutex::default(),
+            buttons: StdMutex::default(),
         }))
     }
 
     /// Unbind `chat`. Its next message is refused, and the result of a turn
     /// still running for it is not sent.
-    pub(crate) fn revoke(&self, chat: I) {
+    pub(crate) async fn revoke(&self, chat: I) {
         self.lock_bindings().retain(|binding| binding.chat != chat);
+        self.invalidate_matching(|entry| entry.chat == chat, "This chat is no longer linked.")
+            .await;
     }
 
     fn lock_bindings(&self) -> std::sync::MutexGuard<'_, Vec<ImBinding<I>>> {
@@ -289,6 +369,8 @@ impl<I: PlatformId> ServeImBridge<I> {
     }
 
     pub(crate) async fn handle(self: &Arc<Self>, message: ImMessage<I>) -> Handled {
+        // UPCR-2026-R0181A057: an inbound business message reached the bridge.
+        self.status.received(&self.channel.id());
         let refusal = 'checks: {
             let Some(binding) = self.binding(message.chat.clone()) else {
                 let told = |chat| {
@@ -443,9 +525,347 @@ impl<I: PlatformId> ServeImBridge<I> {
         );
         let bridge = self.clone();
         Handled::Started(tokio::spawn(async move {
-            let outcome = bridge.turns.ended(&binding.target, &turn_id, events).await;
+            let outcome = bridge.watch_turn(&binding, &turn_id, events).await;
+            // The turn is over: its unanswered approvals are moot (the store
+            // cancels them); their buttons must not stay tappable.
+            bridge
+                .invalidate_matching(
+                    |entry| entry.turn_id == turn_id,
+                    "This approval is no longer open.",
+                )
+                .await;
             bridge.deliver(binding, message_id, turn_id, outcome).await
         }))
+    }
+
+    /// Follow the turn's ledger events, projecting its approval requests as
+    /// buttons and invalidating them as they resolve, until the turn ends.
+    /// Same end semantics as `ExternalTurns::ended`, plus the approval watch.
+    async fn watch_turn(
+        &self,
+        binding: &ImBinding<I>,
+        turn_id: &TurnId,
+        mut events: tokio::sync::broadcast::Receiver<LedgeredUiProtocolEvent>,
+    ) -> Result<(TurnRecord, Option<String>), RpcError> {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match events.recv().await {
+                Ok(event) => match event.event {
+                    UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(e))
+                        if e.turn_id == *turn_id =>
+                    {
+                        if let Some(at) = event.recorded_at {
+                            self.project_approval(binding, e, at).await;
+                        }
+                    }
+                    UiProtocolLedgerEvent::Notification(UiNotification::ApprovalDecided(e)) => {
+                        let text = match e.decision {
+                            ApprovalDecision::Approve => "Approved.",
+                            _ => "Denied.",
+                        };
+                        self.invalidate_button(&e.approval_id, text).await;
+                    }
+                    UiProtocolLedgerEvent::Notification(UiNotification::ApprovalCancelled(e)) => {
+                        self.invalidate_button(&e.approval_id, "This approval was cancelled.")
+                            .await;
+                    }
+                    UiProtocolLedgerEvent::Notification(UiNotification::TurnCompleted(e))
+                        if e.turn_id == *turn_id => {}
+                    UiProtocolLedgerEvent::Notification(UiNotification::TurnError(e))
+                        if e.turn_id == *turn_id => {}
+                    _ => continue,
+                },
+                // Its end may be among the events missed.
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => {
+                    return Err(RpcError::internal_error(
+                        "the session's ledger closed before the turn ended",
+                    ));
+                }
+            }
+            let chat = &binding.target;
+            match self.turns.record(chat, turn_id).await? {
+                TurnRecord::NotStarted | TurnRecord::Running => continue,
+                ended => break Ok((ended, self.turns.reply(chat, turn_id)?)),
+            }
+        }
+    }
+
+    /// Offer a pending approval of the running turn as buttons, or, for a
+    /// high-risk one (permission tiers, network, writes outside the
+    /// workspace, credentials/connectors), only a pointer to the PWA. A send
+    /// failure drops the projection; the approval stays pending in the PWA.
+    async fn project_approval(
+        &self,
+        binding: &ImBinding<I>,
+        event: ApprovalRequestedEvent,
+        observed_at: DateTime<Utc>,
+    ) {
+        if !self.channel.buttons()
+            || self.binding(binding.chat.clone()).is_none()
+            || !matches!(
+                self.turns
+                    .approval_state(&binding.target, &event.turn_id, &event.approval_id),
+                Some(ApprovalEntryState::Pending)
+            )
+        {
+            return;
+        }
+        // Buttons only for a manifest-attested low/medium risk. "unspecified"
+        // (the manifest said nothing), "high" and "max" — permission tiers,
+        // network, writes outside the workspace, credentials/connectors —
+        // never get an IM answer path: the PWA only.
+        if !matches!(event.risk.as_deref(), Some("low" | "medium")) {
+            self.answer_or_send(
+                binding.chat.clone(),
+                "This is a high-risk approval; answer it in octos.",
+                None,
+            )
+            .await;
+            return;
+        }
+        let text = format!("Approval requested: {}\n{}", event.title, event.body);
+        let nonce = format!(
+            "{:x}",
+            sha2::Sha256::digest(
+                format!("{}:{}", event.approval_id.0, uuid::Uuid::new_v4()).as_bytes()
+            )
+        );
+        let nonce = nonce[..16].to_owned();
+        let entry = PendingButton {
+            approval_id: event.approval_id.clone(),
+            chat: binding.chat.clone(),
+            session_id: binding.target.session_id().clone(),
+            turn_id: event.turn_id.clone(),
+            message_id: None,
+            observed_at,
+        };
+        if entry.expired(Utc::now()) {
+            self.answer_or_send(binding.chat.clone(), "This approval expired.", None)
+                .await;
+            return;
+        }
+        self.lock_buttons().insert(nonce.clone(), entry);
+        let buttons = [
+            ("Approve".to_owned(), format!("{CALLBACK_PREFIX}{nonce}:a")),
+            ("Deny".to_owned(), format!("{CALLBACK_PREFIX}{nonce}:d")),
+        ];
+        match self
+            .channel
+            .send_buttons(binding.chat.clone(), &text, None, &buttons)
+            .await
+        {
+            Ok(Some(message_id)) => {
+                if let Some(entry) = self.lock_buttons().get_mut(&nonce) {
+                    entry.message_id = Some(message_id);
+                    return;
+                }
+                // A revoke, decision or expiry overtook the platform's receipt.
+                self.edit_button(
+                    binding.chat.clone(),
+                    message_id,
+                    "This button is no longer active.",
+                )
+                .await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.lock_buttons().remove(&nonce);
+                tracing::warn!(chat = %binding.chat, %error, "IM approval projection not sent");
+            }
+        }
+    }
+
+    async fn edit_button(&self, chat: I, message_id: I, text: &str) {
+        if let Err(error) = self.channel.edit(chat.clone(), message_id, text).await {
+            tracing::warn!(%chat, %error, "IM approval message not invalidated");
+        }
+    }
+
+    async fn invalidate_button(&self, id: &ApprovalId, text: &str) {
+        self.invalidate_matching(|entry| entry.approval_id == *id, text)
+            .await;
+    }
+
+    async fn invalidate_matching(&self, matches: impl Fn(&PendingButton<I>) -> bool, text: &str) {
+        let mut edits = Vec::new();
+        self.lock_buttons().retain(|_, entry| {
+            if !matches(entry) {
+                return true;
+            }
+            if let Some(id) = entry.message_id.take() {
+                edits.push((entry.chat.clone(), id));
+            }
+            false
+        });
+        for (chat, id) in edits {
+            self.edit_button(chat, id, text).await;
+        }
+    }
+
+    pub(crate) async fn expire_stale_buttons(&self, now: DateTime<Utc>) {
+        self.invalidate_matching(|entry| entry.expired(now), "This approval expired.")
+            .await;
+    }
+
+    /// Answer a button press (T-0690). Every check is re-read: the binding,
+    /// the sender, the nonce's entry, the running turn, the TTL, and the
+    /// server's own approval state through `respond_approval`'s typed errors.
+    /// Anything off is answered loudly and changes nothing.
+    pub(crate) async fn handle_callback(&self, callback: ImCallback<I>) {
+        let refused = 'checks: {
+            let Some(binding) = self.binding(callback.chat.clone()) else {
+                break 'checks "This chat is not linked to octos.";
+            };
+            match callback.sender {
+                ImSender::Person(id) if id == binding.sender && self.allowed.contains(&id) => {}
+                _ => break 'checks "You are not allowed to answer this approval.",
+            }
+            let Some(rest) = callback.data.strip_prefix(CALLBACK_PREFIX) else {
+                break 'checks "This approval is no longer valid.";
+            };
+            let Some((nonce, decision)) = rest.rsplit_once(':') else {
+                break 'checks "This approval is no longer valid.";
+            };
+            let Some(entry) = self.lock_buttons().get(nonce).cloned() else {
+                break 'checks "This approval is no longer valid.";
+            };
+            // A press from another chat or against another session only
+            // rejects the press: the original entry may still be pending
+            // server-side, so its button stays untouched (alan0x r2).
+            if entry.chat != callback.chat || entry.session_id != *binding.target.session_id() {
+                break 'checks "This approval is no longer open.";
+            }
+            // An approval whose turn already ended elsewhere is closed for
+            // real: invalidate it on its own binding.
+            if self
+                .running_turn(&entry.session_id)
+                .is_none_or(|(running, _)| running != entry.turn_id)
+            {
+                self.invalidate_button(&entry.approval_id, "This approval is no longer open.")
+                    .await;
+                break 'checks "This approval is no longer open.";
+            }
+            match self.turns.record(&binding.target, &entry.turn_id).await {
+                Ok(TurnRecord::Running) => {}
+                Err(_) => {
+                    break 'checks "The turn status could not be confirmed. Check it in octos.";
+                }
+                Ok(_) => {
+                    self.invalidate_button(&entry.approval_id, "This approval is no longer open.")
+                        .await;
+                    break 'checks "This approval is no longer open.";
+                }
+            }
+            if !matches!(
+                self.turns
+                    .approval_state(&binding.target, &entry.turn_id, &entry.approval_id),
+                Some(ApprovalEntryState::Pending)
+            ) {
+                self.invalidate_button(&entry.approval_id, "This approval is no longer open.")
+                    .await;
+                break 'checks "This approval is no longer open.";
+            }
+            match binding.target.is_current() {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.invalidate_button(&entry.approval_id, "This chat is no longer available.")
+                        .await;
+                    break 'checks "This chat is no longer available.";
+                }
+                Err(_) => {
+                    break 'checks "The chat status could not be confirmed. Check it in octos.";
+                }
+            }
+            if entry.expired(Utc::now()) {
+                self.invalidate_button(&entry.approval_id, "This approval expired.")
+                    .await;
+                break 'checks "This approval expired; answer it in octos if it is still open.";
+            }
+            if self.binding(callback.chat.clone()).is_none() {
+                break 'checks "This chat is not linked to octos.";
+            }
+            let decision = match decision {
+                "a" => ApprovalDecision::Approve,
+                "d" => ApprovalDecision::Deny,
+                _ => break 'checks "This approval is no longer valid.",
+            };
+            let params = octos_core::ui_protocol::ApprovalRespondParams {
+                session_id: entry.session_id.clone(),
+                approval_id: entry.approval_id.clone(),
+                decision: decision.clone(),
+                approval_scope: None,
+                client_note: None,
+            };
+            match self.turns.respond_approval(&binding.target, params).await {
+                Ok(_) => {
+                    let text = if decision == ApprovalDecision::Approve {
+                        "Approved."
+                    } else {
+                        "Denied."
+                    };
+                    // The server decided it: the button message shows the
+                    // truth immediately, then the press is ACKed. An ACK the
+                    // channel never answered leaves the spinner — say so;
+                    // the message already shows the final state.
+                    self.invalidate_button(&entry.approval_id, text).await;
+                    if let Err(error) = self
+                        .channel
+                        .answer_callback(&callback.callback_id, text, false)
+                        .await
+                    {
+                        tracing::warn!(chat = %callback.chat, %error, "IM approval ACK failed");
+                        let confirmed = matches!(self.turns.approval_state(&binding.target, &entry.turn_id, &entry.approval_id), Some(ApprovalEntryState::Responded { decision: stored }) if stored == decision);
+                        let notice = if confirmed {
+                            "The server recorded your choice. The callback notice may not have gone through."
+                        } else {
+                            "The approval status could not be confirmed. Check it in octos."
+                        };
+                        if self.binding(callback.chat.clone()).is_some() {
+                            self.answer_or_send(callback.chat, notice, None).await;
+                        }
+                    }
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        chat = %callback.chat,
+                        error = %error.message,
+                        "IM approval answer refused by the server"
+                    );
+                    use octos_core::ui_protocol::rpc_error_codes;
+                    if !matches!(
+                        error.code,
+                        rpc_error_codes::UNKNOWN_APPROVAL_ID
+                            | rpc_error_codes::APPROVAL_CANCELLED
+                            | rpc_error_codes::APPROVAL_NOT_PENDING
+                    ) {
+                        break 'checks "The approval status could not be confirmed. Check it in octos.";
+                    }
+                    self.invalidate_button(&entry.approval_id, "This approval is no longer open.")
+                        .await;
+                    break 'checks "This approval is no longer open.";
+                }
+            }
+        };
+        // Loud, and nothing was decided.
+        if let Err(error) = self
+            .channel
+            .answer_callback(&callback.callback_id, refused, true)
+            .await
+        {
+            tracing::warn!(chat = %callback.chat, %error, "IM refusal callback ACK failed");
+        }
+    }
+
+    async fn answer_or_send(&self, chat: I, text: &str, reply_to: Option<I>) {
+        if let Err(error) = self.channel.send(chat.clone(), text, reply_to).await {
+            tracing::warn!(%chat, %error, "IM message not sent");
+        }
+    }
+
+    fn lock_buttons(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingButton<I>>> {
+        self.buttons.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     async fn deliver(
@@ -480,7 +900,10 @@ impl<I: PlatformId> ServeImBridge<I> {
                 .send(binding.chat.clone(), &content, Some(message_id))
                 .await
             {
-                Ok(()) => Delivery::Sent,
+                Ok(()) => {
+                    self.status.sent(&self.channel.id());
+                    Delivery::Sent
+                }
                 Err(error) => {
                     tracing::warn!(
                         chat = %binding.chat,
@@ -488,6 +911,7 @@ impl<I: PlatformId> ServeImBridge<I> {
                         %error,
                         "IM result send failed; it may still have arrived, so it is not resent"
                     );
+                    self.status.unconfirmed(&self.channel.id());
                     Delivery::NotConfirmed
                 }
             }

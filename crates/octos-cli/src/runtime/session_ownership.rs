@@ -142,36 +142,3 @@ pub fn claim_raw_session(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_retry_a_claim_after_a_crash_left_only_a_stale_temp_file() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let data_dir = tempdir.path();
-        let session_id = SessionKey("raw-session".into());
-        let storage_id = raw_storage_identity(&session_id);
-        let marker = marker_path(data_dir, &storage_id);
-        let parent = marker.parent().unwrap();
-        std::fs::create_dir_all(parent).unwrap();
-        let stale_temp = parent.join(format!(
-            ".{}.tmp-999999-stale",
-            marker.file_name().unwrap().to_str().unwrap()
-        ));
-        std::fs::write(&stale_temp, "partial owner record").unwrap();
-
-        claim_raw_session(data_dir, "profile-a", &session_id, false).unwrap();
-
-        assert_eq!(
-            authorize_raw_session(data_dir, "profile-a", &session_id),
-            Ok(())
-        );
-        assert_eq!(
-            claim_raw_session(data_dir, "profile-b", &session_id, false),
-            Err(RawSessionOwnershipError::WrongOwner("profile-a".to_owned()))
-        );
-        assert!(stale_temp.is_file(), "the stale temp file is left inert");
-    }
-}

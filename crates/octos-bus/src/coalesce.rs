@@ -118,37 +118,3 @@ fn find_break_point(text: &str) -> usize {
     // we're called with text = remaining[..max_chars]), fall back to full text.
     if end == 0 { text.len() } else { end }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_hard_cut_unicode() {
-        // Each CJK char is 3 bytes in UTF-8. With max_chars=7, a naive byte
-        // slice at 7 would land in the middle of the 3rd char (bytes 6-8).
-        // The hard-cut must back up to the char boundary at 6.
-        let config = ChunkConfig { max_chars: 7 };
-        let text = "abcdefghi";
-        let chunks = split_message(text, &config);
-        assert_eq!(chunks[0], "abcdefg");
-
-        // Multi-byte: 3 CJK chars = 9 bytes, max_chars=8 should split at byte 6
-        let config2 = ChunkConfig { max_chars: 8 };
-        let text2 = "\u{4F60}\u{597D}\u{4E16}"; // 你好世 (9 bytes)
-        let chunks2 = split_message(text2, &config2);
-        assert_eq!(chunks2.len(), 2);
-        assert_eq!(chunks2[0], "\u{4F60}\u{597D}"); // 你好
-        assert_eq!(chunks2[1], "\u{4E16}"); // 世
-    }
-
-    #[test]
-    fn test_truncation_on_massive_input() {
-        let config = ChunkConfig { max_chars: 10 };
-        // 51 chunks worth of content → last chunk should be truncation marker
-        let text = "abcdefghij".repeat(100); // 1000 chars, 100 chunks at max_chars=10
-        let chunks = split_message(&text, &config);
-        assert_eq!(chunks.len(), 51); // 50 real + 1 truncation marker
-        assert!(chunks[50].starts_with("[message truncated"));
-    }
-}

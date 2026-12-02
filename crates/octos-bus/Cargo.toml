@@ -25,6 +25,7 @@ wechat = ["tokio-tungstenite"]
 email = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mailparse"]
 
 [dependencies]
+dunce = "1"
 octos-core = { workspace = true }
 tokio = { workspace = true }
 lru = { workspace = true }
@@ -70,12 +71,3 @@ mailparse = { workspace = true, optional = true }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-octos-core = { workspace = true, features = ["test-tracing"] }
-axum = { workspace = true }
-tokio-test = { workspace = true }
-tempfile = { workspace = true }
-tower = { workspace = true }
-proptest = { workspace = true }
-tracing-subscriber = { workspace = true }

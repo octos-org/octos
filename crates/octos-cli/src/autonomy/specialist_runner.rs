@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use octos_agent::tools::mcp_agent::{
     DispatchContextContract, DispatchOutcome, DispatchRequest, DispatchResponse, McpAgentBackend,
+    SessionDispatchPermissions, session_backend,
 };
 use octos_core::ui_protocol::{OutputCursor, methods};
 use octos_core::{SessionKey, TaskId};
@@ -55,10 +56,18 @@ pub(crate) struct SpecialistArtifactSpec {
     pub(crate) path: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
+pub(crate) enum CliSpecialistAuthority {
+    Session(Arc<SessionDispatchPermissions>),
+    #[cfg(any(test, feature = "transport-test-fixtures"))]
+    ProtocolFixture,
+}
+
+#[derive(Clone)]
 pub(crate) struct SupervisedCliSpecialist {
     pub(crate) spec: SupervisedSpecialistSpec,
     pub(crate) command: CliAgentCommandConfig,
+    authority: CliSpecialistAuthority,
     pub(crate) heartbeat_interval: Duration,
     pub(crate) dispatch_policy: Option<Arc<octos_agent::DispatchPolicy>>,
 }
@@ -67,6 +76,7 @@ pub(crate) struct SupervisedCliSpecialist {
 pub(crate) struct SupervisedMcpSpecialist {
     pub(crate) spec: SupervisedSpecialistSpec,
     pub(crate) backend: Arc<dyn McpAgentBackend>,
+    permissions: Arc<SessionDispatchPermissions>,
     pub(crate) tool_name: String,
     pub(crate) task: Value,
     pub(crate) timeout: Duration,
@@ -84,10 +94,15 @@ pub(crate) struct SupervisedSpecialistRunSummary {
 }
 
 impl SupervisedCliSpecialist {
-    pub(crate) fn new(spec: SupervisedSpecialistSpec, command: CliAgentCommandConfig) -> Self {
+    pub(crate) fn new(
+        spec: SupervisedSpecialistSpec,
+        command: CliAgentCommandConfig,
+        authority: CliSpecialistAuthority,
+    ) -> Self {
         Self {
             spec,
             command,
+            authority,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             dispatch_policy: None,
         }
@@ -108,12 +123,14 @@ impl SupervisedMcpSpecialist {
     pub(crate) fn new(
         spec: SupervisedSpecialistSpec,
         backend: Arc<dyn McpAgentBackend>,
+        permissions: Arc<SessionDispatchPermissions>,
         tool_name: impl Into<String>,
         task: Value,
     ) -> Self {
         Self {
             spec,
             backend,
+            permissions,
             tool_name: tool_name.into(),
             task,
             timeout: DEFAULT_MCP_TIMEOUT,
@@ -144,6 +161,17 @@ pub(crate) async fn run_supervised_cli_specialist(
     mut request: SupervisedCliSpecialist,
 ) -> Result<SupervisedSpecialistRunSummary, String> {
     validate_spec(&request.spec)?;
+    match &request.authority {
+        CliSpecialistAuthority::Session(grant) if !grant.permits_unconfined_execution() => {
+            return reject_specialist(
+                orchestrator,
+                sink,
+                &request.spec,
+                "CLI specialist cannot enforce the session permissions".into(),
+            );
+        }
+        _ => {}
+    }
     for artifact in &request.spec.artifacts {
         if !request
             .command
@@ -254,6 +282,12 @@ pub(crate) async fn run_supervised_mcp_specialist(
         return Err("MCP specialist timeout must be greater than zero".to_owned());
     }
 
+    let backend = match session_backend(&request.backend, &request.permissions) {
+        Ok(backend) => backend,
+        Err(error) => {
+            return reject_specialist(orchestrator, sink, &request.spec, error.to_string());
+        }
+    };
     let workspace_scope = request
         .spec
         .cwd
@@ -307,7 +341,7 @@ pub(crate) async fn run_supervised_mcp_specialist(
         }
     }
 
-    let dispatch = request.backend.dispatch(
+    let dispatch = backend.dispatch(
         DispatchRequest::new(request.tool_name.clone(), request.task.clone())
             .with_context_contract(context_contract.clone()),
     );
@@ -468,6 +502,20 @@ fn dispatch_policy_denial_message(denial: &octos_agent::GateDenial) -> String {
         "dispatch rejected by policy ({}): {}",
         denial.last_dispatch_outcome, denial.reason
     )
+}
+
+fn reject_specialist<T>(
+    orchestrator: &InProcessAgentOrchestrator,
+    sink: &dyn AppUiSupervisorEventSink,
+    spec: &SupervisedSpecialistSpec,
+    reason: String,
+) -> Result<T, String> {
+    let scope = spec.cwd.as_deref().and_then(WorkspaceScope::from_path);
+    let agent = orchestrator
+        .upsert_agent_scoped(upsert_for_spec(spec, "failed", Some(reason.clone())), scope)
+        .map_err(|error| error.message)?;
+    emit_agent_updated(sink, &spec.session_id, agent);
+    Err(reason)
 }
 
 fn finish_failed_spawn<T>(

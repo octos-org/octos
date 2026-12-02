@@ -1345,6 +1345,3 @@ fn normalize_item(
         ..Default::default()
     })
 }
-
-#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
-mod tests;

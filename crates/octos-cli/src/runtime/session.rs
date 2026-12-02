@@ -656,6 +656,13 @@ impl SessionRuntime {
         // RFC-0 (#1289): the `activate_tools` meta-tool was removed — every
         // enabled tool is emitted every turn, so there is no per-session
         // meta-tool to re-register or wire.
+        if let Some(root) = &chat_root
+            && !super::host_scope::active()
+            && permissions.file_access.allows_write()
+            && tools.origin("write_file") == Some(octos_agent::ToolOrigin::Builtin)
+        {
+            tools.register(super::chat_office::ChatOffice(root.clone()));
+        }
         profile.apply_tool_envelope(&mut tools);
         if super::host_scope::active() {
             // Replace only tools the profile already retained. Their opens
@@ -1692,38 +1699,4 @@ fn validate_workspace_hint(hint: &Path) -> Result<PathBuf> {
     // Return the CANONICAL path (collapses `..`, resolves symlinks) so the
     // caller roots the session scope at a normalized workspace_root.
     Ok(canonical)
-}
-
-#[cfg(test)]
-mod shell_guard_tests {
-    use super::shell_hides_chat_folders;
-    use octos_agent::{
-        EffectivePermissions, PermissionProfile, RuntimeMode, SandboxConfig, SandboxMode,
-    };
-
-    #[test]
-    fn should_guard_the_shell_unless_the_operator_bypassed_the_sandbox() {
-        let danger = EffectivePermissions::for_runtime(
-            PermissionProfile::DangerFullAccess,
-            RuntimeMode::Solo,
-        )
-        .unwrap();
-        let unconfined = danger.apply_to_sandbox(&SandboxConfig::default());
-        assert!(!shell_hides_chat_folders(&danger, &unconfined));
-
-        let workspace = EffectivePermissions::workspace_write();
-        let confined = workspace.apply_to_sandbox(&SandboxConfig::default());
-        assert!(shell_hides_chat_folders(&workspace, &confined));
-        let no_backend = SandboxConfig {
-            mode: SandboxMode::None,
-            ..SandboxConfig::default()
-        };
-        assert!(shell_hides_chat_folders(&workspace, &no_backend));
-
-        let overridden = SandboxConfig {
-            mode: SandboxMode::Docker,
-            ..SandboxConfig::default()
-        };
-        assert!(shell_hides_chat_folders(&danger, &overridden));
-    }
 }

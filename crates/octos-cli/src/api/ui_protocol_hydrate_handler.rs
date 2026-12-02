@@ -47,14 +47,44 @@ async fn handle_session_hydrate(
     // Atomic snapshot of (events ≥ after, head cursor) — closes the
     // codex-flagged gap where reading events and head separately could
     // miss any event committed in between.
-    let (mut replayed, head_cursor) =
-        match ledger.snapshot_with_cursor(&params.session_id, params.after.as_ref()) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                let _ = send_rpc_error(ws, Some(id), error);
-                return;
-            }
-        };
+    let snapshot = if let Some(cursor) = &params.message_cursor {
+        if params.after.is_some() || !params.include.is_empty() {
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::invalid_params("message_cursor requires an unfiltered read"),
+            );
+            return;
+        }
+        if cursor.snapshot.stream != ledger.storage_session_id(&params.session_id).0 {
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                RpcError::cursor_invalid("Message cursor belongs to another session or workspace"),
+            );
+            return;
+        }
+        // Body-only pages retain the original resume point and need no event replay.
+        ledger
+            .replay_after_with_head(&params.session_id, None)
+            .and_then(|(events, head)| {
+                if cursor.snapshot.seq > head {
+                    return Err(RpcError::cursor_invalid(
+                        "Message cursor is ahead of the session",
+                    ));
+                }
+                Ok((events, cursor.snapshot.clone()))
+            })
+    } else {
+        ledger.snapshot_with_cursor(&params.session_id, params.after.as_ref())
+    };
+    let (mut replayed, head_cursor) = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let _ = send_rpc_error(ws, Some(id), error);
+            return;
+        }
+    };
     replayed.retain(|event| {
         replayed_event_visible_to_connection(event, ws.connection_id, approvals, questions)
     });
@@ -101,6 +131,13 @@ async fn handle_session_hydrate(
                 Some(id),
                 RpcError::unknown_session(params.session_id.0.clone()),
             );
+            return;
+        }
+        if let Some(cursor) = params.message_cursor.as_ref().filter(|c| c.offset != 0) {
+            let session = sessions_guard.get_or_create(&params.session_id).await;
+            let chunk = hydrate_message_chunk(&session.messages, cursor);
+            drop(sessions_guard);
+            deliver_message_chunk(ws, id, &params.session_id, cursor, chunk);
             return;
         }
     }
@@ -267,7 +304,9 @@ async fn handle_session_hydrate(
         work_mode = features
             .session_work_mode_v1
             .then(|| WorkMode::from_stored(session.work_mode.as_deref()));
-        let (context, context_state) = if features.context_lifecycle_available() {
+        let (context, context_state) = if params.message_cursor.is_none()
+            && features.context_lifecycle_available()
+        {
             let (context, context_state) =
                 appui_context_inspection_snapshot(&data_dir, &params.session_id, &session.messages);
             context_snapshot_for_features(Some(context), Some(context_state), features)
@@ -307,8 +346,15 @@ async fn handle_session_hydrate(
                     *rows_by_id.entry(id).or_default() += 1;
                 }
             }
+            let requested_row = params
+                .message_cursor
+                .as_ref()
+                .and_then(|cursor| session.messages.get(cursor.seq));
             completions_by_id
                 .iter()
+                .filter(|(id, _)| {
+                    requested_row.is_none_or(|row| row.tool_call_id.as_ref() == Some(*id))
+                })
                 .filter_map(|(id, outcomes)| {
                     let outcomes: Vec<bool> = outcomes
                         .iter()
@@ -346,90 +392,121 @@ async fn handle_session_hydrate(
                 })
                 .collect()
         };
-        let messages = if include_set.messages {
-            Some(
-                session
-                    .messages
-                    .iter()
-                    // Named over the whole transcript: `after` may skip the
-                    // row that made a result's call (UPCR-2026-039).
-                    .zip(hydrated_tool_names(&session.messages))
-                    .enumerate()
-                    .filter(|(seq, _)| match params.after.as_ref() {
-                        Some(after) => *seq as u64 > after.seq,
-                        None => true,
+        let project = |seq: usize, msg: &Message, tool_name: Option<&str>, content: String| {
+            let canonical_identity = canonical_identities.get(&seq);
+            let seq = seq as u64;
+            // V2 clients get a transcript identity that matches
+            // assistant_persisted/background_child_completed.
+            let message_id = if expose_message_id {
+                canonical_identity.map(|(id, _)| id.clone()).or_else(|| {
+                    let candidate = format!(
+                        "{}:{seq}:{}",
+                        params.session_id.0,
+                        msg.timestamp.timestamp_nanos_opt().unwrap_or(0),
+                    );
+                    // A rejected claim must not re-enter as the
+                    // fallback ID: the client correlates by ID even
+                    // when source is absent. Leave it unbound.
+                    (!claimed_message_ids.contains(candidate.as_str())).then_some(candidate)
+                })
+            } else {
+                None
+            };
+            let source = canonical_identity
+                .filter(|(_, background)| *background)
+                .map(|_| "background".to_owned());
+            HydratedMessage {
+                seq,
+                role: msg.role.as_str().to_owned(),
+                content,
+                turn_id: None, // Message struct does not carry typed turn_id today
+                thread_id: msg.thread_id.clone(),
+                client_message_id: msg.client_message_id.clone(),
+                persisted_at: msg.timestamp,
+                message_id,
+                source,
+                // The store persists reasoning; without this the
+                // "· reasoning" block vanishes on every client
+                // restart. Same v2 gate as message_id/source.
+                reasoning_content: if expose_message_id {
+                    msg.reasoning_content.clone()
+                } else {
+                    None
+                },
+                // P1.3 fix: surface canonical-ledger media so a
+                // client reconnecting after a disconnect can
+                // re-render the same `.md` / `.mp3` / `.pptx`
+                // attachment carried by the v2 projection.
+                media: msg.media.clone(),
+                // UPCR-2026-039: ungated like media. A client
+                // without v2 tool envelopes (a stdio host) names
+                // reloaded tool rows from these.
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_name: tool_name.map(str::to_owned),
+                tool_calls: hydrated_tool_calls(msg),
+                // UPCR-2026-086: the row's outcome from the
+                // retained completion, only for tool rows with a
+                // recorded result; absent means unknown.
+                is_error: (msg.role.as_str() == "tool")
+                    .then(|| {
+                        msg.tool_call_id
+                            .as_deref()
+                            .and_then(|id| tool_outcomes.get(id))
+                            .map(|success| !success)
                     })
-                    .map(|(seq, (msg, tool_name))| {
-                        let canonical_identity = canonical_identities.get(&seq);
-                        let seq = seq as u64;
-                        // V2 clients get a transcript identity that matches
-                        // assistant_persisted/background_child_completed.
-                        let message_id = if expose_message_id {
-                            canonical_identity.map(|(id, _)| id.clone()).or_else(|| {
-                                let candidate = format!(
-                                    "{}:{seq}:{}",
-                                    params.session_id.0,
-                                    msg.timestamp.timestamp_nanos_opt().unwrap_or(0),
-                                );
-                                // A rejected claim must not re-enter as the
-                                // fallback ID: the client correlates by ID even
-                                // when source is absent. Leave it unbound.
-                                (!claimed_message_ids.contains(candidate.as_str()))
-                                    .then_some(candidate)
-                            })
-                        } else {
-                            None
-                        };
-                        let source = canonical_identity
-                            .filter(|(_, background)| *background)
-                            .map(|_| "background".to_owned());
-                        HydratedMessage {
-                            seq,
-                            role: msg.role.as_str().to_owned(),
-                            content: msg.content.clone(),
-                            turn_id: None, // Message struct does not carry typed turn_id today
-                            thread_id: msg.thread_id.clone(),
-                            client_message_id: msg.client_message_id.clone(),
-                            persisted_at: msg.timestamp,
-                            message_id,
-                            source,
-                            // The store persists reasoning; without this the
-                            // "· reasoning" block vanishes on every client
-                            // restart. Same v2 gate as message_id/source.
-                            reasoning_content: if expose_message_id {
-                                msg.reasoning_content.clone()
-                            } else {
-                                None
-                            },
-                            // P1.3 fix: surface canonical-ledger media so a
-                            // client reconnecting after a disconnect can
-                            // re-render the same `.md` / `.mp3` / `.pptx`
-                            // attachment carried by the v2 projection.
-                            media: msg.media.clone(),
-                            // UPCR-2026-039: ungated like media. A client
-                            // without v2 tool envelopes (a stdio host) names
-                            // reloaded tool rows from these.
-                            tool_call_id: msg.tool_call_id.clone(),
-                            tool_name,
-                            tool_calls: hydrated_tool_calls(msg),
-                            // UPCR-2026-086: the row's outcome from the
-                            // retained completion, only for tool rows with a
-                            // recorded result; absent means unknown.
-                            is_error: (msg.role.as_str() == "tool")
-                                .then(|| {
-                                    msg.tool_call_id
-                                        .as_deref()
-                                        .and_then(|id| tool_outcomes.get(id))
-                                        .map(|success| !success)
-                                })
-                                .flatten(),
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            None
+                    .flatten(),
+            }
         };
+        if let Some(cursor) = &params.message_cursor {
+            let seq = cursor.seq;
+            let chunk = hydrate_message_chunk(&session.messages, cursor).and_then(|mut chunk| {
+                let msg = &session.messages[seq];
+                let name = hydrated_tool_names(&session.messages).nth(seq).flatten();
+                // Bound owned row allocations before copying potentially large reasoning,
+                // attachment lists or descriptors. The encoder checks escaped bytes.
+                let strings = msg
+                    .media
+                    .iter()
+                    .map(String::as_str)
+                    .chain(
+                        msg.tool_calls
+                            .iter()
+                            .flatten()
+                            .flat_map(|c| [c.id.as_str(), c.name.as_str()]),
+                    )
+                    .chain(msg.client_message_id.as_deref())
+                    .chain(name)
+                    .chain(
+                        msg.reasoning_content
+                            .as_deref()
+                            .filter(|_| expose_message_id),
+                    );
+                if strings.map(|s| s.len() + 2).sum::<usize>() > MAX_TEXT_FRAME_BYTES {
+                    return Err(hydrate_budget_error());
+                }
+                let body = std::mem::take(&mut chunk.row.content);
+                chunk.row = project(seq, msg, name, body);
+                Ok(chunk)
+            });
+            drop(sessions_guard);
+            deliver_message_chunk(ws, id, &params.session_id, cursor, chunk);
+            return;
+        }
+        let messages = include_set.messages.then(|| {
+            session
+                .messages
+                .iter()
+                .zip(hydrated_tool_names(&session.messages))
+                .enumerate()
+                .filter(|(seq, _)| {
+                    params
+                        .after
+                        .as_ref()
+                        .is_none_or(|after| *seq as u64 > after.seq)
+                })
+                .map(|(seq, (msg, name))| project(seq, msg, name, msg.content.clone()))
+                .collect::<Vec<_>>()
+        });
         // T-0752: the surviving-thread authority — built above (T-0732 r5
         // hoisted it ahead of the outcomes oracle).
         (messages, threads_projection, context, context_state)
@@ -596,6 +673,7 @@ async fn handle_session_hydrate(
         });
 
     let result = SessionHydrateResult {
+        message_chunk: None,
         file_mutations,
         session_id: params.session_id,
         cursor: head_cursor,
@@ -612,5 +690,5 @@ async fn handle_session_hydrate(
         projection_thread_sequences,
         work_mode,
     };
-    send_hydrate_result(ws, id, result);
+    send_hydrate_result(ws, id, result).await;
 }

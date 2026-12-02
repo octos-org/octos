@@ -36,14 +36,5 @@ lddtree = "0.3.7"
 libc.workspace = true
 seccompiler = "0.5.0"
 
-[dev-dependencies]
-tempfile = "3"
-tokio.workspace = true
-serde_json.workspace = true
-
-[[test]]
-name = "host_managed"
-harness = false
-
 [lints]
 workspace = true

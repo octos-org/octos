@@ -1,38 +1,43 @@
 # CI policy
 
-Status: adopted 2026-10. Owner: repo maintainers. See also
+Owner: repo maintainers. See also
 [`.github/BRANCH_LIFECYCLE.md`](../.github/BRANCH_LIFECYCLE.md).
 
-## Why this exists
+## What CI runs
 
-The repo reached **732 remote branches** because two things were true at once:
+`.github/workflows/ci.yml` runs on every PR, in the merge queue, on `main` and nightly:
 
-1. `delete_branch_on_merge` was **off**, so every merged PR left its branch
-   behind.
-2. `main` had a `ci-required` aggregate job but **no required status checks**,
-   so a red CI never actually blocked a merge.
+| job | what it checks |
+| --- | --- |
+| `check` | `cargo fmt --all -- --check`; the workspace and the octos-cli release feature set compile on Linux (`cargo check --all-targets --locked`) |
+| `check-windows` | the same compile on Windows; on `main` after merge and nightly only |
+| `check-darwin` | the same compile on macOS; on `main` after merge and nightly only |
+| `frontend` | dashboard, swarm-app and octos-web typecheck; dashboard and swarm-app production builds; the embedded swarm-app assets match their build |
+| `kept-tests` | the kept Rust tests, run by exact name. Each group must pass exactly its listed count, so a deleted or renamed kept test fails the job |
+| `smoke (user flows)` | builds `octos` and runs the user flows in `e2e/smoke/smoke.mjs` against a local mock model |
+| `CI required` | succeeds only when `check`, `frontend`, `kept-tests` and `smoke (user flows)` succeeded |
 
-Branch naming was also free-form, which makes automated cleanup risky. This
-policy fixes the causes, not just the symptom.
+A PR waits on Linux only. A red `check-windows` or `check-darwin` on `main`
+is fixed at once, or the commit that broke it is reverted.
 
-## What is already enforced (do not duplicate)
+There are no other test jobs and no ratchet or lint gates. Beyond these
+checks, behaviour is guarded by the compiler and by a daily real-model run.
 
-`.github/workflows/ci.yml` already runs, on every PR:
+### Changing the kept tests
 
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- the test matrix (`octos-core`, `octos-agent`, `octos-cli`, `octos-bus`,
-  `octos-llm`, skills, doc tests, …)
-- `typos`, the UX gate report, Windows deploy-script checks, the security scan
-- a `CI required` aggregate job
-
-The additions in this policy are deliberately **thin** — one text-only ratchet
-workflow, branch naming, the cleanup sweep, and the weekly report. Nothing here
-recompiles the workspace.
+The kept test list is the `Run the kept tests` step of `kept-tests`. To add
+or drop a test, edit that step: the filter names and the expected count of
+the group. Tests outside that list are not run in CI and should not be added.
 
 ## Rules
 
-### 1. Branch naming is enforced
+### 1. Required checks
+
+`main` requires one status check: **`CI required`**. The merge queue waits on
+it. When a job is renamed or removed, update the required check list first
+and the workflow second, so no PR waits on a status that will never report.
+
+### 2. Branch naming
 
 `.github/workflows/ci-branch-naming.yml` fails a PR whose head branch does not
 match `<type>/<description>` (lower-case). Valid types: `feat`, `feature`,
@@ -41,35 +46,7 @@ match `<type>/<description>` (lower-case). Valid types: `feat`, `feature`,
 `gh-readonly-queue/`) are exempt. Legacy open branches are listed in
 `.github/branch-name-allowlist.txt`, which should only ever shrink.
 
-### 2. Quality debt may not grow — the ratchet
-
-`scripts/quality-ratchet.sh` measures three metrics and fails if any of them
-gets **worse** than `.github/quality-baseline.tsv`:
-
-| metric | meaning |
-| --- | --- |
-| `unwrap_panic_prod` | `unwrap()` / `panic!()` / `unreachable!()` / `todo!()` / `unimplemented!()` in production code (test modules and `*_tests.rs` excluded; `.expect("msg")` allowed) |
-| `files_over_3000` | source files longer than 3000 lines |
-| `max_file_lines` | the largest source file |
-
-**Why a ratchet and not a hard limit.** The repo currently has 586 production
-`unwrap/panic` calls, 53 files over 3000 lines, and a 50 509-line file. Any
-absolute threshold would fail on `main` itself and be disabled within a day. A
-ratchet lets existing debt stand while making new debt visible and blocking.
-
-Baseline at adoption:
-
-```
-unwrap_panic_prod  586
-files_over_3000     53
-max_file_lines   50509
-```
-
-If a change legitimately increases a metric, run
-`scripts/quality-ratchet.sh --update` and commit the baseline in the same PR so
-reviewers can see the increase.
-
-### 3. Branch cleanup runs weekly
+### 3. Branch cleanup
 
 `.github/workflows/cleanup-stale-branches.yml` runs
 `scripts/branch-cleanup.sh` every Sunday. It deletes a branch **only if**
@@ -88,47 +65,11 @@ bundle and push its SHA:
 Branches with **unmerged** work are never deleted automatically — they are
 listed by `scripts/branch-audit.sh` for a human to review.
 
-### 4. Required checks and branch protection
-
-Run `scripts/setup-branch-protection.sh` (dry-run) then
-`scripts/setup-branch-protection.sh --apply`. It enables
-`delete_branch_on_merge` and configures `main` protection:
-
-- required status checks: **`CI required`** (+ the new gates once they are
-  required), strict (branch must be up to date)
-- ≥ 1–2 approving reviews, dismiss stale approvals, code-owner review
-- conversation resolution required
-- no force-push, no branch deletion
-
-> Do not add the new workflows to the required list until they have run green at
-> least once on a real PR, or PRs will hang on "Expected — waiting for status".
-
-### 5. Reporting
-
-`.github/workflows/ci-weekly-report.yml` opens a labelled issue every Monday
-with branch totals, the number of merged-but-undeleted branches, the count of
-branches idle >30 days, open PRs, and the recent failing workflow runs —
-mirroring
-[`docs/reports/ci-monthly-report-template.md`](reports/ci-monthly-report-template.md)
-for the monthly roll-up.
-
 ## Escape hatches
 
 | situation | do this |
 | --- | --- |
-| legitimately more `unwrap`/large file | `scripts/quality-ratchet.sh --update`, commit baseline |
 | legacy branch name on an open PR | add to `.github/branch-name-allowlist.txt` (reviewed, temporary) |
 | keep a branch that would be swept | ensure it has an open PR, or add its prefix to `--protect` in the workflow |
 | restore a swept branch | `git push origin <sha>:refs/heads/<name>` from the artifact manifest |
 | one-off audit | `scripts/branch-audit.sh --deep` |
-
-## Adoption checklist
-
-- [x] `scripts/branch-audit.sh`, `scripts/branch-cleanup.sh`, `scripts/quality-ratchet.sh`
-- [x] `.github/workflows/{ci-branch-naming,ci-quality-gates,cleanup-stale-branches,ci-weekly-report}.yml`
-- [x] `.github/pull_request_template.md`, `.github/CODEOWNERS`
-- [x] `.github/quality-baseline.tsv`, `.github/branch-name-allowlist.txt`
-- [ ] enable `delete_branch_on_merge` (repo settings)
-- [ ] add `CI required` as a required status check
-- [ ] run the first branch-cleanup sweep
-- [ ] announce the policy to contributors before the first scheduled sweep

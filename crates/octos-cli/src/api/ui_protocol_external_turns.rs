@@ -92,6 +92,13 @@ impl BoundChat {
         }
     }
 
+    pub(super) fn is_current(&self) -> std::io::Result<bool> {
+        Ok(
+            chat_workspace::lookup(&self.profile.data_dir, &self.session_id)?
+                .is_some_and(|chat| chat.profile_id == self.profile.id),
+        )
+    }
+
     pub(crate) fn session_id(&self) -> &SessionKey {
         &self.session_id
     }
@@ -269,7 +276,7 @@ impl ExternalTurns {
                 &self.connection_turns,
                 profile,
                 profile,
-                ConnectionUiFeatures::default(),
+                Self::ui_features(),
                 params,
                 None,
             )
@@ -302,40 +309,11 @@ impl ExternalTurns {
         self.ledger.subscribe(&chat.session_id)
     }
 
-    /// Wait on `events`, subscribed before `turn_id` started, until it ends;
-    /// then what became of it and the last reply it persisted.
-    pub(crate) async fn ended(
+    pub(crate) fn reply(
         &self,
         chat: &BoundChat,
         turn_id: &TurnId,
-        mut events: tokio::sync::broadcast::Receiver<LedgeredUiProtocolEvent>,
-    ) -> Result<(TurnRecord, Option<String>), RpcError> {
-        use tokio::sync::broadcast::error::RecvError;
-        loop {
-            match events.recv().await {
-                Ok(event) => match event.event {
-                    UiProtocolLedgerEvent::Notification(UiNotification::TurnCompleted(ended))
-                        if ended.turn_id == *turn_id => {}
-                    UiProtocolLedgerEvent::Notification(UiNotification::TurnError(ended))
-                        if ended.turn_id == *turn_id => {}
-                    _ => continue,
-                },
-                // Its end may be among the events missed.
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => {
-                    return Err(RpcError::internal_error(
-                        "the session's ledger closed before the turn ended",
-                    ));
-                }
-            }
-            match self.record(chat, turn_id).await? {
-                TurnRecord::NotStarted | TurnRecord::Running => continue,
-                ended => break Ok((ended, self.reply(chat, turn_id)?)),
-            }
-        }
-    }
-
-    fn reply(&self, chat: &BoundChat, turn_id: &TurnId) -> Result<Option<String>, RpcError> {
+    ) -> Result<Option<String>, RpcError> {
         let thread = turn_id.0.to_string();
         let mut reply = None;
         for event in self
@@ -421,6 +399,20 @@ impl ExternalTurns {
             .await
     }
 
+    pub(super) fn approval_state(
+        &self,
+        chat: &BoundChat,
+        turn: &TurnId,
+        id: &ApprovalId,
+    ) -> Option<crate::contracts::approvals::ApprovalEntryState> {
+        self.contracts.approvals.external_state(
+            chat.session_id(),
+            turn,
+            id,
+            self.connection.connection_id().0,
+        )
+    }
+
     /// Answer an approval of one of this entry's turns in `chat`. The answer
     /// covers this request only; a scope it asks for is dropped.
     pub(crate) async fn respond_approval(
@@ -446,6 +438,14 @@ impl ExternalTurns {
             .map_err(|(Refused::Scope(error) | Refused::Error(error))| error)?;
         responded.audit(&self.state, &self.contracts).await;
         Ok(responded.result)
+    }
+
+    /// The ledger consumer uses the server's manifest risk when offering an approval.
+    pub(super) fn ui_features() -> ConnectionUiFeatures {
+        ConnectionUiFeatures {
+            typed_approvals: true,
+            ..Default::default()
+        }
     }
 
     fn caller(&self) -> ExternalCaller {

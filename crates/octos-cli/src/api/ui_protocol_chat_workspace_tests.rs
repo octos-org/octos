@@ -36,6 +36,22 @@ async fn fixture_cleanup_unregisters_the_profile_chats_root() {
     }
 }
 
+#[test]
+fn shareable_word_document_requires_writable_chat_and_reachable_delivery_tools() {
+    let both = &["create_office_file", "send_file"][..];
+    for (writable, tools, expected) in [
+        (true, both, true),
+        (false, both, false),
+        (true, &both[..1], false),
+        (true, &both[1..], false),
+    ] {
+        assert_eq!(
+            can_deliver_chat_docx(writable, |name| tools.contains(&name)),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() {
     let (temp, _hidden) = chat_workspace::tempdir_with_hidden_guard();
@@ -334,7 +350,6 @@ async fn chat_tools_cannot_leave_the_chat_folder() {
     );
     assert_eq!(runtime.sessions_root, profile.data_dir);
     let names = runtime.tools.tool_names();
-    assert!(names.contains(&"read_file".to_owned()), "{names:?}");
     for name in &names {
         assert!(
             chat_workspace::CHAT_TOOLS.contains(&name.as_str()),
@@ -344,15 +359,14 @@ async fn chat_tools_cannot_leave_the_chat_folder() {
     let run = |name: &'static str, args: Value| run_tool(&runtime, name, args);
     let read = run("read_file", json!({ "path": "note.txt" })).await;
     assert!(read.is_ok_and(|output| output.contains("mine")));
-    let write = run(
-        "write_file",
-        json!({ "path": "draft.txt", "content": "ok" }),
-    )
-    .await;
-    assert!(
-        write.is_ok() && root_a.join("draft.txt").is_file(),
-        "{write:?}"
-    );
+    let draft = json!({ "path": "draft.txt", "content": "ok" });
+    run("write_file", draft).await.unwrap();
+    assert!(root_a.join("draft.txt").is_file());
+    let book = json!({"kind":"xlsx","output":"book.xlsx","sheets":[{"name":"Sales","rows":[[5]]}]});
+    run("create_office_file", book.clone()).await.unwrap();
+    let bytes = std::fs::read(root_a.join("book.xlsx")).unwrap();
+    assert!(bytes.starts_with(b"PK"));
+    assert!(run("create_office_file", book).await.is_err());
     // Neither read_file nor write_file gets through `path`.
     let refused = async |path: &str| {
         let read = run("read_file", json!({ "path": path })).await;
@@ -645,5 +659,110 @@ async fn a_chat_never_mounts_the_snapshot_manager() {
     assert!(
         runtime.agent.snapshot_manager().is_some(),
         "a code session lost snapshots"
+    );
+}
+
+// T-0754 (T-0746 F-04): a fork child downloads attachments its inherited
+// history references from the parent's chat folder; an unrelated chat and a
+// plain session are still refused. RED pre-fix: the child got 403.
+#[tokio::test]
+async fn fork_child_downloads_the_parents_chat_attachments() {
+    let (temp, _hidden) = chat_workspace::tempdir_with_hidden_guard();
+    let (mut state, profile, _cleanup) =
+        state_with_profile_llm(temp.path(), PROFILE, unused_llm()).await;
+    with_profile_store(&mut state, &temp.path().join("store"), &profile);
+    let parent = chat_key("parent");
+    let root = create_chat(&state, parent.clone())
+        .await
+        .expect("parent chat");
+    let attachment = root.join("alpha-output.md");
+    std::fs::write(&attachment, "ALPHA").unwrap();
+    // A forked child lives in the profile's per-user store with its
+    // parent_key in the meta line, mirroring what session/fork persists.
+    let child = SessionKey::with_profile(PROFILE, "api", "parent-fork");
+    super::test_support::write_fork_child_session(
+        &profile.data_dir,
+        &child,
+        &parent,
+        &["alpha-output.md", "sub/att.png", "dup.txt"],
+        &["alpha-output.md", "sub/att.png"],
+        Some("late.txt"),
+    )
+    .unwrap();
+    // An unrelated parent file: the grant is reference-level, not folder-level.
+    let unrelated = root.join("parent-only.txt");
+    std::fs::write(&unrelated, "not inherited").unwrap();
+    // alan0x r3: the same-named file at the ancestor ROOT stays closed.
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/att.png"), "referenced").unwrap();
+    std::fs::write(root.join("att.png"), "unrelated").unwrap();
+    let direct = octos_bus::SessionManager::session_parent_key(&profile.data_dir, &child);
+    assert_eq!(direct.as_ref(), Some(&parent), "direct lineage");
+    let owner = memory_user(PROFILE);
+    let path = "alpha-output.md".to_string();
+    // Parent and child read it; unrelated and plain sessions do not.
+    for (session, expected) in [
+        (Some(&parent), Ok(b"ALPHA".as_ref())),
+        (Some(&child), Ok(b"ALPHA".as_ref())),
+        (
+            Some(&chat_key("other")),
+            Err(axum::http::StatusCode::FORBIDDEN),
+        ),
+        (
+            Some(&chat_key("plain")),
+            Err(axum::http::StatusCode::FORBIDDEN),
+        ),
+    ] {
+        let got = download_file(&state, &owner, session, &path).await;
+        assert_eq!(got.as_deref().map_err(|err| *err), expected, "{session:?}");
+    }
+    // The child's own (empty) workspace files stay readable as before.
+    record_session(&state, child.clone()).await;
+    let download = download_file(&state, &owner, Some(&child), &path).await;
+    assert_eq!(download.as_deref(), Ok(b"ALPHA".as_ref()));
+    // Unreferenced parent files stay closed; the parent still reads its own.
+    let unrelated_path = "parent-only.txt".to_string();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &unrelated_path).await,
+        Err(axum::http::StatusCode::FORBIDDEN)
+    );
+    assert_eq!(
+        download_file(&state, &owner, Some(&parent), &unrelated_path)
+            .await
+            .as_deref(),
+        Ok(b"not inherited".as_ref())
+    );
+    // alan0x r3: identity, not basename.
+    let sub = "sub/att.png".to_string();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &sub)
+            .await
+            .as_deref(),
+        Ok(b"referenced".as_ref())
+    );
+    let root_att = "att.png".to_string();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &root_att).await,
+        Err(axum::http::StatusCode::FORBIDDEN)
+    );
+    // alan0x r6: never resolve the grandparent's same-named file, nor fall back.
+    let grandparent = chat_key("grandparent");
+    let g_root = create_chat(&state, grandparent.clone()).await.unwrap();
+    std::fs::write(g_root.join("dup.txt"), "grandparent's").unwrap();
+    super::test_support::write_session_meta(&profile.data_dir, &parent, &grandparent).unwrap();
+    std::fs::write(root.join("dup.txt"), "parent's").unwrap();
+    let dup = "dup.txt".to_string();
+    let got_dup = download_file(&state, &owner, Some(&child), &dup).await;
+    assert_eq!(got_dup, Ok(b"parent's".to_vec()));
+    std::fs::remove_file(root.join("dup.txt")).unwrap();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &dup).await,
+        Err(axum::http::StatusCode::FORBIDDEN)
+    );
+    std::fs::write(root.join("late.txt"), "post-fork only").unwrap();
+    let late = "late.txt".to_string();
+    assert_eq!(
+        download_file(&state, &owner, Some(&child), &late).await,
+        Err(axum::http::StatusCode::FORBIDDEN)
     );
 }

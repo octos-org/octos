@@ -472,7 +472,7 @@ pub(super) fn bind_loaded(
     id: Option<String>,
     offset: u64,
     persisted_items: &[TranscriptItem],
-) {
+) -> bool {
     manager.journal.saved(
         context_ledger_path(data_dir, session_id),
         id,
@@ -485,4 +485,5 @@ pub(super) fn bind_loaded(
         .position(|(saved, normalized)| saved != normalized)
         .unwrap_or(persisted_items.len().min(manager.ledger_items.len()));
     manager.journal.dirty(first_difference);
+    first_difference < persisted_items.len() || first_difference < manager.ledger_items.len()
 }

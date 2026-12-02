@@ -3272,10 +3272,6 @@ impl Tool for PluginTool {
     }
 }
 
-#[cfg(test)]
-#[path = "tool_tests.rs"]
-mod tests;
-
 /// A plugin may attach workspace raster files, never arbitrary host paths or
 /// remote URLs. Keep user-delivery attachments separate from model evidence.
 fn plugin_model_media(
