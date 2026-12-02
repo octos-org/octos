@@ -27,7 +27,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.97.1"
-  FEATURES: "api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
+  FEATURES: "api,telegram,discord,whatsapp,feishu,wecom,wecom-bot,audio_mp3"
 
 jobs:
   # Linux: formatting plus a full-workspace compile, default features and

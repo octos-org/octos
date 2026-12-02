@@ -1185,22 +1185,6 @@ pub enum ChannelCredentials {
         #[serde(default = "default_discord_env")]
         token_env: String,
     },
-    DingTalk {
-        #[serde(default = "default_dingtalk_webhook_env")]
-        webhook_url_env: String,
-        #[serde(default = "default_dingtalk_secret_env")]
-        secret_env: String,
-        #[serde(default)]
-        allowed_senders: String,
-        #[serde(default)]
-        webhook_port: Option<u16>,
-    },
-    Slack {
-        #[serde(default = "default_slack_bot_env")]
-        bot_token_env: String,
-        #[serde(default = "default_slack_app_env")]
-        app_token_env: String,
-    },
     #[serde(rename = "whatsapp")]
     WhatsApp {
         #[serde(default = "default_whatsapp_url")]
@@ -1235,16 +1219,6 @@ pub enum ChannelCredentials {
         username_env: String,
         #[serde(default = "default_email_pass_env")]
         password_env: String,
-    },
-    Twilio {
-        #[serde(default = "default_twilio_sid_env")]
-        account_sid_env: String,
-        #[serde(default = "default_twilio_token_env")]
-        auth_token_env: String,
-        #[serde(default)]
-        from_number: String,
-        #[serde(default = "default_twilio_webhook_port")]
-        webhook_port: u16,
     },
     Api {
         #[serde(default = "default_api_port")]
@@ -1330,18 +1304,6 @@ fn default_telegram_env() -> String {
 fn default_discord_env() -> String {
     "DISCORD_BOT_TOKEN".into()
 }
-fn default_dingtalk_webhook_env() -> String {
-    "DINGTALK_BOT_WEBHOOK".into()
-}
-fn default_dingtalk_secret_env() -> String {
-    "DINGTALK_BOT_SECRET".into()
-}
-fn default_slack_bot_env() -> String {
-    "SLACK_BOT_TOKEN".into()
-}
-fn default_slack_app_env() -> String {
-    "SLACK_APP_TOKEN".into()
-}
 fn default_whatsapp_url() -> String {
     "ws://localhost:3001".into()
 }
@@ -1362,15 +1324,6 @@ fn default_email_user_env() -> String {
 }
 fn default_email_pass_env() -> String {
     "EMAIL_PASSWORD".into()
-}
-fn default_twilio_sid_env() -> String {
-    "TWILIO_ACCOUNT_SID".into()
-}
-fn default_twilio_token_env() -> String {
-    "TWILIO_AUTH_TOKEN".into()
-}
-fn default_twilio_webhook_port() -> u16 {
-    8090
 }
 fn default_api_port() -> u16 {
     8091
@@ -2749,11 +2702,8 @@ pub(crate) fn config_from_profile(
                     entry["settings"]["bridge_url"] = serde_json::json!(url);
                 }
             }
-            // Override webhook_port if auto-assigned (Feishu / DingTalk webhook)
-            if matches!(
-                ch,
-                ChannelCredentials::Feishu { .. } | ChannelCredentials::DingTalk { .. }
-            ) {
+            // Override webhook_port if auto-assigned (Feishu webhook)
+            if matches!(ch, ChannelCredentials::Feishu { .. }) {
                 if let Some(port) = feishu_port_override {
                     entry["settings"]["webhook_port"] = serde_json::json!(port);
                 }
@@ -2943,37 +2893,6 @@ fn channel_to_entry(cred: &ChannelCredentials) -> serde_json::Value {
             "type": "discord",
             "settings": { "token_env": token_env }
         }),
-        ChannelCredentials::DingTalk {
-            webhook_url_env,
-            secret_env,
-            allowed_senders,
-            webhook_port,
-        } => {
-            let senders: Vec<&str> = allowed_senders
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let mut settings = serde_json::json!({
-                "webhook_url_env": webhook_url_env,
-                "secret_env": secret_env,
-            });
-            if let Some(port) = webhook_port {
-                settings["webhook_port"] = serde_json::json!(port);
-            }
-            serde_json::json!({
-                "type": "dingtalk",
-                "allowed_senders": senders,
-                "settings": settings,
-            })
-        }
-        ChannelCredentials::Slack {
-            bot_token_env,
-            app_token_env,
-        } => serde_json::json!({
-            "type": "slack",
-            "settings": { "bot_token_env": bot_token_env, "app_token_env": app_token_env }
-        }),
         ChannelCredentials::WhatsApp { bridge_url } => serde_json::json!({
             "type": "whatsapp",
             "settings": { "bridge_url": bridge_url }
@@ -3027,20 +2946,6 @@ fn channel_to_entry(cred: &ChannelCredentials) -> serde_json::Value {
                 "smtp_port": smtp_port,
                 "username_env": username_env,
                 "password_env": password_env,
-            }
-        }),
-        ChannelCredentials::Twilio {
-            account_sid_env,
-            auth_token_env,
-            from_number,
-            webhook_port,
-        } => serde_json::json!({
-            "type": "twilio",
-            "settings": {
-                "account_sid_env": account_sid_env,
-                "auth_token_env": auth_token_env,
-                "from_number": from_number,
-                "webhook_port": webhook_port,
             }
         }),
         ChannelCredentials::Api { port, auth_token } => {
@@ -3262,24 +3167,9 @@ pub fn feishu_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
     None
 }
 
-/// Check if a profile has a DingTalk channel and return its webhook port configuration.
-///
-/// Returns:
-/// - `Some(Some(port))` — DingTalk channel exists with explicit webhook port
-/// - `Some(None)` — DingTalk channel exists but needs an auto-assigned port
-/// - `None` — no DingTalk channel
-pub fn dingtalk_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
-    for ch in &profile.config.channels {
-        if let ChannelCredentials::DingTalk { webhook_port, .. } = ch {
-            return Some(*webhook_port);
-        }
-    }
-    None
-}
-
 /// Webhook port needed by any profile channel that listens for HTTP webhooks.
 pub fn profile_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
-    feishu_webhook_port(profile).or_else(|| dingtalk_webhook_port(profile))
+    feishu_webhook_port(profile)
 }
 
 /// Get the API channel port from a profile, if one is configured.

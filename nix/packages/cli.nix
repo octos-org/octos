@@ -25,13 +25,10 @@ let
   workspaceToml = builtins.fromTOML (builtins.readFile (src + "/Cargo.toml"));
 
   supportedChannels = [
-    "dingtalk"
     "discord"
     "email"
     "feishu"
-    "slack"
     "telegram"
-    "twilio"
     "wecom"
     "whatsapp"
   ];

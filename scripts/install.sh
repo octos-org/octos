@@ -1479,7 +1479,7 @@ case "$TRIPLE" in
         err "macOS x86_64 does not have pre-built binaries yet."
         hint "Build from source with the canonical feature set:"
         hint "  cargo install --path crates/octos-cli \\"
-        hint "      --features \"api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3\""
+        hint "      --features \"api,telegram,discord,whatsapp,feishu,wecom,wecom-bot,audio_mp3\""
         hint "(\`api\` is required for \`octos serve\`.)"
         ;;
 esac

@@ -1894,15 +1894,6 @@ pub(crate) fn validate_channel_credentials(
                     return Err("Feishu channel: app_id_env must be non-empty".into());
                 }
             }
-            ChannelCredentials::DingTalk {
-                webhook_url_env,
-                secret_env,
-                ..
-            } if webhook_url_env.is_empty() && secret_env.is_empty() => {
-                return Err(
-                    "DingTalk channel: webhook_url_env or secret_env must be non-empty".into(),
-                );
-            }
             _ => {}
         }
     }
@@ -4114,12 +4105,9 @@ pub async fn config_check(
         .map(|c| match c {
             crate::profiles::ChannelCredentials::Telegram { .. } => "telegram",
             crate::profiles::ChannelCredentials::Discord { .. } => "discord",
-            crate::profiles::ChannelCredentials::DingTalk { .. } => "dingtalk",
-            crate::profiles::ChannelCredentials::Slack { .. } => "slack",
             crate::profiles::ChannelCredentials::WhatsApp { .. } => "whatsapp",
             crate::profiles::ChannelCredentials::Feishu { .. } => "feishu",
             crate::profiles::ChannelCredentials::Email { .. } => "email",
-            crate::profiles::ChannelCredentials::Twilio { .. } => "twilio",
             crate::profiles::ChannelCredentials::Api { .. } => "api",
             crate::profiles::ChannelCredentials::WeComBot { .. } => "wecom-bot",
             crate::profiles::ChannelCredentials::Matrix { .. } => "matrix",
@@ -4254,21 +4242,6 @@ fn collect_env_var_refs(config: &ProfileConfig) -> Vec<EnvVarReferenceStatus> {
             crate::profiles::ChannelCredentials::Discord { token_env, .. } => {
                 insert_ref(token_env, "channels");
             }
-            crate::profiles::ChannelCredentials::DingTalk {
-                webhook_url_env,
-                secret_env,
-                ..
-            } => {
-                insert_ref(webhook_url_env, "channels");
-                insert_ref(secret_env, "channels");
-            }
-            crate::profiles::ChannelCredentials::Slack {
-                bot_token_env,
-                app_token_env,
-            } => {
-                insert_ref(bot_token_env, "channels");
-                insert_ref(app_token_env, "channels");
-            }
             crate::profiles::ChannelCredentials::Feishu {
                 app_id_env,
                 app_secret_env,
@@ -4288,14 +4261,6 @@ fn collect_env_var_refs(config: &ProfileConfig) -> Vec<EnvVarReferenceStatus> {
             } => {
                 insert_ref(username_env, "channels");
                 insert_ref(password_env, "channels");
-            }
-            crate::profiles::ChannelCredentials::Twilio {
-                account_sid_env,
-                auth_token_env,
-                ..
-            } => {
-                insert_ref(account_sid_env, "channels");
-                insert_ref(auth_token_env, "channels");
             }
             crate::profiles::ChannelCredentials::WeComBot { secret_env, .. } => {
                 insert_ref(secret_env, "channels");
