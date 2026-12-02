@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub type PeerPublishCallback = Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>;
+pub(crate) type PeerPublishCallback = Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>;
 pub struct PeerPublishTool {
     publish: PeerPublishCallback,
 }

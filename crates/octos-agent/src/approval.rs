@@ -127,13 +127,13 @@ impl HumanApprovalRules {
         &self.rules
     }
 
-    pub fn matching_rule(&self, tool_name: &str) -> Option<&ApprovalRule> {
+    pub(crate) fn matching_rule(&self, tool_name: &str) -> Option<&ApprovalRule> {
         self.rules
             .iter()
             .find(|rule| rule.tools.iter().any(|tool| tool == tool_name))
     }
 
-    pub fn draft_for_tool_call(
+    pub(crate) fn draft_for_tool_call(
         &self,
         tool_name: &str,
         tool_id: &str,
@@ -226,7 +226,7 @@ impl PendingApproval {
         self.request.expires_at <= now
     }
 
-    pub fn revalidate_response(
+    pub(crate) fn revalidate_response(
         &self,
         room_id: &str,
         sender_user_id: &str,
@@ -284,15 +284,15 @@ impl PendingApprovalStore {
         self.pending.remove(request_id)
     }
 
-    pub fn mark_consumed(&mut self, request_id: &str) {
+    pub(crate) fn mark_consumed(&mut self, request_id: &str) {
         self.consumed.insert(request_id.to_string());
     }
 
-    pub fn is_consumed(&self, request_id: &str) -> bool {
+    pub(crate) fn is_consumed(&self, request_id: &str) -> bool {
         self.consumed.contains(request_id)
     }
 
-    pub fn validate_response(
+    pub(crate) fn validate_response(
         &self,
         room_id: &str,
         sender_user_id: &str,
@@ -329,7 +329,7 @@ impl PendingApprovalStore {
 /// Digest tool arguments into a stable identity string. Object keys are
 /// canonicalized to sorted order first, so arguments hash the same no matter
 /// which key order the provider serialized them with.
-pub fn digest_tool_args(args: &serde_json::Value) -> String {
+pub(crate) fn digest_tool_args(args: &serde_json::Value) -> String {
     let encoded = serde_json::to_vec(&canonical_object_keys(args.clone())).unwrap_or_default();
     let digest = Sha256::digest(encoded);
     format!("sha256:{digest:x}")
@@ -340,7 +340,7 @@ pub fn digest_tool_args(args: &serde_json::Value) -> String {
 /// cannot create a second approval identity for the same accepted call.
 /// Different paths, patch text, or replacement content still produce a
 /// different digest and can never replay the original approval.
-pub fn digest_tool_call(tool_name: &str, args: &serde_json::Value) -> String {
+pub(crate) fn digest_tool_call(tool_name: &str, args: &serde_json::Value) -> String {
     let mut normalized = args.clone();
     if let Some(object) = normalized.as_object_mut() {
         let aliases: &[(&str, &str)] = match tool_name {

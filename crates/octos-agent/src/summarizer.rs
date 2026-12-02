@@ -63,7 +63,7 @@ pub trait Summarizer: Send + Sync {
 /// extractive behaviour. Used by default so the absence of a policy leaves
 /// the loop indistinguishable from the pre-M6.3 runtime.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ExtractiveSummarizer;
+pub(crate) struct ExtractiveSummarizer;
 
 impl ExtractiveSummarizer {
     /// Construct a new extractive summarizer.
@@ -84,7 +84,7 @@ impl Summarizer for ExtractiveSummarizer {
 
 /// Default threshold for consecutive LLM failures before the iterative
 /// summarizer locks into the extractive fallback for the rest of the session.
-pub const DEFAULT_LLM_SUMMARIZER_FAILURE_THRESHOLD: u32 = 3;
+pub(crate) const DEFAULT_LLM_SUMMARIZER_FAILURE_THRESHOLD: u32 = 3;
 
 /// Mutable state carried by [`LlmIterativeSummarizer`] across invocations.
 ///
@@ -173,7 +173,7 @@ fn session_summary_json_schema() -> serde_json::Value {
 /// The trait is synchronous; the provider call is bridged through
 /// `tokio::runtime::Handle::current().block_on` so the agent loop can invoke
 /// compaction without awaiting inside message-prep.
-pub struct LlmIterativeSummarizer {
+pub(crate) struct LlmIterativeSummarizer {
     provider: Arc<dyn LlmProvider>,
     state: Arc<Mutex<LlmSummarizerState>>,
     fallback: ExtractiveSummarizer,
@@ -200,38 +200,6 @@ impl LlmIterativeSummarizer {
             fallback: ExtractiveSummarizer,
             failure_threshold: DEFAULT_LLM_SUMMARIZER_FAILURE_THRESHOLD,
         }
-    }
-
-    /// Override the consecutive-failure threshold before the summarizer
-    /// latches into the extractive fallback. Useful in tests.
-    pub fn with_failure_threshold(mut self, threshold: u32) -> Self {
-        self.failure_threshold = threshold.max(1);
-        self
-    }
-
-    /// Seed the iterative state with an existing prior summary (for example,
-    /// when resuming from a persisted session). Not required for correctness;
-    /// the summarizer also builds up its prior from successive invocations.
-    pub fn with_prior_summary(self, prior: SessionSummary) -> Self {
-        if let Ok(mut state) = self.state.lock() {
-            state.prior_summary = Some(prior);
-        }
-        self
-    }
-
-    /// Read-only snapshot of the latest `SessionSummary` emitted by this
-    /// summarizer. Useful for diagnostics and for wiring persistence hooks.
-    pub fn latest_summary(&self) -> Option<SessionSummary> {
-        self.state.lock().ok()?.prior_summary.clone()
-    }
-
-    /// Returns true once three consecutive LLM failures have latched the
-    /// summarizer into the extractive fallback.
-    pub fn is_in_fallback(&self) -> bool {
-        self.state
-            .lock()
-            .map(|s| s.extractive_latched)
-            .unwrap_or(false)
     }
 
     fn build_prompt(&self, prior: &Option<SessionSummary>, messages: &[Message]) -> String {
@@ -559,7 +527,7 @@ pub(crate) fn stale_decision_prefix() -> &'static str {
 /// With `LlmIterative`, the returned summarizer is the extractive fallback
 /// — the LLM-iterative implementation is only enabled when the caller also
 /// supplies an [`LlmProvider`].
-pub fn default_summarizer_for(kind: CompactionSummarizerKind) -> Arc<dyn Summarizer> {
+pub(crate) fn default_summarizer_for(kind: CompactionSummarizerKind) -> Arc<dyn Summarizer> {
     match kind {
         CompactionSummarizerKind::Extractive => Arc::new(ExtractiveSummarizer::new()),
         CompactionSummarizerKind::LlmIterative => {
@@ -577,7 +545,7 @@ pub fn default_summarizer_for(kind: CompactionSummarizerKind) -> Arc<dyn Summari
 ///
 /// When `provider` is `None` the LLM-iterative variant falls back to the
 /// extractive summarizer (same behaviour as [`default_summarizer_for`]).
-pub fn default_summarizer_for_with_provider(
+pub(crate) fn default_summarizer_for_with_provider(
     kind: CompactionSummarizerKind,
     provider: Option<Arc<dyn LlmProvider>>,
 ) -> Arc<dyn Summarizer> {
