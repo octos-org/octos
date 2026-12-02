@@ -713,7 +713,6 @@ impl PluginLoader {
             }
         }
 
-
         // Collect env vars to filter out
         let blocked_env: Vec<String> = BLOCKED_ENV_VARS.iter().map(|s| s.to_string()).collect();
 
