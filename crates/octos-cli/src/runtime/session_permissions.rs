@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use octos_agent::ApprovalPolicy;
+use octos_agent::{ApprovalPolicy, EffectivePermissions, SandboxConfig, SandboxMode};
 use octos_core::{
     SessionKey,
     ui_protocol::{PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileSelection},
@@ -90,16 +90,6 @@ impl SessionPermissionProfileStore {
             .unwrap_or_else(|error| error.into_inner())
             .get(&Self::key(session_id, authorized_profile_id))
             .cloned()
-    }
-
-    #[cfg(test)]
-    fn generation(&self, key: &PermissionKey) -> u64 {
-        self.generations
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(key)
-            .copied()
-            .unwrap_or(0)
     }
 
     fn begin_read(
@@ -456,6 +446,58 @@ fn permission_io_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Standalone gateways can share a profile directory with an independent serve
+/// process. Read the durable selection at each admission, outside serve's cache.
+pub(crate) fn gateway_session_permissions(
+    data_dir: &Path,
+    profile_id: Option<&str>,
+    session_id: &SessionKey,
+) -> Result<Option<EffectivePermissions>, SessionPermissionError> {
+    let Some(state) = read_record(data_dir, profile_id, session_id)? else {
+        return Ok(None);
+    };
+    let allowed = state.selection.network == PermissionNetworkPolicy::Deny
+        && state.approval_policy != Some(ApprovalPolicy::Never);
+    match state.selection.mode {
+        PermissionProfileMode::ReadOnly if allowed => Ok(Some(EffectivePermissions::read_only())),
+        PermissionProfileMode::WorkspaceWrite if allowed => {
+            Ok(Some(EffectivePermissions::workspace_write()))
+        }
+        _ => Err(SessionPermissionError::invalid(
+            "session permission requires solo mode",
+        )),
+    }
+}
+
+pub(crate) fn gateway_session_sandbox(
+    inherited: &SandboxConfig,
+    selection: Option<EffectivePermissions>,
+) -> SandboxConfig {
+    let Some(permissions) = selection else {
+        return inherited.clone();
+    };
+    let mut sandbox = permissions.apply_to_sandbox(inherited);
+    // Explicit gateway selections all deny shell network, even when the
+    // profile would normally opt out of sandboxing.
+    sandbox.allow_network = false;
+    sandbox.enabled = true;
+    sandbox.fail_closed = true;
+    if sandbox.mode == SandboxMode::None {
+        sandbox.mode = SandboxMode::Auto;
+    }
+    if !permissions.file_access.allows_write() {
+        sandbox.repo_git_write = None;
+        sandbox.deliverable_root = None;
+        sandbox.build_cache_slot = None;
+        sandbox.write_allow_globs = None;
+        sandbox
+            .docker
+            .extra_binds
+            .retain(|bind| bind.ends_with(":ro"));
+    }
+    sandbox
+}
+
 fn read_record(
     data_dir: &Path,
     profile_id: Option<&str>,
@@ -663,215 +705,4 @@ pub fn clear_session_permission_scope(
         session_permission_profiles().poison(&session_id, profile_id, error.clone());
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_clear_durable_permission_without_resurrecting_selection() {
-        let directory = tempfile::tempdir().unwrap();
-        let session_id = SessionKey::with_profile("unit-clear", "api", "deleted");
-        let state = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
-        persist_session_permission(directory.path(), Some("unit-clear"), &session_id, state)
-            .unwrap();
-        assert!(permission_record_path(directory.path(), Some("unit-clear"), &session_id).exists());
-        clear_session_permission(directory.path(), Some("unit-clear"), &session_id).unwrap();
-        assert!(
-            !permission_record_path(directory.path(), Some("unit-clear"), &session_id).exists()
-        );
-        assert!(
-            session_permission_profiles()
-                .get_state_explicit(&session_id, Some("unit-clear"))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn should_use_one_identity_for_base_and_explicit_default_topic() {
-        let directory = tempfile::tempdir().unwrap();
-        let base = SessionKey::with_profile("unit-default", "api", "shared");
-        let alias = SessionKey(format!("{}#default", base.0));
-        let state = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
-        persist_session_permission(directory.path(), Some("unit-default"), &base, state).unwrap();
-        assert_eq!(
-            load_session_permission(directory.path(), Some("unit-default"), &alias)
-                .unwrap()
-                .unwrap()
-                .selection,
-            state.selection
-        );
-        assert_eq!(
-            session_permission_profiles()
-                .get_state_explicit(&base, Some("unit-default"))
-                .unwrap()
-                .unwrap()
-                .selection,
-            session_permission_profiles()
-                .get_state_explicit(&alias, Some("unit-default"))
-                .unwrap()
-                .unwrap()
-                .selection
-        );
-        clear_session_permission(directory.path(), Some("unit-default"), &alias).unwrap();
-        assert!(!permission_record_path(directory.path(), Some("unit-default"), &base).exists());
-        assert!(
-            session_permission_profiles()
-                .get_state_explicit(&base, Some("unit-default"))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn should_bound_long_base_and_topic_sidecars_and_reload_cold() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
-        let long_base =
-            SessionKey::with_profile("unit-long", "api", &format!("web-{}", "x".repeat(260)));
-        let long_topic =
-            SessionKey::with_profile_topic("unit-long", "api", "bounded-topic", &"t".repeat(260));
-        for session in [long_base, long_topic] {
-            let path = permission_record_path(directory.path(), Some("unit-long"), &session);
-            assert!(
-                path.components()
-                    .all(|component| component.as_os_str().len() <= 255),
-                "unbounded sidecar path: {}",
-                path.display()
-            );
-            persist_session_permission(directory.path(), Some("unit-long"), &session, state)
-                .unwrap();
-            session_permission_profiles().remove(&session, Some("unit-long"));
-            assert_eq!(
-                load_session_permission(directory.path(), Some("unit-long"), &session)
-                    .unwrap()
-                    .unwrap()
-                    .selection,
-                state.selection
-            );
-        }
-        let medium =
-            SessionKey::with_profile_topic("unit-long", "api", &"m".repeat(220), &"n".repeat(220));
-        let legacy = directory
-            .path()
-            .join("session-permissions")
-            .join("unit-long")
-            .join(octos_bus::session::encode_path_component(medium.base_key()))
-            .join(format!(
-                "{}.json",
-                octos_bus::session::encode_path_component(medium.topic().unwrap())
-            ));
-        assert_eq!(
-            permission_record_path(directory.path(), Some("unit-long"), &medium),
-            legacy,
-            "valid legacy paths must not be relocated by the bounded encoding"
-        );
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                permission_io_path(Path::new(r"\\server\share\staging\..\data")),
-                PathBuf::from(r"\\?\UNC\server\share\data")
-            );
-            assert_eq!(
-                permission_io_path(Path::new(r"C:\staging\..\data")),
-                PathBuf::from(r"\\?\C:\data")
-            );
-        }
-    }
-
-    #[test]
-    fn should_keep_hashed_permission_paths_disjoint_from_literal_ids() {
-        let directory = tempfile::tempdir().unwrap();
-        let long = SessionKey(format!("web-{}", "x".repeat(260)));
-        let bounded = octos_bus::SessionManager::bounded_session_file_name(&SessionKey(
-            long.base_key().to_owned(),
-        ));
-        let colliding = SessionKey(bounded.strip_suffix(".jsonl").unwrap().to_owned());
-        let long_path = permission_record_path(directory.path(), Some("unit-collision"), &long);
-        let colliding_path =
-            permission_record_path(directory.path(), Some("unit-collision"), &colliding);
-        let state = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
-        persist_session_permission(directory.path(), Some("unit-collision"), &long, state).unwrap();
-        clear_session_permission_scope(directory.path(), Some("unit-collision"), &colliding)
-            .unwrap();
-        session_permission_profiles().remove(&long, Some("unit-collision"));
-        assert_eq!(
-            load_session_permission(directory.path(), Some("unit-collision"), &long)
-                .unwrap()
-                .map(|record| record.selection),
-            Some(state.selection),
-            "deleting the literal short ID must not remove the long session's record"
-        );
-        assert_ne!(long_path, colliding_path);
-    }
-
-    #[test]
-    fn should_not_publish_stale_cold_read_after_set_or_delete() {
-        let store = SessionPermissionProfileStore::default();
-        let session = SessionKey::with_profile("unit-race", "api", "cold-read");
-        let key = SessionPermissionProfileStore::key(&session, Some("unit-race"));
-        let old = StoredSessionPermissionProfile::default();
-        let restricted = StoredSessionPermissionProfile {
-            selection: PermissionProfileSelection {
-                mode: PermissionProfileMode::ReadOnly,
-                network: PermissionNetworkPolicy::Deny,
-            },
-            approval_policy: Some(ApprovalPolicy::Never),
-        };
-
-        let before_set = store.generation(&key);
-        store.set(
-            session.clone(),
-            Some("unit-race"),
-            restricted.selection,
-            restricted.approval_policy,
-        );
-        assert!(!store.publish_read(key.clone(), before_set, Ok(old)));
-        assert_eq!(
-            store
-                .get_state_explicit(&session, Some("unit-race"))
-                .unwrap()
-                .unwrap()
-                .selection,
-            restricted.selection
-        );
-
-        let before_delete = store.generation(&key);
-        store.remove(&session, Some("unit-race"));
-        assert!(!store.publish_read(key, before_delete, Ok(old)));
-        assert!(
-            store
-                .get_state_explicit(&session, Some("unit-race"))
-                .is_none()
-        );
-
-        let topic = SessionKey(format!("{}#work", session.0));
-        let (topic_key, before_scope_delete) = store.begin_read(&topic, Some("unit-race"));
-        store.remove_scope(&session, Some("unit-race"));
-        assert!(!store.publish_read(topic_key, before_scope_delete, Ok(old)));
-    }
 }

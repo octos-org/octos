@@ -59,6 +59,23 @@ pub(crate) fn covered_prompt_message_indices(
     covered
 }
 
+/// Record the prompt messages the manager does not already cover. The runtime
+/// System prompt is skipped: it is recomposed every turn and re-applied at the
+/// end of `prepare_prompt`, so recording it would stack one copy per turn.
+pub(crate) fn record_prompt_messages_not_covered_by_context(
+    manager: &mut ContextManager,
+    policy: &PromptBuildPolicy,
+    messages: &[Message],
+) {
+    let known_messages = manager.for_prompt(policy).messages;
+    let covered = covered_prompt_message_indices(messages, &known_messages);
+    for (message, covered) in messages.iter().zip(covered) {
+        if !covered && message.role != MessageRole::System {
+            manager.record_message(message);
+        }
+    }
+}
+
 fn tool_call_slices_match(left: Option<&[ToolCall]>, right: Option<&[ToolCall]>) -> bool {
     match (left, right) {
         (None, None) => true,

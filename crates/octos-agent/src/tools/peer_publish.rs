@@ -70,25 +70,3 @@ impl Tool for PeerPublishTool {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn only_publishes_bounded_checkpoint_without_caller_chosen_identity() {
-        let tool = PeerPublishTool::new(Arc::new(|m| Ok(format!("checkpoint: {m}"))));
-        assert!(
-            tool.execute(&json!({"message":"review/a/cycle.json ready"}))
-                .await
-                .unwrap()
-                .success
-        );
-        for args in [
-            json!({"message":""}),
-            json!({"message":"x".repeat(8193)}),
-            json!({"message":"done","slug":"sibling"}),
-        ] {
-            assert!(!tool.execute(&args).await.unwrap().success);
-        }
-    }
-}

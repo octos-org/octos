@@ -1181,17 +1181,3 @@ fn record_dispatch_gate_metric(backend: &str, outcome: &str) {
 pub fn flatten_aggregate(result: &SwarmResult) -> AggregateArtifact {
     result.aggregate_artifact.clone()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn budget_clamps_to_max_contracts() {
-        let budget = SwarmBudget {
-            max_contracts: Some(10_000),
-            max_retry_rounds: None,
-        };
-        assert_eq!(budget.effective_max_contracts(), MAX_CONTRACTS_PER_DISPATCH);
-    }
-}

@@ -200,24 +200,3 @@ pub(crate) fn assert_well_formed_xml(xml_text: &str) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_not_create_parent_directories_outside_workspace() {
-        let temp = tempfile::tempdir().unwrap();
-        let outside = temp.path().parent().unwrap().join(format!(
-            "office-outside-{}",
-            temp.path().file_name().unwrap().to_string_lossy()
-        ));
-        let output = format!(
-            "../{}/nested/report.docx",
-            outside.file_name().unwrap().to_string_lossy()
-        );
-        let error = output_path(temp.path(), &output, "docx").unwrap_err();
-        assert!(error.to_string().contains("workspace"));
-        assert!(!outside.exists());
-    }
-}

@@ -69,7 +69,6 @@ fs2 = { workspace = true }
 cap-primitives = "4.0.3"
 subtle = { workspace = true, optional = true }
 getrandom = "0.2"
-constant_time_eq = "0.3"
 # Issue #1010 — `extract_token` must percent-decode the `token=` query
 # param so a token containing `!`, `+`, `/`, `=`, `:` matches the value
 # stored on `AppState.auth_token` / the OTP session store. The
@@ -96,7 +95,6 @@ toml = { workspace = true }
 # and the connection runtime; `acp.rs` implements the agent side on top of the
 # existing octos agent loop. Pinned to the published 1.2.0 line.
 agent-client-protocol = "1.2.0"
-keyring = { workspace = true }
 flate2 = { workspace = true }
 qrcode = { workspace = true }
 chacha20poly1305 = { workspace = true }
@@ -108,6 +106,10 @@ tower-http = { workspace = true, optional = true }
 # CancellationToken shared with the rmcp streamable-HTTP service so Ctrl+C tears
 # down live SSE sessions instead of blocking graceful shutdown.
 tokio-util = { version = "0.7", optional = true }
+# `octos mcp-serve --transport http` accept loop (#1598): axum::serve sets no
+# hyper timer, so it cannot enforce a header read timeout. Already in the tree
+# via axum/reqwest; this only names the features the custom loop uses.
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"], optional = true }
 futures = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
@@ -117,9 +119,7 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 lettre = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
-teloxide = { workspace = true, optional = true }
 sysinfo = { version = "0.34", optional = true }
-redb.workspace = true
 octos-fleet.workspace = true
 # PR 5a — the live fleet worker pool the goal keeper dispatches onto. Used only
 # under `feature = "api"` (serve boot + the goal orchestrator), mirroring how
@@ -151,13 +151,6 @@ rpassword = { workspace = true }
 # Linux/Android parent-death signal.
 rustix = { version = "1.1", features = ["fs", "process", "net"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { workspace = true, features = ["apple-native"] }
-
-
-[target.'cfg(windows)'.dependencies]
-keyring = { workspace = true, features = ["windows-native"] }
-
 [features]
 # chat, ACP and serve use one OUP dispatcher. Minimal library builds can opt
 # out, but never silently fall back to independent chat/ACP agent loops.
@@ -181,11 +174,11 @@ embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda"]
 # handlers and the admin dashboard's Matrix invite UI reference matrix-only
 # types (e.g. `octos_bus::MatrixInviteStore`), so the API cannot compile
 # without it.
-api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:rust-embed", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "octos-bus/api", "octos-bus/feishu", "octos-services/api", "matrix"]
+api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:rust-embed", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "octos-bus/api", "octos-bus/feishu", "octos-services/api", "matrix"]
 # Deterministic AppUI protocol fixtures and evidence capture for explicit test
 # lanes only. Normal production binaries never enable this feature.
 transport-test-fixtures = ["api"]
-admin-bot = ["dep:teloxide", "dep:futures", "api"]
+admin-bot = ["dep:futures", "api"]
 telegram = ["octos-bus/telegram"]
 discord = ["octos-bus/discord"]
 dingtalk = ["octos-bus/dingtalk"]

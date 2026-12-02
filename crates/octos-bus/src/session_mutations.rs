@@ -264,8 +264,6 @@ impl SessionManager {
             let _construction = job_construction;
             let _guard = guard;
             let mut lifecycle = lifecycle::Guard::acquire(&root, &key_copy)?;
-            #[cfg(test)]
-            crate::construction_fence::run_clear_existing_hook(&key_copy);
             let exists = !mutation_files(paths.clone(), &key_copy)?.is_empty();
             // Publish revocation BEFORE removing files. An interrupted/failed
             // delete stays revoked and retryable, never admits late writers.

@@ -30,6 +30,30 @@ pub enum MessageOrigin {
     Synthetic,
 }
 
+/// Internal evidence from the server-owned send_file channel. The consumer
+/// checks it against descriptor-relative reads before trusting an origin.
+#[cfg(unix)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryFileStamp {
+    workspace: (u64, u64),
+    file: (u64, u64),
+    change_time: (i64, i64),
+}
+
+#[cfg(unix)]
+impl DeliveryFileStamp {
+    pub const METADATA_KEY: &'static str = "workspace_delivery_stamp";
+
+    pub fn from_metadata(root: &std::fs::Metadata, file: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            workspace: (root.dev(), root.ino()),
+            file: (file.dev(), file.ino()),
+            change_time: (file.ctime(), file.ctime_nsec()),
+        }
+    }
+}
+
 /// Inbound message from a channel to the agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundMessage {

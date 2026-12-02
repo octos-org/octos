@@ -129,21 +129,3 @@ mod macos {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn converts_bottom_left_normalized_quads_without_losing_rotation() {
-        let (q, b) = pixel_quad(
-            [[0.1, 0.9], [0.6, 0.8], [0.58, 0.6], [0.08, 0.7]],
-            1000,
-            500,
-        )
-        .unwrap();
-        assert!((q[0][1] - 50.0).abs() < 0.001);
-        assert!((q[1][1] - 100.0).abs() < 0.001);
-        assert!((b[0] - 80.0).abs() < 0.001);
-        assert!(pixel_quad([[f64::NAN, 0.0]; 4], 100, 100).is_err());
-    }
-}

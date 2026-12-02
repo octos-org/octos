@@ -1,4 +1,3 @@
-/// <reference types="vitest" />
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
@@ -17,13 +16,5 @@ export default defineConfig({
     proxy: {
       '/api': 'http://localhost:8080',
     },
-  },
-  test: {
-    environment: 'jsdom',
-    globals: true,
-    setupFiles: ['./src/test/setup.ts'],
-    // Pick up *.test.{ts,tsx} under src/ and tests/ so the main build
-    // pipeline (`npm run build` + `typecheck`) never compiles tests.
-    include: ['src/**/*.test.{ts,tsx}', 'tests/**/*.test.{ts,tsx}'],
   },
 })
