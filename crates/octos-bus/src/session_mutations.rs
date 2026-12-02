@@ -122,7 +122,10 @@ impl SessionManager {
     /// Enumerate a destructive scope without the tolerant sidebar loader.
     /// A base key includes idle topics in both layouts. Enumeration/read errors
     /// propagate before deleting any of the discovered transcripts.
-    pub async fn mutation_scope_keys(&self, requested: &[SessionKey]) -> Result<Vec<SessionKey>> {
+    pub(crate) async fn mutation_scope_keys(
+        &self,
+        requested: &[SessionKey],
+    ) -> Result<Vec<SessionKey>> {
         let requested = requested.to_vec();
         let root = self.data_dir();
         let flat_dir = self.sessions_dir.clone();

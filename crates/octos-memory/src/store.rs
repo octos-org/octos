@@ -808,7 +808,7 @@ impl EpisodeStore {
     ///
     /// `min_best_modality == None` matches [`Self::find_relevant`]
     /// semantics exactly.
-    pub async fn find_relevant_filtered(
+    pub(crate) async fn find_relevant_filtered(
         &self,
         cwd: &Path,
         query: &str,
@@ -1205,19 +1205,6 @@ impl EpisodeStore {
         Ok(found)
     }
 
-    /// Delete multiple episodes by their IDs.
-    ///
-    /// Returns the number of episodes that were actually deleted.
-    pub async fn delete_many(&self, episode_ids: &[String]) -> Result<usize> {
-        let mut deleted = 0;
-        for id in episode_ids {
-            if self.delete_by_id(id).await? {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
-    }
-
     /// Hybrid search across all episodes (not cwd-scoped).
     ///
     /// Backward-compatible wrapper around [`Self::find_relevant_hybrid_scored`]
@@ -1250,7 +1237,7 @@ impl EpisodeStore {
     /// combined score below the gate. Without this, the agent loop's
     /// "Relevant Past Experiences" gate (NEW-06 fix) would strand
     /// legitimately relevant keyword-only matches.
-    pub async fn find_relevant_hybrid_scored(
+    pub(crate) async fn find_relevant_hybrid_scored(
         &self,
         query: &str,
         query_embedding: Option<Vec<f32>>,

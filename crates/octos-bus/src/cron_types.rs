@@ -152,7 +152,7 @@ impl CronJob {
     /// message text, so a job called `loop_03_hi` may have nothing to do with
     /// `loop_03` — reaping on a name would delete whatever a user happened to
     /// mention in a message.
-    pub fn belongs_to_loop(&self, loop_id: &str) -> bool {
+    pub(crate) fn belongs_to_loop(&self, loop_id: &str) -> bool {
         self.origin.loop_id.as_deref() == Some(loop_id)
     }
 }
@@ -383,7 +383,7 @@ impl CronJob {
     }
 
     /// Returns true if this job is due to run.
-    pub fn is_due(&self, now_ms: i64) -> bool {
+    pub(crate) fn is_due(&self, now_ms: i64) -> bool {
         self.enabled
             && self
                 .state
