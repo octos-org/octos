@@ -13,7 +13,7 @@ Owner: repo maintainers. See also
 | `check-windows` | the same compile on Windows; on `main` after merge and nightly only |
 | `check-darwin` | the same compile on macOS; on `main` after merge and nightly only |
 | `frontend` | dashboard, swarm-app and octos-web typecheck; dashboard and swarm-app production builds; the embedded swarm-app assets match their build |
-| `kept-tests` | the kept Rust tests, run by exact name. Each group must pass exactly its listed count, so a deleted or renamed kept test fails the job |
+| `kept-tests` | the kept Rust tests, run by exact name. The run must pass exactly the listed count, so a deleted or renamed kept test fails the job |
 | `CI required` | succeeds only when `check`, `frontend` and `kept-tests` succeeded; also runs `scripts/ci-budget-check.py` |
 
 A PR waits on Linux only. A red `check-windows` or `check-darwin` on `main`
@@ -92,8 +92,8 @@ job.
 ### Changing the kept tests
 
 The kept test list is the `Run the kept tests` step of `kept-tests`. To add
-or drop a test, edit that step: the filter names and the expected count of
-the group. Tests outside that list are not run in CI and should not be added.
+or drop a test, edit that step: the filter names, the expected count and, for
+a new crate, its `-p` target. Tests outside that list are not run in CI and should not be added.
 
 ## Rules
 
