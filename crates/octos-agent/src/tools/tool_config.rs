@@ -100,12 +100,7 @@ pub(crate) fn configurable_fields(tool_name: &str) -> Option<&'static [ConfigFie
 }
 
 /// All tool names that have configurable fields.
-const CONFIGURABLE_TOOLS: &[&str] = &[
-    "deep_crawl",
-    "web_search",
-    "web_fetch",
-    "browser",
-];
+const CONFIGURABLE_TOOLS: &[&str] = &["deep_crawl", "web_search", "web_fetch", "browser"];
 
 static DEEP_CRAWL_FIELDS: [ConfigField; 2] = [
     ConfigField {
