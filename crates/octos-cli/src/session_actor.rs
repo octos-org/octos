@@ -2015,11 +2015,16 @@ impl SessionTaskQueryStore {
 
         let mut seen_task_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         while let Some(current) = queue.pop_front() {
-            // See `query_json`: walk every live supervisor for the session
-            // oldest-first, dedup by task id across supervisors.
+            // A session may have several live supervisors (an earlier-turn task
+            // still running while a later turn registered a fresh supervisor);
+            // walk them oldest-first and dedup by task id, since a restored
+            // copy of the same task can surface in more than one supervisor.
             for (supervisor, data_dir) in self.live_entries_for_session(&current) {
-                // Freshen stale cross-turn copies from the ledger (codex P2),
-                // same as `query_json` — this feeds reconnect replay.
+                // Freshen stale cross-turn copies from the ledger first (codex
+                // P2): a later supervisor's restored copy is frozen at restore
+                // time, so a finished task could otherwise surface as running
+                // once its owning supervisor drops. This feeds reconnect replay
+                // and `query_json`.
                 let _ = supervisor.refresh_from_persistence();
                 for task in supervisor.get_tasks_for_session(&current) {
                     if !seen_task_ids.insert(task.id.clone()) {
@@ -2038,15 +2043,27 @@ impl SessionTaskQueryStore {
         tasks
     }
 
-    /// The supervisor that owns `task_id`, refreshed first so a stale restored `Running` copy
-    /// reports its real state (cancel → `AlreadyTerminal`, relaunch from the latest copy).
+    /// The live supervisor that owns `task_id` (pruning dropped ones).
     fn owning_supervisor(&self, task_id: &str) -> Option<Arc<TaskSupervisor>> {
         self.live_supervisors().into_iter().find(|supervisor| {
+            // Freshen this task from the ledger first (codex P2): a stale
+            // restored `Running` copy in a later supervisor must not accept a
+            // cancel after the owning supervisor already drove it terminal —
+            // `cancel` then correctly returns `AlreadyTerminal` — and a stale
+            // cross-turn copy must not drive a relaunch off outdated state.
             let _ = supervisor.refresh_task_from_persistence(task_id);
             supervisor.get_task(task_id).is_some()
         })
     }
 
+    /// M7.9 / W2: locate the supervisor owning `task_id` and forward
+    /// `cancel(task_id)` to it. Returns `Ok(())` on success, mapping
+    /// supervisor errors back to the typed [`TaskCancelError`] enum so
+    /// the API layer can map them to HTTP status codes.
+    ///
+    /// Walks every live supervisor (pruning dropped ones) until it finds
+    /// the task. When no supervisor knows about `task_id`, returns
+    /// `Err(TaskCancelError::NotFound)`.
     pub fn cancel_task(&self, task_id: &str) -> Result<(), octos_agent::TaskCancelError> {
         self.owning_supervisor(task_id)
             .ok_or(octos_agent::TaskCancelError::NotFound)?
@@ -3449,7 +3466,7 @@ pub trait PipelineToolFactory: Send + Sync {
     }
 }
 
-/// Per-session tool registries cloned (cheap Arc bumps) from one shared base.
+/// Per-session tool registries backed by snapshot_excluding() — clones shared tools cheaply.
 pub struct SnapshotToolRegistryFactory {
     base: ToolRegistry,
 }
@@ -3459,8 +3476,9 @@ impl SnapshotToolRegistryFactory {
         Self { base }
     }
 
-    /// Re-bind cwd-bound tools to a per-user workspace; non-cwd tools (web,
-    /// MCP, plugins) are shared.
+    /// Create a base ToolRegistry with cwd-bound tools re-bound to a per-user
+    /// workspace directory. Non-cwd tools (web, MCP, plugins) are preserved.
+    /// The sandbox is created fresh for the per-user workspace path.
     fn create_registry_for_workspace(
         &self,
         workspace: &std::path::Path,
@@ -3469,6 +3487,7 @@ impl SnapshotToolRegistryFactory {
         self.base.rebind_cwd(workspace, sandbox)
     }
 
+    /// Keep custom workspace tool envelopes when applying a saved session policy.
     fn create_session_registry(
         &self,
         workspace: &std::path::Path,
@@ -7054,6 +7073,8 @@ impl SessionActor {
         let mut reply_metadata = serde_json::json!({});
         set_thread_id(&mut reply_metadata, cmid);
         let mut completion_metadata = serde_json::json!({"_completion": true});
+        // M8.10 PR #2: tag the completion with the turn's thread_id
+        // so ApiChannel stamps it onto the SSE `done` payload.
         set_thread_id(&mut completion_metadata, cmid);
 
         self.send_outbound(content.to_string(), None, reply_metadata)
