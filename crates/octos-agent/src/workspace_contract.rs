@@ -65,40 +65,6 @@ pub async fn enforce_spawn_task_contract(
     .await
 }
 
-/// Variant of [`enforce_spawn_task_contract`] that threads the originating
-/// spawn task's input args so domain validators (`HttpProbe`,
-/// `OminixVoiceExists`) can resolve `${args.<key>}` references against them.
-///
-/// Production callers in the agent loop should prefer
-/// [`enforce_spawn_task_contract_with_args_and_output`] (which also threads
-/// the tool's `named_outputs` for `${output.<key>}` interpolation). This
-/// entry point exists for callers that have args but no tool output to
-/// forward.
-#[allow(clippy::too_many_arguments)]
-pub async fn enforce_spawn_task_contract_with_args(
-    tools: &ToolRegistry,
-    tool_name: &str,
-    tool_call_id: &str,
-    files_to_send: &[PathBuf],
-    task_started_at: SystemTime,
-    supervisor: Option<(&TaskSupervisor, &str)>,
-    input_args: Option<&serde_json::Value>,
-    sandbox: Arc<dyn Sandbox>,
-) -> SpawnTaskContractResult {
-    enforce_spawn_task_contract_with_args_and_output(
-        tools,
-        tool_name,
-        tool_call_id,
-        files_to_send,
-        task_started_at,
-        supervisor,
-        input_args,
-        None,
-        sandbox,
-    )
-    .await
-}
-
 /// Full variant of [`enforce_spawn_task_contract`] that threads BOTH the
 /// originating spawn task's input args (for `${args.<key>}` interpolation)
 /// AND the tool's `named_outputs` (for `${output.<key>}` interpolation).
@@ -109,7 +75,7 @@ pub async fn enforce_spawn_task_contract_with_args(
 /// validator runner can interpolate templated URLs (e.g. `mofa_publish`
 /// emitting `deploy_url` then `HttpProbe { url_template = "${output.deploy_url}" }`).
 #[allow(clippy::too_many_arguments)]
-pub async fn enforce_spawn_task_contract_with_args_and_output(
+pub(crate) async fn enforce_spawn_task_contract_with_args_and_output(
     tools: &ToolRegistry,
     tool_name: &str,
     tool_call_id: &str,
@@ -138,7 +104,7 @@ pub async fn enforce_spawn_task_contract_with_args_and_output(
 /// Context-bearing contract variant: delivery tools receive the same turn scope
 /// as the originating foreground/background tool instead of a zero context.
 #[allow(clippy::too_many_arguments)]
-pub async fn enforce_spawn_task_contract_with_args_and_output_and_context(
+pub(crate) async fn enforce_spawn_task_contract_with_args_and_output_and_context(
     tools: &ToolRegistry,
     tool_name: &str,
     tool_call_id: &str,
@@ -640,7 +606,7 @@ pub async fn run_declared_validators(
 /// callers that have no plugin output to forward (turn-end validators,
 /// non-spawn contexts).
 #[allow(clippy::too_many_arguments)]
-pub async fn run_declared_validators_with_output(
+pub(crate) async fn run_declared_validators_with_output(
     tools: &ToolRegistry,
     workspace_root: &Path,
     validators: &[Validator],
@@ -734,7 +700,7 @@ impl ProjectRootValidatorReport {
         self.projects_run == 0
     }
 
-    pub fn first_failure_reason(&self) -> Option<String> {
+    pub(crate) fn first_failure_reason(&self) -> Option<String> {
         self.failures
             .first()
             .map(|(repo_label, reason)| format!("{repo_label}: {reason}"))

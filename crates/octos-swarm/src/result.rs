@@ -41,7 +41,7 @@ impl SubtaskStatus {
     /// [`DispatchOutcome::Success`] counts as completed. Remote /
     /// timeout errors are retryable; transport, protocol and SSRF
     /// errors are terminal and the primitive will not re-dispatch them.
-    pub fn from_dispatch(outcome: DispatchOutcome) -> Self {
+    pub(crate) fn from_dispatch(outcome: DispatchOutcome) -> Self {
         match outcome {
             DispatchOutcome::Success => Self::Completed,
             DispatchOutcome::RemoteError | DispatchOutcome::Timeout => Self::RetryableFailed,

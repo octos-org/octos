@@ -72,7 +72,7 @@ impl ValidationIssue {
 /// lists each one. When the schema walk finds nothing (e.g. a
 /// constraint the shallow walk cannot see), the serde error text is
 /// surfaced instead so the model still learns something actionable.
-pub fn parse_tool_args<T: DeserializeOwned>(
+pub(crate) fn parse_tool_args<T: DeserializeOwned>(
     tool_name: &str,
     schema: &Value,
     args: &Value,
@@ -99,7 +99,7 @@ pub fn parse_tool_args<T: DeserializeOwned>(
 }
 
 /// Format the collected issues as the model-facing message.
-pub fn invalid_args_message(tool_name: &str, issues: &[ValidationIssue]) -> String {
+pub(crate) fn invalid_args_message(tool_name: &str, issues: &[ValidationIssue]) -> String {
     let mut msg = format!("Invalid arguments for tool '{tool_name}':\n");
     for issue in issues {
         msg.push_str(&format!("- {}: {}", issue.path, issue.message));
@@ -124,7 +124,7 @@ pub fn invalid_args_message(tool_name: &str, issues: &[ValidationIssue]) -> Stri
 ///   against the schema's property names);
 /// - each supplied non-null value matches the property's declared
 ///   `type` (null is skipped: optional fields deserialize from null).
-pub fn validate_args_against_schema(schema: &Value, args: &Value) -> Vec<ValidationIssue> {
+pub(crate) fn validate_args_against_schema(schema: &Value, args: &Value) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return issues;
@@ -198,7 +198,7 @@ pub fn validate_args_against_schema(schema: &Value, args: &Value) -> Vec<Validat
 }
 
 /// Best did-you-mean candidate among `known` parameter names.
-pub fn did_you_mean(unknown: &str, known: &[&str]) -> Option<String> {
+pub(crate) fn did_you_mean(unknown: &str, known: &[&str]) -> Option<String> {
     known
         .iter()
         .filter(|candidate| is_near_miss(candidate, unknown))

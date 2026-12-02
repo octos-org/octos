@@ -125,13 +125,6 @@ impl WebSearchTool {
         }
     }
 
-    /// Turn results-page search (DuckDuckGo, Bing) on or off regardless of
-    /// the environment.
-    pub fn with_serp_scrape(mut self, on: bool) -> Self {
-        self.serp_scrape = Some(on);
-        self
-    }
-
     pub fn with_config(mut self, config: Arc<super::tool_config::ToolConfigStore>) -> Self {
         self.config = Some(config);
         self
@@ -139,13 +132,6 @@ impl WebSearchTool {
 
     pub fn with_provider_keys(mut self, provider_keys: HashMap<String, String>) -> Self {
         self.provider_keys = provider_keys;
-        self
-    }
-
-    /// Use this metasearch instead of the default one (tests, embedders
-    /// with their own fetcher or engines).
-    pub fn with_metasearch(self, metasearch: octos_research::metasearch::Metasearch) -> Self {
-        let _ = self.metasearch.set(metasearch);
         self
     }
 

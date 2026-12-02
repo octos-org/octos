@@ -45,7 +45,7 @@ pub const CREDENTIAL_POOL_SCHEMA_VERSION: u32 = 1;
 
 /// Default schema version used when deserializing rows that predate the
 /// `schema_version` field.
-pub fn default_credential_pool_schema_version() -> u32 {
+pub(crate) fn default_credential_pool_schema_version() -> u32 {
     CREDENTIAL_POOL_SCHEMA_VERSION
 }
 

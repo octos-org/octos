@@ -21,7 +21,7 @@ use super::manifest::{PluginManifest, SkillDiscovery, SkillHookDef, SkillMcpServ
 /// renames, and (b) the hints implicitly narrowed LLM curiosity vs. the
 /// "you have the filesystem, go look" model that Claude Code's skill loader
 /// uses successfully.
-pub const SKILL_EXPLORATION_PREAMBLE: &str = "\
+pub(crate) const SKILL_EXPLORATION_PREAMBLE: &str = "\
 Active plugin skill directories are listed below as cards. Each `skill_dir` \
 is read-accessible via `read_file`, `glob`, `list_dir`, `grep`. When you need \
 a format schema, a worked example, the available styles/templates, or any \
@@ -67,7 +67,7 @@ pub struct SkillExtras {
 /// push the same constant string; the loader's merge step folds duplicates
 /// before serialising into the system prompt). The card itself collapsed
 /// to 5 lines (name / purpose / tools / skill_dir).
-pub fn resolve_extras(manifest: &PluginManifest, skill_dir: &Path) -> SkillExtras {
+pub(crate) fn resolve_extras(manifest: &PluginManifest, skill_dir: &Path) -> SkillExtras {
     let mut extras = SkillExtras::default();
 
     for srv in &manifest.mcp_servers {

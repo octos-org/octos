@@ -137,7 +137,7 @@ pub struct PluginManifest {
 impl PluginManifest {
     /// Canonical identity used for ownership, qualified action resolution,
     /// and cache keys. Legacy manifests retain their `name` identity.
-    pub fn canonical_id(&self) -> &str {
+    pub(crate) fn canonical_id(&self) -> &str {
         self.id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
@@ -146,7 +146,7 @@ impl PluginManifest {
 
     /// Name used when resolving a plugin executable. Explicit names remain
     /// compatible with older packages that do not name their binary by `id`.
-    pub fn executable_name(&self) -> &str {
+    pub(crate) fn executable_name(&self) -> &str {
         if self.name.trim().is_empty() {
             self.canonical_id()
         } else {
@@ -157,7 +157,7 @@ impl PluginManifest {
     /// Validate the manifest name before using it as the skill half of a
     /// qualified UI action identity. Existing plugins without actions are
     /// intentionally outside this validation path.
-    pub fn validate_for_action_registration(&self) -> Result<(), ManifestValidationError> {
+    pub(crate) fn validate_for_action_registration(&self) -> Result<(), ManifestValidationError> {
         if self.actions.is_empty() {
             return Ok(());
         }
@@ -182,7 +182,7 @@ impl PluginManifest {
     /// check meant a discovery-only manifest became a silent no-op under
     /// strict mode, and a signed tool plugin with discovery had its skill
     /// card dropped without any warning.
-    pub fn has_extras(&self) -> bool {
+    pub(crate) fn has_extras(&self) -> bool {
         !self.mcp_servers.is_empty()
             || !self.hooks.is_empty()
             || self.prompts.as_ref().is_some_and(|p| !p.include.is_empty())
@@ -201,7 +201,7 @@ impl PluginManifest {
     ///
     /// Returns `None` when `make_type` is unset OR the manifest has zero
     /// tools (extras-only skills are not dispatcher targets).
-    pub fn make_target_tool_name(&self) -> Option<&str> {
+    pub(crate) fn make_target_tool_name(&self) -> Option<&str> {
         let make_type = self.make_type.as_deref()?;
         if self.tools.is_empty() {
             return None;
@@ -353,7 +353,7 @@ impl SkillActionBinding {
 
 impl SkillActionDef {
     /// Validate fields needed to register an action under a stable qualified ID.
-    pub fn validate_for_registration(&self) -> Result<(), ManifestValidationError> {
+    pub(crate) fn validate_for_registration(&self) -> Result<(), ManifestValidationError> {
         validate_action_text_field("id", &self.id)?;
         if self.id.contains('/') {
             return Err(ManifestValidationError::InvalidActionField(
@@ -491,7 +491,7 @@ pub struct PluginToolDef {
 /// agent does not synthesise an approval check (intent: medium semantics
 /// remain ambiguous; revisit per Tier 2/3 follow-up).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManifestRiskGate {
+pub(crate) enum ManifestRiskGate {
     /// Auto-approved — skip the interactive prompt.
     Low,
     /// Ambiguous; surfaced for display, no enforced gate.
@@ -519,7 +519,7 @@ impl ManifestRiskGate {
     }
 
     /// Whether this risk literal forces an interactive approval prompt.
-    pub fn requires_approval(self) -> bool {
+    pub(crate) fn requires_approval(self) -> bool {
         matches!(self, Self::HighOrCritical)
     }
 }
@@ -531,7 +531,7 @@ impl ManifestRiskGate {
 /// declares fields the harness cannot enforce safely; the plugin is
 /// rejected (loader logs and skips).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ManifestValidationError {
+pub(crate) enum ManifestValidationError {
     /// `env` allowlist contains a name that fails the syntactic check.
     /// First field: the offending name; second: human-readable reason.
     InvalidEnvName(String, &'static str),
@@ -564,7 +564,7 @@ impl PluginToolDef {
     /// shell-injection token (`=`, control chars) or a known process
     /// hijack vector (`LD_PRELOAD`, `DYLD_*` etc.) is rejected here so a
     /// malicious manifest cannot use the allowlist as a bypass channel.
-    pub fn validate_for_registration(&self) -> Result<(), ManifestValidationError> {
+    pub(crate) fn validate_for_registration(&self) -> Result<(), ManifestValidationError> {
         for name in &self.env {
             validate_manifest_env_name(name)?;
         }
@@ -583,7 +583,7 @@ impl PluginToolDef {
     /// `"medium"`, `"highly-exclusive"`, ...) is reported as unknown so
     /// operators can spot typos like `"exclusive "` (trailing space —
     /// previously silently downgraded to Safe).
-    pub fn classify_concurrency_class(&self) -> ConcurrencyClassClassification {
+    pub(crate) fn classify_concurrency_class(&self) -> ConcurrencyClassClassification {
         let Some(raw) = self.concurrency_class.as_deref() else {
             return ConcurrencyClassClassification::Unset;
         };
@@ -599,7 +599,7 @@ impl PluginToolDef {
 
 /// Result of [`PluginToolDef::classify_concurrency_class`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConcurrencyClassClassification {
+pub(crate) enum ConcurrencyClassClassification {
     /// No `concurrency_class` declared. Falls back to the trait default
     /// (`Safe`).
     Unset,
@@ -693,7 +693,7 @@ impl PluginToolDef {
     /// actually parses; the `x-octos-host-config-keys` extension is the
     /// explicit opt-in signal so other plugins don't accidentally receive
     /// secrets they didn't declare.
-    pub fn accepts_host_config_key(&self, key: &str) -> bool {
+    pub(crate) fn accepts_host_config_key(&self, key: &str) -> bool {
         let schema = &self.input_schema;
         // Explicit opt-in via x-octos-host-config-keys.
         if let Some(keys) = schema

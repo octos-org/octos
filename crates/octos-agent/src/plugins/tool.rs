@@ -187,21 +187,12 @@ impl PluginTool {
         self
     }
 
-    /// yolo GAP #2: when `true`, the manifest risk gate auto-allows without
-    /// prompting. Set for a DangerFullAccess / AllowAll ("yolo") context —
-    /// this takes precedence over the `approval_policy` so a dangerous
-    /// session (whose policy is `Never`) still runs high-risk plugins.
-    pub fn with_auto_approve_high_risk(mut self, auto_approve: bool) -> Self {
-        self.auto_approve_high_risk = auto_approve;
-        self
-    }
-
     /// Attach the load-time SHA-256 of the verified-exe bytes so the pre-spawn
     /// re-hash gate in [`Self::execute`] can detect a swap between load and
     /// exec. Pass `require_signed = true` when the host config has enabled
     /// strict integrity — the gate will then run unconditionally and an
     /// invocation with a missing hash hard-errors.
-    pub fn with_verified_sha256(mut self, hash: String, require_signed: bool) -> Self {
+    pub(crate) fn with_verified_sha256(mut self, hash: String, require_signed: bool) -> Self {
         self.verified_exe_sha256 = Some(hash);
         self.require_signed = require_signed;
         self
@@ -213,20 +204,20 @@ impl PluginTool {
     /// catches manifest tampering between load and invocation (which
     /// could otherwise reduce `risk`, expand `env`, or alter tool
     /// schemas without invalidating the executable hash).
-    pub fn with_manifest_sha256(mut self, hash: String, manifest_path: PathBuf) -> Self {
+    pub(crate) fn with_manifest_sha256(mut self, hash: String, manifest_path: PathBuf) -> Self {
         self.manifest_sha256 = Some(hash);
         self.manifest_path = Some(manifest_path);
         self
     }
 
     /// Set environment variables to block from plugin execution.
-    pub fn with_blocked_env(mut self, blocked: Vec<String>) -> Self {
+    pub(crate) fn with_blocked_env(mut self, blocked: Vec<String>) -> Self {
         self.blocked_env = blocked;
         self
     }
 
     /// Set extra environment variables to inject into plugin execution.
-    pub fn with_extra_env(mut self, env: Vec<(String, String)>) -> Self {
+    pub(crate) fn with_extra_env(mut self, env: Vec<(String, String)>) -> Self {
         self.extra_env = env;
         self
     }
@@ -234,7 +225,7 @@ impl PluginTool {
     /// Attach a host-owned Vertex token source. Multiple tools should receive
     /// clones of the same `Arc` so separate plugin processes reuse one OAuth
     /// token instead of exchanging the service-account key on every call.
-    pub fn with_vertex_token_source(
+    pub(crate) fn with_vertex_token_source(
         mut self,
         source: Arc<dyn TokenSource>,
         project_id: String,
@@ -246,7 +237,7 @@ impl PluginTool {
 
     /// Set the working directory for plugin processes.
     /// The directory is created automatically if it doesn't exist.
-    pub fn with_work_dir(mut self, dir: PathBuf) -> Self {
+    pub(crate) fn with_work_dir(mut self, dir: PathBuf) -> Self {
         self.work_dir = Some(dir);
         self
     }
@@ -272,7 +263,7 @@ impl PluginTool {
     /// S2 plumbing: set the synthesis LLM provider config injected into the
     /// plugin's args. Only honoured when the tool's manifest opts in via
     /// `x-octos-host-config-keys: ["synthesis_config"]`.
-    pub fn with_synthesis_config(mut self, cfg: SynthesisConfig) -> Self {
+    pub(crate) fn with_synthesis_config(mut self, cfg: SynthesisConfig) -> Self {
         self.synthesis_config = Some(cfg);
         self
     }
@@ -385,7 +376,7 @@ impl PluginTool {
 
     /// Create a copy of this plugin tool with a different work directory.
     /// Used to give each user session its own workspace for plugin output.
-    pub fn clone_with_work_dir(&self, work_dir: PathBuf) -> Self {
+    pub(crate) fn clone_with_work_dir(&self, work_dir: PathBuf) -> Self {
         Self {
             plugin_name: self.plugin_name.clone(),
             tool_def: self.tool_def.clone(),
@@ -412,7 +403,7 @@ impl PluginTool {
     /// [`ToolRegistry::apply_permissions_to_plugin_tools`] so a `never` /
     /// DangerFullAccess session's plugin tools honor the same
     /// `ApprovalPolicy` the shell/coding tools already do.
-    pub fn clone_with_permissions(
+    pub(crate) fn clone_with_permissions(
         &self,
         approval_policy: ApprovalPolicy,
         auto_approve_high_risk: bool,
