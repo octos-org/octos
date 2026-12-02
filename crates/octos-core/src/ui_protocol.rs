@@ -3305,6 +3305,7 @@ pub struct TaskOutputReadResult {
 /// `include` filter. Unknown tokens are silently dropped per UPCR-2026-009.
 pub mod hydrate_sections {
     pub const MESSAGES: &str = "messages";
+    pub const COMPLETE_MESSAGES: &str = "complete_messages";
     pub const THREADS: &str = "threads";
     pub const TURNS: &str = "turns";
     pub const PENDING_APPROVALS: &str = "pending_approvals";

@@ -1480,7 +1480,7 @@ case "$TRIPLE" in
         hint "Build from source with the canonical feature set:"
         hint "  cargo install --path crates/octos-cli \\"
         hint "      --features \"api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3\""
-        hint "(matches scripts/milestone-ci.sh; \`api\` is required for \`octos serve\`.)"
+        hint "(\`api\` is required for \`octos serve\`.)"
         ;;
 esac
 

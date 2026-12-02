@@ -311,7 +311,28 @@ async fn handle_session_hydrate(
                 }
             };
         let data_dir = sessions_guard.data_dir();
-        let session = sessions_guard.get_or_create(&params.session_id).await;
+        let resident = sessions_guard.get_or_create(&params.session_id).await;
+        // An explicit export can read sealed segments without expanding the
+        // resident Session or changing the normal reconnect memory budget.
+        let archived;
+        let session = if include_set.complete_messages && resident.is_partial() {
+            let Some(full) = sessions_guard
+                .load_full(&params.session_id)
+                .await
+                .filter(|full| !full.is_partial())
+            else {
+                let _ = send_rpc_error(
+                    ws,
+                    Some(id),
+                    runtime_unavailable_error("Complete session history is unavailable"),
+                );
+                return;
+            };
+            archived = full;
+            &archived
+        } else {
+            &*resident
+        };
         work_mode = features
             .session_work_mode_v1
             .then(|| WorkMode::from_stored(session.work_mode.as_deref()));
@@ -703,5 +724,5 @@ async fn handle_session_hydrate(
         projection_thread_sequences,
         work_mode,
     };
-    send_hydrate_result(ws, id, result).await;
+    send_hydrate_result(ws, id, result, include_set.complete_messages).await;
 }
