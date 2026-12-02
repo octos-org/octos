@@ -68,9 +68,15 @@ JSON, images and `crates/octos-cli/static/`.
 
 8. Added lines in source files must not mention sha256, fingerprint,
    checksum or digest outside auth, crypto, signature, updater, download or
-   release code (`crypto-ok` label for a real cryptography need).
-9. No new file, struct, enum, trait or mod named with Gate, Latch, Receipt,
-   Evidence, Attestation, Provenance, Contract, Enforcer, Preflight or Ratchet.
+   release code (`crypto-ok` label only for real external cryptography).
+   The same paths are the only ones that may add inode checks (`.ino()`,
+   `inode`) or confirm/authorized/marker files (`*.confirm`, `*.authorized`,
+   `*.approved`, `*.marker` names, `marker_file`).
+9. No new file, struct, enum, trait or mod named with Gate, Guard, Guardrail,
+   Barrier, Sentinel, Audit, Ledger, Proof, Manifest, Verifier, Invariant,
+   Checkpoint, Fence, Latch, Receipt, Evidence, Attestation, Provenance, Contract,
+   Enforcer, Preflight or Ratchet (plurals too). No label exempts it: rename
+   or delete and resubmit.
 10. Only @BH3GEI, @anantheparty, @ymote and @alan0x add new files under
     `scripts/` or `.github/`.
 11. No smoke tests (Yao 12-01): no new file, CI job, test or function named
@@ -79,9 +85,10 @@ JSON, images and `crates/octos-cli/static/`.
     more comment lines than code lines fails: deleting comments is not
     slimming (core maintainers can add `comment-cut-ok`).
 
-Rules 6 (files over 1,500 lines) and 9 (naming) accept the `core-review-ok`
-label when @BH3GEI added it and the author is @BH3GEI, @anantheparty or
-@ymote.
+`core-review-ok` exempts only the size limits: Markdown over 100 lines
+(rule 5), files over 1,500 lines and new files over 800 lines (rule 6). It
+counts only when @BH3GEI added it and the author is @BH3GEI, @anantheparty
+or @ymote. Rules 8, 9 and 11 have no label exemption.
 
 Rules 8–10 skip net-deletion PRs. See also the hard rules at the top of
 `AGENTS.md`.

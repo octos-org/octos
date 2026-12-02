@@ -14,18 +14,13 @@ use super::oup_session::{OupFrontend, OupSession};
 
 pub(crate) struct OupPeerHost {
     state: Arc<crate::api::AppState>,
-    permissions: octos_agent::EffectivePermissions,
     peers: Mutex<HashMap<SessionKey, (CancellationToken, JoinHandle<()>)>>,
 }
 
 impl OupPeerHost {
-    pub(crate) fn new(
-        state: Arc<crate::api::AppState>,
-        permissions: octos_agent::EffectivePermissions,
-    ) -> Self {
+    pub(crate) fn new(state: Arc<crate::api::AppState>) -> Self {
         Self {
             state,
-            permissions,
             peers: Mutex::new(HashMap::new()),
         }
     }
@@ -56,12 +51,11 @@ impl OupPeerHost {
             return None;
         }
         let state = self.state.clone();
-        let permissions = self.permissions;
         let stop = CancellationToken::new();
         let stopped = stop.clone();
         let (ready, receiver) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            if let Err(error) = serve_peer(state, event, permissions, stopped, ready).await {
+            if let Err(error) = serve_peer(state, event, stopped, ready).await {
                 eprintln!("Peer session failed: {error}");
             }
         });
@@ -202,13 +196,12 @@ impl OupFrontend for PeerFrontend {
 async fn serve_peer(
     state: Arc<crate::api::AppState>,
     event: PeerStagedEvent,
-    permissions: octos_agent::EffectivePermissions,
     stop: CancellationToken,
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) -> Result<()> {
     let key = SessionKey(format!("{}#{}", event.session_id.base_key(), event.topic));
     let session =
-        match OupSession::open(state, key, std::path::Path::new(&event.cwd), permissions).await {
+        match OupSession::open(state, key, std::path::Path::new(&event.cwd), None, true).await {
             Ok(session) => session,
             Err(error) => {
                 let _ = ready.send(Err(error.to_string()));

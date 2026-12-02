@@ -28,15 +28,6 @@ use std::collections::BTreeMap;
 /// allowed and rendered as-is.
 pub mod stage {
     pub const INIT: &str = "init";
-    pub const VALIDATING: &str = "validating";
-    pub const SEARCHING: &str = "searching";
-    pub const FETCHING: &str = "fetching";
-    pub const CRAWLING: &str = "crawling";
-    pub const CHASING: &str = "chasing";
-    pub const SYNTHESIZING: &str = "synthesizing";
-    pub const BUILDING_REPORT: &str = "building_report";
-    pub const DELIVERING: &str = "delivering";
-    pub const CLEANUP: &str = "cleanup";
     pub const COMPLETE: &str = "complete";
 }
 
