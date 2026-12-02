@@ -52,9 +52,10 @@ async fn handle_session_list(cx: &UiCommandCx<'_>, connection_is_external: bool,
         );
         return;
     }
-    // Per-project (`appui.sessions_in_cwd`) scoping. When the client sends a `cwd` AND the server
-    // flag is on AND the connection negotiated `session.workspace_cwd.v1`, the listing is scoped to
-    // `<cwd>/.octos`.
+    // Per-project (`appui.sessions_in_cwd`) scoping. When the client sends a
+    // `cwd` AND the server flag is on AND the connection negotiated
+    // `session.workspace_cwd.v1`, the listing is scoped to `<cwd>/.octos`.
+    // Absent cwd / flag off → `None` → byte-identical legacy listing.
     let cwd_scope =
         or_reply!(ws, id, resolve_session_list_cwd_root(state, features, connection_profile_id, &params));
     // When the listing is project-scoped, the effective profile is the one

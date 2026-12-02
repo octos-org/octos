@@ -20737,8 +20737,11 @@ async fn handle_raw_appui_rpc_with_identity(
                 or_reply!(ws, id, parse_raw_params(request), return true);
             onboarding_workspace_create_result(state, &params.parent, &params.name)
         }
-        // Unreachable: the `raw_method_is_dispatched` guard at the top of this function admits
-        // exactly the methods handled above.
+        // Unreachable: the `raw_method_is_dispatched` guard at the top of this
+        // function admits exactly the methods handled above. A method reaching
+        // here means the guard and this match have drifted — a bug, and (for
+        // session-ingress creds) a scope-bypass, so fail loudly rather than
+        // silently routing it to the typed surface.
         other => unreachable!("raw_method_is_dispatched admitted an unhandled method: {other}"),
     };
 
@@ -44876,8 +44879,14 @@ fn send_ledger_event_durable(
     finish_ledger_event_send(ws, ledger, metric, cursor, result)
 }
 
-/// Async twin of [`send_ledger_event_durable`] for the live-forwarder task: the stdio lane parks
-/// this task cooperatively via [`WsConnection::send_durable_offloaded`] instead of blocking.
+/// Async twin of [`send_ledger_event_durable`] for the live-forwarder task
+/// (#2065): identical prep, metrics, and
+/// `replay_lossy` semantics — keep the two in lockstep — but the enqueue
+/// goes through [`WsConnection::send_durable_offloaded`], whose stdio lane
+/// parks THIS task cooperatively (non-blocking probe + async sleep) instead
+/// of a blocking `SyncSender::send` — never an executor-worker stall, and
+/// cancellable with an atomic enqueue so abort+join leaves nothing
+/// detached in flight.
 async fn send_ledger_event_durable_offloaded(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
