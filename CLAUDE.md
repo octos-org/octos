@@ -58,7 +58,7 @@ Alongside octos-agent:
 - **octos-bus**: Message bus, channels (Telegram/Discord/Feishu/Email/WeCom/Matrix/...), sessions, coalescing, cron, heartbeat
 - **octos-plugin**: Plugin SDK — manifest parsing, discovery, gating (binary/env/OS checks)
 
-Bundled skills in `crates/app-skills/` (weather, time, news, deep-search, etc.) and `crates/platform-skills/` (voice).
+Bundled skills in `crates/app-skills/` (weather, news, deep-search, etc.) and `crates/platform-skills/` (voice).
 
 Commands: chat, init, status, gateway, serve, clean, completions, cron, channels, auth (login/logout/status), skills (list/install/remove).
 
