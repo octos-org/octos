@@ -474,6 +474,10 @@ pub struct Config {
     #[serde(default)]
     pub appui: AppUiConfig,
 
+    /// Operator-owned configuration for read-only, per-session browser streaming.
+    #[serde(default)]
+    pub browser_view: octos_agent::tools::browser::view::BrowserViewConfig,
+
     /// Plugin loader policy. When `plugins.require_signed = true`, plugins
     /// without a `manifest.sha256` declaration are rejected at load time
     /// (instead of the legacy "warn and proceed" path). Default: false

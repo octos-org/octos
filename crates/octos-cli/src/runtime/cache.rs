@@ -145,6 +145,8 @@ pub struct SessionRuntimeCache {
     /// relocates to `<cwd>/.octos`; no-hint sessions are unaffected. Default
     /// `false` (legacy per-profile storage).
     sessions_in_cwd: bool,
+    /// The server-wide process quotas and exact per-store browser bindings.
+    pub browser_views: Option<Arc<octos_agent::tools::browser::managed::SessionBrowsers>>,
     /// Cancellation signal for the background sweep task. Notified
     /// when the cache is dropped so the task can shut down cleanly
     /// instead of leaking onto the runtime.
@@ -374,6 +376,7 @@ impl SessionRuntimeCache {
             byte_budget: DEFAULT_BYTE_BUDGET_BYTES,
             // Default OFF: legacy per-profile storage. `octos serve` opts in
             // via `with_sessions_in_cwd(config.appui.sessions_in_cwd)`.
+            browser_views: None,
             sessions_in_cwd: false,
             shutdown,
             sweep_task: std::sync::Mutex::new(sweep_task),
@@ -387,6 +390,18 @@ impl SessionRuntimeCache {
     pub fn with_sessions_in_cwd(mut self, sessions_in_cwd: bool) -> Self {
         self.sessions_in_cwd = sessions_in_cwd;
         self
+    }
+
+    pub fn with_browser_view(
+        mut self,
+        config: &octos_agent::tools::browser::view::BrowserViewConfig,
+    ) -> Result<Self> {
+        if config.enabled {
+            self.browser_views = Some(Arc::new(
+                octos_agent::tools::browser::managed::SessionBrowsers::new(config.clone())?,
+            ));
+        }
+        Ok(self)
     }
 
     /// Override the total heuristic weight budget. A zero budget is valid for
@@ -681,7 +696,7 @@ impl SessionRuntimeCache {
                     // Boxed: the session bootstrap future is large, and every
                     // request that opens a session awaits it inside its own
                     // future, on worker-thread (and 2 MiB test-thread) stacks.
-                    let result = Box::pin(SessionRuntime::bootstrap_with_permissions_and_sandbox(
+                    let result = Box::pin(SessionRuntime::bootstrap_for_store(
                         profile,
                         session_key.clone(),
                         workspace_hint,
@@ -691,6 +706,7 @@ impl SessionRuntimeCache {
                         // session relocates its store to `<cwd>/.octos` only
                         // when this is on; no-hint sessions ignore it.
                         self.sessions_in_cwd,
+                        self.browser_views.as_deref(),
                     ))
                     .await;
                     match result {
