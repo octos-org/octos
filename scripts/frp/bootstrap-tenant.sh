@@ -159,7 +159,7 @@ else
 fi
 
 # ── Step 2: Build octos binaries ──────────────────────────────────────
-BINARIES=(octos news_fetch deep-search deep_crawl send_email weather)
+BINARIES=(octos news_fetch deep-search deep_crawl weather)
 
 if [ "$SKIP_BUILD" = false ]; then
     echo ""
@@ -169,7 +169,7 @@ if [ "$SKIP_BUILD" = false ]; then
 
     # Also build app-skills
     (cd "$REPO_ROOT" && cargo build --release \
-        -p news -p deep-search -p deep-crawl -p send-email \
+        -p news -p deep-search -p deep-crawl \
         -p weather 2>&1 | tail -3)
     echo "    Build complete"
 else

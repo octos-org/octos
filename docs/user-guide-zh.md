@@ -21,11 +21,9 @@
     - [新闻获取](#121-新闻获取)
     - [深度搜索](#122-深度搜索)
     - [深度爬取](#123-深度爬取)
-    - [发送邮件](#124-发送邮件)
     - [天气](#127-天气)
     - [微信桥接](#128-微信桥接wechat-bridge)
     - [智能家居](#129-智能家居)
-    - [Harness Starter](#1211-harness-starter启动模板)
 13. [平台技能 (ASR/TTS)](#13-平台技能-asrtts)
 14. [自定义技能安装](#14-自定义技能安装)
 15. [配置参考](#15-配置参考)
@@ -1089,9 +1087,9 @@ octos cron enable <job-id> --disable
 
 内置应用技能作为编译好的二进制文件随 `octos` 一起发布。Gateway 启动时会写入 `<octos_home>/bundled-app-skills/<name>/`，运维或用户自定义技能安装到当前 profile 的 `~/.octos/profiles/<profile>/data/skills/`，因此重新部署不会覆盖自定义内容。完整列表见 `BUNDLED_APP_SKILLS`（`crates/octos-agent/src/bundled_app_skills.rs`）：
 
-> **自动安装的内置技能：** news、deep-search、deep-crawl、send-email、weather、smart-home。加上平台技能 `voice`。
+> **自动安装的内置技能：** news、deep-search、deep-crawl、weather、smart-home。加上平台技能 `voice`。
 
-下文的 12.8（微信桥接）和 12.11（启动模板）描述的是 `crates/app-skills/` 下**仅在 workspace 中作为示例的 crate**，并未列入 `BUNDLED_APP_SKILLS`。它们以源码形式随仓库分发，作为模板或传输助手，不会被 gateway 自动安装为运行时技能。
+下文的 12.8（微信桥接）描述的是 `crates/app-skills/` 下**仅在 workspace 中的 crate**，并未列入 `BUNDLED_APP_SKILLS`。它以源码形式随仓库分发，作为传输助手，不会被 gateway 自动安装为运行时技能。
 
 ### 12.1 新闻获取
 
@@ -1273,67 +1271,6 @@ octos cron enable <job-id> --disable
 
 ---
 
-### 12.4 发送邮件
-
-**工具名称：** `send_email`
-
-通过 SMTP 或飞书邮件 API 发送邮件。
-
-#### 参数
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `to` | 字符串 | *（必填）* | 收件人邮箱地址 |
-| `subject` | 字符串 | *（必填）* | 邮件主题 |
-| `body` | 字符串 | *（必填）* | 邮件正文（纯文本或 HTML） |
-| `provider` | `"smtp"` / `"feishu"` | 自动 | 根据可用环境变量自动检测 |
-| `html` | 布尔值 | false | 将正文视为 HTML |
-| `attachments` | 数组 | 无 | 文件附件（仅 SMTP） |
-
-#### SMTP 环境变量
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
-#### 飞书邮件环境变量
-
-```bash
-export LARK_APP_ID="cli_..."
-export LARK_APP_SECRET="..."
-export LARK_FROM_ADDRESS="your-feishu-email@company.com"
-# 可选：LARK_REGION="global" 使用 larksuite.com（默认：feishu.cn）
-```
-
-#### 聊天使用示例
-
-```
-用户：发一封邮件给 john@example.com，主题是"会议纪要"，包含今天的会议总结
-
-机器人：[使用 send_email 工具]
-       邮件已发送至 john@example.com，主题为"会议纪要"。
-```
-
-```
-用户：发送 HTML 格式的新闻简报给 newsletter@example.com
-
-机器人：[使用 send_email，html=true]
-       HTML 邮件已发送至 newsletter@example.com。
-```
-
-```
-用户：把 report.pdf 邮件发给团队负责人
-
-机器人：[使用 send_email，attachments=[{path: "/path/to/report.pdf"}]]
-       已将附带 report.pdf 附件的邮件发送至 team-lead@example.com。
-```
-
----
-
 ### 12.7 天气
 
 **工具名称：** `get_weather`、`get_forecast`
@@ -1434,19 +1371,6 @@ export LARK_FROM_ADDRESS="your-feishu-email@company.com"
 机器人：[使用 smart_home_control_device，device_id="lamp_1"，params={"brightness": 30}]
        Sent to lamp_1: brightness=30
 ```
-
-### 12.11 Harness Starter（启动模板）
-
-`crates/app-skills/harness-starter-{audio, coding, generic, report}/` 下的四个启动模板，每个都是一个可工作的 harnessed 技能示例（含合同测试、清单和 SKILL.md），可作为自定义领域技能的起点：
-
-- `harness-starter-generic` —— 适合任意文本任务的最小回声式 harness
-- `harness-starter-coding` —— 与 worktree 集成的代码任务 harness
-- `harness-starter-report` —— 带产物输出的报告生成 harness
-- `harness-starter-audio` —— 带附件校验的音频任务 harness
-
-它们仅为模板 —— 每个 `SKILL.md` 都注明「适配该模板时请替换为真实的 ……」。完整的技能开发指南见 [docs/app-skill-dev-guide-zh.md](./app-skill-dev-guide-zh.md)。
-
----
 
 ## 13. 平台技能 (ASR/TTS)
 
@@ -2051,15 +1975,6 @@ chmod +x .octos/skills/translator/main
 | `WECOM_AGENT_SECRET` | 企业微信应用密钥 |
 | `EMAIL_USERNAME` | 邮件账户用户名 |
 | `EMAIL_PASSWORD` | 邮件账户密码 |
-| **邮件（send-email 技能）** | |
-| `SMTP_HOST` | SMTP 服务器主机名 |
-| `SMTP_PORT` | SMTP 服务器端口 |
-| `SMTP_USERNAME` | SMTP 用户名 |
-| `SMTP_PASSWORD` | SMTP 密码 |
-| `SMTP_FROM` | SMTP 发件人地址 |
-| `LARK_APP_ID` | 飞书邮件应用 ID |
-| `LARK_APP_SECRET` | 飞书邮件应用密钥 |
-| `LARK_FROM_ADDRESS` | 飞书邮件发件人地址 |
 | **语音** | |
 | `ASR_API_URL` | 独立批量 ASR 服务基址；设置后转录不再走 OMiniX |
 | `OMINIX_API_URL` | OminiX ASR/TTS API 地址 |
@@ -2107,7 +2022,6 @@ chmod +x .octos/skills/translator/main
 │   ├── news/                   # news_fetch
 │   ├── deep-search/            # 多步研究（插件协议 v2）
 │   ├── deep-crawl/             # 站点爬取 + 合成（插件协议 v2）
-│   ├── send-email/             # SMTP 发送
 │   ├── weather/                # Open-Meteo 天气
 │   ├── smart-home/             # 通过 profile 桥接列出/控制设备
 ├── skills/                     # 用户安装的自定义技能
@@ -2122,7 +2036,7 @@ chmod +x .octos/skills/translator/main
     └── chat_history            # Readline 历史（CLI）
 ```
 
-> **运行时目录里看不到**：`harness-starter-{audio,coding,generic,report}` 与 `wechat-bridge` 都是仅在 workspace 中的示例/工具 crate，位于 `crates/app-skills/`。它们能被 `cargo build --workspace` 编译，但不在 `BUNDLED_APP_SKILLS` 中，因此 gateway 不会把它们写入 `~/.octos/bundled-app-skills/`。需要看模板请直接打开源码树。
+> **运行时目录里看不到**：`wechat-bridge` 是仅在 workspace 中的工具 crate，位于 `crates/app-skills/`。它能被 `cargo build --workspace` 编译，但不在 `BUNDLED_APP_SKILLS` 中，因此 gateway 不会把它写入 `~/.octos/bundled-app-skills/`。
 
 ---
 

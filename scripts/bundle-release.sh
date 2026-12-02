@@ -19,7 +19,6 @@ BINARIES=(
   news_fetch
   deep-search
   deep_crawl
-  send_email
   voice
   weather
   office

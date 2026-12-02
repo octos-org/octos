@@ -21,11 +21,9 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
     - [News Fetch](#121-news-fetch)
     - [Deep Search](#122-deep-search)
     - [Deep Crawl](#123-deep-crawl)
-    - [Send Email](#124-send-email)
     - [Weather](#127-weather)
     - [WeChat Bridge](#128-wechat-bridge)
     - [Smart Home](#129-smart-home)
-    - [Harness Starters](#1211-harness-starters)
 13. [Platform Skills (ASR/TTS)](#13-platform-skills-asrtts)
 14. [Custom Skill Installation](#14-custom-skill-installation)
 15. [Configuration Reference](#15-configuration-reference)
@@ -1243,9 +1241,9 @@ Check for new issues in the GitHub repo and summarize any urgent ones.
 
 Bundled app skills ship as compiled binaries alongside the `octos` binary. On gateway startup they are written into `<octos_home>/bundled-app-skills/<name>/`, while operator or user customizations are installed into the active profile's `~/.octos/profiles/<profile>/data/skills/` directory so a re-deploy never overwrites them. The full list lives in `BUNDLED_APP_SKILLS` (`crates/octos-agent/src/bundled_app_skills.rs`):
 
-> **Bundled (auto-installed):** news, deep-search, deep-crawl, send-email, weather, smart-home. Plus the platform-skill `voice`.
+> **Bundled (auto-installed):** news, deep-search, deep-crawl, weather, smart-home. Plus the platform-skill `voice`.
 
-Sections 12.8 (WeChat Bridge) and 12.11 (Harness Starters) below describe **workspace example crates** under `crates/app-skills/` that are *not* in `BUNDLED_APP_SKILLS` — they ship in the source tree as templates / transport helpers, not as auto-installed runtime skills.
+Section 12.8 (WeChat Bridge) below describes a **workspace crate** under `crates/app-skills/` that is *not* in `BUNDLED_APP_SKILLS` — it ships in the source tree as a transport helper, not as an auto-installed runtime skill.
 
 ### 12.1 News Fetch
 
@@ -1434,68 +1432,6 @@ Bot: [uses deep_crawl with url="https://docs.example.com", max_depth=4, max_page
 
 ---
 
-### 12.4 Send Email
-
-**Tool name:** `send_email`
-
-Sends emails via SMTP or Feishu/Lark Mail API.
-
-#### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `to` | string | *(required)* | Recipient email address |
-| `subject` | string | *(required)* | Email subject |
-| `body` | string | *(required)* | Email body (plain text or HTML) |
-| `provider` | `"smtp"` / `"feishu"` | auto | Auto-detected from available env vars |
-| `html` | boolean | false | Treat body as HTML |
-| `attachments` | array | none | File attachments (SMTP only) |
-
-#### SMTP Environment Variables
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
-#### Feishu Mail Environment Variables
-
-```bash
-export LARK_APP_ID="cli_..."
-export LARK_APP_SECRET="..."
-export LARK_FROM_ADDRESS="your-feishu-email@company.com"
-# Optional: LARK_REGION="global" for larksuite.com (default: feishu.cn)
-```
-
-#### Sample Chat Usage
-
-```
-User: Send an email to john@example.com with the subject "Meeting Notes"
-      and include today's meeting summary
-
-Bot: [uses send_email tool]
-     Email sent to john@example.com with subject "Meeting Notes".
-```
-
-```
-User: Send an HTML newsletter to newsletter@example.com
-
-Bot: [uses send_email with html=true]
-     Sent HTML email to newsletter@example.com.
-```
-
-```
-User: Email the report.pdf to the team lead
-
-Bot: [uses send_email with attachments=[{path: "/path/to/report.pdf"}]]
-     Sent email with attachment report.pdf to team-lead@example.com.
-```
-
----
-
 ### 12.7 Weather
 
 **Tools:** `get_weather`, `get_forecast`
@@ -1596,19 +1532,6 @@ User: 把客厅的灯调暗一点
 Bot: [uses smart_home_control_device with device_id="lamp_1", params={"brightness": 30}]
      Sent to lamp_1: brightness=30
 ```
-
-### 12.11 Harness Starters
-
-Four starter-template skills under `crates/app-skills/harness-starter-{audio, coding, generic, report}/`. Each is a working example of a harnessed skill (with the contract tests, manifest, and SKILL.md) that you can copy and adapt for a custom domain skill:
-
-- `harness-starter-generic` — minimal echo-style harness for any text task
-- `harness-starter-coding` — code-task harness with worktree integration
-- `harness-starter-report` — report-generation harness with artifact production
-- `harness-starter-audio` — audio-task harness with attachment validation
-
-These are intended as templates — the `SKILL.md` for each says "Replace with a real ... when adapting the starter." See [docs/app-skill-dev-guide.md](./app-skill-dev-guide.md) for the full skill development guide.
-
----
 
 ## 13. Platform Skills (ASR/TTS)
 
@@ -2240,15 +2163,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | `WECOM_AGENT_SECRET` | WeCom agent secret |
 | `EMAIL_USERNAME` | Email account username |
 | `EMAIL_PASSWORD` | Email account password |
-| **Email (send-email skill)** | |
-| `SMTP_HOST` | SMTP server hostname |
-| `SMTP_PORT` | SMTP server port |
-| `SMTP_USERNAME` | SMTP username |
-| `SMTP_PASSWORD` | SMTP password |
-| `SMTP_FROM` | SMTP from address |
-| `LARK_APP_ID` | Feishu mail app ID |
-| `LARK_APP_SECRET` | Feishu mail app secret |
-| `LARK_FROM_ADDRESS` | Feishu mail from address |
 | **Voice** | |
 | `ASR_API_URL` | Dedicated batch-ASR service base URL; overrides OMiniX for transcription |
 | `OMINIX_API_URL` | OminiX ASR/TTS API URL |
@@ -2299,7 +2213,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 │   ├── news/                   # news_fetch
 │   ├── deep-search/            # multi-step research (plugin protocol v2)
 │   ├── deep-crawl/             # site crawl + synthesis (plugin protocol v2)
-│   ├── send-email/             # SMTP send
 │   ├── weather/                # Open-Meteo weather
 │   ├── smart-home/             # List/control devices via profile bridge
 ├── skills/                     # User-installed custom skills (precedence:
@@ -2315,7 +2228,7 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
     └── chat_history            # Readline history (CLI)
 ```
 
-> **Not present in the runtime tree:** `harness-starter-{audio,coding,generic,report}` and `wechat-bridge` are workspace-only example/utility crates under `crates/app-skills/`. They build with `cargo build --workspace` but are not part of `BUNDLED_APP_SKILLS`, so the gateway never copies them into `~/.octos/bundled-app-skills/`. Don't expect to find them at runtime — open the source tree if you want the templates.
+> **Not present in the runtime tree:** `wechat-bridge` is a workspace-only utility crate under `crates/app-skills/`. It builds with `cargo build --workspace` but is not part of `BUNDLED_APP_SKILLS`, so the gateway never copies it into `~/.octos/bundled-app-skills/`.
 
 ---
 

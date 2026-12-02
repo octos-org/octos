@@ -362,19 +362,6 @@ like Robrix render native Approve/Deny buttons, others show a text fallback):
 | `EMAIL_USERNAME` | Email account username |
 | `EMAIL_PASSWORD` | Email account password |
 
-### Email (send-email skill)
-
-| Variable | Description |
-|----------|-------------|
-| `SMTP_HOST` | SMTP server hostname |
-| `SMTP_PORT` | SMTP server port |
-| `SMTP_USERNAME` | SMTP username |
-| `SMTP_PASSWORD` | SMTP password |
-| `SMTP_FROM` | SMTP from address |
-| `LARK_APP_ID` | Feishu mail app ID |
-| `LARK_APP_SECRET` | Feishu mail app secret |
-| `LARK_FROM_ADDRESS` | Feishu mail from address |
-
 ### Voice
 
 | Variable | Description |

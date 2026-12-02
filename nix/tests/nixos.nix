@@ -40,7 +40,7 @@ pkgs.testers.nixosTest {
     machine.succeed("octos --version")
 
     # Verify app-skills binaries are installed when enableAppSkills = true
-    for bin in ["news_fetch", "deep-search", "deep_crawl", "send_email", "weather"]:
+    for bin in ["news_fetch", "deep-search", "deep_crawl", "weather"]:
         machine.succeed(f"command -v {bin}")
 
     # Verify the service is actually responding on the custom port

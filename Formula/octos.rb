@@ -26,8 +26,8 @@ class Octos < Formula
   end
 
   def install
-    # The release bundle ships `octos` alongside its 6 skill binaries
-    # (news_fetch, deep-search, deep_crawl, send_email,
+    # The release bundle ships `octos` alongside its 5 skill binaries
+    # (news_fetch, deep-search, deep_crawl,
     # voice, weather). At `octos serve` startup, bootstrap discovers
     # those skills as SIBLINGS of the resolved `octos` executable
     # (current_exe().parent()). Keep all of them together in libexec and

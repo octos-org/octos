@@ -19,7 +19,6 @@ let
     "news_fetch"
     "deep-search"
     "deep-crawl"
-    "send-email"
     "weather"
     "smart-home"
   ];
@@ -27,7 +26,6 @@ let
     "news_fetch"
     "deep-search"
     "deep_crawl"
-    "send_email"
     "weather"
     "smart_home"
   ];
