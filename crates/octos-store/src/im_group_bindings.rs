@@ -117,7 +117,7 @@ pub enum Target {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub enum Receipt {
+pub enum AppliedChange {
     Pairing(Pairing),
     Binding(Binding),
     Revoked { id: Uuid, revision: u64 },
@@ -137,7 +137,7 @@ pub enum Rejection {
 #[derive(Deserialize, Serialize)]
 struct RecordedRequest {
     mutation: Mutation,
-    result: Receipt,
+    result: AppliedChange,
 }
 
 /// Constructed by an adapter after verifying the original provider message
@@ -194,7 +194,7 @@ impl GroupBindings {
         request_id: &str,
         mutation: Mutation,
         now: DateTime<Utc>,
-    ) -> Result<Result<Receipt, Rejection>> {
+    ) -> Result<Result<AppliedChange, Rejection>> {
         if !identifier(request_id) {
             return Ok(Err(Rejection::Invalid));
         }
@@ -412,7 +412,7 @@ fn pair(
     state: &mut WorkspaceBindings,
     destination: &Destination,
     now: DateTime<Utc>,
-) -> Result<Result<Receipt, Rejection>> {
+) -> Result<Result<AppliedChange, Rejection>> {
     if !identifier(&destination.id)
         || !identifier(&destination.sender_id)
         || !valid_installation(&destination.installation)
@@ -437,7 +437,7 @@ fn pair(
     };
     save(table, &key("challenge", &pair.challenge)?, workspace)?;
     state.pairings.push(pair.clone());
-    Ok(Ok(Receipt::Pairing(pair)))
+    Ok(Ok(AppliedChange::Pairing(pair)))
 }
 
 fn set(
@@ -448,7 +448,7 @@ fn set(
     destination: &Destination,
     members: &BTreeMap<String, Role>,
     now: DateTime<Utc>,
-) -> Result<Result<Receipt, Rejection>> {
+) -> Result<Result<AppliedChange, Rejection>> {
     if members.len() > MAX_MEMBERS || !members.keys().all(|id| identifier(id)) {
         return Ok(Err(Rejection::Invalid));
     }
@@ -502,14 +502,14 @@ fn set(
         }
     };
     state.revision = revision;
-    Ok(Ok(Receipt::Binding(binding)))
+    Ok(Ok(AppliedChange::Binding(binding)))
 }
 
 fn revoke(
     table: &mut Table<'_, &str, &str>,
     state: &mut WorkspaceBindings,
     id: Uuid,
-) -> Result<Result<Receipt, Rejection>> {
+) -> Result<Result<AppliedChange, Rejection>> {
     let Some(index) = state.bindings.iter().position(|binding| binding.id == id) else {
         return Ok(Err(Rejection::NotFound));
     };
@@ -517,7 +517,7 @@ fn revoke(
     let binding = state.bindings.remove(index);
     table.remove(key("group", &binding.group.group)?.as_str())?;
     state.revision = revision;
-    Ok(Ok(Receipt::Revoked { id, revision }))
+    Ok(Ok(AppliedChange::Revoked { id, revision }))
 }
 
 fn find_binding(
