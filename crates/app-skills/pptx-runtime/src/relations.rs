@@ -439,9 +439,6 @@ pub fn page(ctx: &Context, cycle: &Value, spec: &Spec, qa: &Value, i: usize) -> 
     )
 }
 
-pub fn validate_responses(signals: &[Value], observations: &Value) -> Result<()> {
-    validate_responses_with_route(signals, observations, false)
-}
 pub fn validate_responses_with_route(
     signals: &[Value],
     observations: &Value,

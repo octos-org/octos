@@ -56,7 +56,7 @@ echo "==> Target: $TRIPLE"
 # only covers runtime deps for release-binary installs; for the
 # build-from-source path we install rustup here when the operator opted
 # in via --install-deps. Otherwise, fail fast with a clear hint instead
-# of letting milestone-ci.sh die on `cargo: command not found`.
+# of letting the build die on `cargo: command not found`.
 ensure_cargo() {
     # rustup installs to ~/.cargo/bin which may not be on PATH yet for
     # this shell (e.g. fresh install). Try to source the env script too.
@@ -106,8 +106,13 @@ else
     fi
 fi
 
-# ── Build (delegates to milestone-ci.sh release-bundle) ──────────────
-./scripts/milestone-ci.sh release-bundle
+# ── Build ─────────────────────────────────────────────────────────────
+FEATURES="${FEATURES:-api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3}"
+SKILL_CRATES="${SKILL_CRATES:--p news_fetch -p deep-search -p deep-crawl -p send-email -p account-manager -p voice -p clock -p weather -p office -p smart-home -p skill-evolve}"
+cargo build --release -p octos-cli --features "$FEATURES"
+cargo build --release -p octos-sandbox
+# shellcheck disable=SC2086
+cargo build --release ${SKILL_CRATES}
 
 # ── Bundle (same binary list as .github/workflows/ci.yml:179-182) ────
 TARBALL="octos-bundle-${TRIPLE}.tar.gz"

@@ -226,7 +226,7 @@ Origin 应使用 HTTPS。浏览器认证 token 按 Origin 存储；URL 变化后
 
 ## 运行时工具配置
 
-`octos chat` 和 `octos acp` 在启动时解析运行时 profile，用于控制工具授权和
+`octos chat` 在启动时解析运行时 profile，用于控制工具授权和
 agent 设置。模型请求使用固定的常用工具与调用入口；其他工具的 schema
 通过发现操作返回，不再全部附加到每次请求中。
 
