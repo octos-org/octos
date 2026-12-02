@@ -7807,6 +7807,7 @@ pub(crate) async fn ws_handler_for_session_ingress(
         .or_else(|| session_id.profile_id().map(ToOwned::to_owned));
     let auth_identity = connection_profile_id.clone().map(|id| AuthIdentity::User {
         id,
+        account_created_at: None,
         role: UserRole::User,
     });
     let features = ConnectionUiFeatures::from_headers_and_query(&headers, uri.query());

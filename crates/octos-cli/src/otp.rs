@@ -15,7 +15,7 @@ use octos_core::constant_time_eq;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::user_store::{UserRole, UserStore};
+use crate::user_store::{User, UserRole, UserStore};
 
 pub use octos_services::config::{DashboardAuthConfig, SmtpConfig};
 
@@ -28,6 +28,8 @@ struct PendingOtp {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ActiveSession {
     pub user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_created_at: Option<DateTime<Utc>>,
     pub role: UserRole,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -511,6 +513,7 @@ impl AuthManager {
         let token = generate_session_token();
         let session = ActiveSession {
             user_id: user.id.clone(),
+            account_created_at: Some(user.created_at),
             role: user.role.clone(),
             created_at: now,
             expires_at: now + Duration::hours(self.session_expiry_hours as i64),
@@ -556,6 +559,7 @@ impl AuthManager {
         let token = generate_session_token();
         let session = ActiveSession {
             user_id: user.id.clone(),
+            account_created_at: Some(user.created_at),
             role: user.role.clone(),
             created_at: now,
             expires_at: now + Duration::hours(self.session_expiry_hours as i64),
@@ -586,13 +590,15 @@ impl AuthManager {
         let now = Utc::now();
         // Record the login on the user, matching the OTP paths, so admin /
         // user audit views show an accurate last_login_at after a solo login.
-        if let Some(mut user) = self.user_store.get(user_id)? {
+        let mut user = self.user_store.get(user_id)?;
+        if let Some(user) = &mut user {
             user.last_login_at = Some(now);
-            self.user_store.save(&user)?;
+            self.user_store.save(user)?;
         }
         let token = generate_session_token();
         let session = ActiveSession {
             user_id: user_id.to_owned(),
+            account_created_at: user.map(|u| u.created_at),
             role,
             created_at: now,
             expires_at: now + Duration::hours(self.session_expiry_hours as i64),
@@ -612,7 +618,14 @@ impl AuthManager {
     /// Validate a session token. Returns (user_id, role) if valid.
     /// Re-reads user role from disk to reflect role changes / deletions.
     pub async fn validate_session(&self, token: &str) -> Option<(String, UserRole)> {
-        let user_id = {
+        self.validated_session_user(token)
+            .await
+            .map(|user| (user.id, user.role))
+    }
+
+    /// Return the account whose identity and role were checked for this token.
+    pub(crate) async fn validated_session_user(&self, token: &str) -> Option<User> {
+        let (user_id, account_created_at, issued_at) = {
             let sessions = self.sessions.read().await;
             let session = sessions.get(token)?;
             if Utc::now() > session.expires_at {
@@ -625,19 +638,24 @@ impl AuthManager {
                 }
                 return None;
             }
-            session.user_id.clone()
+            (
+                session.user_id.clone(),
+                session.account_created_at,
+                session.created_at,
+            )
         };
 
-        // Re-check that user still exists and get current role
-        match self.user_store.get(&user_id) {
-            Ok(Some(user)) => Some((user.id, user.role)),
-            _ => {
-                // User deleted — revoke session
-                let mut sessions = self.sessions.write().await;
-                sessions.remove(token);
-                None
+        let user = self.user_store.get(&user_id).ok().flatten().filter(|user| {
+            match account_created_at {
+                Some(created) => user.created_at == created,
+                // Older session files only record when the bearer was issued.
+                None => user.created_at <= issued_at,
             }
+        });
+        if user.is_none() {
+            self.sessions.write().await.remove(token);
         }
+        user
     }
 
     /// Revoke EVERY session of a user (T-0923): deleting an account must

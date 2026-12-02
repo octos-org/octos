@@ -40,7 +40,12 @@ pub enum AuthIdentity {
     /// Admin token — full access to all endpoints.
     Admin,
     /// Authenticated user session.
-    User { id: String, role: UserRole },
+    User {
+        id: String,
+        role: UserRole,
+        /// Captured at authentication. Profile-only credentials have no account generation.
+        account_created_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
 }
 
 /// Backward-compatible default when the operator has not configured a
@@ -1255,6 +1260,7 @@ async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity>
         if !test_token.is_empty() && constant_time_eq(token.as_bytes(), test_token.as_bytes()) {
             return Some(AuthIdentity::User {
                 id: "e2e-test".into(),
+                account_created_at: None,
                 role: UserRole::User,
             });
         }
@@ -1262,8 +1268,12 @@ async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity>
 
     // 2. Check user session
     if let Some(ref auth_mgr) = state.auth_manager {
-        if let Some((user_id, role)) = auth_mgr.validate_session(token).await {
-            return Some(AuthIdentity::User { id: user_id, role });
+        if let Some(user) = auth_mgr.validated_session_user(token).await {
+            return Some(AuthIdentity::User {
+                id: user.id,
+                role: user.role,
+                account_created_at: Some(user.created_at),
+            });
         }
     }
 
@@ -1372,8 +1382,14 @@ async fn user_auth_middleware(
             || uri_str.starts_with("/api/files")
             || uri_str.starts_with("/api/tasks")
         {
+            let account_created_at = state
+                .user_store
+                .as_ref()
+                .and_then(|users| users.get(&profile_id).ok().flatten())
+                .map(|user| user.created_at);
             req.extensions_mut().insert(AuthIdentity::User {
                 id: profile_id,
+                account_created_at,
                 role: UserRole::User,
             });
             return Ok(next.run(req).await);
@@ -1401,18 +1417,14 @@ async fn admin_auth_middleware(
     let method = req.method().clone();
 
     match resolve_identity(&state, &token).await {
-        Some(AuthIdentity::Admin) => {
-            req.extensions_mut().insert(AuthIdentity::Admin);
-            Ok(next.run(req).await)
-        }
-        Some(AuthIdentity::User {
-            role: UserRole::Admin,
-            id,
-        }) => {
-            req.extensions_mut().insert(AuthIdentity::User {
-                id,
+        Some(
+            identity @ (AuthIdentity::Admin
+            | AuthIdentity::User {
                 role: UserRole::Admin,
-            });
+                ..
+            }),
+        ) => {
+            req.extensions_mut().insert(identity);
             Ok(next.run(req).await)
         }
         _ => {

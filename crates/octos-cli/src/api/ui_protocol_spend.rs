@@ -21,18 +21,28 @@ fn principal(
 ) -> Result<Option<String>, RpcError> {
     match identity {
         AuthIdentity::Admin => Ok(Some("admin".into())),
-        AuthIdentity::User { id, role } => {
+        AuthIdentity::User {
+            account_created_at: None,
+            ..
+        } => Ok(None),
+        AuthIdentity::User {
+            id,
+            role,
+            account_created_at: Some(generation),
+        } => {
             let Some(users) = &state.user_store else {
                 return Ok(None);
             };
             let Some(user) = users.get(id).map_err(storage)? else {
                 return Ok(None);
             };
-            if id != profile && !(*role == UserRole::Admin && user.role == UserRole::Admin) {
+            if *generation != user.created_at
+                || (id != profile && !(*role == UserRole::Admin && user.role == UserRole::Admin))
+            {
                 return Ok(None);
             }
             Ok(Some(
-                serde_json::to_string(&(id, user.created_at)).map_err(storage)?,
+                serde_json::to_string(&(id, generation)).map_err(storage)?,
             ))
         }
     }
@@ -89,19 +99,22 @@ impl OwnerSession {
     }
 
     fn outstanding(&self, state: &AppState) -> Result<Vec<SpendApproval>, RpcError> {
-        if principal(state, &self.identity, &self.profile)?.is_none()
-            || !self
-                .dir
-                .join(USAGE_LEDGER_FILE)
-                .try_exists()
-                .map_err(storage)?
+        if !self
+            .dir
+            .join(USAGE_LEDGER_FILE)
+            .try_exists()
+            .map_err(storage)?
         {
             return Ok(Vec::new());
         }
-        PersistentUsageLedger::open_sync(&self.dir)
-            .map_err(storage)?
-            .session_spend_approvals(&self.profile, &self.session.0)
-            .map_err(storage)
+        let approvals = PersistentUsageLedger::open_sync(&self.dir)
+            .and_then(|db| db.session_spend_approvals(&self.profile, &self.session.0));
+        // Check the connection's generation after taking the snapshot so a
+        // replacement account's approvals cannot reach an earlier connection.
+        if principal(state, &self.identity, &self.profile)?.is_none() {
+            return Ok(Vec::new());
+        }
+        approvals.map_err(storage)
     }
 }
 

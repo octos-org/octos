@@ -4147,6 +4147,7 @@ fn build_portal_state(
         AuthIdentity::User {
             id,
             role: UserRole::Admin,
+            ..
         } => {
             let accessible_profiles = all_profiles
                 .into_iter()
@@ -4189,6 +4190,7 @@ fn build_portal_state(
         AuthIdentity::User {
             id,
             role: UserRole::User,
+            ..
         } => {
             let own_profile = ps
                 .get(id)
