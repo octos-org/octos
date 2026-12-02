@@ -488,6 +488,11 @@ const APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE: &str = "profile/sub_providers/r
 const APPUI_METHOD_SNAPSHOT_LIST: &str = "snapshot/list";
 /// `snapshot/restore`: restore the session workspace to a snapshot (#1768).
 const APPUI_METHOD_SNAPSHOT_RESTORE: &str = "snapshot/restore";
+use super::storage_accounting::{
+    APPUI_FEATURE_STORAGE_CLEANUP_V1, APPUI_FEATURE_STORAGE_USAGE_V1,
+    APPUI_METHOD_STORAGE_CLEANUP_APPLY, APPUI_METHOD_STORAGE_CLEANUP_PREVIEW,
+    APPUI_METHOD_STORAGE_USAGE,
+};
 /// `peer/prepare` (#1800): stage a peer-agent spin-off — write the durable
 /// task brief under the profile data dir (`peers/<slug>/brief.md`) and
 /// optionally create a fenced git worktree for it. Touches NO session state:
@@ -681,6 +686,9 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE,
     APPUI_METHOD_SNAPSHOT_LIST,
     APPUI_METHOD_SNAPSHOT_RESTORE,
+    APPUI_METHOD_STORAGE_USAGE,
+    APPUI_METHOD_STORAGE_CLEANUP_PREVIEW,
+    APPUI_METHOD_STORAGE_CLEANUP_APPLY,
     octos_core::ui_protocol::methods::PEER_TEAM_LIST,
     octos_core::ui_protocol::methods::PEER_TEAM_LEADER_SET,
     octos_core::ui_protocol::methods::PEER_TEAM_MESSAGE,
@@ -3041,6 +3049,17 @@ impl ConnectionUiFeatures {
             push_capability_feature(
                 &mut capabilities.supported_features,
                 APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1,
+            );
+            // UPCR-2026-R9F618644: storage accounting and plan-bound
+            // cleanup are advertised independently — a server can ship
+            // reads without mutation by withholding the cleanup flag.
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                APPUI_FEATURE_STORAGE_USAGE_V1,
+            );
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                APPUI_FEATURE_STORAGE_CLEANUP_V1,
             );
         }
         if self.stdio_transport {
@@ -10859,7 +10878,7 @@ fn parse_llm_selection_params(
     Ok(params)
 }
 
-fn parse_raw_params<T>(request: &RpcRequest<Value>) -> Result<T, RpcError>
+pub(crate) fn parse_raw_params<T>(request: &RpcRequest<Value>) -> Result<T, RpcError>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -16153,7 +16172,7 @@ struct RawSnapshotRestoreParams {
 /// data dir the snapshot git-dirs live under, and the session's workspace
 /// root. Listing works even when the opt-in is currently off (snapshots from
 /// an earlier enabled run remain restorable).
-fn snapshot_context_for_session(
+pub(crate) fn snapshot_context_for_session(
     state: &Arc<AppState>,
     connection_profile_id: Option<&str>,
     session_id: &SessionKey,
@@ -22184,6 +22203,24 @@ async fn handle_raw_appui_rpc_with_identity(
             raw_profile_sub_providers_remove(state, request, connection_profile_id).await
         }
         APPUI_METHOD_SNAPSHOT_LIST => raw_snapshot_list(state, request, connection_profile_id),
+        APPUI_METHOD_STORAGE_USAGE => {
+            super::storage_accounting::raw_storage_usage(state, request, connection_profile_id)
+        }
+        APPUI_METHOD_STORAGE_CLEANUP_PREVIEW => {
+            super::storage_accounting::raw_storage_cleanup_preview(
+                state,
+                request,
+                connection_profile_id,
+            )
+        }
+        APPUI_METHOD_STORAGE_CLEANUP_APPLY => {
+            super::storage_accounting::raw_storage_cleanup_apply(
+                state,
+                request,
+                connection_profile_id,
+            )
+            .await
+        }
         APPUI_METHOD_SNAPSHOT_RESTORE => {
             raw_snapshot_restore(state, request, connection_profile_id).await
         }
@@ -22917,6 +22954,9 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE
             | APPUI_METHOD_SNAPSHOT_LIST
             | APPUI_METHOD_SNAPSHOT_RESTORE
+            | APPUI_METHOD_STORAGE_USAGE
+            | APPUI_METHOD_STORAGE_CLEANUP_PREVIEW
+            | APPUI_METHOD_STORAGE_CLEANUP_APPLY
             | APPUI_METHOD_PEER_PREPARE
             | APPUI_METHOD_PEER_GATHER
             | APPUI_METHOD_PEER_MODEL_SET
@@ -29020,6 +29060,14 @@ async fn turn_admission_refusal(
 /// Snapshot of sessions that currently have an in-flight (non-terminal) turn in
 /// the process-global active-turns registry. One lock acquisition; used to feed
 /// the whole-job orchestration status without re-locking per session.
+/// T-0988: does `session_id` have an in-flight turn? Public sibling of
+/// [`active_turn_sessions`] that hides the private entry type.
+pub(crate) async fn session_has_active_turn(session_id: &SessionKey) -> bool {
+    active_turn_sessions(&active_turns_registry())
+        .await
+        .contains(session_id)
+}
+
 async fn active_turn_sessions(
     active_turns: &SharedActiveTurns,
 ) -> std::collections::HashSet<SessionKey> {

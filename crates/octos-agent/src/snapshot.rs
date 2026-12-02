@@ -805,6 +805,40 @@ impl SnapshotManager {
         Ok(snapshots)
     }
 
+    /// UPCR-2026-R9F618644 (T-0988): delete exactly the planned snapshot
+    /// refs — each removal names the ref AND the expected object id, so a
+    /// ref that moved since the preview is left alone (fail-closed). The
+    /// restore pin namespace is outside `SNAPSHOT_REF_PREFIX` and stays
+    /// untouched. Unreachable objects keep a 7-day grace before `gc` may
+    /// reclaim them, so a cleanup never makes an in-flight restore fail.
+    /// Returns the ids actually removed.
+    pub fn delete_snapshots(&self, ids: &[SnapshotId]) -> Result<Vec<SnapshotId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let out = self.run_git(&[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            SNAPSHOT_REF_PREFIX,
+        ])?;
+        let mut removed = Vec::new();
+        for id in ids {
+            let Some(ref_name) = out.lines().find_map(|line| {
+                let (ref_name, object) = line.split_once('\0')?;
+                (object == id.as_str()).then_some(ref_name.to_string())
+            }) else {
+                continue;
+            };
+            self.run_git(&["update-ref", "-d", &ref_name, id.as_str()])?;
+            removed.push(id.clone());
+        }
+        if !removed.is_empty() {
+            self.run_git(&["reflog", "expire", "--expire=now", "--all"])?;
+            self.run_git(&["gc", "--prune=7.days.ago", "--quiet"])?;
+        }
+        Ok(removed)
+    }
+
     // ------------------------------------------------------------------
     // internals
     // ------------------------------------------------------------------
