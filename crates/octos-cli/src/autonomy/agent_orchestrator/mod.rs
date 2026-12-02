@@ -1120,10 +1120,12 @@ impl InProcessAgentOrchestrator {
     ) -> std::io::Result<()> {
         let store = SupervisorStore::new(root_dir);
         let supervisor_state = store.load_state()?;
-        let workspace_compat = WorkspaceCompat::build(&supervisor_state)?;
         // Validate requests before installing any restored runtime state.
         for continuation in supervisor_state.continuations.values() {
-            workspace_compat.request_scope(continuation)?;
+            persisted_request_scope(continuation)?;
+        }
+        for child in supervisor_state.children.values() {
+            persisted_child_scope(child)?;
         }
         let mut state = self.state();
         state.supervisor_store = Some(store);
@@ -1134,8 +1136,8 @@ impl InProcessAgentOrchestrator {
                 .filter(|c| c.group_id == crate::peers::workspace_team::MESSAGE_KIND)
                 .map(|c| c.continuation_id.clone()),
         );
-        restore_runtime_from_supervisor_state(&mut state, &supervisor_state, &workspace_compat);
-        seed_delivered_terminal_marks(&mut state, &supervisor_state, &workspace_compat);
+        restore_runtime_from_supervisor_state(&mut state, &supervisor_state);
+        seed_delivered_terminal_marks(&mut state, &supervisor_state);
         // #15 SF1 — DETERMINISTIC restart re-enqueue order.
         // `supervisor_state.continuations` is a HashMap, so iterating
         // `.values()` enqueues in a nondeterministic order and the restored
@@ -1160,7 +1162,7 @@ impl InProcessAgentOrchestrator {
         });
         for continuation in reenqueue {
             if let Some(mut request) = master_continuation_request_from_persisted(continuation) {
-                if let Some(scope) = workspace_compat.request_scope(continuation)? {
+                if let Some(scope) = persisted_request_scope(continuation)? {
                     request = request
                         .with_metadata("workspace_scope", scope.key())
                         .with_metadata("workspace", scope.display_path());
@@ -2521,47 +2523,9 @@ impl InProcessAgentOrchestrator {
             if drained.is_empty() {
                 break;
             }
-            for mut item in drained {
+            for item in drained {
                 if pending_continuation_is_schedulable(&*state, &item) {
-                    // #2066 round 3 (codex fix 3) — bind-at-drain for legacy
-                    // UNBOUND goal continuations. A persisted `goal_id: None`
-                    // item passed every identity gate as a WILDCARD (the
-                    // schedulability check binds identity only for `Some`,
-                    // the dispatch recheck treats `None` as match-any, and
-                    // `record_goal_turn`'s live path charges unbound), so a
-                    // legacy item enqueued for a since-cleared goal would
-                    // launch against — and charge — a create-after-clear
-                    // REPLACEMENT. Resolve the binding here, under the same
-                    // lock as the pop: the live goal takes the binding ONLY
-                    // if it already existed when the item was enqueued
-                    // (goal.created_at_ms <= the item's creation time);
-                    // otherwise the item predates the live goal — it belongs
-                    // to a cleared predecessor — and is completed as stale
-                    // without launching or charging anything.
-                    match bind_unbound_goal_continuation_at_drain(state, session_id, &mut item) {
-                        UnboundGoalBinding::Keep => kept.push(item),
-                        UnboundGoalBinding::Stale => {
-                            if let Some(store) = state.supervisor_store.as_ref() {
-                                let _ = store.record_continuation_completed(
-                                    item.group_id.as_str(),
-                                    item.dedupe_key.as_str(),
-                                    now_ms_u64(),
-                                    Some(
-                                        "discarded:unbound_goal_continuation_stale (#2066)".into(),
-                                    ),
-                                    0,
-                                );
-                            }
-                            tracing::debug!(
-                                session_key = %session_id.0,
-                                profile_id = %profile_id,
-                                reason = ?item.reason,
-                                continuation_id = ?item.id,
-                                "dropping legacy unbound goal continuation at drain: \
-                                 the live goal postdates it (#2066 round 3)"
-                            );
-                        }
-                    }
+                    kept.push(item);
                 } else {
                     // #1159 codex P2 follow-up: only TOMBSTONE drops whose
                     // owning entity is genuinely gone (goal cleared and
@@ -9236,72 +9200,6 @@ fn in_flight_marker_is_live(
     })
 }
 
-/// #2066 round 3 (codex fix 3) — outcome of resolving a legacy UNBOUND
-/// (`goal_id: None`) goal continuation against the session's live goal at
-/// drain time. See the call site in `drain_ready_continuations_locked`.
-enum UnboundGoalBinding {
-    /// Item is not a goal continuation, already bound, or was bound here to
-    /// the live goal (which provably existed when the item was enqueued).
-    Keep,
-    /// The live goal POSTDATES the item (a create-after-clear replacement),
-    /// belongs to another profile, or the item's timestamp is
-    /// unrepresentable — the item belongs to a cleared predecessor and must
-    /// be completed without launching or charging.
-    Stale,
-}
-
-/// #2066 round 3 (codex fix 3) — bind-at-drain: stamp a legacy unbound goal
-/// continuation with the live goal's id IFF that goal already existed when
-/// the continuation was enqueued. #2066 round 4 (codex fix 1b) — the
-/// predicate is STRICT (`goal.created_at_ms < item.created_at`): a
-/// replacement goal minted in the same millisecond as the item must NOT
-/// steal it. The round-3 `<=` was justified by "set_goal enqueues in its own
-/// creation tick" — but set_goal's own enqueues are BOUND (`Some(goal_id)`)
-/// and never take this `None` path; legacy unbound items predate goal_id
-/// threading entirely, so a same-tick unbound item cannot legitimately
-/// belong to a goal created in that tick. On a tie the item dies stale —
-/// dropping a charge beats misattributing it. Item creation time
-/// (`created_at`, preserved across reinsert AND restored from the durable
-/// `queued_at_ms` on restart — fix 1a) is the comparison anchor, not
-/// `enqueued_at`.
-fn bind_unbound_goal_continuation_at_drain(
-    state: &AutonomyRuntimeState,
-    session_id: &SessionKey,
-    item: &mut QueuedMasterContinuation,
-) -> UnboundGoalBinding {
-    if !matches!(
-        item.reason,
-        MasterContinuationReason::GoalContinue | MasterContinuationReason::GoalWrapUp
-    ) {
-        return UnboundGoalBinding::Keep;
-    }
-    if item.goal_id.is_some() {
-        return UnboundGoalBinding::Keep;
-    }
-    // Schedulability already required a live goal for goal reasons; a miss
-    // here (racing removal) is conservatively stale.
-    let Some(goal) = state.goals.get(session_id) else {
-        return UnboundGoalBinding::Stale;
-    };
-    if goal.profile_id != item.profile_id.as_str() {
-        return UnboundGoalBinding::Stale;
-    }
-    let item_created_ms = item
-        .created_at
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
-    match item_created_ms {
-        Some(created_ms) if goal.created_at_ms < created_ms => {
-            item.goal_id = Some(
-                crate::autonomy::master_continuation_scheduler::GoalId::from(goal.goal_id.as_str()),
-            );
-            UnboundGoalBinding::Keep
-        }
-        _ => UnboundGoalBinding::Stale,
-    }
-}
-
 /// #2064(a) — the clear path's half of the dispatcher serialization: claim
 /// the SAME in-flight marker the continuation dispatcher holds, under the
 /// same state lock that removes the goal record.
@@ -10696,15 +10594,6 @@ fn scatter_proof_key(key: &str, hash: u64) -> String {
     format!("{prefix}/{hash}/{epoch}")
 }
 
-/// Restore-time aliases connect durable workspace hashes to canonical
-/// scopes. Conflicting evidence makes restoration ambiguous.
-#[derive(Default)]
-struct WorkspaceCompat {
-    children: HashMap<String, Option<WorkspaceScope>>,
-    aliases: HashMap<(String, u64), Option<WorkspaceScope>>,
-    peers: std::collections::HashSet<String>,
-}
-
 // A peer can carry a child-session backend stamp. Its server-assigned
 // role and tool label identify the peer.
 fn legacy_peer_workspace_provenance(child: &ChildAgentRecord) -> bool {
@@ -10725,232 +10614,20 @@ fn legacy_peer_workspace_provenance(child: &ChildAgentRecord) -> bool {
     }
 }
 
-fn workspace_scope_for_child(child: &ChildAgentRecord) -> std::io::Result<Option<WorkspaceScope>> {
-    match supervisor_metadata_str(&child.metadata, "workspace_scope") {
-        Some(key) => WorkspaceScope::from_key(key),
-        None if legacy_peer_workspace_provenance(child) => child
-            .workspace_path
-            .as_deref()
-            .map(WorkspaceScope::from_peer_stamp)
-            .transpose()
-            .map(Option::flatten),
-        None => Ok(WorkspaceScope::from_raw(child.workspace_path.as_deref())),
-    }
+fn persisted_child_scope(child: &ChildAgentRecord) -> std::io::Result<Option<WorkspaceScope>> {
+    supervisor_metadata_str(&child.metadata, "workspace_scope")
+        .map_or(Ok(None), WorkspaceScope::from_key)
 }
 
-impl WorkspaceCompat {
-    fn build(snapshot: &SupervisorState) -> std::io::Result<Self> {
-        let mut compat = Self::default();
-        for (key, child) in &snapshot.children {
-            let peer = legacy_peer_workspace_provenance(child);
-            let explicit = supervisor_metadata_str(&child.metadata, "workspace_scope");
-            let scope = workspace_scope_for_child(child)?;
-            compat.add(
-                child.group_id.as_str(),
-                scatter_scope_hash(scope.as_ref()),
-                scope.clone(),
-            )?;
-            if explicit.is_none() {
-                compat.add(
-                    child.group_id.as_str(),
-                    scatter_cwd_hash(&child.workspace_path),
-                    scope.clone(),
-                )?;
-            }
-            if peer {
-                compat.peers.insert(key.clone());
-            }
-            compat.children.insert(key.clone(), scope);
-        }
-        // A child ID can move between workspaces. Its recorded observations
-        // keep earlier joins attached to the workspace that produced them.
-        for child in snapshot.children.values() {
-            for observation in child
-                .metadata
-                .get("workspace_history")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let mut historical = ChildAgentRecord::new(&child.group_id, &child.child_id, 0);
-                historical.workspace_path = observation
-                    .get("workspace_path")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                historical.label = observation
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                for key in ["workspace_scope", "backend_kind", "role", "nickname"] {
-                    if let Some(value) = observation.get(key) {
-                        historical.metadata.insert(key.into(), value.clone());
-                    }
-                }
-                let scope = workspace_scope_for_child(&historical)?;
-                compat.add(
-                    &child.group_id,
-                    scatter_scope_hash(scope.as_ref()),
-                    scope.clone(),
-                )?;
-                if supervisor_metadata_str(&historical.metadata, "workspace_scope").is_none() {
-                    compat.add(
-                        &child.group_id,
-                        scatter_cwd_hash(&historical.workspace_path),
-                        scope,
-                    )?;
-                }
-            }
-        }
-        for record in snapshot.continuations.values() {
-            if supervisor_metadata_str(&record.metadata, "reason") != Some("scatter_join_complete")
-            {
-                continue;
-            }
-            let hash = cwd_hash_from_join_key(&record.continuation_id);
-            let explicit = supervisor_metadata_str(&record.metadata, "payload:workspace_scope");
-            // Preserve an unidentified cohort. Treating it as unscoped could
-            // suppress a different roster's join.
-            if explicit.is_none()
-                && supervisor_metadata_str(&record.metadata, "payload:workspace")
-                    .is_none_or(str::is_empty)
-                && !compat
-                    .aliases
-                    .contains_key(&(record.group_id.clone(), hash))
-            {
-                continue;
-            }
-            let scope = match explicit {
-                Some(key) => WorkspaceScope::from_key(key)?,
-                None => match compat.aliases.get(&(record.group_id.to_string(), hash)) {
-                    Some(scope) => scope.clone(),
-                    None => {
-                        let raw = supervisor_metadata_str(&record.metadata, "payload:workspace");
-                        // A peer's wire spelling is also a valid native path. Both the child
-                        // provenance and the persisted hash must agree.
-                        let peer_scope = snapshot.children.iter().find_map(|(key, child)| {
-                            let scope = compat.children.get(key)?.as_ref()?;
-                            (child.group_id == record.group_id
-                                && compat.peers.contains(key)
-                                && raw == Some(scope.legacy_hex().as_str())
-                                && hash == scatter_cwd_hash(&raw.map(str::to_owned)))
-                            .then(|| scope.clone())
-                        });
-                        peer_scope.or_else(|| WorkspaceScope::from_raw(raw))
-                    }
-                },
-            };
-            compat.add(record.group_id.as_str(), hash, scope)?;
-        }
-        // An admission still binds the hash to a child after that child
-        // acquires a canonical scope.
-        for group in snapshot.groups.values() {
-            for (key, value) in &group.metadata {
-                let Some(hash) = key
-                    .strip_prefix("admissions#")
-                    .and_then(|hash| hash.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                for entry in value.as_str().unwrap_or("").split(',') {
-                    let Some((id, _)) = entry.rsplit_once(':') else {
-                        continue;
-                    };
-                    let child_key = format!("{}/{id}", group.group_id);
-                    if compat.peers.contains(&child_key)
-                        && let Some(Some(scope)) = compat.children.get(&child_key).cloned()
-                        && hash != scatter_scope_hash(Some(&scope))
-                        && hash == scatter_cwd_hash(&Some(scope.legacy_hex()))
-                    {
-                        compat.add(&group.group_id, hash, Some(scope))?;
-                    }
-                }
-            }
-        }
-        // Bare epoch markers have no child binding. Infer an alias from a
-        // proven peer only if the hash has no established scope.
-        for group in snapshot.groups.values() {
-            for key in group.metadata.keys() {
-                let Some(hash) = key
-                    .strip_prefix("join_epoch#")
-                    .and_then(|hash| hash.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                if compat.aliases.contains_key(&(group.group_id.clone(), hash)) {
-                    continue;
-                }
-                for (child_key, child) in &snapshot.children {
-                    if child.group_id == group.group_id
-                        && compat.peers.contains(child_key)
-                        && let Some(Some(scope)) = compat.children.get(child_key).cloned()
-                        && hash == scatter_cwd_hash(&Some(scope.legacy_hex()))
-                    {
-                        compat.add(&group.group_id, hash, Some(scope))?;
-                    }
-                }
-            }
-        }
-        Ok(compat)
-    }
-
-    fn add(
-        &mut self,
-        group: &str,
-        hash: u64,
-        scope: Option<WorkspaceScope>,
-    ) -> std::io::Result<()> {
-        let key = (group.to_owned(), hash);
-        if self
-            .aliases
-            .get(&key)
-            .is_some_and(|existing| existing != &scope)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "ambiguous legacy workspace cohort identity",
-            ));
-        }
-        self.aliases.insert(key, scope);
-        Ok(())
-    }
-
-    fn hash(&self, group: &str, old_hash: u64) -> u64 {
-        self.aliases
-            .get(&(group.to_owned(), old_hash))
-            .map_or(old_hash, |scope| scatter_scope_hash(scope.as_ref()))
-    }
-
-    fn request_scope(
-        &self,
-        record: &PendingContinuationRecord,
-    ) -> std::io::Result<Option<WorkspaceScope>> {
-        if let Some(key) = supervisor_metadata_str(&record.metadata, "payload:workspace_scope") {
-            return WorkspaceScope::from_key(key);
-        }
-        if let Some(child) = &record.child_id
-            && let Some(scope) = self.children.get(&format!("{}/{child}", record.group_id))
-        {
-            if let Some(raw) = supervisor_metadata_str(&record.metadata, "payload:workspace") {
-                return if self.peers.contains(&format!("{}/{child}", record.group_id)) {
-                    WorkspaceScope::from_peer_stamp(raw)
-                } else {
-                    Ok(WorkspaceScope::from_raw(Some(raw)))
-                };
-            }
-            return Ok(scope.clone());
-        }
-        if supervisor_metadata_str(&record.metadata, "reason") == Some("scatter_join_complete")
-            && let Some(scope) = self.aliases.get(&(
-                record.group_id.to_string(),
-                cwd_hash_from_join_key(&record.continuation_id),
-            ))
-        {
-            return Ok(scope.clone());
-        }
-        Ok(WorkspaceScope::from_raw(supervisor_metadata_str(
+fn persisted_request_scope(
+    record: &PendingContinuationRecord,
+) -> std::io::Result<Option<WorkspaceScope>> {
+    match supervisor_metadata_str(&record.metadata, "payload:workspace_scope") {
+        Some(key) => WorkspaceScope::from_key(key),
+        None => Ok(WorkspaceScope::from_raw(supervisor_metadata_str(
             &record.metadata,
             "payload:workspace",
-        )))
+        ))),
     }
 }
 
@@ -12022,7 +11699,6 @@ fn raise_join_epoch(state: &mut AutonomyRuntimeState, cohort_key: String, epoch:
 fn seed_delivered_terminal_marks(
     state: &mut AutonomyRuntimeState,
     supervisor_state: &SupervisorState,
-    workspace_compat: &WorkspaceCompat,
 ) {
     // A group's workspaces advance independently. Only the newest joined
     // epoch in each cohort can be derived again.
@@ -12062,10 +11738,7 @@ fn seed_delivered_terminal_marks(
                     .next()
                     .and_then(|segment| segment.parse::<u64>().ok())
                     .unwrap_or(0);
-                let scope_hash = workspace_compat.hash(
-                    record.group_id.as_str(),
-                    cwd_hash_from_join_key(&record.continuation_id),
-                );
+                let scope_hash = cwd_hash_from_join_key(&record.continuation_id);
                 let cohort_key = scatter_cohort_key(record.group_id.as_str(), scope_hash);
                 raise_join_epoch(state, cohort_key.clone(), epoch);
                 let proof_key = scatter_proof_key(&record.continuation_id, scope_hash);
@@ -12118,37 +11791,9 @@ fn seed_delivered_terminal_marks(
                 }
             }
             if max_admitted_epoch > 0 {
-                let cohort_key = scatter_cohort_key(
-                    group.group_id.as_str(),
-                    workspace_compat.hash(group.group_id.as_str(), cwd_hash),
-                );
+                let cohort_key = scatter_cohort_key(group.group_id.as_str(), cwd_hash);
                 raise_join_epoch(state, cohort_key, max_admitted_epoch);
             }
-        }
-    }
-    // Epoch markers also cover stores with no admission list.
-    for group in supervisor_state.groups.values() {
-        for (metadata_key, value) in &group.metadata {
-            // A bare epoch marker belongs to the unscoped cohort.
-            let Some(cwd_hash) = metadata_key
-                .strip_prefix("join_epoch#")
-                .map(|segment| {
-                    segment
-                        .parse::<u64>()
-                        .unwrap_or_else(|_| scatter_cwd_hash(&None))
-                })
-                .or_else(|| (metadata_key == "join_epoch").then(|| scatter_cwd_hash(&None)))
-            else {
-                continue;
-            };
-            let Some(marker_epoch) = value.as_u64() else {
-                continue;
-            };
-            let cohort_key = scatter_cohort_key(
-                group.group_id.as_str(),
-                workspace_compat.hash(group.group_id.as_str(), cwd_hash),
-            );
-            raise_join_epoch(state, cohort_key, marker_epoch);
         }
     }
 }
@@ -12176,7 +11821,6 @@ fn durable_correction_carrier_metadata(
     group_id: &str,
     child_key: &str,
 ) -> std::io::Result<Option<std::collections::BTreeMap<String, String>>> {
-    let compat = WorkspaceCompat::build(snapshot)?;
     for record in snapshot.continuations.values() {
         if record.status == ContinuationStatus::Completed || record.continuation_id != child_key {
             continue;
@@ -12193,7 +11837,7 @@ fn durable_correction_carrier_metadata(
                     | MasterContinuationReason::ScatterJoinComplete
             )
             || !request.metadata.contains_key("coalesced_child_ids")
-            || compat.request_scope(record)? != agent.workspace_scope
+            || persisted_request_scope(record)? != agent.workspace_scope
         {
             continue;
         }
@@ -13603,10 +13247,9 @@ fn master_continuation_request_from_persisted(
 fn restore_runtime_from_supervisor_state(
     state: &mut AutonomyRuntimeState,
     supervisor_state: &SupervisorState,
-    workspace_compat: &WorkspaceCompat,
 ) {
     restore_autonomy_records_from_supervisor_state(state, supervisor_state);
-    restore_agents_from_supervisor_state(state, supervisor_state, workspace_compat);
+    restore_agents_from_supervisor_state(state, supervisor_state);
 }
 
 fn restore_autonomy_records_from_supervisor_state(
@@ -13816,7 +13459,6 @@ fn restore_loop_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedG
 fn restore_agents_from_supervisor_state(
     state: &mut AutonomyRuntimeState,
     supervisor_state: &SupervisorState,
-    workspace_compat: &WorkspaceCompat,
 ) {
     for child in supervisor_state.children.values() {
         let Some((session_id, profile_id)) =
@@ -13836,6 +13478,8 @@ fn restore_agents_from_supervisor_state(
         let status = restored_agent_status(child);
         let updated_at_ms = child.updated_at_ms.try_into().unwrap_or(i64::MAX);
         let created_at_ms = child.started_at_ms.try_into().unwrap_or(i64::MAX);
+        // Validated before restore.
+        let workspace_scope = persisted_child_scope(child).ok().flatten();
         let agent = AutonomyAgentRecord {
             agent_id: child.child_id.clone(),
             parent_agent_id: supervisor_metadata_str(&child.metadata, "parent_agent_id")
@@ -13864,16 +13508,8 @@ fn restore_agents_from_supervisor_state(
             },
             status,
             last_task: restored_agent_last_task(child),
-            cwd: workspace_compat
-                .children
-                .get(&format!("{}/{}", child.group_id, child.child_id))
-                .and_then(|scope| scope.as_ref())
-                .map(WorkspaceScope::display_path),
-            workspace_scope: workspace_compat
-                .children
-                .get(&format!("{}/{}", child.group_id, child.child_id))
-                .cloned()
-                .flatten(),
+            cwd: workspace_scope.as_ref().map(WorkspaceScope::display_path),
+            workspace_scope,
             profile_id,
             output: restored_agent_output(child),
             artifacts,
