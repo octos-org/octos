@@ -88,6 +88,10 @@ pub(crate) use retained_references::{
 // ---------- Public configuration ----------
 
 /// Tunables for [`UiProtocolLedger`].
+///
+/// Defaults match the M9-FIX-05 spec: 4096 events per session, 1024
+/// active sessions, 1 hour idle TTL, 10 MB log rotation, 5 retained
+/// log files per session, 60 s sweep interval.
 #[derive(Debug, Clone)]
 pub(crate) struct LedgerConfig {
     pub retained_per_session: usize,
@@ -136,11 +140,28 @@ impl LedgerConfig {
 
 // ---------- Event variants ----------
 
-/// Anything that can sit in the ledger ring. Serialized AND deserialized with an outer `record_kind`
-/// tag (the derived impls).
-// Both variants hold their full wire payload by value so a ledger record round-trips through serde
-// without an extra indirection; records are appended/replayed, never matched in a hot loop, so the
-// size difference is immaterial.
+/// Anything that can sit in the ledger ring.
+///
+/// Serialized AND deserialized with an outer `record_kind` tag (the
+/// derived impls). The earlier name `"envelope"` collided with
+/// `EnvelopeNotification.envelope` once internally-tagged `UiNotification`
+/// flattened its variant data alongside the outer tag — serde produced two
+/// `"envelope"` keys in the same object and rejected the record on replay
+/// (`duplicate field 'envelope'`, #1358). `record_kind` is disjoint from
+/// every flattened inner field name on both branches, so it is the
+/// canonical on-disk tag going forward.
+///
+/// Back-compat for the *pre-#1358* `envelope` tag is handled NOT here but
+/// at the read site (see [`LegacyLedgerDiskRecord`] and
+/// `read_session_disk_snapshot`). Both the canonical and legacy parses are
+/// DERIVED (`#[serde(tag = …)]`), so both stay STRICT: genuine duplicate
+/// keys (`record_kind` / `kind` / `session_id` / payload fields) still
+/// produce serde's `duplicate field …` error rather than being silently
+/// collapsed last-wins by a `serde_json::Value` round-trip.
+// Both variants hold their full wire payload by value so a ledger record
+// round-trips through serde without an extra indirection; records are
+// appended/replayed, never matched in a hot loop, so the size difference
+// is immaterial.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "record_kind", rename_all = "snake_case")]
@@ -235,10 +256,11 @@ pub(crate) struct LedgeredUiProtocolEvent {
     /// skip these to avoid double delivery; forwarders on other
     /// connections deliver normally.
     pub(crate) from_connection: Option<ConnectionId>,
-    /// An approval or question event of a prompt raised by an external client's turn under `serve
-    /// --host-managed`. Durable (see [`LedgerDiskRecord::external_prompt`]), so the prompt stays
-    /// hidden from the host after a restart or once the transport's in-memory owner table has
-    /// forgotten it.
+    /// UPCR-2026-036 (#2625): an approval or question event of a prompt
+    /// raised by an external client's turn under `serve --host-managed`.
+    /// Durable (see [`LedgerDiskRecord::external_prompt`]), so the prompt
+    /// stays hidden from the host after a restart or once the transport's
+    /// in-memory owner table has forgotten it.
     pub(crate) external_prompt: bool,
 }
 
@@ -256,9 +278,18 @@ struct LedgerDiskRecord {
     /// on old records, so disk/snapshot format versions stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recorded_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Set on the approval and question events (`approval/requested`, `approval/decided`,
-    /// `approval/cancelled`, `approval/auto_resolved`, `user_question/requested`) of a prompt raised
-    /// by an external client's turn under `serve --host-managed`.
+    /// UPCR-2026-036 (#2625): set on the approval and question events
+    /// (`approval/requested`, `approval/decided`, `approval/cancelled`,
+    /// `approval/auto_resolved`, `user_question/requested`) of a prompt
+    /// raised by an external client's turn under `serve --host-managed`.
+    /// Replay, hydrate and live fan-out show such a record only to the live
+    /// connection that owns the prompt, so after a restart to nobody.
+    ///
+    /// Additive, so [`LEDGER_DISK_VERSION`] and `SESSION_SNAPSHOT_VERSION`
+    /// stay at 1: it is written only when `true` and after `event` (the
+    /// `{"v","seq","event"}` prefix stays intact), a record without it
+    /// reads as `false` (behaviour as before), and an older reader ignores
+    /// it (the record is not `deny_unknown_fields`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     external_prompt: bool,
 }
@@ -286,7 +317,10 @@ struct SessionSnapshotFile {
 const SESSION_SNAPSHOT_VERSION: u32 = 1;
 const SESSION_SNAPSHOT_FILE_NAME: &str = "snapshot.json";
 
-/// Result of parsing one disk line.
+/// Result of parsing one disk line. A pre-Stage-5 persisted-message record
+/// has no representation in the v2-only core enum, so it is explicitly
+/// surfaced as a skipped legacy row rather than being mis-routed as a live
+/// notification or treated as a fatal replay error.
 #[derive(Debug)]
 // This is a short-lived parse result; boxing `Record` would allocate once per
 // recovered ledger line, so retain the stack representation used by the
@@ -297,8 +331,11 @@ enum ParsedLedgerDiskRecord {
     LegacyMessagePersisted { v: u32, seq: u64 },
 }
 
-/// Minimal, derived decoder used only to recognize an on-disk legacy `message_persisted`
-/// notification after the canonical decoder rejects its removed inner variant.
+/// Minimal, derived decoder used only to recognize an on-disk legacy
+/// `message_persisted` notification after the canonical decoder rejects its
+/// removed inner variant. Keeping this typed (rather than probing through a
+/// `serde_json::Value`) preserves serde's duplicate-field checks for the
+/// discriminator fields that establish the record's identity.
 #[derive(Debug, Deserialize)]
 struct LegacyMessagePersistedDiskRecord {
     v: u32,
@@ -339,9 +376,29 @@ enum LegacyTaggedMessagePersistedLedgerEvent {
     Notification(LegacyMessagePersistedNotification),
 }
 
-/// Back-compat read shim for records written by the *pre-#1358* binary, whose `event` carried the
-/// outer discriminator under the legacy tag key `envelope` (renamed to `record_kind` in #1358 with
-/// no alias).
+/// Back-compat read shim for records written by the *pre-#1358* binary,
+/// whose `event` carried the outer discriminator under the legacy tag key
+/// `envelope` (renamed to `record_kind` in #1358 with no alias). Mirrors
+/// [`LedgerDiskRecord`] exactly except the inner event enum is tagged
+/// `envelope` instead of `record_kind`.
+///
+/// This is a DERIVED `Deserialize`, so it is just as STRICT as the
+/// canonical parse — duplicate `envelope` / `kind` / `session_id` /
+/// payload keys still error with serde's `duplicate field …`. There is no
+/// `serde_json::Value` round-trip anywhere on the read path, so duplicate
+/// keys are never silently collapsed last-wins.
+///
+/// LIMITATION (Step 0 finding, #1358): this shim CANNOT represent the
+/// legacy `UiNotification::Envelope` variant. Pre-#1358, the outer tag was
+/// `envelope` AND `EnvelopeNotification` carries a nested `envelope`
+/// OBJECT field, so internally-tagged flattening emitted TWO `envelope`
+/// keys in the same object — `duplicate field 'envelope'`. Those records
+/// were duplicate-key garbage on disk and were NEVER cleanly readable
+/// (that is precisely the bug #1358 fixed by renaming the outer tag).
+/// Recovering them is inherently impossible; the legacy shim's derived
+/// parse rejects them on the duplicate `envelope` key, so they fail
+/// gracefully and are counted in the per-file skip aggregate. This is NOT
+/// a regression — they had no clean prior representation.
 #[derive(Debug, Deserialize)]
 struct LegacyLedgerDiskRecord {
     v: u32,
@@ -384,8 +441,18 @@ impl From<LegacyLedgerDiskRecord> for LedgerDiskRecord {
     }
 }
 
-/// Parse one on-disk ledger line, dual-reading the outer event tag. Tries the canonical
-/// [`LedgerDiskRecord`] parse (tag `record_kind`) first.
+/// Parse one on-disk ledger line, dual-reading the outer event tag.
+///
+/// Tries the canonical [`LedgerDiskRecord`] parse (tag `record_kind`)
+/// first. If — and ONLY if — that fails because the event object is
+/// missing its `record_kind` discriminator (i.e. a *pre-#1358* legacy
+/// record tagged `envelope`), it retries via the strict
+/// [`LegacyLedgerDiskRecord`] shim. Both parses are derived and strict, so
+/// duplicate-key corruption is rejected on either path; the legacy retry
+/// only widens the *tag-key* alias, never the duplicate-key tolerance.
+///
+/// On genuine corruption the *canonical* error is returned (it reflects
+/// the format the writer actually emits) so debug logs stay meaningful.
 fn parse_ledger_disk_record(line: &str) -> Result<ParsedLedgerDiskRecord, serde_json::Error> {
     match serde_json::from_str::<LedgerDiskRecord>(line) {
         Ok(record) => Ok(ParsedLedgerDiskRecord::Record(record)),
@@ -396,9 +463,13 @@ fn parse_ledger_disk_record(line: &str) -> Result<ParsedLedgerDiskRecord, serde_
                     seq: legacy.seq,
                 });
             }
-            // Only attempt the legacy `envelope`-tagged shim when the canonical parse failed
-            // specifically because the event is missing its `record_kind` discriminator — i.e. a
-            // legacy record.
+            // Only attempt the legacy `envelope`-tagged shim when the
+            // canonical parse failed specifically because the event is
+            // missing its `record_kind` discriminator — i.e. a legacy
+            // record. Any other failure (duplicate field, malformed JSON,
+            // missing payload field, unknown version handled by caller) is
+            // genuine and must surface the canonical error unchanged so
+            // strictness is preserved.
             if is_missing_record_kind_tag(&canonical_err) {
                 if let Ok(legacy) =
                     serde_json::from_str::<LegacyTaggedMessagePersistedDiskRecord>(line)
@@ -417,8 +488,10 @@ fn parse_ledger_disk_record(line: &str) -> Result<ParsedLedgerDiskRecord, serde_
     }
 }
 
-/// Whether a canonical-parse error is the "the event object lacks its `record_kind` discriminator"
-/// case — the signal that the record may be a legacy `envelope`-tagged one worth retrying.
+/// Whether a canonical-parse error is the "the event object lacks its
+/// `record_kind` discriminator" case — the signal that the record may be a
+/// legacy `envelope`-tagged one worth retrying. serde's internally-tagged
+/// enum reports this as `missing field \`record_kind\``.
 fn is_missing_record_kind_tag(err: &serde_json::Error) -> bool {
     err.to_string().contains("missing field `record_kind`")
 }
@@ -504,8 +577,34 @@ impl SessionLedger {
 pub(crate) struct UiProtocolLedger {
     config: LedgerConfig,
     inner: Mutex<LedgerInner>,
-    /// Per-project (`appui.sessions_in_cwd`) storage scopes, keyed by the WIRE session id
-    /// (`SessionKey.0`).
+    /// Per-project (`appui.sessions_in_cwd`) storage scopes, keyed by the
+    /// WIRE session id (`SessionKey.0`). When a session's transcript store is
+    /// relocated to `<cwd>/.octos/<profile>` the API layer registers a scope
+    /// here (`set_session_scope`, a 16-hex digest of the relocated
+    /// `sessions_root`), and every ring/disk/cursor identity for that session
+    /// becomes `<key>\u{0}~cwd-<scope>` via [`Self::storage_session_id`].
+    /// Two projects reusing the same wire key then get DISTINCT ledger rings
+    /// and on-disk dirs instead of replaying each other's conversation
+    /// (#1666).
+    ///
+    /// The registry is authoritative: unregistered keys pass through
+    /// verbatim (never parsed for the marker), so a wire key that happens to
+    /// contain the marker text is never reinterpreted, and flag-OFF behavior
+    /// is byte-identical. Wire EVENT payloads and the live-subscriber map
+    /// keep the plain key — the scope exists only in storage identities.
+    ///
+    /// KNOWN RESIDUAL (documented on #1666, same class as the Phase-4
+    /// `session_workspaces()` last-wins map): the registry holds ONE scope
+    /// per wire key, so two connections using the SAME key for DIFFERENT
+    /// cwds **concurrently in one process** flip-flop the mapping
+    /// (last-writer-wins) — appends/replays can land in whichever project
+    /// registered last, and live fan-out (plain-keyed by design) crosses
+    /// projects. Pre-fix, that scenario shared ONE dir outright, so this is
+    /// no new confidentiality exposure, but full isolation needs
+    /// per-connection identity threading. Sequential use — one project at a
+    /// time per key, the shipping AppUi/stdio flow — is fully isolated.
+    ///
+    /// Guarded by its own tiny mutex (never held across `inner`).
     scopes: Mutex<HashMap<String, String>>,
     /// Lazy-recovery index: storage identity → on-disk session dir. Built
     /// by [`UiProtocolLedger::recover`] by scanning `ui-protocol/` WITHOUT
@@ -545,9 +644,13 @@ struct LedgerInner {
     /// channel is bounded — slow consumers see `Lagged(_)` and should fall
     /// back to cursor replay rather than block the producer.
     subscribers: HashMap<SessionKey, broadcast::Sender<LedgeredUiProtocolEvent>>,
-    /// ThreadSeqAllocator + hard-barrier state per `(SessionKey, thread_id)` for the canonical
-    /// projection envelope. `next_seq` is the next `seq: u64` to issue (1-based, strictly monotonic
-    /// within the thread).
+    /// UPCR-2026-014 M9-γ ThreadSeqAllocator + hard-barrier state per
+    /// `(SessionKey, thread_id)` for the canonical projection envelope.
+    /// `next_seq` is the next `seq: u64` to issue (1-based, strictly
+    /// monotonic within the thread). `completed` flips to `true` the
+    /// first time a `Payload::TurnCompleted` envelope is emitted; any
+    /// further envelope on the same thread is DROPPED at the live emit
+    /// site and counted in `octos_projection_post_completion_drop_total`.
     thread_seq: HashMap<(SessionKey, String), ThreadSeqState>,
     /// A failed write-ahead allocation must not become a successful retry
     /// in the same process. Restart reconciles the persisted intent and log.
@@ -646,7 +749,11 @@ fn legacy_attachment_owner(
     })
 }
 
-/// On-disk schema for the per-thread watermark file.
+/// On-disk schema for the per-thread watermark file. Codex #1336
+/// round-2 BLOCKER 3: persist `(session_id, thread_id) →
+/// (max_seq, completed)` so daemon restart can recover monotonic seq
+/// allocation even when the in-memory ring was LRU-evicted or the
+/// retained window dropped the originating envelopes.
 #[derive(Debug, Serialize, Deserialize)]
 struct ThreadWatermarkRecord {
     v: u32,
@@ -668,7 +775,10 @@ struct ThreadWatermarkRecord {
 
 const THREAD_WATERMARK_DISK_VERSION: u32 = 1;
 
-/// Result of [`UiProtocolLedger::append_locked`] — the locked-half of the ledger append.
+/// Result of [`UiProtocolLedger::append_locked`] — the locked-half of
+/// the ledger append. Codex #1336 round-2 BLOCKER 2 extracted this so
+/// `emit_envelope_inner` can drive seq-allocation AND ledger append
+/// under a single critical section.
 struct AppendLockedOutcome {
     cursor: UiCursor,
     stamped: UiProtocolLedgerEvent,
@@ -863,8 +973,20 @@ impl UiProtocolLedger {
             })
     }
 
-    /// The STORAGE identity for a wire session id: the id itself, or `<id>\u{0}~cwd-<scope>` when a
-    /// per-project scope is registered.
+    /// The STORAGE identity for a wire session id: the id itself, or
+    /// `<id>\u{0}~cwd-<scope>` when a per-project scope is registered.
+    /// Storage identities key the in-memory ring, the LRU, the on-disk
+    /// `ui-protocol/<safe_session_id>` dir, thread watermarks/seq state, and replay
+    /// cursors' `stream` — everything EXCEPT wire event payloads and the
+    /// live-subscriber map, which stay on the plain wire id.
+    ///
+    /// The NUL separator makes the encoding injective against realistic wire
+    /// ids: `SessionKey` is an unconstrained string, so a plain-ASCII marker
+    /// could be *equalled* by a hostile client naming its session
+    /// `<victim>~cwd-<hash>` and thereby sharing the victim project's dir
+    /// (codex v2 P2). A NUL pushes that collision outside anything a
+    /// legitimate client id contains; the byte is opaque to the stable dir
+    /// encoding, the HashMap keys, and JSON cursor `stream` strings.
     pub(super) fn storage_session_id(&self, session_id: &SessionKey) -> SessionKey {
         let scopes = self.scopes.lock().unwrap_or_else(|p| p.into_inner());
         match scopes.get(session_id.0.as_str()) {
@@ -981,10 +1103,15 @@ impl UiProtocolLedger {
                     .index_scan_failed
                     .store(false, std::sync::atomic::Ordering::Release),
                 Err(error) => {
-                    // The index scan failed. If the ledger ROOT itself is not a readable directory
-                    // (e.g. replaced by a file), every session is unavailable — fail closed,
-                    // because on Windows the direct read below would otherwise swallow the
-                    // resulting NotFound as an empty history (Unix surfaces ENOTDIR as an error).
+                    // The index scan failed. If the ledger ROOT itself is not
+                    // a readable directory (e.g. replaced by a file), every
+                    // session is unavailable — fail closed, because on Windows
+                    // the direct read below would otherwise swallow the
+                    // resulting NotFound as an empty history (Unix surfaces
+                    // ENOTDIR as an error). If the root is a valid directory,
+                    // the failure is scoped to some OTHER session: keep the
+                    // direct read so a healthy session still hydrates
+                    // (per-session isolation). T-0225 Windows merge-group.
                     let root = data_dir.join("ui-protocol");
                     if !std::fs::metadata(&root)
                         .map(|m| m.is_dir())
@@ -1341,9 +1468,26 @@ impl UiProtocolLedger {
         let mut unrecoverable_records = 0u64;
         let cap = self.config.retained_per_session;
 
-        // Step 1b: seed from the projection snapshot when one exists and validates. Log records
-        // with seq <= snapshot head are then skipped during the scan below, so recovery cost is
-        // O(snapshot + tail) instead of O(all events).
+        // Step 1b: seed from the projection snapshot when one exists and
+        // validates. Log records with seq <= snapshot head are then
+        // skipped during the scan below, so recovery cost is
+        // O(snapshot + tail) instead of O(all events). A corrupt,
+        // unreadable, or unknown-version snapshot logs a warning and
+        // falls back to a full replay — the log stays the source of
+        // truth (fault-tolerance contract).
+        //
+        // ymote P1 (PR #2114 review): the snapshot shortcut must be
+        // CONDITIONAL on the requested replay range. When the caller asks
+        // to replay from a cursor OLDER than the snapshot's oldest entry
+        // (e.g. cursor 2000 while the snapshot ring only covers
+        // 4097..8192), the retained JSONL still holds the pre-snapshot
+        // records and they MUST be replayed — seeding the bounded ring
+        // and skipping everything ≤ head would silently drop
+        // 2001..4096 AND misreport cursor_out_of_range (oldest_seq taken
+        // from the snapshot ring). So: only skip log records up to the
+        // snapshot head when the requested range is fully covered by the
+        // snapshot; otherwise scan the log from seq 0 (the snapshot ring
+        // still seeds the retained ring, but nothing is skipped).
         let mut skip_through_seq = 0u64;
         match self.read_session_snapshot(session_id, session_dir) {
             Ok(Some(snapshot)) => {
@@ -1397,10 +1541,12 @@ impl UiProtocolLedger {
                         &record.event,
                         record.external_prompt,
                     );
-                    // Ymote P1: only the SHORTCUT path materialises the snapshot (retained ring +
-                    // replay_entries). When the shortcut is disabled the FULL state (retained ring
-                    // AND replay) is rebuilt by the log scan below in seq order — seeding here
-                    // would duplicate the tail and mis-order the pre-snapshot gap in both.
+                    // ymote P1: only the SHORTCUT path materialises the
+                    // snapshot (retained ring + replay_entries). When the
+                    // shortcut is disabled the FULL state (retained ring
+                    // AND replay) is rebuilt by the log scan below in seq
+                    // order — seeding here would duplicate the tail and
+                    // mis-order the pre-snapshot gap in both.
                     if shortcut_ok {
                         if replay_after_seq.is_some_and(|after| record.seq > after) {
                             replay_entries.push(LedgeredUiProtocolEvent {
@@ -1459,8 +1605,13 @@ impl UiProtocolLedger {
             // with a snapshot seeded, the skip path then costs zero
             // per-line allocations (the dominant recovery cost).
             let buf = fs::read(&path)?;
-            // Aggregate skip counts per file: emit ONE summary `warn!` after the inner loop instead
-            // of one line per record per rescan.
+            // Aggregate skip counts per file: emit ONE summary `warn!`
+            // after the inner loop instead of one line per record per
+            // rescan. `read_session_disk_snapshot` re-reads every log
+            // from byte 0 on every recovery / re-hydration / replay, so
+            // per-record warnings multiply into log spam (~30k lines per
+            // scan on pre-#1358 ledgers). Per-record detail stays at
+            // `debug!` for when it is needed.
             let mut skipped_unknown_version = 0u64;
             let mut skipped_legacy_message_persisted = 0u64;
             let mut skipped_malformed = 0u64;
@@ -1471,8 +1622,15 @@ impl UiProtocolLedger {
                 if line.trim().is_empty() {
                     continue;
                 }
-                // Parse every record strictly before skipping materialization below the projection
-                // head; malformed prefix rows must not hide behind the snapshot fast path.
+                // Parse every record strictly before skipping materialization
+                // below the projection head; malformed prefix rows must not
+                // hide behind the snapshot fast path.
+                // Dual-read the outer event tag: canonical `record_kind`
+                // first, then the strict legacy `envelope`-tagged shim for
+                // pre-#1358 records (see `parse_ledger_disk_record`). Both
+                // parses are derived + strict — no `serde_json::Value`
+                // round-trip — so duplicate-key corruption is still
+                // rejected on either path.
                 let record = match parse_ledger_disk_record(line) {
                     Ok(ParsedLedgerDiskRecord::Record(record))
                         if record.v == LEDGER_DISK_VERSION =>
@@ -1519,11 +1677,15 @@ impl UiProtocolLedger {
                         continue;
                     }
                     Err(error) => {
-                        // Valid-JSON-but-unknown-discriminator records that are legacy
-                        // `envelope`-tagged are recovered by the legacy shim above, so reaching
-                        // this arm means genuine corruption — OR a legacy
-                        // `UiNotification::Envelope` record, which is inherently duplicate-key
-                        // garbage (#1358 collision) and was never cleanly readable.
+                        // Valid-JSON-but-unknown-discriminator records that
+                        // are legacy `envelope`-tagged are recovered by the
+                        // legacy shim above, so reaching this arm means
+                        // genuine corruption — OR a legacy
+                        // `UiNotification::Envelope` record, which is
+                        // inherently duplicate-key garbage (#1358 collision)
+                        // and was never cleanly readable. Either way it is
+                        // skipped, not panicked. Kept at `debug!` per-record,
+                        // aggregated into one `warn!` below.
                         skipped_malformed += 1;
                         debug!(
                             target = "octos::ledger",
@@ -1915,7 +2077,15 @@ impl UiProtocolLedger {
         self.projection_v2_assistant_segment_index(session_id, thread_id, before_cursor_seq)
     }
 
-    /// Next per-thread sequence for a wire-projected legacy terminal or attachment.
+    /// Next per-thread sequence for a wire-projected legacy terminal or
+    /// attachment. A legacy source can be followed by its durable v1 companion,
+    /// but consecutive attachment sources can also arrive without a companion
+    /// between them. Count those projection-only rows after the latest durable
+    /// envelope so they cannot all reuse the same `(thread_id, seq)` identity.
+    ///
+    /// Only rows preceding this source cursor participate, which keeps replay
+    /// deterministic after later writes. This is read-only and does not reserve
+    /// or mutate the authoritative allocator.
     pub(crate) fn projection_v2_next_envelope_seq(
         &self,
         session_id: &SessionKey,
@@ -1997,7 +2167,11 @@ impl UiProtocolLedger {
             .saturating_add(1)
     }
 
-    /// Whether this parent turn has already opened a linked background child stream.
+    /// Whether this parent turn has already opened a linked background child
+    /// stream. The legacy background sender appends its per-file
+    /// `file/attached` signals *after* `turn/spawn_complete`; v2 must not
+    /// replay those files onto the already-terminal parent stream because the
+    /// child completion already carries their media.
     pub(crate) fn projection_v2_has_background_child(
         &self,
         session_id: &SessionKey,
@@ -2035,6 +2209,16 @@ impl UiProtocolLedger {
     }
 
     /// Per-thread envelope seq allocator with hard-barrier check.
+    ///
+    /// Codex #1336 round-2 BLOCKER 2: now takes `&mut LedgerInner` so
+    /// the caller holds the mutex across both seq allocation AND the
+    /// subsequent ledger append. Returns `Ok(seq)` on success;
+    /// `Err(metric_kind)` when the hard barrier dropped the emit.
+    ///
+    /// The first emit for a `(session, thread)` pair after process
+    /// restart scans the durable ledger for existing envelopes matching
+    /// this thread and resumes from `max(seq) + 1` — daemon restart
+    /// MUST NOT reissue `seq=1` for a thread the client already saw.
     fn allocate_projection_seq_locked(
         &self,
         session_id: &SessionKey,
@@ -2045,8 +2229,12 @@ impl UiProtocolLedger {
         let key = (session_id.clone(), thread_id.to_owned());
         let needs_recovery = !inner.thread_seq.contains_key(&key);
         if needs_recovery {
-            // Codex #1336 round-2 BLOCKER 3: recovery now consults the persistent per-thread
-            // high-watermark before falling back to scanning the in-memory ring.
+            // Codex #1336 round-2 BLOCKER 3: recovery now consults the
+            // persistent per-thread high-watermark before falling back
+            // to scanning the in-memory ring. The in-memory ring may
+            // be empty if the session was LRU-evicted or the retained
+            // window aged out the relevant envelopes; the watermark
+            // file preserves max-seq + completion state independently.
             let recovered = self
                 .recover_thread_seq_state(session_id, thread_id, inner)
                 .map_err(ProjectionSeqAllocationError::Unavailable)?;
@@ -2442,8 +2630,26 @@ impl UiProtocolLedger {
         Ok(ledgered)
     }
 
-    /// Locked half of [`append`] — does the LRU + cursor + disk-write + in-memory ring-push under an
-    /// existing `&mut LedgerInner` lock.
+    /// Locked half of [`append`] — does the LRU + cursor + disk-write +
+    /// in-memory ring-push under an existing `&mut LedgerInner` lock.
+    /// Codex #1336 round-2 BLOCKER 2: extracted so [`emit_envelope_inner`]
+    /// can run seq-allocation AND ledger append in a SINGLE critical
+    /// section, eliminating the interleaving window where two concurrent
+    /// emits could publish out-of-order on the broadcast channel.
+    ///
+    /// Caller is responsible for updating `inner.on_disk_bytes` from the
+    /// returned signed delta and for invoking `touch_lru(session_id)`
+    /// — both pieces sit OUTSIDE this helper because the borrow checker
+    /// won't let us hold `&mut session` and call `inner.touch_lru`
+    /// simultaneously, and matching `append`'s old order keeps the
+    /// behaviour identical.
+    ///
+    /// `_from_connection` is intentionally unused here — the
+    /// `from_connection` tag is set on the wrapper [`LedgeredUiProtocolEvent`]
+    /// AFTER the lock is released. We accept it on the signature so the
+    /// call site can document intent (the new envelope path always
+    /// passes `None`; legacy `try_append_notification_from` paths still wrap
+    /// the wire-tagged ledgered event manually).
     fn append_locked(
         &self,
         session_id: &SessionKey,
@@ -2516,9 +2722,10 @@ impl UiProtocolLedger {
             seq: next_seq,
         };
         let stamped = event.with_cursor(cursor.clone());
-        // Durably mark an external client's prompt events. The transport registers the owner before
-        // the prompt's first event reaches the ledger; the session's own set covers a later event
-        // of the same prompt once that table has evicted it.
+        // UPCR-2026-036 (#2625): durably mark an external client's prompt
+        // events. The transport registers the owner before the prompt's
+        // first event reaches the ledger; the session's own set covers a
+        // later event of the same prompt once that table has evicted it.
         let external_prompt = ledger_event_prompt_id(&stamped).is_some_and(|prompt_id| {
             session.external_prompts.contains(&prompt_id)
                 || super::host_managed::external_prompt_owner(&prompt_id).is_some()
@@ -3012,8 +3219,20 @@ impl UiProtocolLedger {
         evicted
     }
 
-    /// Atomically snapshot the session's events ≥ `after` AND the head cursor at the moment of the
-    /// snapshot.
+    /// Atomically snapshot the session's events ≥ `after` AND the head cursor
+    /// at the moment of the snapshot. Used by `session/hydrate`
+    /// (UPCR-2026-009) and `turn/state/get` (UPCR-2026-011) to satisfy
+    /// codex's "snapshot+cursor must be atomic, or reload misses events
+    /// between them" ask: a single lock acquisition reads both, so a
+    /// concurrent appender cannot land an event with cursor ≤ snapshot.cursor
+    /// that the client did not observe.
+    ///
+    /// Falls through to `replay_after` for the bulk of the work (which has
+    /// the disk-recovery path); the difference is that this method returns
+    /// the head cursor that pairs with the returned events. Callers
+    /// (handlers) use the returned cursor in their result payload — a
+    /// follow-up `session/hydrate` with `after = result.cursor` is
+    /// guaranteed to see only events strictly after the snapshot.
     pub(crate) fn snapshot_with_cursor(
         &self,
         session_id: &SessionKey,
@@ -3048,12 +3267,27 @@ impl UiProtocolLedger {
         after: Option<&UiCursor>,
         event_filter: Option<&dyn Fn(&UiProtocolLedgerEvent) -> bool>,
     ) -> Result<(Vec<LedgeredUiProtocolEvent>, UiCursor), RpcError> {
-        // Shadow with the per-project STORAGE identity (no-op when no scope is registered): ring
-        // lookups, disk fallbacks, minted cursor `stream`s, and the `after.stream` check below all
-        // follow it, so cursors round-trip against the same identity appends mint.
+        // Shadow with the per-project STORAGE identity (no-op when no scope
+        // is registered): ring lookups, disk fallbacks, minted cursor
+        // `stream`s, and the `after.stream` check below all follow it, so
+        // cursors round-trip against the same identity appends mint.
         let session_id = &self.storage_session_id(session_id);
-        // Atomicity contract (codex review #1): events and the returned cursor are observed under a
-        // single lock acquisition.
+        // Atomicity contract (codex review #1): events and the returned
+        // cursor are observed under a single lock acquisition. Concurrent
+        // appenders see the same `inner` mutex, so no event can land
+        // between the two reads with a seq ≤ the head we return — a
+        // follow-up `session/hydrate { after: cursor }` returns only
+        // strictly-newer events.
+        //
+        // When `after` is `None` we materialise an seq-0 cursor (the
+        // disk replay path treats that as "from the beginning"). The
+        // disk-snapshot read happens BEFORE we take the lock — that's
+        // OK because (a) disk records are append-only, (b) the lock is
+        // held while we observe `next_seq` and the in-memory ring, and
+        // (c) any append concurrent with our disk read must take the
+        // lock to update `next_seq`, so its cursor will be > our
+        // returned head_seq. The pair we return therefore reflects a
+        // single consistent snapshot moment.
         let default_cursor;
         let after = match after {
             Some(after) => after,
@@ -3102,8 +3336,11 @@ impl UiProtocolLedger {
             check_session_available(session_id, session).map_err(hydrate_ledger_error)?;
         }
         if let Some(snapshot) = preload_snapshot {
-            // Hydrate the in-memory ring from disk, mirroring what `replay_after_from_disk` does,
-            // but inside the same lock we read `next_seq` from.
+            // Hydrate the in-memory ring from disk, mirroring what
+            // `replay_after_from_disk` does, but inside the same lock
+            // we read `next_seq` from. This closes the atomicity gap
+            // codex flagged: events and head_seq come out of the same
+            // critical section.
             if !inner.sessions.contains_key(session_id)
                 && inner.sessions.len() >= self.config.active_session_cap
             {
@@ -3113,7 +3350,15 @@ impl UiProtocolLedger {
                 .sessions
                 .entry(session_id.clone())
                 .or_insert_with(SessionLedger::new);
-            // Codex P1: never hydrate a STALE disk snapshot over a newer live session.
+            // codex P1: never hydrate a STALE disk snapshot over a newer live
+            // session. `hydrate_session_from_snapshot` overwrites `next_seq` and
+            // clears the in-memory ring, so if the live session is already newer
+            // than the snapshot's head — a concurrent append that landed between
+            // the pre-lock disk read and acquiring this lock — hydrating would
+            // roll `next_seq` back and drop/duplicate live events. A
+            // freshly-inserted session has `next_seq == 0`, so new/trimmed rings
+            // still hydrate normally. (Mirrors the stale-live guard on the
+            // append/disk-replay paths.)
             if session.next_seq <= snapshot.head_seq {
                 hydrate_session_from_snapshot(session, snapshot);
             }
@@ -3233,8 +3478,12 @@ impl UiProtocolLedger {
         }
     }
 
-    /// Like [`replay_after`] but also returns the head seq observed at the moment the replay
-    /// snapshot was taken.
+    /// Like [`replay_after`] but also returns the head seq observed at the
+    /// moment the replay snapshot was taken. The pair is atomic: any event
+    /// appended after this call returns has a seq strictly greater than
+    /// the returned head, so a live forwarder using `head` as its baseline
+    /// cannot drop events that landed between replay and forwarder
+    /// install. Closes the replay/open race called out in PR #761 review.
     pub(crate) fn replay_after_with_head(
         &self,
         session_id: &SessionKey,
@@ -3548,8 +3797,13 @@ fn validate_cursor_stream(session_id: &SessionKey, after: &UiCursor) -> Result<(
     )
 }
 
-/// `cursor_out_of_range` covers both classic "stale" cursors (older than the retained window) and
-/// "future" cursors (seq beyond what we ever emitted).
+/// `cursor_out_of_range` covers both classic "stale" cursors (older than
+/// the retained window) and "future" cursors (seq beyond what we ever
+/// emitted). The `kind` field differentiates them in `data`.
+///
+/// The core helper provides the typed `CURSOR_OUT_OF_RANGE` code. We
+/// keep the legacy `kind: "cursor_expired"` value for backward
+/// compatibility with existing dashboard clients.
 const CURSOR_OUT_OF_RANGE_KIND: &str = "cursor_expired";
 
 fn cursor_out_of_range_error(
@@ -3615,8 +3869,9 @@ fn notification_session_id(notification: &UiNotification) -> &SessionKey {
         UiNotification::ApprovalAutoResolved(event) => &event.session_id,
         UiNotification::ApprovalDecided(event) => &event.session_id,
         UiNotification::ApprovalCancelled(event) => &event.session_id,
-        // User-question cancellation rides the ledger like its approval twin — reconnect replay
-        // must show the question was asked and cancelled, not silently drop it.
+        // #1492: user-question cancellation rides the ledger like its
+        // approval twin — reconnect replay must show the question was
+        // asked and cancelled, not silently drop it.
         UiNotification::UserQuestionCancelled(event) => &event.session_id,
         UiNotification::TaskUpdated(event) => &event.session_id,
         UiNotification::TaskOutputDelta(event) => &event.session_id,
@@ -3670,8 +3925,11 @@ fn notification_cursor_seq(notification: &UiNotification) -> Option<u64> {
     }
 }
 
-// ---------- Filename encoding ---------- SessionKey may contain characters illegal on common
-// filesystems (`:`, `/`, etc.).
+// ---------- Filename encoding ----------
+//
+// SessionKey may contain characters illegal on common filesystems
+// (`:`, `/`, etc.). Short names retain the legacy reversible hex encoding;
+// long names use a bounded hash with verified full identity metadata.
 
 /// Scrub credentials from every notification shape that can carry
 /// model-issued or client-supplied free text into the durable ledger (and,
@@ -3918,8 +4176,12 @@ fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-/// Codex #1336 round-2 BLOCKER 3: hex-encode a thread_id so the per-thread watermark file name is
-/// filesystem-safe.
+/// Codex #1336 round-2 BLOCKER 3: hex-encode a thread_id so the
+/// per-thread watermark file name is filesystem-safe. Thread IDs are
+/// stringified UUIDs today (see `pre_stamp_turn_thread_id`) but may
+/// contain arbitrary text in tests / future shapes — hex-encoding is
+/// reversible, collision-free, and matches the
+/// `encode_session_dir_name` convention.
 fn encode_thread_file_name(thread_id: &str) -> String {
     let mut out = String::with_capacity(thread_id.len() * 2);
     for byte in thread_id.as_bytes() {
