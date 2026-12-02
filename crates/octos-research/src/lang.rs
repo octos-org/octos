@@ -30,6 +30,27 @@ pub fn normalize(tag: &str) -> Option<String> {
     Some(out)
 }
 
+/// Languages to search in: the requested ones, else a guess from the query
+/// script, else "provider default" (`None`); then every language that has its
+/// own query in `by_lang`.
+pub fn search_langs(
+    requested: &[String],
+    by_lang: &std::collections::BTreeMap<String, String>,
+    query: &str,
+) -> Vec<Option<String>> {
+    let mut langs: Vec<Option<String>> = if requested.is_empty() {
+        vec![guess_from_script(query).map(String::from)]
+    } else {
+        requested.iter().cloned().map(Some).collect()
+    };
+    for l in by_lang.keys() {
+        if !langs.iter().flatten().any(|x| x == l) {
+            langs.push(Some(l.clone()));
+        }
+    }
+    langs
+}
+
 /// The query to use for `lang`: its entry in `by_lang` (exact tag first,
 /// then the same primary subtag), else `query`. Lets a caller search each
 /// language in its own words.
