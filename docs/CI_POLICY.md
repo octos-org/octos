@@ -9,12 +9,13 @@ Owner: repo maintainers. See also
 
 | job | what it checks |
 | --- | --- |
-| `check` | `cargo fmt --all -- --check`; the workspace and the octos-cli release feature set compile on Linux (`cargo check --all-targets --locked`) |
+| `check` | `cargo fmt --all -- --check`; the workspace compiles on Linux (`cargo check --workspace --all-targets --locked`) |
+| `check-features` | octos-cli compiles with the release feature set on Linux (`cargo check -p octos-cli --all-targets --features $FEATURES --locked`) |
 | `check-windows` | the same compile on Windows; on `main` after merge and nightly only |
 | `check-darwin` | the same compile on macOS; on `main` after merge and nightly only |
 | `frontend` | dashboard, swarm-app and octos-web typecheck; dashboard and swarm-app production builds; the embedded swarm-app assets match their build |
 | `kept-tests` | the kept Rust tests, run by exact name. The run must pass exactly the listed count, so a deleted or renamed kept test fails the job |
-| `CI required` | succeeds only when `check`, `frontend` and `kept-tests` succeeded; also runs `scripts/ci-budget-check.py` |
+| `CI required` | succeeds only when `check`, `check-features`, `frontend` and `kept-tests` succeeded; also runs `scripts/ci-budget-check.py` |
 
 A PR waits on Linux only. A red `check-windows` or `check-darwin` on `main`
 is fixed at once, or the commit that broke it is reverted.
@@ -27,13 +28,13 @@ checks, behaviour is guarded by the compiler and by a daily real-model run.
 A PR and its merge-queue run must finish within 10 minutes. `CI required`
 runs `scripts/ci-budget-check.py`, which fails when:
 
-- a job other than `check`, `frontend` and `kept-tests` runs for
+- a job other than `check`, `check-features`, `frontend` and `kept-tests` runs for
   PRs or the merge queue, or `CI required` needs a different set;
 - any job that runs for PRs (in any workflow) has no `timeout-minutes` or one
   above 10;
 - `kept-tests` lists more than 30 tests.
 
-`ci.yml` itself caps the jobs (`check` and `kept-tests` 10 minutes,
+`ci.yml` itself caps the jobs (`check`, `check-features` and `kept-tests` 10 minutes,
 `frontend` 5) and the kept tests' own run time at 180 seconds.
 
 A PR that changes `.github/workflows/` or the budget check must be authored by @BH3GEI or carry an APPROVED review
