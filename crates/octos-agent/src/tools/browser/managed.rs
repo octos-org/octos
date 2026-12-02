@@ -293,7 +293,8 @@ fn process_memory(process: &sysinfo::Process) -> u64 {
 fn usage(pid: sysinfo::Pid, directory: &Path) -> Result<(u64, u64)> {
     use sysinfo::{ProcessRefreshKind, RefreshKind, System};
     let system = System::new_with_specifics(
-        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().with_memory()),
+        RefreshKind::nothing()
+            .with_processes(ProcessRefreshKind::nothing().without_tasks().with_memory()),
     );
     if system.process(pid).is_none() {
         bail!("Browser process exited");
