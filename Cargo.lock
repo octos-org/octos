@@ -6302,13 +6302,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "octos-dora-mcp"
-version = "2.1.0"
-dependencies = [
- "octos-agent",
-]
-
-[[package]]
 name = "octos-embed-llama"
 version = "2.1.0"
 dependencies = [
@@ -6506,42 +6499,6 @@ dependencies = [
  "rappct",
  "seccompiler",
  "windows 0.62.2",
-]
-
-[[package]]
-name = "octos-server"
-version = "2.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "eyre",
- "futures",
- "lettre",
- "metrics",
- "metrics-exporter-prometheus",
- "octos-agent",
- "octos-bus",
- "octos-core",
- "octos-llm",
- "octos-plugin",
- "octos-services",
- "octos-store",
- "octos-workflows",
- "rand 0.8.8",
- "rust-embed",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "subtle",
- "sysinfo",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tokio-util",
- "tower-http",
- "tracing",
- "uuid",
 ]
 
 [[package]]
