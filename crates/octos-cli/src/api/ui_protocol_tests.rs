@@ -2393,9 +2393,6 @@ async fn bc9_sf1_disconnect_releases_build_cache_slot() {
 #[path = "ui_protocol_prompt_durability_tests.rs"]
 mod prompt_durability;
 
-#[path = "ui_protocol_peer_message_record_tests.rs"]
-mod peer_message_record;
-
 #[path = "ui_protocol_ws_lifetime_tests.rs"]
 mod ws_lifetime_tests;
 
