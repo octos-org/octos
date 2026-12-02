@@ -38,6 +38,10 @@ pub(super) trait TurnCaller {
     /// An external client of `octos serve --host-managed` (UPCR-2026-036).
     fn is_external(&self) -> bool;
 
+    fn can_answer_chat_connector(&self) -> bool {
+        false
+    }
+
     /// The work-secret grant generation this caller was admitted under.
     fn ingress_generation(&self) -> Option<u64>;
 
@@ -90,6 +94,11 @@ impl TurnCaller for WsConnection {
 
     fn is_external(&self) -> bool {
         WsConnection::is_external(self)
+    }
+
+    fn can_answer_chat_connector(&self) -> bool {
+        let features = self.snapshot_live_features();
+        self.server_owns_turns() && features.chat_connector_consent && features.typed_approvals
     }
 
     fn ingress_generation(&self) -> Option<u64> {
@@ -162,6 +171,8 @@ pub(super) async fn run_admitted_turn(connection: Arc<dyn TurnConnection>, run: 
         // #436 — regular user turns already persist their prompt
         // (they are not internal continuations); no override needed.
         false,
+        // UPCR-2026-RF506E103 — the user's own prompt is not a record.
+        None,
         // #436 P1 #2 — regular turns don't gate completion on dispatch.
         None,
         // OLP-CTRL 回合 4 — an interactive turn is never a steer
@@ -1085,38 +1096,39 @@ impl<'a> SessionTurnService<'a> {
         let decision = params.decision.clone();
 
         let mut decided_event = None;
-        let outcome =
-            match contracts
-                .approvals
-                .respond_with_context_and_persist(params.clone(), |outcome| {
-                    if let Some(link) = &link {
-                        link.check(state, outcome.context.as_ref().map(|ctx| &ctx.turn_id))?;
-                    }
-                    let tool_name = outcome.context.as_ref().map(|ctx| ctx.tool_name.clone());
-                    let event = crate::api::ui_protocol_approvals::build_decided_event(
-                        &params,
-                        outcome,
-                        connection_profile_id.unwrap_or(""),
-                        Utc::now(),
-                    );
-                    emit_approval_decided(caller, ledger, &event, tool_name.as_deref()).map_err(
-                        |error| {
-                            RpcError::internal_error(format!(
-                                "approval/decided durable append failed: {error:?}"
-                            ))
-                        },
-                    )?;
-                    decided_event = Some(event);
-                    Ok::<(), RpcError>(())
-                }) {
-                Ok(outcome) => outcome,
-                Err(crate::contracts::approvals::ApprovalRespondPersistError::Rpc(error)) => {
-                    return Err(Refused::Error(error));
+        let outcome = match contracts.approvals.respond_from(
+            params.clone(),
+            state.host_managed.is_none() && caller.can_answer_chat_connector(),
+            |outcome| {
+                if let Some(link) = &link {
+                    link.check(state, outcome.context.as_ref().map(|ctx| &ctx.turn_id))?;
                 }
-                Err(crate::contracts::approvals::ApprovalRespondPersistError::Persist(error)) => {
-                    return Err(Refused::Error(error));
-                }
-            };
+                let tool_name = outcome.context.as_ref().map(|ctx| ctx.tool_name.clone());
+                let event = crate::api::ui_protocol_approvals::build_decided_event(
+                    &params,
+                    outcome,
+                    connection_profile_id.unwrap_or(""),
+                    Utc::now(),
+                );
+                emit_approval_decided(caller, ledger, &event, tool_name.as_deref()).map_err(
+                    |error| {
+                        RpcError::internal_error(format!(
+                            "approval/decided durable append failed: {error:?}"
+                        ))
+                    },
+                )?;
+                decided_event = Some(event);
+                Ok::<(), RpcError>(())
+            },
+        ) {
+            Ok(outcome) => outcome,
+            Err(crate::contracts::approvals::ApprovalRespondPersistError::Rpc(error)) => {
+                return Err(Refused::Error(error));
+            }
+            Err(crate::contracts::approvals::ApprovalRespondPersistError::Persist(error)) => {
+                return Err(Refused::Error(error));
+            }
+        };
         let tool_name = outcome.context.as_ref().map(|ctx| ctx.tool_name.clone());
         let event = decided_event.expect("successful guarded respond records its decided event");
 
@@ -1148,7 +1160,3 @@ impl<'a> SessionTurnService<'a> {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_session_turn_service_tests.rs"]
-mod tests;

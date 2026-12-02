@@ -2852,15 +2852,3 @@ impl HostToolRouter for TurnHostToolRouter {
         self.call_timeout
     }
 }
-
-#[cfg(test)]
-pub(crate) fn pending_calls_for(peers_root: &Path, slug: &str) -> Vec<String> {
-    let key = route_key(peers_root, slug);
-    HUB.pending
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, call)| call.meta.route_key == key)
-        .map(|(id, _)| id.clone())
-        .collect()
-}

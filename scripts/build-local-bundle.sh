@@ -94,21 +94,11 @@ else
     DASHBOARD_ARGS=()
     [ "$INSTALL_DEPS" = true ] && DASHBOARD_ARGS+=(--install-deps)
     ./scripts/build-dashboard.sh "${DASHBOARD_ARGS[@]}"
-
-    # octos-web SPA (embedded same-origin at /app — also baked in by rust_embed,
-    # so it must be built before cargo). Best-effort: skip with a warning if the
-    # submodule isn't checked out, so a bundle still builds (the binary serves a
-    # 503 "web_bundle_missing" at /app until octos-web is built).
-    if [ -f octos-web/package.json ] || git submodule update --init octos-web 2>/dev/null; then
-        bash scripts/build-web-app.sh
-    else
-        echo "==> Skipping octos-web build (submodule not available); /app will 503 until built"
-    fi
 fi
 
 # ── Build ─────────────────────────────────────────────────────────────
-FEATURES="${FEATURES:-api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3}"
-SKILL_CRATES="${SKILL_CRATES:--p news_fetch -p deep-search -p deep-crawl -p send-email -p account-manager -p voice -p clock -p weather -p office -p smart-home -p skill-evolve}"
+FEATURES="${FEATURES:-api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3}"
+SKILL_CRATES="${SKILL_CRATES:--p news_fetch -p deep-search -p deep-crawl -p send-email -p voice -p clock -p weather -p office -p smart-home}"
 cargo build --release -p octos-cli --features "$FEATURES"
 cargo build --release -p octos-sandbox
 # shellcheck disable=SC2086

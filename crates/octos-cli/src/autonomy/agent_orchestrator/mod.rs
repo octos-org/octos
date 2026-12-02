@@ -191,21 +191,6 @@ fn goal_task_settle_backoff(attempt: u32) -> std::time::Duration {
     capped.min(std::time::Duration::from_secs(2))
 }
 
-/// #2055 review round 7 (W2) — the single source of binding generations: a
-/// process-wide monotonic counter, so a generation value can never repeat
-/// for any entry, ever — including a remove-then-re-stash of the SAME task
-/// id, which per-entry arithmetic restarted at zero (the ABA that let an old
-/// hold's release steal the new incarnation's live flight). Production task
-/// ids are fresh UUIDv7s today, but the monotonic counter also pre-covers
-/// the same-id restoration path #2056 tracks.
-///
-/// u64 wrap is a non-concern by arithmetic: at a million stashes per second
-/// the counter takes about 5.8 × 10^5 years (~585 millennia) to wrap.
-fn next_goal_task_binding_generation() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 /// #2055/#2054 — everything the ledger I/O for one task's row needs, captured
 /// at registration-stash time so BOTH the offloaded row creation and any
 /// later settle can run without re-entering orchestrator state: the FK-parent
@@ -225,53 +210,9 @@ struct GoalTaskLedgerBinding {
     /// state, so a legitimately long-running task can never be purged
     /// mid-flight, and a redelivery no-op never refreshes the clock.
     retained_since: Option<std::time::Instant>,
-    /// #2055 review round 4 — chain-staleness fence. A settle chain captures
-    /// the generation it was started under and re-checks presence AND
-    /// generation immediately before EVERY write attempt; a re-registration
-    /// re-stashes with a fresh generation, and removal (success or purge)
-    /// deletes the entry, so a stale chain dies at its next check instead of
-    /// writing after its sleep.
-    ///
-    /// Round 7 (W2) — generations come from ONE process-wide monotonic
-    /// counter ([`next_goal_task_binding_generation`]), never from per-entry
-    /// arithmetic: a remove-then-re-stash of the same task id used to
-    /// restart at zero, so an old generation-0 hold could match the new
-    /// incarnation (ABA) and its release could steal a live flight.
-    generation: u64,
-    /// #2055 review round 5 — settle flights currently holding this entry:
-    /// incremented under the map lock at the moment settle work is enqueued,
-    /// decremented (generation-matched) when the chain ends in success or
-    /// budget exhaustion. The purge NEVER drops an entry with a flight in
-    /// progress, however expired — the staleness fence would otherwise kill
-    /// a queued/backing-off correction whose window expired mid-flight
-    /// (`TaskTerminalGuard` clears liveness BEFORE the final transition, so
-    /// liveness alone cannot protect it).
-    in_flight: u32,
 }
 
 impl GoalTaskLedgerBinding {
-    /// Build a binding that has NOT been stashed yet: `generation` and
-    /// `in_flight` carry placeholder values here (round 8 — the one place
-    /// they appear) because the single stash point,
-    /// [`InProcessAgentOrchestrator::stash_goal_task_binding`], assigns
-    /// both authoritatively when the binding enters the map.
-    fn new_unstashed(
-        goal_row: octos_fleet::Goal,
-        title: String,
-        assigned_peer: Option<String>,
-        profile_data_dir: PathBuf,
-    ) -> Self {
-        Self {
-            goal_row,
-            title,
-            assigned_peer,
-            profile_data_dir,
-            retained_since: None,
-            generation: 0,
-            in_flight: 0,
-        }
-    }
-
     /// #2056 — the binding a supervisor task maps to, derived identically at
     /// registration and at boot reconciliation so a reconciled row cannot
     /// carry a different title or peer identity than the live path would have
@@ -285,42 +226,17 @@ impl GoalTaskLedgerBinding {
     ) -> Self {
         let assigned_peer = (task.tool_name == "native_agent" && !task.tool_call_id.is_empty())
             .then(|| task.tool_call_id.clone());
-        Self::new_unstashed(
+        Self {
             goal_row,
-            task.tool_name.clone(),
+            title: task.tool_name.clone(),
             assigned_peer,
             profile_data_dir,
-        )
+            retained_since: None,
+        }
     }
 
     fn ledger_path(&self) -> PathBuf {
         InProcessAgentOrchestrator::goal_ledger_path(&self.profile_data_dir, &self.goal_row.goal_id)
-    }
-}
-
-/// #2055 review round 6 (V2b), ownership reworked in round 7 — THE one
-/// release point for a settle-attempt flight hold. Constructed by whoever
-/// SCHEDULES the attempt (the enqueue for attempt 0, the previous attempt's
-/// re-arm for every retry) and HANDED THROUGH the timer future and the
-/// blocking closure into the core, it releases the hold on EVERY fate of
-/// the attempt via `Drop` — success, budget exhaustion, fence-kill,
-/// panic-unwind, and a future dropped before it ever ran — so no exit can
-/// skip the release and no exit can release twice. The release is
-/// generation-matched inside
-/// [`InProcessAgentOrchestrator::release_goal_task_settle_flight`], so a
-/// hold whose entry was removed or re-stashed (the fence-kill cases) is a
-/// harmless no-op: the hold physically died with the old entry, and the new
-/// incarnation's accounting is never touched.
-struct GoalTaskSettleFlightGuard {
-    orchestrator: InProcessAgentOrchestrator,
-    task_id: String,
-    generation: u64,
-}
-
-impl Drop for GoalTaskSettleFlightGuard {
-    fn drop(&mut self) {
-        self.orchestrator
-            .release_goal_task_settle_flight(&self.task_id, self.generation);
     }
 }
 
@@ -1204,10 +1120,12 @@ impl InProcessAgentOrchestrator {
     ) -> std::io::Result<()> {
         let store = SupervisorStore::new(root_dir);
         let supervisor_state = store.load_state()?;
-        let workspace_compat = WorkspaceCompat::build(&supervisor_state)?;
         // Validate requests before installing any restored runtime state.
         for continuation in supervisor_state.continuations.values() {
-            workspace_compat.request_scope(continuation)?;
+            persisted_request_scope(continuation)?;
+        }
+        for child in supervisor_state.children.values() {
+            persisted_child_scope(child)?;
         }
         let mut state = self.state();
         state.supervisor_store = Some(store);
@@ -1218,8 +1136,8 @@ impl InProcessAgentOrchestrator {
                 .filter(|c| c.group_id == crate::peers::workspace_team::MESSAGE_KIND)
                 .map(|c| c.continuation_id.clone()),
         );
-        restore_runtime_from_supervisor_state(&mut state, &supervisor_state, &workspace_compat);
-        seed_delivered_terminal_marks(&mut state, &supervisor_state, &workspace_compat);
+        restore_runtime_from_supervisor_state(&mut state, &supervisor_state);
+        seed_delivered_terminal_marks(&mut state, &supervisor_state);
         // #15 SF1 — DETERMINISTIC restart re-enqueue order.
         // `supervisor_state.continuations` is a HashMap, so iterating
         // `.values()` enqueues in a nondeterministic order and the restored
@@ -1244,7 +1162,7 @@ impl InProcessAgentOrchestrator {
         });
         for continuation in reenqueue {
             if let Some(mut request) = master_continuation_request_from_persisted(continuation) {
-                if let Some(scope) = workspace_compat.request_scope(continuation)? {
+                if let Some(scope) = persisted_request_scope(continuation)? {
                     request = request
                         .with_metadata("workspace_scope", scope.key())
                         .with_metadata("workspace", scope.display_path());
@@ -2451,29 +2369,6 @@ impl InProcessAgentOrchestrator {
         Ok(autonomy_agent_json(&agent))
     }
 
-    #[cfg(test)]
-    pub(crate) fn drain_ready_continuations_for_session(
-        &self,
-        session_id: &SessionKey,
-        profile_id: &str,
-        runtime_state: MasterContinuationRuntimeState,
-        max_items: usize,
-    ) -> Vec<QueuedMasterContinuation> {
-        let mut state = self.state();
-        // #27 (round-4, #18 SF3) — retry site 3: re-attempt any scatter whose
-        // persist failed before this turn drains the queue, so a recovered
-        // store durably records the join BEFORE the in-memory item is consumed
-        // (consuming it would otherwise drop the last in-process retry hook).
-        retry_pending_unpersisted_scatters(&mut state);
-        Self::drain_ready_continuations_locked(
-            &mut state,
-            session_id,
-            profile_id,
-            runtime_state,
-            max_items,
-        )
-    }
-
     /// Atomic drain-and-claim for the cross-subsystem occupancy race (#1529).
     /// Runs the enqueue + pop AND the in-flight claim under a SINGLE state
     /// lock, returning the drained continuations plus a clearing guard when
@@ -2605,47 +2500,9 @@ impl InProcessAgentOrchestrator {
             if drained.is_empty() {
                 break;
             }
-            for mut item in drained {
+            for item in drained {
                 if pending_continuation_is_schedulable(&*state, &item) {
-                    // #2066 round 3 (codex fix 3) — bind-at-drain for legacy
-                    // UNBOUND goal continuations. A persisted `goal_id: None`
-                    // item passed every identity gate as a WILDCARD (the
-                    // schedulability check binds identity only for `Some`,
-                    // the dispatch recheck treats `None` as match-any, and
-                    // `record_goal_turn`'s live path charges unbound), so a
-                    // legacy item enqueued for a since-cleared goal would
-                    // launch against — and charge — a create-after-clear
-                    // REPLACEMENT. Resolve the binding here, under the same
-                    // lock as the pop: the live goal takes the binding ONLY
-                    // if it already existed when the item was enqueued
-                    // (goal.created_at_ms <= the item's creation time);
-                    // otherwise the item predates the live goal — it belongs
-                    // to a cleared predecessor — and is completed as stale
-                    // without launching or charging anything.
-                    match bind_unbound_goal_continuation_at_drain(state, session_id, &mut item) {
-                        UnboundGoalBinding::Keep => kept.push(item),
-                        UnboundGoalBinding::Stale => {
-                            if let Some(store) = state.supervisor_store.as_ref() {
-                                let _ = store.record_continuation_completed(
-                                    item.group_id.as_str(),
-                                    item.dedupe_key.as_str(),
-                                    now_ms_u64(),
-                                    Some(
-                                        "discarded:unbound_goal_continuation_stale (#2066)".into(),
-                                    ),
-                                    0,
-                                );
-                            }
-                            tracing::debug!(
-                                session_key = %session_id.0,
-                                profile_id = %profile_id,
-                                reason = ?item.reason,
-                                continuation_id = ?item.id,
-                                "dropping legacy unbound goal continuation at drain: \
-                                 the live goal postdates it (#2066 round 3)"
-                            );
-                        }
-                    }
+                    kept.push(item);
                 } else {
                     // #1159 codex P2 follow-up: only TOMBSTONE drops whose
                     // owning entity is genuinely gone (goal cleared and
@@ -3082,11 +2939,9 @@ impl InProcessAgentOrchestrator {
     /// The live charge is now identity-bound like the interactive path: when
     /// the binding is `Some` and the session's live goal is a DIFFERENT
     /// incarnation (the old goal was cleared and a new one created
-    /// mid-turn), the charge must not land on the replacement — it routes to
-    /// the cleared goal's tombstone instead (which enforces the same
-    /// binding). `None` keeps the pre-existing unbound live charge for
-    /// legacy persisted continuations, but is REFUSED by the tombstone
-    /// settle — an unbound charge can never be attributed to a cleared goal.
+    /// mid-turn), the charge must not land on the replacement and is
+    /// dropped. `None` keeps the pre-existing unbound live charge for legacy
+    /// persisted continuations.
     pub(crate) fn record_goal_turn(
         &self,
         session_id: &SessionKey,
@@ -3108,24 +2963,6 @@ impl InProcessAgentOrchestrator {
                 && expected_goal_id.is_none_or(|goal_id| goal_id == goal.goal_id)
         });
         if !live_chargeable {
-            // #2064(b) — the goal may have been CLEARED (or cleared and
-            // REPLACED) while this continuation turn was in flight: settle
-            // the charge into the parked tombstone (profile-checked,
-            // goal-id-bound; unbound settlement refused). Returns None —
-            // `cleared` is not the complete/blocked reconcile family, and a
-            // replacement goal must never absorb the old turn's spend.
-            let settle = accrue_cleared_goal_tombstone_charge(
-                &mut state,
-                session_id,
-                profile_id,
-                expected_goal_id,
-                tokens_consumed,
-                elapsed_seconds,
-            );
-            drop(state);
-            if let Some((base, ledger_data_dir, tokens_delta, time_delta)) = settle {
-                Self::offload_cleared_goal_settle(base, ledger_data_dir, tokens_delta, time_delta);
-            }
             return None;
         }
         let goal = state
@@ -3568,27 +3405,6 @@ impl InProcessAgentOrchestrator {
             .get(&key)
             .is_some_and(|goal| goal.profile_id == profile_id && goal.goal_id == expected_goal_id);
         if !live_chargeable {
-            // #2064(b) — the bound goal may have been CLEARED (absent) or
-            // cleared and REPLACED (identity mismatch — #2066 round 2, codex
-            // R1b: this branch used to drop the old goal's cost outright)
-            // while this turn was in flight: settle the charge into the
-            // parked tombstone keyed by the charge's OWN goal_id
-            // (profile-checked inside the accrual) so the cleared row's
-            // recorded cost stays true. Deliberately NO wire event, NO
-            // wrap-up, NO continuation — the goal is gone for the client and
-            // terminal for scheduling.
-            let settle = accrue_cleared_goal_tombstone_charge(
-                &mut state,
-                &key,
-                profile_id,
-                Some(expected_goal_id),
-                tokens_consumed,
-                elapsed_seconds,
-            );
-            drop(state);
-            if let Some((base, ledger_data_dir, tokens_delta, time_delta)) = settle {
-                Self::offload_cleared_goal_settle(base, ledger_data_dir, tokens_delta, time_delta);
-            }
             return None;
         }
         let goal = state
@@ -5439,39 +5255,6 @@ impl InProcessAgentOrchestrator {
         );
     }
 
-    /// #2064(b) — durably settle a late (post-clear) turn charge into the
-    /// cleared goals-row. #2066 round 2 (codex R6): the settle is a
-    /// COUNTERS-ONLY additive delta
-    /// ([`octos_fleet::GoalLedger::settle_cleared_goal_cost_delta`]) — never
-    /// an absolute snapshot. The round-1 snapshot upsert was arrival-order
-    /// dependent (its monotonic `updated_at >= AND tokens >=` clauses meant a
-    /// clear-stamp landing AFTER the settle could reject or a settle landing
-    /// after a fresher stamp could be refused, losing the charge); additive
-    /// deltas and the clear's status stamp commute by arithmetic, so the
-    /// settled total is identical in every order. The frozen base row is
-    /// inserted first via `create_goal_if_absent` (only fires when the goal
-    /// never synced a ledger row; never updates an existing one). No
-    /// decision row — the clear already wrote its one audit entry.
-    ///
-    /// Runs through [`offload_goal_ledger_io`] so the accountants (which
-    /// fire on tokio worker threads) never do ledger I/O inline; without a
-    /// runtime the settle runs synchronously (plain-thread/test callers).
-    /// Best-effort like every ledger sync: failures warn, never propagate.
-    ///
-    /// Idempotency assumption (codex R6 note): per-charge SINGLE DELIVERY —
-    /// each in-process accountant charge settles exactly once (one offload
-    /// per charge); the delta write has no dedupe key.
-    ///
-    /// #2068 — the settle carries BOTH cost dimensions. `time_used_seconds`
-    /// MAX-folds its own frozen clear-time base exactly as tokens do, and it
-    /// has to: the counter is monotonic per goal_id, the row lags the frozen
-    /// base (nonterminal turns never sync), and the clear stamp MAX-merges,
-    /// so plain accumulation would be order-DEPENDENT — a settle landing
-    /// before the stamp would store `lag + delta`, which the stamp then
-    /// collapses back to the base whenever the lag exceeds the delta (the
-    /// normal case: the lag is a whole goal's history). See
-    /// [`octos_fleet::GoalLedger::settle_cleared_goal_cost_delta`].
-    ///
     /// Settle a live turn charge through
     /// [`octos_fleet::GoalLedger::charge_goal_counters`]. `base_snapshot`
     /// excludes every additive delta accumulated by this goal incarnation;
@@ -5480,13 +5263,13 @@ impl InProcessAgentOrchestrator {
     /// delta`: the snapshot cannot replay the charge, and a later MAX cannot
     /// erase it when the durable row started behind the base.
     ///
-    /// Idempotency assumption (same as the post-clear settle): per-charge
+    /// Idempotency assumption: per-charge
     /// SINGLE DELIVERY — one offload per accountant charge, no dedupe key.
     ///
     /// Runs through [`offload_goal_ledger_io`] so the accountants (which fire
     /// on tokio worker threads) never do ledger I/O inline. Best-effort like
-    /// every ledger sync: failures warn, never propagate; one busy-retry
-    /// open/settle before dropping (the transient-contention case).
+    /// every ledger sync: failures warn, never propagate; the open uses the
+    /// busy-retry profile for transient contention.
     fn offload_goal_charge_delta(
         base_snapshot: octos_fleet::Goal,
         ledger_data_dir: std::path::PathBuf,
@@ -5500,114 +5283,13 @@ impl InProcessAgentOrchestrator {
                 return;
             }
             let ledger_path = ledger_dir.join(ledger_file_name(&goal_id));
-            // #2084 — retry the open once with busy-retry before dropping:
-            // a transient lock/contention must not silently discard the charge.
-            let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
-                Ok(ledger) => ledger,
-                Err(first_error) => {
-                    match octos_fleet::GoalLedger::open_with_busy_retry(&ledger_path) {
-                        Ok(ledger) => ledger,
-                        Err(error) => {
-                            tracing::warn!(%error, %first_error, ledger = %ledger_path.display(),
-                                "goal charge delta: goal-ledger open failed after busy retry (best-effort; charge dropped)");
-                            return;
-                        }
-                    }
-                }
-            };
-            match ledger.charge_goal_counters(&base_snapshot, tokens_delta, time_delta) {
-                Ok(true) | Ok(false) => {}
-                Err(first_error) => {
-                    if let Err(error) =
-                        ledger.charge_goal_counters(&base_snapshot, tokens_delta, time_delta)
-                    {
-                        tracing::warn!(%error, %first_error,
-                            goal_id = %goal_id,
-                            tokens_delta,
-                            time_delta,
-                            "goal charge delta: write failed after retry (best-effort; charge dropped)");
-                    }
-                }
-            }
-        });
-    }
-
-    fn offload_cleared_goal_settle(
-        base_snapshot: AutonomyGoalRecord,
-        ledger_data_dir: std::path::PathBuf,
-        tokens_delta: u64,
-        time_delta: u64,
-    ) {
-        offload_goal_ledger_io(move || {
-            let ledger_dir = Self::goal_ledger_dir(&ledger_data_dir);
-            if std::fs::create_dir_all(&ledger_dir).is_err() {
-                return;
-            }
-            let ledger_path = ledger_dir.join(ledger_file_name(&base_snapshot.goal_id));
-            // #2084 — retry the open once with busy-retry before dropping:
-            // a transient lock/contention must not silently discard the charge.
-            let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
-                Ok(ledger) => ledger,
-                Err(first_error) => {
-                    match octos_fleet::GoalLedger::open_with_busy_retry(&ledger_path) {
-                        Ok(ledger) => ledger,
-                        Err(error) => {
-                            tracing::warn!(%error, %first_error, ledger = %ledger_path.display(),
-                                "post-clear settle: goal-ledger open failed after busy retry (best-effort; charge dropped)");
-                            return;
-                        }
-                    }
-                }
-            };
-            let base = goal_ledger_row(&base_snapshot);
-            let _ = ledger.create_goal_if_absent(&base);
-            // #2066 round 3 (codex fix 1) — the settle MAX-folds the frozen
-            // clear-time base before adding its delta, so a settle that
-            // lands ahead of the clear stamp already carries the pre-clear
-            // lag and a later stamp MAX-merges to the identical total.
-            match ledger.settle_cleared_goal_cost_delta(
-                &base_snapshot.goal_id,
-                base.tokens_used,
-                tokens_delta,
-                base.time_used_seconds,
-                time_delta,
-                now_ms_u64(),
-            ) {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!(
-                    goal_id = %base_snapshot.goal_id,
-                    tokens_delta,
-                    time_delta,
-                    "post-clear settle: no goals row matched even after \
-                     create-if-absent; charge dropped"
-                ),
-                Err(first_error) => {
-                    // #2084 — retry the settle once before dropping: the row
-                    // may be contended by a concurrent writer; one retry is
-                    // cheap and preserves the commutation guarantee for
-                    // operational drops.
-                    match ledger.settle_cleared_goal_cost_delta(
-                        &base_snapshot.goal_id,
-                        base.tokens_used,
-                        tokens_delta,
-                        base.time_used_seconds,
-                        time_delta,
-                        now_ms_u64(),
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => tracing::warn!(
-                            goal_id = %base_snapshot.goal_id,
-                            tokens_delta,
-                            time_delta,
-                            "post-clear settle: no goals row matched after retry; charge dropped"
-                        ),
-                        Err(error) => tracing::warn!(%error, %first_error,
-                            goal_id = %base_snapshot.goal_id,
-                            tokens_delta,
-                            time_delta,
-                            "post-clear settle: delta write failed after retry (best-effort; charge dropped)"),
-                    }
-                }
+            let written =
+                octos_fleet::GoalLedger::open_with_busy_retry(&ledger_path).and_then(|ledger| {
+                    ledger.charge_goal_counters(&base_snapshot, tokens_delta, time_delta)
+                });
+            if let Err(error) = written {
+                tracing::warn!(%error, goal_id = %goal_id, tokens_delta, time_delta,
+                    "goal charge delta: ledger write failed (best-effort; charge dropped)");
             }
         });
     }
@@ -5752,7 +5434,7 @@ impl InProcessAgentOrchestrator {
                 }
                 None => None,
             };
-            if let Some(goal) = removed.as_ref() {
+            if removed.is_some() {
                 persist_goal_cleared(&state, &key, &request.profile_id);
                 // #2064(a) — serialize with the continuation dispatcher,
                 // under the SAME lock that removed the record: claim the
@@ -5762,10 +5444,7 @@ impl InProcessAgentOrchestrator {
                 // the state being destroyed. When a turn is already IN
                 // FLIGHT the marker is left untouched (stealing it would
                 // strip the running turn's #1529 protection); the clear
-                // stamps `cleared` immediately and parks the settle
-                // tombstone instead, so the turn's charge lands on the
-                // cleared row (#2064(b)). No tombstone without a ledger dir
-                // — there is no durable row to settle into.
+                // stamps `cleared` immediately.
                 clear_claim_guard = claim_clear_dispatch_slot(&mut state, &key).map(|generation| {
                     ClearDispatchClaimGuard {
                         orchestrator: self.clone(),
@@ -5773,11 +5452,6 @@ impl InProcessAgentOrchestrator {
                         generation,
                     }
                 });
-                if clear_claim_guard.is_none() {
-                    if let Some(data_dir) = ledger_data_dir {
-                        park_cleared_goal_tombstone(&mut state, &key, goal, data_dir);
-                    }
-                }
             }
             // #1959 — stamp the same monotonic generation as
             // `SessionGoalUpdated` so the client can order a clear against a
@@ -5830,9 +5504,7 @@ impl InProcessAgentOrchestrator {
                 // SYNC caller (the clear RPC arm): blocking core, plain open
                 // profile — same inline best-effort class as the pre-existing
                 // finding/escalation writers (#1865 keeps the bounded retry
-                // exclusive to the spawn_blocking facade). #2066 round 3 —
-                // the clear uses its dedicated MAX-merge stamp writer, which
-                // commutes with the tombstone settle deltas in every order.
+                // exclusive to the spawn_blocking facade).
                 self.stamp_goal_cleared_blocking(data_dir, &snapshot, &request.session_id);
             }
         }
@@ -6481,16 +6153,12 @@ impl InProcessAgentOrchestrator {
             );
             return;
         };
-        let mut binding =
+        let binding =
             GoalTaskLedgerBinding::for_task(goal_row, task, profile_data_dir.to_path_buf());
         // Stash BEFORE the offload so a terminal racing in can already
         // resolve the binding; the settle write sequence converges with the
-        // creation in either order. A re-stash (same task id) carries a
-        // FRESH generation from the process-wide counter, so any settle
-        // chain started under a previous incarnation dies at its next
-        // pre-write check — and no removed incarnation's generation can
-        // ever be reused (round 7, W2).
-        binding.generation = self.stash_goal_task_binding(&task.id, binding.clone());
+        // creation in either order.
+        self.stash_goal_task_binding(&task.id, binding.clone(), true);
         let task_id = task.id.clone();
         offload_goal_ledger_io(move || {
             Self::record_goal_task_row_blocking(&binding, &task_id);
@@ -6522,53 +6190,21 @@ impl InProcessAgentOrchestrator {
             .map(goal_ledger_row)
     }
 
-    /// #2055 review round 7 (W2) — THE one stash point: assigns the entry's
-    /// generation from the process-wide monotonic counter and inserts it
-    /// (replacing any previous incarnation, whose flight accounting dies
-    /// with it). Returns the assigned generation. Shared by production
-    /// registration and the ABA test, so the assignment rule cannot drift.
-    fn stash_goal_task_binding(&self, task_id: &str, binding: GoalTaskLedgerBinding) -> u64 {
-        self.stash_goal_task_binding_inner(task_id, binding, true)
-            .expect("a replacing stash always installs an entry")
-    }
-
-    /// #2056 — stash ONLY when `task_id` has no entry, returning the assigned
-    /// generation (or `None` when one is already present). Used by the boot
-    /// reconciliation sweep: an existing entry means a LIVE incarnation owns
-    /// this task's settle chain, and replacing it would bump the generation
-    /// and kill that chain at its next staleness-fence check. At a genuine
-    /// process boot the map is empty, so the sweep always installs; on a
-    /// mid-process restore (the WS turn path re-restores a shared session
-    /// ledger every turn) this is what keeps the sweep off live chains.
-    fn stash_goal_task_binding_if_absent(
+    /// Stash `binding` for `task_id`. With `replace_existing = false` an
+    /// existing entry is left alone and `false` is returned (#2056: the boot
+    /// reconciliation sweep must not replace a live incarnation's binding).
+    fn stash_goal_task_binding(
         &self,
         task_id: &str,
         binding: GoalTaskLedgerBinding,
-    ) -> Option<u64> {
-        self.stash_goal_task_binding_inner(task_id, binding, false)
-    }
-
-    /// The single generation-assignment point behind both stash entry points
-    /// (round 7's W2 invariant: generations come from ONE process-wide
-    /// monotonic counter, assigned at ONE place, so a removed incarnation's
-    /// generation can never be reused). `replace_existing = false` leaves an
-    /// existing entry — and its in-flight accounting — completely untouched,
-    /// consuming no generation.
-    fn stash_goal_task_binding_inner(
-        &self,
-        task_id: &str,
-        mut binding: GoalTaskLedgerBinding,
         replace_existing: bool,
-    ) -> Option<u64> {
+    ) -> bool {
         let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
         if !replace_existing && bindings.contains_key(task_id) {
-            return None;
+            return false;
         }
-        let generation = next_goal_task_binding_generation();
-        binding.generation = generation;
-        binding.in_flight = 0;
         bindings.insert(task_id.to_owned(), binding);
-        Some(generation)
+        true
     }
 
     /// #2055 — the blocking half of [`Self::record_goal_task_registration`]:
@@ -6800,12 +6436,8 @@ impl InProcessAgentOrchestrator {
                 task,
                 profile_data_dir.to_owned(),
             );
-            if self
-                .stash_goal_task_binding_if_absent(&row.task_id, binding)
-                .is_none()
-            {
-                // A live incarnation already owns this task's settle chain;
-                // re-stashing would bump the generation and kill it.
+            if !self.stash_goal_task_binding(&row.task_id, binding, false) {
+                // A live incarnation already owns this task's binding.
                 continue;
             }
             // Re-drive the ONE settle path with the restored task snapshot.
@@ -6853,13 +6485,6 @@ impl InProcessAgentOrchestrator {
     /// Fidelity note: cancellation settles as `"failed"` — the ledger keeps
     /// the #2054 status vocabulary; the two are distinguishable only through
     /// the persisted authority rank.
-    ///
-    /// Round 5 ordering note: the flight mark is taken ATOMICALLY with the
-    /// binding fetch, BEFORE the retention purge runs — an expired
-    /// correction whose settle is being enqueued right now must not be
-    /// purged out from under its own chain (`TaskTerminalGuard` clears
-    /// liveness before the final transition, so the liveness consult alone
-    /// cannot protect it).
     pub(crate) fn settle_goal_task_row_from_change(&self, task: &octos_agent::BackgroundTask) {
         let Some((authority, remove_on_success)) = terminal_settle_authority(task) else {
             return;
@@ -6868,83 +6493,18 @@ impl InProcessAgentOrchestrator {
         // is taken as an OWNING guard (round 7): it rides the offload
         // closure into the blocking core, so even a closure that never runs
         // (pool/runtime shutdown) releases it on drop.
-        let fetched = {
-            let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-            match bindings.get_mut(&task.id) {
-                Some(entry) => {
-                    entry.in_flight += 1;
-                    let flight = GoalTaskSettleFlightGuard {
-                        orchestrator: self.clone(),
-                        task_id: task.id.clone(),
-                        generation: entry.generation,
-                    };
-                    Some((entry.clone(), flight))
-                }
-                None => None,
-            }
-        };
-        // Opportunistic retention purge AFTER the flight mark (see doc note).
-        self.purge_expired_goal_task_bindings();
-        let Some((binding, flight)) = fetched else {
+        let Some(binding) = lock_unpoisoned(&self.shared.goal_task_ledger_bindings)
+            .get(&task.id)
+            .cloned()
+        else {
             return;
         };
+        self.purge_expired_goal_task_bindings();
         let this = self.clone();
         let task_id = task.id.clone();
         offload_goal_ledger_io(move || {
-            this.settle_goal_task_row_blocking(
-                &binding,
-                &task_id,
-                authority,
-                remove_on_success,
-                0,
-                flight,
-            );
+            this.settle_goal_task_row_blocking(&binding, &task_id, authority, remove_on_success);
         });
-    }
-
-    /// #2055 review round 5 — release one settle flight on `task_id`,
-    /// generation-matched: a re-stashed entry (bumped generation) starts its
-    /// own flight accounting, and a stale chain's release must not touch it.
-    fn release_goal_task_settle_flight(&self, task_id: &str, generation: u64) {
-        let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-        if let Some(entry) = bindings.get_mut(task_id)
-            && entry.generation == generation
-        {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
-        }
-    }
-
-    /// #2055 review round 6 (V2a) — take one settle-flight hold on
-    /// `task_id`, generation-matched. Used at enqueue for attempt 0 and by
-    /// the retry re-arm to take the NEXT attempt's hold BEFORE the current
-    /// attempt's guard releases its own, so `in_flight` never touches zero
-    /// across the backoff gap and the purge cannot kill a chain between
-    /// attempts.
-    ///
-    /// Round 7 — returns the OWNING [`GoalTaskSettleFlightGuard`] rather
-    /// than a bare flag: the guard travels through the timer future and the
-    /// `spawn_blocking` closure into the blocking core, so the hold is
-    /// released on EVERY fate of the scheduled attempt — including a future
-    /// dropped before it ever runs (runtime shutdown) — closing the orphan
-    /// window between acquisition and core entry. `None` means the entry is
-    /// gone or re-stashed: the chain is already dead.
-    fn acquire_goal_task_settle_flight(
-        &self,
-        task_id: &str,
-        generation: u64,
-    ) -> Option<GoalTaskSettleFlightGuard> {
-        let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-        match bindings.get_mut(task_id) {
-            Some(entry) if entry.generation == generation => {
-                entry.in_flight += 1;
-                Some(GoalTaskSettleFlightGuard {
-                    orchestrator: self.clone(),
-                    task_id: task_id.to_owned(),
-                    generation,
-                })
-            }
-            _ => None,
-        }
     }
 
     /// #2054 — the blocking half of the change-feed settle. SELF-SUFFICIENT:
@@ -6956,182 +6516,68 @@ impl InProcessAgentOrchestrator {
     /// (see [`octos_fleet::TaskSettleAuthority`]). An `Ok(false)` from the
     /// ranked write is a normal no-op (redelivery or an outranked write).
     ///
-    /// Staleness fence (round 4): before EVERY write attempt — the first and
-    /// each retry re-entry — the chain re-checks that the binding is still
-    /// present under the generation it captured; otherwise it dies. This
-    /// stops redundant work and duplicate chains (removal or a
-    /// re-registration bump kills survivors at their next check), not
-    /// corruption: the ranked write itself is order-safe, and a
-    /// completion-correction arriving after a purge would be a semantically
-    /// legitimate late correction that simply no longer has a binding to
-    /// route it.
-    ///
-    /// Bounded retry (round 3): `open_with_busy_retry` covers only the OPEN,
-    /// a write can still exhaust the busy handler, and cancellation emits
-    /// exactly ONE change event — so a transiently-failed settle would
-    /// otherwise leave the row `running` forever. On failure the SAME settle
-    /// re-arms through an async `tokio::time::sleep` backoff and a fresh
-    /// `spawn_blocking`. The retry chain itself parks no sleeps on the
-    /// blocking pool (the backoff rides the executor timer; without a
-    /// runtime the bounded chain runs inline on the caller's non-executor
-    /// thread) — `open_with_busy_retry`'s own 50ms inter-attempt sleeps DO
-    /// run on the blocking pool, by design: that is where sleeping is
-    /// allowed. At most [`GOAL_TASK_SETTLE_ATTEMPTS`] attempts.
+    /// Bounded retry: `open_with_busy_retry` covers only the OPEN, a write can
+    /// still exhaust the busy handler, and cancellation emits exactly ONE
+    /// change event — so a failed settle is retried up to
+    /// [`GOAL_TASK_SETTLE_ATTEMPTS`] times with [`goal_task_settle_backoff`].
     fn settle_goal_task_row_blocking(
         &self,
         binding: &GoalTaskLedgerBinding,
         task_id: &str,
         authority: octos_fleet::TaskSettleAuthority,
         remove_on_success: bool,
-        attempt: u32,
-        flight: GoalTaskSettleFlightGuard,
     ) {
-        // Round 6 (V2b) / round 7 — this attempt's flight hold is released
-        // on EVERY exit path (success, exhaustion, fence-kill,
-        // panic-unwind) by the RECEIVED guard's Drop, and nowhere else: one
-        // release point, exactly once per attempt. The guard was
-        // constructed by whoever SCHEDULED the attempt — the enqueue for
-        // attempt 0, the previous attempt's re-arm for a retry — and rode
-        // the timer future / closure here, so an attempt that never runs
-        // (dropped future, pool shutdown) still releases on drop.
-        let _flight_guard = flight;
-        // Staleness fence — see the doc comment.
-        {
-            let bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-            if bindings.get(task_id).map(|entry| entry.generation) != Some(binding.generation) {
-                tracing::debug!(
-                    task_id,
-                    goal_id = %binding.goal_row.goal_id,
-                    attempt,
-                    "goal task-row settle chain is stale (binding removed or re-stashed); dying"
-                );
-                return;
-            }
-        }
         let ledger_dir = Self::goal_ledger_dir(&binding.profile_data_dir);
-        let now = now_ms_u64();
-        let seed_row = running_task_row(
-            task_id.to_owned(),
-            binding.goal_row.goal_id.clone(),
-            binding.title.clone(),
-            binding.assigned_peer.clone(),
-            now,
-        );
-        let written = std::fs::create_dir_all(&ledger_dir)
-            .map_err(|error| eyre::eyre!("ledger dir unavailable: {error}"))
-            .and_then(|()| octos_fleet::GoalLedger::open_with_busy_retry(binding.ledger_path()))
-            .and_then(|ledger| {
-                ledger.create_goal_if_absent(&binding.goal_row)?;
-                ledger.create_task_if_absent(&seed_row)?;
-                ledger.settle_task_status(task_id, authority, now)
-            });
-        match written {
-            Ok(moved) => {
-                let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-                // Every map mutation below is generation-gated (round 5): a
-                // re-stash between this chain's fence and its success means
-                // the entry — and its flight accounting — belongs to the new
-                // incarnation, which this chain must not touch.
-                match bindings.get_mut(task_id) {
-                    Some(entry) if entry.generation == binding.generation => {
-                        if remove_on_success {
-                            bindings.remove(task_id);
-                        } else {
-                            // Provisional failure settled: the binding stays
-                            // purely as the correction window. Stamp the
-                            // purge clock ONCE — a redelivery no-op must not
-                            // extend retention. The flight hold is released
-                            // by `_flight_guard`, like every other exit.
-                            entry
-                                .retained_since
-                                .get_or_insert_with(std::time::Instant::now);
-                        }
+        for attempt in 0..GOAL_TASK_SETTLE_ATTEMPTS {
+            let now = now_ms_u64();
+            let seed_row = running_task_row(
+                task_id.to_owned(),
+                binding.goal_row.goal_id.clone(),
+                binding.title.clone(),
+                binding.assigned_peer.clone(),
+                now,
+            );
+            let written = std::fs::create_dir_all(&ledger_dir)
+                .map_err(|error| eyre::eyre!("ledger dir unavailable: {error}"))
+                .and_then(|()| octos_fleet::GoalLedger::open_with_busy_retry(binding.ledger_path()))
+                .and_then(|ledger| {
+                    ledger.create_goal_if_absent(&binding.goal_row)?;
+                    ledger.create_task_if_absent(&seed_row)?;
+                    ledger.settle_task_status(task_id, authority, now)
+                });
+            match written {
+                Ok(moved) => {
+                    let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
+                    if remove_on_success {
+                        bindings.remove(task_id);
+                    } else if let Some(entry) = bindings.get_mut(task_id) {
+                        entry
+                            .retained_since
+                            .get_or_insert_with(std::time::Instant::now);
                     }
-                    _ => {}
+                    drop(bindings);
+                    tracing::debug!(
+                        task_id,
+                        goal_id = %binding.goal_row.goal_id,
+                        authority = ?authority,
+                        moved,
+                        remove_on_success,
+                        attempt,
+                        "goal task-row terminal settle"
+                    );
+                    return;
                 }
-                drop(bindings);
-                tracing::debug!(
-                    task_id,
-                    goal_id = %binding.goal_row.goal_id,
-                    authority = ?authority,
-                    moved,
-                    remove_on_success,
-                    attempt,
-                    "goal task-row terminal settle"
-                );
-            }
-            Err(error) => {
-                let next_attempt = attempt + 1;
-                if next_attempt >= GOAL_TASK_SETTLE_ATTEMPTS {
-                    // Chain end; `_flight_guard` releases the hold.
+                Err(error) => {
                     tracing::debug!(
                         task_id,
                         goal_id = %binding.goal_row.goal_id,
                         authority = ?authority,
                         attempt,
                         %error,
-                        "goal task-row terminal settle failed; retry budget exhausted"
+                        "goal task-row terminal settle failed"
                     );
-                    return;
-                }
-                // Round 6 (V2a) — take the NEXT attempt's hold BEFORE the
-                // timer is queued and before this attempt's guard releases
-                // its own, so `in_flight` stays above zero across the whole
-                // backoff gap and the purge cannot kill the chain between
-                // attempts. A failed take means the entry is gone or
-                // re-stashed — the chain is already dead, so don't re-arm.
-                let Some(next_flight) =
-                    self.acquire_goal_task_settle_flight(task_id, binding.generation)
-                else {
-                    tracing::debug!(
-                        task_id,
-                        goal_id = %binding.goal_row.goal_id,
-                        attempt,
-                        "goal task-row settle chain lost its binding at re-arm; dying"
-                    );
-                    return;
-                };
-                tracing::debug!(
-                    task_id,
-                    goal_id = %binding.goal_row.goal_id,
-                    authority = ?authority,
-                    attempt,
-                    %error,
-                    "goal task-row terminal settle failed; re-scheduling"
-                );
-                let this = self.clone();
-                let binding = binding.clone();
-                let task_id = task_id.to_owned();
-                let backoff = goal_task_settle_backoff(attempt);
-                match tokio::runtime::Handle::try_current() {
-                    Ok(handle) => {
-                        let blocking_handle = handle.clone();
-                        handle.spawn(async move {
-                            tokio::time::sleep(backoff).await;
-                            blocking_handle.spawn_blocking(move || {
-                                this.settle_goal_task_row_blocking(
-                                    &binding,
-                                    &task_id,
-                                    authority,
-                                    remove_on_success,
-                                    next_attempt,
-                                    next_flight,
-                                );
-                            });
-                        });
-                    }
-                    Err(_) => {
-                        // Inline mode: the caller's plain (non-executor)
-                        // thread; the bounded chain may sleep here.
-                        std::thread::sleep(backoff);
-                        this.settle_goal_task_row_blocking(
-                            &binding,
-                            &task_id,
-                            authority,
-                            remove_on_success,
-                            next_attempt,
-                            next_flight,
-                        );
+                    if attempt + 1 < GOAL_TASK_SETTLE_ATTEMPTS {
+                        std::thread::sleep(goal_task_settle_backoff(attempt));
                     }
                 }
             }
@@ -7150,13 +6596,6 @@ impl InProcessAgentOrchestrator {
     /// background sweeper.
     fn purge_expired_goal_task_bindings(&self) {
         lock_unpoisoned(&self.shared.goal_task_ledger_bindings).retain(|task_id, binding| {
-            // Round 5 — an entry with a settle flight in progress is
-            // NEVER purged, however expired: dropping it would make the
-            // chain's staleness fence kill a queued/backing-off
-            // correction (right fence, wrong victim).
-            if binding.in_flight > 0 {
-                return true;
-            }
             match binding.retained_since {
                 Some(retained_since) => {
                     retained_since.elapsed() < PROVISIONAL_CORRECTION_RETENTION
@@ -7383,10 +6822,21 @@ impl InProcessAgentOrchestrator {
         session_id: &SessionKey,
         profile_id: &str,
         tasks: Vec<TaskSpec>,
+        registry_credentials_allowed: bool,
         now_ms: u64,
     ) -> Result<Value, String> {
         if tasks.is_empty() {
             return Err("goal_plan requires at least one task".to_owned());
+        }
+        if !registry_credentials_allowed
+            && tasks
+                .iter()
+                .any(|task| task.grant.cargo_registry_credentials)
+        {
+            return Err(
+                "cargo registry credential delegation requires DangerFullAccess on the keeper"
+                    .to_owned(),
+            );
         }
         // The tool passes the PLAIN wire key; re-scope to THIS folder's goal
         // (mirrors `model_transition_goal`).
@@ -7481,7 +6931,7 @@ impl InProcessAgentOrchestrator {
             hard: false,
         };
         let task_count = tasks.len();
-        let reattached = match Fleet::create_with_workspace_provenance(
+        Fleet::create_with_workspace_provenance(
             store.clone(),
             fleet_id.clone(),
             // The SCOPED controller session key — the wake round-trip target.
@@ -7495,22 +6945,7 @@ impl InProcessAgentOrchestrator {
             now_ms,
         )
         .await
-        {
-            Ok(_) => false,
-            // Defense-in-depth (unreachable under unique ids, but the create+bind
-            // window is still not one transaction): if a create ever reports a
-            // duplicate, VALIDATE the existing fleet is genuinely this goal's
-            // before binding it — a mismatch means an unrelated fleet, so refuse.
-            Err(e) if e.to_string().contains("already exists") => {
-                Self::fleet_belongs_to_goal(&store, &fleet_id, &key, profile_id).await?;
-                tracing::warn!(
-                    fleet_id = %fleet_id,
-                    "goal_plan: fleet already exists AND validated as this goal's; re-attaching",
-                );
-                true
-            }
-            Err(e) => return Err(format!("failed to create fleet plan: {e}")),
-        };
+        .map_err(|e| format!("failed to create fleet plan: {e}"))?;
         // Stash the binding on the goal record (single-lock RMW; persist).
         // #1935 codex round 5/6 — guarded: the goal snapshotted BEFORE the
         // `Fleet::create` await must still occupy the key AND still carry the
@@ -7529,11 +6964,10 @@ impl InProcessAgentOrchestrator {
             session = %session_id,
             fleet_id = %fleet_id,
             tasks = task_count,
-            reattached,
             "goal keeper created a fleet plan via goal_plan tool"
         );
         let mut result = json!({
-            "status": if reattached { "reattached" } else { "planned" },
+            "status": "planned",
             "fleet_id": fleet_id,
             "tasks": task_count,
         });
@@ -7662,6 +7096,7 @@ impl InProcessAgentOrchestrator {
         profile_id: &str,
         task_id: &str,
         grant: Option<WorkerGrant>,
+        registry_credentials_allowed: bool,
         now_ms: u64,
     ) -> Result<Value, String> {
         let key = self.scoped_goal_key(session_id);
@@ -7708,6 +7143,12 @@ impl InProcessAgentOrchestrator {
         // re-`validate()`d — an incoherent grant never reaches the plan/worker,
         // and the keeper can always grant LESS than requested.
         let chosen = grant.unwrap_or_else(|| requested.clone());
+        if chosen.cargo_registry_credentials && !registry_credentials_allowed {
+            return Err(
+                "cargo registry credential delegation requires DangerFullAccess on the keeper"
+                    .to_owned(),
+            );
+        }
         chosen
             .validate()
             .map_err(|e| format!("invalid grant: {e}"))?;
@@ -8465,17 +7906,6 @@ impl InProcessAgentOrchestrator {
         out
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_continuation_count_for_session_for_test(
-        &self,
-        session_id: &SessionKey,
-        profile_id: &str,
-    ) -> usize {
-        self.state()
-            .continuations
-            .pending_count_for_session(&session_id.to_string(), profile_id)
-    }
-
     /// #977 Bullet 4 — self-paced "model selects next delay".
     ///
     /// After a self-paced loop fires, the session actor passes the
@@ -8974,24 +8404,6 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             }
             goal.clone()
         } else {
-            // #2066 round 2 (codex R1a) — create-after-clear: a tombstone
-            // parked for THIS key keeps serving the CLEARED goal's
-            // still-in-flight turn and cannot absorb the new goal's charges
-            // by construction — settlement is goal-id-bound with unbound
-            // charges refused (R1c), and the fresh goal_id minted below can
-            // never collide with the tombstone's (the sequence is monotonic
-            // in-process, and cleared ids are folded into the restart
-            // high-water mark — R1d). Dropping the tombstone here would
-            // break R1b/c's routing of the old turn's late charge, so it
-            // stays parked; logged for visibility.
-            if let Some(tombstone) = state.cleared_goal_tombstones.get(&key) {
-                tracing::debug!(
-                    session = %key,
-                    cleared_goal_id = %tombstone.snapshot.goal_id,
-                    "creating a new goal while the cleared predecessor's settle \
-                     tombstone is still parked (its in-flight turn may still charge)"
-                );
-            }
             state.next_goal_seq += 1;
             let goal = AutonomyGoalRecord {
                 profile_id: request.profile_id.clone(),
@@ -9668,160 +9080,6 @@ fn in_flight_marker_is_live(
     })
 }
 
-/// #2066 round 3 (codex fix 3) — outcome of resolving a legacy UNBOUND
-/// (`goal_id: None`) goal continuation against the session's live goal at
-/// drain time. See the call site in `drain_ready_continuations_locked`.
-enum UnboundGoalBinding {
-    /// Item is not a goal continuation, already bound, or was bound here to
-    /// the live goal (which provably existed when the item was enqueued).
-    Keep,
-    /// The live goal POSTDATES the item (a create-after-clear replacement),
-    /// belongs to another profile, or the item's timestamp is
-    /// unrepresentable — the item belongs to a cleared predecessor and must
-    /// be completed without launching or charging.
-    Stale,
-}
-
-/// #2066 round 3 (codex fix 3) — bind-at-drain: stamp a legacy unbound goal
-/// continuation with the live goal's id IFF that goal already existed when
-/// the continuation was enqueued. #2066 round 4 (codex fix 1b) — the
-/// predicate is STRICT (`goal.created_at_ms < item.created_at`): a
-/// replacement goal minted in the same millisecond as the item must NOT
-/// steal it. The round-3 `<=` was justified by "set_goal enqueues in its own
-/// creation tick" — but set_goal's own enqueues are BOUND (`Some(goal_id)`)
-/// and never take this `None` path; legacy unbound items predate goal_id
-/// threading entirely, so a same-tick unbound item cannot legitimately
-/// belong to a goal created in that tick. On a tie the item dies stale —
-/// dropping a charge beats misattributing it. Item creation time
-/// (`created_at`, preserved across reinsert AND restored from the durable
-/// `queued_at_ms` on restart — fix 1a) is the comparison anchor, not
-/// `enqueued_at`.
-fn bind_unbound_goal_continuation_at_drain(
-    state: &AutonomyRuntimeState,
-    session_id: &SessionKey,
-    item: &mut QueuedMasterContinuation,
-) -> UnboundGoalBinding {
-    if !matches!(
-        item.reason,
-        MasterContinuationReason::GoalContinue | MasterContinuationReason::GoalWrapUp
-    ) {
-        return UnboundGoalBinding::Keep;
-    }
-    if item.goal_id.is_some() {
-        return UnboundGoalBinding::Keep;
-    }
-    // Schedulability already required a live goal for goal reasons; a miss
-    // here (racing removal) is conservatively stale.
-    let Some(goal) = state.goals.get(session_id) else {
-        return UnboundGoalBinding::Stale;
-    };
-    if goal.profile_id != item.profile_id.as_str() {
-        return UnboundGoalBinding::Stale;
-    }
-    let item_created_ms = item
-        .created_at
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
-    match item_created_ms {
-        Some(created_ms) if goal.created_at_ms < created_ms => {
-            item.goal_id = Some(
-                crate::autonomy::master_continuation_scheduler::GoalId::from(goal.goal_id.as_str()),
-            );
-            UnboundGoalBinding::Keep
-        }
-        _ => UnboundGoalBinding::Stale,
-    }
-}
-
-/// #2064(b) — upper bound on parked [`ClearedGoalTombstone`]s. A tombstone
-/// stays parked after settling (the turn charge AND its verifier charge must
-/// both land) and is replaced by the next clear on its key, so the cap only
-/// matters when cleared-mid-turn turns keep dying without charging.
-/// Oldest-parked is evicted first — dropping one merely restores the pre-fix
-/// behavior for that turn (its late charge lands nowhere); the eviction is
-/// debug-logged (#2066 round 2).
-const MAX_CLEARED_GOAL_TOMBSTONES: usize = 16;
-
-/// #2066 round 2 (codex R1) — settle horizon for a parked tombstone,
-/// deliberately the SAME horizon as the dispatch marker
-/// ([`IN_FLIGHT_STALE_AFTER_MS`]): once the in-flight marker that justified
-/// parking has aged out (its turn is treated as abandoned and the session is
-/// rescued), no legitimate late charge for that turn can arrive either.
-/// Purged opportunistically on map touches (park/accrue), mirroring the
-/// #2059 retention pattern.
-const CLEARED_GOAL_TOMBSTONE_TTL_MS: u64 = IN_FLIGHT_STALE_AFTER_MS;
-
-/// #2064(b) — the settle context for a goal cleared while its dispatched turn
-/// was still in flight. See the field doc on
-/// `AutonomyRuntimeState::cleared_goal_tombstones`.
-#[derive(Debug, Clone)]
-struct ClearedGoalTombstone {
-    /// The removed record, FROZEN at clear time with `status == "cleared"` —
-    /// the base row for `create_goal_if_absent` when the goal never synced a
-    /// ledger row. #2066 round 2 (codex R6): late charges are NOT folded in
-    /// here; each charge settles as a COUNTERS-ONLY additive delta
-    /// ([`octos_fleet::GoalLedger::settle_cleared_goal_cost_delta`]), which
-    /// commutes with the clear's status stamp in every arrival order.
-    snapshot: AutonomyGoalRecord,
-    /// The profile data dir the clear RPC resolved — the settle writes the
-    /// same `<data_dir>/goal-ledgers/<goal_id>.db` row the clear stamped.
-    ledger_data_dir: std::path::PathBuf,
-    parked_at_ms: u64,
-    /// Total tokens settled through this tombstone so far (observability —
-    /// surfaced in the eviction/purge debug logs).
-    settled_tokens: u64,
-    /// #2068 — the wall-clock twin of `settled_tokens`: total seconds settled
-    /// through this tombstone. Same purpose (observability), and now backed
-    /// by a real durable column, so it is no longer dead accumulation.
-    settled_time_seconds: u64,
-}
-
-/// #2066 round 2 (codex R1) — drop tombstones past the settle horizon.
-/// Opportunistic: called on the map's own touch points (park + accrue), so a
-/// quiet orchestrator retains at most [`MAX_CLEARED_GOAL_TOMBSTONES`] inert
-/// entries and an active one self-cleans.
-///
-/// #2066 round 3 (codex fix 4) — expiry alone is NOT sufficient: the
-/// in-flight marker is REFRESHED by real turn output
-/// (`touch_goal_dispatch_in_flight`) and kept live by nonterminal supervised
-/// work, so a legitimately long (>30min) turn can outlive the tombstone's
-/// parked_at horizon and would then lose its charge. Purge eligibility is
-/// therefore expired AND the session's marker is no longer held — the same
-/// liveness consult the marker's own staleness rescue uses
-/// ([`in_flight_marker_is_held`] covers both the fresh-stamp and
-/// supervised-work halves). Once the marker is gone, no legitimate late
-/// charge for that turn can arrive.
-fn purge_stale_cleared_goal_tombstones(state: &mut AutonomyRuntimeState) {
-    let now = now_ms_u64();
-    let expired: Vec<SessionKey> = state
-        .cleared_goal_tombstones
-        .iter()
-        .filter(|(_, tombstone)| {
-            now.saturating_sub(tombstone.parked_at_ms) >= CLEARED_GOAL_TOMBSTONE_TTL_MS
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in expired {
-        if in_flight_marker_is_held(state, &key) {
-            // The turn that justified parking is still provably alive
-            // (refreshed marker or live supervised work) — its charge may
-            // still arrive; keep the tombstone.
-            continue;
-        }
-        if let Some(dropped) = state.cleared_goal_tombstones.remove(&key) {
-            tracing::debug!(
-                session = %key,
-                goal_id = %dropped.snapshot.goal_id,
-                settled_tokens = dropped.settled_tokens,
-                settled_time_seconds = dropped.settled_time_seconds,
-                "cleared-goal tombstone aged past the settle horizon with no \
-                 live in-flight marker; dropping it"
-            );
-        }
-    }
-}
-
 /// #2064(a) — the clear path's half of the dispatcher serialization: claim
 /// the SAME in-flight marker the continuation dispatcher holds, under the
 /// same state lock that removes the goal record.
@@ -9834,8 +9092,7 @@ fn purge_stale_cleared_goal_tombstones(state: &mut AutonomyRuntimeState) {
 ///   (`pending_continuation_is_schedulable` refuses absent goals).
 /// - Marker held (a turn is in flight) → `None`, and the marker is NOT
 ///   touched: stealing it would strip the running turn's #1529 protection.
-///   The caller stamps `cleared` immediately and parks a tombstone instead
-///   (stamp-and-accept-late-charge; deferring the stamp until the claim
+///   The caller stamps `cleared` immediately (deferring the stamp until the claim
 ///   frees would leave the durable row claiming `active` through a crash —
 ///   the exact lie #1973 fix B exists to prevent).
 ///
@@ -9881,126 +9138,6 @@ impl Drop for ClearDispatchClaimGuard {
         self.orchestrator
             .clear_goal_dispatch_in_flight_generation(&self.key, self.generation);
     }
-}
-
-/// #2064(b) — park the settle context for the in-flight turn of a goal that
-/// was just cleared. Bounded (see [`MAX_CLEARED_GOAL_TOMBSTONES`]); a newer
-/// clear on the same key replaces the older tombstone (whose turn's late
-/// charge then lands nowhere — exactly the pre-fix behavior for that turn).
-fn park_cleared_goal_tombstone(
-    state: &mut AutonomyRuntimeState,
-    key: &SessionKey,
-    goal: &AutonomyGoalRecord,
-    ledger_data_dir: &Path,
-) {
-    purge_stale_cleared_goal_tombstones(state);
-    if state.cleared_goal_tombstones.len() >= MAX_CLEARED_GOAL_TOMBSTONES
-        && !state.cleared_goal_tombstones.contains_key(key)
-    {
-        // #2084 — eviction consults the SAME liveness proof the TTL purge
-        // uses: a tombstone whose turn is still provably alive (refreshed
-        // in-flight marker or live supervised work) can still legitimately
-        // receive a charge, so evicting it drops spend and breaks the settle
-        // commutation guarantee. Evict the oldest entry whose marker is GONE;
-        // when every parked tombstone is still live, grow past the cap
-        // temporarily rather than drop a live charge.
-        let oldest = state
-            .cleared_goal_tombstones
-            .iter()
-            .filter(|(session, _)| !in_flight_marker_is_held(state, session))
-            .min_by_key(|(_, tombstone)| tombstone.parked_at_ms)
-            .map(|(key, _)| key.clone());
-        if let Some(oldest) = oldest {
-            if let Some(dropped) = state.cleared_goal_tombstones.remove(&oldest) {
-                // #2066 round 2 (codex R1) — the cap eviction silently
-                // discarded the oldest late charge; make the discard visible.
-                tracing::debug!(
-                    session = %oldest,
-                    goal_id = %dropped.snapshot.goal_id,
-                    settled_tokens = dropped.settled_tokens,
-                    settled_time_seconds = dropped.settled_time_seconds,
-                    "cleared-goal tombstone cap reached; evicting the oldest entry \
-                     whose turn is provably dead (its marker is gone)"
-                );
-            }
-        } else {
-            tracing::debug!(
-                count = state.cleared_goal_tombstones.len(),
-                "cleared-goal tombstone cap reached but every entry's turn is still \
-                 provably alive; growing past the cap rather than dropping live charges"
-            );
-        }
-    }
-    let mut snapshot = goal.clone();
-    snapshot.status = "cleared".to_owned();
-    snapshot.updated_at_ms = now_ms();
-    state.cleared_goal_tombstones.insert(
-        key.clone(),
-        ClearedGoalTombstone {
-            snapshot,
-            ledger_data_dir: ledger_data_dir.to_path_buf(),
-            parked_at_ms: now_ms_u64(),
-            settled_tokens: 0,
-            settled_time_seconds: 0,
-        },
-    );
-}
-
-/// #2064(b) — resolve a turn-end charge against the key's parked tombstone
-/// (if any) and hand back the settle work: the frozen base row (for
-/// `create_goal_if_absent` when the goal never synced a ledger row), the
-/// ledger dir, and the charge's DELTA. Guards mirror the live charge path:
-/// profile isolation always, and — #2066 round 2 (codex R1c) — a MANDATORY
-/// goal-identity binding: unbound (`None`) settlement is REFUSED outright,
-/// so a stale tombstone can never absorb a charge that was not provably made
-/// under the cleared goal. The tombstone stays parked (turn charge + verifier
-/// charge both settle); it is replaced by the next clear on the key, evicted
-/// by the cap, or purged past [`CLEARED_GOAL_TOMBSTONE_TTL_MS`]. `None` ⇒
-/// nothing to settle — the charge is dropped exactly as before this fix.
-///
-/// #2068 — the charge is TWO-DIMENSIONAL now. #2066 round 2 (codex MEDIUM)
-/// deliberately left wall-clock out because the ledger schema had no time
-/// column ANYWHERE (not a cleared-goal gap), so accruing it here could never
-/// persist — and accumulating structurally-dead state is worse than not
-/// accruing. `goals.time_used_seconds` exists as of this change, so the
-/// elapsed seconds of a cleared-mid-turn turn settle alongside its tokens.
-///
-/// A charge counts when EITHER dimension is nonzero: an elapsed-only turn
-/// (one that spent no tokens) is a real cost the cleared row must record, and
-/// the live charge path admits exactly the same pair
-/// ([`InProcessAgentOrchestrator::charge_goal_tokens_gated`]'s own zero-guard
-/// is `tokens == 0 && elapsed == 0`).
-fn accrue_cleared_goal_tombstone_charge(
-    state: &mut AutonomyRuntimeState,
-    key: &SessionKey,
-    profile_id: &str,
-    expected_goal_id: Option<&str>,
-    tokens_consumed: u64,
-    elapsed_seconds: u64,
-) -> Option<(AutonomyGoalRecord, std::path::PathBuf, u64, u64)> {
-    // R1c — refuse unbound settlement: no goal identity, no settle.
-    let expected_goal_id = expected_goal_id?;
-    if tokens_consumed == 0 && elapsed_seconds == 0 {
-        return None;
-    }
-    purge_stale_cleared_goal_tombstones(state);
-    let tombstone = state.cleared_goal_tombstones.get_mut(key)?;
-    if tombstone.snapshot.profile_id != profile_id {
-        return None;
-    }
-    if expected_goal_id != tombstone.snapshot.goal_id {
-        return None;
-    }
-    tombstone.settled_tokens = tombstone.settled_tokens.saturating_add(tokens_consumed);
-    tombstone.settled_time_seconds = tombstone
-        .settled_time_seconds
-        .saturating_add(elapsed_seconds);
-    Some((
-        tombstone.snapshot.clone(),
-        tombstone.ledger_data_dir.clone(),
-        tokens_consumed,
-        elapsed_seconds,
-    ))
 }
 
 /// #2003 — whether a marked session still has SUPERVISED WORK running, i.e.
@@ -10954,24 +10091,6 @@ struct AutonomyRuntimeState {
     /// four different reason kinds stuck `queued` for 35 minutes, including the
     /// `goal_wrap_up` that would have explained the stall to the user).
     in_flight_goal_sessions: std::collections::HashMap<SessionKey, InFlightMarker>,
-    /// #2064(b) — goals cleared WHILE a dispatched turn was still in flight
-    /// (the in-flight marker was held at clear time), keyed by the scoped
-    /// goal-store key. `clear_goal` removes the live record and stamps the
-    /// durable row `cleared` immediately (crash-safe: the row must stop
-    /// claiming `active` the moment the user cleared, #1973 fix B), but the
-    /// running turn's spend is unknowable until the turn ends — octos charges
-    /// from turn OUTPUT, so there is nothing to flush at clear time. The
-    /// tombstone keeps the cleared snapshot + the resolved ledger dir so the
-    /// turn-end accountants (`charge_goal_tokens_gated`, `record_goal_turn`)
-    /// can settle the late charge into the cleared row via the guarded
-    /// upsert; the monotonic clauses make the settle commutative with the
-    /// clear's own stamp in either arrival order. Entries are parked only
-    /// when a turn is actually in flight AND a ledger dir was resolved,
-    /// replaced by a newer clear on the same key, and bounded by
-    /// [`MAX_CLEARED_GOAL_TOMBSTONES`] (an unsettled leftover — the turn
-    /// died without charging — is inert: the charge paths consult it only
-    /// when the key has no live goal, profile-checked and goal-id-bound).
-    cleared_goal_tombstones: std::collections::HashMap<SessionKey, ClearedGoalTombstone>,
 }
 
 impl InProcessAgentOrchestrator {
@@ -11298,47 +10417,15 @@ impl InProcessAgentOrchestrator {
             return 0;
         }
         if let Some(store) = state.supervisor_store.as_ref() {
-            // #15 SF3 — mirror the fold path's exactly-once retry
-            // (`coalesce_terminal_continuations`). The tombstone batch's
-            // event ids are STABLE (`continuation_completed:{group}:{id}:
-            // {completed_at_ms}` — the SAME `now` stamped above is reused on
-            // the retry), so replay's `applied_event_ids` dedup makes
-            // rewriting an already-persisted entry a no-op: a retry after a
-            // partial first batch never double-applies. Note on the codex
-            // "store 内逐条 open/write/flush" concern: `record_continuations_
-            // coalesced` appends every entry under ONE append lock
-            // (single fsync cadence); the per-entry `append_row_locked`
-            // calls are intentionally NOT restructured — the lock, not the
-            // call count, is the serialization point. The forced-failure
-            // flag itself was read (and self-disarmed) before this borrow;
-            // see above.
-            let first_attempt_failed = match store.record_continuations_coalesced(&entries) {
-                Ok(()) => false,
-                Err(err) => {
-                    // Checked, not swallowed: a restart replays the
-                    // purged items from their still-Queued durable
-                    // records (duplicate notification — the safe
-                    // direction). The in-memory purge and delivered
-                    // marks above still hold for THIS process.
-                    tracing::warn!(
-                        ?err,
-                        session_key = %session_id.0,
-                        count = entries.len(),
-                        reason,
-                        "/stop purge tombstone batch failed; retrying the batch once \
-                         (already-persisted entries dedup on replay)"
-                    );
-                    true
-                }
-            };
-            if first_attempt_failed && let Err(err) = store.record_continuations_coalesced(&entries)
-            {
+            // A failed batch is safe: a restart replays the purged items from
+            // their still-Queued durable records (duplicate, not loss).
+            if let Err(err) = store.record_continuations_coalesced(&entries) {
                 tracing::warn!(
                     ?err,
                     session_key = %session_id.0,
                     count = entries.len(),
                     reason,
-                    "/stop purge tombstone batch retry also failed; the purged continuations may \
+                    "/stop purge tombstone batch failed; the purged continuations may \
                      re-appear after a restart (safe direction — duplicate, not loss)"
                 );
             }
@@ -11387,15 +10474,6 @@ fn scatter_proof_key(key: &str, hash: u64) -> String {
     format!("{prefix}/{hash}/{epoch}")
 }
 
-/// Restore-time aliases connect durable workspace hashes to canonical
-/// scopes. Conflicting evidence makes restoration ambiguous.
-#[derive(Default)]
-struct WorkspaceCompat {
-    children: HashMap<String, Option<WorkspaceScope>>,
-    aliases: HashMap<(String, u64), Option<WorkspaceScope>>,
-    peers: std::collections::HashSet<String>,
-}
-
 // A peer can carry a child-session backend stamp. Its server-assigned
 // role and tool label identify the peer.
 fn legacy_peer_workspace_provenance(child: &ChildAgentRecord) -> bool {
@@ -11416,232 +10494,20 @@ fn legacy_peer_workspace_provenance(child: &ChildAgentRecord) -> bool {
     }
 }
 
-fn workspace_scope_for_child(child: &ChildAgentRecord) -> std::io::Result<Option<WorkspaceScope>> {
-    match supervisor_metadata_str(&child.metadata, "workspace_scope") {
-        Some(key) => WorkspaceScope::from_key(key),
-        None if legacy_peer_workspace_provenance(child) => child
-            .workspace_path
-            .as_deref()
-            .map(WorkspaceScope::from_peer_stamp)
-            .transpose()
-            .map(Option::flatten),
-        None => Ok(WorkspaceScope::from_raw(child.workspace_path.as_deref())),
-    }
+fn persisted_child_scope(child: &ChildAgentRecord) -> std::io::Result<Option<WorkspaceScope>> {
+    supervisor_metadata_str(&child.metadata, "workspace_scope")
+        .map_or(Ok(None), WorkspaceScope::from_key)
 }
 
-impl WorkspaceCompat {
-    fn build(snapshot: &SupervisorState) -> std::io::Result<Self> {
-        let mut compat = Self::default();
-        for (key, child) in &snapshot.children {
-            let peer = legacy_peer_workspace_provenance(child);
-            let explicit = supervisor_metadata_str(&child.metadata, "workspace_scope");
-            let scope = workspace_scope_for_child(child)?;
-            compat.add(
-                child.group_id.as_str(),
-                scatter_scope_hash(scope.as_ref()),
-                scope.clone(),
-            )?;
-            if explicit.is_none() {
-                compat.add(
-                    child.group_id.as_str(),
-                    scatter_cwd_hash(&child.workspace_path),
-                    scope.clone(),
-                )?;
-            }
-            if peer {
-                compat.peers.insert(key.clone());
-            }
-            compat.children.insert(key.clone(), scope);
-        }
-        // A child ID can move between workspaces. Its recorded observations
-        // keep earlier joins attached to the workspace that produced them.
-        for child in snapshot.children.values() {
-            for observation in child
-                .metadata
-                .get("workspace_history")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let mut historical = ChildAgentRecord::new(&child.group_id, &child.child_id, 0);
-                historical.workspace_path = observation
-                    .get("workspace_path")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                historical.label = observation
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                for key in ["workspace_scope", "backend_kind", "role", "nickname"] {
-                    if let Some(value) = observation.get(key) {
-                        historical.metadata.insert(key.into(), value.clone());
-                    }
-                }
-                let scope = workspace_scope_for_child(&historical)?;
-                compat.add(
-                    &child.group_id,
-                    scatter_scope_hash(scope.as_ref()),
-                    scope.clone(),
-                )?;
-                if supervisor_metadata_str(&historical.metadata, "workspace_scope").is_none() {
-                    compat.add(
-                        &child.group_id,
-                        scatter_cwd_hash(&historical.workspace_path),
-                        scope,
-                    )?;
-                }
-            }
-        }
-        for record in snapshot.continuations.values() {
-            if supervisor_metadata_str(&record.metadata, "reason") != Some("scatter_join_complete")
-            {
-                continue;
-            }
-            let hash = cwd_hash_from_join_key(&record.continuation_id);
-            let explicit = supervisor_metadata_str(&record.metadata, "payload:workspace_scope");
-            // Preserve an unidentified cohort. Treating it as unscoped could
-            // suppress a different roster's join.
-            if explicit.is_none()
-                && supervisor_metadata_str(&record.metadata, "payload:workspace")
-                    .is_none_or(str::is_empty)
-                && !compat
-                    .aliases
-                    .contains_key(&(record.group_id.clone(), hash))
-            {
-                continue;
-            }
-            let scope = match explicit {
-                Some(key) => WorkspaceScope::from_key(key)?,
-                None => match compat.aliases.get(&(record.group_id.to_string(), hash)) {
-                    Some(scope) => scope.clone(),
-                    None => {
-                        let raw = supervisor_metadata_str(&record.metadata, "payload:workspace");
-                        // A peer's wire spelling is also a valid native path. Both the child
-                        // provenance and the persisted hash must agree.
-                        let peer_scope = snapshot.children.iter().find_map(|(key, child)| {
-                            let scope = compat.children.get(key)?.as_ref()?;
-                            (child.group_id == record.group_id
-                                && compat.peers.contains(key)
-                                && raw == Some(scope.legacy_hex().as_str())
-                                && hash == scatter_cwd_hash(&raw.map(str::to_owned)))
-                            .then(|| scope.clone())
-                        });
-                        peer_scope.or_else(|| WorkspaceScope::from_raw(raw))
-                    }
-                },
-            };
-            compat.add(record.group_id.as_str(), hash, scope)?;
-        }
-        // An admission still binds the hash to a child after that child
-        // acquires a canonical scope.
-        for group in snapshot.groups.values() {
-            for (key, value) in &group.metadata {
-                let Some(hash) = key
-                    .strip_prefix("admissions#")
-                    .and_then(|hash| hash.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                for entry in value.as_str().unwrap_or("").split(',') {
-                    let Some((id, _)) = entry.rsplit_once(':') else {
-                        continue;
-                    };
-                    let child_key = format!("{}/{id}", group.group_id);
-                    if compat.peers.contains(&child_key)
-                        && let Some(Some(scope)) = compat.children.get(&child_key).cloned()
-                        && hash != scatter_scope_hash(Some(&scope))
-                        && hash == scatter_cwd_hash(&Some(scope.legacy_hex()))
-                    {
-                        compat.add(&group.group_id, hash, Some(scope))?;
-                    }
-                }
-            }
-        }
-        // Bare epoch markers have no child binding. Infer an alias from a
-        // proven peer only if the hash has no established scope.
-        for group in snapshot.groups.values() {
-            for key in group.metadata.keys() {
-                let Some(hash) = key
-                    .strip_prefix("join_epoch#")
-                    .and_then(|hash| hash.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                if compat.aliases.contains_key(&(group.group_id.clone(), hash)) {
-                    continue;
-                }
-                for (child_key, child) in &snapshot.children {
-                    if child.group_id == group.group_id
-                        && compat.peers.contains(child_key)
-                        && let Some(Some(scope)) = compat.children.get(child_key).cloned()
-                        && hash == scatter_cwd_hash(&Some(scope.legacy_hex()))
-                    {
-                        compat.add(&group.group_id, hash, Some(scope))?;
-                    }
-                }
-            }
-        }
-        Ok(compat)
-    }
-
-    fn add(
-        &mut self,
-        group: &str,
-        hash: u64,
-        scope: Option<WorkspaceScope>,
-    ) -> std::io::Result<()> {
-        let key = (group.to_owned(), hash);
-        if self
-            .aliases
-            .get(&key)
-            .is_some_and(|existing| existing != &scope)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "ambiguous legacy workspace cohort identity",
-            ));
-        }
-        self.aliases.insert(key, scope);
-        Ok(())
-    }
-
-    fn hash(&self, group: &str, old_hash: u64) -> u64 {
-        self.aliases
-            .get(&(group.to_owned(), old_hash))
-            .map_or(old_hash, |scope| scatter_scope_hash(scope.as_ref()))
-    }
-
-    fn request_scope(
-        &self,
-        record: &PendingContinuationRecord,
-    ) -> std::io::Result<Option<WorkspaceScope>> {
-        if let Some(key) = supervisor_metadata_str(&record.metadata, "payload:workspace_scope") {
-            return WorkspaceScope::from_key(key);
-        }
-        if let Some(child) = &record.child_id
-            && let Some(scope) = self.children.get(&format!("{}/{child}", record.group_id))
-        {
-            if let Some(raw) = supervisor_metadata_str(&record.metadata, "payload:workspace") {
-                return if self.peers.contains(&format!("{}/{child}", record.group_id)) {
-                    WorkspaceScope::from_peer_stamp(raw)
-                } else {
-                    Ok(WorkspaceScope::from_raw(Some(raw)))
-                };
-            }
-            return Ok(scope.clone());
-        }
-        if supervisor_metadata_str(&record.metadata, "reason") == Some("scatter_join_complete")
-            && let Some(scope) = self.aliases.get(&(
-                record.group_id.to_string(),
-                cwd_hash_from_join_key(&record.continuation_id),
-            ))
-        {
-            return Ok(scope.clone());
-        }
-        Ok(WorkspaceScope::from_raw(supervisor_metadata_str(
+fn persisted_request_scope(
+    record: &PendingContinuationRecord,
+) -> std::io::Result<Option<WorkspaceScope>> {
+    match supervisor_metadata_str(&record.metadata, "payload:workspace_scope") {
+        Some(key) => WorkspaceScope::from_key(key),
+        None => Ok(WorkspaceScope::from_raw(supervisor_metadata_str(
             &record.metadata,
             "payload:workspace",
-        )))
+        ))),
     }
 }
 
@@ -12703,12 +11569,16 @@ fn is_bare_completed_scatter(
     })
 }
 
+fn raise_join_epoch(state: &mut AutonomyRuntimeState, cohort_key: String, epoch: u64) {
+    let join_state = state.scatter_join_state.entry(cohort_key).or_default();
+    join_state.join_epoch = join_state.join_epoch.max(epoch);
+}
+
 /// Restore child delivery and scatter joins independently. A crash
 /// between their writes can leave an entire join to reconstruct.
 fn seed_delivered_terminal_marks(
     state: &mut AutonomyRuntimeState,
     supervisor_state: &SupervisorState,
-    workspace_compat: &WorkspaceCompat,
 ) {
     // A group's workspaces advance independently. Only the newest joined
     // epoch in each cohort can be derived again.
@@ -12748,25 +11618,10 @@ fn seed_delivered_terminal_marks(
                     .next()
                     .and_then(|segment| segment.parse::<u64>().ok())
                     .unwrap_or(0);
-                let cohort_key = scatter_cohort_key(
-                    record.group_id.as_str(),
-                    workspace_compat.hash(
-                        record.group_id.as_str(),
-                        cwd_hash_from_join_key(&record.continuation_id),
-                    ),
-                );
-                let join_state = state
-                    .scatter_join_state
-                    .entry(cohort_key.clone())
-                    .or_default();
-                join_state.join_epoch = join_state.join_epoch.max(epoch);
-                let proof_key = scatter_proof_key(
-                    &record.continuation_id,
-                    workspace_compat.hash(
-                        record.group_id.as_str(),
-                        cwd_hash_from_join_key(&record.continuation_id),
-                    ),
-                );
+                let scope_hash = cwd_hash_from_join_key(&record.continuation_id);
+                let cohort_key = scatter_cohort_key(record.group_id.as_str(), scope_hash);
+                raise_join_epoch(state, cohort_key.clone(), epoch);
+                let proof_key = scatter_proof_key(&record.continuation_id, scope_hash);
                 let entry = max_epoch_per_cohort
                     .entry(cohort_key)
                     .or_insert((epoch, proof_key.clone()));
@@ -12816,39 +11671,9 @@ fn seed_delivered_terminal_marks(
                 }
             }
             if max_admitted_epoch > 0 {
-                let cohort_key = scatter_cohort_key(
-                    group.group_id.as_str(),
-                    workspace_compat.hash(group.group_id.as_str(), cwd_hash),
-                );
-                let join_state = state.scatter_join_state.entry(cohort_key).or_default();
-                join_state.join_epoch = join_state.join_epoch.max(max_admitted_epoch);
+                let cohort_key = scatter_cohort_key(group.group_id.as_str(), cwd_hash);
+                raise_join_epoch(state, cohort_key, max_admitted_epoch);
             }
-        }
-    }
-    // Epoch markers also cover stores with no admission list.
-    for group in supervisor_state.groups.values() {
-        for (metadata_key, value) in &group.metadata {
-            // A bare epoch marker belongs to the unscoped cohort.
-            let Some(cwd_hash) = metadata_key
-                .strip_prefix("join_epoch#")
-                .map(|segment| {
-                    segment
-                        .parse::<u64>()
-                        .unwrap_or_else(|_| scatter_cwd_hash(&None))
-                })
-                .or_else(|| (metadata_key == "join_epoch").then(|| scatter_cwd_hash(&None)))
-            else {
-                continue;
-            };
-            let Some(marker_epoch) = value.as_u64() else {
-                continue;
-            };
-            let cohort_key = scatter_cohort_key(
-                group.group_id.as_str(),
-                workspace_compat.hash(group.group_id.as_str(), cwd_hash),
-            );
-            let join_state = state.scatter_join_state.entry(cohort_key).or_default();
-            join_state.join_epoch = join_state.join_epoch.max(marker_epoch);
         }
     }
 }
@@ -12876,7 +11701,6 @@ fn durable_correction_carrier_metadata(
     group_id: &str,
     child_key: &str,
 ) -> std::io::Result<Option<std::collections::BTreeMap<String, String>>> {
-    let compat = WorkspaceCompat::build(snapshot)?;
     for record in snapshot.continuations.values() {
         if record.status == ContinuationStatus::Completed || record.continuation_id != child_key {
             continue;
@@ -12893,7 +11717,7 @@ fn durable_correction_carrier_metadata(
                     | MasterContinuationReason::ScatterJoinComplete
             )
             || !request.metadata.contains_key("coalesced_child_ids")
-            || compat.request_scope(record)? != agent.workspace_scope
+            || persisted_request_scope(record)? != agent.workspace_scope
         {
             continue;
         }
@@ -13311,20 +12135,9 @@ fn coalesce_terminal_continuations(
                 profile_id = %profile_id,
                 carrier = %primary.dedupe_key.as_str(),
                 count = entries.len(),
-                "folded-extra tombstone batch failed; retrying the batch once \
-                 (already-persisted entries dedup on replay)"
+                "folded-extra tombstone batch failed; the extras may re-appear \
+                 after a restart (safe direction — duplicate, not loss)"
             );
-            if let Err(err) = store.record_continuations_coalesced(&entries) {
-                tracing::warn!(
-                    ?err,
-                    session_key = %session_id.0,
-                    profile_id = %profile_id,
-                    carrier = %primary.dedupe_key.as_str(),
-                    count = entries.len(),
-                    "folded-extra tombstone batch retry also failed; the extras may \
-                     re-appear after a restart (safe direction — duplicate, not loss)"
-                );
-            }
         }
     }
     tracing::info!(
@@ -13348,6 +12161,54 @@ fn coalesce_terminal_continuations(
     );
     others.insert(slot, primary);
     *kept = others;
+}
+
+/// Persist a queued child-terminal record at `attempt` and, once it is
+/// durable, publish the delivered mark. A failed persist or a duplicate leaves
+/// the mark unchanged so a later re-forward retries.
+fn commit_child_terminal(
+    state: &mut AutonomyRuntimeState,
+    agent: &AutonomyAgentRecord,
+    child_key: &str,
+    outcome: &MasterContinuationEnqueueOutcome,
+    attempt: u32,
+    correction: bool,
+) {
+    let MasterContinuationEnqueueOutcome::Queued(continuation) = outcome else {
+        if correction {
+            tracing::warn!(
+                agent_id = %agent.agent_id,
+                status = %agent.status,
+                attempt,
+                "terminal-status correction collapsed as Duplicate after \
+                 payload replacement; the mark stays at the old status"
+            );
+        }
+        return;
+    };
+    if let Err(err) = persist_continuation_queued_with_attempt(state, continuation, attempt) {
+        tracing::warn!(
+            ?err,
+            agent_id = %agent.agent_id,
+            status = %agent.status,
+            attempt,
+            correction,
+            "child terminal persist failed; the mark stays unchanged so a \
+             later re-forward retries"
+        );
+        return;
+    }
+    state
+        .continuation_revisions
+        .insert(child_key.to_owned(), u64::from(attempt));
+    state.delivered_child_marks.insert(
+        child_key.to_owned(),
+        DeliveredChildMark {
+            status: agent.status.clone(),
+            revision: u64::from(attempt),
+            seeded_from_store: false,
+        },
+    );
 }
 
 fn enqueue_agent_terminal_continuations(
@@ -13455,45 +12316,7 @@ fn enqueue_agent_terminal_continuations(
                 child = child.with_metadata("coalesced_correction_note", note);
             }
             let outcome = state.continuations.replace_pending_payload(child);
-            let mut delivered = false;
-            match &outcome {
-                MasterContinuationEnqueueOutcome::Queued(continuation) => {
-                    match persist_continuation_queued_with_attempt(state, continuation, revision) {
-                        Ok(()) => delivered = true,
-                        Err(err) => tracing::warn!(
-                            ?err,
-                            agent_id = %agent.agent_id,
-                            status = %agent.status,
-                            revision,
-                            "terminal-status correction persisted failed; the mark \
-                             stays at the old status so a later re-forward retries"
-                        ),
-                    }
-                }
-                MasterContinuationEnqueueOutcome::Duplicate { .. } => {
-                    tracing::warn!(
-                        agent_id = %agent.agent_id,
-                        status = %agent.status,
-                        revision,
-                        "terminal-status correction collapsed as Duplicate after \
-                         payload replacement; the mark stays at the old status"
-                    );
-                }
-            }
-            if delivered {
-                let revision = u64::from(revision);
-                state
-                    .continuation_revisions
-                    .insert(child_key.clone(), revision);
-                state.delivered_child_marks.insert(
-                    child_key.clone(),
-                    DeliveredChildMark {
-                        status: agent.status.clone(),
-                        revision,
-                        seeded_from_store: false,
-                    },
-                );
-            }
+            commit_child_terminal(state, agent, &child_key, &outcome, revision, true);
             persist_agent_terminal(state, agent);
         }
         None => {
@@ -13502,35 +12325,7 @@ fn enqueue_agent_terminal_continuations(
             let attempt = next_continuation_attempt(state, &child_key);
             let child = build_child_terminal_request(agent, &group_id, &child_key);
             let outcome = state.continuations.enqueue(child);
-            let mut delivered = false;
-            match &outcome {
-                MasterContinuationEnqueueOutcome::Queued(continuation) => {
-                    match persist_continuation_queued_with_attempt(state, continuation, attempt) {
-                        Ok(()) => delivered = true,
-                        Err(err) => tracing::warn!(
-                            ?err,
-                            agent_id = %agent.agent_id,
-                            status = %agent.status,
-                            "first-delivery terminal persist failed; the mark \
-                             stays unset so a later re-forward retries"
-                        ),
-                    }
-                }
-                MasterContinuationEnqueueOutcome::Duplicate { .. } => {}
-            }
-            if delivered {
-                state
-                    .continuation_revisions
-                    .insert(child_key.clone(), u64::from(attempt));
-                state.delivered_child_marks.insert(
-                    child_key.clone(),
-                    DeliveredChildMark {
-                        status: agent.status.clone(),
-                        revision: u64::from(attempt),
-                        seeded_from_store: false,
-                    },
-                );
-            }
+            commit_child_terminal(state, agent, &child_key, &outcome, attempt, false);
             persist_agent_terminal(state, agent);
         }
     }
@@ -14332,10 +13127,9 @@ fn master_continuation_request_from_persisted(
 fn restore_runtime_from_supervisor_state(
     state: &mut AutonomyRuntimeState,
     supervisor_state: &SupervisorState,
-    workspace_compat: &WorkspaceCompat,
 ) {
     restore_autonomy_records_from_supervisor_state(state, supervisor_state);
-    restore_agents_from_supervisor_state(state, supervisor_state, workspace_compat);
+    restore_agents_from_supervisor_state(state, supervisor_state);
 }
 
 fn restore_autonomy_records_from_supervisor_state(
@@ -14545,7 +13339,6 @@ fn restore_loop_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedG
 fn restore_agents_from_supervisor_state(
     state: &mut AutonomyRuntimeState,
     supervisor_state: &SupervisorState,
-    workspace_compat: &WorkspaceCompat,
 ) {
     for child in supervisor_state.children.values() {
         let Some((session_id, profile_id)) =
@@ -14565,6 +13358,8 @@ fn restore_agents_from_supervisor_state(
         let status = restored_agent_status(child);
         let updated_at_ms = child.updated_at_ms.try_into().unwrap_or(i64::MAX);
         let created_at_ms = child.started_at_ms.try_into().unwrap_or(i64::MAX);
+        // Validated before restore.
+        let workspace_scope = persisted_child_scope(child).ok().flatten();
         let agent = AutonomyAgentRecord {
             agent_id: child.child_id.clone(),
             parent_agent_id: supervisor_metadata_str(&child.metadata, "parent_agent_id")
@@ -14593,16 +13388,8 @@ fn restore_agents_from_supervisor_state(
             },
             status,
             last_task: restored_agent_last_task(child),
-            cwd: workspace_compat
-                .children
-                .get(&format!("{}/{}", child.group_id, child.child_id))
-                .and_then(|scope| scope.as_ref())
-                .map(WorkspaceScope::display_path),
-            workspace_scope: workspace_compat
-                .children
-                .get(&format!("{}/{}", child.group_id, child.child_id))
-                .cloned()
-                .flatten(),
+            cwd: workspace_scope.as_ref().map(WorkspaceScope::display_path),
+            workspace_scope,
             profile_id,
             output: restored_agent_output(child),
             artifacts,

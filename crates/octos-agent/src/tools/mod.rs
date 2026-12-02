@@ -635,6 +635,11 @@ pub trait Tool: Send + Sync {
         true
     }
 
+    /// Native file writers announce every mutation before touching disk.
+    fn records_turn_writes(&self) -> bool {
+        false
+    }
+
     /// Tool name (must be unique).
     fn name(&self) -> &str;
 
@@ -912,6 +917,7 @@ pub mod shell;
 pub mod spawn;
 pub mod synthesize_research;
 pub(crate) mod terminal;
+mod turn_write;
 pub mod watch_external_job;
 pub mod web_fetch;
 pub mod web_search;
@@ -920,6 +926,7 @@ pub mod write_grant;
 
 pub mod admin;
 pub mod browser;
+pub mod cargo_fetch;
 pub mod check;
 pub mod check_background_tasks;
 pub mod check_workspace_contract;
@@ -997,6 +1004,7 @@ pub use write_file::WriteFileTool;
 pub use write_grant::{WriteGrantViolation, WriteGrantViolationSink, WritePathGrant};
 
 pub use browser::BrowserTool;
+pub use cargo_fetch::CargoFetchTool;
 pub use check::CheckTool;
 pub use check_background_tasks::CheckBackgroundTasksTool;
 pub use check_workspace_contract::CheckWorkspaceContractTool;

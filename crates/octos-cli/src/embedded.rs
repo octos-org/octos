@@ -50,7 +50,7 @@ where
     let host_config = crate::config::Config::load_with_context(home, &context)?;
     let profile = resolve_stored_profile(Some(octos_core::MAIN_PROFILE_ID), &data_dir)?
         .ok_or_else(|| eyre::eyre!("Configure the local LLM profile before generating a card"))?;
-    let mut config = crate::profiles::config_from_profile(&profile, None, None);
+    let mut config = crate::profiles::config_from_profile(&profile, None);
     // Mobile card composition defaults to fast inference. A saved model or
     // gateway preference, or the UI's per-turn Thinking control, still wins.
     if config.model_reasoning_effort.is_none() {

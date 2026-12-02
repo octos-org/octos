@@ -49,6 +49,8 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/files.list` | shipped REST-to-WS method |
 | `session/delivered_text/open` | negotiated local AppUI extension to read an editable original, UPCR-2026-R36BA863C |
 | `session/delivered_text/save` | negotiated local AppUI extension to commit one versioned user edit, UPCR-2026-R36BA863C |
+| `session/turn_commit/prepare` | Review complete writer-proven mutations in a Code turn, UPCR-2026-RF89F478A |
+| `session/turn_commit/apply` | Publish the confirmed local Git commit or replay its receipt, UPCR-2026-RF89F478A |
 | `session/files/read` | capability-gated read-only session workspace file chunks, UPCR-2026-057 |
 | `session/execution_environment/read` | capability-gated read-only actual backend/image/tool probe, UPCR-2026-067 |
 | `session/tasks.list` | shipped REST-to-WS method |
@@ -256,6 +258,7 @@ form an additional live stream. See the [spec §14](OCTOS_UI_PROTOCOL_V1_SPEC_20
 | `peer/staged` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `peer/closed` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `background/activity` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
+| `peer/team/message_received` | durable record of a delivered workspace peer message; gated by `peer.team_message_record.v1` (UPCR-2026-RF506E103) |
 
 > **Audit note (2026-08-21):** commands were backfilled from the code constants of
 > truth (`UI_PROTOCOL_COMMAND_METHODS` in `crates/octos-core/src/ui_protocol.rs` plus

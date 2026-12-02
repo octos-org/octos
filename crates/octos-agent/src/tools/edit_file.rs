@@ -7,6 +7,7 @@ use eyre::Result;
 use serde::Deserialize;
 use tracing::warn;
 
+use super::turn_write::{Source, TurnWriter};
 use super::write_grant::WritePathGrant;
 use super::{ConcurrencyClass, Tool, ToolContext, ToolResult};
 use crate::policy::{FileAccessMode, FilesystemScope};
@@ -84,6 +85,10 @@ struct Replacement {
 
 #[async_trait]
 impl Tool for EditFileTool {
+    fn records_turn_writes(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "edit_file"
     }
@@ -307,6 +312,7 @@ impl Tool for EditFileTool {
         // ancestor-swap window between read and write. Unfenced edits keep the
         // historical lexical `write_no_follow`.
         if let Some((file, workspace_root)) = fenced.take() {
+            super::turn_write::unsupported(ctx);
             if let Err(e) =
                 super::write_grant::confined_rewrite(file, new_content.as_bytes().to_vec()).await
             {
@@ -319,7 +325,11 @@ impl Tool for EditFileTool {
                     ..Default::default()
                 });
             }
-        } else if let Err(e) = super::write_no_follow(&path, new_content.as_bytes()).await {
+        } else if let Err(e) = TurnWriter::new(ctx, &self.base_dir, &path)
+            .with_source(Source::edited(previous_content.as_deref()))
+            .write(&new_content, None)
+            .await
+        {
             return Ok(super::file_io_error(e, &input.path));
         }
 

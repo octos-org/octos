@@ -5,7 +5,7 @@
 # Options:
 #   --minimal          CLI + chat only (no channels, no dashboard)
 #   --full             All channels + dashboard + app-skills
-#   --channels LIST    Comma-separated channels (telegram,discord,dingtalk,slack,whatsapp,feishu,email,twilio,wecom)
+#   --channels LIST    Comma-separated channels (telegram,discord,feishu,email,wecom)
 #   --no-skills        Skip building app-skills
 #   --no-service       Skip launchd/systemd service setup
 #   --uninstall        Remove binaries and service files
@@ -253,7 +253,7 @@ if [ "$UNINSTALL" = true ]; then
     esac
 
     # Remove binaries
-    BINS=(octos news_fetch deep-search deep_crawl send_email account_manager clock weather frpc)
+    BINS=(octos news_fetch deep-search deep_crawl send_email clock weather frpc)
     for bin in "${BINS[@]}"; do
         rm -f "$PREFIX/$bin"
     done
@@ -310,9 +310,9 @@ esac
 
 # Optional deps
 if command -v node &>/dev/null; then
-    ok "Node.js $(node --version) (for WhatsApp bridge, pptxgenjs)"
+    ok "Node.js $(node --version) (for pptxgenjs)"
 else
-    warn "Node.js not found (optional: WhatsApp bridge, pptxgenjs)"
+    warn "Node.js not found (optional: pptxgenjs)"
 fi
 
 if command -v ffmpeg &>/dev/null; then
@@ -332,7 +332,7 @@ case "$MODE" in
         echo "    Mode: minimal (CLI + chat only)"
         ;;
     full)
-        CLI_FEATURES="api,telegram,discord,dingtalk,slack,whatsapp,feishu,email,twilio,wecom,audio_mp3"
+        CLI_FEATURES="api,telegram,discord,feishu,email,wecom,audio_mp3"
         echo "    Mode: full (all channels + dashboard + skills)"
         ;;
 esac
@@ -394,14 +394,14 @@ ok "octos binary installed to $PREFIX/octos"
 # App-skills
 if [ "$BUILD_SKILLS" = true ]; then
     section "Building app-skills"
-    SKILL_CRATES=(news_fetch deep-search deep-crawl send-email account-manager clock weather)
+    SKILL_CRATES=(news_fetch deep-search deep-crawl send-email clock weather)
     for crate in "${SKILL_CRATES[@]}"; do
         echo "    Building $crate..."
         cargo build $BUILD_FLAG -p "$crate" 2>&1 | tail -1
     done
 
     # Copy skill binaries to install prefix
-    SKILL_BINS=(news_fetch deep-search deep_crawl send_email account_manager clock weather)
+    SKILL_BINS=(news_fetch deep-search deep_crawl send_email clock weather)
     BIN_DIR="target/release"
     [ "$PROFILE" = "dev" ] && BIN_DIR="target/debug"
     for bin in "${SKILL_BINS[@]}"; do

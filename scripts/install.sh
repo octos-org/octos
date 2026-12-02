@@ -1479,7 +1479,7 @@ case "$TRIPLE" in
         err "macOS x86_64 does not have pre-built binaries yet."
         hint "Build from source with the canonical feature set:"
         hint "  cargo install --path crates/octos-cli \\"
-        hint "      --features \"api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3\""
+        hint "      --features \"api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3\""
         hint "(\`api\` is required for \`octos serve\`.)"
         ;;
 esac
@@ -1512,7 +1512,7 @@ elif [ "$INSTALL_DEPS" = true ]; then
     install_pkg node && ok "Node.js installed" || true
 else
     warn "Node.js not found"
-    echo "    Enables: WhatsApp bridge, custom skills with package.json, pptxgenjs"
+    echo "    Enables: custom skills with package.json, pptxgenjs"
     echo "    Install:"
     echo "      $(pkg_hint node)"
 fi

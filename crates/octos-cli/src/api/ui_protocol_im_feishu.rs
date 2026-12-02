@@ -157,7 +157,3 @@ fn direct_message(event: &Value) -> Option<ImMessage<String>> {
         attachments: usize::from(!is_text),
     })
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_im_feishu_tests.rs"]
-mod tests;

@@ -1212,7 +1212,7 @@ impl ProfileRuntime {
         // Step 1: derive the per-profile Config. Apply the host plugin
         // policy on top of the profile-derived one before any downstream
         // step inspects `config.plugins.require_signed`.
-        let mut config = config_from_profile(profile, None, None);
+        let mut config = config_from_profile(profile, None);
         if let Some(host) = host_plugins {
             if host.require_signed {
                 config.plugins.require_signed = true;

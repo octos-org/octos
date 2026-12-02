@@ -22,12 +22,10 @@
     - [深度搜索](#122-深度搜索)
     - [深度爬取](#123-深度爬取)
     - [发送邮件](#124-发送邮件)
-    - [账户管理器](#125-账户管理器)
     - [时钟](#126-时钟)
     - [天气](#127-天气)
     - [微信桥接](#128-微信桥接wechat-bridge)
     - [智能家居](#129-智能家居)
-    - [Skill Evolve](#1210-skill-evolve)
     - [Harness Starter](#1211-harness-starter启动模板)
 13. [平台技能 (ASR/TTS)](#13-平台技能-asrtts)
 14. [自定义技能安装](#14-自定义技能安装)
@@ -817,76 +815,7 @@ curl -X POST http://localhost:50080/api/admin/test-provider \
 - **继承自父级：** LLM 提供商、模型、API 密钥、故障转移链
 - **独有的：** 数据目录、会话、记忆、技能、系统提示词、通道
 - **ID 格式：** `{父级ID}--{标识符}`（例如 `dspfac--work-bot`）
-- **管理方式：** 通过 `manage_account` 工具（聊天中使用）或管理 API
-
-### 9.2 聊天中的子账户管理
-
-内置的 `account-manager` 技能提供了 `manage_account` 工具。用户可以通过自然对话管理子账户：
-
-#### 列出子账户
-
-```
-用户：显示我所有的子账户
-
-机器人：[使用 manage_account 工具，action="list"]
-       以下是你的子账户：
-       1. work-bot (dspfac--work-bot) - 运行中
-       2. news-bot (dspfac--news-bot) - 已停止
-```
-
-#### 创建子账户
-
-```
-用户：创建一个叫"编程助手"的子账户，系统提示词是"你是一个专注于 Rust 和 Python 的编程专家"，
-     连接 Telegram，令牌是 123:ABC...
-
-机器人：[使用 manage_account 工具，action="create"]
-       已创建子账户"编程助手"(dspfac--coding-assistant)。
-       Telegram 通道已配置。正在启动...
-```
-
-#### 启动/停止/重启
-
-```
-用户：停止 work-bot 子账户
-机器人：[使用 manage_account，action="stop"，sub_account_id="dspfac--work-bot"]
-       已停止 work-bot。
-
-用户：重启 news-bot
-机器人：[使用 manage_account，action="restart"，sub_account_id="dspfac--news-bot"]
-       已重启 news-bot。
-```
-
-#### 更新配置
-
-```
-用户：更新 work-bot，只允许 Telegram 用户 5460262597 发消息
-
-机器人：[使用 manage_account，action="update"，sub_account_id="dspfac--work-bot"，
-        telegram_senders="5460262597"]
-       已更新 work-bot：Telegram 发送者白名单设置为 [5460262597]。
-```
-
-#### 删除子账户
-
-```
-用户：删除 old-bot 子账户
-
-机器人：[使用 manage_account，action="delete"，sub_account_id="dspfac--old-bot"]
-       已删除子账户 old-bot 及其所有数据。
-```
-
-#### 查看子账户详情
-
-```
-用户：显示 work-bot 的详细信息
-
-机器人：[使用 manage_account，action="info"，sub_account_id="dspfac--work-bot"]
-       work-bot (dspfac--work-bot)：
-       - 状态：运行中
-       - 通道：Telegram（允许：5460262597）
-       - 系统提示词："你是一个工作助手。"
-```
+- **管理方式：** 管理 API
 
 ---
 
@@ -1161,7 +1090,7 @@ octos cron enable <job-id> --disable
 
 内置应用技能作为编译好的二进制文件随 `octos` 一起发布。Gateway 启动时会写入 `<octos_home>/bundled-app-skills/<name>/`，运维或用户自定义技能安装到当前 profile 的 `~/.octos/profiles/<profile>/data/skills/`，因此重新部署不会覆盖自定义内容。完整列表见 `BUNDLED_APP_SKILLS`（`crates/octos-agent/src/bundled_app_skills.rs`）：
 
-> **自动安装的内置技能：** news、deep-search、deep-crawl、send-email、account-manager、time（二进制名 `clock`）、weather、smart-home、skill-evolve。加上平台技能 `voice`。
+> **自动安装的内置技能：** news、deep-search、deep-crawl、send-email、time（二进制名 `clock`）、weather、smart-home。加上平台技能 `voice`。
 
 下文的 12.8（微信桥接）和 12.11（启动模板）描述的是 `crates/app-skills/` 下**仅在 workspace 中作为示例的 crate**，并未列入 `BUNDLED_APP_SKILLS`。它们以源码形式随仓库分发，作为模板或传输助手，不会被 gateway 自动安装为运行时技能。
 
@@ -1406,39 +1335,6 @@ export LARK_FROM_ADDRESS="your-feishu-email@company.com"
 
 ---
 
-### 12.5 账户管理器
-
-**工具名称：** `manage_account`
-
-管理当前配置文件下的子账户。详细使用方法和示例请参见[第 9 节](#9-子账户管理)。
-
-#### 操作
-
-| 操作 | 说明 |
-|------|------|
-| `list` | 列出所有子账户 |
-| `create` | 创建新子账户 |
-| `update` | 更新子账户设置 |
-| `delete` | 删除子账户 |
-| `info` | 获取子账户详情 |
-| `start` | 启动子账户的 gateway |
-| `stop` | 停止子账户的 gateway |
-| `restart` | 重启子账户的 gateway |
-
-#### 聊天使用示例
-
-```
-用户：为我的工作团队创建一个子账户，配置 Telegram 机器人
-
-机器人：[使用 manage_account，action="create"，name="work team"，
-        system_prompt="你是工程团队的工作助手。"，
-        telegram_token="123:ABC..."，enable=true]
-       已创建子账户"work team"(mybot--work-team)并启动。
-       Telegram 机器人已激活。
-```
-
----
-
 ### 12.6 时钟
 
 **工具名称：** `get_time`
@@ -1574,24 +1470,6 @@ export LARK_FROM_ADDRESS="your-feishu-email@company.com"
 机器人：[使用 smart_home_control_device，device_id="lamp_1"，params={"brightness": 30}]
        Sent to lamp_1: brightness=30
 ```
-
-### 12.10 Skill Evolve
-
-**二进制：** `skill-evolve`
-**工具：** `skill_evolve`（单一工具，前台运行 —— 并非 `spawn_only`）
-
-管理**技能演进补丁**：当某个插件工具调用失败时，运行时会自动针对其 `SKILL.md` 生成一条建议修改（澄清参数描述、补充触发关键字等）。Agent 调用 `skill_evolve` 来查看与处理待办队列。
-
-`action` 字段选择具体操作：
-
-| action | 作用 |
-|---|---|
-| `list` | 列出所有技能的待处理补丁 |
-| `apply` | 把一条补丁应用到目标 `SKILL.md` |
-| `discard` | 不应用直接丢弃 |
-| `consolidate` | 合并多条相关补丁为一次编辑 |
-
-补丁须经过本工具复核后方才落盘 —— 技能不会静默自我改写。在把启动模板适配到具体部署、或长时间深度搜索任务积累了反复出现的摩擦反馈时，特别有用。
 
 ### 12.11 Harness Starter（启动模板）
 
@@ -2266,11 +2144,9 @@ chmod +x .octos/skills/translator/main
 │   ├── deep-search/            # 多步研究（插件协议 v2）
 │   ├── deep-crawl/             # 站点爬取 + 合成（插件协议 v2）
 │   ├── send-email/             # SMTP 发送
-│   ├── account-manager/        # 子账户管理
 │   ├── time/                   # 时间 / 时区（二进制名 "clock"）
 │   ├── weather/                # Open-Meteo 天气
 │   ├── smart-home/             # 通过 profile 桥接列出/控制设备
-│   └── skill-evolve/           # SKILL.md 补丁队列（前台）
 ├── skills/                     # 用户安装的自定义技能
 │   │                           #（优先级：项目 > 配置 > 全局；重新部署不覆盖）。
 │   └── my-custom-skill/

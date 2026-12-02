@@ -23,6 +23,7 @@ pub mod notifications;
 pub mod resume;
 pub mod secret_redaction;
 pub mod session_scope;
+pub mod snapshot_shares;
 mod task;
 pub mod task_inputs;
 #[cfg(feature = "test-tracing")]
