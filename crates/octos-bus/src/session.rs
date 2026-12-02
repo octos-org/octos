@@ -19,6 +19,9 @@ pub mod delivery;
 mod lifecycle;
 #[path = "session_mutations.rs"]
 mod mutations;
+#[path = "session_snapshot.rs"]
+mod snapshot;
+pub use snapshot::with_session_snapshot;
 
 #[cfg(unix)]
 type DeliveryWorkspaceHandle = (PathBuf, octos_core::gateway::DeliveryFileStamp);
