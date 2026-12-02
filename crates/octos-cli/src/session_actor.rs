@@ -114,25 +114,14 @@ pub(crate) struct SpawnParams<'a> {
     tenant_id: Option<String>,
 }
 
-/// Parameters for the outbound message forwarder task.
-struct ForwarderParams {
-    proxy_rx: mpsc::Receiver<OutboundMessage>,
-    out_tx: mpsc::Sender<OutboundMessage>,
-    session_key: SessionKey,
-    channel: String,
-    chat_id: String,
-    active_sessions: Arc<RwLock<ActiveSessionStore>>,
-    pending_messages: PendingMessages,
-    sender_user_id: Option<String>,
-}
-
+type ForwarderFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 type ActorPublish = Box<dyn FnOnce() + Send + Sync + 'static>;
 
 pub(crate) struct ActorParts {
     tx: mpsc::Sender<ActorMessage>,
     rejection: Option<&'static str>,
     actor: Option<SessionActor>,
-    forwarder: Option<ForwarderParams>,
+    forwarder: Option<ForwarderFuture>,
     start: Option<oneshot::Sender<()>>,
 }
 
@@ -2830,7 +2819,7 @@ impl ActorRegistry {
             .map(|actor| tokio::spawn(actor.run()))
             .unwrap_or_else(|| tokio::spawn(std::future::pending()));
         let forwarder_join_handle = forwarder
-            .map(|params| tokio::spawn(outbound_forwarder(params)))
+            .map(tokio::spawn)
             .unwrap_or_else(|| tokio::spawn(std::future::pending()));
         let mut start = start;
         let mut queued = starting.queued;
@@ -3374,49 +3363,40 @@ impl ActorFactory {
         let desired_session_policy = WorkspacePolicy::for_session();
         let active_workspace_policy: Option<WorkspacePolicy> =
             fenced!(match read_workspace_policy(&user_workspace) {
-                Ok(Some(mut existing_policy)) => {
-                    let mut updated = false;
-                    for (name, pattern) in &desired_session_policy.artifacts.entries {
-                        if !existing_policy.artifacts.entries.contains_key(name) {
-                            existing_policy
-                                .artifacts
-                                .entries
-                                .insert(name.clone(), pattern.clone());
-                            updated = true;
+                Ok(existing) => {
+                    // Upgrade an existing policy with any missing session defaults.
+                    let (policy, action, write) = match existing {
+                        Some(mut policy) => {
+                            let mut updated = false;
+                            for (name, pattern) in &desired_session_policy.artifacts.entries {
+                                if !policy.artifacts.entries.contains_key(name) {
+                                    policy
+                                        .artifacts
+                                        .entries
+                                        .insert(name.clone(), pattern.clone());
+                                    updated = true;
+                                }
+                            }
+                            for (name, task) in &desired_session_policy.spawn_tasks {
+                                if !policy.spawn_tasks.contains_key(name) {
+                                    policy.spawn_tasks.insert(name.clone(), task.clone());
+                                    updated = true;
+                                }
+                            }
+                            (policy, "upgrade", updated)
                         }
-                    }
-                    for (name, task) in &desired_session_policy.spawn_tasks {
-                        if !existing_policy.spawn_tasks.contains_key(name) {
-                            existing_policy
-                                .spawn_tasks
-                                .insert(name.clone(), task.clone());
-                            updated = true;
-                        }
-                    }
-                    if updated {
-                        if let Err(error) =
-                            write_workspace_policy(&user_workspace, &existing_policy)
-                        {
+                        None => (desired_session_policy, "write", true),
+                    };
+                    if write {
+                        if let Err(error) = write_workspace_policy(&user_workspace, &policy) {
                             warn!(
                                 session = %session_key,
                                 path = %session_policy_path.display(),
-                                "failed to upgrade session workspace policy: {error}"
+                                "failed to {action} session workspace policy: {error}"
                             );
                         }
                     }
-                    Some(existing_policy)
-                }
-                Ok(None) => {
-                    if let Err(error) =
-                        write_workspace_policy(&user_workspace, &desired_session_policy)
-                    {
-                        warn!(
-                            session = %session_key,
-                            path = %session_policy_path.display(),
-                            "failed to write session workspace policy: {error}"
-                        );
-                    }
-                    Some(desired_session_policy.clone())
+                    Some(policy)
                 }
                 Err(error) => {
                     warn!(
@@ -3430,11 +3410,19 @@ impl ActorFactory {
 
         // Relative paths resolve against user_workspace; data_dir is also allowed for pipeline
         // outputs.
-        let send_file_tool = SendFileTool::with_context(proxy_tx.clone(), channel, chat_id)
-            .with_required_turn_scope()
-            .with_topic(session_key.topic().map(str::to_string))
-            .with_base_dir(&user_workspace)
-            .with_extra_allowed_dir(&self.data_dir);
+        let make_send_file_tool = {
+            let (proxy_tx, channel, chat_id) =
+                (proxy_tx.clone(), channel.to_string(), chat_id.to_string());
+            let topic = session_key.topic().map(str::to_string);
+            let (base_dir, extra_dir) = (user_workspace.clone(), self.data_dir.clone());
+            move || {
+                SendFileTool::with_context(proxy_tx.clone(), channel.clone(), chat_id.clone())
+                    .with_required_turn_scope()
+                    .with_topic(topic.clone())
+                    .with_base_dir(base_dir.clone())
+                    .with_extra_allowed_dir(extra_dir.clone())
+            }
+        };
         let session_hook_context = self.hook_context_template.as_ref().map(|ctx| HookContext {
             session_id: Some(session_key.to_string()),
             profile_id: ctx.profile_id.clone(),
@@ -3461,31 +3449,26 @@ impl ActorFactory {
         let supervisor = tools.supervisor();
         // Wire callbacks before `enable_persistence`, whose orphan sweep fires them synchronously.
         // `on_failure` shares the dedupe key with `on_terminal`, so only one continuation results.
-        let publish_supervisor = supervisor.clone();
-        let publish_session_key = session_key.clone();
-        let publish_data_dir = self.data_dir.clone();
-        let publish_task_state_path = task_state_path.clone();
-        let publish_task_query_store = self.task_query_store.clone();
-        let publish_context_manager = context_manager.clone();
-        let publish_tx = tx.clone();
-        let publish: ActorPublish = Box::new(move || {
-            let supervisor = publish_supervisor;
-            let session_key = publish_session_key;
-            let data_dir = publish_data_dir;
-            let task_state_path = publish_task_state_path;
-            let task_query_store = publish_task_query_store;
-            let tx = publish_tx;
-            let context = publish_context_manager
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            publish_context_manager_status(&session_key, &context);
-            drop(context);
-            let failure_session_key = session_key.clone();
-            let failure_profile_id = session_key
-                .profile_id()
-                .unwrap_or(MAIN_PROFILE_ID)
-                .to_owned();
-            supervisor.set_on_failure_signal(move |signal| {
+        let publish: ActorPublish = Box::new({
+            let supervisor = supervisor.clone();
+            let session_key = session_key.clone();
+            let data_dir = self.data_dir.clone();
+            let task_state_path = task_state_path.clone();
+            let task_query_store = self.task_query_store.clone();
+            let context_manager = context_manager.clone();
+            let tx = tx.clone();
+            move || {
+                let context = context_manager
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                publish_context_manager_status(&session_key, &context);
+                drop(context);
+                let failure_session_key = session_key.clone();
+                let failure_profile_id = session_key
+                    .profile_id()
+                    .unwrap_or(MAIN_PROFILE_ID)
+                    .to_owned();
+                supervisor.set_on_failure_signal(move |signal| {
                 let outcome = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
                     .enqueue_spawn_only_failure_continuation(
                         &failure_session_key,
@@ -3508,39 +3491,40 @@ impl ActorFactory {
                     );
                 }
             });
-            // Also before `enable_persistence`; terminal states must survive inbox backpressure.
-            install_gateway_task_status_sinks(
-                &supervisor,
-                tx.clone(),
-                data_dir.clone(),
-                default_agent_orchestrator().clone(),
-            );
-            // Peer bind is unstamped on purpose (no workspace here); /stop matches `workspace:
-            // None`.
-            crate::autonomy::agent_orchestrator::install_peer_restore_observers_resolving_at_callback(
+                // Also before `enable_persistence`; terminal states must survive inbox backpressure.
+                install_gateway_task_status_sinks(
+                    &supervisor,
+                    tx.clone(),
+                    data_dir.clone(),
+                    default_agent_orchestrator().clone(),
+                );
+                // Peer bind is unstamped on purpose (no workspace here); /stop matches `workspace:
+                // None`.
+                crate::autonomy::agent_orchestrator::install_peer_restore_observers_resolving_at_callback(
             &supervisor,
             &session_key,
             session_key.profile_id().unwrap_or(MAIN_PROFILE_ID),
             &data_dir,
         );
-            // Sinks must exist first: installing the restore observer may synchronously adopt a
-            // task.
-            if let Err(error) = crate::peers::enable_peer_task_persistence(
-                &supervisor,
-                &task_state_path,
-                &data_dir.join("peers"),
-                session_key.profile_id().unwrap_or(MAIN_PROFILE_ID),
-                &session_key.0,
-            ) {
-                warn!(
-                    session = %session_key,
-                    error = %error,
-                    "failed to enable task supervisor persistence"
-                );
+                // Sinks must exist first: installing the restore observer may synchronously adopt a
+                // task.
+                if let Err(error) = crate::peers::enable_peer_task_persistence(
+                    &supervisor,
+                    &task_state_path,
+                    &data_dir.join("peers"),
+                    session_key.profile_id().unwrap_or(MAIN_PROFILE_ID),
+                    &session_key.0,
+                ) {
+                    warn!(
+                        session = %session_key,
+                        error = %error,
+                        "failed to enable task supervisor persistence"
+                    );
+                }
+                // Reaps alive-but-stuck in-flight tasks. Idempotent on a shared supervisor.
+                supervisor.start_reaper();
+                task_query_store.register(&session_key, &supervisor, &data_dir);
             }
-            // Reaps alive-but-stuck in-flight tasks. Idempotent on a shared supervisor.
-            supervisor.start_reaper();
-            task_query_store.register(&session_key, &supervisor, &data_dir);
         });
         tools.rebind_plugin_work_dirs(&user_workspace);
         tools.set_session_key(session_key.to_string());
@@ -3558,7 +3542,7 @@ impl ActorFactory {
             SessionToolOutputLedger(context_manager.clone()),
         )));
         tools.register(message_tool);
-        tools.register(send_file_tool);
+        tools.register(make_send_file_tool());
         tools.register(octos_agent::SendAppCardTool::with_context(
             proxy_tx.clone(),
             channel,
@@ -3624,35 +3608,20 @@ impl ActorFactory {
         }
         // Children need SendFileTool on the parent's `proxy_tx`, or `send_file` subagents fail
         // preflight.
-        {
-            let factory_proxy_tx = proxy_tx.clone();
-            let factory_channel: String = channel.to_string();
-            let factory_chat_id: String = chat_id.to_string();
-            let factory_topic = session_key.topic().map(str::to_string);
-            let factory_base = user_workspace.clone();
-            let factory_extra = self.data_dir.clone();
-            spawn_tool = spawn_tool.with_child_tool_factory(Arc::new(move || {
-                let tool = SendFileTool::with_context(
-                    factory_proxy_tx.clone(),
-                    factory_channel.clone(),
-                    factory_chat_id.clone(),
-                )
-                .with_required_turn_scope()
-                .with_topic(factory_topic.clone())
-                .with_base_dir(factory_base.clone())
-                .with_extra_allowed_dir(factory_extra.clone());
-                Arc::new(tool) as Arc<dyn octos_agent::tools::Tool>
-            }));
-        }
+        spawn_tool = spawn_tool.with_child_tool_factory(Arc::new(move || {
+            Arc::new(make_send_file_tool()) as Arc<dyn octos_agent::tools::Tool>
+        }));
 
-        // Wire direct background result injection (bypasses InboundMessage relay)
-        let bg_tx = tx.clone();
-        spawn_tool = spawn_tool.with_background_result_sender(Arc::new(
-            move |payload: BackgroundResultPayload| {
-                let tx = bg_tx.clone();
+        // Direct background result injection (bypasses InboundMessage relay); also used for
+        // spawn_only tool lifecycle notifications.
+        let background_result_sender: octos_agent::tools::spawn::BackgroundResultSender = {
+            let tx = tx.clone();
+            Arc::new(move |payload: BackgroundResultPayload| {
+                let tx = tx.clone();
                 Box::pin(async move { dispatch_background_result_to_actor(tx, payload).await })
-            },
-        ));
+            })
+        };
+        spawn_tool = spawn_tool.with_background_result_sender(background_result_sender.clone());
 
         let child_data_dir = self.data_dir.clone();
         spawn_tool = spawn_tool.with_child_session_sender(Arc::new(
@@ -3721,12 +3690,7 @@ impl ActorFactory {
         }
         tools.register(delegate_tool);
 
-        // Wire background result sender for spawn_only tool lifecycle notifications
-        let bg_tx2 = tx.clone();
-        tools.set_background_result_sender(Arc::new(move |payload: BackgroundResultPayload| {
-            let tx = bg_tx2.clone();
-            Box::pin(async move { dispatch_background_result_to_actor(tx, payload).await })
-        }));
+        tools.set_background_result_sender(background_result_sender);
 
         let cron_tool_ref = if let Some(ref cron_service) = self.cron_service {
             let cron_tool = Arc::new(CronTool::with_context(
@@ -3862,7 +3826,6 @@ impl ActorFactory {
                  Do NOT retry generation via shell, run_pipeline, or alternative binaries.",
             );
         }
-        let _ = &mut system_prompt;
 
         // Per-actor generator on this supervisor, shared with SpawnTool; the router is shared
         // globally.
@@ -3873,13 +3836,14 @@ impl ActorFactory {
         ));
 
         let cancelled = Arc::new(AtomicBool::new(false));
+        let usage_profile_id = self.profile_id.clone().unwrap_or_else(|| {
+            session_key
+                .profile_id()
+                .unwrap_or(MAIN_PROFILE_ID)
+                .to_owned()
+        });
         let episode_handoff = crate::conversation_episode::BridgeMemoryContext {
-            profile_id: self.profile_id.clone().unwrap_or_else(|| {
-                session_key
-                    .profile_id()
-                    .unwrap_or(MAIN_PROFILE_ID)
-                    .to_owned()
-            }),
+            profile_id: usage_profile_id.clone(),
             workspace_root: user_workspace.clone(),
             memory: self.memory.clone(),
             memory_enabled: self.agent_config.save_episodes,
@@ -3974,8 +3938,7 @@ impl ActorFactory {
 
         // Retry state persisted across calls in an inspectable JSON sidecar.
         let retry_state_path = retry_state_sidecar_path(&self.data_dir, &session_key);
-        let retry_state_initial = load_retry_state(&retry_state_path);
-        let persistent_retry_state = Arc::new(StdMutex::new(retry_state_initial));
+        let persistent_retry_state = Arc::new(StdMutex::new(load_retry_state(&retry_state_path)));
         agent = agent.with_persistent_retry_state(persistent_retry_state.clone());
 
         if verifier_flag_enabled() {
@@ -4033,11 +3996,7 @@ impl ActorFactory {
             adaptive_router: self.adaptive_router.clone(),
             lane_routing: self.lane_routing.clone(),
             memory_store: self.memory_store.clone(),
-            usage_profile_id: self
-                .profile_id
-                .clone()
-                .or_else(|| session_key.profile_id().map(ToOwned::to_owned))
-                .unwrap_or_else(|| MAIN_PROFILE_ID.to_string()),
+            usage_profile_id,
             active_overflow_tasks: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             overflow_cancelled: Arc::new(AtomicBool::new(false)),
             active_sessions: self.active_sessions.clone(),
@@ -4060,23 +4019,17 @@ impl ActorFactory {
             goal_verifier_llm: self.goal_verifier_llm.clone(),
         };
 
-        // Spawn the outbound forwarding task — buffers messages from inactive sessions
-        let fwd_session_key = session_key.clone();
-        let fwd_out_tx = self.out_tx.clone();
-        let fwd_active = self.active_sessions.clone();
-        let fwd_pending = self.pending_messages.clone();
-        let fwd_channel = channel.to_string();
-        let fwd_chat_id = chat_id.to_string();
-        let forwarder = ForwarderParams {
+        // Outbound forwarding task — buffers messages from inactive sessions.
+        let forwarder: ForwarderFuture = Box::pin(outbound_forwarder(
             proxy_rx,
-            out_tx: fwd_out_tx,
-            session_key: fwd_session_key,
-            channel: fwd_channel,
-            chat_id: fwd_chat_id,
-            active_sessions: fwd_active,
-            pending_messages: fwd_pending,
+            self.out_tx.clone(),
+            session_key.clone(),
+            channel.to_string(),
+            chat_id.to_string(),
+            self.active_sessions.clone(),
+            self.pending_messages.clone(),
             sender_user_id,
-        };
+        ));
 
         info!(session = %session_key, channel, chat_id, "constructed session actor");
         ActorParts {
@@ -4090,17 +4043,17 @@ impl ActorFactory {
 }
 
 /// Deliver the session's outbound if active, else buffer it.
-async fn outbound_forwarder(params: ForwarderParams) {
-    let ForwarderParams {
-        mut proxy_rx,
-        out_tx,
-        session_key,
-        channel,
-        chat_id,
-        active_sessions,
-        pending_messages,
-        sender_user_id,
-    } = params;
+#[allow(clippy::too_many_arguments)]
+async fn outbound_forwarder(
+    mut proxy_rx: mpsc::Receiver<OutboundMessage>,
+    out_tx: mpsc::Sender<OutboundMessage>,
+    session_key: SessionKey,
+    channel: String,
+    chat_id: String,
+    active_sessions: Arc<RwLock<ActiveSessionStore>>,
+    pending_messages: PendingMessages,
+    sender_user_id: Option<String>,
+) {
     let my_topic = session_key.topic().unwrap_or("").to_string();
     let base_key = session_key.base_key().to_string();
     let key_str = session_key.to_string();
