@@ -2000,6 +2000,9 @@ impl ServeCommand {
             user_store: Some(user_store),
             allowlist_store: Some(allowlist_store),
             admin_audit_store: Some(admin_audit_store),
+            storage_cleanup_plans: std::sync::Mutex::new(
+                crate::api::storage_accounting::StorageCleanupPlans::new(),
+            ),
             auth_manager,
             http_client: reqwest::Client::new(),
             // If a config file was loaded, admin edits target that exact file.
