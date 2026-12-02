@@ -4236,7 +4236,7 @@ impl ActorFactory {
         // sweep that runs during `enable_persistence` reaches the recovery
         // inbox AND the SSE task-status consumers, instead of hitting
         // `on_failure: None` / `on_change: None` callback slots.)
-        
+
         let cron_tool_ref = if let Some(ref cron_service) = self.cron_service {
             let cron_tool = Arc::new(CronTool::with_context(
                 cron_service.clone(),
@@ -4277,7 +4277,7 @@ impl ActorFactory {
 
         // RFC-0 (#1289): LRU tool deferral was removed — every enabled tool
         // is emitted every turn (full schema).
-        
+
         // For slides sessions use the primary model (bypasses adaptive
         // router which may pick a weak model).
         let is_slides = session_key.topic().is_some_and(|t| t.starts_with("slides"));
@@ -8624,7 +8624,9 @@ impl SessionActor {
                     &conv_response,
                     incomplete,
                 );
-                // The primary user row was saved before the agent ran.
+                // Save tool calls, tool results, and assistant reply to history.
+                // Skip the first message (user msg) — we already saved it before
+                // spawning to maintain chronological ordering.
                 let mut assistant_committed_seq: Option<u64> = None;
                 {
                     let mut handle = self.session_handle.lock().await;
@@ -9512,8 +9514,12 @@ impl SessionActor {
                     &conv_response,
                     incomplete,
                 );
+                // Save all messages from the agent (user msg, tool calls, tool
+                // results, assistant replies) so the full context is preserved
+                // for subsequent calls.
                 {
                     let mut handle = self.session_handle.lock().await;
+                    // Auto-generate summary from first user message
                     {
                         let session = handle.get_or_create();
                         if !is_runtime_internal_inbound
@@ -9542,6 +9548,11 @@ impl SessionActor {
                     {
                         turn_persistence_error = Some(error);
                     }
+                    // M16-D2: ContextManager owns production prompt
+                    // compaction. Keep the user-facing session history raw
+                    // here; rewriting it through the legacy in-memory
+                    // compactor would create a second model-context truth and
+                    // force a stale rebuild over the compacted context ledger.
                 }
 
                 // Phase 4: suspend-and-resume human approval (see
