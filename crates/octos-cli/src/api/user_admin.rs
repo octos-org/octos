@@ -128,19 +128,27 @@ pub async fn update_user(
         return Ok(Json(user));
     }
 
-    user.role = req.role;
-    us.save(&user)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    // T-0937: role changes are high-risk — audit with before/after roles.
-    super::admin_audit::record_admin_action(
+    // alan0x (T-0937 rework): intent durable before the role write — a
+    // failed intent refuses the change; a failed completion still leaves
+    // the intent attributable.
+    super::admin_audit::record_admin_intent(
         &state,
         Some(&identity),
         "user.role.update",
         id.clone(),
         Some(serde_json::json!({ "role": old_role })),
-        Some(serde_json::json!({ "role": user.role })),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    user.role = req.role;
+    us.save(&user)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    super::admin_audit::record_admin_outcome(
+        &state,
+        Some(&identity),
+        "user.role.update",
+        id.clone(),
+        serde_json::json!({ "role": user.role }),
+    );
     tracing::info!(
         user_id = %id,
         old_role = ?old_role,

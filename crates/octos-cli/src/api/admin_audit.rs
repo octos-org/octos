@@ -96,6 +96,50 @@ pub(crate) fn summary_value<T: Serialize>(value: &T) -> Option<Value> {
     serde_json::to_value(value).ok()
 }
 
+/// T-0937 rework (alan0x): two-phase audit for irreversible admin changes.
+/// The INTENT is persisted BEFORE the change; a failed intent refuses the
+/// change (fail-closed — no unaudited mutation). The OUTCOME entry is
+/// written after; if it fails, the durable intent keeps the change
+/// attributable and recoverable on restart.
+pub(crate) fn record_admin_intent(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+    action: &str,
+    target_id: impl Into<String>,
+    before_summary: Option<Value>,
+) -> eyre::Result<()> {
+    record_admin_action(
+        state,
+        identity,
+        action,
+        target_id,
+        before_summary,
+        Some(serde_json::json!({ "phase": "intent" })),
+    )
+}
+
+/// The outcome half of a two-phase audit. A failure here never strands the
+/// change unaudited (the intent is already durable) — log and continue.
+pub(crate) fn record_admin_outcome(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+    action: &str,
+    target_id: impl Into<String>,
+    mut after_summary: Value,
+) {
+    after_summary["phase"] = serde_json::json!("completed");
+    if let Err(error) = record_admin_action(
+        state,
+        identity,
+        action,
+        target_id,
+        None,
+        Some(after_summary),
+    ) {
+        tracing::error!(error = %error, "admin audit completion write failed (intent is durable)");
+    }
+}
+
 pub(crate) fn record_admin_action(
     state: &AppState,
     identity: Option<&AuthIdentity>,
