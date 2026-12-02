@@ -2916,97 +2916,56 @@ fn mcp_status_list_fallback_projects_config_oauth_true_and_false() {
 
 #[tokio::test]
 async fn reviewed_install_capability_gate_and_announcement() {
-    // The feature and method are announced exactly when the profile skills
-    // surface exists; a core without the profile store has no entry point.
-    let state = AppState::empty_for_tests();
-    let capabilities = ConnectionUiFeatures::default().advertised_capabilities(&state);
-    assert!(
-        !capabilities
-            .supported_features
-            .iter()
-            .any(|feature| feature == "profile.skills.reviewed_install.v1")
-    );
-    assert!(
-        !capabilities
-            .supported_methods
-            .iter()
-            .any(|method| method == "profile/skills/install_reviewed")
-    );
+    use octos_core::ui_protocol::rpc_error_codes::{INVALID_PARAMS, METHOD_NOT_SUPPORTED};
+
     let dir = tempfile::tempdir().unwrap();
-    let state = local_profile_state(dir.path());
-    let capabilities = ConnectionUiFeatures::default().advertised_capabilities(&state);
-    assert!(
-        capabilities
-            .supported_features
-            .iter()
-            .any(|feature| feature == "profile.skills.reviewed_install.v1"),
-        "the feature is announced wherever the skills surface exists"
-    );
-    assert!(
-        capabilities
-            .supported_methods
-            .iter()
-            .any(|method| method == "profile/skills/install_reviewed")
-    );
+    let empty = AppState::empty_for_tests();
+    let with_store = local_profile_state(dir.path());
+    let feature = "profile.skills.reviewed_install.v1".to_owned();
+    let install = "profile/skills/install_reviewed";
+    for (state, available) in [(&empty, false), (&with_store, true)] {
+        let caps = ConnectionUiFeatures::default().advertised_capabilities(state);
+        assert_eq!(caps.supported_features.contains(&feature), available);
+        assert_eq!(
+            caps.supported_methods.iter().any(|m| m == install),
+            available
+        );
+    }
 
-    let state = Arc::new(AppState::empty_for_tests());
+    let state = Arc::new(empty);
     let (ws, mut rx) = ws_connection_for_test(8);
-    let (rpc, install) = (RawRpc::new(&state, &ws), "profile/skills/install_reviewed");
-    // A connection that never negotiated the feature (and a client of an old
-    // core, which lacks the method entirely) stops at the gate.
-    let request_params = || {
-        json!({
-            "package": "demo",
-            "repo": "octos-org/demo",
-            "source_commit": "a".repeat(40),
-            "reviewed_at": "2026-11-10T00:00:00Z",
-            "platform": "linux-x86_64",
-        })
-    };
-    assert!(
-        rpc.call(
-            install,
+    let rpc = RawRpc::new(&state, &ws);
+    let valid = json!({
+        "package": "demo",
+        "repo": "octos-org/demo",
+        "source_commit": "a".repeat(40),
+        "reviewed_at": "2026-11-10T00:00:00Z",
+        "platform": "linux-x86_64",
+    });
+    let mut with_branch = valid.clone();
+    with_branch["branch"] = json!("latest");
+    let negotiated = reviewed_install_features();
+    for (id, features, params, expected) in [
+        (
+            "unnegotiated",
             ConnectionUiFeatures::default(),
-            "r1",
-            request_params()
-        )
-        .await
-    );
-    let frame = recv_rpc_json(&mut rx).await;
-    assert_eq!(
-        frame["error"]["code"],
-        json!(octos_core::ui_protocol::rpc_error_codes::METHOD_NOT_SUPPORTED)
-    );
-
-    // Negotiated: the gate passes and the TYPED schema answers — required
-    // identity fields may not be omitted, and unknown fields (a branch
-    // substitute) are rejected rather than silently ignored.
-    let features = reviewed_install_features();
-    assert!(
-        rpc.call(install, features, "r2", json!({ "package": "demo" }))
-            .await
-    );
-    let frame = recv_rpc_json(&mut rx).await;
-    assert_eq!(
-        frame["error"]["code"],
-        json!(octos_core::ui_protocol::rpc_error_codes::INVALID_PARAMS)
-    );
-    let mut params = request_params();
-    params["branch"] = json!("latest");
-    assert!(rpc.call(install, features, "r3", params).await);
-    let frame = recv_rpc_json(&mut rx).await;
-    assert_eq!(
-        frame["error"]["code"],
-        json!(octos_core::ui_protocol::rpc_error_codes::INVALID_PARAMS),
-        "deny_unknown_fields must reject a branch substitute"
-    );
+            valid,
+            METHOD_NOT_SUPPORTED,
+        ),
+        (
+            "missing_identity",
+            negotiated,
+            json!({"package": "demo"}),
+            INVALID_PARAMS,
+        ),
+        ("branch_substitute", negotiated, with_branch, INVALID_PARAMS),
+    ] {
+        assert!(rpc.call(install, features, id, params).await);
+        let frame = recv_rpc_json(&mut rx).await;
+        assert_eq!(frame["error"]["code"], json!(expected), "{id}: {frame}");
+    }
 }
 
-/// UPCR-2026-R48CB467B / T-0563 — `profile/skills/registry/search` reports
-/// the Core host platform (`server_platform`, the SAME `platform_key()`
-/// `install_reviewed` validates against) so the web can build a legal
-/// reviewed-install request for source-only and multi-platform packages
-/// without guessing from the browser.
 static REGISTRY_URL_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// UPCR-2026-R48CB467B / T-0563 — `profile/skills/registry/search` reports
@@ -3092,36 +3051,20 @@ async fn registry_search_reports_the_core_host_platform_for_reviewed_install() {
             "profile_id": "ada",
         })
     };
-    assert!(
-        rpc.call(
-            "profile/skills/install_reviewed",
-            reviewed,
-            "i1",
-            params("plan9-8086")
-        )
-        .await
-    );
-    let frame = recv_rpc_json(&mut rx).await;
-    assert_eq!(
-        frame["error"]["data"]["kind"],
-        json!("reviewed_install_platform_unavailable"),
-        "wrong platform fails closed before any network/disk work: {frame}"
-    );
-    assert!(
-        rpc.call(
-            "profile/skills/install_reviewed",
-            reviewed,
-            "i2",
-            params(server_platform)
-        )
-        .await
-    );
-    let frame = recv_rpc_json(&mut rx).await;
-    assert_ne!(
-        frame["error"]["data"]["kind"],
-        json!("reviewed_install_platform_unavailable"),
-        "the reported platform must be accepted by the install gate: {frame}"
-    );
+    let install = "profile/skills/install_reviewed";
+    for (platform, rejected) in [("plan9-8086", true), (server_platform, false)] {
+        assert!(
+            rpc.call(install, reviewed, platform, params(platform))
+                .await
+        );
+        let frame = recv_rpc_json(&mut rx).await;
+        let reason = frame["error"]["data"]["kind"].as_str();
+        assert_eq!(
+            reason == Some("reviewed_install_platform_unavailable"),
+            rejected,
+            "{platform}: {frame}"
+        );
+    }
 }
 
 #[tokio::test]

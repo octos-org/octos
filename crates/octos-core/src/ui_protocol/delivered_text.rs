@@ -4,6 +4,8 @@ use crate::SessionKey;
 
 pub const FEATURE: &str = "session.delivered_text.edit.v1";
 
+pub const HTML_FEATURE: &str = "session.delivered_text.html.v1";
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Open {

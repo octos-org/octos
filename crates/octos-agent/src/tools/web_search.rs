@@ -49,6 +49,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use tracing::{info, warn};
 
+use octos_research::serp::parse_ddg_results;
+#[cfg(feature = "browser")]
+use octos_research::serp::{extract_attr, strip_tags};
+
 use super::{Tool, ToolResult};
 
 /// Detect whether a `ToolResult` represents a quota-exhausted or rate-limited
@@ -243,17 +247,7 @@ impl FreeTierControls {
 
     /// Languages to query: requested ones, else a script guess, else default.
     fn langs(&self, query: &str) -> Vec<Option<String>> {
-        let mut langs: Vec<Option<String>> = if self.filters.langs.is_empty() {
-            vec![octos_research::lang::guess_from_script(query).map(String::from)]
-        } else {
-            self.filters.langs.iter().cloned().map(Some).collect()
-        };
-        for l in self.query_by_lang.keys() {
-            if !langs.iter().flatten().any(|x| x == l) {
-                langs.push(Some(l.clone()));
-            }
-        }
-        langs
+        octos_research::lang::search_langs(&self.filters.langs, &self.query_by_lang, query)
     }
 
     /// The query for one language.
@@ -853,7 +847,7 @@ impl Tool for WebSearchTool {
         if let Some(api_key) = self
             .provider_key("keenable", "KEENABLE_API_KEY")
             .filter(|key| !key.trim().is_empty())
-            .filter(|_| !is_bare_url_query(&input.query))
+            .filter(|_| !octos_research::serp::is_bare_url_query(&input.query))
         {
             let result = self.keenable_search(&input.query, count, &api_key).await;
             if let Err(ref err) = result {
@@ -1617,7 +1611,10 @@ impl WebSearchTool {
         query: &str,
         count: u8,
     ) -> std::result::Result<Vec<(String, String, String)>, String> {
-        let url = format!("https://html.duckduckgo.com/html/?q={}", urlencoded(query));
+        let url = format!(
+            "https://html.duckduckgo.com/html/?q={}",
+            octos_research::serp::urlencoded(query)
+        );
         let response = self
             .client
             .get(&url)
@@ -1918,7 +1915,7 @@ async fn render_and_parse_bing(
     // (Google CAPTCHAs datacenter IPs). `count` is advisory.
     let search_url = format!(
         "https://www.bing.com/search?q={}&count={}",
-        urlencoded(query),
+        octos_research::serp::urlencoded(query),
         count.min(10),
     );
 
@@ -1950,100 +1947,6 @@ async fn render_and_parse_bing(
     handler_task.abort();
 
     outcome
-}
-
-/// Simple URL encoding for query parameters.
-fn urlencoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => {
-                out.push('%');
-                out.push(char::from(HEX[(b >> 4) as usize]));
-                out.push(char::from(HEX[(b & 0xf) as usize]));
-            }
-        }
-    }
-    out
-}
-
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
-/// Parse DuckDuckGo HTML search results.
-/// DDG format: `class="result__a" href="//duckduckgo.com/l/?uddg=ENCODED_URL&rut=...">Title</a>`
-/// Snippet: `class="result__snippet">snippet text</a>`
-fn parse_ddg_results(html: &str, max: usize) -> Vec<(String, String, String)> {
-    let mut results = Vec::new();
-    let marker = "class=\"result__a\"";
-
-    let mut search_from = 0;
-    while results.len() < max {
-        let pos = match html[search_from..].find(marker) {
-            Some(p) => search_from + p + marker.len(),
-            None => break,
-        };
-        search_from = pos;
-
-        let chunk = &html[pos..];
-
-        // Extract href: href="//duckduckgo.com/l/?uddg=REAL_URL&rut=..."
-        let raw_href = match extract_attr(chunk, "href=\"") {
-            Some(h) => h,
-            None => continue,
-        };
-
-        // Decode the real URL from DDG redirect
-        let url = decode_ddg_url(&raw_href);
-        if !url.starts_with("http") {
-            continue;
-        }
-        // Skip DDG ad/tracking redirects
-        if url.contains("duckduckgo.com/y.js") {
-            continue;
-        }
-
-        // Title is between > and </a>
-        let title = match chunk.find('>') {
-            Some(gt) => {
-                let after = &chunk[gt + 1..];
-                match after.find("</a>") {
-                    Some(end) => strip_tags(&after[..end]),
-                    None => continue,
-                }
-            }
-            None => continue,
-        };
-
-        if title.is_empty() {
-            continue;
-        }
-
-        // Snippet from class="result__snippet"
-        let snippet_marker = "class=\"result__snippet\"";
-        let snippet = if let Some(sp) = chunk.find(snippet_marker) {
-            let after_marker = &chunk[sp + snippet_marker.len()..];
-            match after_marker.find('>') {
-                Some(gt) => {
-                    let content = &after_marker[gt + 1..];
-                    match content.find("</a>") {
-                        Some(end) => strip_tags(&content[..end]),
-                        None => String::new(),
-                    }
-                }
-                None => String::new(),
-            }
-        } else {
-            String::new()
-        };
-
-        results.push((title, url, snippet));
-    }
-
-    results
 }
 
 /// Parse a Bing SERP into `(title, url, snippet)` tuples.
@@ -2117,79 +2020,6 @@ fn parse_bing_results(html: &str, max: usize) -> Vec<(String, String, String)> {
     results
 }
 
-/// Decode a DuckDuckGo redirect URL to extract the real destination.
-/// Input: `//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com&rut=...`
-/// Output: `https://example.com`
-fn decode_ddg_url(raw: &str) -> String {
-    // Look for uddg= parameter
-    if let Some(start) = raw.find("uddg=") {
-        let encoded = &raw[start + 5..];
-        let end = encoded.find('&').unwrap_or(encoded.len());
-        urldecoded(&encoded[..end])
-    } else {
-        raw.to_string()
-    }
-}
-
-/// Simple percent-decode.
-fn urldecoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hi = bytes.next().and_then(hex_val);
-            let lo = bytes.next().and_then(hex_val);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h << 4 | l) as char);
-            }
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
-/// Extract an attribute value after the given prefix (up to the next `"`).
-fn extract_attr(html: &str, prefix: &str) -> Option<String> {
-    let start = html.find(prefix)? + prefix.len();
-    let end = html[start..].find('"')? + start;
-    Some(decode_html_entities(&html[start..end]))
-}
-
-/// Strip HTML tags from a string.
-fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    decode_html_entities(out.trim())
-}
-
-/// Decode common HTML entities.
-fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-}
-
 #[derive(Debug, Default, Deserialize)]
 struct KeenableResponse {
     #[serde(default)]
@@ -2224,14 +2054,6 @@ fn keenable_error_output(status: reqwest::StatusCode, body: &str) -> String {
         Some(code) => format!("Keenable API error ({status}, {code})"),
         None => format!("Keenable API error ({status})"),
     }
-}
-
-/// True when the whole query is one http(s) URL. Keenable fetches such a page and returns it
-/// with a `warning` instead of searching, so it is not a search.
-fn is_bare_url_query(query: &str) -> bool {
-    let query = query.trim();
-    (query.starts_with("http://") || query.starts_with("https://"))
-        && !query.chars().any(char::is_whitespace)
 }
 
 /// Formats Keenable hits like the other keyed providers. `description` is

@@ -10,7 +10,6 @@ pub(crate) fn agent_not_found_error(request: &AgentRequest) -> RpcError {
         request.session_id.as_ref(),
         Some(&request.profile_id),
         Some(("agent_id", request.agent_id.as_str())),
-        true,
     )
 }
 
@@ -23,6 +22,10 @@ pub(crate) fn now_ms_u64() -> u64 {
 }
 
 /// Restrict a `goal_id` to `[A-Za-z0-9_-]` so it cannot escape the ledger dir.
+pub(crate) fn ledger_file_name(goal_id: &str) -> String {
+    format!("{}.db", sanitize_filename_for_ledger(goal_id))
+}
+
 pub(crate) fn sanitize_filename_for_ledger(goal_id: &str) -> String {
     goal_id
         .chars()
@@ -70,42 +73,19 @@ pub(crate) fn autonomy_error(
     session_id: Option<&SessionKey>,
     profile_id: Option<&str>,
     entity: Option<(&str, &str)>,
-    recoverable: bool,
 ) -> RpcError {
-    let mut data = serde_json::Map::new();
-    data.insert("kind".into(), json!(kind));
-    data.insert("policy_id".into(), json!(AUTONOMY_POLICY_ID));
-    data.insert(
-        "profile_id".into(),
-        json!(profile_id.unwrap_or(MAIN_PROFILE_ID)),
-    );
-    data.insert("recoverable".into(), json!(recoverable));
-    if let Some(session_id) = session_id {
-        data.insert("session_id".into(), json!(session_id));
-    }
-    if let Some((key, value)) = entity {
-        data.insert(key.into(), json!(value));
-    }
-    RpcError::new(autonomy_error_code(kind), message).with_data(Value::Object(data))
-}
-
-/// Typed `monitor_invalid_spec` error, same shape `create_monitor` returns.
-pub(crate) fn monitor_invalid_spec_error(
-    session_id: &SessionKey,
-    profile_id: &str,
-    message: impl Into<String>,
-) -> RpcError {
-    autonomy_error(
-        kinds::MONITOR_INVALID_SPEC,
+    autonomy_error_with_code(
+        autonomy_error_code(kind),
+        kind,
         message,
-        Some(session_id),
-        Some(profile_id),
-        None,
-        true,
+        session_id,
+        profile_id,
+        entity,
     )
 }
 
-pub(crate) fn agent_invalid_params_error(
+fn autonomy_error_with_code(
+    code: i64,
     kind: &'static str,
     message: impl Into<String>,
     session_id: Option<&SessionKey>,
@@ -126,7 +106,33 @@ pub(crate) fn agent_invalid_params_error(
     if let Some((key, value)) = entity {
         data.insert(key.into(), json!(value));
     }
-    RpcError::invalid_params(message).with_data(Value::Object(data))
+    RpcError::new(code, message).with_data(Value::Object(data))
+}
+
+/// Typed `monitor_invalid_spec` error, same shape `create_monitor` returns.
+pub(crate) fn monitor_invalid_spec_error(
+    session_id: &SessionKey,
+    profile_id: &str,
+    message: impl Into<String>,
+) -> RpcError {
+    autonomy_error(
+        kinds::MONITOR_INVALID_SPEC,
+        message,
+        Some(session_id),
+        Some(profile_id),
+        None,
+    )
+}
+
+pub(crate) fn agent_invalid_params_error(
+    kind: &'static str,
+    message: impl Into<String>,
+    session_id: Option<&SessionKey>,
+    profile_id: Option<&str>,
+    entity: Option<(&str, &str)>,
+) -> RpcError {
+    let code = rpc_error_codes::INVALID_PARAMS;
+    autonomy_error_with_code(code, kind, message, session_id, profile_id, entity)
 }
 
 pub(crate) fn parse_agent_output_cursor(

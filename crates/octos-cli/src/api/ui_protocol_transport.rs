@@ -23,6 +23,8 @@ mod im_feishu;
 pub(crate) mod im_status;
 #[path = "ui_protocol_im_telegram.rs"]
 mod im_telegram;
+#[path = "ui_protocol_installed_skills.rs"]
+mod installed_skills;
 #[path = "ui_protocol_memory_entries.rs"]
 mod memory_entries;
 #[path = "ui_protocol_memory_profile.rs"]
@@ -205,8 +207,7 @@ use crate::autonomy::master_continuation_scheduler::{
 };
 use crate::autonomy::specialist_runner::{
     AppUiSupervisorEventSink, SpecialistArtifactSpec, SupervisedCliSpecialist,
-    SupervisedMcpSpecialist, SupervisedSpecialistSpec, run_supervised_cli_specialist,
-    run_supervised_mcp_specialist,
+    SupervisedSpecialistSpec, run_supervised_cli_specialist,
 };
 use crate::context_manager::{
     CompactContextPolicy, ContextCompactionBudgetOutcome, ContextCompactionRecord,
@@ -633,7 +634,7 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// does not see it keeps the typed-path form and hides every browsing
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
-use octos_core::ui_protocol::delivered_text::FEATURE as EDIT_FEATURE;
+use octos_core::ui_protocol::delivered_text::{FEATURE as EDIT_FEATURE, HTML_FEATURE};
 const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
 const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
 
@@ -2191,6 +2192,7 @@ pub(crate) struct ConnectionUiFeatures {
     /// UPCR-2026-057: bounded read-only chunks from a session workspace.
     session_files_read_v1: bool,
     delivered_text_edit: bool,
+    delivered_html: bool,
     /// UPCR-2026-067: actual backend/image/tool facts from one session runtime.
     session_execution_environment_v1: bool,
     /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
@@ -2352,6 +2354,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             delivered_text_edit: has_ui_feature(headers, query, EDIT_FEATURE),
+            delivered_html: has_ui_feature(headers, query, HTML_FEATURE),
             session_files_read_v1: has_ui_feature(
                 headers,
                 query,
@@ -2434,6 +2437,7 @@ impl ConnectionUiFeatures {
             session_work_mode_v1: false,
             session_chat_workspace_v1: false,
             delivered_text_edit: false,
+            delivered_html: false,
             session_files_read_v1: true,
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
@@ -2506,6 +2510,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             delivered_text_edit: has(EDIT_FEATURE),
+            delivered_html: has(HTML_FEATURE),
             session_files_read_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             ),
@@ -2742,6 +2747,9 @@ impl ConnectionUiFeatures {
         }
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
             push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
+            if self.delivered_html {
+                push_capability_feature(&mut capabilities.supported_features, HTML_FEATURE);
+            }
         }
         if crate::runtime::host_scope::active() {
             push_capability_feature(
@@ -13317,34 +13325,19 @@ fn raw_profile_skills_dir(
     })
 }
 
-fn skill_entry_with_status(skill: crate::commands::skills::SkillEntry) -> Result<Value, RpcError> {
-    let mut value = serde_json::to_value(skill)
-        .map_err(|err| RpcError::internal_error(format!("failed to encode skill: {err}")))?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert("installed".into(), Value::Bool(true));
-        object.insert("status".into(), Value::String("installed".into()));
-    }
-    Ok(value)
-}
-
-fn raw_profile_skills_list(
+async fn raw_profile_skills_list(
     state: &AppState,
     request: &RpcRequest<Value>,
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawProfileSkillsListParams = parse_raw_params(request)?;
     let profile_id = raw_profile_skill_profile_id(params.profile_id, connection_profile_id)?;
+    // Publish, runtime rebuild and rollback share this per-account guard.
+    let _guard = state.profile_skill_mutation_locks.lock(&profile_id).await;
     let skills_dir = raw_profile_skills_dir(state, &profile_id)?;
     let skills = crate::commands::skills::list_skills(&skills_dir)
-        .map_err(|err| RpcError::internal_error(format!("failed to list skills: {err}")))?
-        .into_iter()
-        .map(skill_entry_with_status)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({
-        "profile_id": profile_id,
-        "count": skills.len(),
-        "skills": skills,
-    }))
+        .map_err(|err| RpcError::internal_error(format!("failed to list skills: {err}")))?;
+    installed_skills::list_result(&request.id, &profile_id, skills)
 }
 
 #[derive(Debug, Clone)]
@@ -22131,7 +22124,14 @@ async fn handle_raw_appui_rpc_with_identity(
             if !features.delivered_text_edit || features.stdio_transport {
                 Err(RpcError::method_not_supported(&request.method))
             } else {
-                delivered_text::rpc(ws, state, request, connection_profile_id).await
+                delivered_text::rpc(
+                    ws,
+                    state,
+                    request,
+                    connection_profile_id,
+                    features.delivered_html,
+                )
+                .await
             }
         }
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
@@ -22291,7 +22291,7 @@ async fn handle_raw_appui_rpc_with_identity(
             session_history::list(state, request, connection_profile_id).await
         }
         APPUI_METHOD_PROFILE_SKILLS_LIST => {
-            raw_profile_skills_list(state, request, connection_profile_id)
+            raw_profile_skills_list(state, request, connection_profile_id).await
         }
         APPUI_METHOD_SKILL_ACTION_LIST => {
             raw_skill_action_list(state, request, connection_profile_id, features).await
@@ -27324,7 +27324,7 @@ async fn handle_review_start(
             }
         };
     let accepted_agent_count =
-        expected_review_agent_count_for_profile(state, Some(review_profile_runtime.as_ref()));
+        expected_review_agent_count_for_profile(Some(review_profile_runtime.as_ref()));
 
     let turn_id = params.turn_id.clone().unwrap_or_default();
     let session_id = params.session_id.clone();
@@ -32925,6 +32925,7 @@ async fn handle_session_btw(
 #[derive(Debug, Clone, Copy)]
 struct HydrateIncludeSet {
     messages: bool,
+    complete_messages: bool,
     threads: bool,
     turns: bool,
     pending_approvals: bool,
@@ -32936,6 +32937,7 @@ impl HydrateIncludeSet {
             // Empty / absent = include all (UPCR-2026-009).
             return Self {
                 messages: true,
+                complete_messages: false,
                 threads: true,
                 turns: true,
                 pending_approvals: true,
@@ -32943,6 +32945,7 @@ impl HydrateIncludeSet {
         }
         let mut set = Self {
             messages: false,
+            complete_messages: false,
             threads: false,
             turns: false,
             pending_approvals: false,
@@ -32950,6 +32953,10 @@ impl HydrateIncludeSet {
         for token in include {
             match token.as_str() {
                 hydrate_sections::MESSAGES => set.messages = true,
+                hydrate_sections::COMPLETE_MESSAGES => {
+                    set.messages = true;
+                    set.complete_messages = true;
+                }
                 hydrate_sections::THREADS => set.threads = true,
                 hydrate_sections::TURNS => set.turns = true,
                 hydrate_sections::PENDING_APPROVALS => set.pending_approvals = true,
@@ -37162,12 +37169,9 @@ fn normalize_review_text(
 }
 
 fn expected_review_agent_count_for_profile(
-    state: &AppState,
     profile_runtime: Option<&crate::runtime::ProfileRuntime>,
 ) -> usize {
-    native_code_review_specs(profile_runtime).len()
-        + usize::from(review_cli_argv().is_some())
-        + usize::from(state.swarm_state.is_some())
+    native_code_review_specs(profile_runtime).len() + usize::from(review_cli_argv().is_some())
 }
 
 fn native_review_tools(
@@ -37522,23 +37526,11 @@ async fn run_native_code_review_turn(
         &ledger,
         &session_id,
         &profile_id,
-        Arc::clone(&external_permissions),
-        &objective,
-        &target,
-        &turn_id,
-        review_dispatch_policy.clone(),
-    );
-    maybe_spawn_mcp_review_specialist(
-        &mut joins,
-        &state,
-        &ws,
-        &ledger,
-        &session_id,
-        &profile_id,
         external_permissions,
         &objective,
         &target,
         &turn_id,
+        review_dispatch_policy.clone(),
     );
     let expected_results = joins.len();
 
@@ -37912,89 +37904,6 @@ fn maybe_spawn_cli_review_specialist(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn maybe_spawn_mcp_review_specialist(
-    joins: &mut tokio::task::JoinSet<NativeCodeReviewResult>,
-    state: &AppState,
-    ws: &WsConnection,
-    ledger: &Arc<UiProtocolLedger>,
-    session_id: &SessionKey,
-    profile_id: &str,
-    permissions: Arc<octos_agent::tools::mcp_agent::SessionDispatchPermissions>,
-    objective: &str,
-    target: &str,
-    turn_id: &TurnId,
-) {
-    let Some(swarm_state) = state.swarm_state.as_ref() else {
-        return;
-    };
-    let workspace_root = &permissions.workspace;
-    let agent_id = format!("reviewer-mcp-{}", short_turn_suffix(turn_id));
-    let artifact_path = workspace_root.join(format!(".octos-review-{agent_id}.md"));
-    let spec = SupervisedSpecialistSpec {
-        agent_id: agent_id.clone(),
-        parent_agent_id: Some("master".to_owned()),
-        session_id: session_id.clone(),
-        task_id: None,
-        path: format!("master/{agent_id}"),
-        role: "mcp_agent_review".to_owned(),
-        nickname: "Marie Curie".to_owned(),
-        backend_kind: "mcp_agent".to_owned(),
-        task: Some("Running MCP specialist review".to_owned()),
-        cwd: Some(workspace_root.to_path_buf()),
-        profile_id: profile_id.to_owned(),
-        artifacts: vec![SpecialistArtifactSpec {
-            id: "mcp-review-notes".to_owned(),
-            title: "MCP specialist review notes".to_owned(),
-            kind: "markdown".to_owned(),
-            path: artifact_path.clone(),
-        }],
-    };
-    let tool_name =
-        std::env::var("OCTOS_REVIEW_MCP_TOOL_NAME").unwrap_or_else(|_| "run_task".to_owned());
-    let task = json!({
-        "objective": objective,
-        "target": target,
-        "agent_id": agent_id,
-        "artifact_path": artifact_path.to_string_lossy().into_owned(),
-        "instructions": "Run a focused code review specialist task and return concise findings first.",
-    });
-    let sink = WsSupervisorEventSink {
-        ws: ws.clone(),
-        ledger: ledger.clone(),
-    };
-    let backend = swarm_state.swarm.backend();
-    let dispatch_policy = swarm_state.swarm.dispatch_policy();
-    let timeout = review_mcp_timeout();
-    joins.spawn(async move {
-        match run_supervised_mcp_specialist(
-            default_agent_orchestrator(),
-            &sink,
-            SupervisedMcpSpecialist::new(spec, backend, permissions, tool_name, task)
-                .with_dispatch_policy(dispatch_policy)
-                .timeout(timeout)
-                .heartbeat_interval(std::time::Duration::from_secs(2)),
-        )
-        .await
-        {
-            Ok(summary) => NativeCodeReviewResult {
-                agent_id: summary.agent_id,
-                nickname: "Marie Curie".to_owned(),
-                backend_kind: "mcp_agent".to_owned(),
-                status: summary.status,
-                summary: summary.output,
-            },
-            Err(error) => NativeCodeReviewResult {
-                agent_id,
-                nickname: "Marie Curie".to_owned(),
-                backend_kind: "mcp_agent".to_owned(),
-                status: "failed".to_owned(),
-                summary: error,
-            },
-        }
-    });
-}
-
 fn review_cli_argv() -> Option<Vec<String>> {
     let raw = std::env::var("OCTOS_REVIEW_CLI_SPECIALIST_ARGV_JSON").ok()?;
     let argv = serde_json::from_str::<Vec<String>>(&raw).ok()?;
@@ -38004,15 +37913,6 @@ fn review_cli_argv() -> Option<Vec<String>> {
         .filter(|arg| !arg.is_empty())
         .collect::<Vec<_>>();
     (!argv.is_empty()).then_some(argv)
-}
-
-fn review_mcp_timeout() -> std::time::Duration {
-    std::env::var("OCTOS_REVIEW_MCP_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .map(std::time::Duration::from_secs)
-        .unwrap_or(std::time::Duration::from_secs(120))
 }
 
 async fn model_join_review_summary(

@@ -1475,4 +1475,4 @@ Dashboard (octos serve)
 - **安全测试**：沙箱路径注入、环境清理、SSRF 阻断、符号链接拒绝（O_NOFOLLOW）、私有 IP 检测、去重溢出、工具参数大小限制、会话分段滚动与加载预算、熔断器阈值边界、MCP schema 验证
 - **频道测试**：allowed_senders、消息解析、去重逻辑、邮件地址提取
 
-本地 CI：`./scripts/ci.sh`（与 GitHub Actions 一致 + 针对性子系统测试）。见 [TESTING.md](./TESTING.md)。
+CI：见 [测试](./testing.md)。
