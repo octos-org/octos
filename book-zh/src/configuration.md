@@ -333,19 +333,6 @@ agent 设置。模型请求使用固定的常用工具与调用入口；其他�
 | `EMAIL_USERNAME` | 邮箱账户用户名 |
 | `EMAIL_PASSWORD` | 邮箱账户密码 |
 
-### 邮件（send-email 技能）
-
-| 变量 | 说明 |
-|------|------|
-| `SMTP_HOST` | SMTP 服务器主机名 |
-| `SMTP_PORT` | SMTP 服务器端口 |
-| `SMTP_USERNAME` | SMTP 用户名 |
-| `SMTP_PASSWORD` | SMTP 密码 |
-| `SMTP_FROM` | SMTP 发件人地址 |
-| `LARK_APP_ID` | 飞书邮箱应用 ID |
-| `LARK_APP_SECRET` | 飞书邮箱应用密钥 |
-| `LARK_FROM_ADDRESS` | 飞书邮箱发件人地址 |
-
 ### 语音
 
 | 变量 | 说明 |

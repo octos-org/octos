@@ -220,30 +220,6 @@ Output is saved to `crawl-<hostname>/` with numbered markdown files.
 /config set deep_crawl.max_output_chars 100000
 ```
 
-### Send Email
-
-**Tool:** `send_email`
-
-Sends emails via SMTP or Feishu/Lark Mail API (auto-detected from available environment variables).
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `to` | string | *(required)* | Recipient email address |
-| `subject` | string | *(required)* | Email subject |
-| `body` | string | *(required)* | Email body (plain text or HTML) |
-| `html` | boolean | false | Treat body as HTML |
-| `attachments` | array | none | File attachments (SMTP only) |
-
-**SMTP environment variables:**
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
 ### Weather
 
 **Tools:** `get_weather`, `get_forecast` | **API:** Open-Meteo (free, no key required)

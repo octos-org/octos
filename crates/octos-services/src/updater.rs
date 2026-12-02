@@ -27,7 +27,6 @@ const BUNDLE_ENTRIES: &[&str] = &[
     "octos-sandbox",
     "deep-search",
     "deep_crawl",
-    "send_email",
     "voice",
     "weather",
     "office",
@@ -460,7 +459,6 @@ impl Updater {
                 let skills = [
                     "deep-search",
                     "deep-crawl",
-                    "send-email",
                     "voice",
                     "weather",
                     "smart-home",

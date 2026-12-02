@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! ~/.octos/platform-skills/       # Layer 1: platform-wide (asr, etc.)
-//! ~/.octos/bundled-app-skills/    # Layer 2: bundled app-skills (send-email, etc.)
+//! ~/.octos/bundled-app-skills/    # Layer 2: bundled app-skills (weather, etc.)
 //! ~/.octos/profiles/{id}/skills/  # Layer 3: per-profile custom installs
 //! ```
 

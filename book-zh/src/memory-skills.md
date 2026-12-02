@@ -220,30 +220,6 @@ Octos 在编译时内置了 3 个系统技能：
 /config set deep_crawl.max_output_chars 100000
 ```
 
-### 发送邮件
-
-**工具：** `send_email`
-
-通过 SMTP 或飞书/Lark Mail API 发送邮件（根据可用的环境变量自动检测）。
-
-| 参数 | 类型 | 默认值 | 说明 |
-|-----------|------|---------|-------------|
-| `to` | string | *（必填）* | 收件人邮箱地址 |
-| `subject` | string | *（必填）* | 邮件主题 |
-| `body` | string | *（必填）* | 邮件正文（纯文本或 HTML） |
-| `html` | boolean | false | 将正文视为 HTML |
-| `attachments` | array | 无 | 文件附件（仅 SMTP） |
-
-**SMTP 环境变量：**
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
 ### 天气
 
 **工具：** `get_weather`、`get_forecast` | **API：** Open-Meteo（免费，无需密钥）

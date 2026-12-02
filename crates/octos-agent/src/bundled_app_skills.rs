@@ -19,12 +19,6 @@ pub const BUNDLED_APP_SKILLS: &[(&str, &str, &str, &str)] = &[
         include_str!("../../app-skills/deep-crawl/manifest.json"),
     ),
     (
-        "send-email",
-        "send_email",
-        include_str!("../../app-skills/send-email/SKILL.md"),
-        include_str!("../../app-skills/send-email/manifest.json"),
-    ),
-    (
         "weather",
         "weather",
         include_str!("../../app-skills/weather/SKILL.md"),

@@ -18,14 +18,12 @@ let
   skillCrates = [
     "deep-search"
     "deep-crawl"
-    "send-email"
     "weather"
     "smart-home"
   ];
   skillBins = [
     "deep-search"
     "deep_crawl"
-    "send_email"
     "weather"
     "smart_home"
   ];
