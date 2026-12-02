@@ -75,11 +75,7 @@ pub use email_channel::EmailChannel;
 #[cfg(feature = "feishu")]
 pub use feishu_channel::FeishuChannel;
 #[cfg(feature = "matrix")]
-pub use matrix_channel::{
-    BotEntry, BotManager, BotRouter, BotVisibility, MatrixChannel, MatrixEventId, MatrixRoomId,
-    MatrixUserId, SWARM_SUPERVISOR_EVENT_SCHEMA_V1, SteeringInput, SwarmHarnessEvent,
-    SwarmSupervisorParams,
-};
+pub use matrix_channel::{BotEntry, BotManager, BotRouter, BotVisibility, MatrixChannel};
 #[cfg(feature = "matrix")]
 pub use matrix_user_channel::{
     MatrixAutoJoin, MatrixGroupPolicy, MatrixInviteStore, MatrixMentionPolicy, MatrixPendingInvite,
