@@ -80,7 +80,10 @@ activation the start time is null and there are no enforcement balances.
    Include the complete input, maximum billed output, cache premiums and any
    other billable components. Enforce the output bound on that request. A
    heuristic token count, missing tariff or missing output bound cannot prove
-   affordability. With an active cap, pause an unpriceable request and expose
+   affordability. A route must enforce the bound on **all billed output**,
+   including reasoning tokens and any server-side tool loop. An optional,
+   silently ignored or visible-output-only token limit does not qualify.
+   With an active cap, pause an unpriceable request and expose
    the missing bound. It can proceed after a bounded route or tariff becomes
    available and admission succeeds. With every applicable cap unset, unknown
    pricing retains the existing execution and unknown-cost reporting behavior.
@@ -152,6 +155,13 @@ and a durable store. Observe provider sends as well as client receipts.
   approval. Exercise denial, one bounded approval, a duplicate response, a
   changed route, an interrupted stream and a retry. Reconcile held funds and
   count physical sends through restart.
+- Use a route that accepts a token limit but has no enforceable upper bound
+  for billed reasoning or server-side tool use. With a cap, Core pauses and the provider receives zero requests. A bounded route
+  may resume only after a new quote passes admission.
+- Deny a pending attempt and count zero sends, including automatic compaction
+  and retries on its behalf. A separately initiated continuation needs fresh
+  admission for every physical send. Neither a denial nor a consumed grant
+  can authorize a later retry, fallback or compaction request.
 - With no cap, existing known- and unknown-price turns still execute. With a
   cap, unknown prices and ledger failures produce zero sends. Exercise a
   stale policy update, unauthorized spend consent and a client on an older

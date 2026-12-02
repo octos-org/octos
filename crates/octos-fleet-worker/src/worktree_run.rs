@@ -178,27 +178,6 @@ pub(crate) mod kill_points {
         (Arc::as_ptr(store) as usize, point)
     }
 
-    /// Arm `point` once for `store`. The receiver resolves when an attempt
-    /// reaches the point — and that attempt never proceeds past it.
-    pub(crate) fn arm(store: &Arc<FleetKernelStore>, point: KillPoint) -> oneshot::Receiver<()> {
-        arm_after(store, point, 0)
-    }
-
-    /// Like [`arm`], but the first `passes` arrivals at `point` go through and
-    /// the one after them is stopped.
-    pub(crate) fn arm_after(
-        store: &Arc<FleetKernelStore>,
-        point: KillPoint,
-        passes: usize,
-    ) -> oneshot::Receiver<()> {
-        let (reached, rx) = oneshot::channel();
-        ARMED
-            .lock()
-            .unwrap()
-            .insert(key(store, point), Armed { passes, reached });
-        rx
-    }
-
     pub(crate) async fn hit(store: &Arc<FleetKernelStore>, point: KillPoint) {
         let reached = {
             let mut armed = ARMED.lock().unwrap();

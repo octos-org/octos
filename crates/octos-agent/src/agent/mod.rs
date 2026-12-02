@@ -156,19 +156,19 @@ pub struct AgentConfig {
 }
 
 /// Default time-to-first-token grace for streaming LLM calls (180s).
-pub const DEFAULT_LLM_FIRST_TOKEN_GRACE_SECS: u64 = 180;
+pub(crate) const DEFAULT_LLM_FIRST_TOKEN_GRACE_SECS: u64 = 180;
 /// Default inter-chunk idle timeout for streaming LLM calls (90s).
-pub const DEFAULT_LLM_STREAM_IDLE_SECS: u64 = 90;
+pub(crate) const DEFAULT_LLM_STREAM_IDLE_SECS: u64 = 90;
 /// Default overall wall-clock cap for a single streaming LLM call (1200s / 20m).
-pub const DEFAULT_LLM_CALL_MAX_SECS: u64 = 1200;
+pub(crate) const DEFAULT_LLM_CALL_MAX_SECS: u64 = 1200;
 /// Default voice fail-fast overall deadline (30s) covering build + consume.
-pub const DEFAULT_VOICE_LLM_DEADLINE_SECS: u64 = 30;
+pub(crate) const DEFAULT_VOICE_LLM_DEADLINE_SECS: u64 = 30;
 /// Tightened time-to-first-token grace for voice fail-fast turns (10s). A
 /// spoken reply cannot wait minutes for the first token the way a reasoning
 /// chat turn can, so the voice path overrides the generous production grace.
-pub const VOICE_STREAM_TTFT_SECS: u64 = 10;
+pub(crate) const VOICE_STREAM_TTFT_SECS: u64 = 10;
 /// Tightened inter-chunk idle timeout for voice fail-fast turns (10s).
-pub const VOICE_STREAM_IDLE_SECS: u64 = 10;
+pub(crate) const VOICE_STREAM_IDLE_SECS: u64 = 10;
 
 /// Pure clamp behind the `env_secs_*` readers: apply `[min, 86_400]` to a
 /// parsed value, or fall back to `default_secs` when the var was absent or
@@ -220,12 +220,12 @@ fn env_secs_u64_or(var: &str, default_secs: u64) -> u64 {
 /// in the tool call.
 pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 1800;
 /// Maximum tool timeout the LLM can request (30 minutes).
-pub const MAX_TOOL_TIMEOUT_SECS: u64 = 1800;
+pub(crate) const MAX_TOOL_TIMEOUT_SECS: u64 = 1800;
 /// Default timeout (seconds) for a batch of ordinary interactive/fast tools
 /// (`glob`, `list_dir`, `read_file`, `grep`, ...) when the LLM omits a
 /// per-call `timeout_secs`. Genuinely long-running tools keep the 1800s
 /// default. See [`AgentConfig::default_interactive_tool_timeout_secs`].
-pub const DEFAULT_INTERACTIVE_TOOL_TIMEOUT_SECS: u64 = 120;
+pub(crate) const DEFAULT_INTERACTIVE_TOOL_TIMEOUT_SECS: u64 = 120;
 /// Default session processing timeout in seconds.
 pub const DEFAULT_SESSION_TIMEOUT_SECS: u64 = 1800;
 
@@ -978,11 +978,6 @@ impl Agent {
         self
     }
 
-    /// The per-turn cancellation token (never-cancelled by default).
-    pub fn turn_cancel_token(&self) -> tokio_util::sync::CancellationToken {
-        self.turn_cancel.clone()
-    }
-
     /// Cancellation handle for embedders using the canonical session agent.
     pub fn shutdown_signal(&self) -> Arc<AtomicBool> {
         self.shutdown.clone()
@@ -1107,23 +1102,6 @@ impl Agent {
         self.subagent_summary_generator.as_ref()
     }
 
-    /// Wire a shared [`crate::cost_ledger::CostAccountant`] onto the
-    /// agent so background sub-agents (pipeline workers, spawn
-    /// children) inherit the same accountant via `TOOL_CTX` and commit
-    /// per-node spend to the same ledger. M8 parity (W1.A4).
-    pub fn with_cost_accountant(
-        mut self,
-        accountant: Arc<crate::cost_ledger::CostAccountant>,
-    ) -> Self {
-        self.cost_accountant = Some(accountant);
-        self
-    }
-
-    /// Access the configured cost accountant, if any.
-    pub fn cost_accountant(&self) -> Option<&Arc<crate::cost_ledger::CostAccountant>> {
-        self.cost_accountant.as_ref()
-    }
-
     /// Share a session-cumulative usage base with this agent. The owner
     /// (session actor) seeds it from the usage ledger and folds completed
     /// runs; the agent only reads it when emitting cost updates, so the
@@ -1242,14 +1220,9 @@ impl Agent {
     /// `ToolContext.spawn_depth`. The spawn tool consults this when
     /// deciding whether the next nested spawn should be allowed; values
     /// at or above [`crate::tools::spawn::MAX_SPAWN_DEPTH`] are refused.
-    pub fn with_spawn_depth(mut self, depth: u8) -> Self {
+    pub(crate) fn with_spawn_depth(mut self, depth: u8) -> Self {
         self.spawn_depth = depth;
         self
-    }
-
-    /// Access the agent's recorded spawn nesting depth.
-    pub fn spawn_depth(&self) -> u8 {
-        self.spawn_depth
     }
 
     /// Set the embedding provider for hybrid memory search.
@@ -1293,7 +1266,7 @@ impl Agent {
     }
 
     /// Set the local harness event sink path for child tools.
-    pub fn with_harness_event_sink(mut self, sink_path: impl Into<String>) -> Self {
+    pub(crate) fn with_harness_event_sink(mut self, sink_path: impl Into<String>) -> Self {
         self.harness_event_sink = Some(sink_path.into());
         self
     }
@@ -1316,25 +1289,12 @@ impl Agent {
         self.snapshot_manager.clone()
     }
 
-    /// Set per-session runtime limits for tool execution.
-    pub fn with_session_limits(mut self, limits: SessionLimits) -> Self {
-        self.session_limits = Some(limits);
-        self.session_usage = std::sync::Mutex::new(SessionUsage::default());
-        self
-    }
-
     /// Attach a realtime controller so each loop iteration beats the
     /// heartbeat, checks for stalls, and (if configured) injects a bounded
     /// sensor summary into the system prompt.
     pub fn with_realtime(mut self, controller: Arc<RealtimeController>) -> Self {
         self.realtime = Some(controller);
         self
-    }
-
-    /// Returns the attached realtime controller, if any. Tools and tests
-    /// reach through this to inspect heartbeat state.
-    pub fn realtime_controller(&self) -> Option<Arc<RealtimeController>> {
-        self.realtime.clone()
     }
 
     /// Wire the declarative compaction runner (harness M6.3). Optional — when
@@ -1355,16 +1315,6 @@ impl Agent {
     ) -> Self {
         self.compaction_workspace = Some(workspace);
         self
-    }
-
-    /// Access the attached compaction runner, if any.
-    pub fn compaction_runner(&self) -> Option<Arc<crate::compaction::CompactionRunner>> {
-        self.compaction_runner.clone()
-    }
-
-    /// Access the attached workspace policy used for compaction gating.
-    pub fn compaction_workspace(&self) -> Option<&crate::workspace_policy::WorkspacePolicy> {
-        self.compaction_workspace.as_ref()
     }
 
     /// Limit repeated tool failures on interactive turns that need a prompt user decision.
@@ -1401,25 +1351,6 @@ impl Agent {
         &self,
     ) -> Option<Arc<std::sync::Mutex<crate::agent::loop_state::LoopRetryState>>> {
         self.persistent_retry_state.clone()
-    }
-
-    /// Wire the M8.5 three-tier compaction runner. Tier 1 runs at the top
-    /// of every loop iteration; tier 2 decorates outgoing Anthropic
-    /// requests; tier 3 is the existing declarative runner wrapped behind a
-    /// [`crate::compaction_tiered::FullCompactor`].
-    pub fn with_tiered_compaction(
-        mut self,
-        runner: Arc<crate::compaction_tiered::TieredCompactionRunner>,
-    ) -> Self {
-        self.tiered_compaction = Some(runner);
-        self
-    }
-
-    /// Access the attached three-tier compaction runner, if any.
-    pub fn tiered_compaction(
-        &self,
-    ) -> Option<Arc<crate::compaction_tiered::TieredCompactionRunner>> {
-        self.tiered_compaction.clone()
     }
 
     /// Beat the heartbeat once (if a realtime controller is attached) and
@@ -1463,14 +1394,6 @@ impl Agent {
             return None;
         }
         controller.sensor_summary()
-    }
-
-    /// Update the session ID in the hook context (call before each message).
-    pub fn set_session_id(&self, session_id: &str) {
-        let mut guard = self.hook_context.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut ctx) = *guard {
-            ctx.session_id = Some(session_id.to_string());
-        }
     }
 
     /// Get a snapshot of the current hook context.
@@ -1566,20 +1489,6 @@ impl Agent {
         for (name, content) in updates {
             guard.set_named(&name, content);
         }
-    }
-
-    /// Update the system prompt at runtime (hot-reload).
-    ///
-    /// Full replace: drops any named segments (re-set them afterwards if
-    /// still wanted).
-    pub fn set_system_prompt(&self, prompt: String) {
-        self.system_prompt
-            .write()
-            .unwrap_or_else(|e| {
-                tracing::warn!("system prompt lock was poisoned, recovering");
-                e.into_inner()
-            })
-            .replace_all(prompt);
     }
 
     /// The LLM model ID in use.
@@ -1698,7 +1607,7 @@ impl Agent {
 
     /// Whether the loop-detector warning has fired since the last reset.
     /// Exposed for tests so they can verify single-fire-per-burst semantics.
-    pub fn is_loop_detected_recently(&self) -> bool {
+    pub(crate) fn is_loop_detected_recently(&self) -> bool {
         self.loop_detected_recently.load(Ordering::Acquire)
     }
 

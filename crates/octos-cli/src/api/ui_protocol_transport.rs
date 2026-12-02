@@ -21,6 +21,8 @@ mod im_feishu;
 pub(crate) mod im_status;
 #[path = "ui_protocol_im_telegram.rs"]
 mod im_telegram;
+#[path = "ui_protocol_installed_skills.rs"]
+mod installed_skills;
 #[path = "ui_protocol_memory_entries.rs"]
 mod memory_entries;
 #[path = "ui_protocol_memory_profile.rs"]
@@ -203,8 +205,7 @@ use crate::autonomy::master_continuation_scheduler::{
 };
 use crate::autonomy::specialist_runner::{
     AppUiSupervisorEventSink, SpecialistArtifactSpec, SupervisedCliSpecialist,
-    SupervisedMcpSpecialist, SupervisedSpecialistSpec, run_supervised_cli_specialist,
-    run_supervised_mcp_specialist,
+    SupervisedSpecialistSpec, run_supervised_cli_specialist,
 };
 use crate::context_manager::{
     CompactContextPolicy, ContextCompactionBudgetOutcome, ContextCompactionRecord,
@@ -631,7 +632,7 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// does not see it keeps the typed-path form and hides every browsing
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
-use octos_core::ui_protocol::delivered_text::FEATURE as EDIT_FEATURE;
+use octos_core::ui_protocol::delivered_text::{FEATURE as EDIT_FEATURE, HTML_FEATURE};
 const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
 const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
 
@@ -2189,6 +2190,7 @@ pub(crate) struct ConnectionUiFeatures {
     /// UPCR-2026-057: bounded read-only chunks from a session workspace.
     session_files_read_v1: bool,
     delivered_text_edit: bool,
+    delivered_html: bool,
     /// UPCR-2026-067: actual backend/image/tool facts from one session runtime.
     session_execution_environment_v1: bool,
     /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
@@ -2349,6 +2351,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             delivered_text_edit: has_ui_feature(headers, query, EDIT_FEATURE),
+            delivered_html: has_ui_feature(headers, query, HTML_FEATURE),
             session_files_read_v1: has_ui_feature(
                 headers,
                 query,
@@ -2430,6 +2433,7 @@ impl ConnectionUiFeatures {
             session_work_mode_v1: false,
             session_chat_workspace_v1: false,
             delivered_text_edit: false,
+            delivered_html: false,
             session_files_read_v1: true,
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
@@ -2501,6 +2505,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             delivered_text_edit: has(EDIT_FEATURE),
+            delivered_html: has(HTML_FEATURE),
             session_files_read_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             ),
@@ -2727,6 +2732,9 @@ impl ConnectionUiFeatures {
         let mut capabilities = self.negotiated_capabilities();
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
             push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
+            if self.delivered_html {
+                push_capability_feature(&mut capabilities.supported_features, HTML_FEATURE);
+            }
         }
         if crate::runtime::host_scope::active() {
             push_capability_feature(
@@ -12764,18 +12772,14 @@ fn runtime_policy_stamp_for_profile(
     session_id: Option<&SessionKey>,
     profile: Option<&crate::profiles::UserProfile>,
 ) -> Result<Value, RpcError> {
-    let runtime = state.profiles.get(profile_id);
-    let primary = profile.and_then(|profile| profile.config.primary_llm());
-    // The stamp reports the model that will actually SERVE the next turn,
-    // matching `resolve_session_profile_runtime`'s precedence:
-    // - a profile pinned in startup-config `state.profiles` keeps serving
-    //   that immutable runtime until restart (`profile/llm/select` only
-    //   warns for these), so the boot snapshot is the truth even when the
-    //   stored file has since changed;
-    // - a store-backed (dynamic) profile re-bootstraps from the FILE after
-    //   select evicts, so the file's primary is the truth — the old
-    //   unconditional runtime-first order made every status/read stomp a
-    //   freshly-applied selection back to the boot-time model.
+    let runtime = resolve_session_profile_runtime(state, Some(profile_id));
+    let invalidated = dynamic_profile_runtime_key(state, profile_id)
+        .is_some_and(|key| current_profile_runtime_generation(&key) > 0);
+    // A failed/deferred replacement must not advertise either the retired
+    // startup model or a saved model that has not become live yet.
+    let primary = (!invalidated)
+        .then(|| profile.and_then(|profile| profile.config.primary_llm()))
+        .flatten();
     let (model, provider) = if let Some(runtime) = runtime {
         (
             Some(runtime.primary_model_id.clone()),
@@ -13285,34 +13289,19 @@ fn raw_profile_skills_dir(
     })
 }
 
-fn skill_entry_with_status(skill: crate::commands::skills::SkillEntry) -> Result<Value, RpcError> {
-    let mut value = serde_json::to_value(skill)
-        .map_err(|err| RpcError::internal_error(format!("failed to encode skill: {err}")))?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert("installed".into(), Value::Bool(true));
-        object.insert("status".into(), Value::String("installed".into()));
-    }
-    Ok(value)
-}
-
-fn raw_profile_skills_list(
+async fn raw_profile_skills_list(
     state: &AppState,
     request: &RpcRequest<Value>,
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawProfileSkillsListParams = parse_raw_params(request)?;
     let profile_id = raw_profile_skill_profile_id(params.profile_id, connection_profile_id)?;
+    // Publish, runtime rebuild and rollback share this per-account guard.
+    let _guard = state.profile_skill_mutation_locks.lock(&profile_id).await;
     let skills_dir = raw_profile_skills_dir(state, &profile_id)?;
     let skills = crate::commands::skills::list_skills(&skills_dir)
-        .map_err(|err| RpcError::internal_error(format!("failed to list skills: {err}")))?
-        .into_iter()
-        .map(skill_entry_with_status)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({
-        "profile_id": profile_id,
-        "count": skills.len(),
-        "skills": skills,
-    }))
+        .map_err(|err| RpcError::internal_error(format!("failed to list skills: {err}")))?;
+    installed_skills::list_result(&request.id, &profile_id, skills)
 }
 
 #[derive(Debug, Clone)]
@@ -15202,14 +15191,6 @@ async fn raw_profile_llm_select(
             .as_ref()
             .unwrap_or(&ProfileLlmRuntimeTransition::unchanged()),
     );
-    if state.profiles.contains_key(&profile_id) {
-        // Startup-pinned runtime: the selection is saved but turns keep the
-        // boot snapshot until restart (the stamp above says so too). Tell
-        // the caller instead of letting the switch silently not take —
-        // including for an idempotent re-select of the already-active
-        // primary, which performs no transition of its own.
-        result["restart_required"] = json!(true);
-    }
     Ok(result)
 }
 
@@ -16005,39 +15986,41 @@ impl ProfileLlmRuntimeTransition {
 /// The ONE post-commit transition shared by `profile/llm/select`, `upsert`,
 /// and `delete` (#2164): evict every cached SessionRuntime for the profile,
 /// bump the dynamic-runtime generation and drop the cached ProfileRuntime,
-/// then either rebuild it (dynamic profile) or report `restart_required`
-/// (startup-pinned boot snapshot). A caller whose persistence FAILED must not
+/// then rebuild it for the next turn, including profiles loaded at startup.
+/// Existing turns retain their runtime. A caller whose persistence FAILED must not
 /// reach this — a healthy runtime stays healthy.
 pub(crate) async fn commit_profile_llm_runtime_transition(
     state: &AppState,
     profile_id: &str,
     config_revision: Option<String>,
 ) -> ProfileLlmRuntimeTransition {
-    let startup_pinned = state.profiles.contains_key(profile_id);
     // Evict FIRST, generation before removal: the session cache bumps its own
     // guard inside `invalidate_profile`, and the dynamic map's guard must be
     // bumped before the drop so an in-flight bootstrap that read the
     // pre-commit file is refused at insert time.
     state.session_cache.invalidate_profile(profile_id).await;
     if let Some(key) = dynamic_profile_runtime_key(state, profile_id) {
-        bump_profile_runtime_generation(&key);
+        // Serialize retirement with bootstrap so a replacement always receives
+        // the stores held by the runtime it replaces.
+        let bootstrap_lock = profile_bootstrap_lock(&key);
+        let _guard = bootstrap_lock.lock().await;
+        let generation = bump_profile_runtime_generation(&key);
         let removed = dynamic_profile_runtimes()
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&key);
         if let Some(removed) = removed {
             retire_profile_runtime(&key, &removed);
+        } else if generation == 1 {
+            if let Some(startup) = state.profiles.get(profile_id) {
+                retire_profile_runtime(&key, startup);
+            }
         }
-    }
-
-    if startup_pinned {
-        // Startup-config profiles live in an immutable map — the saved
-        // mutation persists but cannot rebuild without a restart.
-        tracing::warn!(
-            profile_id = %profile_id,
-            "profile LLM mutation saved, but this startup-config profile's runtime \
-             rebuilds on restart only"
-        );
+        // Cover a session initialized while we waited for the bootstrap lock.
+        state.session_cache.invalidate_profile(profile_id).await;
+    } else if state.profiles.contains_key(profile_id) {
+        // A legacy runtime with no profile store has no persisted configuration
+        // from which to assemble a replacement.
         return ProfileLlmRuntimeTransition {
             disposition: ProfileRuntimeDisposition::RestartRequired,
             config_revision,
@@ -22099,7 +22082,14 @@ async fn handle_raw_appui_rpc_with_identity(
             if !features.delivered_text_edit || features.stdio_transport {
                 Err(RpcError::method_not_supported(&request.method))
             } else {
-                delivered_text::rpc(ws, state, request, connection_profile_id).await
+                delivered_text::rpc(
+                    ws,
+                    state,
+                    request,
+                    connection_profile_id,
+                    features.delivered_html,
+                )
+                .await
             }
         }
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
@@ -22259,7 +22249,7 @@ async fn handle_raw_appui_rpc_with_identity(
             session_history::list(state, request, connection_profile_id).await
         }
         APPUI_METHOD_PROFILE_SKILLS_LIST => {
-            raw_profile_skills_list(state, request, connection_profile_id)
+            raw_profile_skills_list(state, request, connection_profile_id).await
         }
         APPUI_METHOD_SKILL_ACTION_LIST => {
             raw_skill_action_list(state, request, connection_profile_id, features).await
@@ -26232,7 +26222,22 @@ pub(crate) fn resolve_session_profile_runtime(
             .get(&key)
             .cloned()
     });
-    dynamic.or_else(|| state.profiles.get(candidate).cloned())
+    dynamic.or_else(|| current_startup_profile_runtime(state, candidate))
+}
+
+/// Startup entries are immutable, but cease to be eligible after the first
+/// configuration commit. In particular, a failed rebuild or final-model
+/// deletion must not resurrect the old provider through a cache miss.
+fn current_startup_profile_runtime(
+    state: &AppState,
+    profile_id: &str,
+) -> Option<Arc<crate::runtime::ProfileRuntime>> {
+    if dynamic_profile_runtime_key(state, profile_id)
+        .is_some_and(|key| current_profile_runtime_generation(&key) > 0)
+    {
+        return None;
+    }
+    state.profiles.get(profile_id).cloned()
 }
 
 fn dynamic_profile_runtimes() -> &'static DynamicProfileRuntimeMap {
@@ -26518,13 +26523,13 @@ async fn ensure_session_profile_runtime_inner(
             ensure_profile_runtime_skills_fresh(state, profile_id, runtime).await,
         ));
     }
-    if let Some(runtime) = state.profiles.get(profile_id) {
+    if let Some(runtime) = current_startup_profile_runtime(state, profile_id) {
         if !refresh_skills {
-            return Ok(Some(runtime.clone()));
+            return Ok(Some(runtime));
         }
         drop(_bootstrap_guard);
         return Ok(Some(
-            ensure_profile_runtime_skills_fresh(state, profile_id, runtime.clone()).await,
+            ensure_profile_runtime_skills_fresh(state, profile_id, runtime).await,
         ));
     }
 
@@ -26542,6 +26547,7 @@ async fn ensure_session_profile_runtime_inner(
         let Some(profile) = profile else {
             return Ok(None);
         };
+        let profile = store.resolve_runtime_profile(&profile);
         let profile_data_dir = store.resolve_data_dir(&profile);
         // Restart recovery belongs exclusively to `octos serve` startup, which
         // scans every persisted profile before runtimes are bootstrapped. This
@@ -26569,8 +26575,11 @@ async fn ensure_session_profile_runtime_inner(
             &profile_data_dir,
             Some(store.octos_home_dir()),
             crate::runtime::BootstrapRole::Serve,
-            None,
-            None,
+            state
+                .profiles
+                .get(profile_id)
+                .map(|runtime| &runtime.config.plugins),
+            state.profiles.get(profile_id).map(|runtime| &runtime.voice),
             state.host_memory.as_ref(),
             &mut retired,
         ))
@@ -26699,9 +26708,8 @@ async fn rebuild_profile_runtime_after_skill_mutation(
         replacement,
     ) {
         // The racing commit already invalidated the session cache and dropped
-        // the stale entry; for a dynamic profile it also re-bootstrapped from
-        // the committed file (which includes this skill mutation), and for a
-        // startup-pinned one it already reported restart_required. Dropping
+        // the stale entry and re-bootstrapped from the committed file (which
+        // includes this skill mutation). Dropping
         // the stale replacement is the conservative outcome either way.
         tracing::debug!(
             profile_id = %profile_id,
@@ -27271,7 +27279,7 @@ async fn handle_review_start(
             }
         };
     let accepted_agent_count =
-        expected_review_agent_count_for_profile(state, Some(review_profile_runtime.as_ref()));
+        expected_review_agent_count_for_profile(Some(review_profile_runtime.as_ref()));
 
     let turn_id = params.turn_id.clone().unwrap_or_default();
     let session_id = params.session_id.clone();
@@ -37116,12 +37124,9 @@ fn normalize_review_text(
 }
 
 fn expected_review_agent_count_for_profile(
-    state: &AppState,
     profile_runtime: Option<&crate::runtime::ProfileRuntime>,
 ) -> usize {
-    native_code_review_specs(profile_runtime).len()
-        + usize::from(review_cli_argv().is_some())
-        + usize::from(state.swarm_state.is_some())
+    native_code_review_specs(profile_runtime).len() + usize::from(review_cli_argv().is_some())
 }
 
 fn native_review_tools(
@@ -37476,23 +37481,11 @@ async fn run_native_code_review_turn(
         &ledger,
         &session_id,
         &profile_id,
-        Arc::clone(&external_permissions),
-        &objective,
-        &target,
-        &turn_id,
-        review_dispatch_policy.clone(),
-    );
-    maybe_spawn_mcp_review_specialist(
-        &mut joins,
-        &state,
-        &ws,
-        &ledger,
-        &session_id,
-        &profile_id,
         external_permissions,
         &objective,
         &target,
         &turn_id,
+        review_dispatch_policy.clone(),
     );
     let expected_results = joins.len();
 
@@ -37866,89 +37859,6 @@ fn maybe_spawn_cli_review_specialist(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn maybe_spawn_mcp_review_specialist(
-    joins: &mut tokio::task::JoinSet<NativeCodeReviewResult>,
-    state: &AppState,
-    ws: &WsConnection,
-    ledger: &Arc<UiProtocolLedger>,
-    session_id: &SessionKey,
-    profile_id: &str,
-    permissions: Arc<octos_agent::tools::mcp_agent::SessionDispatchPermissions>,
-    objective: &str,
-    target: &str,
-    turn_id: &TurnId,
-) {
-    let Some(swarm_state) = state.swarm_state.as_ref() else {
-        return;
-    };
-    let workspace_root = &permissions.workspace;
-    let agent_id = format!("reviewer-mcp-{}", short_turn_suffix(turn_id));
-    let artifact_path = workspace_root.join(format!(".octos-review-{agent_id}.md"));
-    let spec = SupervisedSpecialistSpec {
-        agent_id: agent_id.clone(),
-        parent_agent_id: Some("master".to_owned()),
-        session_id: session_id.clone(),
-        task_id: None,
-        path: format!("master/{agent_id}"),
-        role: "mcp_agent_review".to_owned(),
-        nickname: "Marie Curie".to_owned(),
-        backend_kind: "mcp_agent".to_owned(),
-        task: Some("Running MCP specialist review".to_owned()),
-        cwd: Some(workspace_root.to_path_buf()),
-        profile_id: profile_id.to_owned(),
-        artifacts: vec![SpecialistArtifactSpec {
-            id: "mcp-review-notes".to_owned(),
-            title: "MCP specialist review notes".to_owned(),
-            kind: "markdown".to_owned(),
-            path: artifact_path.clone(),
-        }],
-    };
-    let tool_name =
-        std::env::var("OCTOS_REVIEW_MCP_TOOL_NAME").unwrap_or_else(|_| "run_task".to_owned());
-    let task = json!({
-        "objective": objective,
-        "target": target,
-        "agent_id": agent_id,
-        "artifact_path": artifact_path.to_string_lossy().into_owned(),
-        "instructions": "Run a focused code review specialist task and return concise findings first.",
-    });
-    let sink = WsSupervisorEventSink {
-        ws: ws.clone(),
-        ledger: ledger.clone(),
-    };
-    let backend = swarm_state.swarm.backend();
-    let dispatch_policy = swarm_state.swarm.dispatch_policy();
-    let timeout = review_mcp_timeout();
-    joins.spawn(async move {
-        match run_supervised_mcp_specialist(
-            default_agent_orchestrator(),
-            &sink,
-            SupervisedMcpSpecialist::new(spec, backend, permissions, tool_name, task)
-                .with_dispatch_policy(dispatch_policy)
-                .timeout(timeout)
-                .heartbeat_interval(std::time::Duration::from_secs(2)),
-        )
-        .await
-        {
-            Ok(summary) => NativeCodeReviewResult {
-                agent_id: summary.agent_id,
-                nickname: "Marie Curie".to_owned(),
-                backend_kind: "mcp_agent".to_owned(),
-                status: summary.status,
-                summary: summary.output,
-            },
-            Err(error) => NativeCodeReviewResult {
-                agent_id,
-                nickname: "Marie Curie".to_owned(),
-                backend_kind: "mcp_agent".to_owned(),
-                status: "failed".to_owned(),
-                summary: error,
-            },
-        }
-    });
-}
-
 fn review_cli_argv() -> Option<Vec<String>> {
     let raw = std::env::var("OCTOS_REVIEW_CLI_SPECIALIST_ARGV_JSON").ok()?;
     let argv = serde_json::from_str::<Vec<String>>(&raw).ok()?;
@@ -37958,15 +37868,6 @@ fn review_cli_argv() -> Option<Vec<String>> {
         .filter(|arg| !arg.is_empty())
         .collect::<Vec<_>>();
     (!argv.is_empty()).then_some(argv)
-}
-
-fn review_mcp_timeout() -> std::time::Duration {
-    std::env::var("OCTOS_REVIEW_MCP_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .map(std::time::Duration::from_secs)
-        .unwrap_or(std::time::Duration::from_secs(120))
 }
 
 async fn model_join_review_summary(

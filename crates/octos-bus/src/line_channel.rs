@@ -21,7 +21,6 @@ use chrono::Utc;
 use eyre::{Result, WrapErr};
 use octos_core::{InboundMessage, OutboundMessage};
 use reqwest::Client;
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -33,33 +32,6 @@ use crate::media::{download_media, is_image};
 
 const LINE_API_BASE: &str = "https://api.line.me";
 const LINE_DATA_API_BASE: &str = "https://api-data.line.me";
-
-/// HMAC-SHA256 for LINE webhook signature validation
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-
-    let mut key = if key.len() > BLOCK_SIZE {
-        Sha256::digest(key).to_vec()
-    } else {
-        key.to_vec()
-    };
-    key.resize(BLOCK_SIZE, 0);
-
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-
-    let mut inner = ipad.to_vec();
-    inner.extend_from_slice(message);
-    let inner_hash = Sha256::digest(&inner);
-
-    let mut outer = opad.to_vec();
-    outer.extend_from_slice(&inner_hash);
-    Sha256::digest(&outer).into()
-}
 
 /// Map a UTF-16 code-unit range (LINE mention indices) to byte offsets in `text`.
 fn utf16_range_to_byte_range(
@@ -89,7 +61,7 @@ fn verify_line_signature(channel_secret: &str, body: &str, signature: &str) -> b
     if signature.is_empty() {
         return false;
     }
-    let digest = hmac_sha256(channel_secret.as_bytes(), body.as_bytes());
+    let digest = crate::channel_shared::hmac_sha256(channel_secret.as_bytes(), body.as_bytes());
     let computed = BASE64.encode(digest);
     computed.as_bytes().ct_eq(signature.as_bytes()).into()
 }

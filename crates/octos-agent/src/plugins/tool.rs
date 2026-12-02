@@ -159,23 +159,14 @@ impl PluginTool {
         self
     }
 
-    /// yolo GAP #2: when `true`, the manifest risk gate auto-allows without
-    /// prompting. Set for a DangerFullAccess / AllowAll ("yolo") context —
-    /// this takes precedence over the `approval_policy` so a dangerous
-    /// session (whose policy is `Never`) still runs high-risk plugins.
-    pub fn with_auto_approve_high_risk(mut self, auto_approve: bool) -> Self {
-        self.auto_approve_high_risk = auto_approve;
-        self
-    }
-
     /// Set environment variables to block from plugin execution.
-    pub fn with_blocked_env(mut self, blocked: Vec<String>) -> Self {
+    pub(crate) fn with_blocked_env(mut self, blocked: Vec<String>) -> Self {
         self.blocked_env = blocked;
         self
     }
 
     /// Set extra environment variables to inject into plugin execution.
-    pub fn with_extra_env(mut self, env: Vec<(String, String)>) -> Self {
+    pub(crate) fn with_extra_env(mut self, env: Vec<(String, String)>) -> Self {
         self.extra_env = env;
         self
     }
@@ -183,7 +174,7 @@ impl PluginTool {
     /// Attach a host-owned Vertex token source. Multiple tools should receive
     /// clones of the same `Arc` so separate plugin processes reuse one OAuth
     /// token instead of exchanging the service-account key on every call.
-    pub fn with_vertex_token_source(
+    pub(crate) fn with_vertex_token_source(
         mut self,
         source: Arc<dyn TokenSource>,
         project_id: String,
@@ -195,7 +186,7 @@ impl PluginTool {
 
     /// Set the working directory for plugin processes.
     /// The directory is created automatically if it doesn't exist.
-    pub fn with_work_dir(mut self, dir: PathBuf) -> Self {
+    pub(crate) fn with_work_dir(mut self, dir: PathBuf) -> Self {
         self.work_dir = Some(dir);
         self
     }
@@ -221,14 +212,14 @@ impl PluginTool {
     /// S2 plumbing: set the synthesis LLM provider config injected into the
     /// plugin's args. Only honoured when the tool's manifest opts in via
     /// `x-octos-host-config-keys: ["synthesis_config"]`.
-    pub fn with_synthesis_config(mut self, cfg: SynthesisConfig) -> Self {
+    pub(crate) fn with_synthesis_config(mut self, cfg: SynthesisConfig) -> Self {
         self.synthesis_config = Some(cfg);
         self
     }
 
     /// Create a copy of this plugin tool with a different work directory.
     /// Used to give each user session its own workspace for plugin output.
-    pub fn clone_with_work_dir(&self, work_dir: PathBuf) -> Self {
+    pub(crate) fn clone_with_work_dir(&self, work_dir: PathBuf) -> Self {
         Self {
             plugin_name: self.plugin_name.clone(),
             tool_def: self.tool_def.clone(),
@@ -251,7 +242,7 @@ impl PluginTool {
     /// [`ToolRegistry::apply_permissions_to_plugin_tools`] so a `never` /
     /// DangerFullAccess session's plugin tools honor the same
     /// `ApprovalPolicy` the shell/coding tools already do.
-    pub fn clone_with_permissions(
+    pub(crate) fn clone_with_permissions(
         &self,
         approval_policy: ApprovalPolicy,
         auto_approve_high_risk: bool,

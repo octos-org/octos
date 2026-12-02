@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use eyre::{Result, WrapErr};
 use octos_agent::{AgentConfig, HookContext, HookExecutor, ToolRegistry};
-use octos_bus::{ActiveSessionStore, CronService, SessionManager};
+use octos_bus::{ActiveSessionStore, CronService};
 use octos_core::OutboundMessage;
 use octos_llm::{
     AdaptiveConfig, AdaptiveRouter, LlmProvider, ProviderChain, ProviderRouter, RetryProvider,
 };
 use octos_memory::{EpisodeStore, MemoryStore};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc};
 use tracing::{info, warn};
 
 use super::build_system_prompt;
@@ -26,7 +26,7 @@ use crate::commands::chat::{create_embedder_async, resolve_provider_policy};
 use crate::config::{Config, detect_provider};
 use crate::session_actor::{
     ActorFactory, PendingMessages, PipelineToolFactory, SessionTaskQueryStore,
-    SnapshotToolRegistryFactory, ToolRegistryFactory,
+    SnapshotToolRegistryFactory,
 };
 
 const FIRST_PARTY_SKILL_ENV_VARS: &[&str] = &[
@@ -663,11 +663,10 @@ pub(super) struct ProfileActorFactoryBuilder {
     pub(super) memory_store: Arc<MemoryStore>,
     pub(super) recall: Arc<octos_memory::RecallStore>,
     pub(super) agent_config: AgentConfig,
-    pub(super) session_mgr: Arc<Mutex<SessionManager>>,
     pub(super) out_tx: mpsc::Sender<OutboundMessage>,
     pub(super) spawn_inbound_tx: mpsc::Sender<octos_core::InboundMessage>,
     pub(super) cron_service: Arc<CronService>,
-    pub(super) tool_registry_factory: Arc<dyn ToolRegistryFactory + Send + Sync>,
+    pub(super) tool_registry_factory: Arc<SnapshotToolRegistryFactory>,
     pub(super) pipeline_factory: Option<Arc<dyn PipelineToolFactory + Send + Sync>>,
     pub(super) max_history: Arc<AtomicUsize>,
     pub(super) session_timeout_secs: u64,
@@ -799,7 +798,7 @@ impl ProfileActorFactoryBuilder {
         // Child bots with admin_mode=true reuse the parent's tool registry snapshot
         // (which already has full tools + admin API). Child bots with admin_mode=false
         // build their own fresh registry (full tools, no admin API).
-        let tool_registry_factory: Arc<dyn ToolRegistryFactory + Send + Sync> = if effective_profile
+        let tool_registry_factory: Arc<SnapshotToolRegistryFactory> = if effective_profile
             .config
             .admin_mode
         {
@@ -1062,7 +1061,6 @@ impl ProfileActorFactoryBuilder {
             }),
             data_dir: profile_data_dir,
             usage_ledger: Some(usage_ledger),
-            session_mgr: self.session_mgr.clone(),
             out_tx: self.out_tx.clone(),
             spawn_inbound_tx: self.spawn_inbound_tx.clone(),
             cron_service: Some(self.cron_service.clone()),

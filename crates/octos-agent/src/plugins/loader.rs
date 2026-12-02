@@ -192,7 +192,7 @@ impl PluginLoader {
     }
 
     /// Like `load_into`, but sets a working directory for plugin processes.
-    pub fn load_into_with_work_dir(
+    pub(crate) fn load_into_with_work_dir(
         registry: &mut ToolRegistry,
         dirs: &[PathBuf],
         extra_env: &[(String, String)],
@@ -490,7 +490,7 @@ impl PluginLoader {
     }
 
     /// Load a single plugin directory and return its tools and extras.
-    pub fn load_plugin(
+    pub(crate) fn load_plugin(
         plugin_dir: &Path,
         extra_env: &[(String, String)],
     ) -> Result<(Vec<PluginTool>, SkillExtras)> {
@@ -502,7 +502,7 @@ impl PluginLoader {
     /// Returns `(tools, extras)`. If the manifest declares no tools but has
     /// extras (MCP servers, hooks, prompts), the executable search is skipped
     /// and an empty tool vec is returned alongside the resolved extras.
-    pub fn load_plugin_with_work_dir(
+    pub(crate) fn load_plugin_with_work_dir(
         plugin_dir: &Path,
         extra_env: &[(String, String)],
         work_dir: Option<&Path>,
@@ -521,7 +521,7 @@ impl PluginLoader {
 
     /// Full-featured single-plugin loader that accepts arbitrary
     /// [`PluginLoadOptions`].
-    pub fn load_plugin_with_options(
+    pub(crate) fn load_plugin_with_options(
         plugin_dir: &Path,
         extra_env: &[(String, String)],
         options: PluginLoadOptions<'_>,
