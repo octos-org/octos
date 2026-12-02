@@ -14,7 +14,7 @@
 //! hand-rolled client's spec gaps (missing `initialized`, hardcoded version,
 //! one-line-per-request desync).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -464,27 +464,11 @@ struct McpServerRuntimeStatus {
 /// A discovered MCP tool bound to its live session.
 #[derive(Clone)]
 struct McpToolSpec {
-    connector_id: Option<String>,
     name: String,
     description: String,
     input_schema: serde_json::Value,
     service: McpService,
     concurrency_class: crate::tools::ConcurrencyClass,
-}
-
-/// A Chat grant must identify exactly one management row, including offline and legacy rows.
-fn unique_chat_connector_ids(configs: &[McpServerConfig]) -> HashSet<String> {
-    let mut eligible = HashMap::new();
-    for config in configs {
-        eligible
-            .entry(config.connector_id())
-            .and_modify(|unique| *unique = false)
-            .or_insert_with(|| config.id.as_ref().is_some_and(|id| !id.trim().is_empty()));
-    }
-    eligible
-        .into_iter()
-        .filter_map(|(id, unique)| unique.then_some(id))
-        .collect()
 }
 
 /// A running set of MCP server connections and the tools they expose.
@@ -559,7 +543,6 @@ impl McpClient {
         let mut tools = Vec::new();
         let mut statuses = Vec::new();
 
-        let chat_ids = unique_chat_connector_ids(configs);
         for config in configs {
             let server_name = config.display_name().to_string();
             if !config.enabled {
@@ -635,11 +618,6 @@ impl McpClient {
                             continue;
                         }
                         tools.push(McpToolSpec {
-                            connector_id: config
-                                .id
-                                .as_ref()
-                                .filter(|id| chat_ids.contains(*id))
-                                .cloned(),
                             name: tool.name.to_string(),
                             description: tool
                                 .description
@@ -845,36 +823,6 @@ impl McpClient {
                 continue;
             }
             spec.register(registry, None);
-        }
-    }
-
-    /// Add tools for a negotiated Chat turn. A grant selects a stable provider
-    /// ID captured during discovery; name-only legacy connectors stay closed.
-    pub fn register_chat_tools(
-        &self,
-        registry: &mut ToolRegistry,
-        grants: &std::collections::HashMap<String, Arc<dyn McpChatApproval>>,
-    ) {
-        let mut candidates = std::collections::BTreeMap::new();
-        for spec in &self.tools {
-            let Some(grant) = spec.connector_id.as_ref().and_then(|id| grants.get(id)) else {
-                continue;
-            };
-            if Self::PROTECTED_NAMES.contains(&spec.name.as_str())
-                || registry.is_builtin_name(&spec.name)
-                || registry.get_tool(&spec.name).is_some()
-            {
-                continue;
-            }
-            // The model calls by name. Two eligible services declaring the
-            // same name cannot safely share that slot.
-            candidates
-                .entry(&spec.name)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some((spec, grant)));
-        }
-        for (spec, grant) in candidates.into_values().flatten() {
-            spec.clone().register(registry, Some(Arc::clone(grant)));
         }
     }
 }

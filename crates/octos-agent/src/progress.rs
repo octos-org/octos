@@ -14,7 +14,7 @@ use crate::abi_schema::PROGRESS_EVENT_SCHEMA_VERSION;
 /// Producers that emit progress envelopes into the structured event transport
 /// MUST use this string; consumers can branch on it to identify supported
 /// payload shapes. See `docs/OCTOS_HARNESS_ABI_VERSIONING.md`.
-pub const HARNESS_PROGRESS_EVENT_SCHEMA: &str = "octos.agent.progress.event.v1";
+pub(crate) const HARNESS_PROGRESS_EVENT_SCHEMA: &str = "octos.agent.progress.event.v1";
 
 /// Versioned wrapper for a [`ProgressEvent`] when it is serialized onto the
 /// transport. This is the durable ABI consumers should branch on — the raw
@@ -265,18 +265,6 @@ impl ConsoleReporter {
             verbose: false,
             stdout: std::sync::Mutex::new(std::io::BufWriter::new(std::io::stdout())),
         }
-    }
-
-    /// Enable or disable colors.
-    pub fn with_colors(mut self, use_colors: bool) -> Self {
-        self.use_colors = use_colors;
-        self
-    }
-
-    /// Enable or disable verbose output.
-    pub fn with_verbose(mut self, verbose: bool) -> Self {
-        self.verbose = verbose;
-        self
     }
 
     fn cyan(&self, s: &str) -> String {

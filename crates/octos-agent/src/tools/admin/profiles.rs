@@ -10,7 +10,7 @@ use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, format_duration};
 
 // ── admin_list_profiles ────────────────────────────────────────────────
 
-pub struct ListProfilesTool {
+pub(crate) struct ListProfilesTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -129,7 +129,7 @@ impl Tool for ListProfilesTool {
 
 // ── admin_profile_status ───────────────────────────────────────────────
 
-pub struct ProfileStatusTool {
+pub(crate) struct ProfileStatusTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -181,7 +181,7 @@ impl Tool for ProfileStatusTool {
 
 // ── admin_start_profile ────────────────────────────────────────────────
 
-pub struct StartProfileTool {
+pub(crate) struct StartProfileTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -242,7 +242,7 @@ impl Tool for StartProfileTool {
 
 // ── admin_stop_profile ─────────────────────────────────────────────────
 
-pub struct StopProfileTool {
+pub(crate) struct StopProfileTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -303,7 +303,7 @@ impl Tool for StopProfileTool {
 
 // ── admin_restart_profile ──────────────────────────────────────────────
 
-pub struct RestartProfileTool {
+pub(crate) struct RestartProfileTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -364,7 +364,7 @@ impl Tool for RestartProfileTool {
 
 // ── admin_enable_profile ───────────────────────────────────────────────
 
-pub struct EnableProfileTool {
+pub(crate) struct EnableProfileTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -427,7 +427,7 @@ impl Tool for EnableProfileTool {
 
 // ── admin_update_profile ──────────────────────────────────────────────
 
-pub struct UpdateProfileTool {
+pub(crate) struct UpdateProfileTool {
     ctx: Arc<AdminApiContext>,
 }
 

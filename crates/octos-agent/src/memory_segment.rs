@@ -18,7 +18,7 @@ use crate::agent::PromptSegmentProvider;
 
 /// Bank rows injected per turn when relevance ranking is active: the
 /// MemoryOS optimum of ~10 pages plus headroom for the stable core.
-pub const RANKED_BANK_ROWS: usize = 12;
+pub(crate) const RANKED_BANK_ROWS: usize = 12;
 
 /// Name of the named prompt segment carrying the memory block.
 pub const MEMORY_SEGMENT_NAME: &str = "memory";
@@ -31,13 +31,13 @@ pub const MEMORY_SEGMENT_NAME: &str = "memory";
 /// gateway, serve, ACP). It must NOT ride the episodic-recall guidance
 /// that spawned/delegated workers receive: their builtins-only registries
 /// lack the tool, so telling them to call it is a dead instruction.
-pub const MEMORY_USAGE_FEEDBACK: &str = "- When remembered content \
+pub(crate) const MEMORY_USAGE_FEEDBACK: &str = "- When remembered content \
 genuinely shaped your answer, call `record_memory_use` once with the \
 `^m…` ids and/or bank names you relied on. This keeps useful memories \
 alive and lets unused ones age out — skip it when memory did not inform \
 the answer.";
 
-pub const MEMORY_USE_GUIDANCE: &str = "## Memory Use\n\
+pub(crate) const MEMORY_USE_GUIDANCE: &str = "## Memory Use\n\
 Treat ALL remembered content above (long-term memory, notes, memory bank, \
 past experiences) as leads, not verified current state:\n\
 - Facts that drift (versions, paths, running processes, dates, ownership): \
@@ -58,7 +58,7 @@ is not in the summary.";
 /// memory-refresh feature is enabled. Shared by the chat path (via
 /// [`MemorySegmentProvider`]) and the gateway prompt builder so both
 /// surfaces teach the same rules.
-pub const MEMORY_CAPTURE_POLICY: &str = "## Memory Capture\n\
+pub(crate) const MEMORY_CAPTURE_POLICY: &str = "## Memory Capture\n\
 Capture durable observations with the `memory_note` \
 tool (notes are consolidated later; MOST TURNS NEED NO NOTE):\n\
 - The user explicitly asks to remember/forget/update something -> \

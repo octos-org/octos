@@ -41,7 +41,7 @@ use serde_json::json;
 use super::{Tool, ToolResult};
 
 /// Hard cap on the message payload (bytes).
-pub const PEER_SEND_INPUT_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const PEER_SEND_INPUT_MAX_BYTES: usize = 64 * 1024;
 
 /// Facts the host callback needs to locate the peer session.
 #[derive(Debug, Clone)]
