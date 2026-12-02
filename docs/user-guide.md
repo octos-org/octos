@@ -18,7 +18,6 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
 10. [In-Chat Provider Management](#10-in-chat-provider-management)
 11. [In-Chat Features & Commands](#11-in-chat-features--commands)
 12. [Bundled App Skills](#12-bundled-app-skills)
-    - [News Fetch](#121-news-fetch)
     - [Deep Search](#122-deep-search)
     - [Deep Crawl](#123-deep-crawl)
     - [Send Email](#124-send-email)
@@ -671,12 +670,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 
 | Tool | Setting | Type | Default | Description |
 |------|---------|------|---------|-------------|
-| `news_digest` | `language` | `"zh"` / `"en"` | `"zh"` | Output language for news digests |
-| `news_digest` | `hn_top_stories` | 5-100 | 30 | Hacker News stories to fetch |
-| `news_digest` | `max_rss_items` | 5-100 | 30 | Items per RSS feed |
-| `news_digest` | `max_deep_fetch_total` | 1-50 | 20 | Total articles to deep-fetch |
-| `news_digest` | `max_source_chars` | 1000-50000 | 12000 | Per-source HTML char limit |
-| `news_digest` | `max_article_chars` | 1000-50000 | 8000 | Per-article content limit |
 | `deep_crawl` | `page_settle_ms` | 500-10000 | 3000 | JS render wait time (ms) |
 | `deep_crawl` | `max_output_chars` | 10000-200000 | 50000 | Output truncation limit |
 | `web_search` | `count` | 1-10 | 5 | Default number of search results |
@@ -691,7 +684,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 /config                              # Show all tool settings
 /config web_search                   # Show web_search settings
 /config set web_search.count 10      # Set default result count to 10
-/config set news_digest.language en  # Switch news digests to English
 /config reset web_search.count       # Reset to default (5)
 ```
 
@@ -1241,72 +1233,9 @@ Check for new issues in the GitHub repo and summarize any urgent ones.
 
 Bundled app skills ship as compiled binaries alongside the `octos` binary. On gateway startup they are written into `<octos_home>/bundled-app-skills/<name>/`, while operator or user customizations are installed into the active profile's `~/.octos/profiles/<profile>/data/skills/` directory so a re-deploy never overwrites them. The full list lives in `BUNDLED_APP_SKILLS` (`crates/octos-agent/src/bundled_app_skills.rs`):
 
-> **Bundled (auto-installed):** news, deep-search, deep-crawl, send-email, weather, smart-home. Plus the platform-skill `voice`.
+> **Bundled (auto-installed):** deep-search, deep-crawl, send-email, weather, smart-home. Plus the platform-skill `voice`.
 
 Section 12.11 (Harness Starters) below describes **workspace example crates** under `crates/app-skills/` that are *not* in `BUNDLED_APP_SKILLS` — they ship in the source tree as templates, not as auto-installed runtime skills.
-
-### 12.1 News Fetch
-
-**Tool name:** `news_fetch`
-**Always active:** Yes (automatically included in every conversation)
-
-Fetches raw news headlines and full article content from Google News RSS, Hacker News API, Yahoo News, Substack, and Medium. The tool returns raw data — the agent synthesizes it into a formatted digest.
-
-#### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `categories` | array of strings | all | News categories to fetch |
-| `language` | `"zh"` / `"en"` | `"zh"` | Language for the output digest |
-
-**Available categories:** `politics`, `world` / `international`, `business` / `commerce`, `technology` / `tech`, `science`, `entertainment` / `social`, `health`, `sports`
-
-#### Sample Chat Usage
-
-```
-User: Give me today's tech and world news in English
-
-Bot: [uses news_fetch with categories=["tech", "world"], language="en"]
-     📰 Tech News:
-     1. AI startup raises $500M in Series C funding...
-     2. New quantum computing breakthrough at MIT...
-
-     🌍 World News:
-     1. EU passes new digital regulations...
-     ...
-```
-
-```
-User: 请生成今日新闻速递
-
-Bot: [uses news_fetch with language="zh"]
-     📰 今日新闻速递
-
-     🔬 科技:
-     1. OpenAI发布新模型...
-
-     💼 商业:
-     ...
-```
-
-#### Cron Scheduling
-
-```
-User: Schedule a daily news digest at 8am Shanghai time
-
-Bot: [creates cron job]
-     Done! I'll send a news digest every morning at 8:00 AM (Asia/Shanghai).
-```
-
-#### Configuration
-
-```
-/config set news_digest.language en          # English output
-/config set news_digest.hn_top_stories 50    # Fetch 50 HN stories
-/config set news_digest.max_deep_fetch_total 30  # Deep-fetch 30 articles
-```
-
----
 
 ### 12.2 Deep Search
 
@@ -1932,7 +1861,7 @@ The tool binary receives JSON input on stdin and outputs JSON on stdout:
 Profile gateways load skills from these directories, in priority order:
 
 1. `~/.octos/profiles/<profile>/data/skills/` (profile-scoped custom skills)
-2. `<octos_home>/bundled-app-skills/` (bundled: news, deep-search, etc.)
+2. `<octos_home>/bundled-app-skills/` (bundled: deep-search, etc.)
 3. `<octos_home>/platform-skills/` (admin-loaded platform skills, such as ASR/TTS)
 
 Standalone project runs can also load `<project>/.octos/plugins/` and
@@ -2284,7 +2213,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 │   │                           #  crates/octos-agent/src/bundled_app_skills.rs).
 │   │                           # Re-deploy refreshes this; user edits here are
 │   │                           # overwritten — put customizations under skills/.
-│   ├── news/                   # news_fetch
 │   ├── deep-search/            # multi-step research (plugin protocol v2)
 │   ├── deep-crawl/             # site crawl + synthesis (plugin protocol v2)
 │   ├── send-email/             # SMTP send

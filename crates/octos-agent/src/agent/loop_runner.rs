@@ -2271,7 +2271,7 @@ impl Agent {
                                     //    iteration to synthesise an answer
                                     //    from prior context or switch
                                     //    tools/arguments. This rescues the
-                                    //    kimi-k2.5 news_fetch retry spiral
+                                    //    kimi-k2.5 tool retry spiral
                                     //    documented in PR
                                     //    `fix/news-fetch-loop-and-detect-recovery`
                                     //    (session `web-1779494658716-mxrxe8`,

@@ -30,7 +30,7 @@ pub struct PluginManifest {
     /// Manifests without this field behave exactly as they did before
     /// RFC-1: every tool surfaces by its own name. Skills outside the
     /// mofa-* content-generator family (e.g. mofa-fm voice management,
-    /// weather, news) never set this field and remain top-level tools.
+    /// weather) never set this field and remain top-level tools.
     #[serde(default)]
     pub make_type: Option<String>,
     /// RFC-1: human-readable blurb describing what this `content_type`
