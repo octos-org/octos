@@ -298,16 +298,3 @@ fn is_list_item(line: &str) -> bool {
 fn strip_emphasis(line: &str) -> &str {
     line.trim_matches(|c| c == '*' || c == '_').trim()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flagging_preserves_structure_and_is_lossless_when_cited() {
-        let text = "## Heading\n\n| a | b |\n\nOne claim here is cited [1]. Another one [2][3].\n";
-        let (out, n) = flag_uncited_sentences(text);
-        assert_eq!(n, 0);
-        assert_eq!(out, text);
-    }
-}

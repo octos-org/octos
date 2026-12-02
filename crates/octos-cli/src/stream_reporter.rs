@@ -682,7 +682,9 @@ fn strip_think_from_buffer(buf: &str) -> String {
     result
 }
 
-fn strip_invoke_from_buffer(buf: &str) -> String {
+/// Strip inline `<invoke …>…</invoke>` and self-closing `<invoke … />` markup;
+/// an unclosed tag drops the rest so tool markup never leaks.
+pub(crate) fn strip_invoke_from_buffer(buf: &str) -> String {
     let mut out = String::new();
     let mut rest = buf;
 

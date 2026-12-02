@@ -80,7 +80,7 @@ impl Tool for ChatOffice {
             "Choose a plain filename in this chat"
         );
         let name = output.clone();
-        let path = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let path = octos_agent::tools::spawn_file_write(move || -> Result<PathBuf> {
             let root = scope.workspace();
             let target =
                 resolve_path_for_session_scope_write(&scope, &name).map_err(|s| eyre!(s))?;

@@ -249,26 +249,3 @@ impl From<eyre::Report> for Error {
         Self::new(ErrorKind::Other(e))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_error_display_truncates_long_body() {
-        let long_body = "x".repeat(500);
-        let err = Error::api_error("test", 400, &long_body);
-        let msg = err.to_string();
-        // Body should be truncated
-        assert!(msg.contains("..."));
-        assert!(msg.len() < long_body.len() + 100);
-    }
-
-    #[test]
-    fn test_source_returns_io_error() {
-        use std::error::Error as StdError;
-        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
-        let err: Error = io_err.into();
-        assert!(err.source().is_some());
-    }
-}

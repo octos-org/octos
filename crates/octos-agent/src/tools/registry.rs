@@ -190,6 +190,8 @@ pub const RESERVED_BUILTIN_TOOL_NAMES: &[&str] = &[
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
     workspace_root: Option<PathBuf>,
+    #[cfg(unix)]
+    private_chat_writers: bool,
     /// Shared by per-turn snapshots. Rebinding the tools or sandbox creates a
     /// new grant so retained native workers cannot replay under stale authority.
     pub(crate) effective_permissions: Option<Arc<EffectivePermissions>>,
@@ -331,6 +333,8 @@ impl ToolRegistry {
         Self {
             tools: HashMap::new(),
             workspace_root: None,
+            #[cfg(unix)]
+            private_chat_writers: false,
             provider_policy: None,
             context_filter: None,
             active_context: None,
@@ -540,6 +544,12 @@ impl ToolRegistry {
     /// Get a shared handle to the task supervisor.
     pub fn supervisor(&self) -> Arc<TaskSupervisor> {
         self.supervisor.clone()
+    }
+
+    /// Coordinate mutating Chat tools with delivered-file edits in this workspace.
+    #[cfg(unix)]
+    pub fn coordinate_chat_writes(&mut self) {
+        self.private_chat_writers = true;
     }
 
     /// Root workspace path associated with this registry, if any.
@@ -1342,6 +1352,8 @@ impl ToolRegistry {
             // the original registry drops. Cheap — one Arc per server.
             mcp_services: self.mcp_services.clone(),
             workspace_root: self.workspace_root.clone(),
+            #[cfg(unix)]
+            private_chat_writers: self.private_chat_writers,
             effective_permissions: self.effective_permissions.clone(),
             provider_policy: self.provider_policy.clone(),
             context_filter: self.context_filter.clone(),
@@ -1576,6 +1588,28 @@ impl ToolRegistry {
             _ => eyre::bail!("tool context belongs to a different permission binding"),
         };
         let invocation = tool.execute_with_context(ctx, args);
+        #[cfg(unix)]
+        let invocation = async {
+            if self.private_chat_writers
+                && matches!(
+                    name,
+                    "write_file" | "edit_file" | "diff_edit" | "apply_patch" | "create_office_file"
+                )
+            {
+                let root = self
+                    .workspace_root()
+                    .ok_or_else(|| eyre::eyre!("missing Chat folder"))?;
+                use std::os::unix::fs::OpenOptionsExt;
+                let work = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(root)?;
+                fs2::FileExt::try_lock_shared(&work)?;
+                super::CHAT_WRITER.scope(Arc::new(work), invocation).await
+            } else {
+                invocation.await
+            }
+        };
         let guarded = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(invocation));
 
         // #1 — human-wait exemption. A tool that blocks on human input (e.g.

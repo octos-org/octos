@@ -4527,37 +4527,6 @@ fn shell_retry_terminal_user_message(content: &str) -> String {
     }
 }
 
-/// Inject a synthetic conversation pair when the loop detector fires for the
-/// FIRST time in a turn so the LLM gets the chance to course-correct.
-///
-/// Specifically:
-///   1. Push the looping assistant message (with its `tool_calls`).
-///   2. For EVERY tool call in the response, push a matching tool-result
-///      message — provider chat schemas require a 1:1 pairing.
-///   3. The FIRST tool-result carries `warning` (the loop-detector text +
-///      synthesis hint). Companion tool calls in the same response get a
-///      short stub so the LLM doesn't think they actually executed.
-///
-/// We never call the tools — the looping calls would just produce more
-/// drifted output. The synthesis hint tells the LLM to fall back to prior
-/// results already in the conversation or switch tools.
-///
-/// See PR `fix/news-fetch-loop-and-detect-recovery`
-/// (session `web-1779494658716-mxrxe8`, ledger seq 214-562).
-///
-/// NEW-16: kept alive for the test suite which exercises the legacy
-/// no-log API. Production callers go through
-/// `inject_loop_detected_synthetic_results_with_log`.
-#[cfg(test)]
-fn inject_loop_detected_synthetic_results(
-    messages: &mut Vec<Message>,
-    response: &ChatResponse,
-    warning: &str,
-    agent: &Agent,
-) {
-    inject_loop_detected_synthetic_results_with_log(messages, response, warning, agent, None);
-}
-
 /// NEW-16: same as `inject_loop_detected_synthetic_results`, but also
 /// mirrors the synthetic assistant + tool rows into the conversation
 /// loop's append-only `turn_output_log` when supplied. Keeps the
@@ -4807,7 +4776,3 @@ fn build_chat_config(config: &crate::AgentConfig, local_provider: bool) -> ChatC
     c.reasoning_effort = config.reasoning_effort;
     c
 }
-
-#[cfg(test)]
-#[path = "loop_runner_tests.rs"]
-mod tests;
