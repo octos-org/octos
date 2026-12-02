@@ -56,7 +56,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/title.set` | shipped REST-to-WS method |
 | `session/delete` | shipped REST-to-WS method |
 | `session/status/read` | shipped AppUI extra, UPCR-2026-017; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
-| `session/hydrate` | shipped, UPCR-2026-009; bounded message bodies and optional `message_cursor` reads, UPCR-2026-R69DCBC9B |
+| `session/hydrate` | shipped, UPCR-2026-009; bounded message bodies and optional `message_cursor` reads, UPCR-2026-R69DCBC9B; explicit full-history export selection UPCR-2026-R2B71E5ED |
 | `thread/graph/get` | shipped, UPCR-2026-010 |
 | `turn/state/get` | shipped, UPCR-2026-011; `running` field UPCR-2026-031 |
 | `turn/start` | shipped base method; optional `origin` on a host-owned app peer's session or sharing request context (UPCR-2026-034, shared peer conversation; parallel person context) |
@@ -120,7 +120,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `mcp/oauth/cancel` | idempotent OAuth flow cancellation, gate `mcp.oauth.v1`, UPCR-2026-062 |
 | `mcp/oauth/revoke` | profile-scoped token deletion and reconnect, gate `mcp.oauth.v1`, UPCR-2026-062 |
 | `tool/status/list` | shipped AppUI extra, UPCR-2026-017 / UPCR-2026-020 |
-| `profile/skills/list` | shipped AppUI extra when profile store is configured |
+| `profile/skills/list` | shipped AppUI extra when profile store is configured; optional package-local `skills[].description` (UPCR-2026-R54FDFF12) |
 | `profile/skills/registry/search` | shipped AppUI extra when profile store is configured; result adds `server_platform` (Core host platform, UPCR-2026-R79767D0C) |
 | `profile/skills/install` | shipped AppUI extra when profile store is configured |
 | `profile/skills/install_reviewed` | shipped AppUI extra when profile store is configured, gate `profile.skills.reviewed_install.v1`, UPCR-2026-R48CB467B |

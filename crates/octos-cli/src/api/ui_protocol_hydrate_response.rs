@@ -1,8 +1,14 @@
 use octos_core::ui_protocol::{HydrateMessageChunk, HydrateMessageCursor};
 
-async fn send_hydrate_result(ws: &WsConnection, id: String, result: SessionHydrateResult) {
+async fn send_hydrate_result(
+    ws: &WsConnection,
+    id: String,
+    result: SessionHydrateResult,
+    complete_messages: bool,
+) {
     let request_id = id.clone();
-    let frame = tokio::task::spawn_blocking(move || hydrate_frame(&request_id, result))
+    let frame =
+        tokio::task::spawn_blocking(move || hydrate_frame(&request_id, result, complete_messages))
         .await
         .unwrap_or_else(|error| {
             Err(RpcError::internal_error(format!(
@@ -110,9 +116,17 @@ fn message_range(rows: &[HydratedMessage], snapshot: &UiCursor) -> Option<Hydrat
     })
 }
 
-fn hydrate_frame(id: &str, mut result: SessionHydrateResult) -> Result<String, RpcError> {
+fn hydrate_frame(
+    id: &str,
+    mut result: SessionHydrateResult,
+    complete_messages: bool,
+) -> Result<String, RpcError> {
     if let Some(text) = bounded_hydrate_json(&RpcResponse::success(id, &result))? {
         return Ok(text);
+    }
+    // A complete export returns the whole history or FRAME_TOO_LARGE, never a preview.
+    if complete_messages {
+        return Err(app_ui_codec::frame_too_large_error());
     }
     #[derive(Serialize)]
     struct Preview<'a> {
@@ -318,7 +332,7 @@ mod hydrate_response_security_tests {
             "messages": messages, "file_mutations": [],
         }))
         .unwrap();
-        let text = hydrate_frame("read", result).unwrap();
+        let text = hydrate_frame("read", result, false).unwrap();
         assert!(text.len() <= MAX_TEXT_FRAME_BYTES);
         let frame: Value = serde_json::from_str(&text).unwrap();
         let rows = frame["result"]["messages"].as_array().unwrap();
@@ -348,7 +362,7 @@ mod hydrate_response_security_tests {
             "modify",
         )]);
 
-        let error = hydrate_frame("same-request-id", result)
+        let error = hydrate_frame("same-request-id", result, false)
             .expect_err("an unshrinkable frame must fail instead of dropping data");
         let data = error.data.as_ref().unwrap();
         assert_eq!(data["kind"], "hydrate_references_unavailable");
