@@ -2537,12 +2537,10 @@ impl Config {
                 "cli",
                 "telegram",
                 "discord",
-                "whatsapp",
                 "email",
                 "feishu",
                 "wecom",
                 "wecom-bot",
-                "wechat",
             ];
             for ch in &gw.channels {
                 if !VALID_CHANNELS.contains(&ch.channel_type.as_str()) {

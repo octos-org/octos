@@ -24,12 +24,6 @@ pub struct ChannelsCommand {
 pub enum ChannelsSubcommand {
     /// Show configured channels and their status.
     Status,
-    /// Link WhatsApp device via QR code (requires Node.js bridge).
-    Login {
-        /// Path to the bridge directory (default: ./bridge).
-        #[arg(long)]
-        bridge_dir: Option<PathBuf>,
-    },
 }
 
 impl Executable for ChannelsCommand {
@@ -41,7 +35,6 @@ impl Executable for ChannelsCommand {
 
         match self.subcommand {
             ChannelsSubcommand::Status => cmd_status(&cwd),
-            ChannelsSubcommand::Login { bridge_dir } => cmd_login(bridge_dir),
         }
     }
 }
@@ -115,8 +108,6 @@ fn is_channel_compiled(channel_type: &str) -> bool {
         "telegram" => true,
         #[cfg(feature = "discord")]
         "discord" => true,
-        #[cfg(feature = "whatsapp")]
-        "whatsapp" => true,
         #[cfg(feature = "feishu")]
         "feishu" | "lark" => true,
         #[cfg(feature = "wecom-bot")]
@@ -125,51 +116,6 @@ fn is_channel_compiled(channel_type: &str) -> bool {
         "matrix" => true,
         _ => false,
     }
-}
-
-fn cmd_login(bridge_dir: Option<PathBuf>) -> Result<()> {
-    let dir = bridge_dir.unwrap_or_else(|| PathBuf::from("bridge"));
-    if !dir.exists() {
-        eyre::bail!(
-            "Bridge directory not found: {}\nClone or create a WhatsApp bridge (Baileys) at that path.",
-            dir.display()
-        );
-    }
-
-    println!("{}", "octos WhatsApp Login".cyan().bold());
-    println!("Scan the QR code with your phone to connect.");
-    println!();
-
-    // Install npm deps if node_modules missing
-    let node_modules = dir.join("node_modules");
-    if !node_modules.exists() {
-        println!("{}", "Installing bridge dependencies...".dimmed());
-        let status = std::process::Command::new("npm")
-            .arg("install")
-            .current_dir(&dir)
-            .status()
-            .map_err(|_| eyre::eyre!("npm not found. Please install Node.js (20+)."))?;
-        if !status.success() {
-            eyre::bail!(
-                "npm install failed in {}. If node_modules looks broken, remove it and \
-                 re-run. Requires Node.js 20+.",
-                dir.display()
-            );
-        }
-    }
-
-    // Launch bridge
-    let status = std::process::Command::new("npm")
-        .arg("start")
-        .current_dir(&dir)
-        .status()
-        .map_err(|_| eyre::eyre!("npm not found. Please install Node.js (20+)."))?;
-
-    if !status.success() {
-        eyre::bail!("WhatsApp bridge process exited with error (see its output above)");
-    }
-
-    Ok(())
 }
 
 fn channel_config_summary(channel_type: &str, settings: &serde_json::Value) -> String {
@@ -198,13 +144,6 @@ fn channel_config_summary(channel_type: &str, settings: &serde_json::Value) -> S
             } else {
                 format!("{env}: not set")
             }
-        }
-        "whatsapp" => {
-            let url = settings
-                .get("bridge_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("ws://localhost:3001");
-            format!("bridge: {url}")
         }
         "feishu" | "lark" => {
             let id_env = settings

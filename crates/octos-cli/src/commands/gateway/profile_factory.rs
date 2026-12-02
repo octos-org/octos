@@ -712,8 +712,7 @@ impl ProfileActorFactoryBuilder {
         // layer, so a child bot silently missed operator-mandated hooks and
         // sandbox restrictions.
         let effective_profile = self.profile_store.resolve_runtime_profile(&profile);
-        let mut profile_config =
-            crate::profiles::config_from_profile(&effective_profile, None, None);
+        let mut profile_config = crate::profiles::config_from_profile(&effective_profile, None);
         // Section B (codex review round-4): OR-merge the host's
         // `plugins.require_signed` onto the profile-derived flag so a
         // child profile that omits the new `plugins` block still honours

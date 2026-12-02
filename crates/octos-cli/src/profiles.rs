@@ -1185,11 +1185,6 @@ pub enum ChannelCredentials {
         #[serde(default = "default_discord_env")]
         token_env: String,
     },
-    #[serde(rename = "whatsapp")]
-    WhatsApp {
-        #[serde(default = "default_whatsapp_url")]
-        bridge_url: String,
-    },
     Feishu {
         #[serde(default = "default_feishu_id_env")]
         app_id_env: String,
@@ -1289,13 +1284,6 @@ pub enum ChannelCredentials {
         #[serde(default = "crate::config::default_true")]
         require_mention: bool,
     },
-    #[serde(rename = "wechat")]
-    WeChat {
-        #[serde(default = "default_wechat_token_env")]
-        token_env: String,
-        #[serde(default = "default_wechat_base_url")]
-        base_url: String,
-    },
 }
 
 fn default_telegram_env() -> String {
@@ -1303,9 +1291,6 @@ fn default_telegram_env() -> String {
 }
 fn default_discord_env() -> String {
     "DISCORD_BOT_TOKEN".into()
-}
-fn default_whatsapp_url() -> String {
-    "ws://localhost:3001".into()
 }
 fn default_feishu_id_env() -> String {
     "FEISHU_APP_ID".into()
@@ -1345,12 +1330,6 @@ fn default_matrix_auto_join() -> String {
 }
 fn default_matrix_group_policy() -> String {
     "allowlist".into()
-}
-fn default_wechat_token_env() -> String {
-    "WECHAT_BOT_TOKEN".into()
-}
-fn default_wechat_base_url() -> String {
-    "https://ilinkai.weixin.qq.com".into()
 }
 
 /// Gateway-specific settings.
@@ -2678,7 +2657,6 @@ fn flatten_profile_credential_pool(
 /// from the profile JSON (the single source of truth).
 pub(crate) fn config_from_profile(
     profile: &UserProfile,
-    bridge_url_override: Option<&str>,
     feishu_port_override: Option<u16>,
 ) -> Config {
     let mut normalized = profile.clone();
@@ -2696,12 +2674,6 @@ pub(crate) fn config_from_profile(
         .iter()
         .map(|ch| {
             let mut entry = channel_to_entry(ch);
-            // Override WhatsApp bridge_url if managed
-            if let ChannelCredentials::WhatsApp { .. } = ch {
-                if let Some(url) = bridge_url_override {
-                    entry["settings"]["bridge_url"] = serde_json::json!(url);
-                }
-            }
             // Override webhook_port if auto-assigned (Feishu webhook)
             if matches!(ch, ChannelCredentials::Feishu { .. }) {
                 if let Some(port) = feishu_port_override {
@@ -2893,10 +2865,6 @@ fn channel_to_entry(cred: &ChannelCredentials) -> serde_json::Value {
             "type": "discord",
             "settings": { "token_env": token_env }
         }),
-        ChannelCredentials::WhatsApp { bridge_url } => serde_json::json!({
-            "type": "whatsapp",
-            "settings": { "bridge_url": bridge_url }
-        }),
         ChannelCredentials::Feishu {
             app_id_env,
             app_secret_env,
@@ -3028,16 +2996,6 @@ fn channel_to_entry(cred: &ChannelCredentials) -> serde_json::Value {
                 "settings": settings,
             })
         }
-        ChannelCredentials::WeChat {
-            token_env,
-            base_url,
-        } => serde_json::json!({
-            "type": "wechat",
-            "settings": {
-                "token_env": token_env,
-                "base_url": base_url,
-            }
-        }),
     }
 }
 

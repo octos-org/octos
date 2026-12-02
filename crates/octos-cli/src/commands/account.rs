@@ -40,9 +40,6 @@ pub enum AccountAction {
         /// Telegram bot token (creates a Telegram channel).
         #[arg(long)]
         telegram_token: Option<String>,
-        /// Enable WhatsApp channel (auto-managed bridge).
-        #[arg(long)]
-        whatsapp: bool,
         /// System prompt for this sub-account.
         #[arg(long)]
         system_prompt: Option<String>,
@@ -60,9 +57,6 @@ pub enum AccountAction {
         /// Set Telegram allowed sender IDs (comma-separated).
         #[arg(long)]
         telegram_senders: Option<String>,
-        /// Enable WhatsApp channel (auto-managed bridge).
-        #[arg(long)]
-        whatsapp: Option<bool>,
         /// Set Feishu/Lark app ID.
         #[arg(long)]
         feishu_app_id: Option<String>,
@@ -146,7 +140,6 @@ impl Executable for AccountCommand {
                 public_subdomain,
                 name,
                 telegram_token,
-                whatsapp,
                 system_prompt,
                 enable,
             } => {
@@ -163,12 +156,6 @@ impl Executable for AccountCommand {
                         allowed_senders: String::new(),
                     });
                     env_vars.insert(env_name, token.clone());
-                }
-
-                if whatsapp {
-                    channels.push(ChannelCredentials::WhatsApp {
-                        bridge_url: String::new(), // auto-managed
-                    });
                 }
 
                 let gateway = GatewaySettings {
@@ -216,7 +203,6 @@ impl Executable for AccountCommand {
                 id,
                 telegram_token,
                 telegram_senders,
-                whatsapp,
                 feishu_app_id,
                 feishu_app_secret,
                 system_prompt,
@@ -268,22 +254,6 @@ impl Executable for AccountCommand {
                         bail!(
                             "no Telegram channel to update senders on. Add --telegram-token first."
                         );
-                    }
-                }
-
-                // Update WhatsApp channel
-                if let Some(enable_wa) = whatsapp {
-                    profile
-                        .config
-                        .channels
-                        .retain(|ch| !matches!(ch, ChannelCredentials::WhatsApp { .. }));
-                    if enable_wa {
-                        profile.config.channels.push(ChannelCredentials::WhatsApp {
-                            bridge_url: String::new(),
-                        });
-                        changed.push("whatsapp enabled");
-                    } else {
-                        changed.push("whatsapp disabled");
                     }
                 }
 
@@ -491,12 +461,10 @@ fn channel_type(ch: &ChannelCredentials) -> &'static str {
     match ch {
         ChannelCredentials::Telegram { .. } => "telegram",
         ChannelCredentials::Discord { .. } => "discord",
-        ChannelCredentials::WhatsApp { .. } => "whatsapp",
         ChannelCredentials::Feishu { .. } => "feishu",
         ChannelCredentials::Email { .. } => "email",
         ChannelCredentials::Api { .. } => "api",
         ChannelCredentials::WeComBot { .. } => "wecom-bot",
         ChannelCredentials::Matrix { .. } => "matrix",
-        ChannelCredentials::WeChat { .. } => "wechat",
     }
 }

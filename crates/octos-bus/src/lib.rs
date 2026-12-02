@@ -36,16 +36,12 @@ pub mod matrix_channel;
 pub mod matrix_user_channel;
 #[cfg(feature = "telegram")]
 pub mod telegram_channel;
-#[cfg(feature = "wechat")]
-pub mod wechat_channel;
 #[cfg(feature = "wecom-bot")]
 pub mod wecom_bot_channel;
 #[cfg(feature = "wecom")]
 pub mod wecom_channel;
 #[cfg(feature = "wecom")]
 pub(crate) mod wecom_crypto;
-#[cfg(feature = "whatsapp")]
-pub mod whatsapp_channel;
 
 pub use bus::{AgentHandle, BusPublisher, create_bus};
 pub use channel::{Channel, ChannelHealth, ChannelManager};
@@ -87,11 +83,7 @@ pub use matrix_user_channel::{
 };
 #[cfg(feature = "telegram")]
 pub use telegram_channel::TelegramChannel;
-#[cfg(feature = "wechat")]
-pub use wechat_channel::WeChatChannel;
 #[cfg(feature = "wecom-bot")]
 pub use wecom_bot_channel::WeComBotChannel;
 #[cfg(feature = "wecom")]
 pub use wecom_channel::WeComChannel;
-#[cfg(feature = "whatsapp")]
-pub use whatsapp_channel::WhatsAppChannel;

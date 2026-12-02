@@ -15648,7 +15648,7 @@ fn llm_selection_activation_error(
         .route
         .as_ref()
         .and_then(|route| route.api_key_env.as_deref());
-    let config = crate::profiles::config_from_profile(profile, None, None);
+    let config = crate::profiles::config_from_profile(profile, None);
     if config.get_api_key_with_env(family, env_override).is_ok() {
         return Ok(());
     }

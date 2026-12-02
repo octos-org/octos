@@ -307,11 +307,7 @@ impl GatewayRuntime {
             profile.config.normalize_llm_contract();
             resolved_profile = Some(profile.clone());
 
-            crate::profiles::config_from_profile(
-                &profile,
-                cmd.bridge_url.as_deref(),
-                cmd.feishu_port,
-            )
+            crate::profiles::config_from_profile(&profile, cmd.feishu_port)
         } else if let Some(config_path) = &cmd.config {
             Config::from_file(config_path)?
         } else {
@@ -1568,7 +1564,6 @@ impl GatewayRuntime {
                 metrics_handle,
                 gateway_profile_id: profile_id.as_deref(),
                 api_port_override: cmd.api_port,
-                wechat_bridge_url: cmd.wechat_bridge_url.as_deref(),
                 shutdown_notify: &shutdown_notify,
                 on_session_deleted: Some(Arc::new(move |id: &str| {
                     let _ = delete_tx.send(id.to_string());

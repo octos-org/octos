@@ -74,7 +74,7 @@ in
           if overrideArgs == { } then cfg.package else cfg.package.override overrideArgs;
       };
 
-      enableAllChannels = mkEnableOption "all channels (telegram,discord,whatsapp,feishu,email,wecom)";
+      enableAllChannels = mkEnableOption "all channels (telegram,discord,feishu,email,wecom)";
 
       enableAppSkills = mkOption {
         type = nullOr bool;

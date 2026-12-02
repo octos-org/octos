@@ -1045,24 +1045,6 @@ fn redact_serve_log_line(line: &str) -> String {
         .into_owned()
 }
 
-/// GET /api/admin/profiles/:id/whatsapp/qr
-pub async fn whatsapp_qr(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<crate::process_manager::BridgeQrInfo>, (StatusCode, String)> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-
-    let info = pm.bridge_qr(&id).await.ok_or((
-        StatusCode::NOT_FOUND,
-        format!("no managed WhatsApp bridge for '{id}'"),
-    ))?;
-
-    Ok(Json(info))
-}
-
 /// POST /api/admin/test-provider or /api/my/test-provider
 ///
 /// Verify an LLM provider/model/key combo works. Accepts either:
@@ -1882,11 +1864,6 @@ pub(crate) fn validate_channel_credentials(
             ChannelCredentials::Telegram { token_env, .. } => {
                 if token_env.is_empty() {
                     return Err("Telegram channel: token_env must be non-empty".into());
-                }
-            }
-            ChannelCredentials::WeChat { token_env, .. } => {
-                if token_env.is_empty() {
-                    return Err("WeChat channel: token_env must be non-empty".into());
                 }
             }
             ChannelCredentials::Feishu { app_id_env, .. } => {
@@ -4105,13 +4082,11 @@ pub async fn config_check(
         .map(|c| match c {
             crate::profiles::ChannelCredentials::Telegram { .. } => "telegram",
             crate::profiles::ChannelCredentials::Discord { .. } => "discord",
-            crate::profiles::ChannelCredentials::WhatsApp { .. } => "whatsapp",
             crate::profiles::ChannelCredentials::Feishu { .. } => "feishu",
             crate::profiles::ChannelCredentials::Email { .. } => "email",
             crate::profiles::ChannelCredentials::Api { .. } => "api",
             crate::profiles::ChannelCredentials::WeComBot { .. } => "wecom-bot",
             crate::profiles::ChannelCredentials::Matrix { .. } => "matrix",
-            crate::profiles::ChannelCredentials::WeChat { .. } => "wechat",
         })
         .collect();
 
@@ -4265,11 +4240,7 @@ fn collect_env_var_refs(config: &ProfileConfig) -> Vec<EnvVarReferenceStatus> {
             crate::profiles::ChannelCredentials::WeComBot { secret_env, .. } => {
                 insert_ref(secret_env, "channels");
             }
-            crate::profiles::ChannelCredentials::WeChat { token_env, .. } => {
-                insert_ref(token_env, "channels");
-            }
-            crate::profiles::ChannelCredentials::WhatsApp { .. }
-            | crate::profiles::ChannelCredentials::Api { .. }
+            crate::profiles::ChannelCredentials::Api { .. }
             | crate::profiles::ChannelCredentials::Matrix { .. } => {}
         }
     }
@@ -4976,152 +4947,4 @@ fn build_register_setup_email(
         ssh_port = tenant.ssh_port,
     );
     (subject, html)
-}
-
-// ---------------------------------------------------------------------------
-// WeChat QR Login
-// ---------------------------------------------------------------------------
-
-#[derive(serde::Serialize)]
-pub struct WeChatQrStartResponse {
-    pub qrcode_url: String,
-    pub session_key: String,
-}
-
-/// GET /api/admin/profiles/{id}/wechat/qr-start
-pub async fn wechat_qr_start(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<WeChatQrStartResponse>, (StatusCode, String)> {
-    // Fail fast before the user scans a QR bound for a profile that does not
-    // exist — the poll below would have nowhere to land the token.
-    require_admin_profile(&state, &id)?;
-
-    let client = reqwest::Client::new();
-    let url = "https://ilinkai.weixin.qq.com/ilink/bot/get_bot_qrcode?bot_type=3";
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("failed to fetch QR: {e}")))?;
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("invalid QR response: {e}")))?;
-    let qrcode = body["qrcode"]
-        .as_str()
-        .ok_or((StatusCode::BAD_GATEWAY, "missing qrcode field".into()))?
-        .to_string();
-    let qrcode_url = body["qrcode_img_content"]
-        .as_str()
-        .ok_or((StatusCode::BAD_GATEWAY, "missing qrcode_img_content".into()))?
-        .to_string();
-
-    Ok(Json(WeChatQrStartResponse {
-        qrcode_url,
-        session_key: qrcode,
-    }))
-}
-
-#[derive(serde::Deserialize)]
-pub struct WeChatQrPollRequest {
-    pub session_key: String,
-}
-
-#[derive(serde::Serialize)]
-pub struct WeChatQrPollResponse {
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bot_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bot_id: Option<String>,
-}
-
-/// Load the named profile or fail the request: a QR flow for a profile that
-/// does not exist would report "confirmed" while the token lands nowhere.
-fn require_admin_profile(
-    state: &Arc<AppState>,
-    id: &str,
-) -> Result<Arc<crate::profiles::ProfileStore>, (StatusCode, String)> {
-    let store = state.profile_store.clone().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    store
-        .get(id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
-    Ok(store)
-}
-
-/// POST /api/admin/profiles/{id}/wechat/qr-poll
-pub async fn wechat_qr_poll(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Json(req): Json<WeChatQrPollRequest>,
-) -> Result<Json<WeChatQrPollResponse>, (StatusCode, String)> {
-    let store = require_admin_profile(&state, &id)?;
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(40))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let encoded_key: String = req
-        .session_key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '~' {
-                c.to_string()
-            } else {
-                format!("%{:02X}", c as u32)
-            }
-        })
-        .collect();
-    let url = format!(
-        "https://ilinkai.weixin.qq.com/ilink/bot/get_qrcode_status?qrcode={}",
-        encoded_key
-    );
-    let resp = client
-        .get(&url)
-        .header("iLink-App-ClientVersion", "1")
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                return (StatusCode::OK, "".into());
-            }
-            (StatusCode::BAD_GATEWAY, format!("poll failed: {e}"))
-        })?;
-    let body: serde_json::Value = resp.json().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("invalid poll response: {e}"),
-        )
-    })?;
-
-    let status = body["status"].as_str().unwrap_or("wait").to_string();
-
-    if status == "confirmed" {
-        let bot_token = body["bot_token"].as_str().unwrap_or_default().to_string();
-        let bot_id = body["ilink_bot_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-
-        // Save token to the profile being edited
-        super::auth_handlers::persist_wechat_bot_token(&store, &id, &bot_token);
-
-        // Don't expose bot_token to the client — it's already saved server-side
-        return Ok(Json(WeChatQrPollResponse {
-            status,
-            bot_token: None,
-            bot_id: Some(bot_id),
-        }));
-    }
-
-    Ok(Json(WeChatQrPollResponse {
-        status,
-        bot_token: None,
-        bot_id: None,
-    }))
 }
