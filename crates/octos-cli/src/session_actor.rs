@@ -4170,31 +4170,18 @@ async fn outbound_forwarder(params: ForwarderParams) {
     }
 }
 
-/// Wave-4 B3.4 — params for the per-actor failover forwarder task.
-pub(crate) struct FailoverForwarderParams {
-    rx: tokio::sync::broadcast::Receiver<FailoverEvent>,
+/// Push this session's adaptive-router failovers to its chat (debounced) while turns run.
+async fn forward_router_failovers(
+    mut rx: tokio::sync::broadcast::Receiver<FailoverEvent>,
     out_tx: mpsc::Sender<OutboundMessage>,
-    /// Filters broadcast events by `originating_session_id`.
-    session_id: String,
-    /// The actor's full session key — passed for log spans only.
     session_key: SessionKey,
     channel: String,
     chat_id: String,
-    /// Profile data dir for the `events.jsonl` observability sink.
     profile_data_dir: std::path::PathBuf,
-}
-
-async fn forward_router_failovers(params: FailoverForwarderParams) {
+) {
     use tokio::sync::broadcast::error::RecvError;
-    let FailoverForwarderParams {
-        mut rx,
-        out_tx,
-        session_id,
-        session_key,
-        channel,
-        chat_id,
-        profile_data_dir,
-    } = params;
+    // Broadcast events are filtered by `originating_session_id`.
+    let session_id = session_key.to_string();
     let mut last_push: Option<std::time::Instant> = None;
     loop {
         let event = match rx.recv().await {
@@ -5511,23 +5498,14 @@ impl SessionActor {
         self.emit_resume_hook().await;
         // Dedicated task so failovers appear mid-turn; exits when its receiver closes.
         let failover_forwarder = self.adaptive_router.as_ref().map(|router| {
-            let rx = router.subscribe_failover();
-            let out_tx = self.out_tx.clone();
-            let session_id = self.session_key.to_string();
-            let channel = self.channel.clone();
-            let chat_id = self.chat_id.clone();
-            let session_key = self.session_key.clone();
-            // #48a — the actor's data_dir rides along for the obs sink.
-            let profile_data_dir = self.data_dir.clone();
-            tokio::spawn(forward_router_failovers(FailoverForwarderParams {
-                rx,
-                out_tx,
-                session_id,
-                session_key,
-                channel,
-                chat_id,
-                profile_data_dir,
-            }))
+            tokio::spawn(forward_router_failovers(
+                router.subscribe_failover(),
+                self.out_tx.clone(),
+                self.session_key.clone(),
+                self.channel.clone(),
+                self.chat_id.clone(),
+                self.data_dir.clone(),
+            ))
         });
         self.startup_complete.store(true, Ordering::Release);
         let idle_sleep = tokio::time::sleep(self.idle_timeout);
