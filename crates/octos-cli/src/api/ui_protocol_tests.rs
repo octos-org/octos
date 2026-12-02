@@ -6,7 +6,8 @@ use super::*;
 // `crate::approvals_audit`; the parent module no longer imports these two names
 // directly, so name them here.
 use octos_core::ui_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRespondParams, PreviewId, QuestionId, UserQuestionAnswer,
+    ApprovalDecision, ApprovalId, ApprovalRespondParams, PermissionProfileMode, PreviewId,
+    QuestionId, UserQuestionAnswer,
 };
 
 struct GenericInterruptFixture {
@@ -3124,6 +3125,46 @@ async fn registry_search_reports_the_core_host_platform_for_reviewed_install() {
     );
 }
 
+async fn set_alpha_session_mode(
+    state: Arc<AppState>,
+    session_id: SessionKey,
+    mode: PermissionProfileMode,
+) {
+    permission_profile_set_result(
+        &state,
+        octos_core::ui_protocol::PermissionProfileSetParams {
+            session_id,
+            update: octos_core::ui_protocol::PermissionProfileUpdate {
+                mode: Some(mode),
+                network: Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
+                approval_policy: None,
+            },
+            runtime_mode: None,
+        },
+        Some("alpha"),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+async fn reloaded_read_only_runtime(
+    state: &Arc<AppState>,
+    session: &SessionKey,
+    before: &Arc<crate::runtime::SessionRuntime>,
+) -> Arc<crate::runtime::SessionRuntime> {
+    let after = session_runtime_with_effective_permissions(state, session, Some("alpha"))
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(before, &after));
+    assert_eq!(
+        after.permissions.permission_profile,
+        octos_agent::PermissionProfile::ReadOnly
+    );
+    assert!(!after.sandbox.workspace_write);
+    after
+}
+
 #[tokio::test]
 async fn full_access_review_still_requires_a_backend_that_binds_its_tool_roster() {
     use octos_agent::tools::mcp_agent::{SharedBackend, session_backend};
@@ -3140,12 +3181,7 @@ async fn full_access_review_still_requires_a_backend_that_binds_its_tool_roster(
     let (tools, grant) = native_review_tools(&runtime);
     assert_eq!(grant.effective, full);
     assert!(grant.scope.is_none());
-    let names: Vec<_> = tools
-        .specs_shared()
-        .as_slice()
-        .iter()
-        .map(|s| s.name.clone())
-        .collect();
+    let names: Vec<_> = tools.specs().into_iter().map(|tool| tool.name).collect();
     assert_eq!(grant.allowed_tools.as_ref(), Some(&names));
     let raw: SharedBackend = Arc::new(crate::api::swarm::TestStubBackend::default());
     assert!(session_backend(&raw, &grant).is_err());
@@ -3156,76 +3192,53 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     let dir = tempfile::tempdir().unwrap();
     let (state, profile, _cleanup) =
         state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
-    let base = SessionKey::with_profile("alpha", "api", "chat");
+    let base = record_session(&state, SessionKey::with_profile("alpha", "api", "chat")).await;
     let alias = SessionKey(format!("{}#default", base.0));
     let other = SessionKey(format!("{}#work", base.0));
-    let mut sessions = octos_bus::SessionManager::open(&profile.data_dir).unwrap();
-    sessions.ensure_session_record(&base).await.unwrap();
 
-    let generation = |key: &SessionKey| state.session_cache.session_generation(key);
-    let before = state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            alias.clone(),
-            None,
-            octos_agent::EffectivePermissions::default(),
-            generation(&alias),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        before.permissions.permission_profile,
-        octos_agent::PermissionProfile::WorkspaceWrite
-    );
-    assert!(before.sandbox.workspace_write);
-    let base_epoch = generation(&base);
-    let alias_epoch = generation(&alias);
-    let work_epoch = generation(&other);
-    permission_profile_set_result(
-        &state,
-        octos_core::ui_protocol::PermissionProfileSetParams {
-            session_id: base.clone(),
-            update: octos_core::ui_protocol::PermissionProfileUpdate {
-                mode: Some(octos_core::ui_protocol::PermissionProfileMode::ReadOnly),
-                network: Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
-                approval_policy: None,
-            },
-            runtime_mode: None,
-        },
-        Some("alpha"),
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(generation(&base), base_epoch + 1);
-    assert_eq!(generation(&alias), alias_epoch + 1);
-    assert_eq!(generation(&other), work_epoch);
-    assert!(
-        state
-            .session_cache
-            .get_cached_with_hint(&profile, alias.clone(), None)
+    let cache = &state.session_cache;
+    let other_epoch = cache.session_generation(&other);
+    for (changed, cached, mode) in [
+        (&base, &alias, PermissionProfileMode::ReadOnly),
+        (&alias, &base, PermissionProfileMode::WorkspaceWrite),
+    ] {
+        let before = cache
+            .get_or_init(&profile, cached.clone(), None)
             .await
-            .is_none(),
-        "base SET must evict the writable alias runtime"
-    );
-    let after = session_runtime_with_effective_permissions(&state, &alias, Some("alpha"))
-        .await
-        .unwrap();
-    assert!(!Arc::ptr_eq(&before, &after));
-    assert_eq!(
-        after.permissions.permission_profile,
-        octos_agent::PermissionProfile::ReadOnly
-    );
-    assert!(!after.sandbox.workspace_write);
+            .unwrap();
+        assert_eq!(
+            before.permissions.permission_profile,
+            octos_agent::PermissionProfile::WorkspaceWrite
+        );
+        assert!(before.sandbox.workspace_write);
+        let epochs = [&base, &alias].map(|key| cache.session_generation(key));
+        set_alpha_session_mode(state.clone(), changed.clone(), mode).await;
+        for (key, epoch) in [&base, &alias].into_iter().zip(epochs) {
+            assert_eq!(cache.session_generation(key), epoch + 1);
+        }
+        assert_eq!(cache.session_generation(&other), other_epoch);
+        assert!(
+            cache
+                .get_cached_with_hint(&profile, cached.clone(), None)
+                .await
+                .is_none(),
+            "updating {changed} must evict {cached}"
+        );
+        if mode == PermissionProfileMode::ReadOnly {
+            let runtime = reloaded_read_only_runtime(&state, cached, &before).await;
+            assert_spawn_binds_session_permissions(runtime).await;
+        }
+    }
+}
 
+async fn assert_spawn_binds_session_permissions(runtime: Arc<crate::runtime::SessionRuntime>) {
     use crate::api::swarm::TestStubBackend;
     use octos_agent::tools::mcp_agent::{
         DispatchRequest, DispatchResponse, McpAgentBackend, SessionDispatchPermissions,
         SharedBackend,
     };
     use octos_agent::tools::{SpawnTool, Tool, ToolContext};
-    struct BindingAdapter(Arc<crate::runtime::SessionRuntime>);
+    struct BindingAdapter(Option<Arc<crate::runtime::SessionRuntime>>);
     #[async_trait::async_trait]
     impl McpAgentBackend for BindingAdapter {
         fn backend_label(&self) -> &'static str {
@@ -3238,8 +3251,11 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
             &self,
             grant: &SessionDispatchPermissions,
         ) -> eyre::Result<SharedBackend> {
-            let scope = self.0.agent.session_scope().unwrap();
-            assert_eq!(grant.effective, self.0.permissions);
+            let Some(runtime) = &self.0 else {
+                return TestStubBackend::default().bind_session_permissions(grant);
+            };
+            let scope = runtime.agent.session_scope().unwrap();
+            assert_eq!(grant.effective, runtime.permissions);
             assert!(Arc::ptr_eq(grant.scope.as_ref().unwrap(), scope));
             assert_eq!(grant.workspace, scope.workspace());
             assert!(!grant.sandbox.workspace_write && !grant.sandbox.allow_network);
@@ -3254,71 +3270,26 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
         }
     }
     let ctx = ToolContext {
-        effective_permissions: Some(Arc::new(after.permissions)),
-        session_scope: after.agent.session_scope().cloned(),
+        effective_permissions: Some(Arc::new(runtime.permissions)),
+        session_scope: runtime.agent.session_scope().cloned(),
         ..ToolContext::zero()
     };
     let args = json!({"task": "Return a greeting", "backend": "agent_mcp", "allowed_tools": ["read_file"]});
-    let backends: [SharedBackend; 2] = [
-        Arc::new(TestStubBackend::default()),
-        Arc::new(BindingAdapter(after.clone())),
-    ];
-    for (backend, accepts) in backends.into_iter().zip([false, true]) {
+    for accepts in [false, true] {
+        let backend = BindingAdapter(accepts.then(|| runtime.clone()));
         let (inbound, _receiver) = mpsc::channel(1);
         let spawn = SpawnTool::new(
-            after.profile.llm.clone(),
-            after.memory.episodes.clone(),
-            after.workspace_root.clone(),
+            runtime.profile.llm.clone(),
+            runtime.memory.episodes.clone(),
+            runtime.workspace_root.clone(),
             inbound,
         )
-        .with_sandbox(after.sandbox.clone())
-        .with_mcp_agent_backend(backend, None);
+        .with_sandbox(runtime.sandbox.clone())
+        .with_mcp_agent_backend(Arc::new(backend), None);
         let result = spawn.execute_with_context(&ctx, &args).await.unwrap();
         assert_eq!(result.success, accepts, "{}", result.output);
         assert_eq!(result.output.contains("bound executor"), accepts);
     }
-
-    let base_before_reverse = state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            base.clone(),
-            None,
-            octos_agent::EffectivePermissions::default(),
-            generation(&base),
-        )
-        .await
-        .unwrap();
-    permission_profile_set_result(
-        &state,
-        octos_core::ui_protocol::PermissionProfileSetParams {
-            session_id: alias.clone(),
-            update: octos_core::ui_protocol::PermissionProfileUpdate {
-                mode: Some(octos_core::ui_protocol::PermissionProfileMode::WorkspaceWrite),
-                network: Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
-                approval_policy: None,
-            },
-            runtime_mode: None,
-        },
-        Some("alpha"),
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(
-        state
-            .session_cache
-            .get_cached_with_hint(&profile, base.clone(), None)
-            .await
-            .is_none(),
-        "alias SET must evict the base runtime"
-    );
-    assert_eq!(
-        generation(&other),
-        work_epoch,
-        "an unrelated topic must retain its generation"
-    );
-    drop(base_before_reverse);
 }
 
 #[tokio::test]
@@ -3326,53 +3297,30 @@ async fn permission_set_cancellation_still_invalidates_writable_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let (state, profile, _cleanup) =
         state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
-    let base = SessionKey::with_profile("alpha", "api", "cancel-set");
-    let mut sessions = octos_bus::SessionManager::open(&profile.data_dir).unwrap();
-    sessions.ensure_session_record(&base).await.unwrap();
+    let base = record_session(
+        &state,
+        SessionKey::with_profile("alpha", "api", "cancel-set"),
+    )
+    .await;
     let before = state
         .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            base.clone(),
-            None,
-            octos_agent::EffectivePermissions::default(),
-            state.session_cache.session_generation(&base),
-        )
+        .get_or_init(&profile, base.clone(), None)
         .await
         .unwrap();
     assert!(before.sandbox.workspace_write);
 
     let persistence = octos_bus::session::lock_session_persistence(&base).await;
-    let caller_state = state.clone();
-    let caller_session = base.clone();
-    let caller = tokio::spawn(async move {
-        permission_profile_set_result(
-            &caller_state,
-            octos_core::ui_protocol::PermissionProfileSetParams {
-                session_id: caller_session,
-                update: octos_core::ui_protocol::PermissionProfileUpdate {
-                    mode: Some(octos_core::ui_protocol::PermissionProfileMode::ReadOnly),
-                    network: Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
-                    approval_policy: None,
-                },
-                runtime_mode: None,
-            },
-            Some("alpha"),
-            None,
-        )
-        .await
-    });
+    let caller = tokio::spawn(set_alpha_session_mode(
+        state.clone(),
+        base.clone(),
+        PermissionProfileMode::ReadOnly,
+    ));
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let published = session_permission_profiles()
-                .get_state_explicit(&base, Some("alpha"))
-                .is_some_and(|state| {
-                    state.is_ok_and(|state| {
-                        state.selection.mode
-                            == octos_core::ui_protocol::PermissionProfileMode::ReadOnly
-                    })
-                });
-            if published {
+            if matches!(
+                session_permission_profiles().get_state_explicit(&base, Some("alpha")),
+                Some(Ok(policy)) if policy.selection.mode == PermissionProfileMode::ReadOnly
+            ) {
                 break;
             }
             tokio::task::yield_now().await;
@@ -3400,15 +3348,7 @@ async fn permission_set_cancellation_still_invalidates_writable_runtime() {
     })
     .await
     .expect("cancelled SET must still evict the writable runtime");
-    let after = session_runtime_with_effective_permissions(&state, &base, Some("alpha"))
-        .await
-        .unwrap();
-    assert!(!Arc::ptr_eq(&before, &after));
-    assert_eq!(
-        after.permissions.permission_profile,
-        octos_agent::PermissionProfile::ReadOnly
-    );
-    assert!(!after.sandbox.workspace_write);
+    reloaded_read_only_runtime(&state, &base, &before).await;
 }
 
 #[tokio::test]
