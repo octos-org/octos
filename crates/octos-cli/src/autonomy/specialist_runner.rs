@@ -9,10 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use octos_agent::tools::mcp_agent::{
-    DispatchContextContract, DispatchOutcome, DispatchRequest, DispatchResponse, McpAgentBackend,
-    SessionDispatchPermissions, session_backend,
-};
+use octos_agent::tools::mcp_agent::{DispatchContextContract, SessionDispatchPermissions};
 use octos_core::ui_protocol::{OutputCursor, methods};
 use octos_core::{SessionKey, TaskId};
 use serde_json::{Value, json};
@@ -25,7 +22,6 @@ use crate::cli_agent_adapter::{
 };
 
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-const DEFAULT_MCP_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_ARTIFACT_CONTENT_BYTES: u64 = 64 * 1024;
 
 pub(crate) trait AppUiSupervisorEventSink: Send + Sync {
@@ -72,18 +68,6 @@ pub(crate) struct SupervisedCliSpecialist {
     pub(crate) dispatch_policy: Option<Arc<octos_agent::DispatchPolicy>>,
 }
 
-#[derive(Clone)]
-pub(crate) struct SupervisedMcpSpecialist {
-    pub(crate) spec: SupervisedSpecialistSpec,
-    pub(crate) backend: Arc<dyn McpAgentBackend>,
-    permissions: Arc<SessionDispatchPermissions>,
-    pub(crate) tool_name: String,
-    pub(crate) task: Value,
-    pub(crate) timeout: Duration,
-    pub(crate) heartbeat_interval: Duration,
-    pub(crate) dispatch_policy: Option<Arc<octos_agent::DispatchPolicy>>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SupervisedSpecialistRunSummary {
     pub(crate) agent_id: String,
@@ -106,42 +90,6 @@ impl SupervisedCliSpecialist {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             dispatch_policy: None,
         }
-    }
-
-    pub(crate) fn heartbeat_interval(mut self, interval: Duration) -> Self {
-        self.heartbeat_interval = interval;
-        self
-    }
-
-    pub(crate) fn with_dispatch_policy(mut self, policy: Arc<octos_agent::DispatchPolicy>) -> Self {
-        self.dispatch_policy = Some(policy);
-        self
-    }
-}
-
-impl SupervisedMcpSpecialist {
-    pub(crate) fn new(
-        spec: SupervisedSpecialistSpec,
-        backend: Arc<dyn McpAgentBackend>,
-        permissions: Arc<SessionDispatchPermissions>,
-        tool_name: impl Into<String>,
-        task: Value,
-    ) -> Self {
-        Self {
-            spec,
-            backend,
-            permissions,
-            tool_name: tool_name.into(),
-            task,
-            timeout: DEFAULT_MCP_TIMEOUT,
-            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
-            dispatch_policy: None,
-        }
-    }
-
-    pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
     }
 
     pub(crate) fn heartbeat_interval(mut self, interval: Duration) -> Self {
@@ -269,125 +217,6 @@ pub(crate) async fn run_supervised_cli_specialist(
     finish_cli_run(orchestrator, sink, request.spec, result, ping_count)
 }
 
-pub(crate) async fn run_supervised_mcp_specialist(
-    orchestrator: &InProcessAgentOrchestrator,
-    sink: &dyn AppUiSupervisorEventSink,
-    request: SupervisedMcpSpecialist,
-) -> Result<SupervisedSpecialistRunSummary, String> {
-    validate_spec(&request.spec)?;
-    if request.tool_name.trim().is_empty() {
-        return Err("MCP specialist tool_name must not be empty".to_owned());
-    }
-    if request.timeout.is_zero() {
-        return Err("MCP specialist timeout must be greater than zero".to_owned());
-    }
-
-    let backend = match session_backend(&request.backend, &request.permissions) {
-        Ok(backend) => backend,
-        Err(error) => {
-            return reject_specialist(orchestrator, sink, &request.spec, error.to_string());
-        }
-    };
-    let workspace_scope = request
-        .spec
-        .cwd
-        .as_deref()
-        .and_then(WorkspaceScope::from_path);
-    let initial_agent = orchestrator
-        .upsert_agent_scoped(
-            upsert_for_spec(&request.spec, "running", None),
-            workspace_scope,
-        )
-        .map_err(|error| error.message)?;
-    // #1021 / M17-C — MCP supervised specialists dispatch through an external transport that does not yet wire a managed context payload, so the contract is `external_context_unmanaged` with `risk: "medium"`. The same contract is forwarded into the dispatch request below so the remote side and the AppUI event ledger agree on context regime.
-    let context_contract = DispatchContextContract::external_unmanaged(
-        "supervised_mcp_specialist_context_payload_not_wired",
-    )
-    .with_backend_kind("mcp")
-    .with_agent_id(request.spec.agent_id.clone())
-    .with_risk("medium")
-    .with_parent_session_key(Some(request.spec.session_id.to_string()))
-    .with_child_session_key(Some(request.spec.agent_id.clone()));
-    let agent = orchestrator
-        .set_agent_context_contract(
-            &request.spec.agent_id,
-            &request.spec.session_id,
-            &request.spec.profile_id,
-            context_contract.clone(),
-        )
-        .unwrap_or(initial_agent);
-    emit_agent_updated(sink, &request.spec.session_id, agent);
-
-    if let Some(policy) = request.dispatch_policy.as_ref() {
-        let backend =
-            octos_agent::DispatchBackendMetadata::from_mcp_backend(request.backend.as_ref());
-        if let Err(denial) = octos_agent::enforce_dispatch_gates_for_backend(
-            policy.as_ref(),
-            &backend,
-            octos_agent::DispatchTarget {
-                dispatch_id: &request.spec.agent_id,
-                tool_name: &request.tool_name,
-                task: &request.task,
-            },
-        )
-        .await
-        {
-            return finish_failed_spawn(
-                orchestrator,
-                sink,
-                &request.spec,
-                dispatch_policy_denial_message(&denial),
-            );
-        }
-    }
-
-    let dispatch = backend.dispatch(
-        DispatchRequest::new(request.tool_name.clone(), request.task.clone())
-            .with_context_contract(context_contract.clone()),
-    );
-    tokio::pin!(dispatch);
-    let timeout = tokio::time::sleep(request.timeout);
-    tokio::pin!(timeout);
-    let mut heartbeat = heartbeat_interval(request.heartbeat_interval);
-    let mut ping_count = 0_u64;
-    let response = loop {
-        tokio::select! {
-            response = &mut dispatch => break response,
-            _ = &mut timeout => {
-                break DispatchResponse {
-                    outcome: DispatchOutcome::Timeout,
-                    output: "MCP specialist dispatch timed out".to_owned(),
-                    files_to_send: Vec::new(),
-                    error: Some("MCP specialist dispatch timed out".to_owned()),
-                    context_contract: Some(context_contract.clone()),
-                };
-            }
-            _ = heartbeat.tick() => {
-                ping_count = ping_count.saturating_add(1);
-                emit_ping(
-                    orchestrator,
-                    sink,
-                    &request.spec,
-                    ping_count,
-                    Some(format!(
-                        "MCP {} specialist running via {}",
-                        request.backend.backend_label(),
-                        request.backend.endpoint_label()
-                    )),
-                );
-            }
-        }
-    };
-
-    finish_mcp_run(
-        orchestrator,
-        sink,
-        request.spec,
-        response.with_context_contract(Some(context_contract)),
-        ping_count,
-    )
-}
-
 fn finish_cli_run(
     orchestrator: &InProcessAgentOrchestrator,
     sink: &dyn AppUiSupervisorEventSink,
@@ -408,72 +237,6 @@ fn finish_cli_run(
     let artifacts = materialize_artifact_records(&spec.artifacts, &[]);
     set_artifacts(orchestrator, sink, &spec, artifacts.clone())?;
     let terminal_message = cli_terminal_message(&result.termination, &output);
-    emit_agent_updated(
-        sink,
-        &spec.session_id,
-        orchestrator
-            .set_agent_status(
-                &spec.agent_id,
-                &spec.session_id,
-                &spec.profile_id,
-                &status,
-                Some(terminal_message),
-            )
-            .map_err(|error| error.message)?,
-    );
-
-    Ok(SupervisedSpecialistRunSummary {
-        agent_id: spec.agent_id,
-        status,
-        output,
-        artifact_ids: artifacts.into_iter().map(|artifact| artifact.id).collect(),
-        ping_count,
-    })
-}
-
-fn finish_mcp_run(
-    orchestrator: &InProcessAgentOrchestrator,
-    sink: &dyn AppUiSupervisorEventSink,
-    spec: SupervisedSpecialistSpec,
-    response: DispatchResponse,
-    ping_count: u64,
-) -> Result<SupervisedSpecialistRunSummary, String> {
-    let status = match response.outcome {
-        DispatchOutcome::Success => "completed",
-        DispatchOutcome::RemoteError
-        | DispatchOutcome::Timeout
-        | DispatchOutcome::TransportError
-        | DispatchOutcome::ProtocolError
-        | DispatchOutcome::SsrfBlocked => "failed",
-    }
-    .to_owned();
-    let mut output = response.output;
-    if let Some(error) = response
-        .error
-        .as_ref()
-        .filter(|error| !output.contains(*error))
-    {
-        if !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(error);
-        output.push('\n');
-    }
-    append_output(orchestrator, sink, &spec, &output)?;
-
-    let artifacts = materialize_artifact_records(&spec.artifacts, &response.files_to_send);
-    set_artifacts(orchestrator, sink, &spec, artifacts.clone())?;
-    let terminal_message = if status == "completed" {
-        output
-            .lines()
-            .next()
-            .unwrap_or("MCP specialist completed")
-            .to_owned()
-    } else {
-        response
-            .error
-            .unwrap_or_else(|| format!("MCP specialist failed with {}", response.outcome.as_str()))
-    };
     emit_agent_updated(
         sink,
         &spec.session_id,
