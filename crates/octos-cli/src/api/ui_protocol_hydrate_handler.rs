@@ -640,15 +640,21 @@ async fn handle_session_hydrate(
     };
 
     let pending_approvals = if include_set.pending_approvals {
-        Some(
-            approvals
-                .pending_for_session(&params.session_id)
-                .into_iter()
-                .filter(|approval| {
-                    pending_approval_visible_to_connection(approvals, approval, ws.connection_id.0)
-                })
-                .collect(),
-        )
+        let mut events: Vec<_> = approvals
+            .pending_for_session(&params.session_id)
+            .into_iter()
+            .filter(|approval| {
+                pending_approval_visible_to_connection(approvals, approval, ws.connection_id.0)
+            })
+            .collect();
+        match spend_rpc::pending(ws, state, ledger, &params.session_id, routed_profile_id).await {
+            Ok(spend) => events.extend(spend),
+            Err(error) => {
+                let _ = send_rpc_error(ws, Some(id), error);
+                return;
+            }
+        }
+        Some(events)
     } else {
         None
     };

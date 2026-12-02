@@ -1660,6 +1660,12 @@ Optional params from accepted `UPCR-2026-001`:
 - `client_note`
   Human-readable client note for audit/display. Servers must not require it.
 
+A `spend` approval accepts one explicit decision from the profile owner or an
+authorized administrator. Omit `approval_scope` or use the request scope.
+A successful reply with `runtime_resumed: false` confirms the stored decision.
+Provider admission rechecks the terms before spending. See
+[UPCR-2026-R196BC347](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R196BC347_PROVIDER_SPEND_LIMITS.md).
+
 ### `user_question/respond`
 
 Purpose:
@@ -3343,6 +3349,11 @@ Optional typed fields from accepted `UPCR-2026-001`:
   String registry with initial values `command`, `diff`, `filesystem`,
   `network`, and `sandbox_escalation`; `host_tool` (UPCR-2026-035) for a
   host-routed app tool's call, with `typed_details.host_tool`.
+  A `spend` request carries `typed_details.spend` with the route, model,
+  maximum attempt cost and blocked budgets. Each blocked budget includes its
+  limit, charged and reserved amounts, and the maximum extra cost for this
+  request, in millionths of USD. On reconnect, an authorized owner can find
+  an unanswered request under its original ID in `session/hydrate.pending_approvals`.
 - `risk`
   Display/audit risk label.
 - `typed_details`

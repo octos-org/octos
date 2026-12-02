@@ -4,7 +4,7 @@
 
 mod consent;
 pub use consent::{
-    BlockedSpend, SpendAdmission, SpendApproval, SpendDecision, SpendQuote, SpendScope,
+    BlockedSpend, SpendAdmission, SpendApproval, SpendDecision, SpendOrigin, SpendQuote, SpendScope,
 };
 
 use chrono::{NaiveDate, Utc};
