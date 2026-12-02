@@ -1,6 +1,6 @@
 //! T-0654: `serve.im` against a real serve runtime and existing chats: what
 //! the config may say, who owns a bot, and a binding taken out of it.
-use super::super::external_turns::tests::{restart, scripted, serve, unique};
+use super::super::external_turns::tests::{restart, served_chat, unique};
 use super::super::im_bridge::tests::{FakeChannel, ME, SOMEONE, message};
 use super::super::im_bridge::{Delivery, Handled, ImMessage, ImSender, Refusal};
 use super::super::tests::test_support::*;
@@ -77,9 +77,8 @@ async fn serve_im_refuses_any_entry_it_cannot_bind_exactly() {
     assert_eq!(serde_json::to_value(&plain).unwrap().get("serve"), None);
 
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let fx = serve(dir.path(), scripted()).await;
-    let chat = unique("im-config");
-    fx.chat(&chat).await;
+    let (_, fx, bound) = served_chat(dir.path(), "im-config").await;
+    let chat = bound.session_id();
     let code = SessionKey::with_profile(CHAT_PROFILE, "api", "code-session");
     let owners = tempfile::tempdir().unwrap();
     let channel = Arc::new(FakeChannel::default());
@@ -87,55 +86,55 @@ async fn serve_im_refuses_any_entry_it_cannot_bind_exactly() {
         // A gateway channel's default-profile routes mean nothing here.
         (
             "unknown field `chat_profile_map`",
-            config(ME, &chat, |e| e["chat_profile_map"] = json!({ "1": "x" })),
+            config(ME, chat, |e| e["chat_profile_map"] = json!({ "1": "x" })),
         ),
         (
             "unknown variant `discord`",
-            config(ME, &chat, |e| e["type"] = json!("discord")),
+            config(ME, chat, |e| e["type"] = json!("discord")),
         ),
         (
             "missing field `bindings`",
-            config(ME, &chat, |e| {
+            config(ME, chat, |e| {
                 e.as_object_mut().unwrap().remove("bindings");
             }),
         ),
         (
             "missing field `profile`",
-            config(ME, &chat, |e| {
+            config(ME, chat, |e| {
                 e["bindings"][0].as_object_mut().unwrap().remove("profile");
             }),
         ),
         (
             "serve.im[0]: TG_UNSET is not set",
-            config(ME, &chat, |e| e["token_env"] = json!("TG_UNSET")),
+            config(ME, chat, |e| e["token_env"] = json!("TG_UNSET")),
         ),
         (
             "TG_BAD does not hold a Telegram bot token",
-            config(ME, &chat, |e| e["token_env"] = json!("TG_BAD")),
+            config(ME, chat, |e| e["token_env"] = json!("TG_BAD")),
         ),
         (
             "no bindings",
-            config(ME, &chat, |e| e["bindings"] = json!([])),
+            config(ME, chat, |e| e["bindings"] = json!([])),
         ),
         (
             "no allowed senders",
-            config(ME, &chat, |e| e["allowed_senders"] = json!([])),
+            config(ME, chat, |e| e["allowed_senders"] = json!([])),
         ),
         (
             "profile 'nobody' is not configured",
-            config(ME, &chat, binding("profile", json!("nobody"))),
+            config(ME, chat, binding("profile", json!("nobody"))),
         ),
         (
             "not named as a session of the bound profile",
-            config(ME, &chat, binding("session", json!("nobody:api:x"))),
+            config(ME, chat, binding("session", json!("nobody:api:x"))),
         ),
         (
             "Code sessions cannot be bound",
-            config(ME, &chat, binding("session", json!(code.0))),
+            config(ME, chat, binding("session", json!(code.0))),
         ),
         (
             "telegram bot 900 is listed twice",
-            config(ME, &chat, |_| {}).map(|entries| [entries.clone(), entries].concat()),
+            config(ME, chat, |_| {}).map(|entries| [entries.clone(), entries].concat()),
         ),
     ];
     for (why, entries) in cases {
@@ -154,13 +153,12 @@ async fn serve_im_refuses_any_entry_it_cannot_bind_exactly() {
 #[tokio::test]
 async fn a_bot_has_one_owner_serve_or_one_gateway() {
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let fx = serve(dir.path(), scripted()).await;
-    let chat = unique("im-owner");
-    fx.chat(&chat).await;
+    let (_, fx, bound) = served_chat(dir.path(), "im-owner").await;
+    let chat = bound.session_id();
     let owners = tempfile::tempdir().unwrap();
     let owners = owners.path();
     let channel = Arc::new(FakeChannel::default());
-    let entries = config(ME, &chat, |_| {}).unwrap();
+    let entries = config(ME, chat, |_| {}).unwrap();
     let ours = assemble_on(&fx.state, &entries, owners, "serve A", &channel).await;
     let ours = ours.unwrap();
 
@@ -203,15 +201,12 @@ async fn a_bot_has_one_owner_serve_or_one_gateway() {
 #[tokio::test]
 async fn a_binding_taken_out_of_the_config_is_refused_from_the_next_start() {
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let mine = unique("im-mine");
-    fx.chat(&mine).await;
+    let (llm, fx, mine) = served_chat(dir.path(), "im-mine").await;
     let theirs = unique("im-theirs");
     fx.chat(&theirs).await;
     let owners = tempfile::tempdir().unwrap();
     let channel = Arc::new(FakeChannel::default());
-    let entries = config(ME, &mine, |_| {}).unwrap();
+    let entries = config(ME, mine.session_id(), |_| {}).unwrap();
     let im = assemble_on(&fx.state, &entries, owners.path(), "serve", &channel).await;
     let Handled::Started(delivery) = im.unwrap().bridges[0].handle(from(ME, 1, "hello")).await
     else {
@@ -231,5 +226,5 @@ async fn a_binding_taken_out_of_the_config_is_refused_from_the_next_start() {
         let handled = im.bridges[0].handle(from(ME, id, text)).await;
         assert!(matches!(handled, Handled::Refused(Refusal::UnknownChat)));
     }
-    assert_eq!(llm.prompts.lock().unwrap().len(), 1);
+    assert_eq!(llm.prompts().len(), 1);
 }
