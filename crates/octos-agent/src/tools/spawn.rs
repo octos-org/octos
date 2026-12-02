@@ -4419,7 +4419,7 @@ impl Tool for SpawnTool {
 
                 // M8 Runtime Parity W2.B2: wrap `run_task` with single-shot
                 // M8.9 recovery for the detached background path too.
-                let mut result = match availability_check {
+                let result = match availability_check {
                     Ok(()) => {
                         let run = run_task_with_recovery_boundary(
                             &worker,
