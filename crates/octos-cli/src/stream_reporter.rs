@@ -879,7 +879,10 @@ pub async fn run_stream_forwarder(
                 buffer.push_str(&text);
 
                 // Throttled edit — strip <think> blocks before showing to user
-                if !stream.no_edit_support && last_edit.elapsed() >= EDIT_THROTTLE && !buffer.is_empty() {
+                if !stream.no_edit_support
+                    && last_edit.elapsed() >= EDIT_THROTTLE
+                    && !buffer.is_empty()
+                {
                     if !is_session_active(&session_key, &active_sessions).await {
                         continue;
                     }
@@ -910,7 +913,9 @@ pub async fn run_stream_forwarder(
                     updater(&format!("Running {name}"));
                 }
                 // Show tool status line in the streaming message
-                if !stream.no_edit_support && is_session_active(&session_key, &active_sessions).await {
+                if !stream.no_edit_support
+                    && is_session_active(&session_key, &active_sessions).await
+                {
                     if buffer.is_empty() {
                         buffer.push_str(&format!("⚙ `{name}`..."));
                     } else {

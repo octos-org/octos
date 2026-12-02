@@ -28,8 +28,8 @@ use super::build_system_prompt;
 use super::message_preprocessing;
 use super::profile_factory::{
     ProfileActorFactoryBuilder, apply_config_tool_filters, build_plugin_env,
-    build_research_synthesis_config, register_fallback_sub_providers,
-    profile_plugin_env, profile_search_provider_keys,
+    build_research_synthesis_config, profile_plugin_env, profile_search_provider_keys,
+    register_fallback_sub_providers,
 };
 use super::{account_handler, adapters, skills_handler};
 use super::{build_profiled_session_key, resolve_dispatch_profile_id};
