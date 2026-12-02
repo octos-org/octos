@@ -461,6 +461,23 @@ impl GoalLedger {
         Ok(())
     }
 
+    /// #2055 review round 7 (W3 test hook) — a test-only hook invoked INSIDE
+    /// the migration transaction, between the schema statements and the
+    /// commit, keyed by ledger path so parallel tests' migrations pass
+    /// through untouched. `None` in production builds by construction
+    /// (`cfg(test)` — zero cost). The callback is cloned out of the slot
+    /// before invocation so a blocking hook cannot stall other migrations
+    /// on the slot lock.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    fn migration_mid_transaction_hook()
+    -> &'static Mutex<Option<(std::path::PathBuf, Arc<dyn Fn() + Send + Sync>)>> {
+        static HOOK: std::sync::OnceLock<
+            Mutex<Option<(std::path::PathBuf, Arc<dyn Fn() + Send + Sync>)>>,
+        > = std::sync::OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
     /// Whether the `tasks` table currently carries `column` — schema
     /// inspection via `pragma_table_info`, which never references the column
     /// itself and returns an empty set for a missing table, so it is safe on
@@ -522,6 +539,7 @@ impl GoalLedger {
     /// transaction because two blocking-context openers can race the fast
     /// path, and only the in-transaction view is serialized.
     fn migrate_tasks_authority_column(conn: &mut Connection, path: &Path) -> Result<()> {
+        #[cfg(not(test))]
         let _ = path;
         if Self::tasks_has_column(conn, "authority")?
             && !Self::tasks_has_column(conn, "correctable")?
@@ -545,6 +563,18 @@ impl GoalLedger {
         // W3 test hook: lets a test hold THIS transaction provably open
         // while it fires concurrent creation attempts. Path-keyed; absent
         // in production builds.
+        #[cfg(test)]
+        {
+            let hook = Self::migration_mid_transaction_hook()
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(hook_path, _)| hook_path == path)
+                .map(|(_, callback)| Arc::clone(callback));
+            if let Some(callback) = hook {
+                callback();
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -2305,6 +2335,68 @@ impl GoalLedger {
             |row| row.get(0),
         )?;
         Ok(u64::try_from(total).unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::{Finding, Goal, GoalLedger, Task};
+    use tempfile::TempDir;
+
+    pub fn open_ledger() -> (TempDir, GoalLedger) {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = GoalLedger::open(dir.path().join("ledger.db")).unwrap();
+        (dir, ledger)
+    }
+
+    pub fn goal(id: &str) -> Goal {
+        Goal {
+            goal_id: id.into(),
+            objective: "test".into(),
+            status: "active".into(),
+            tokens_used: 0,
+            token_budget: 10_000,
+            time_used_seconds: 0,
+            continuations_used: 0,
+            revision: 0,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    pub fn task(id: &str, goal_id: &str) -> Task {
+        Task {
+            task_id: id.into(),
+            goal_id: goal_id.into(),
+            title: "test task".into(),
+            detail: "test".into(),
+            status: "pending".into(),
+            assigned_peer: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    pub fn finding(id: &str, goal_id: &str) -> Finding {
+        Finding {
+            rowid: None,
+            finding_id: id.into(),
+            seq: 1,
+            task_id: None,
+            goal_id: goal_id.into(),
+            kind: "observation".into(),
+            lifecycle: "verified".into(),
+            confidence: "high".into(),
+            review_state: "peer_reviewed".into(),
+            assertion: "test".into(),
+            evidence: None,
+            config_version: None,
+            derived_from: None,
+            supersedes: Vec::new(),
+            cost_tokens: 0,
+            created_at_ms: 2_000,
+            created_by: "peer-a".into(),
+        }
     }
 }
 

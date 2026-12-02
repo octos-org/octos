@@ -187,3 +187,16 @@ pub(crate) fn validate_xml_text(text: &str, description: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) fn assert_well_formed_xml(xml_text: &str) {
+    let mut reader = quick_xml::Reader::from_str(xml_text);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => panic!("malformed XML: {error}\n{xml_text}"),
+        }
+    }
+}
