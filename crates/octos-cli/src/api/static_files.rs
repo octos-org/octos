@@ -28,9 +28,8 @@ impl AssetStore for EmbeddedAssets {
     }
 }
 
-/// The three SPA entry files, shared by the serve-time branches below and
-/// the doctor introspection so the two surfaces cannot drift apart.
-const WEB_INDEX: &str = "web/index.html";
+/// The SPA entry files, shared by the serve-time branches below and the
+/// doctor introspection so the two surfaces cannot drift apart.
 const ADMIN_INDEX: &str = "admin/index.html";
 const SWARM_INDEX: &str = "swarm/index.html";
 
@@ -38,7 +37,7 @@ const SWARM_INDEX: &str = "swarm/index.html";
 /// binary, with the script that produces it — the same remediation the 503
 /// responses below hand out at serve time.
 pub(crate) struct UiBundleStatus {
-    /// Human-readable bundle name with its serve route, e.g. `web (/app)`.
+    /// Human-readable bundle name with its serve route, e.g. `admin (/admin)`.
     pub(crate) label: &'static str,
     /// Build script that produces the bundle, relative to the repo root.
     pub(crate) build_script: &'static str,
@@ -50,15 +49,15 @@ pub(crate) struct UiBundleStatus {
 }
 
 /// Which web UI bundles this binary can serve. The SPAs live in gitignored
-/// `static/{web,admin,swarm}/` and only exist when their build scripts ran
-/// before the cargo build, so a fresh-clone build has none of the three UI
+/// `static/{admin,swarm}/` and only exist when their build scripts ran
+/// before the cargo build, so a fresh-clone build has none of the UI
 /// bundles and every UI route serves the 503 JSONs below — doctor surfaces
 /// that before the first `octos serve` instead of at it (#2384).
-pub(crate) fn embedded_ui_bundles() -> [UiBundleStatus; 3] {
+pub(crate) fn embedded_ui_bundles() -> [UiBundleStatus; 2] {
     ui_bundles_from_store(&EmbeddedAssets)
 }
 
-fn ui_bundles_from_store(assets: &dyn AssetStore) -> [UiBundleStatus; 3] {
+fn ui_bundles_from_store(assets: &dyn AssetStore) -> [UiBundleStatus; 2] {
     let mut admin = bundle_status(
         assets,
         "admin (/admin)",
@@ -75,12 +74,6 @@ fn ui_bundles_from_store(assets: &dyn AssetStore) -> [UiBundleStatus; 3] {
         admin.embedded = admin_index_missing_assets(assets, &index).is_none();
     }
     [
-        bundle_status(
-            assets,
-            "web (/app)",
-            "./scripts/build-web-app.sh",
-            WEB_INDEX,
-        ),
         admin,
         bundle_status(
             assets,
@@ -110,9 +103,7 @@ fn bundle_status(
 /// The React SPA uses `basename="/admin"`, so all UI paths must start with `/admin/`.
 /// The swarm-app SPA uses `basename="/swarm"` and is served from the parallel
 /// `/swarm/` mount for the M7.6 PM+supervisor orchestrator. Non-matching
-/// paths are redirected to the default UI — `/app/` (octos-web) when its
-/// bundle is embedded, `/admin/` otherwise — so that React Router can
-/// handle them.
+/// paths are redirected to `/admin/` so that React Router can handle them.
 ///
 /// If a `/swarm/*` path is requested but the swarm-app bundle wasn't
 /// embedded at build time (i.e. `static/swarm/index.html` is missing),
@@ -148,18 +139,15 @@ async fn serve_with<A: AssetStore>(assets: &A, state: &AppState, request_path: &
     }
 
     // Root "/" → serve landing page only in cloud mode, otherwise
-    // redirect to the default UI: /app/ (octos-web) when its bundle is
-    // embedded, /admin/ as fallback (or 503 when no bundle is present —
-    // see Bug 2 below). The README quickstart onboards users through
-    // /app/'s one-step local sign-in; landing them on the admin
-    // dashboard's token login was the top onboarding complaint.
+    // redirect to /admin/ (or 503 when no bundle is present — see Bug 2
+    // below).
     if path.is_empty() {
         if matches!(state.deployment_mode, crate::config::DeploymentMode::Cloud) {
             if let Some(data) = assets.get("landing.html") {
                 return serve_file("landing.html", &data);
             }
         }
-        return redirect_to_default_ui_or_503(assets);
+        return redirect_to_admin_or_503(assets);
     }
 
     // Serve exact embedded asset (e.g. admin/assets/index-xxx.js or
@@ -188,52 +176,6 @@ async fn serve_with<A: AssetStore>(assets: &A, state: &AppState, request_path: &
             "error": "swarm_bundle_missing",
             "message":
                 "Run ./scripts/build-swarm-app.sh + rebuild octos-cli to include the swarm dashboard.",
-        });
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "application/json")],
-            body.to_string(),
-        )
-            .into_response();
-    }
-
-    // octos-web SPA: under /app/* with its own asset tree (built by
-    // scripts/build-web-app.sh into static/web/ with BASE_URL=/app/). Same
-    // pattern as the swarm branch: segment-match so `/application` etc. fall
-    // through to admin; serve the embedded asset, else the SPA index for
-    // client-side routes, else a 503 naming the build script when the bundle
-    // wasn't embedded. The app is same-origin (`API_BASE=""`) so it talks to
-    // this server's API/WS with no CORS.
-    if path == "app" || path.starts_with("app/") {
-        // RFC #3262 step 1 (T-0608): `/app` (octos-web) is DEPRECATED —
-        // octoscode-web is the replacement web client. Zero-build injection:
-        // only the SPA index gets a deprecation banner; asset files
-        // (JS/CSS/assets) are byte-identical and hashed-bundle-friendly.
-        // This is removed with the submodule in step 2.
-        if path == "app" {
-            return (
-                StatusCode::TEMPORARY_REDIRECT,
-                [(header::LOCATION, "/app/")],
-                "",
-            )
-                .into_response();
-        }
-        let web_path = format!("web/{}", path.trim_start_matches("app/"));
-        if let Some(data) = assets.get(&web_path) {
-            // Only the index document carries the banner; assets must stay
-            // byte-identical (their names are content-hashed).
-            if web_path == WEB_INDEX || web_path == "web/index.html" {
-                return serve_html_with_deprecation_banner(&web_path, &data);
-            }
-            return serve_file(&web_path, &data);
-        }
-        if let Some(data) = assets.get(WEB_INDEX) {
-            return serve_html_with_deprecation_banner(WEB_INDEX, &data);
-        }
-        let body = serde_json::json!({
-            "error": "web_bundle_missing",
-            "message":
-                "Run ./scripts/build-web-app.sh + rebuild octos-cli to include the octos-web app.",
         });
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -281,27 +223,9 @@ async fn serve_with<A: AssetStore>(assets: &A, state: &AppState, request_path: &
         return admin_bundle_missing_response();
     }
 
-    // Catch-all: redirect stray non-API UI paths to the default UI
-    // (same /app/-first preference as the root branch). Must guard on
+    // Catch-all: redirect stray non-API UI paths to /admin/. Must guard on
     // the target bundle's index.html — otherwise the redirect target
     // itself 307s and the browser loops.
-    redirect_to_default_ui_or_503(assets)
-}
-
-/// Redirect to the default UI: prefer the octos-web app (`/app/`) when its
-/// bundle is embedded, fall back to the admin dashboard otherwise. The
-/// fallback keeps binaries built without `scripts/build-web-app.sh` (older
-/// checkouts, dashboard-only builds) on the previous `/admin/` behavior,
-/// including all of its missing-bundle 503 diagnostics.
-fn redirect_to_default_ui_or_503<A: AssetStore>(assets: &A) -> Response {
-    if assets.get(WEB_INDEX).is_some() {
-        return (
-            StatusCode::TEMPORARY_REDIRECT,
-            [(header::LOCATION, "/app/")],
-            "",
-        )
-            .into_response();
-    }
     redirect_to_admin_or_503(assets)
 }
 
@@ -437,31 +361,4 @@ fn serve_file(path: &str, data: &[u8]) -> Response {
         data.to_vec(),
     )
         .into_response()
-}
-
-/// RFC #3262 step 1 (T-0608): serve the octos-web SPA index with a static
-/// deprecation banner injected before `</body>`, announcing that `/app` is
-/// deprecated and octoscode-web is the replacement. The banner is a plain
-/// text-and-anchors div — no scripts, no dismiss handler (step 1 does not
-/// require dismissing) — so the page's own scripts are untouched and the
-/// change is removable in step 2 by deleting the submodule. A full document
-/// (no `</body>`) is served unmodified rather than mangled.
-fn serve_html_with_deprecation_banner(path: &str, data: &[u8]) -> Response {
-    const BANNER: &str = concat!(
-        r#"<div id="octos-app-deprecation" role="status" "#,
-        r#"style="position:fixed;top:0;left:0;right:0;z-index:2147483647;padding:10px 16px;"#,
-        r#"background:#b45309;color:#fff;font:14px/1.5 system-ui,sans-serif;"#,
-        r#"text-align:center;">"#,
-        r#"<strong>Deprecation:</strong> the /app web client (octos-web) is deprecated and will "#,
-        r#"be removed in a future release. Use "#,
-        r#"<a href="https://github.com/octos-org/octoscode-web" style="color:#fde68a;">"#,
-        r#"octoscode-web</a> instead.</div>"#
-    );
-    let body = match std::str::from_utf8(data) {
-        Ok(text) if text.contains("</body>") => text
-            .replacen("</body>", &(BANNER.to_string() + "</body>"), 1)
-            .into_bytes(),
-        _ => data.to_vec(),
-    };
-    serve_file(path, &body)
 }

@@ -755,7 +755,7 @@ tokio::task_local! {
 /// `.await` thread boundary): `0` = unpinned; otherwise
 /// `((slot_index + 1) << 1) | (is_probe as u64)`.
 #[derive(Debug, Default)]
-pub struct TurnPin {
+pub(crate) struct TurnPin {
     slot: std::sync::atomic::AtomicU64,
 }
 
@@ -828,7 +828,7 @@ pub type StatusCallback = Arc<dyn Fn(String) + Send + Sync>;
 ///
 /// Invariant: this callback fires *before* the router picks a lane, so the
 /// decision is observable even when the subsequent lane selection fails.
-pub type RoutingDecisionCallback = Arc<dyn Fn(&ClassificationDecision) + Send + Sync>;
+pub(crate) type RoutingDecisionCallback = Arc<dyn Fn(&ClassificationDecision) + Send + Sync>;
 
 pub struct AdaptiveRouter {
     slots: Vec<AdaptiveSlot>,

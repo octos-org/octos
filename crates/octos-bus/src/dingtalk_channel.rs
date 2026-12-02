@@ -20,7 +20,6 @@ use chrono::Utc;
 use eyre::{Result, WrapErr};
 use octos_core::{InboundMessage, OutboundMessage};
 use reqwest::{Client, Url};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -31,35 +30,12 @@ use crate::dedup::MessageDedup;
 
 const DEFAULT_DINGTALK_WEBHOOK_PORT: u16 = 8650;
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-
-    let mut key = if key.len() > BLOCK_SIZE {
-        Sha256::digest(key).to_vec()
-    } else {
-        key.to_vec()
-    };
-    key.resize(BLOCK_SIZE, 0);
-
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-
-    let mut inner = ipad.to_vec();
-    inner.extend_from_slice(message);
-    let inner_hash = Sha256::digest(&inner);
-
-    let mut outer = opad.to_vec();
-    outer.extend_from_slice(&inner_hash);
-    Sha256::digest(&outer).into()
-}
-
 fn dingtalk_signature(timestamp: &str, secret: &str) -> String {
     let string_to_sign = format!("{timestamp}\n{secret}");
-    BASE64.encode(hmac_sha256(secret.as_bytes(), string_to_sign.as_bytes()))
+    BASE64.encode(crate::channel_shared::hmac_sha256(
+        secret.as_bytes(),
+        string_to_sign.as_bytes(),
+    ))
 }
 
 fn verify_dingtalk_signature(secret: &str, timestamp: &str, signature: &str) -> bool {

@@ -419,11 +419,6 @@ pub(super) fn load_snapshot(
     {
         return Err("context checkpoint session/schema mismatch".into());
     }
-    if let Some(expected) = snapshot.source_head_hash.as_ref()
-        && expected != &source_head_hash_for_items(&snapshot.items)
-    {
-        return Err("context checkpoint source-head hash mismatch".into());
-    }
     let journal = journal_path(data_dir, session_id);
     let Some(id) = snapshot.journal_checkpoint_id.clone() else {
         return Ok(Some((snapshot, 0)));

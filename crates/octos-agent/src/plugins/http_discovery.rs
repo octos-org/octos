@@ -26,7 +26,7 @@ const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 
 /// A single tool entry returned by `GET <base_url>/tools`.
 #[derive(Debug, Deserialize)]
-pub struct HttpToolEntry {
+pub(crate) struct HttpToolEntry {
     /// Tool name (snake_case, unique).
     pub name: String,
     /// Human-readable description.
@@ -51,7 +51,7 @@ fn default_schema() -> serde_json::Value {
 /// - The HTTP request fails (network / timeout)
 /// - The server returns a non-2xx status
 /// - The response body is not a valid JSON array of tool entries
-pub async fn fetch_http_tool_catalog(base_url: &str) -> Result<Vec<HttpToolEntry>> {
+pub(crate) async fn fetch_http_tool_catalog(base_url: &str) -> Result<Vec<HttpToolEntry>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
         .build()
@@ -131,7 +131,7 @@ pub async fn fetch_http_tool_catalog(base_url: &str) -> Result<Vec<HttpToolEntry
 ///
 /// Returns the list of registered tool names. On HTTP/parse error, returns
 /// an `Err` (no partial registration occurs).
-pub async fn install_http_tools_from_catalog(
+pub(crate) async fn install_http_tools_from_catalog(
     registry: &mut ToolRegistry,
     base_url: &str,
     manifest: Option<&super::manifest::PluginManifest>,

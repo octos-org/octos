@@ -47,6 +47,27 @@ use octos_memory::EpisodeStore;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+fn external_request(
+    group_id: &str,
+    session_id: impl Into<String>,
+    profile_id: impl Into<String>,
+    kind: &str,
+) -> MasterContinuationRequest {
+    MasterContinuationRequest::new(
+        group_id,
+        session_id.into(),
+        profile_id.into(),
+        MasterContinuationReason::External(kind.to_owned()),
+        SystemTime::now(),
+    )
+}
+
+fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Insert `key => value` pairs into a metadata map, each value via `json!`.
 macro_rules! meta {
     ($map:expr, $($key:expr => $value:expr),+ $(,)?) => {
@@ -722,71 +743,9 @@ pub(crate) fn install_goal_task_row_settle_listener(supervisor: &octos_agent::Ta
     });
 }
 
-/// #2055 review round 3 — THE one installer for the goal-task-row observer
-/// pair (`on_register` recorder + the named settle listener). Every
-/// production wiring site AND the effect tests go through this function, so
-/// test wiring cannot drift from production wiring: only the goal-binding
-/// RESOLVER differs per site (the per-turn WS path passes a dispatch-time
-/// snapshot; callback-time resolution uses
-/// [`install_goal_task_row_observers_resolving_at_callback`]).
-///
-/// #2056 round 2 (H2b) — registration and reconciliation take SEPARATE
-/// resolvers, because they answer different questions. `resolve_register_
-/// binding` asks "may I record new work against a goal?", which is rightly
-/// active-only. `resolve_restore_binding` asks "whose ledger owns the rows
-/// this supervisor just rebuilt?", which must not be: a paused, blocked,
-/// budget-limited or completed goal keeps its stranded rows, and inheriting
-/// the active-only filter meant the sweep silently did nothing for every one
-/// of them.
-pub(crate) fn install_goal_task_row_observers(
-    supervisor: &octos_agent::TaskSupervisor,
-    profile_data_dir: &Path,
-    resolve_register_binding: impl Fn() -> Option<(String, String)> + Send + Sync + 'static,
-    resolve_restore_binding: impl Fn() -> Option<(String, String)> + Send + Sync + 'static,
-) {
-    let data_dir = profile_data_dir.to_path_buf();
-    supervisor.set_on_register(move |task| {
-        // (goal_id, profile_id); `None` ⇒ no goal bound ⇒ no row — correct
-        // behavior, not an error.
-        let Some((goal_id, profile_id)) = resolve_register_binding() else {
-            return;
-        };
-        default_agent_orchestrator().record_goal_task_registration(
-            &data_dir,
-            &profile_id,
-            &goal_id,
-            task,
-        );
-    });
-    // #2056 — the boot-time reconciliation sweep. Wired HERE rather than at
-    // each `enable_persistence` call site so it cannot drift from the observer
-    // pair it repairs: the supervisor fires it at the end of every restore,
-    // which is the only moment the rebuilt table exists and the ledger is
-    // reachable (octos-agent has no octos-fleet dependency, and
-    // `enable_persistence` is a synchronous `std::io` API that may not park on
-    // SQLite — all ledger I/O below is offloaded). `set_on_restore` also
-    // delivers a restore that already happened before this wiring ran.
-    let restore_data_dir = profile_data_dir.to_path_buf();
-    supervisor.set_on_restore(move |restored| {
-        let Some((goal_id, profile_id)) = resolve_restore_binding() else {
-            return;
-        };
-        default_agent_orchestrator().reconcile_goal_task_rows_after_restore(
-            &restore_data_dir,
-            &profile_id,
-            &goal_id,
-            restored,
-        );
-    });
-    install_goal_task_row_settle_listener(supervisor);
-}
-
-/// #8 — [`install_goal_task_row_observers`] with the restore callback body
-/// SUPPLIED rather than derived from a binding resolver, so several
-/// restore-time consumers can compose inside the SINGLE `on_restore` slot
-/// (reconciliation + peer adoption). Registration observer and settle
-/// listener are identical to the resolver variant.
-pub(crate) fn install_goal_task_row_observers_composed(
+/// Restore consumers share a single callback slot. Compose them at
+/// installation so each sees the restored table.
+pub(crate) fn install_peer_restore_observers_composed(
     supervisor: &octos_agent::TaskSupervisor,
     profile_data_dir: &Path,
     resolve_register_binding: impl Fn() -> Option<(String, String)> + Send + Sync + 'static,
@@ -846,50 +805,31 @@ fn install_goal_task_row_observers_resolving_at_callback_composed(
             .active_goal_id(&register_session, &register_profile)
             .map(|goal_id| (goal_id, register_profile.clone()))
     };
-    match extra_restore_consumer {
-        None => {
-            let restore_session = session_id.clone();
-            let restore_profile = profile_id.to_owned();
-            install_goal_task_row_observers(
-                supervisor,
-                profile_data_dir,
-                register_resolver,
-                move || {
-                    default_agent_orchestrator()
-                        .bound_goal_id(&restore_session, &restore_profile)
-                        .map(|goal_id| (goal_id, restore_profile.clone()))
-                },
-            );
-        }
-        Some(extra) => {
-            // ONE `on_restore` slot ⇒ install the COMPOSITE directly, with
-            // no intermediate goal-only install: an earlier goal-only
-            // `set_on_restore` would consume a pending MISSED restore through
-            // the goal-only callback before the composite replaced it, and
-            // the extra consumer would never see that restore.
-            let reconcile_session = session_id.clone();
-            let reconcile_profile = profile_id.to_owned();
-            let reconcile_data_dir = profile_data_dir.to_path_buf();
-            install_goal_task_row_observers_composed(
-                supervisor,
-                profile_data_dir,
-                register_resolver,
-                move |restored| {
-                    if let Some(goal_id) = default_agent_orchestrator()
-                        .bound_goal_id(&reconcile_session, &reconcile_profile)
-                    {
-                        default_agent_orchestrator().reconcile_goal_task_rows_after_restore(
-                            &reconcile_data_dir,
-                            &reconcile_profile,
-                            &goal_id,
-                            restored,
-                        );
-                    }
-                    extra(restored);
-                },
-            );
-        }
-    }
+    // Installing an interim handler could consume a pending restore before
+    // the other consumer is attached, so compose both into one handler.
+    let reconcile_session = session_id.clone();
+    let reconcile_profile = profile_id.to_owned();
+    let reconcile_data_dir = profile_data_dir.to_path_buf();
+    install_peer_restore_observers_composed(
+        supervisor,
+        profile_data_dir,
+        register_resolver,
+        move |restored| {
+            if let Some(goal_id) =
+                default_agent_orchestrator().bound_goal_id(&reconcile_session, &reconcile_profile)
+            {
+                default_agent_orchestrator().reconcile_goal_task_rows_after_restore(
+                    &reconcile_data_dir,
+                    &reconcile_profile,
+                    &goal_id,
+                    restored,
+                );
+            }
+            if let Some(extra) = &extra_restore_consumer {
+                extra(restored);
+            }
+        },
+    );
 }
 
 /// #2055 review round 3 — [`install_goal_task_row_observers`] with the
@@ -912,61 +852,6 @@ pub(crate) fn install_goal_task_row_observers_resolving_at_callback(
     );
 }
 
-/// #14 (codex round 2, item A) — the WS per-turn path wires the composed
-/// installer with its OWN dispatch-time resolvers (the turn-scoped goal
-/// binding snapshot the gateway shape resolves at callback time), so it
-/// needs [`install_goal_task_row_observers_resolving_at_callback_composed`]
-/// under a callable name. Pure alias; the resolve-at-callback convenience
-/// above and the goal-only variant below both delegate to the same body.
-///
-/// #15 RA-3 — the WS per-turn supervisor wires this COMPOSED variant with an
-/// on_restore that reconciles the goal task rows against the RAW `restored`
-/// slice it is handed, i.e. the PRE-adoption snapshot — inconsistent with the
-/// callback resolver variant below, which reconciles `get_all_tasks()` AFTER
-/// adoption. That is deliberate and safe: the pre-adoption reconcile is a
-/// NO-OP for the parked (non-terminal) peer rows it would have missed —
-/// `reconcile_goal_task_rows_after_restore` settles only terminal rows, and
-/// parked rows are non-terminal in every snapshot, so reconciling pre- vs
-/// post-adoption makes no difference here. Adoption's own `mark_completed`
-/// fires the change-feed settle (wired by the same installer), which is what
-/// lands the adopted row's ledger flip.
-pub(crate) fn install_peer_restore_observers_composed(
-    supervisor: &octos_agent::TaskSupervisor,
-    profile_data_dir: &Path,
-    resolve_register_binding: impl Fn() -> Option<(String, String)> + Send + Sync + 'static,
-    on_restore: impl Fn(&[octos_agent::BackgroundTask]) + Send + Sync + 'static,
-) {
-    install_goal_task_row_observers_composed(
-        supervisor,
-        profile_data_dir,
-        resolve_register_binding,
-        on_restore,
-    );
-}
-
-/// #8 (continuation-replay review) — the adoption sibling of the goal-task-row
-/// restore observer, deliberately NOT folded into
-/// [`install_goal_task_row_observers`]: `on_restore` is a SINGLE-callback slot,
-/// so two installers must COMPOSE inside one callback rather than both call
-/// `set_on_restore`, and peer adoption has nothing to do with goal bookkeeping.
-/// This installer ADOPTS parked peer rows first
-/// ([`crate::peers::adopt_parked_peer_tasks_with_results`], which re-stashes
-/// each adopted task's goal binding from the staged dir's `goal` file), then
-/// runs the goal reconciliation over the POST-adoption table
-/// (`get_all_tasks()`) — one `set_on_restore`, both consumers, and the
-/// adopted rows reach the ledger as terminal (#14: the #8 order reconciled
-/// the PRE-adoption snapshot and settled nothing for them). Replaces
-/// [`install_goal_task_row_observers_resolving_at_callback`] at every call
-/// site whose supervisor can carry `peer_handoff` rows — same signature, same
-/// resolvers, so a site cannot drift onto the goal-only variant.
-///
-/// The adoption half fires AFTER the restart orphan sweep has parked the
-/// unattributable peer rows (the observer delivers the FINAL rebuilt table),
-/// and is naturally idempotent: it filters on `TaskStatus::Parked`, so an
-/// already-adopted (Completed) row is skipped rather than re-marked terminal.
-/// Ungated: the gateway session actor (which owns the supervisor peer tasks
-/// register against) wires it WITHOUT the `api` feature.
-///
 /// #2353 — takes the supervisor behind its `Arc` so the composed consumer can
 /// capture a `Weak` and upgrade at fire time: a strong structural clone
 /// stored back into the supervisor's own `on_restore` slot would cycle
@@ -1075,10 +960,7 @@ impl InProcessAgentOrchestrator {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, AutonomyRuntimeState> {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock_unpoisoned(&self.shared.state)
     }
 
     /// #1666 residue — register (or clear) the per-project goal-store scope
@@ -1106,11 +988,7 @@ impl InProcessAgentOrchestrator {
         // goal_scopes lock — the two locks must never nest in that order
         // anywhere else, and this way they never nest at all.
         let gc_live_goal_keys = self.goal_key_snapshot_for_scope_gc();
-        let mut scopes = self
-            .shared
-            .goal_scopes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut scopes = lock_unpoisoned(&self.shared.goal_scopes);
         // Same injective encoding as `scoped_goal_key`, evaluated under THIS
         // lock so it reflects exactly the registration below.
         let registered_key = match scope.as_deref() {
@@ -1147,11 +1025,7 @@ impl InProcessAgentOrchestrator {
         // #1973 fix-round 4b — GC snapshot BEFORE the goal_scopes lock (see
         // `set_goal_scope`).
         let gc_live_goal_keys = self.goal_key_snapshot_for_scope_gc();
-        let mut scopes = self
-            .shared
-            .goal_scopes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut scopes = lock_unpoisoned(&self.shared.goal_scopes);
         let registered = match scopes.entry(session_id.0.clone()) {
             Entry::Occupied(_) => false,
             Entry::Vacant(slot) => {
@@ -1174,11 +1048,7 @@ impl InProcessAgentOrchestrator {
     /// what serializes access to this set (it is never locked together with
     /// anything else).
     fn mark_scope_wire_live(&self, session_id: &SessionKey) {
-        self.shared
-            .live_goal_scope_wires
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session_id.0.clone());
+        lock_unpoisoned(&self.shared.live_goal_scope_wires).insert(session_id.0.clone());
     }
 
     /// #1973 fix-round 4b — the scoped-goal keys currently in the store, for
@@ -1221,11 +1091,7 @@ impl InProcessAgentOrchestrator {
         };
         // …merge + write-back UNDER it, so no registration can interleave
         // between the merge and the flush.
-        let mut scopes = self
-            .shared
-            .goal_scopes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut scopes = lock_unpoisoned(&self.shared.goal_scopes);
         for (wire, scope) in loaded {
             scopes.entry(wire).or_insert(scope);
         }
@@ -1262,11 +1128,7 @@ impl InProcessAgentOrchestrator {
         let to_write: HashMap<&String, &String> = match gc_live_goal_keys {
             None => scopes.iter().collect(),
             Some(goal_keys) => {
-                let live = self
-                    .shared
-                    .live_goal_scope_wires
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let live = lock_unpoisoned(&self.shared.live_goal_scope_wires);
                 scopes
                     .iter()
                     .filter(|(wire, scope)| {
@@ -1300,10 +1162,7 @@ impl InProcessAgentOrchestrator {
     /// fleet-keeper re-seed uses it to gate a scoped seed on the wire's goal
     /// scope being absent (so a pair is only ever seeded into a FRESH wire).
     pub(crate) fn goal_scope(&self, session_id: &SessionKey) -> Option<String> {
-        self.shared
-            .goal_scopes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock_unpoisoned(&self.shared.goal_scopes)
             .get(session_id.0.as_str())
             .cloned()
     }
@@ -1314,11 +1173,7 @@ impl InProcessAgentOrchestrator {
     /// byte-for-byte (same NUL-separated, injective encoding) so the goal store
     /// isolates cwds exactly as the ledger already isolates transcripts.
     pub(crate) fn scoped_goal_key(&self, session_id: &SessionKey) -> SessionKey {
-        let scopes = self
-            .shared
-            .goal_scopes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let scopes = lock_unpoisoned(&self.shared.goal_scopes);
         match scopes.get(session_id.0.as_str()) {
             Some(scope) => SessionKey(format!("{}\u{0}~cwd-{scope}", session_id.0)),
             None => session_id.clone(),
@@ -1515,11 +1370,7 @@ impl InProcessAgentOrchestrator {
     /// retry at all: the fleet stayed `Ready` with no keeper wake for the
     /// whole boot even when the persist failure was transient.
     pub(crate) fn stash_fleet_wake_retry(&self, request: MasterContinuationRequest) {
-        self.shared
-            .fleet_wake_retry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(request);
+        lock_unpoisoned(&self.shared.fleet_wake_retry).push(request);
     }
 
     /// #1973 fix D — re-attempt every stashed boot-resume wake ONCE through
@@ -1534,11 +1385,7 @@ impl InProcessAgentOrchestrator {
     /// disk-full-then-freed) to clear, with no sleep on the boot path.
     pub(crate) fn retry_stashed_fleet_wakes(&self) -> usize {
         let stashed: Vec<MasterContinuationRequest> = {
-            let mut retry = self
-                .shared
-                .fleet_wake_retry
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut retry = lock_unpoisoned(&self.shared.fleet_wake_retry);
             std::mem::take(&mut *retry)
         };
         if stashed.is_empty() {
@@ -2124,7 +1971,6 @@ impl InProcessAgentOrchestrator {
                     Some(&session_id),
                     Some(&profile_id),
                     Some(("agent_id", agent_id.as_str())),
-                    true,
                 ));
             }
         }
@@ -2457,16 +2303,7 @@ impl InProcessAgentOrchestrator {
         contract: DispatchContextContract,
     ) -> Result<Value, RpcError> {
         let mut state = self.state();
-        let request = AgentRequest {
-            agent_id: agent_id.to_owned(),
-            session_id: Some(session_id.clone()),
-            profile_id: profile_id.to_owned(),
-        };
-        let agent = state
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| agent_not_found_error(&request))?;
-        ensure_agent_control_scope(agent, Some(session_id), profile_id)?;
+        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
         agent.context_contract = Some(contract);
         agent.updated_at_ms = now_ms();
         Ok(autonomy_agent_json(agent))
@@ -2481,16 +2318,7 @@ impl InProcessAgentOrchestrator {
         last_task: Option<String>,
     ) -> Result<Value, RpcError> {
         let mut state = self.state();
-        let request = AgentRequest {
-            agent_id: agent_id.to_owned(),
-            session_id: Some(session_id.clone()),
-            profile_id: profile_id.to_owned(),
-        };
-        let agent = state
-            .agents
-            .get(agent_id)
-            .ok_or_else(|| agent_not_found_error(&request))?;
-        ensure_agent_control_scope(agent, Some(session_id), profile_id)?;
+        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
         let mut agent = agent.clone();
         agent.status = status.to_owned();
         if let Some(last_task) = last_task {
@@ -2521,16 +2349,7 @@ impl InProcessAgentOrchestrator {
         progress_percent: Option<u8>,
     ) -> Result<Value, RpcError> {
         let mut state = self.state();
-        let request = AgentRequest {
-            agent_id: agent_id.to_owned(),
-            session_id: Some(session_id.clone()),
-            profile_id: profile_id.to_owned(),
-        };
-        let agent = state
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| agent_not_found_error(&request))?;
-        ensure_agent_control_scope(agent, Some(session_id), profile_id)?;
+        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
         if !is_agent_terminal_status(&agent.status) {
             agent.status = "running".to_owned();
         }
@@ -2558,16 +2377,7 @@ impl InProcessAgentOrchestrator {
         text: &str,
     ) -> Result<(), RpcError> {
         let mut state = self.state();
-        let request = AgentRequest {
-            agent_id: agent_id.to_owned(),
-            session_id: Some(session_id.clone()),
-            profile_id: profile_id.to_owned(),
-        };
-        let agent = state
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| agent_not_found_error(&request))?;
-        ensure_agent_control_scope(agent, Some(session_id), profile_id)?;
+        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
         agent.output.push_str(text);
         agent.updated_at_ms = now_ms();
         Ok(())
@@ -2591,16 +2401,7 @@ impl InProcessAgentOrchestrator {
         text: &str,
     ) -> Result<bool, RpcError> {
         let mut state = self.state();
-        let request = AgentRequest {
-            agent_id: agent_id.to_owned(),
-            session_id: Some(session_id.clone()),
-            profile_id: profile_id.to_owned(),
-        };
-        let agent = state
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| agent_not_found_error(&request))?;
-        ensure_agent_control_scope(agent, Some(session_id), profile_id)?;
+        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
         if !agent.output.is_empty() {
             return Ok(false);
         }
@@ -2627,16 +2428,7 @@ impl InProcessAgentOrchestrator {
         text: &str,
     ) -> Result<bool, RpcError> {
         let mut state = self.state();
-        let request = AgentRequest {
-            agent_id: agent_id.to_owned(),
-            session_id: Some(session_id.clone()),
-            profile_id: profile_id.to_owned(),
-        };
-        let agent = state
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| agent_not_found_error(&request))?;
-        ensure_agent_control_scope(agent, Some(session_id), profile_id)?;
+        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
         agent.output.clear();
         agent.output.push_str(text);
         agent.updated_at_ms = now_ms();
@@ -2651,16 +2443,7 @@ impl InProcessAgentOrchestrator {
         artifacts: Vec<AgentArtifactRecord>,
     ) -> Result<Value, RpcError> {
         let mut state = self.state();
-        let request = AgentRequest {
-            agent_id: agent_id.to_owned(),
-            session_id: Some(session_id.clone()),
-            profile_id: profile_id.to_owned(),
-        };
-        let agent = state
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| agent_not_found_error(&request))?;
-        ensure_agent_control_scope(agent, Some(session_id), profile_id)?;
+        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
         agent.artifacts = artifacts;
         agent.updated_at_ms = now_ms();
         let agent = agent.clone();
@@ -3435,10 +3218,8 @@ impl InProcessAgentOrchestrator {
     ) {
         // This reconcile remains a metadata/base sync, not a second charge or
         // an unconditional reason to create a ledger for a non-peer goal.
-        let ledger_path = Self::goal_ledger_dir(ledger_data_dir).join(format!(
-            "{}.db",
-            sanitize_filename_for_ledger(&snapshot.goal_id)
-        ));
+        let ledger_path =
+            Self::goal_ledger_dir(ledger_data_dir).join(ledger_file_name(&snapshot.goal_id));
         if !ledger_path.is_file() {
             return;
         }
@@ -3563,10 +3344,7 @@ impl InProcessAgentOrchestrator {
                 return;
             }
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let now = current_epoch_ms() as i64;
         match ledger.claim_main_tree_owner(goal_id, now) {
             Ok(owner) if owner != goal_id => tracing::info!(
                 owner = %owner,
@@ -3925,60 +3703,12 @@ impl InProcessAgentOrchestrator {
         )
     }
 
-    // ── evo-goal-verifier: bounded verification wrapper (spec v4 Decision 1) ──
-
-    /// The single shared recovery entry for goal-completion verification.
-    ///
-    /// v4 layering: the FREE function
-    /// ([`run_goal_completion_verifier_with_usage`]) performs exactly ONE
-    /// provider call and classifies it; this wrapper owns everything that
-    /// needs orchestrator state — the persistent same-evidence gate, the
-    /// per-attempt charge, the budget gate, the ≤2-attempt retry loop and
-    /// the ledger append. All four call sites (goal_update tool, the two
-    /// ui-protocol sentinels, the session-actor sentinel) route through
-    /// here so the gate/charge/append logic exists exactly once.
-    ///
-    /// Order of operations (gate precedence is deliberate — read failure
-    /// fail-closes BEFORE any cooldown logic, because an unreadable ledger
-    /// cannot be trusted to gate anything):
-    /// 1. compute `evidence_digest` (domain-labelled, length-bounded) and
-    ///    the full `VerifierScope` (data_dir storage identity + cwd-scoped
-    ///    session + profile + goal_id — VG-SCOPE: the persistent path and
-    ///    every record are bound to the whole tuple, so another session /
-    ///    profile can never replay this scope's durable Done);
-    /// 2. read the ledger — IO error / truncated tail / unknown version /
-    ///    foreign scope or goal_id → fail-closed diagnostic (no new chat,
-    ///    no Done, goal stays open);
-    /// 3. no matching (scope, digest) record → proceed; the persistent
-    ///    path also consults the in-process overlay (a previous append
-    ///    failure on this scope+digest replays inside the infra cooldown
-    ///    instead of re-spending against the same bad storage);
-    /// 4. semantic outcomes (done / insufficient_evidence /
-    ///    invalid_response) → replay permanently (idempotent verdicts);
-    /// 5. infra outcomes (call_failed / empty_response) → replay only
-    ///    within the 10-minute cooldown; after it a new call is allowed
-    ///    (a recovered provider must not stay wedged by a stale transient
-    ///    record);
-    /// 6. per-scope in-flight reservation (single-flight) — two concurrent
-    ///    gate misses share one provider call (NOT an append mutex, and no
-    ///    orchestrator state lock is held across the await);
-    /// 7. VG-PREFLIGHT: with a data_dir, prove the ledger is appendable
-    ///    (create dirs, open create+append, sync) BEFORE any provider
-    ///    chat — unusable storage fail-closes with 0 chats / 0 attempts /
-    ///    0 charge, no matter how often it is called;
-    /// 8. attempt 1 → charge its usage immediately → budget gate
-    ///    (`goal.status == active`, snapshot-bound goal_id) → retry once
-    ///    only for retryable CallFailed / EmptyResponse;
-    /// 9. append the outcome; write failure fail-closes (a Done that
-    ///    cannot be persisted is reported as a diagnostic failure, the
-    ///    goal stays open — the attempt's usage is already charged, which
-    ///    is the honest cost of the real call that happened) and is
-    ///    mirrored into the overlay so the SAME bad storage is not
-    ///    re-spent on every call.
-    ///
-    /// A truncated-tail ledger does NOT self-heal: fail-closed here is an
-    /// intentional one-time manual intervention point (repair or remove the
-    /// jsonl). The diagnostic names the path so operators can act on it.
+    /// Goal-completion verification shared by the goal_update tool and the
+    /// three sentinel call sites: at most `VERIFIER_MAX_ATTEMPTS` calls of
+    /// [`run_goal_completion_verifier_with_usage`], each charged to the goal
+    /// as soon as it returns. A retry happens only for a retryable call
+    /// failure or an empty response, and only while the snapshotted goal is
+    /// still active.
     pub(crate) async fn verify_goal_completion_bounded(
         &self,
         session_id: &SessionKey,
@@ -3988,84 +3718,8 @@ impl InProcessAgentOrchestrator {
         evidence: &str,
         data_dir: Option<&std::path::Path>,
     ) -> crate::autonomy::goal_loop_runtime::GoalVerifierOutcome {
-        use crate::autonomy::goal_loop_runtime::{
-            GoalCompletionVerdict, GoalVerifierFailureKind, GoalVerifierOutcome,
-        };
-
-        let digest = verifier_evidence_digest(&snapshot.objective, evidence, snapshot.revision);
-        let scope = self.verifier_scope(data_dir, session_id, profile_id, &snapshot.goal_id);
-
-        // ── single-flight — outer defect ①/④: a REAL per-scope async mutex.
-        // The registry's std map lock is held ONLY for the get-or-insert
-        // clone (never across an await); the returned owned guard IS held
-        // across the whole gate-read → preflight → attempts → append
-        // section. A second caller for the SAME scope parks on
-        // `lock_owned().await`, then re-reads the gate INSIDE the lock — it
-        // sees the first caller's freshly appended record and replays it
-        // instead of issuing a second provider chat. Different scopes
-        // (session / profile / goal_id / data_dir) never wait on each
-        // other. No raw pointers, no no-op RAII counter guard.
-        let _scope_guard = verifier_scope_guard(&scope.fingerprint).await;
-
-        // Read gate INSIDE the async lock (outer defect ④: the old code
-        // read the gate before reserving, so two concurrent callers could
-        // both see Miss and both chat).
-        match self.verifier_gate_lookup(data_dir, &scope, &digest).await {
-            VerifierGateLookup::FailClosed(diagnostic) => {
-                return GoalVerifierOutcome {
-                    verdict: GoalCompletionVerdict::NotDone {
-                        reason: diagnostic.clone(),
-                    },
-                    kind: Some(GoalVerifierFailureKind::CallFailed),
-                    attempts: 0,
-                    replayed: false,
-                    replayed_of_ts_ms: None,
-                    diagnostic: Some(diagnostic),
-                };
-            }
-            VerifierGateLookup::Replay(record) => {
-                // Replay: no new call, no charge, usage=0/attempts=0, the
-                // historical source ts is surfaced for the caller.
-                return GoalVerifierOutcome {
-                    verdict: record.verdict,
-                    kind: record.kind,
-                    attempts: 0,
-                    replayed: true,
-                    replayed_of_ts_ms: Some(record.ts_ms),
-                    diagnostic: None,
-                };
-            }
-            VerifierGateLookup::Miss => {}
-        }
-
-        // ── VG-PREFLIGHT: with a data_dir, prove the ledger is appendable
-        // BEFORE any provider chat (still inside the single-flight guard).
-        // Unusable storage fail-closes here with zero spend — previously
-        // the IO checks only ran at append time, AFTER the chat, so a
-        // read-only ledger dir was paid one provider call per invocation
-        // forever.
-        if let Some(data_dir) = data_dir {
-            let ledger_path = verifier_ledger_path(data_dir, &scope.fingerprint);
-            if let Err(diagnostic) = verifier_ledger_preflight(data_dir, &ledger_path).await {
-                return GoalVerifierOutcome {
-                    verdict: GoalCompletionVerdict::NotDone {
-                        reason: diagnostic.clone(),
-                    },
-                    kind: Some(GoalVerifierFailureKind::CallFailed),
-                    attempts: 0,
-                    replayed: false,
-                    replayed_of_ts_ms: None,
-                    diagnostic: Some(diagnostic),
-                };
-            }
-        }
-
-        // ── bounded loop: at most TWO single calls. Retry only for
-        // retryable CallFailed or EmptyResponse, and only while the goal is
-        // still active after the previous per-attempt charge.
+        use crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind;
         let mut attempts: u32 = 0;
-        let mut usage = octos_llm::TokenUsage::default();
-        let (verdict, outcome_kind, missing_evidence, call_error, record_reason);
         loop {
             attempts += 1;
             let call = run_goal_completion_verifier_with_usage(
@@ -4074,8 +3728,6 @@ impl InProcessAgentOrchestrator {
                 evidence,
             )
             .await;
-            // Per-attempt charge BEFORE the budget decision (spec v4):
-            // the attempt's tokens are real spend the moment it returns.
             let _ = self.charge_goal_verifier_usage(
                 session_id,
                 profile_id,
@@ -4083,138 +3735,22 @@ impl InProcessAgentOrchestrator {
                 &call.usage,
                 data_dir,
             );
-            usage = sum_token_usage(&usage, &call.usage);
-            let retry = matches!(
-                call.kind,
-                Some(GoalVerifierFailureKind::CallFailed)
-                    | Some(GoalVerifierFailureKind::EmptyResponse)
-            ) && (call.kind != Some(GoalVerifierFailureKind::CallFailed)
-                || call.call_error_retryable)
+            let retryable = match call.kind {
+                Some(GoalVerifierFailureKind::CallFailed) => call.call_error_retryable,
+                Some(GoalVerifierFailureKind::EmptyResponse) => true,
+                _ => false,
+            };
+            if retryable
                 && attempts < VERIFIER_MAX_ATTEMPTS
-                && self.goal_status_is_active(session_id, profile_id, snapshot);
-            if retry {
+                && self.goal_status_is_active(session_id, profile_id, snapshot)
+            {
                 continue;
             }
-            // PR-2273 P2-③: an InvalidResponse verdict carries its bounded
-            // raw-quote reason ONLY in `NotDone.reason`. Persist it into
-            // the NEW `reason` column (ROOT #1: NOT `missing_evidence` —
-            // that field keeps its parser semantics and stuffing a
-            // protocol error there would disguise it as missing evidence).
-            // The reader prefers `reason`, then falls back to the v3
-            // legacy columns (missing_evidence → error → outcome).
-            record_reason = match (&call.verdict, call.kind) {
-                (
-                    GoalCompletionVerdict::NotDone { reason },
-                    Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::InvalidResponse),
-                ) => Some(reason.clone()),
-                _ => None,
-            };
-            call_error = call.call_error;
-            verdict = call.verdict;
-            outcome_kind = call.kind;
-            missing_evidence = call.missing_evidence;
-            break;
-        }
-
-        // ── append the outcome (fail-closed on write error).
-        let ts_ms = current_epoch_ms();
-        if let Err(diagnostic) = self
-            .verifier_ledger_append(
-                data_dir,
-                &scope,
-                VerifierLedgerRecord {
-                    version: VERIFIER_LEDGER_VERSION,
-                    scope: scope.fingerprint.clone(),
-                    goal_id: snapshot.goal_id.clone(),
-                    ts_ms,
-                    outcome: match (&verdict, outcome_kind) {
-                        (GoalCompletionVerdict::Done, _) => {
-                            crate::autonomy::goal_loop_runtime::GOAL_VERIFIER_OUTCOME_DONE
-                                .to_owned()
-                        }
-                        (_, Some(kind)) => kind.as_str().to_owned(),
-                        (_, None) => "invalid_response".to_owned(),
-                    },
-                    attempts,
-                    usage: usage.clone(),
-                    missing_evidence: missing_evidence.clone(),
-                    reason: record_reason.clone(),
-                    error: call_error.clone(),
-                    evidence_digest: digest.clone(),
-                    replayed: false,
-                },
-                CachedVerdict {
-                    verdict: verdict.clone(),
-                    kind: outcome_kind,
-                    ts_ms,
-                },
-            )
-            .await
-        {
-            // Composite outcome (k3 round-3 suggestion B): a Done verdict
-            // that could not be persisted is NOT reported as success — the
-            // gate would then replay a Done the ledger never stored. The
-            // failure is mirrored into the in-process overlay (infra class,
-            // 10-minute cooldown) so the SAME bad storage is not paid a
-            // fresh provider call on every invocation (VG-PREFLIGHT covers
-            // the common open-failure case before any chat; this covers
-            // write/flush/sync failures the preflight cannot detect).
-            if data_dir.is_some() {
-                verifier_memory_cache_insert(
-                    &scope.fingerprint,
-                    &digest,
-                    CachedVerdict {
-                        verdict: GoalCompletionVerdict::NotDone {
-                            reason: diagnostic.clone(),
-                        },
-                        kind: Some(GoalVerifierFailureKind::CallFailed),
-                        ts_ms,
-                    },
-                );
-            }
-            tracing::error!(goal_id = %snapshot.goal_id, %diagnostic, "verifier ledger write failed (fail-closed)");
-            return GoalVerifierOutcome {
-                verdict: GoalCompletionVerdict::NotDone {
-                    reason: diagnostic.clone(),
-                },
-                kind: Some(GoalVerifierFailureKind::CallFailed),
+            return crate::autonomy::goal_loop_runtime::GoalVerifierOutcome {
+                verdict: call.verdict,
+                kind: call.kind,
                 attempts,
-                replayed: false,
-                replayed_of_ts_ms: None,
-                diagnostic: Some(diagnostic),
             };
-        }
-
-        GoalVerifierOutcome {
-            verdict,
-            kind: outcome_kind,
-            attempts,
-            replayed: false,
-            replayed_of_ts_ms: None,
-            diagnostic: None,
-        }
-    }
-
-    /// The full real scope of one verification (VG-SCOPE): data_dir storage
-    /// identity + cwd-scoped session + profile + goal_id, fingerprinted
-    /// once. Used for the ledger path, the record's `scope` field, the
-    /// single-flight registry key and the memory-cache key.
-    fn verifier_scope(
-        &self,
-        data_dir: Option<&std::path::Path>,
-        session_id: &SessionKey,
-        profile_id: &str,
-        goal_id: &str,
-    ) -> VerifierScope {
-        let storage_identity = data_dir
-            .map(verifier_storage_identity)
-            .unwrap_or_else(|| "<memory>".to_owned());
-        let session_scope = self.scoped_goal_key(session_id).0;
-        let fingerprint =
-            verifier_scope_fingerprint(&storage_identity, &session_scope, profile_id, goal_id);
-        VerifierScope {
-            goal_id: goal_id.to_owned(),
-            fingerprint,
         }
     }
 
@@ -4251,255 +3787,6 @@ impl InProcessAgentOrchestrator {
                     && g.status == "active"
             })
             .unwrap_or(false)
-    }
-
-    /// Read-side gate: look up the last record for (scope, digest) — must
-    /// be called while holding the scope's single-flight guard, so a
-    /// concurrent same-scope caller re-reads AFTER the first one's append.
-    async fn verifier_gate_lookup(
-        &self,
-        data_dir: Option<&std::path::Path>,
-        scope: &VerifierScope,
-        digest: &str,
-    ) -> VerifierGateLookup {
-        let Some(data_dir) = data_dir else {
-            // No data_dir — legacy ephemeral session: a REAL in-memory
-            // cache keyed by (full scope fingerprint, digest) (outer
-            // defect ②). The second call with identical evidence replays
-            // attempts=0/usage=0 instead of re-chattering. Explicitly NOT
-            // restart-durable — annotated as such, never claimed
-            // persistent. Same infra cooldown semantics as the JSONL path
-            // (outer fix ②).
-            return verifier_memory_cache_lookup(&scope.fingerprint, digest);
-        };
-        let path = verifier_ledger_path(data_dir, &scope.fingerprint);
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return VerifierGateLookup::Miss;
-            }
-            Err(err) => {
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger unreadable ({}): {err} — refusing to verify without the gate; repair or remove the file",
-                    path.display()
-                ));
-            }
-        };
-        // Parse strictly (outer defect ③ + VG-SCOPE): an unparseable tail
-        // line, an unknown `version`, a record whose `scope` fingerprint or
-        // `goal_id` does not belong in this file, or an unknown `outcome`
-        // string is a fail-closed condition (never fall back to an old
-        // Done; never accept a foreign scope's/goal's Done; never map
-        // unknown outcomes onto InsufficientEvidence).
-        let mut last_for_digest: Option<VerifierLedgerRecord> = None;
-        for (idx, line) in bytes.split(|b| *b == b'\n').enumerate() {
-            if line.is_empty() {
-                continue;
-            }
-            let value: serde_json::Value = match serde_json::from_slice(line) {
-                Ok(value) => value,
-                Err(err) => {
-                    return VerifierGateLookup::FailClosed(format!(
-                        "verifier ledger line {} corrupt ({}): {err} — refusing to verify without the gate; repair or remove the file",
-                        idx + 1,
-                        path.display()
-                    ));
-                }
-            };
-            let version = value.get("version").and_then(|v| v.as_u64());
-            if version != Some(u64::from(VERIFIER_LEDGER_VERSION)) {
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger line {} has unknown version {version:?} (expected {VERIFIER_LEDGER_VERSION}, {}): refusing to verify without the gate; repair or remove the file",
-                    idx + 1,
-                    path.display()
-                ));
-            }
-            let record: VerifierLedgerRecord = match serde_json::from_value(value) {
-                Ok(record) => record,
-                Err(err) => {
-                    return VerifierGateLookup::FailClosed(format!(
-                        "verifier ledger line {} invalid ({}): {err} — refusing to verify without the gate; repair or remove the file",
-                        idx + 1,
-                        path.display()
-                    ));
-                }
-            };
-            if record.scope != scope.fingerprint {
-                // Every line in `<scope-fingerprint>.jsonl` must belong to
-                // that exact scope (data_dir identity + cwd-scoped session
-                // + profile + goal_id). A foreign scope means the file was
-                // merged, moved, hard-linked or tampered with — fail closed
-                // rather than accept another session's/profile's Done.
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger line {} carries a scope foreign to this ledger ({}): refusing to verify; repair or remove the file",
-                    idx + 1,
-                    path.display()
-                ));
-            }
-            if record.goal_id != scope.goal_id {
-                // Belt-and-braces under the scope check: the goal_id text
-                // must also match. A foreign goal_id means the file was
-                // merged, moved or tampered with — fail closed rather than
-                // accept another goal's Done.
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger line {} carries goal_id {:?} foreign to this ledger ({}, {}): refusing to verify; repair or remove the file",
-                    idx + 1,
-                    record.goal_id,
-                    scope.goal_id,
-                    path.display()
-                ));
-            }
-            if !matches!(
-                record.outcome.as_str(),
-                "done"
-                    | "call_failed"
-                    | "empty_response"
-                    | "invalid_response"
-                    | "insufficient_evidence"
-            ) {
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger line {} has unknown outcome {:?} ({}): refusing to verify without the gate; repair or remove the file",
-                    idx + 1,
-                    record.outcome,
-                    path.display()
-                ));
-            }
-            if record.evidence_digest != digest {
-                continue;
-            }
-            // Infra outcomes replay only within the cooldown window;
-            // semantic outcomes replay permanently.
-            if record.outcome == "call_failed" || record.outcome == "empty_response" {
-                let age_ms = current_epoch_ms().saturating_sub(record.ts_ms);
-                if age_ms > VERIFIER_INFRA_COOLDOWN_MS {
-                    continue;
-                }
-            }
-            last_for_digest = Some(record);
-        }
-        match last_for_digest {
-            None => {
-                // No replayable ledger record: consult the in-process
-                // overlay — a previous append FAILURE on this scope+digest
-                // is remembered there (infra class, 10-minute cooldown) so
-                // storage that cannot persist is not paid a fresh provider
-                // call on every invocation.
-                verifier_memory_cache_lookup(&scope.fingerprint, digest)
-            }
-            Some(record) => {
-                let kind = match record.outcome.as_str() {
-                    crate::autonomy::goal_loop_runtime::GOAL_VERIFIER_OUTCOME_DONE => None,
-                    "call_failed" => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::CallFailed),
-                    "empty_response" => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::EmptyResponse),
-                    "invalid_response" => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::InvalidResponse),
-                    // The outcome string was validated against the five
-                    // known values above, so this arm is exactly
-                    // "insufficient_evidence" — never a silent fallback for
-                    // unknown outcomes (outer defect ③).
-                    _ => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::InsufficientEvidence),
-                };
-                let verdict = if kind.is_none() {
-                    GoalCompletionVerdict::Done
-                } else {
-                    // PR-2273 P2-③ reader: prefer the persisted bounded
-                    // `reason` (new rows), then the v3 legacy fallbacks —
-                    // missing_evidence (insufficient_evidence rows),
-                    // error (call_failed rows), bare outcome (old
-                    // invalid_response rows carry no detail).
-                    GoalCompletionVerdict::NotDone {
-                        reason: record
-                            .reason
-                            .clone()
-                            .or_else(|| record.missing_evidence.clone())
-                            .or_else(|| record.error.clone())
-                            .unwrap_or_else(|| record.outcome.clone()),
-                    }
-                };
-                VerifierGateLookup::Replay(ReplayedVerdict {
-                    verdict,
-                    kind,
-                    ts_ms: record.ts_ms,
-                })
-            }
-        }
-    }
-
-    /// Append one record to the per-scope verifier ledger JSONL (fail-closed
-    /// on any IO error — the caller surfaces the diagnostic and keeps the
-    /// goal open).
-    async fn verifier_ledger_append(
-        &self,
-        data_dir: Option<&std::path::Path>,
-        scope: &VerifierScope,
-        record: VerifierLedgerRecord,
-        cached: CachedVerdict,
-    ) -> Result<(), String> {
-        let Some(data_dir) = data_dir else {
-            // No data_dir — legacy ephemeral session: remember the verdict
-            // in the REAL in-memory cache (outer defect ②) keyed by
-            // (full scope fingerprint, digest). Non-durable by construction
-            // (process-local); never claimed persistent.
-            verifier_memory_cache_insert(&scope.fingerprint, &record.evidence_digest, cached);
-            return Ok(());
-        };
-        let path = verifier_ledger_path(data_dir, &scope.fingerprint);
-        // Append-time IO recheck (brief ⑤). The wrapper already ran
-        // `verifier_ledger_preflight` BEFORE any provider chat; this is the
-        // same check re-run at append time so a data_dir that broke between
-        // preflight and append is still fail-closed. Creation/recording
-        // failure is fail-closed (the caller turns the Err into a NotDone
-        // diagnostic, preserving usage, never reporting Done).
-        if let Err(err) = tokio::fs::create_dir_all(data_dir).await {
-            return Err(format!(
-                "verifier data dir create failed ({}): {err}",
-                data_dir.display()
-            ));
-        }
-        let dir_meta = tokio::fs::metadata(data_dir).await.map_err(|err| {
-            format!(
-                "verifier data dir unreadable ({}): {err}",
-                data_dir.display()
-            )
-        })?;
-        if !dir_meta.is_dir() {
-            return Err(format!(
-                "verifier data dir is not a directory ({})",
-                data_dir.display()
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            if let Err(err) = tokio::fs::create_dir_all(parent).await {
-                return Err(format!(
-                    "verifier ledger dir create failed ({}): {err}",
-                    parent.display()
-                ));
-            }
-        }
-        let mut line = serde_json::to_vec(&record)
-            .map_err(|err| format!("verifier ledger serialize failed: {err}"))?;
-        line.push(b'\n');
-        use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await
-            .map_err(|err| format!("verifier ledger open failed ({}): {err}", path.display()))?;
-        file.write_all(&line)
-            .await
-            .map_err(|err| format!("verifier ledger write failed ({}): {err}", path.display()))?;
-        // Durable completion point (brief ⑤): the append is not 'recorded'
-        // until the bytes are flushed AND synced to the storage device. A
-        // crash between write_all and sync could otherwise lose a Done
-        // verdict while the caller already reported it. Sync failure is
-        // fail-closed like every other IO failure here.
-        file.flush()
-            .await
-            .map_err(|err| format!("verifier ledger flush failed ({}): {err}", path.display()))?;
-        file.sync_all()
-            .await
-            .map_err(|err| format!("verifier ledger sync failed ({}): {err}", path.display()))?;
-        Ok(())
     }
 
     /// #979 / M15-C2 — after a goal-driven turn finishes, re-queue
@@ -4557,12 +3844,11 @@ impl InProcessAgentOrchestrator {
         profile_id: &str,
         signal: &SpawnOnlyFailureSignal,
     ) -> MasterContinuationEnqueueOutcome {
-        let mut request = MasterContinuationRequest::new(
+        let mut request = external_request(
             SPAWN_ONLY_FAILURE_GROUP,
             session_id.to_string(),
             profile_id.to_owned(),
-            MasterContinuationReason::External(SPAWN_ONLY_FAILURE_EXTERNAL_KIND.to_owned()),
-            SystemTime::now(),
+            SPAWN_ONLY_FAILURE_EXTERNAL_KIND,
         )
         .with_metadata(SPAWN_ONLY_FAILURE_META_TASK_ID, signal.task_id.clone())
         .with_metadata(SPAWN_ONLY_FAILURE_META_TOOL_NAME, signal.tool_name.clone())
@@ -4685,12 +3971,11 @@ impl InProcessAgentOrchestrator {
         message: &str,
         inputs: Option<String>,
     ) -> PeerSendInputEnqueueOutcome {
-        let mut request = MasterContinuationRequest::new(
+        let mut request = external_request(
             PEER_SEND_INPUT_GROUP,
             target_session.to_string(),
             profile_id.to_owned(),
-            MasterContinuationReason::External(PEER_SEND_INPUT_EXTERNAL_KIND.to_owned()),
-            SystemTime::now(),
+            PEER_SEND_INPUT_EXTERNAL_KIND,
         )
         .with_metadata(PEER_SEND_INPUT_META_MESSAGE, message.to_owned())
         .with_metadata(PEER_SEND_INPUT_META_SLUG, slug.to_owned())
@@ -4731,12 +4016,11 @@ impl InProcessAgentOrchestrator {
         envelope: &str,
     ) -> PeerSendInputEnqueueOutcome {
         let kind = crate::peers::workspace_team::MESSAGE_KIND;
-        let request = MasterContinuationRequest::new(
+        let request = external_request(
             kind,
             target_session.to_string(),
             profile_id.to_owned(),
-            MasterContinuationReason::External(kind.to_owned()),
-            SystemTime::now(),
+            kind,
         )
         .with_metadata("envelope", envelope.to_owned())
         .with_dedupe_key(format!(
@@ -4788,12 +4072,11 @@ impl InProcessAgentOrchestrator {
         owned_slugs: &[String],
         peer_count: usize,
     ) -> MasterContinuationEnqueueOutcome {
-        let request = MasterContinuationRequest::new(
+        let request = external_request(
             PEER_FLEET_SYNTHESIS_GROUP,
             master_session.to_string(),
             profile_id.to_owned(),
-            MasterContinuationReason::External(PEER_FLEET_SYNTHESIS_EXTERNAL_KIND.to_owned()),
-            SystemTime::now(),
+            PEER_FLEET_SYNTHESIS_EXTERNAL_KIND,
         )
         .with_metadata(PEER_FLEET_SYNTHESIS_META_PEER_COUNT, peer_count.to_string())
         // Carry the OWNED slugs so the prompt scopes `peer_gather` to this
@@ -4843,12 +4126,11 @@ impl InProcessAgentOrchestrator {
         park_kind: &str,
         prompt_summary: &str,
     ) -> MasterContinuationEnqueueOutcome {
-        let request = MasterContinuationRequest::new(
+        let request = external_request(
             PEER_AWAITING_INPUT_GROUP,
             master_session.to_string(),
             profile_id.to_owned(),
-            MasterContinuationReason::External(PEER_AWAITING_INPUT_EXTERNAL_KIND.to_owned()),
-            SystemTime::now(),
+            PEER_AWAITING_INPUT_EXTERNAL_KIND,
         )
         .with_metadata(PEER_AWAITING_INPUT_META_SLUG, slug.to_owned())
         .with_metadata(PEER_AWAITING_INPUT_META_KIND, park_kind.to_owned())
@@ -4884,12 +4166,11 @@ impl InProcessAgentOrchestrator {
         outcome: &str,
         content_summary: &str,
     ) -> MasterContinuationEnqueueOutcome {
-        let request = MasterContinuationRequest::new(
+        let request = external_request(
             PEER_AWAITING_INPUT_GROUP,
             master_session.to_string(),
             profile_id.to_owned(),
-            MasterContinuationReason::External(GOAL_PROGRESS_EXTERNAL_KIND.to_owned()),
-            SystemTime::now(),
+            GOAL_PROGRESS_EXTERNAL_KIND,
         )
         .with_metadata("goal_id".to_owned(), goal_id.to_owned())
         .with_metadata("peer_slug".to_owned(), peer_slug.to_owned())
@@ -4982,12 +4263,11 @@ impl InProcessAgentOrchestrator {
                 ts_str.hash(&mut hasher);
                 steer_text.hash(&mut hasher);
                 let content_hash = format!("{:016x}", hasher.finish());
-                let request = MasterContinuationRequest::new(
+                let request = external_request(
                     PEER_AWAITING_INPUT_GROUP,
                     session_id.to_owned(),
                     profile_id.to_owned(),
-                    MasterContinuationReason::External(STEER_EXTERNAL_KIND.to_owned()),
-                    SystemTime::now(),
+                    STEER_EXTERNAL_KIND,
                 )
                 .with_metadata(STEER_META_TEXT.to_owned(), steer_text)
                 .with_metadata(STEER_META_ENQUEUED_TS.to_owned(), ts_str.to_owned())
@@ -5041,12 +4321,11 @@ impl InProcessAgentOrchestrator {
         target_session: &SessionKey,
         profile_id: &str,
     ) -> MasterContinuationEnqueueOutcome {
-        let request = MasterContinuationRequest::new(
+        let request = external_request(
             PEER_AWAITING_INPUT_GROUP,
             target_session.to_string(),
             profile_id.to_owned(),
-            MasterContinuationReason::External(STEER_EXTERNAL_KIND.to_owned()),
-            SystemTime::now(),
+            STEER_EXTERNAL_KIND,
         )
         .with_dedupe_key(format!("steer:{target_session}"));
         let mut state = self.state();
@@ -5175,12 +4454,11 @@ impl InProcessAgentOrchestrator {
             // "neither" — and the redundant old is handled by the freshness gate
             // (+ dedup) on the next drain. `restore`'s completed-only skip means
             // the tombstone is what prevents a restart re-delivering the old.
-            let mut request = MasterContinuationRequest::new(
+            let mut request = external_request(
                 PEER_SEND_INPUT_GROUP,
                 new_session_str.clone(),
                 profile_id.to_owned(),
-                MasterContinuationReason::External(PEER_SEND_INPUT_EXTERNAL_KIND.to_owned()),
-                SystemTime::now(),
+                PEER_SEND_INPUT_EXTERNAL_KIND,
             )
             .with_metadata(PEER_SEND_INPUT_META_MESSAGE, message)
             .with_metadata(PEER_SEND_INPUT_META_SLUG, slug.to_owned())
@@ -5518,16 +4796,7 @@ impl InProcessAgentOrchestrator {
             .get(&key)
             .filter(|goal| goal.profile_id == profile_id)
         {
-            Some(goal) => json!({
-                "status": goal.status,
-                "goal_id": goal.goal_id,
-                "objective": goal.objective,
-                "tokens_used": goal.tokens_used,
-                "token_budget": goal.token_budget,
-                "tokens_remaining": goal.token_budget.saturating_sub(goal.tokens_used),
-                "time_used_seconds": goal.time_used_seconds,
-                "continuations_used": goal.continuations_used,
-            }),
+            Some(goal) => model_goal_json(goal),
             None => json!({ "status": "none" }),
         }
     }
@@ -5558,23 +4827,17 @@ impl InProcessAgentOrchestrator {
         let originator_scoped = self.scoped_goal_key(&SessionKey(originator_session.to_owned()));
         let state = self.state();
         let found = state.goals.iter().find(|(key, goal)| {
-            goal.goal_id == goal_id
-                && goal.profile_id == profile_id
-                && (**key == originator_scoped
-                    || key.to_string() == originator_session
-                    || key.base_key() == originator_session)
+            goal_owned_by(
+                key,
+                goal,
+                goal_id,
+                profile_id,
+                &originator_scoped,
+                originator_session,
+            )
         });
         match found {
-            Some((_key, goal)) => json!({
-                "status": goal.status,
-                "goal_id": goal.goal_id,
-                "objective": goal.objective,
-                "tokens_used": goal.tokens_used,
-                "token_budget": goal.token_budget,
-                "tokens_remaining": goal.token_budget.saturating_sub(goal.tokens_used),
-                "time_used_seconds": goal.time_used_seconds,
-                "continuations_used": goal.continuations_used,
-            }),
+            Some((_key, goal)) => model_goal_json(goal),
             None => json!({ "status": "none" }),
         }
     }
@@ -5696,7 +4959,7 @@ impl InProcessAgentOrchestrator {
         goal_id: &str,
     ) -> Vec<Value> {
         let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        let ledger_path = ledger_dir.join(format!("{}.db", sanitize_filename_for_ledger(goal_id)));
+        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
         if !ledger_path.is_file() {
             return Vec::new();
         }
@@ -5747,7 +5010,7 @@ impl InProcessAgentOrchestrator {
         goal_id: &str,
     ) -> Option<Value> {
         let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        let ledger_path = ledger_dir.join(format!("{}.db", sanitize_filename_for_ledger(goal_id)));
+        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
         if !ledger_path.is_file() {
             return None;
         }
@@ -6052,10 +5315,7 @@ impl InProcessAgentOrchestrator {
         if std::fs::create_dir_all(&ledger_dir).is_err() {
             return;
         }
-        let ledger_path = ledger_dir.join(format!(
-            "{}.db",
-            sanitize_filename_for_ledger(&snapshot.goal_id)
-        ));
+        let ledger_path = ledger_dir.join(ledger_file_name(&snapshot.goal_id));
         let opened = if retry_contended_open {
             octos_fleet::GoalLedger::open_with_busy_retry(&ledger_path)
         } else {
@@ -6130,10 +5390,7 @@ impl InProcessAgentOrchestrator {
             );
             return;
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = current_epoch_ms();
         let decision = octos_fleet::Decision {
             decision_id: format!("dec-{}-{}", snapshot.goal_id, uuid::Uuid::now_v7()),
             goal_id: snapshot.goal_id.clone(),
@@ -6219,8 +5476,7 @@ impl InProcessAgentOrchestrator {
             if std::fs::create_dir_all(&ledger_dir).is_err() {
                 return;
             }
-            let ledger_path =
-                ledger_dir.join(format!("{}.db", sanitize_filename_for_ledger(&goal_id)));
+            let ledger_path = ledger_dir.join(ledger_file_name(&goal_id));
             // #2084 — retry the open once with busy-retry before dropping:
             // a transient lock/contention must not silently discard the charge.
             let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
@@ -6264,10 +5520,7 @@ impl InProcessAgentOrchestrator {
             if std::fs::create_dir_all(&ledger_dir).is_err() {
                 return;
             }
-            let ledger_path = ledger_dir.join(format!(
-                "{}.db",
-                sanitize_filename_for_ledger(&base_snapshot.goal_id)
-            ));
+            let ledger_path = ledger_dir.join(ledger_file_name(&base_snapshot.goal_id));
             // #2084 — retry the open once with busy-retry before dropping:
             // a transient lock/contention must not silently discard the charge.
             let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
@@ -6359,10 +5612,7 @@ impl InProcessAgentOrchestrator {
         if std::fs::create_dir_all(&ledger_dir).is_err() {
             return;
         }
-        let ledger_path = ledger_dir.join(format!(
-            "{}.db",
-            sanitize_filename_for_ledger(&snapshot.goal_id)
-        ));
+        let ledger_path = ledger_dir.join(ledger_file_name(&snapshot.goal_id));
         let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
             Ok(ledger) => ledger,
             Err(error) => {
@@ -6391,10 +5641,7 @@ impl InProcessAgentOrchestrator {
             );
             return;
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = current_epoch_ms();
         let decision = octos_fleet::Decision {
             decision_id: format!("dec-{}-{}", snapshot.goal_id, uuid::Uuid::now_v7()),
             goal_id: snapshot.goal_id.clone(),
@@ -6473,13 +5720,11 @@ impl InProcessAgentOrchestrator {
             let removed = match state.goals.get(&key) {
                 Some(goal) if goal.profile_id == request.profile_id => state.goals.remove(&key),
                 Some(_) => {
-                    return Err(autonomy_error(
+                    return Err(scoped_error(
                         kinds::GOAL_UNAVAILABLE,
                         "goal is outside the requested profile scope",
-                        Some(&request.session_id),
-                        Some(&request.profile_id),
-                        None,
-                        true,
+                        &request.session_id,
+                        &request.profile_id,
                     ));
                 }
                 None => None,
@@ -6678,11 +5923,14 @@ impl InProcessAgentOrchestrator {
                 .goals
                 .iter_mut()
                 .find(|(key, goal)| {
-                    goal.goal_id == goal_id
-                        && goal.profile_id == profile_id
-                        && (**key == originator_scoped
-                            || key.to_string() == originator_session
-                            || key.base_key() == originator_session)
+                    goal_owned_by(
+                        key,
+                        goal,
+                        goal_id,
+                        profile_id,
+                        &originator_scoped,
+                        originator_session,
+                    )
                 })
                 .map(|(key, goal)| {
                     goal.tokens_used = goal.tokens_used.saturating_add(cost_tokens);
@@ -6735,7 +5983,7 @@ impl InProcessAgentOrchestrator {
                 ledger_dir.display()
             )
         })?;
-        let ledger_path = ledger_dir.join(format!("{}.db", sanitize_filename_for_ledger(goal_id)));
+        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
         let ledger = octos_fleet::GoalLedger::open(&ledger_path)
             .map_err(|e| format!("failed to open goal ledger {}: {e}", ledger_path.display()))?;
         // FK constraint: findings reference goals(goal_id). Refresh metadata
@@ -6745,10 +5993,7 @@ impl InProcessAgentOrchestrator {
         ledger
             .charge_goal_counters(&goal_row, cost_tokens, 0)
             .map_err(|error| format!("failed to settle peer goal charge: {error}"))?;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = current_epoch_ms();
         // FK constraint: findings with task_id reference tasks(task_id), so
         // we must ALSO upsert a task stub when task_id is Some (codex PR
         // review merge blocker). Same minimal-stub pattern as goals above.
@@ -6757,16 +6002,13 @@ impl InProcessAgentOrchestrator {
         // and this stub must PRESERVE it rather than rely on a swallowed
         // UNIQUE violation.
         if let Some(task_id_str) = task_id {
-            let task_stub = octos_fleet::Task {
-                task_id: task_id_str.to_owned(),
-                goal_id: goal_id.to_owned(),
-                title: String::new(), // unknown at this layer
-                detail: String::new(),
-                status: "running".to_owned(),
-                assigned_peer: Some(peer_slug.to_owned()),
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            };
+            let task_stub = running_task_row(
+                task_id_str.to_owned(),
+                goal_id.to_owned(),
+                String::new(),
+                Some(peer_slug.to_owned()),
+                now_ms,
+            );
             let _ = ledger.create_task_if_absent(&task_stub);
         }
         let finding_id = format!("peer-{}-{}", peer_slug, uuid::Uuid::now_v7());
@@ -6792,10 +6034,7 @@ impl InProcessAgentOrchestrator {
             // #1965 — the peer turn's REAL spend (already charged to the
             // master goal above), not a hardcoded 0.
             cost_tokens,
-            created_at_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
+            created_at_ms: current_epoch_ms(),
             created_by: format!("peer:{peer_slug}"),
         };
         ledger
@@ -6871,29 +6110,23 @@ impl InProcessAgentOrchestrator {
             tracing::warn!(error = %e, "write-grant denial: cannot create ledger dir; dropping finding");
             return;
         }
-        let ledger_path = ledger_dir.join(format!("{}.db", sanitize_filename_for_ledger(&goal_id)));
+        let ledger_path = ledger_dir.join(ledger_file_name(&goal_id));
         let Ok(ledger) = octos_fleet::GoalLedger::open(&ledger_path) else {
             tracing::warn!(path = %ledger_path.display(), "write-grant denial: cannot open ledger; dropping finding");
             return;
         };
         // FK: goals row before findings; task stub before a task-scoped finding.
         let _ = ledger.upsert_goal_counter_base(&goal_row);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = current_epoch_ms();
         // #2055 — if-absent upsert preserves a registration-created (and
         // possibly already-settled) row; see model_goal_record_peer_finding.
-        let task_stub = octos_fleet::Task {
-            task_id: task_id.clone(),
-            goal_id: goal_id.clone(),
-            title: String::new(),
-            detail: String::new(),
-            status: "running".to_owned(),
-            assigned_peer: None,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-        };
+        let task_stub = running_task_row(
+            task_id.clone(),
+            goal_id.clone(),
+            String::new(),
+            None,
+            now_ms,
+        );
         let _ = ledger.create_task_if_absent(&task_stub);
         let finding = octos_fleet::Finding {
             rowid: None,
@@ -6959,11 +6192,14 @@ impl InProcessAgentOrchestrator {
                 .goals
                 .iter()
                 .find(|(key, goal)| {
-                    goal.goal_id == goal_id
-                        && goal.profile_id == profile_id
-                        && (**key == originator_scoped
-                            || key.to_string() == originator_session
-                            || key.base_key() == originator_session)
+                    goal_owned_by(
+                        key,
+                        goal,
+                        goal_id,
+                        profile_id,
+                        &originator_scoped,
+                        originator_session,
+                    )
                 })
                 .map(|(_, goal)| goal_ledger_row(goal))
         };
@@ -6981,32 +6217,26 @@ impl InProcessAgentOrchestrator {
                 ledger_dir.display()
             )
         })?;
-        let ledger_path = ledger_dir.join(format!("{}.db", sanitize_filename_for_ledger(goal_id)));
+        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
         let ledger = octos_fleet::GoalLedger::open(&ledger_path)
             .map_err(|e| format!("failed to open goal ledger {}: {e}", ledger_path.display()))?;
         // FK constraint: escalations reference goals(goal_id) — upsert the goal
         // row (with REAL fields, #1957) BEFORE appending an escalation.
         let _ = ledger.upsert_goal_counter_base(&goal_row);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = current_epoch_ms();
         // FK constraint: escalations with task_id reference tasks(task_id),
         // so we must ALSO upsert a task stub when task_id is Some (codex PR
         // review merge blocker). Same minimal-stub pattern as findings above.
         // #2055 — if-absent upsert preserves a registration-created (and
         // possibly already-settled) row.
         if let Some(task_id_str) = task_id {
-            let task_stub = octos_fleet::Task {
-                task_id: task_id_str.to_owned(),
-                goal_id: goal_id.to_owned(),
-                title: String::new(),
-                detail: String::new(),
-                status: "running".to_owned(),
-                assigned_peer: Some(peer_slug.to_owned()),
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            };
+            let task_stub = running_task_row(
+                task_id_str.to_owned(),
+                goal_id.to_owned(),
+                String::new(),
+                Some(peer_slug.to_owned()),
+                now_ms,
+            );
             let _ = ledger.create_task_if_absent(&task_stub);
         }
         let escalation_id = format!("esc-{}-{}", peer_slug, uuid::Uuid::now_v7());
@@ -7020,10 +6250,7 @@ impl InProcessAgentOrchestrator {
             status: "open".to_owned(),
             default_action: None,
             default_after_secs: None,
-            created_at_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
+            created_at_ms: current_epoch_ms(),
             resolved_at_ms: None,
             resolved_by: None,
             resolution: None,
@@ -7070,17 +6297,13 @@ impl InProcessAgentOrchestrator {
         resolution: &str,
         resolved_by: &str,
     ) -> Result<usize, String> {
-        let ledger_path = Self::goal_ledger_dir(profile_data_dir)
-            .join(format!("{}.db", sanitize_filename_for_ledger(goal_id)));
+        let ledger_path = Self::goal_ledger_dir(profile_data_dir).join(ledger_file_name(goal_id));
         if !ledger_path.exists() {
             return Ok(0);
         }
         let ledger = octos_fleet::GoalLedger::open(&ledger_path)
             .map_err(|e| format!("failed to open goal ledger {}: {e}", ledger_path.display()))?;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let now_ms = current_epoch_ms() as i64;
         ledger
             .resolve_escalation(peer_slug, resolution, resolved_by, now_ms)
             .map_err(|e| format!("failed to resolve peer escalation: {e}"))
@@ -7102,7 +6325,7 @@ impl InProcessAgentOrchestrator {
         goal_id: &str,
     ) -> Vec<Value> {
         let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        let ledger_path = ledger_dir.join(format!("{}.db", sanitize_filename_for_ledger(goal_id)));
+        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
         if !ledger_path.is_file() {
             return Vec::new();
         }
@@ -7263,8 +6486,7 @@ impl InProcessAgentOrchestrator {
         profile_data_dir: &std::path::Path,
         goal_id: &str,
     ) -> std::path::PathBuf {
-        Self::goal_ledger_dir(profile_data_dir)
-            .join(format!("{}.db", sanitize_filename_for_ledger(goal_id)))
+        Self::goal_ledger_dir(profile_data_dir).join(ledger_file_name(goal_id))
     }
 
     /// #2055 — goal binding for ledger task-row creation on an autonomous
@@ -7419,11 +6641,7 @@ impl InProcessAgentOrchestrator {
         mut binding: GoalTaskLedgerBinding,
         replace_existing: bool,
     ) -> Option<u64> {
-        let mut bindings = self
-            .shared
-            .goal_task_ledger_bindings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
         if !replace_existing && bindings.contains_key(task_id) {
             return None;
         }
@@ -7459,16 +6677,13 @@ impl InProcessAgentOrchestrator {
             return;
         }
         let now = now_ms_u64();
-        let row = octos_fleet::Task {
-            task_id: task_id.to_owned(),
-            goal_id: binding.goal_row.goal_id.clone(),
-            title: binding.title.clone(),
-            detail: String::new(),
-            status: "running".to_owned(),
-            assigned_peer: binding.assigned_peer.clone(),
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
+        let row = running_task_row(
+            task_id.to_owned(),
+            binding.goal_row.goal_id.clone(),
+            binding.title.clone(),
+            binding.assigned_peer.clone(),
+            now,
+        );
         let written = octos_fleet::GoalLedger::open_with_busy_retry(binding.ledger_path())
             .and_then(|ledger| {
                 ledger.create_goal_if_absent(&binding.goal_row)?;
@@ -7735,11 +6950,7 @@ impl InProcessAgentOrchestrator {
         // closure into the blocking core, so even a closure that never runs
         // (pool/runtime shutdown) releases it on drop.
         let fetched = {
-            let mut bindings = self
-                .shared
-                .goal_task_ledger_bindings
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
             match bindings.get_mut(&task.id) {
                 Some(entry) => {
                     entry.in_flight += 1;
@@ -7776,11 +6987,7 @@ impl InProcessAgentOrchestrator {
     /// generation-matched: a re-stashed entry (bumped generation) starts its
     /// own flight accounting, and a stale chain's release must not touch it.
     fn release_goal_task_settle_flight(&self, task_id: &str, generation: u64) {
-        let mut bindings = self
-            .shared
-            .goal_task_ledger_bindings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
         if let Some(entry) = bindings.get_mut(task_id)
             && entry.generation == generation
         {
@@ -7807,11 +7014,7 @@ impl InProcessAgentOrchestrator {
         task_id: &str,
         generation: u64,
     ) -> Option<GoalTaskSettleFlightGuard> {
-        let mut bindings = self
-            .shared
-            .goal_task_ledger_bindings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
         match bindings.get_mut(task_id) {
             Some(entry) if entry.generation == generation => {
                 entry.in_flight += 1;
@@ -7875,11 +7078,7 @@ impl InProcessAgentOrchestrator {
         let _flight_guard = flight;
         // Staleness fence — see the doc comment.
         {
-            let bindings = self
-                .shared
-                .goal_task_ledger_bindings
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
             if bindings.get(task_id).map(|entry| entry.generation) != Some(binding.generation) {
                 tracing::debug!(
                     task_id,
@@ -7892,16 +7091,13 @@ impl InProcessAgentOrchestrator {
         }
         let ledger_dir = Self::goal_ledger_dir(&binding.profile_data_dir);
         let now = now_ms_u64();
-        let seed_row = octos_fleet::Task {
-            task_id: task_id.to_owned(),
-            goal_id: binding.goal_row.goal_id.clone(),
-            title: binding.title.clone(),
-            detail: String::new(),
-            status: "running".to_owned(),
-            assigned_peer: binding.assigned_peer.clone(),
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
+        let seed_row = running_task_row(
+            task_id.to_owned(),
+            binding.goal_row.goal_id.clone(),
+            binding.title.clone(),
+            binding.assigned_peer.clone(),
+            now,
+        );
         let written = std::fs::create_dir_all(&ledger_dir)
             .map_err(|error| eyre::eyre!("ledger dir unavailable: {error}"))
             .and_then(|()| octos_fleet::GoalLedger::open_with_busy_retry(binding.ledger_path()))
@@ -7912,11 +7108,7 @@ impl InProcessAgentOrchestrator {
             });
         match written {
             Ok(moved) => {
-                let mut bindings = self
-                    .shared
-                    .goal_task_ledger_bindings
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
                 // Every map mutation below is generation-gated (round 5): a
                 // re-stash between this chain's fence and its success means
                 // the entry — and its flight accounting — belongs to the new
@@ -8038,26 +7230,22 @@ impl InProcessAgentOrchestrator {
     /// opportunistically from registration and settle map touches; no
     /// background sweeper.
     fn purge_expired_goal_task_bindings(&self) {
-        self.shared
-            .goal_task_ledger_bindings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|task_id, binding| {
-                // Round 5 — an entry with a settle flight in progress is
-                // NEVER purged, however expired: dropping it would make the
-                // chain's staleness fence kill a queued/backing-off
-                // correction (right fence, wrong victim).
-                if binding.in_flight > 0 {
-                    return true;
+        lock_unpoisoned(&self.shared.goal_task_ledger_bindings).retain(|task_id, binding| {
+            // Round 5 — an entry with a settle flight in progress is
+            // NEVER purged, however expired: dropping it would make the
+            // chain's staleness fence kill a queued/backing-off
+            // correction (right fence, wrong victim).
+            if binding.in_flight > 0 {
+                return true;
+            }
+            match binding.retained_since {
+                Some(retained_since) => {
+                    retained_since.elapsed() < PROVISIONAL_CORRECTION_RETENTION
+                        || octos_agent::task_is_live(task_id)
                 }
-                match binding.retained_since {
-                    Some(retained_since) => {
-                        retained_since.elapsed() < PROVISIONAL_CORRECTION_RETENTION
-                            || octos_agent::task_is_live(task_id)
-                    }
-                    None => true,
-                }
-            });
+                None => true,
+            }
+        });
     }
 
     /// #1857 PR 5a — stash the controller workspace binding on the goal record
@@ -8238,6 +7426,31 @@ impl InProcessAgentOrchestrator {
         Ok(())
     }
 
+    fn keeper_fleet_id(
+        &self,
+        key: &SessionKey,
+        profile_id: &str,
+        pool: Option<&Arc<FleetWorkerPool>>,
+        what: &str,
+        no_fleet: &str,
+    ) -> Result<String, String> {
+        let state = self.state();
+        let goal = keeper_goal(&state, key, profile_id, pool, what)?;
+        goal.fleet_id.clone().ok_or_else(|| no_fleet.to_owned())
+    }
+
+    async fn owned_fleet(
+        &self,
+        fleet_id: &str,
+        key: &SessionKey,
+        profile_id: &str,
+    ) -> Result<Fleet, String> {
+        let Some(store) = self.fleet_store() else {
+            return Err("fleet kernel store is not available".to_owned());
+        };
+        Self::resolve_owned_fleet(Arc::new(store), fleet_id, key, profile_id).await
+    }
+
     /// #1857 PR 5a — `goal_plan` tool: lazily create the durable fleet this goal
     /// drives and decompose the objective onto `tasks`. Idempotent — a goal that
     /// already has a `fleet_id` returns "already planned" rather than recreating
@@ -8275,22 +7488,7 @@ impl InProcessAgentOrchestrator {
             goal_revision,
         ) = {
             let state = self.state();
-            let Some(goal) = state.goals.get(&key) else {
-                return Err("no goal is set for this session".to_owned());
-            };
-            if goal.profile_id != profile_id {
-                return Err("goal is outside this profile's scope".to_owned());
-            }
-            if let Some(pool) = &pool {
-                if goal.profile_id != pool.keeper_profile_id() {
-                    return Err(format!(
-                        "fleet dispatch is only available for the keeper profile `{}` in v1 \
-                         (this goal is on profile `{}`)",
-                        pool.keeper_profile_id(),
-                        goal.profile_id,
-                    ));
-                }
-            }
+            let goal = keeper_goal(&state, &key, profile_id, pool.as_ref(), "fleet dispatch is")?;
             (
                 goal.fleet_id.clone(),
                 goal.controller_workspace_root.clone(),
@@ -8451,40 +7649,22 @@ impl InProcessAgentOrchestrator {
         // bound keeper profile can fence a cross-profile goal (mirrors
         // `model_create_fleet_plan`), then reuse the same handle to dispatch.
         let pool = self.fleet_pool();
-        let fleet_id = {
-            let state = self.state();
-            let Some(goal) = state.goals.get(&key) else {
-                return Err("no goal is set for this session".to_owned());
-            };
-            if goal.profile_id != profile_id {
-                return Err("goal is outside this profile's scope".to_owned());
-            }
-            if let Some(pool) = &pool {
-                if goal.profile_id != pool.keeper_profile_id() {
-                    return Err(format!(
-                        "fleet dispatch is only available for the keeper profile `{}` in v1 \
-                         (this goal is on profile `{}`)",
-                        pool.keeper_profile_id(),
-                        goal.profile_id,
-                    ));
-                }
-            }
-            goal.fleet_id.clone().ok_or_else(|| {
-                "this goal has no fleet plan yet — call goal_plan first".to_owned()
-            })?
-        };
+        let fleet_id = self.keeper_fleet_id(
+            &key,
+            profile_id,
+            pool.as_ref(),
+            "fleet dispatch is",
+            "this goal has no fleet plan yet — call goal_plan first",
+        )?;
         let Some(pool) = pool else {
             return Err(
                 "fleet worker pool is not available (serve boot did not build it)".to_owned(),
             );
         };
-        let Some(store) = self.fleet_store() else {
-            return Err("fleet kernel store is not available".to_owned());
-        };
         // #1857 PR 5a fix (H3) — validate + bind through the ONE ownership gate:
         // a stale/foreign binding must never dispatch someone else's tasks or
         // wake the wrong controller.
-        let fleet = Self::resolve_owned_fleet(Arc::new(store), &fleet_id, &key, profile_id).await?;
+        let fleet = self.owned_fleet(&fleet_id, &key, profile_id).await?;
         let ready = fleet
             .ready_tasks(now_ms)
             .await
@@ -8569,33 +7749,15 @@ impl InProcessAgentOrchestrator {
         // Fetch the pool BEFORE the state lock so its bound keeper profile can
         // fence a cross-profile goal (mirrors `model_dispatch_fleet`).
         let pool = self.fleet_pool();
-        let fleet_id = {
-            let state = self.state();
-            let Some(goal) = state.goals.get(&key) else {
-                return Err("no goal is set for this session".to_owned());
-            };
-            if goal.profile_id != profile_id {
-                return Err("goal is outside this profile's scope".to_owned());
-            }
-            if let Some(pool) = &pool {
-                if goal.profile_id != pool.keeper_profile_id() {
-                    return Err(format!(
-                        "fleet grants are only available for the keeper profile `{}` in v1 \
-                         (this goal is on profile `{}`)",
-                        pool.keeper_profile_id(),
-                        goal.profile_id,
-                    ));
-                }
-            }
-            goal.fleet_id
-                .clone()
-                .ok_or_else(|| "this goal has no fleet plan yet — nothing to grant".to_owned())?
-        };
-        let Some(store) = self.fleet_store() else {
-            return Err("fleet kernel store is not available".to_owned());
-        };
+        let fleet_id = self.keeper_fleet_id(
+            &key,
+            profile_id,
+            pool.as_ref(),
+            "fleet grants are",
+            "this goal has no fleet plan yet — nothing to grant",
+        )?;
         // THE ownership gate — before any edit, mirrors dispatch/snapshot.
-        let fleet = Self::resolve_owned_fleet(Arc::new(store), &fleet_id, &key, profile_id).await?;
+        let fleet = self.owned_fleet(&fleet_id, &key, profile_id).await?;
 
         // The task must be Blocked on a pending escalation — reject a grant on a
         // task that isn't actually waiting (a stale/duplicate approval).
@@ -8700,33 +7862,15 @@ impl InProcessAgentOrchestrator {
     ) -> Result<Value, String> {
         let key = self.scoped_goal_key(session_id);
         let pool = self.fleet_pool();
-        let fleet_id = {
-            let state = self.state();
-            let Some(goal) = state.goals.get(&key) else {
-                return Err("no goal is set for this session".to_owned());
-            };
-            if goal.profile_id != profile_id {
-                return Err("goal is outside this profile's scope".to_owned());
-            }
-            if let Some(pool) = &pool {
-                if goal.profile_id != pool.keeper_profile_id() {
-                    return Err(format!(
-                        "fleet denials are only available for the keeper profile `{}` in v1 \
-                         (this goal is on profile `{}`)",
-                        pool.keeper_profile_id(),
-                        goal.profile_id,
-                    ));
-                }
-            }
-            goal.fleet_id
-                .clone()
-                .ok_or_else(|| "this goal has no fleet plan yet — nothing to deny".to_owned())?
-        };
-        let Some(store) = self.fleet_store() else {
-            return Err("fleet kernel store is not available".to_owned());
-        };
+        let fleet_id = self.keeper_fleet_id(
+            &key,
+            profile_id,
+            pool.as_ref(),
+            "fleet denials are",
+            "this goal has no fleet plan yet — nothing to deny",
+        )?;
         // THE ownership gate — before the terminal deny.
-        let fleet = Self::resolve_owned_fleet(Arc::new(store), &fleet_id, &key, profile_id).await?;
+        let fleet = self.owned_fleet(&fleet_id, &key, profile_id).await?;
         match fleet
             .store()
             .deny_escalation(&fleet_id, task_id, reason, now_ms)
@@ -8847,30 +7991,30 @@ impl InProcessAgentOrchestrator {
         expected_fleet_id: Option<&str>,
     ) -> bool {
         let un_completable = !complete && !failed_tasks.is_empty();
-        if complete {
-            let _ = self
-                .model_transition_goal_at_key(
-                    key,
-                    profile_id,
-                    "complete",
-                    "all fleet tasks accepted",
-                    ledger_data_dir,
-                    expected_fleet_id,
-                    // Fleet-driven transition: no verifier snapshot.
-                    None,
-                )
-                .await;
+        // Kernel acceptance already verifies completed work, so no model
+        // verdict is needed. A failed prerequisite can leave dependents
+        // planned forever, so it blocks the goal instead of waiting.
+        let transition = if complete {
+            Some(("complete", "all fleet tasks accepted".to_owned()))
         } else if un_completable {
+            Some((
+                "blocked",
+                format!(
+                    "fleet cannot complete — task(s) failed and will not re-run without a \
+                     replan: {}",
+                    failed_tasks.join(", ")
+                ),
+            ))
+        } else {
+            None
+        };
+        if let Some((status, reason)) = transition {
             let _ = self
                 .model_transition_goal_at_key(
                     key,
                     profile_id,
-                    "blocked",
-                    &format!(
-                        "fleet cannot complete — task(s) failed and will not re-run without a \
-                         replan: {}",
-                        failed_tasks.join(", ")
-                    ),
+                    status,
+                    &reason,
                     ledger_data_dir,
                     expected_fleet_id,
                     // Fleet-driven transition: no verifier snapshot.
@@ -9427,7 +8571,6 @@ impl InProcessAgentOrchestrator {
                 None,
                 Some(profile_id),
                 Some(("loop_id", loop_id)),
-                true,
             ));
         };
         if loop_record.profile_id != profile_id {
@@ -9437,7 +8580,6 @@ impl InProcessAgentOrchestrator {
                 Some(&loop_record.session_id),
                 Some(profile_id),
                 Some(("loop_id", loop_id)),
-                true,
             ));
         }
         if loop_record.mode != "self_paced" && loop_record.mode != "maintenance" {
@@ -9632,7 +8774,6 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             Some(&agent.session_id),
             Some(&request.profile_id),
             Some(("artifact_id", requested_id)),
-            true,
         ))
     }
 
@@ -9685,13 +8826,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
     fn set_goal(&self, request: GoalSetRequest) -> Result<Value, RpcError> {
         let objective = request.objective.trim();
         if objective.is_empty() || objective.len() > MAX_OBJECTIVE_BYTES {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::GOAL_INVALID_STATE,
                 "goal objective is empty or exceeds backend policy limit",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         let requested_status = request.status.as_deref();
@@ -9706,37 +8845,31 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                 "active" | "paused" | "budget_limited" | "complete" | "blocked"
             )
         }) {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::GOAL_INVALID_STATE,
                 "unsupported goal status",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         let transition_actor = request.transition_actor.as_deref().unwrap_or("user");
         if !matches!(transition_actor, "user" | "backend" | "model") {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::GOAL_INVALID_STATE,
                 "unsupported goal transition actor",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         if request
             .token_budget
             .is_some_and(|token_budget| token_budget > GOAL_MAX_TOKEN_BUDGET)
         {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::AUTONOMY_QUOTA_EXCEEDED,
                 "goal token budget exceeds backend policy limit",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         // Zero-budget consistency (codex LOW): a token_budget of 0 is NOT
@@ -9748,13 +8881,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
         // reject 0 at set time rather than admit that state. This also keeps
         // the over-budget guards below well-defined (budget > 0 everywhere).
         if request.token_budget == Some(0) {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::GOAL_INVALID_STATE,
                 "goal token budget must be greater than zero",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         let now = now_ms();
@@ -9793,13 +8924,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
         }
         let goal = if let Some(goal) = state.goals.get_mut(&key) {
             if goal.profile_id != request.profile_id {
-                return Err(autonomy_error(
+                return Err(scoped_error(
                     kinds::GOAL_UNAVAILABLE,
                     "goal is outside the requested profile scope",
-                    Some(&request.session_id),
-                    Some(&request.profile_id),
-                    None,
-                    true,
+                    &request.session_id,
+                    &request.profile_id,
                 ));
             }
             // #1935 codex round 7 — ATOMIC model-create admission.
@@ -9815,14 +8944,12 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             // must never mutate an unfinished goal. User/backend replace
             // semantics are unchanged.
             if transition_actor == "model" && goal.status != "complete" {
-                return Err(autonomy_error(
+                return Err(scoped_error(
                     kinds::GOAL_INVALID_STATE,
                     "cannot create a new goal because this session has an unfinished goal; \
                      complete or clear the existing goal first",
-                    Some(&request.session_id),
-                    Some(&request.profile_id),
-                    None,
-                    true,
+                    &request.session_id,
+                    &request.profile_id,
                 ));
             }
             let prior_status = goal.status.clone();
@@ -9840,14 +8967,12 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             let effective_budget = request.token_budget.unwrap_or(goal.token_budget);
             let reactivating = requested_status == Some("active") && prior_status != "active";
             if reactivating && effective_budget > 0 && goal.tokens_used >= effective_budget {
-                return Err(autonomy_error(
+                return Err(scoped_error(
                     kinds::AUTONOMY_QUOTA_EXCEEDED,
                     "cannot re-activate a goal that has exhausted its token budget; \
                      resume by raising the token budget above the tokens already used",
-                    Some(&request.session_id),
-                    Some(&request.profile_id),
-                    None,
-                    true,
+                    &request.session_id,
+                    &request.profile_id,
                 ));
             }
             // #1935 codex round 4 (ABA) — every user-path mutation of an
@@ -10024,7 +9149,6 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                     Some(&request.session_id),
                     Some(&request.profile_id),
                     Some(("goal_id", goal_id)),
-                    true,
                 )
             })?;
         Ok(json!({
@@ -10057,13 +9181,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             })
             .count();
         if active_count >= MAX_LOOPS_PER_SESSION {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::AUTONOMY_QUOTA_EXCEEDED,
                 "session has reached the backend loop limit",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         state.next_loop_seq += 1;
@@ -10161,7 +9283,6 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                 request.session_id.as_ref(),
                 Some(&request.profile_id),
                 Some(("loop_id", request.loop_id.as_str())),
-                true,
             ));
         };
         ensure_loop_scope(
@@ -10179,7 +9300,6 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                     .or(Some(&loop_record.session_id)),
                 Some(&request.profile_id),
                 Some(("loop_id", loop_record.loop_id.as_str())),
-                true,
             ));
         }
         let now = now_ms();
@@ -10216,41 +9336,31 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                     "loop": autonomy_loop_json(loop_record)
                 }))
             }
-            LoopControlKind::Pause => {
-                loop_record.status = "paused".into();
-                loop_record.updated_at_ms = now;
-                persist_loop_state_with_store(supervisor_store.as_ref(), loop_record);
-                Ok(json!({
-                    "session_id": loop_record.session_id,
-                    "loop_id": loop_record.loop_id,
-                    "loop": autonomy_loop_json(loop_record),
-                    "ok": true,
-                    "status": loop_record.status
-                }))
-            }
-            LoopControlKind::Resume => {
-                loop_record.status = "active".into();
-                // Re-arm the schedule if it was cleared. A self-paced /
-                // maintenance loop paused between its due-fire (which sets
-                // `next_run_at_ms = None`, agent_orchestrator ~3046) and the
-                // continuation that would re-stamp it (`apply_self_paced_
-                // response`) is left with `next_run_at_ms = None` — and BOTH
-                // due-scans (`due_loop_targets_with_filter` and
-                // `enqueue_due_loop_continuations`) skip a `None` next-run
-                // forever, so the resumed loop would never fire again.
-                // Re-arm to `now + interval` (or `now`, due immediately, for a
-                // pure self-paced loop with no interval) so resume always
-                // yields a schedulable loop. A still-valid future next-run is
-                // left untouched — resume respects the existing schedule.
-                if loop_record.next_run_at_ms.is_none() {
-                    loop_record.next_run_at_ms = Some(
-                        loop_record
-                            .interval_seconds
-                            .and_then(|seconds| i64::try_from(seconds).ok())
-                            .and_then(|seconds| seconds.checked_mul(1_000))
-                            .and_then(|delay_ms| now.checked_add(delay_ms))
-                            .unwrap_or(now),
-                    );
+            LoopControlKind::Pause | LoopControlKind::Resume => {
+                if matches!(request.kind, LoopControlKind::Pause) {
+                    loop_record.status = "paused".into();
+                } else {
+                    loop_record.status = "active".into();
+                    // Re-arm the schedule if it was cleared. A self-paced /
+                    // maintenance loop paused between its due-fire (which sets
+                    // `next_run_at_ms = None`, agent_orchestrator ~3046) and the
+                    // continuation that would re-stamp it (`apply_self_paced_
+                    // response`) is left with `next_run_at_ms = None` — and BOTH
+                    // due-scans (`due_loop_targets_with_filter` and
+                    // `enqueue_due_loop_continuations`) skip a `None` next-run
+                    // forever, so the resumed loop would never fire again.
+                    // Re-arm to `now + interval` (or `now`, due immediately, for a
+                    // pure self-paced loop with no interval) so resume always
+                    // yields a schedulable loop. A still-valid future next-run is
+                    // left untouched — resume respects the existing schedule.
+                    if loop_record.next_run_at_ms.is_none() {
+                        loop_record.next_run_at_ms = Some(
+                            loop_record
+                                .interval_seconds
+                                .and_then(|seconds| next_loop_run_at(now, seconds))
+                                .unwrap_or(now),
+                        );
+                    }
                 }
                 loop_record.updated_at_ms = now;
                 persist_loop_state_with_store(supervisor_store.as_ref(), loop_record);
@@ -10303,12 +9413,8 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                 let loop_id = loop_record.loop_id.clone();
                 let interval_seconds = loop_record.interval_seconds;
                 loop_record.last_run_at_ms = Some(now);
-                loop_record.next_run_at_ms = interval_seconds.and_then(|seconds| {
-                    i64::try_from(seconds)
-                        .ok()
-                        .and_then(|seconds| seconds.checked_mul(1_000))
-                        .and_then(|delay_ms| now.checked_add(delay_ms))
-                });
+                loop_record.next_run_at_ms =
+                    interval_seconds.and_then(|seconds| next_loop_run_at(now, seconds));
                 loop_record.updated_at_ms = now;
                 // Persist the schedule-side timestamp updates regardless
                 // of enqueue outcome (we still attempted a fire).
@@ -10385,13 +9491,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
     /// so create works identically with or without a live tokio context.
     fn create_monitor(&self, request: MonitorCreateRequest) -> Result<Value, RpcError> {
         if let Err(err) = request.spec.validate() {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::MONITOR_INVALID_SPEC,
                 err.to_string(),
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         let now = now_ms();
@@ -10406,13 +9510,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             })
             .count();
         if active_count >= MAX_MONITORS_PER_SESSION {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::AUTONOMY_QUOTA_EXCEEDED,
                 "session has reached the backend monitor limit",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         state.next_monitor_seq += 1;
@@ -10507,7 +9609,6 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                 request.session_id.as_ref(),
                 Some(&request.profile_id),
                 Some(("monitor_id", request.monitor_id.as_str())),
-                true,
             ));
         };
         ensure_monitor_scope(record, request.session_id.as_ref(), &request.profile_id)?;
@@ -10518,7 +9619,6 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                 request.session_id.as_ref().or(Some(&record.session_id)),
                 Some(&request.profile_id),
                 Some(("monitor_id", record.monitor_id.as_str())),
-                true,
             ));
         }
         let now = now_ms();
@@ -10548,7 +9648,6 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                         request.session_id.as_ref().or(Some(&record.session_id)),
                         Some(&request.profile_id),
                         Some(("monitor_id", record.monitor_id.as_str())),
-                        true,
                     ));
                 }
                 record.status = "active".into();
@@ -11263,12 +10362,11 @@ impl InProcessAgentOrchestrator {
         if preview.len() > MONITOR_LINES_PREVIEW_CAP {
             octos_core::truncate_utf8(&mut preview, MONITOR_LINES_PREVIEW_CAP, " [...]");
         }
-        let mut request = MasterContinuationRequest::new(
+        let mut request = external_request(
             MONITOR_FIRED_GROUP,
             session_id.to_string(),
             profile_id.clone(),
-            MasterContinuationReason::External(MONITOR_FIRED_EXTERNAL_KIND.to_owned()),
-            SystemTime::now(),
+            MONITOR_FIRED_EXTERNAL_KIND,
         )
         .with_metadata(MONITOR_META_ID, monitor_id.to_owned())
         .with_metadata(MONITOR_META_NAME, name.clone())
@@ -11665,9 +10763,7 @@ fn monitor_expired_sink_slot() -> &'static StdMutex<Option<MonitorExpiredSink>> 
 /// `api` surface at serve boot; the implementation MUST NOT block (a
 /// bounded-channel `try_send`), since one producer is a watcher task.
 pub(crate) fn set_monitor_expired_sink(sink: MonitorExpiredSink) {
-    let mut slot = monitor_expired_sink_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slot = lock_unpoisoned(monitor_expired_sink_slot());
     *slot = Some(sink);
 }
 
@@ -11702,10 +10798,7 @@ fn monitor_expired_budget_slot() -> &'static StdMutex<HashMap<String, OriginBudg
 /// free-text stream — so the warn line and the counter carry the
 /// visibility instead.
 fn emit_monitor_expired(event: MonitorExpiredEvent) {
-    let sink = monitor_expired_sink_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let sink = lock_unpoisoned(monitor_expired_sink_slot()).clone();
     let Some(sink) = sink else {
         tracing::trace!(
             monitor_id = %event.monitor_id,
@@ -11718,9 +10811,7 @@ fn emit_monitor_expired(event: MonitorExpiredEvent) {
     // early-out.
     let decision = {
         let key = event.session_id.0.clone();
-        let mut budgets = monitor_expired_budget_slot()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut budgets = lock_unpoisoned(monitor_expired_budget_slot());
         cap_admit(
             &mut budgets,
             &key,
@@ -12804,7 +11895,6 @@ fn update_agent_terminal_status(
             request.session_id.as_ref().or(Some(&agent.session_id)),
             Some(&request.profile_id),
             Some(("agent_id", agent.agent_id.as_str())),
-            true,
         );
         if let Some(Value::Object(data)) = error.data.as_mut() {
             data.insert("current_status".into(), json!(agent.status));
@@ -12946,8 +12036,110 @@ fn ensure_entity_scope(
         requested_session_id.or(Some(owner_session_id)),
         Some(profile_id),
         Some(entity),
-        true,
     ))
+}
+
+fn model_goal_json(goal: &AutonomyGoalRecord) -> Value {
+    json!({
+        "status": goal.status,
+        "goal_id": goal.goal_id,
+        "objective": goal.objective,
+        "tokens_used": goal.tokens_used,
+        "token_budget": goal.token_budget,
+        "tokens_remaining": goal.token_budget.saturating_sub(goal.tokens_used),
+        "time_used_seconds": goal.time_used_seconds,
+        "continuations_used": goal.continuations_used,
+    })
+}
+
+/// The goal for a fleet tool call: it must exist, belong to this profile and,
+/// when a pool is installed, to the pool's keeper profile.
+fn keeper_goal<'a>(
+    state: &'a AutonomyRuntimeState,
+    key: &SessionKey,
+    profile_id: &str,
+    pool: Option<&Arc<FleetWorkerPool>>,
+    what: &str,
+) -> Result<&'a AutonomyGoalRecord, String> {
+    let Some(goal) = state.goals.get(key) else {
+        return Err("no goal is set for this session".to_owned());
+    };
+    if goal.profile_id != profile_id {
+        return Err("goal is outside this profile's scope".to_owned());
+    }
+    if let Some(pool) = pool
+        && goal.profile_id != pool.keeper_profile_id()
+    {
+        return Err(format!(
+            "{what} only available for the keeper profile `{}` in v1 \
+             (this goal is on profile `{}`)",
+            pool.keeper_profile_id(),
+            goal.profile_id,
+        ));
+    }
+    Ok(goal)
+}
+
+fn running_task_row(
+    task_id: String,
+    goal_id: String,
+    title: String,
+    assigned_peer: Option<String>,
+    now_ms: u64,
+) -> octos_fleet::Task {
+    octos_fleet::Task {
+        task_id,
+        goal_id,
+        title,
+        detail: String::new(),
+        status: "running".to_owned(),
+        assigned_peer,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    }
+}
+
+/// A peer may name its master by the scoped goal key, the wire id, or the
+/// key's base session.
+fn goal_owned_by(
+    key: &SessionKey,
+    goal: &AutonomyGoalRecord,
+    goal_id: &str,
+    profile_id: &str,
+    originator_scoped: &SessionKey,
+    originator_session: &str,
+) -> bool {
+    goal.goal_id == goal_id
+        && goal.profile_id == profile_id
+        && (key == originator_scoped
+            || key.to_string() == originator_session
+            || key.base_key() == originator_session)
+}
+
+fn scoped_error(
+    kind: &'static str,
+    message: impl Into<String>,
+    session_id: &SessionKey,
+    profile_id: &str,
+) -> RpcError {
+    autonomy_error(kind, message, Some(session_id), Some(profile_id), None)
+}
+
+fn scoped_agent_mut<'a>(
+    state: &'a mut AutonomyRuntimeState,
+    agent_id: &str,
+    session_id: &SessionKey,
+    profile_id: &str,
+) -> Result<&'a mut AutonomyAgentRecord, RpcError> {
+    let agent = state.agents.get_mut(agent_id).ok_or_else(|| {
+        agent_not_found_error(&AgentRequest {
+            agent_id: agent_id.to_owned(),
+            session_id: Some(session_id.clone()),
+            profile_id: profile_id.to_owned(),
+        })
+    })?;
+    ensure_agent_control_scope(agent, Some(session_id), profile_id)?;
+    Ok(agent)
 }
 
 fn ensure_agent_control_scope(
@@ -13006,12 +12198,11 @@ fn cron_fire_request(
     message: &str,
     late: bool,
 ) -> MasterContinuationRequest {
-    MasterContinuationRequest::new(
+    external_request(
         CRON_FIRE_GROUP,
         target_session.to_string(),
         profile_id.to_owned(),
-        MasterContinuationReason::External(CRON_FIRE_EXTERNAL_KIND.to_owned()),
-        SystemTime::now(),
+        CRON_FIRE_EXTERNAL_KIND,
     )
     .with_metadata(CRON_FIRE_META_JOB_ID, job_id.to_owned())
     .with_metadata(CRON_FIRE_META_MESSAGE, message.to_owned())
@@ -13420,11 +12611,9 @@ fn detect_goal_complete_sentinel(content: &str) -> bool {
 pub(crate) struct SingleVerifierCall {
     pub verdict: GoalCompletionVerdict,
     pub kind: Option<crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind>,
-    pub missing_evidence: Option<String>,
     /// Only classified transient provider failures qualify for a retry.
     /// Authentication and quota failures end the attempt sequence.
     pub call_error_retryable: bool,
-    pub call_error: Option<String>,
     pub usage: octos_llm::TokenUsage,
 }
 
@@ -13488,9 +12677,7 @@ objective is fully met, or `NOT_DONE: <short reason>` otherwise."
             SingleVerifierCall {
                 verdict: parsed.verdict,
                 kind: parsed.kind,
-                missing_evidence: parsed.missing_evidence,
                 call_error_retryable: false,
-                call_error: None,
                 usage: response.usage,
             }
         }
@@ -13520,35 +12707,12 @@ objective is fully met, or `NOT_DONE: <short reason>` otherwise."
                     reason: format!("verifier call failed: {text}"),
                 },
                 kind: Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::CallFailed),
-                missing_evidence: None,
                 call_error_retryable: retryable,
-                call_error: Some(text),
                 usage: octos_llm::TokenUsage::default(),
             }
         }
     }
 }
-
-/// The checkpoint is a report from the later call. Only numeric usage
-/// accumulates.
-pub(crate) fn sum_token_usage(
-    a: &octos_llm::TokenUsage,
-    b: &octos_llm::TokenUsage,
-) -> octos_llm::TokenUsage {
-    octos_llm::TokenUsage {
-        input_tokens: a.input_tokens.saturating_add(b.input_tokens),
-        output_tokens: a.output_tokens.saturating_add(b.output_tokens),
-        reasoning_tokens: a.reasoning_tokens.saturating_add(b.reasoning_tokens),
-        cache_read_tokens: a.cache_read_tokens.saturating_add(b.cache_read_tokens),
-        cache_write_tokens: a.cache_write_tokens.saturating_add(b.cache_write_tokens),
-        semantic_checkpoint: b.semantic_checkpoint.clone(),
-    }
-}
-
-/// Transient failures expire so a recovered provider can retry.
-/// Semantic verdicts remain valid for identical evidence.
-pub(crate) const VERIFIER_INFRA_COOLDOWN_MS: u64 = 10 * 60 * 1000;
-
 const VERIFIER_DIGEST_DOMAIN: &str = "octos-goal-verifier-evidence-v1";
 
 /// Length prefixes separate fields. The revision distinguishes goal replacements
@@ -13563,254 +12727,6 @@ pub(crate) fn verifier_evidence_digest(objective: &str, evidence: &str, revision
     hasher.update(evidence.as_bytes());
     hasher.update(format!("\0rev:{revision}\0").as_bytes());
     format!("{:x}", hasher.finalize())
-}
-
-/// Each ledger line preserves a verdict for replay in one scope.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct VerifierLedgerRecord {
-    /// An unknown or missing version must fail closed because its verdict
-    /// semantics may differ.
-    pub version: u32,
-    /// The record must match the scope that names its file. A copied record
-    /// could otherwise replay a verdict for a different goal.
-    pub scope: String,
-    pub goal_id: String,
-    pub ts_ms: u64,
-    pub outcome: String,
-    pub attempts: u32,
-    /// Usage is an audit copy. The goal row already accounts for these
-    /// tokens per attempt.
-    pub usage: octos_llm::TokenUsage,
-    #[serde(default)]
-    pub missing_evidence: Option<String>,
-    /// Preserve the diagnostic across replay, including invalid-response
-    /// details that the outcome alone cannot express.
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-    pub evidence_digest: String,
-    #[serde(default)]
-    pub replayed: bool,
-}
-
-pub(crate) enum VerifierGateLookup {
-    Miss,
-    Replay(ReplayedVerdict),
-    /// An unreadable ledger cannot establish whether a provider call is
-    /// safe to repeat.
-    FailClosed(String),
-}
-
-pub(crate) struct ReplayedVerdict {
-    verdict: GoalCompletionVerdict,
-    kind: Option<crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind>,
-    ts_ms: u64,
-}
-
-pub(crate) const VERIFIER_LEDGER_VERSION: u32 = 3;
-
-const VERIFIER_SCOPE_DOMAIN: &str = "octos-goal-verifier-scope-v1";
-
-/// The ledger, mutex and verdict cache share one identity across the
-/// storage root, workspace-scoped session, profile and goal.
-struct VerifierScope {
-    goal_id: String,
-    fingerprint: String,
-}
-
-fn verifier_scope_fingerprint(
-    storage_identity: &str,
-    session_scope: &str,
-    profile_id: &str,
-    goal_id: &str,
-) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(VERIFIER_SCOPE_DOMAIN.as_bytes());
-    for field in [storage_identity, session_scope, profile_id, goal_id] {
-        hasher.update(format!("\0f:{}\0", field.len()).as_bytes());
-        hasher.update(field.as_bytes());
-    }
-    format!("{:x}", hasher.finalize())
-}
-
-/// Resolve the existing ancestor and replay the missing suffix so
-/// creating the ledger directory cannot change its scope.
-fn verifier_storage_identity(data_dir: &std::path::Path) -> String {
-    let anchored = if data_dir.is_absolute() {
-        data_dir.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(data_dir),
-            Err(_) => data_dir.to_path_buf(),
-        }
-    };
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = anchored.clone();
-    let mut canon: std::path::PathBuf = loop {
-        if let Ok(c) = cursor.canonicalize() {
-            break c;
-        }
-        let Some(back) = cursor.components().next_back() else {
-            return anchored.to_string_lossy().into_owned();
-        };
-        use std::path::Component;
-        match back {
-            Component::Normal(name) => tail.push(name.to_os_string()),
-            Component::CurDir => tail.push(".".to_owned().into()),
-            Component::ParentDir => tail.push("..".to_owned().into()),
-            _ => break cursor.clone(),
-        }
-        if !cursor.pop() {
-            return anchored.to_string_lossy().into_owned();
-        }
-    };
-    for part in tail.iter().rev() {
-        if part == "." {
-            continue;
-        }
-        if part == ".." {
-            canon.pop();
-            continue;
-        }
-        canon.push(part);
-        // A parent component can lead back into existing directories. Resume
-        // filesystem resolution there to honor symlinks.
-        if let Ok(resolved) = canon.canonicalize() {
-            canon = resolved;
-        }
-    }
-    canon.to_string_lossy().into_owned()
-}
-
-/// Release the registry lock before awaiting the scope mutex.
-/// Hold the scope guard through lookup, provider calls and append so a waiter can replay the verdict.
-async fn verifier_scope_guard(scope: &str) -> tokio::sync::OwnedMutexGuard<()> {
-    let mutex = {
-        static REGISTRY: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-            OnceLock::new();
-        let registry = REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()));
-        let mut map = registry.lock().expect("verifier scope registry poisoned");
-        map.entry(scope.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    };
-    mutex.lock_owned().await
-}
-
-/// Sessions without a data directory keep verdicts for the lifetime of
-/// this process.
-fn verifier_memory_cache() -> &'static StdMutex<HashMap<String, HashMap<String, CachedVerdict>>> {
-    static CACHE: OnceLock<StdMutex<HashMap<String, HashMap<String, CachedVerdict>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-#[derive(Debug, Clone)]
-struct CachedVerdict {
-    verdict: GoalCompletionVerdict,
-    kind: Option<crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind>,
-    /// Replays retain the original verdict time so repeated reads cannot
-    /// extend a transient failure's cooldown.
-    ts_ms: u64,
-}
-
-/// The memory cache also covers failed durable appends, avoiding
-/// repeated calls while storage is unavailable.
-fn verifier_memory_cache_lookup(scope_key: &str, digest: &str) -> VerifierGateLookup {
-    let cache = verifier_memory_cache();
-    let cache = cache.lock().expect("verifier memory cache poisoned");
-    match cache.get(scope_key).and_then(|m| m.get(digest)) {
-        None => VerifierGateLookup::Miss,
-        Some(record) => {
-            let is_infra = matches!(
-                record.kind,
-                Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::CallFailed)
-                    | Some(
-                        crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::EmptyResponse
-                    )
-            );
-            if is_infra
-                && current_epoch_ms().saturating_sub(record.ts_ms) > VERIFIER_INFRA_COOLDOWN_MS
-            {
-                VerifierGateLookup::Miss
-            } else {
-                VerifierGateLookup::Replay(ReplayedVerdict {
-                    verdict: record.verdict.clone(),
-                    kind: record.kind,
-                    ts_ms: record.ts_ms,
-                })
-            }
-        }
-    }
-}
-
-fn verifier_memory_cache_insert(scope_key: &str, digest: &str, cached: CachedVerdict) {
-    let cache = verifier_memory_cache();
-    let mut cache = cache.lock().expect("verifier memory cache poisoned");
-    cache
-        .entry(scope_key.to_owned())
-        .or_default()
-        .insert(digest.to_owned(), cached);
-}
-
-fn verifier_ledger_path(data_dir: &std::path::Path, scope_fingerprint: &str) -> std::path::PathBuf {
-    data_dir
-        .join("goal-verifier-ledgers")
-        .join(format!("{scope_fingerprint}.jsonl"))
-}
-
-/// Test append access and sync while holding the scope guard.
-/// Unusable storage must close the gate before a provider call spends tokens.
-async fn verifier_ledger_preflight(
-    data_dir: &std::path::Path,
-    ledger_path: &std::path::Path,
-) -> Result<(), String> {
-    tokio::fs::create_dir_all(data_dir).await.map_err(|err| {
-        format!(
-            "verifier data dir create failed ({}): {err}",
-            data_dir.display()
-        )
-    })?;
-    let dir_meta = tokio::fs::metadata(data_dir).await.map_err(|err| {
-        format!(
-            "verifier data dir unreadable ({}): {err}",
-            data_dir.display()
-        )
-    })?;
-    if !dir_meta.is_dir() {
-        return Err(format!(
-            "verifier data dir is not a directory ({})",
-            data_dir.display()
-        ));
-    }
-    if let Some(parent) = ledger_path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|err| {
-            format!(
-                "verifier ledger dir create failed ({}): {err}",
-                parent.display()
-            )
-        })?;
-    }
-    let file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(ledger_path)
-        .await
-        .map_err(|err| {
-            format!(
-                "verifier ledger not appendable before any provider call ({}): {err} — refusing to spend",
-                ledger_path.display()
-            )
-        })?;
-    file.sync_all().await.map_err(|err| {
-        format!(
-            "verifier ledger sync failed before any provider call ({}): {err} — refusing to spend",
-            ledger_path.display()
-        )
-    })?;
-    Ok(())
 }
 
 fn current_epoch_ms() -> u64 {
@@ -15160,7 +14076,6 @@ fn agent_persist_error(agent: &AutonomyAgentRecord, error: std::io::Error) -> Rp
         Some(&agent.session_id),
         Some(&agent.profile_id),
         Some(("agent_id", agent.agent_id.as_str())),
-        true,
     )
 }
 
@@ -16502,13 +15417,11 @@ fn parse_loop_command_text(
         None
     };
     if leading_interval.is_some() && trailing_interval.is_some() {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::LOOP_INVALID_INTERVAL,
             "loop command may not contain both leading and trailing intervals",
-            Some(session_id),
-            Some(profile_id),
-            None,
-            true,
+            session_id,
+            profile_id,
         ));
     }
     let start = usize::from(leading_interval.is_some());
@@ -16535,25 +15448,21 @@ fn parse_loop_create(request: &LoopCreateRequest) -> Result<ParsedLoopCreate, Rp
         && command_parse.1.is_some()
         && request.interval_seconds != command_parse.1
     {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::LOOP_INVALID_INTERVAL,
             "loop interval was specified more than once",
-            Some(&request.session_id),
-            Some(&request.profile_id),
-            None,
-            true,
+            &request.session_id,
+            &request.profile_id,
         ));
     }
     let interval_seconds = request.interval_seconds.or(command_parse.1);
     if let Some(interval_seconds) = interval_seconds {
         if !(LOOP_MIN_INTERVAL_SECONDS..=LOOP_MAX_INTERVAL_SECONDS).contains(&interval_seconds) {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::LOOP_INVALID_INTERVAL,
                 "loop interval is outside backend policy bounds",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
     }
@@ -16564,13 +15473,11 @@ fn parse_loop_create(request: &LoopCreateRequest) -> Result<ParsedLoopCreate, Rp
     let mode = match nonempty(request.mode.clone()).as_deref() {
         Some("fixed_interval") => {
             if interval_seconds.is_none() {
-                return Err(autonomy_error(
+                return Err(scoped_error(
                     kinds::LOOP_INVALID_INTERVAL,
                     "fixed interval loop requires interval_seconds",
-                    Some(&request.session_id),
-                    Some(&request.profile_id),
-                    None,
-                    true,
+                    &request.session_id,
+                    &request.profile_id,
                 ));
             }
             "fixed_interval"
@@ -16578,13 +15485,11 @@ fn parse_loop_create(request: &LoopCreateRequest) -> Result<ParsedLoopCreate, Rp
         Some("self_paced") => "self_paced",
         Some("maintenance") => "maintenance",
         Some(_) => {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::LOOP_POLICY_DENIED,
                 "unsupported loop mode",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
-                true,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         None if interval_seconds.is_some() => "fixed_interval",
@@ -16594,36 +15499,30 @@ fn parse_loop_create(request: &LoopCreateRequest) -> Result<ParsedLoopCreate, Rp
     .to_owned();
 
     if mode == "fixed_interval" && prompt.is_empty() {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::LOOP_PROMPT_EMPTY,
             "fixed interval loop requires a prompt",
-            Some(&request.session_id),
-            Some(&request.profile_id),
-            None,
-            true,
+            &request.session_id,
+            &request.profile_id,
         ));
     }
     if mode == "self_paced" && prompt.is_empty() {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::LOOP_PROMPT_EMPTY,
             "self-paced loop requires a prompt",
-            Some(&request.session_id),
-            Some(&request.profile_id),
-            None,
-            true,
+            &request.session_id,
+            &request.profile_id,
         ));
     }
     if mode == "maintenance" && prompt.is_empty() {
         prompt = "run maintenance checks".to_owned();
     }
     if prompt.len() > MAX_LOOP_PROMPT_BYTES {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::AUTONOMY_QUOTA_EXCEEDED,
             "loop prompt exceeds backend policy limit",
-            Some(&request.session_id),
-            Some(&request.profile_id),
-            None,
-            true,
+            &request.session_id,
+            &request.profile_id,
         ));
     }
 
@@ -16685,7 +15584,6 @@ fn loop_runtime_denied_error(record: &AutonomyLoopRecord, reason: &DenyReason) -
         Some(&record.session_id),
         Some(&record.profile_id),
         Some(("loop_id", record.loop_id.as_str())),
-        true,
     );
     if let Some(Value::Object(data)) = error.data.as_mut() {
         data.insert("runtime_reason".into(), json!(reason.to_string()));
@@ -16705,7 +15603,6 @@ fn loop_runtime_wait_error(record: &AutonomyLoopRecord, wait: &WaitUntil) -> Rpc
         Some(&record.session_id),
         Some(&record.profile_id),
         Some(("loop_id", record.loop_id.as_str())),
-        true,
     );
     if let Some(Value::Object(data)) = error.data.as_mut() {
         data.insert("runtime_reason".into(), json!(detail));

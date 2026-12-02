@@ -61,7 +61,7 @@ fn family_defaults() -> &'static HashMap<String, String> {
 /// The catalog-declared default model for a provider family, if it has one.
 ///
 /// `None` means the family requires an explicit model.
-pub fn catalog_default_model(family: &str) -> Option<&'static str> {
+pub(crate) fn catalog_default_model(family: &str) -> Option<&'static str> {
     family_defaults().get(family).map(String::as_str)
 }
 
