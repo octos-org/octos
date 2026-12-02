@@ -554,6 +554,48 @@ fn record_context_manager_message(
     persist_context_manager_snapshot_for_session(data_dir, session_key, &manager);
 }
 
+/// Durably persist a turn's user row (typed with its cmid so routing can't lose
+/// it) and mirror it into the context manager. `summary_from` seeds a missing
+/// session summary. Returns the committed seq (if persisted) and the row time.
+#[allow(clippy::too_many_arguments)]
+async fn persist_user_row(
+    session_handle: &Mutex<SessionHandle>,
+    context_manager: &Arc<StdMutex<ContextManager>>,
+    session_key: &SessionKey,
+    data_dir: &Path,
+    content: String,
+    media: Vec<String>,
+    client_message_id: Option<&str>,
+    summary_from: Option<&str>,
+) -> (Option<usize>, chrono::DateTime<chrono::Utc>) {
+    let mut user_msg = match client_message_id {
+        Some(cmid) if !cmid.is_empty() => {
+            Message::user_with_cmid(content, octos_core::ClientMessageId::new(cmid))
+        }
+        _ => Message::user(content),
+    };
+    user_msg.media = media;
+    let timestamp = user_msg.timestamp;
+    let mut handle = session_handle.lock().await;
+    if let Some(source) = summary_from {
+        let session = handle.get_or_create();
+        if session.summary.is_none() && !source.trim().is_empty() {
+            session.summary = Some(source.chars().take(100).collect());
+        }
+    }
+    match handle.add_message_with_seq(user_msg.clone()).await {
+        Ok(seq) => {
+            let committed = committed_message_or_fallback(&handle, seq, &user_msg);
+            record_context_manager_message(context_manager, session_key, data_dir, &committed, seq);
+            (Some(seq), timestamp)
+        }
+        Err(error) => {
+            warn!(session = %session_key, error = %error, "failed to persist user message");
+            (None, timestamp)
+        }
+    }
+}
+
 fn committed_message_or_fallback(
     handle: &SessionHandle,
     seq: usize,
@@ -7393,40 +7435,17 @@ impl SessionActor {
         };
 
         let client_message_id = inbound_client_message_id(inbound);
-        // Typed constructor so the cmid can't be dropped; `thread_id` is derived by
-        // `add_message_with_seq`.
-        let user_msg = match client_message_id.as_deref() {
-            Some(cmid) if !cmid.is_empty() => Message::user_with_cmid(
-                persisted_user_content.to_string(),
-                octos_core::ClientMessageId::new(cmid),
-            ),
-            _ => Message::user(persisted_user_content.to_string()),
-        };
-        let user_msg_timestamp = user_msg.timestamp;
-        let user_seq = {
-            let mut handle = self.session_handle.lock().await;
-            let session = handle.get_or_create();
-            if session.summary.is_none() && !persisted_user_content.trim().is_empty() {
-                session.summary = Some(persisted_user_content.chars().take(100).collect());
-            }
-            match handle.add_message_with_seq(user_msg.clone()).await {
-                Ok(seq) => {
-                    let committed = committed_message_or_fallback(&handle, seq, &user_msg);
-                    record_context_manager_message(
-                        &self.context_manager,
-                        &self.session_key,
-                        &self.data_dir,
-                        &committed,
-                        seq,
-                    );
-                    Some(seq)
-                }
-                Err(error) => {
-                    warn!(session = %self.session_key, error = %error, "failed to persist user message for forced background workflow");
-                    None
-                }
-            }
-        };
+        let (user_seq, user_msg_timestamp) = persist_user_row(
+            &self.session_handle,
+            &self.context_manager,
+            &self.session_key,
+            &self.data_dir,
+            persisted_user_content.to_string(),
+            Vec::new(),
+            client_message_id.as_deref(),
+            Some(persisted_user_content),
+        )
+        .await;
 
         // Emit session_result for the forced-background user message so spawn_only progress binds
         // to this bubble, not a stale primary.
@@ -8018,68 +8037,28 @@ impl SessionActor {
         // Persist the user message (image + attachment media) BEFORE spawning so overflow sees it
         // and later turns can re-reference attachments.
         let client_message_id = inbound_client_message_id(&inbound);
-        let persisted_user_content_for_event = persisted_user_content.clone();
-        let user_media_for_event = image_media.clone();
-        let mut user_msg_timestamp = None;
-        let user_seq = if is_master_continuation {
+        if is_master_continuation {
             debug!(
                 session = %self.session_key,
                 "skipping durable user-row persist for internal master continuation"
             );
-            None
         } else {
-            // PR A: typed constructor for the cmid-bearing path; legacy
-            // `Message::user` for the rare cmid-less path. See sibling site
-            // around line 3961 for the rationale.
-            let mut user_msg = match client_message_id.as_deref() {
-                Some(cmid) if !cmid.is_empty() => Message::user_with_cmid(
-                    persisted_user_content,
-                    octos_core::ClientMessageId::new(cmid),
-                ),
-                _ => Message::user(persisted_user_content),
-            };
-            user_msg.media = image_media
-                .iter()
-                .chain(attachment_media.iter())
-                .cloned()
-                .collect();
-            user_msg_timestamp = Some(user_msg.timestamp);
-            let mut handle = self.session_handle.lock().await;
-            // Auto-generate summary from first user message
-            {
-                let session = handle.get_or_create();
-                if session.summary.is_none() && !inbound.content.trim().is_empty() {
-                    let summary: String = inbound.content.chars().take(100).collect();
-                    session.summary = Some(summary);
-                }
-            }
-            match handle.add_message_with_seq(user_msg.clone()).await {
-                Ok(seq) => {
-                    let committed = committed_message_or_fallback(&handle, seq, &user_msg);
-                    record_context_manager_message(
-                        &self.context_manager,
-                        &self.session_key,
-                        &self.data_dir,
-                        &committed,
-                        seq,
-                    );
-                    Some(seq)
-                }
-                Err(error) => {
-                    warn!(session = %self.session_key, error = %error, "failed to persist speculative user message");
-                    None
-                }
-            }
-        };
-
-        // The web client sorts by Message.timestamp (timestamp-primary
-        // comparator) so optimistic bubbles slot in chronological order
-        // without needing a server seq round-trip. Seq is still captured for
-        // ledger integrity.
-        let _ = user_seq;
-        let _ = user_msg_timestamp;
-        let _ = persisted_user_content_for_event;
-        let _ = user_media_for_event;
+            persist_user_row(
+                &self.session_handle,
+                &self.context_manager,
+                &self.session_key,
+                &self.data_dir,
+                persisted_user_content,
+                image_media
+                    .iter()
+                    .chain(attachment_media.iter())
+                    .cloned()
+                    .collect(),
+                client_message_id.as_deref(),
+                Some(&inbound.content),
+            )
+            .await;
+        }
 
         let token_tracker = Arc::new(TokenTracker::new());
         let (status_handle, stream_forwarder) =
@@ -8638,45 +8617,18 @@ impl SessionActor {
 
         tokio::spawn(async move {
             let _overflow_slot = overflow_slot;
-            // Save user message to history first so it survives even if the
-            // primary turn or this overflow agent fails — preserves the user's
-            // query in the session log no matter what.
-            let user_msg_timestamp = chrono::Utc::now();
-            // PR A: typed user-message construction for the overflow path.
-            // The cmid is mandatory for routing the response back to the
-            // right SPA bubble — typing it here means a regression that
-            // strips it would fail to compile.
-            let mut user_msg = match overflow_client_message_id.as_deref() {
-                Some(cmid) if !cmid.is_empty() => {
-                    Message::user_with_cmid(content.clone(), octos_core::ClientMessageId::new(cmid))
-                }
-                _ => Message::user(content.clone()),
-            };
-            user_msg.timestamp = user_msg_timestamp;
-            let user_seq_for_overflow = {
-                let mut handle = session_handle.lock().await;
-                match handle.add_message_with_seq(user_msg.clone()).await {
-                    Ok(seq) => {
-                        let committed = committed_message_or_fallback(&handle, seq, &user_msg);
-                        record_context_manager_message(
-                            &context_manager,
-                            &session_key,
-                            &data_dir,
-                            &committed,
-                            seq,
-                        );
-                        Some(seq)
-                    }
-                    Err(error) => {
-                        warn!(
-                            session = %session_key,
-                            error = %error,
-                            "failed to persist overflow user message"
-                        );
-                        None
-                    }
-                }
-            };
+            // Persist the user row first so the query survives any later failure.
+            let (user_seq_for_overflow, user_msg_timestamp) = persist_user_row(
+                &session_handle,
+                &context_manager,
+                &session_key,
+                &data_dir,
+                content.clone(),
+                Vec::new(),
+                overflow_client_message_id.as_deref(),
+                None,
+            )
+            .await;
 
             // Emit session_result for overflow user message B so its streamed reply routes to B's
             // bubble. Non-api channels ignore `_session_result`.
