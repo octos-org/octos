@@ -273,6 +273,8 @@ pub(crate) enum Delivery {
 pub(crate) struct ServeImBridge<I = i64> {
     turns: ExternalTurns,
     channel: Arc<dyn ImChannel<I>>,
+    /// UPCR-2026-R0181A057: where received/sent/unconfirmed counts go.
+    status: super::im_status::ImStatusRegistry,
     allowed: HashSet<I>,
     bindings: StdMutex<Vec<ImBinding<I>>>,
     /// How old a message may be, by its platform time, and still run.
@@ -296,6 +298,7 @@ impl<I: PlatformId> ServeImBridge<I> {
         allowed: Vec<I>,
         bindings: Vec<ImBinding<I>>,
         ttl: Duration,
+        status: super::im_status::ImStatusRegistry,
     ) -> Result<Arc<Self>, String> {
         if allowed.is_empty() {
             return Err("no allowed senders; list who may use the bridge".into());
@@ -335,6 +338,7 @@ impl<I: PlatformId> ServeImBridge<I> {
         Ok(Arc::new(Self {
             turns,
             channel,
+            status,
             allowed: allowed.into_iter().collect(),
             bindings: StdMutex::new(bindings),
             ttl,
@@ -365,6 +369,8 @@ impl<I: PlatformId> ServeImBridge<I> {
     }
 
     pub(crate) async fn handle(self: &Arc<Self>, message: ImMessage<I>) -> Handled {
+        // UPCR-2026-R0181A057: an inbound business message reached the bridge.
+        self.status.received(&self.channel.id());
         let refusal = 'checks: {
             let Some(binding) = self.binding(message.chat.clone()) else {
                 let told = |chat| {
@@ -894,7 +900,10 @@ impl<I: PlatformId> ServeImBridge<I> {
                 .send(binding.chat.clone(), &content, Some(message_id))
                 .await
             {
-                Ok(()) => Delivery::Sent,
+                Ok(()) => {
+                    self.status.sent(&self.channel.id());
+                    Delivery::Sent
+                }
                 Err(error) => {
                     tracing::warn!(
                         chat = %binding.chat,
@@ -902,6 +911,7 @@ impl<I: PlatformId> ServeImBridge<I> {
                         %error,
                         "IM result send failed; it may still have arrived, so it is not resent"
                     );
+                    self.status.unconfirmed(&self.channel.id());
                     Delivery::NotConfirmed
                 }
             }

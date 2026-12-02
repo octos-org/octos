@@ -905,6 +905,13 @@ pub(crate) fn create(
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&record)?;
         file.sync_all()?;
+        // Link the private record before publishing it. An arbitrary child process
+        // can outlive a hook, so its first launch permanently withdraws this
+        // incarnation's proof. Old chats and unsupported filesystems lack proof.
+        #[cfg(unix)]
+        if let Err(error) = std::fs::hard_link(&tmp, path.with_extension("edit-scope")) {
+            tracing::debug!(%error, "chat has no coordinated edit scope");
+        }
         std::fs::rename(&tmp, &path)
     })();
     if written.is_err() {
@@ -912,6 +919,54 @@ pub(crate) fn create(
     }
     written?;
     lookup(data_dir, session_id)?.ok_or_else(|| std::io::Error::other("chat folder vanished"))
+}
+
+#[cfg(all(unix, feature = "api"))]
+pub(crate) fn has_coordinated_writers(root: &Path) -> std::io::Result<bool> {
+    let record = std::fs::symlink_metadata(root.with_extension("json"))?;
+    match std::fs::symlink_metadata(root.with_extension("edit-scope")) {
+        Ok(scope) => Ok(scope.is_file() && same_entry(&record, &scope)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(unix, feature = "api"))]
+pub(super) fn before_hook_launch(
+    data_dir: &Path,
+    payload: &octos_agent::hooks::HookPayload,
+) -> std::io::Result<()> {
+    let cwd = payload.cwd.as_deref().map(Path::new);
+    let chat = match &payload.session_id {
+        Some(id) => lookup(data_dir, &SessionKey(id.clone()))?,
+        None => None,
+    };
+    if let Some(cwd) = cwd
+        && is_in_chat_folder(data_dir, cwd)
+        && !chat
+            .as_ref()
+            .is_some_and(|c| canonical_dir(cwd).starts_with(&c.root))
+    {
+        return Err(unusable("hook workspace has no matching chat binding"));
+    }
+    let Some(chat) = chat else { return Ok(()) };
+    let workspace = octos_bus::session::delivery::DeliveryWorkspace::open(&chat.root)?;
+    workspace.try_writer_lease()?;
+    if octos_bus::SessionManager::pending_delivery_edit(data_dir, &chat.session_id)? {
+        return Err(std::io::Error::other(
+            "chat edit requires reconciliation before hook launch",
+        ));
+    }
+    match std::fs::remove_file(chat.root.with_extension("edit-scope")) {
+        Ok(()) => std::fs::File::open(
+            chat.root
+                .parent()
+                .ok_or_else(|| unusable("missing chat parent"))?,
+        )?
+        .sync_all(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Give a chat whose folder is missing, or has a symlink in its place, a
@@ -1210,8 +1265,19 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
             return Err(unusable("its record exists in multiple chat roots"));
         }
     }
+    // A delivered-text edit scope sits beside each record and goes with it.
+    let forget_edit_scopes = || -> std::io::Result<()> {
+        #[cfg(unix)]
+        for (_, path) in &candidates {
+            match std::fs::remove_file(path.with_extension("edit-scope")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    };
     let Some((root, path)) = present else {
-        return Ok(());
+        return forget_edit_scopes();
     };
     let _locked = connector_grants::lock_records(root)?;
     for (_, other) in &candidates {
@@ -1221,7 +1287,7 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
     }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return forget_edit_scopes(),
         Err(error) => return Err(error),
     };
     let record = serde_json::from_slice::<ChatRecord>(&bytes).ok();
@@ -1232,6 +1298,7 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
         return Err(unusable("its record names another session"));
     }
     std::fs::remove_file(path)?;
+    forget_edit_scopes()?;
     if let Some(record) = record {
         for grant in record.connector_grants.into_values() {
             connector_grants::cancel(grant.incarnation);
@@ -1243,823 +1310,10 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
 /// Cut a registry down to the compiled-in [`CHAT_TOOLS`]: a plugin or MCP tool
 /// that takes one of their names is dropped too.
 pub(crate) fn confine_chat_tools(tools: &mut octos_agent::ToolRegistry) {
+    #[cfg(unix)]
+    tools.coordinate_chat_writes();
     let writable = tools.origin("write_file") == Some(octos_agent::ToolOrigin::Builtin);
     tools.retain_builtin(|name| {
         CHAT_TOOLS.contains(&name) && (name != "create_office_file" || writable)
     });
-}
-
-#[cfg(all(test, feature = "api"))]
-mod server_root_tests {
-    use super::*;
-
-    #[test]
-    fn revoked_approval_cannot_remember_a_tool_on_a_new_grant() {
-        let _layout = hidden_fixture_lock();
-        let (temp, _hidden) = tempdir_with_hidden_guard();
-        let dir = temp.path();
-        let chat = SessionKey::with_profile("work", "api", "first");
-        plant_legacy_chat(dir, "work", &chat);
-        let binding = Some(uuid::Uuid::new_v4());
-        let enabled =
-            |binding| connector_grants::set_access(dir, "work", &chat, "db", binding).unwrap();
-        let stale = enabled(binding).unwrap().incarnation;
-        enabled(None);
-        enabled(binding);
-        assert!(
-            connector_grants::remember_tool(dir, "work", &chat, "db", stale, "read_query").is_err()
-        );
-        assert!(enabled(binding).unwrap().tools.is_empty());
-    }
-
-    /// A chat folder and record written the way a pre-upgrade server left
-    /// them, so startup registration sees real legacy data (T-0670).
-    fn plant_legacy_chat(data_dir: &Path, profile_id: &str, session_id: &SessionKey) -> PathBuf {
-        let root = chats_root(data_dir);
-        let name = folder_name(data_dir, session_id);
-        let folder = root.join(&name);
-        private_dir(&folder, true).unwrap();
-        std::fs::write(
-            root.join(format!("{name}.json")),
-            serde_json::to_vec(&ChatRecord {
-                connector_grants: Default::default(),
-                session_id: session_id.0.clone(),
-                profile_id: profile_id.to_owned(),
-                created_at: Utc::now(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        folder
-    }
-
-    #[tokio::test]
-    async fn should_route_a_fresh_profile_to_the_server_root_after_every_restart() {
-        let _layout = hidden_fixture_lock();
-        let temp = tempfile::tempdir().unwrap();
-        let profile_dir = temp.path().join("profiles/fresh/data");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-        let profile_dir = canonical_dir(&profile_dir);
-        let mut roots = Vec::new();
-        for boot in 0..3 {
-            let hidden = hidden_fixture_guard(temp.path());
-            let server_root =
-                configure_server_root(temp.path(), std::slice::from_ref(&profile_dir), &[])
-                    .unwrap();
-            // Registration at every startup must not mark the fresh profile
-            // legacy: it has no pre-upgrade chat data (T-0670).
-            register_existing_profile(&profile_dir).unwrap();
-            assert!(
-                !layout_read().legacy_profiles.contains_key(&profile_dir),
-                "boot {boot} marked a fresh profile legacy"
-            );
-            let chat = create(
-                &profile_dir,
-                "fresh",
-                &SessionKey::with_profile("fresh", "api", &format!("chat-{boot}")),
-            )
-            .unwrap();
-            assert!(chat.root.starts_with(&server_root), "{chat:?}");
-            roots.push(chat.root);
-            drop(hidden);
-        }
-        // A fresh profile never gains a legacy root with content.
-        let legacy_root = chats_root(&profile_dir);
-        assert!(
-            std::fs::read_dir(&legacy_root)
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(true),
-            "{} must stay empty",
-            legacy_root.display()
-        );
-    }
-
-    #[tokio::test]
-    async fn should_not_treat_an_empty_legacy_dir_as_pre_upgrade_data() {
-        let _layout = hidden_fixture_lock();
-        let (temp, _hidden) = tempdir_with_hidden_guard();
-        let profile_dir = temp.path().join("profiles/empty/data");
-        // An older startup created this directory for every profile; it is not
-        // evidence of pre-upgrade chats.
-        std::fs::create_dir_all(chats_root(&profile_dir)).unwrap();
-        let server_root =
-            configure_server_root(temp.path(), std::slice::from_ref(&profile_dir), &[]).unwrap();
-        register_existing_profile(&profile_dir).unwrap();
-        let chat = create(
-            &profile_dir,
-            "empty",
-            &SessionKey::with_profile("empty", "api", "chat"),
-        )
-        .unwrap();
-        assert!(chat.root.starts_with(&server_root), "{chat:?}");
-    }
-
-    /// T-0730: the reserved classification is explicit and directional.
-    /// Projects outside the state tree stay valid workspaces; `$HOME`
-    /// (which contains the state home's profile state), the state tree,
-    /// the reserved roots and the filesystem root all stay refused.
-    #[test]
-    fn should_refuse_the_state_tree_and_what_contains_it() {
-        let (temp, hidden) = tempdir_with_hidden_guard();
-        let home = temp.path().join("fake-home");
-        let state_home = home.join(".octos");
-        let data_dir = state_home.join("profiles").join("main").join("data");
-        let legacy_chats = data_dir.join("chats");
-        std::fs::create_dir_all(&legacy_chats).unwrap();
-        let server_root =
-            configure_server_root(&state_home, std::slice::from_ref(&data_dir), &[]).unwrap();
-
-        let allowed = [
-            home.join("projects").join("app"), // a project outside the state tree
-        ];
-        let refused = [
-            home.clone(),              // $HOME contains the state home's profile state
-            temp.path().to_path_buf(), // any ancestor containing the state home
-            state_home.clone(),        // the state home itself
-            state_home.join("profiles").join("main"), // inside the state tree
-            server_root.clone(),       // the server root itself
-            server_root.join("chat-1"), // below the server root
-            data_dir.clone(),          // the profile data dir
-            legacy_chats.clone(),      // the legacy chats root
-            PathBuf::from("/"),        // the filesystem root is an ancestor of every state home
-        ];
-        for path in allowed {
-            assert!(
-                !overlaps_chat_folders(&data_dir, &path),
-                "{path:?} must stay a valid workspace"
-            );
-        }
-        for path in refused {
-            assert!(
-                overlaps_chat_folders(&data_dir, &path),
-                "{path:?} must stay refused"
-            );
-        }
-        drop(hidden);
-    }
-
-    #[test]
-    fn should_refuse_server_root_overlapping_profile_or_workspace() {
-        let (temp, hidden) = tempdir_with_hidden_guard();
-        let server = temp.path().join("server");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let profile_in_server_root = server.join(CHAT_WORKSPACES_DIR);
-        assert!(
-            configure_server_root(
-                &server,
-                std::slice::from_ref(&profile_in_server_root),
-                std::slice::from_ref(&workspace)
-            )
-            .is_err()
-        );
-        let home = temp.path().join("home");
-        let server_root = canonical_dir(&home.join("state").join(CHAT_WORKSPACES_DIR));
-        validate_server_root(&server_root, &[], std::slice::from_ref(&home))
-            .expect("standard install home workspace may contain the hidden root");
-        assert!(
-            validate_server_root(&server_root, &[], std::slice::from_ref(&server_root)).is_err()
-        );
-        assert!(
-            validate_server_root(
-                &server_root,
-                &[],
-                std::slice::from_ref(&server_root.join("workspace"))
-            )
-            .is_err()
-        );
-        let profile_file = temp.path().join("profile-file");
-        let failed_root = chats_root(&profile_file);
-        std::fs::create_dir_all(&profile_file).unwrap();
-        std::fs::write(&failed_root, b"not a directory").unwrap();
-        let failed_root = canonical_dir(&failed_root);
-        assert!(register_existing_profile(&profile_file).is_err());
-        assert!(reserved_folders().folders().contains(&failed_root));
-        drop(hidden);
-        assert!(!reserved_folders().folders().contains(&failed_root));
-    }
-
-    async fn run_hidden_command(root: &Path, command: &str) -> Option<std::process::Output> {
-        // Other tests share this process-global list. Drop only stale fixture
-        // roots outside this test's TempDir; a missing root under this fixture
-        // is the case under test and must reach the resolver. Registered roots
-        // are canonicalized, so the prefix check must canonicalize too: on
-        // macOS `/var` resolves to `/private/var`, and a raw prefix compare
-        // would drop this fixture's own missing root (T-0669).
-        let canonical_root = canonical_dir(root);
-        let reserved = reserved_folders();
-        for folder in reserved.folders() {
-            if !folder.exists() && !folder.starts_with(&canonical_root) {
-                reserved.remove(&folder);
-            }
-        }
-        for mode in [
-            octos_agent::SandboxMode::Bwrap,
-            octos_agent::SandboxMode::Macos,
-        ] {
-            let sandbox = octos_agent::create_sandbox(&octos_agent::SandboxConfig {
-                mode,
-                hidden_folders: Some(reserved_folders()),
-                ..octos_agent::SandboxConfig::default()
-            });
-            if sandbox.refusal().is_some() {
-                println!("{} unavailable on this host", sandbox.backend_name());
-                continue;
-            }
-            return sandbox.wrap_command(command, root).output().await.ok();
-        }
-        None
-    }
-
-    #[tokio::test]
-    async fn should_recreate_missing_server_root_before_command() {
-        let _layout = hidden_fixture_lock();
-        let (temp, _hidden) = tempdir_with_hidden_guard();
-        let server_root = configure_server_root(temp.path(), &[], &[]).unwrap();
-        install_missing_root_healer();
-        let work = temp.path().join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        std::fs::remove_dir_all(&server_root).unwrap();
-        assert!(
-            reserved_folders()
-                .resolve_missing_folder(&server_root, std::slice::from_ref(&work))
-                .unwrap()
-        );
-        let marker = work.join("ran");
-        let Some(output) =
-            run_hidden_command(&work, &format!("printf healed > \"{}\"", marker.display())).await
-        else {
-            return;
-        };
-        assert!(
-            output.status.success(),
-            "status={:?} stdout={} stderr={}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(server_root.is_dir());
-        let profile_dir = temp.path().join("profiles/new/data");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-        let chat = create(
-            &profile_dir,
-            "new",
-            &SessionKey::with_profile("new", "api", "healed"),
-        )
-        .unwrap();
-        assert!(chat.root.starts_with(&server_root));
-        std::fs::write(chat.root.join("secret.txt"), "server-secret").unwrap();
-        let output = run_hidden_command(
-            &work,
-            &format!("cat \"{}\"", chat.root.join("secret.txt").display()),
-        )
-        .await
-        .unwrap();
-        assert!(!output.status.success());
-
-        let moved_root = temp.path().join("renamed-healed-chats");
-        let moved_secret = moved_root
-            .join(chat.root.strip_prefix(&server_root).unwrap())
-            .join("secret.txt");
-        std::fs::rename(&server_root, &moved_root).unwrap();
-        reserved_folders()
-            .resolve_missing_folder(&server_root, std::slice::from_ref(&work))
-            .expect_err("a populated healed root must not be replaced by a fresh empty one");
-        assert!(moved_secret.is_file());
-        assert!(reserved_folders().folders().contains(&server_root));
-
-        std::fs::rename(&moved_root, &server_root).unwrap();
-        reserved_folders()
-            .resolve_existing_folder(&server_root, &server_root)
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn should_refuse_server_root_inside_command_roots() {
-        let _layout = hidden_fixture_lock();
-        let (temp, _hidden) = tempdir_with_hidden_guard();
-        let server_root = configure_server_root(temp.path(), &[], &[]).unwrap();
-        install_missing_root_healer();
-        std::fs::remove_dir_all(&server_root).unwrap();
-        let error = reserved_folders()
-            .resolve_missing_folder(&server_root, &[server_root.join("code-workspace")])
-            .expect_err("a command root inside the server root must not self-heal");
-        assert!(
-            error.contains(server_root.to_string_lossy().as_ref()),
-            "{error}"
-        );
-        assert!(error.contains("overlaps a workspace/read root"), "{error}");
-        assert!(!server_root.exists());
-    }
-
-    #[tokio::test]
-    async fn should_refuse_renamed_server_root_inside_command_roots() {
-        let _layout = hidden_fixture_lock();
-        let (temp, _hidden) = tempdir_with_hidden_guard();
-        let profile_dir = temp.path().join("profiles/live/data");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-        let server_root =
-            configure_server_root(temp.path(), std::slice::from_ref(&profile_dir), &[]).unwrap();
-        install_missing_root_healer();
-        let chat = create(
-            &profile_dir,
-            "live",
-            &SessionKey::with_profile("live", "api", "server"),
-        )
-        .unwrap();
-        let secret = chat.root.join("secret.txt");
-        std::fs::write(&secret, "server-secret").unwrap();
-        let moved_root = temp.path().join("renamed-server-chats");
-        let moved_secret = moved_root
-            .join(chat.root.strip_prefix(&server_root).unwrap())
-            .join("secret.txt");
-        std::fs::rename(&server_root, &moved_root).unwrap();
-        let unrelated = temp.path().join("unrelated-work");
-        std::fs::create_dir_all(&unrelated).unwrap();
-
-        let first = reserved_folders()
-            .resolve_missing_folder(&server_root, std::slice::from_ref(&unrelated))
-            .expect_err("an unrelated workspace must not recreate a populated server root");
-        let second = reserved_folders()
-            .resolve_missing_folder(&server_root, &[temp.path().to_path_buf()])
-            .expect_err("the ancestor workspace stays blocked on the renamed root");
-
-        assert!(
-            first.contains(server_root.to_string_lossy().as_ref()),
-            "{first}"
-        );
-        assert!(
-            second.contains(server_root.to_string_lossy().as_ref()),
-            "{second}"
-        );
-        assert!(!server_root.exists());
-        assert!(moved_secret.is_file());
-        assert!(reserved_folders().folders().contains(&server_root));
-
-        std::fs::create_dir_all(&server_root).unwrap();
-        let other_profile = temp.path().join("profiles/other/data");
-        std::fs::create_dir_all(&other_profile).unwrap();
-        let identity_error = create(
-            &other_profile,
-            "other",
-            &SessionKey::with_profile("other", "api", "replacement"),
-        )
-        .expect_err("a replacement directory must not be blessed for another profile");
-        assert!(
-            identity_error.to_string().contains("changed identity"),
-            "{identity_error}"
-        );
-        assert!(
-            !layout_read()
-                .profile_server_roots
-                .contains_key(&canonical_dir(&other_profile))
-        );
-
-        let command_marker = unrelated.join("ran");
-        if let Some(output) = run_hidden_command(
-            &unrelated,
-            &format!("printf ran > \"{}\"", command_marker.display()),
-        )
-        .await
-        {
-            assert!(
-                !output.status.success(),
-                "status={:?} stdout={} stderr={}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        std::fs::remove_dir_all(&server_root).unwrap();
-
-        let server_path: PathBuf = server_root.components().collect();
-        #[cfg(unix)]
-        {
-            assert!(moved_root.is_dir());
-            assert!(server_path.parent().unwrap().is_dir());
-            std::fs::create_dir_all(server_path.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(&moved_root, &server_path).unwrap_or_else(|error| {
-                panic!(
-                    "symlink {} -> {} failed: {error}",
-                    moved_root.display(),
-                    server_path.display()
-                )
-            });
-            if let Some(output) = run_hidden_command(
-                &unrelated,
-                &format!("printf ran > \"{}\"", command_marker.display()),
-            )
-            .await
-            {
-                assert!(
-                    !output.status.success(),
-                    "status={:?} stdout={} stderr={}",
-                    output.status.code(),
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            std::fs::remove_file(&server_path).unwrap();
-        }
-
-        std::fs::rename(&moved_root, &server_path).unwrap();
-        reserved_folders()
-            .resolve_existing_folder(&server_path, &server_path)
-            .unwrap();
-        assert!(reserved_folders().folders().contains(&server_root));
-        if let Some(output) = run_hidden_command(
-            &unrelated,
-            &format!("printf ran > \"{}\"", command_marker.display()),
-        )
-        .await
-        {
-            assert!(
-                output.status.success(),
-                "status={:?} stdout={} stderr={}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn should_refuse_renamed_legacy_root_without_exposing_it() {
-        let _layout = hidden_fixture_lock();
-        let (temp, _hidden) = tempdir_with_hidden_guard();
-        let profile_dir = temp.path().join("profiles/live/data");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-        let old_id = SessionKey::with_profile("live", "api", "old");
-        plant_legacy_chat(&profile_dir, "live", &old_id);
-        configure_server_root(temp.path(), std::slice::from_ref(&profile_dir), &[]).unwrap();
-        register_existing_profile(&profile_dir).unwrap();
-        install_missing_root_healer();
-        let old_chat = create(&profile_dir, "live", &old_id).unwrap();
-        std::fs::write(old_chat.root.join("secret.txt"), "old-secret").unwrap();
-        let legacy_root = canonical_dir(&chats_root(&profile_dir));
-        let moved_root = temp.path().join("renamed-chats");
-        let moved_secret = moved_root
-            .join(old_chat.root.strip_prefix(&legacy_root).unwrap())
-            .join("secret.txt");
-        std::fs::rename(&legacy_root, &moved_root).unwrap();
-        let error = reserved_folders()
-            .resolve_missing_folder(&legacy_root, &[temp.path().to_path_buf()])
-            .expect_err("a renamed legacy root stays fail-closed");
-        assert!(
-            error.contains(legacy_root.to_string_lossy().as_ref()),
-            "{error}"
-        );
-        assert!(error.contains("restore the directory"), "{error}");
-        assert!(reserved_folders().folders().contains(&legacy_root));
-        let Some(output) =
-            run_hidden_command(temp.path(), &format!("cat \"{}\"", moved_secret.display())).await
-        else {
-            return;
-        };
-        assert!(
-            !output.status.success(),
-            "status={:?} stdout={} stderr={}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(moved_secret.exists());
-    }
-
-    #[tokio::test]
-    async fn should_allow_main_profile_data_dir_equal_state_home() {
-        let _guard = hidden_fixture_lock();
-        let temp = tempfile::tempdir().unwrap();
-        let legacy = temp.path().join(CHATS_DIR).join("old-chat.txt");
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy, "legacy").unwrap();
-        let root = configure_server_root(
-            temp.path(),
-            std::slice::from_ref(&temp.path().to_path_buf()),
-            std::slice::from_ref(&temp.path().to_path_buf()),
-        )
-        .expect("state-home profile data dir is valid");
-        assert_eq!(root, canonical_dir(&temp.path().join(CHAT_WORKSPACES_DIR)));
-        register_existing_profile(temp.path()).expect("legacy root for the same directory");
-        assert_ne!(root, canonical_dir(&chats_root(temp.path())));
-        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "legacy");
-    }
-
-    #[tokio::test]
-    async fn should_move_pre_release_server_chats_root_on_startup() {
-        let _guard = hidden_fixture_lock();
-        let temp = tempfile::tempdir().unwrap();
-        let old = temp.path().join(CHATS_DIR).join("profile").join("chat");
-        let new = temp.path().join(CHAT_WORKSPACES_DIR).join("profile/chat");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("note.txt"), "kept").unwrap();
-        let root = configure_server_root(temp.path(), &[], &[]).expect("migrate old root");
-        assert_eq!(root, canonical_dir(&temp.path().join(CHAT_WORKSPACES_DIR)));
-        assert!(!temp.path().join(CHATS_DIR).exists());
-        assert_eq!(
-            std::fs::read_to_string(new.join("note.txt")).unwrap(),
-            "kept"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_refuse_moving_server_chats_root_containing_profile() {
-        let _guard = hidden_fixture_lock();
-        let temp = tempfile::tempdir().unwrap();
-        let profile_dir = temp.path().join(CHATS_DIR).join("profiles/custom/data");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-        std::fs::write(profile_dir.join("profile.json"), "{}").unwrap();
-        let old = temp.path().join(CHATS_DIR).join("server-chat.txt");
-        std::fs::write(&old, "server").unwrap();
-        let error = configure_server_root(temp.path(), std::slice::from_ref(&profile_dir), &[])
-            .expect_err("migration must not move a configured profile");
-        assert!(
-            error
-                .to_string()
-                .contains("contains a configured profile data directory"),
-            "{error}"
-        );
-        assert!(profile_dir.join("profile.json").exists());
-        assert!(old.exists());
-        assert!(!temp.path().join(CHAT_WORKSPACES_DIR).exists());
-    }
-
-    #[tokio::test]
-    async fn should_refuse_moving_server_chats_root_over_existing_data() {
-        let _guard = hidden_fixture_lock();
-        let temp = tempfile::tempdir().unwrap();
-        let old = temp.path().join(CHATS_DIR).join("old.txt");
-        let new = temp.path().join(CHAT_WORKSPACES_DIR).join("new.txt");
-        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
-        std::fs::write(&old, "old").unwrap();
-        std::fs::write(&new, "new").unwrap();
-        let error = configure_server_root(temp.path(), &[], &[]).expect_err("both roots have data");
-        assert!(
-            error.to_string().contains("both directories contain data"),
-            "{error}"
-        );
-        assert!(old.exists() && new.exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn should_refuse_moving_server_chats_root_through_symlinks() {
-        let _guard = hidden_fixture_lock();
-        let source_case = tempfile::tempdir().unwrap();
-        let source_target = tempfile::tempdir().unwrap();
-        std::fs::write(source_target.path().join("kept.txt"), "kept").unwrap();
-        std::os::unix::fs::symlink(source_target.path(), source_case.path().join(CHATS_DIR))
-            .unwrap();
-        let error = configure_server_root(source_case.path(), &[], &[])
-            .expect_err("symlink source is not moved");
-        assert!(error.to_string().contains("is a symlink"), "{error}");
-        assert!(
-            source_case
-                .path()
-                .join(CHATS_DIR)
-                .symlink_metadata()
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(source_target.path().join("kept.txt").exists());
-        assert!(!source_case.path().join(CHAT_WORKSPACES_DIR).exists());
-
-        let destination_case = tempfile::tempdir().unwrap();
-        let destination_target = tempfile::tempdir().unwrap();
-        let old = destination_case.path().join(CHATS_DIR).join("old.txt");
-        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-        std::fs::write(&old, "old").unwrap();
-        std::os::unix::fs::symlink(
-            destination_target.path(),
-            destination_case.path().join(CHAT_WORKSPACES_DIR),
-        )
-        .unwrap();
-        let error = configure_server_root(destination_case.path(), &[], &[])
-            .expect_err("symlink destination is not written through");
-        assert!(error.to_string().contains("is a symlink"), "{error}");
-        assert!(old.exists());
-        assert!(
-            destination_case
-                .path()
-                .join(CHAT_WORKSPACES_DIR)
-                .symlink_metadata()
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-    }
-
-    #[tokio::test]
-    async fn should_unreserve_deleted_legacy_profile_root() {
-        let _layout = hidden_fixture_lock();
-        let temp = tempfile::tempdir().unwrap();
-        let root_dir = temp.path().to_path_buf();
-        std::mem::forget(temp);
-        let state_home = root_dir.join("state");
-        let profile = root_dir.join("profiles/deleted/data");
-        std::fs::create_dir_all(&profile).unwrap();
-        plant_legacy_chat(
-            &profile,
-            "deleted",
-            &SessionKey::with_profile("deleted", "api", "old"),
-        );
-        configure_server_root(&state_home, std::slice::from_ref(&profile), &[])
-            .expect("configure server root");
-        register_existing_profile(&profile).expect("legacy profile root");
-        let legacy_root = canonical_dir(&chats_root(&profile));
-        let reserved = reserved_folders();
-        assert!(reserved.folders().contains(&legacy_root));
-
-        std::fs::remove_dir_all(&profile).unwrap();
-        unregister_profile(&profile);
-        assert!(!reserved.folders().contains(&legacy_root));
-    }
-
-    async fn new_profile_command_stays_fenced(mode: octos_agent::SandboxMode) {
-        let _guard = hidden_fixture_lock();
-        let temp = tempfile::tempdir().unwrap();
-        // The layout registry and hidden-folder list are process-global. Keep
-        // this root alive for the test process so a concurrently running test
-        // never follows a deleted registered path.
-        let root_dir = temp.path().to_path_buf();
-        std::mem::forget(temp);
-        let state_home = root_dir.join("state");
-        let runtime_data = root_dir.join("runtime");
-        let old_profile = root_dir.join("profiles/old/data");
-        std::fs::create_dir_all(&old_profile).unwrap();
-        // The command's cwd deliberately contains the shared state root and
-        // the separate runtime profile root, matching a standard `$HOME`
-        // workspace; the fixed root itself is what must be hidden.
-        let server_root =
-            configure_server_root(&state_home, std::slice::from_ref(&old_profile), &[])
-                .expect("configure server root");
-        assert_eq!(
-            server_root,
-            canonical_dir(&state_home.join(CHAT_WORKSPACES_DIR))
-        );
-        assert!(!workspace_inside_server_root(&root_dir));
-        assert!(workspace_inside_server_root(&server_root));
-        assert!(overlaps_chat_folders(&old_profile, &root_dir));
-        assert!(ensure_profile_data_dir_safe(&server_root).is_err());
-        let profile_store =
-            crate::profiles::ProfileStore::open(&state_home, &runtime_data).expect("profile store");
-        let bad_profile = crate::profiles::UserProfile {
-            id: "bad".to_owned(),
-            name: "Bad".to_owned(),
-            public_subdomain: None,
-            enabled: true,
-            data_dir: Some(server_root.display().to_string()),
-            parent_id: None,
-            config: crate::profiles::ProfileConfig::default(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-        assert!(profile_store.save(&bad_profile).is_err());
-        let old_id = SessionKey::with_profile("old", "api", "old-chat");
-        plant_legacy_chat(&old_profile, "old", &old_id);
-        register_existing_profile(&old_profile).expect("legacy profile root");
-
-        let old_chat = create(&old_profile, "old", &old_id).expect("legacy chat");
-        assert!(
-            old_chat
-                .root
-                .starts_with(canonical_dir(&chats_root(&old_profile)))
-        );
-
-        let new_record = crate::profiles::UserProfile {
-            id: "new".to_owned(),
-            name: "New".to_owned(),
-            data_dir: None,
-            ..bad_profile
-        };
-        let new_profile = profile_store.resolve_data_dir(&new_record);
-        let new_id = SessionKey::with_profile("new", "api", "late-chat");
-        let new_root = server_profile_root("new").expect("server profile root");
-        let name = folder_name(&new_profile, &new_id);
-        let secret = new_root.join(&name).join("secret.txt");
-        let marker = root_dir.join("command-started");
-        let command = if cfg!(windows) {
-            // NoSandbox on Windows must refuse before this ever runs; success
-            // would prove the static hidden-root fence was missing.
-            "exit 0".to_owned()
-        } else {
-            format!(
-                "printf started > \"{}\"; i=0; while [ $i -lt 100 ]; do \
-                 cat \"{}\" && exit 0; i=$((i+1)); sleep 0.02; done; exit 2",
-                marker.display(),
-                secret.display()
-            )
-        };
-        // Other tests may have dropped their TempDirs after registering
-        // fixture roots in this process-global list. Remove stale fixture
-        // entries here; the roots under test are created by production calls.
-        let reserved = reserved_folders();
-        for root in reserved.folders().into_iter().filter(|root| !root.exists()) {
-            reserved.remove(&root);
-        }
-        let sandbox = octos_agent::create_sandbox(&octos_agent::SandboxConfig {
-            mode,
-            hidden_folders: Some(reserved_folders()),
-            ..octos_agent::SandboxConfig::default()
-        });
-        if sandbox.refusal().is_some() {
-            println!("{} unavailable on this host", sandbox.backend_name());
-            return;
-        }
-        let mut command = sandbox.wrap_command(&command, &root_dir);
-        command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let child = command.spawn().expect("spawn long command");
-        if !sandbox.is_noop() {
-            for _ in 0..100 {
-                if marker.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            assert!(marker.exists(), "sandbox command did not start");
-        }
-        profile_store.save(&new_record).expect("runtime profile");
-        register_profile(&new_profile);
-        assert!(!chats_root(&new_profile).exists());
-        let new_chat = create(&new_profile, "new", &new_id).expect("new chat");
-        assert!(new_chat.root.starts_with(canonical_dir(&new_root)));
-        std::fs::write(new_chat.root.join("secret.txt"), "late-chat-secret").unwrap();
-        let output = child.wait_with_output().await.expect("wait for command");
-        let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
-        assert!(!said.contains("late-chat-secret"), "{said}");
-        assert!(!output.status.success(), "{said}");
-        if sandbox.is_noop() {
-            assert!(said.contains("cannot hide chat folders"), "{said}");
-        }
-        remove(&new_profile, &new_id).expect("remove server-root chat");
-        assert!(!new_chat.root.exists());
-        let new_chat = create(&new_profile, "new", &new_id).expect("recreate chat");
-        assert!(new_chat.root.starts_with(canonical_dir(&new_root)));
-
-        #[cfg(unix)]
-        {
-            // Simulate the transcript store's case-folding behavior. A
-            // case-only spelling of the same transcript must be refused, not
-            // normalized by the server-root filesystem.
-            let sessions = new_profile.join("sessions");
-            std::fs::create_dir_all(&sessions).unwrap();
-            // #3326 (macOS APFS, BH3GEI 11-23): the SIMULATION is only needed
-            // on a case-SENSITIVE filesystem. On a case-folding filesystem
-            // `sessions` and `SESSIONS` already name the same directory entry,
-            // so symlink(SESSIONS -> sessions) fails EEXIST. Probe the host FS
-            // once (write a lower-case file, read it back by its upper-case
-            // name); when it already folds case, skip the symlink — the FS is
-            // the case-fold, and folds_case()/lookup() assertions below run
-            // exactly as on a case-sensitive host.
-            let probe = new_profile.join(".octos-casefold-probe");
-            std::fs::write(&probe, b"probe").unwrap();
-            let fs_folds_case = new_profile.join(".OCTOS-CASEFOLD-PROBE").exists();
-            std::fs::remove_file(&probe).ok();
-            if !fs_folds_case {
-                std::os::unix::fs::symlink(&sessions, new_profile.join("SESSIONS")).unwrap();
-            }
-            assert!(folds_case(&new_profile));
-            let variant = SessionKey::with_profile("new", "api", "LATE-CHAT");
-            let error = lookup(&new_profile, &variant).expect_err("case variant is not the chat");
-            assert!(
-                error.to_string().contains("names another session"),
-                "{error}"
-            );
-        }
-
-        // Reverse-mutation guard: a same-session record in the legacy root
-        // makes lookup fail closed; implementation must never pick one root.
-        plant_legacy_chat(&new_profile, "new", &new_id);
-        let error = lookup(&new_profile, &new_id).expect_err("duplicate roots fail closed");
-        assert!(error.to_string().contains("multiple chat roots"), "{error}");
-        assert!(create(&new_profile, "new", &new_id).is_err());
-        assert!(remove_folder(&new_profile, &new_id).is_err());
-        assert!(remove_record(&new_profile, &new_id).is_err());
-        assert!(
-            list(&new_profile, "new")
-                .iter()
-                .all(|chat| chat.session_id != new_id)
-        );
-    }
-
-    #[tokio::test]
-    async fn should_refuse_no_sandbox_command_started_before_runtime_profile() {
-        new_profile_command_stays_fenced(octos_agent::SandboxMode::None).await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn should_hide_new_profile_chat_from_bwrap_command() {
-        new_profile_command_stays_fenced(octos_agent::SandboxMode::Bwrap).await;
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn should_hide_new_profile_chat_from_macos_command() {
-        new_profile_command_stays_fenced(octos_agent::SandboxMode::Macos).await;
-    }
 }

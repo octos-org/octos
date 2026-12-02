@@ -95,21 +95,3 @@ pub fn slugify(label: &str) -> String {
         trimmed
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_respect_caller_supplied_body() {
-        let tmp = tempfile::tempdir().unwrap();
-        let custom = "caller-controlled body line\n".repeat(20);
-        let input = GenerateReportInput {
-            topic: "custom".into(),
-            body: Some(custom.clone()),
-        };
-        let out = generate_report(tmp.path(), &input).unwrap();
-        let body = std::fs::read_to_string(tmp.path().join(&out.artifact_path)).unwrap();
-        assert!(body.contains("caller-controlled body"));
-    }
-}

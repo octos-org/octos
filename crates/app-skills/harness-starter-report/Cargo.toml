@@ -17,7 +17,6 @@ path = "src/main.rs"
 serde = { workspace = true }
 serde_json = { workspace = true }
 eyre = { workspace = true }
-chrono = { workspace = true }
 
 [dev-dependencies]
 octos-agent = { workspace = true }

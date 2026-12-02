@@ -19,11 +19,5 @@ sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
-[dev-dependencies]
-base64.workspace = true
-tempfile.workspace = true
-wiremock.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
-
 [lints]
 workspace = true

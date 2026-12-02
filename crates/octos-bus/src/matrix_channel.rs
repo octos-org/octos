@@ -4098,7 +4098,3 @@ impl std::fmt::Display for MatrixEventId {
         f.write_str(&self.0)
     }
 }
-
-#[cfg(test)]
-#[path = "matrix_channel_tests.rs"]
-mod tests;

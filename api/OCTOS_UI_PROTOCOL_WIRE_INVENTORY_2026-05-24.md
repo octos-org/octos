@@ -35,6 +35,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/open` | shipped base method; optional `client_commands` param UPCR-2026-037; `accepted_client_commands` result field UPCR-2026-038; optional opaque `session_ref` resume path UPCR-2026-060; optional `work_mode` param and result field UPCR-2026-R6982BEFC; a chat opens only in its own folder, UPCR-2026-R1EFC56A3 |
 | `session/create` | capability-gated create in a registered Workspace, UPCR-2026-060 |
 | `session/chat/create` | capability-gated create of a chat with its own server-made folder, UPCR-2026-R1EFC56A3 |
+| `im/status/get` | capability-gated authenticated redacted read-only IM status snapshot, UPCR-2026-R0181A057 |
 | `workspace/list` | capability-gated durable Workspace catalog, UPCR-2026-060 |
 | `workspace/register` | capability-gated Workspace registration with approved-root checks, UPCR-2026-060 |
 | `workspace/get` | capability-gated Workspace summary lookup, UPCR-2026-060 |
@@ -46,6 +47,8 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/messages_page` | shipped REST-to-WS method |
 | `session/status.get` | shipped REST-to-WS method |
 | `session/files.list` | shipped REST-to-WS method |
+| `session/delivered_text/open` | negotiated local AppUI extension to read an editable original, UPCR-2026-R36BA863C |
+| `session/delivered_text/save` | negotiated local AppUI extension to commit one versioned user edit, UPCR-2026-R36BA863C |
 | `session/files/read` | capability-gated read-only session workspace file chunks, UPCR-2026-057 |
 | `session/execution_environment/read` | capability-gated read-only actual backend/image/tool probe, UPCR-2026-067 |
 | `session/tasks.list` | shipped REST-to-WS method |
@@ -53,7 +56,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/title.set` | shipped REST-to-WS method |
 | `session/delete` | shipped REST-to-WS method |
 | `session/status/read` | shipped AppUI extra, UPCR-2026-017; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
-| `session/hydrate` | shipped, UPCR-2026-009 |
+| `session/hydrate` | shipped, UPCR-2026-009; bounded message bodies and optional `message_cursor` reads, UPCR-2026-R69DCBC9B |
 | `thread/graph/get` | shipped, UPCR-2026-010 |
 | `turn/state/get` | shipped, UPCR-2026-011; `running` field UPCR-2026-031 |
 | `turn/start` | shipped base method; optional `origin` on a host-owned app peer's session or sharing request context (UPCR-2026-034, shared peer conversation; parallel person context) |
@@ -150,6 +153,9 @@ spec and UPCR documents. The authoritative source remains code:
 | `memory/promote` | authenticated source-filtered Document nomination into existing consolidation |
 | `memory/entries` | structured `{id, text, version}` list of the profile's MEMORY.md entries, honestly truncated, UPCR-2026-RD1002E7E |
 | `memory/edit` | synchronous verbatim entry edit preconditioned on `version`; no model call, UPCR-2026-RD1002E7E |
+| `memory/records` | profile-scoped keyset pages of Recall documents and episodes, with content versions, UPCR-2026-RB971189D |
+| `memory/record_sources` | keyset pages of distinct sources for those records, UPCR-2026-RB971189D |
+| `memory/record_delete` | durable version-conditional removal from the profile Recall index, UPCR-2026-RB971189D |
 | `memory/delete` | synchronous entry delete with id-bound-forget scrub semantics, preconditioned on `version`, UPCR-2026-RD1002E7E |
 | `cron/create` | capability-gated create with server id and exact session/profile origin, UPCR-2026-058 |
 | `cron/delete` | idempotent delete with profile authorization, UPCR-2026-058 |

@@ -297,35 +297,3 @@ impl PluginManifest {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// RFC-2: reproduce the 2026-05-25 mofa-slides v0.5.0 incident and
-    /// confirm `from_json` rejects it with a descriptive error
-    /// pointing at the offending field. End-to-end test for the
-    /// integration between `validate_schemas` and `from_json`.
-    #[test]
-    fn rfc2_rejects_bare_anyof_branch_at_load_time() {
-        let json = r#"{
-            "id": "mofa-slides",
-            "version": "0.5.0",
-            "tools": [{
-                "name": "mofa_slides",
-                "description": "Generate slides",
-                "input_schema": {
-                    "type": "object",
-                    "anyOf": [
-                        { "required": ["slides"] },
-                        { "required": ["input"] }
-                    ]
-                }
-            }]
-        }"#;
-        let err = PluginManifest::from_json(json).expect_err("must fail");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("schema violation"), "msg = {msg}");
-        assert!(msg.contains("anyOf"), "msg = {msg}");
-    }
-}

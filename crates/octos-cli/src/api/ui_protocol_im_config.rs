@@ -29,21 +29,23 @@ use super::*;
 /// What `serve.im` made, kept while serve runs.
 pub(crate) struct ServeIm {
     pub(crate) bridges: Vec<Arc<ServeImBridge>>,
-    pub(super) callbacks: Vec<(tokio::net::TcpListener, axum::Router)>,
+    pub(super) callbacks: Vec<(tokio::net::TcpListener, axum::Router, ImChannelId<String>)>,
     pollers: Vec<tokio::task::JoinHandle<()>>,
     shutdown: tokio_util::sync::CancellationToken,
     _owners: Vec<BotOwner>,
 }
 
 impl ServeIm {
-    pub(super) fn listen_feishu(&mut self) {
-        for (listener, router) in self.callbacks.drain(..) {
+    pub(super) fn listen_feishu(&mut self, status: &super::im_status::ImStatusRegistry) {
+        for (listener, router, id) in self.callbacks.drain(..) {
+            let status = status.clone();
             let shutdown = self.shutdown.clone();
             tokio::spawn(async move {
                 if let Err(error) = axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown.cancelled_owned())
                     .await
                 {
+                    status.transport_error(&id, "callback_stopped");
                     tracing::error!(%error, "serve.im: Feishu callback listener stopped");
                 }
             });
@@ -106,8 +108,9 @@ pub(crate) async fn start(
     let mut im = assemble(state, entries, env, owners_dir, holder, channel, feishu_api).await?;
     let bots = bots.into_inner().unwrap_or_else(|p| p.into_inner());
     let polled = im.bridges.iter().cloned().zip(bots);
+    let status = state.im_status.clone();
     let mut pollers: Vec<tokio::task::JoinHandle<()>> = polled
-        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot)))
+        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot, status.clone())))
         .collect();
     // Projected approvals outlive their buttons: sweep them past the TTL so
     // the original message is marked expired even without a press.
@@ -122,7 +125,7 @@ pub(crate) async fn start(
         })
     }));
     im.pollers = pollers;
-    im.listen_feishu();
+    im.listen_feishu(&status);
     Ok(im)
 }
 
@@ -187,6 +190,7 @@ pub(crate) async fn assemble(
                     allowed_senders.clone(),
                     bindings,
                     Duration::from_secs(*ttl_secs),
+                    state.im_status.clone(),
                 )
                 .map_err(refuse)?;
                 im.bridges.push(bridge);
@@ -227,7 +231,7 @@ pub(crate) async fn assemble(
                 };
                 let bindings = bound_chats(state, &id, bindings).await.map_err(refuse)?;
                 let bot = FeishuBot {
-                    id,
+                    id: id.clone(),
                     shutdown: im.shutdown.clone(),
                     api: octos_bus::FeishuChannel::serve_bot(app_id, &app_secret, feishu_api),
                 };
@@ -237,6 +241,7 @@ pub(crate) async fn assemble(
                     allowed_senders.clone(),
                     bindings,
                     Duration::from_secs(*ttl_secs),
+                    state.im_status.clone(),
                 )
                 .map_err(refuse)?;
                 let listener =
@@ -246,6 +251,7 @@ pub(crate) async fn assemble(
                 im.callbacks.push((
                     listener,
                     im_feishu::router(app_id.clone(), key, token, bridge, im.shutdown.clone()),
+                    id,
                 ));
             }
         }
@@ -275,6 +281,19 @@ async fn bound_chats<I: PlatformId>(
             target,
         });
     }
+    // UPCR-2026-R0181A057: register verified bindings before the transport starts.
+    state.im_status.register(
+        id,
+        entries
+            .iter()
+            .map(|binding| {
+                (
+                    binding.profile.clone(),
+                    super::im_status::masked_target_label(&binding.session),
+                )
+            })
+            .collect(),
+    );
     Ok(result)
 }
 
