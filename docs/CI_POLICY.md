@@ -23,6 +23,27 @@ is fixed at once, or the commit that broke it is reverted.
 There are no other test jobs and no ratchet or lint gates. Beyond these
 checks, behaviour is guarded by the compiler and by a daily real-model run.
 
+### Duration budget
+
+A PR and its merge-queue run must finish within 10 minutes. `CI required`
+runs `scripts/ci-budget-check.py`, which fails when:
+
+- a job other than `check`, `frontend`, `kept-tests` and `smoke` runs for
+  PRs or the merge queue, or `CI required` needs a different set;
+- any job that runs for PRs (in any workflow) has no `timeout-minutes` or one
+  above 10;
+- `kept-tests` lists more than 30 tests.
+
+`ci.yml` itself caps the jobs (`check`, `kept-tests`, `smoke` 10 minutes,
+`frontend` 5), the kept tests' own run time at 180 seconds and the smoke
+flows at 60 seconds.
+
+A PR that changes `.github/workflows/`, `.github/CODEOWNERS`, `e2e/smoke/`
+or the budget check must be authored by @BH3GEI or carry an APPROVED review
+from @BH3GEI; after the approval, re-run the failed `CI required` job. This
+check lives in CI rather than in a code-owner rule so that ordinary PRs
+still merge with no review.
+
 ### Changing the kept tests
 
 The kept test list is the `Run the kept tests` step of `kept-tests`. To add

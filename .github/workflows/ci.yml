@@ -34,7 +34,7 @@ jobs:
   # the octos-cli feature set the release ships.
   check:
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 60
+    timeout-minutes: 10
     env:
       CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '2' }}
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -114,7 +114,7 @@ jobs:
   # under crates/octos-cli/static/swarm must match what its build produces.
   frontend:
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -154,7 +154,7 @@ jobs:
   # silently matching nothing.
   kept-tests:
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 60
+    timeout-minutes: 10
     env:
       CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '2' }}
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -174,10 +174,21 @@ jobs:
       - name: Run the kept tests
         run: |
           set -euo pipefail
+          # Budget: the tests themselves (not the build) run in at most
+          # 180 seconds in total.
+          budget=180 spent=0
           run() {
             local expected=$1 target=$2; shift 2
             # shellcheck disable=SC2086
-            cargo test --locked $target -- --exact --test-threads=1 "$@" 2>&1 | tee kept.log
+            cargo test --locked $target --no-run
+            local start=$SECONDS
+            # shellcheck disable=SC2086
+            timeout $((budget - spent)) cargo test --locked $target -- --exact --test-threads=1 "$@" 2>&1 | tee kept.log
+            spent=$((spent + SECONDS - start))
+            if [ "$spent" -gt "$budget" ]; then
+              echo "::error::kept tests ran ${spent}s; the budget is ${budget}s"
+              exit 1
+            fi
             if ! grep -q "test result: ok. $expected passed" kept.log; then
               echo "::error::expected $expected passing kept tests for: $target"
               exit 1
@@ -203,7 +214,7 @@ jobs:
   smoke:
     name: smoke (user flows)
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -222,7 +233,8 @@ jobs:
       - name: Run smoke flows
         run: |
           npm install --no-save --no-package-lock --prefix e2e/smoke ws@8
-          node e2e/smoke/smoke.mjs --bin "${CARGO_TARGET_DIR:-$PWD/target}/debug/octos"
+          # Budget: the 14 flows finish within 60 seconds.
+          timeout 60 node e2e/smoke/smoke.mjs --bin "${CARGO_TARGET_DIR:-$PWD/target}/debug/octos"
 
   # One stable status for the merge queue and branch protection.
   ci-required:
@@ -231,9 +243,25 @@ jobs:
     needs: [check, frontend, kept-tests, smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Every required job succeeded
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -e 'to_entries | map(.value.result) | all(. == "success")'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: always()
+        with:
+          sparse-checkout: |
+            .github
+            scripts/ci-budget-check.py
+          sparse-checkout-cone-mode: false
+      # Duration budget and workflow ownership (docs/CI_POLICY.md).
+      - name: CI budget and workflow ownership
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-budget-check.py
