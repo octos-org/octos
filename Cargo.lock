@@ -2059,12 +2059,9 @@ dependencies = [
 name = "deep-crawl"
 version = "1.0.0"
 dependencies = [
- "chrono",
  "futures-util",
  "octos-research",
- "regex",
  "reqwest 0.12.28",
- "scraper 0.22.0",
  "serde",
  "serde_json",
  "tempfile",
@@ -4170,7 +4167,6 @@ dependencies = [
 name = "harness-starter-report"
 version = "1.0.0"
 dependencies = [
- "chrono",
  "eyre",
  "octos-agent",
  "octos-plugin",
@@ -5833,7 +5829,6 @@ name = "news_fetch"
 version = "1.0.0"
 dependencies = [
  "chrono",
- "regex",
  "reqwest 0.12.28",
  "scraper 0.21.0",
  "serde",
@@ -6111,7 +6106,6 @@ dependencies = [
  "html5ever 0.35.0",
  "ignore",
  "keyring",
- "lettre",
  "libc",
  "markup5ever_rcdom",
  "metrics",
@@ -6215,7 +6209,6 @@ dependencies = [
  "clap_complete",
  "color-eyre",
  "colored 2.2.0",
- "constant_time_eq 0.3.1",
  "dirs",
  "dunce",
  "ed25519-dalek",
@@ -6227,7 +6220,6 @@ dependencies = [
  "hyper-util",
  "iana-time-zone",
  "image",
- "keyring",
  "lettre",
  "libc",
  "metrics",
@@ -6254,7 +6246,6 @@ dependencies = [
  "qrcode",
  "quick-xml 0.37.5",
  "rand 0.8.8",
- "redb",
  "regex",
  "reqwest 0.12.28",
  "rmcp",
@@ -6272,7 +6263,6 @@ dependencies = [
  "subtle",
  "sysinfo",
  "tar",
- "teloxide",
  "tempfile",
  "tokio",
  "tokio-test",
@@ -6313,7 +6303,6 @@ dependencies = [
  "eyre",
  "octos-core",
  "reqwest 0.12.28",
- "serde",
  "serde_json",
 ]
 
@@ -6334,7 +6323,6 @@ dependencies = [
  "octos-llm",
  "self_cell",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -6615,7 +6603,6 @@ name = "octos-swarm"
 version = "2.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "eyre",
  "metrics",
  "octos-agent",
@@ -6625,7 +6612,6 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -6657,14 +6643,8 @@ dependencies = [
 name = "octos-workflows"
 version = "2.1.0"
 dependencies = [
- "chrono",
- "eyre",
  "octos-agent",
- "octos-core",
  "serde",
- "serde_json",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -8606,7 +8586,6 @@ dependencies = [
 name = "send-email"
 version = "1.0.0"
 dependencies = [
- "base64 0.22.1",
  "lettre",
  "reqwest 0.12.28",
  "serde",
