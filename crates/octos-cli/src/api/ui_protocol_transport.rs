@@ -1080,7 +1080,14 @@ impl WsConnection {
     }
 
     fn try_enqueue(&self, frame: WsMessage) -> Result<(), SendError> {
-        // Once the connection is latched as failed every further enqueue must fail loudly.
+        // #924 BLOCK 2: once the connection is latched as failed every
+        // further enqueue must fail loudly. Background tasks (turn
+        // forwarders, live forwarders, ledger fan-out) keep pumping
+        // until the connection cleanup aborts their handles; without
+        // this gate they would push frames onto a writer the read loop
+        // is about to drop, masking the original lifecycle failure and
+        // wasting work. `FatalClosed` is callers' signal to treat the
+        // connection like `Closed`.
         if self.failed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(SendError::FatalClosed);
         }
@@ -1159,8 +1166,9 @@ impl WsConnection {
                 ))
             }
             Err(SendError::FatalClosed) => {
-                // Prior caller already latched the connection failed; surface the lifecycle-shape
-                // error for any callsite still doing work on this connection.
+                // #924 BLOCK 2: prior caller already latched the
+                // connection failed; surface the lifecycle-shape error
+                // for any callsite still doing work on this connection.
                 Err(SendError::LifecycleFailure(
                     "connection already latched as failed".into(),
                 ))
@@ -1200,8 +1208,9 @@ impl WsConnection {
                 Err(SendError::Closed)
             }
             Err(SendError::FatalClosed) => {
-                // Connection already latched failed by a prior lifecycle send — no point counting
-                // another dropped row.
+                // #924 BLOCK 2: connection already latched failed by a
+                // prior lifecycle send — no point counting another
+                // dropped row.
                 metrics::counter!("ws.send.drop.closed", "method" => method.to_string())
                     .increment(1);
                 Err(SendError::FatalClosed)
@@ -1233,8 +1242,9 @@ impl WsConnection {
                 Err(SendError::Closed)
             }
             Err(SendError::FatalClosed) => {
-                // Silently drop, consistent with the spec § 9 "ephemeral frames may be dropped"
-                // rule. The connection is already torn down by the read loop.
+                // #924 BLOCK 2: silently drop, consistent with the spec
+                // § 9 "ephemeral frames may be dropped" rule. The
+                // connection is already torn down by the read loop.
                 Err(SendError::FatalClosed)
             }
             Err(other) => Err(other),
@@ -1382,10 +1392,23 @@ impl WsConnection {
                     }
                 }
                 _ = ping_interval.tick() => {
-                    // Send a JSON-RPC notification as the keepalive instead of a binary `Ping`.
-                    // Codex review on the mini5 intermittent disconnect (2026-05-13): browsers
-                    // auto-Pong control frames at the WebSocket layer — they never reach JS-land
-                    // `onmessage`.
+                    // Send a JSON-RPC notification as the keepalive instead of
+                    // a binary `Ping`. Codex review on the mini5 intermittent
+                    // disconnect (2026-05-13): browsers auto-Pong control
+                    // frames at the WebSocket layer — they never reach
+                    // JS-land `onmessage`. The SPA bridge tracks its own
+                    // 60 s idle timeout (`ui-protocol-bridge.ts:195`) that
+                    // only refreshes on text frames observed by the JS
+                    // handler. Binary Ping kept the TCP connection alive
+                    // for proxies but left the bridge timer starving, so
+                    // it tore the socket down after every minute of idle.
+                    // A text-frame heartbeat ticks both meters at once.
+                    //
+                    // The binary Ping rides along anyway (#2447): it is the
+                    // inbound evidence the read loop's liveness deadline
+                    // needs, since a text heartbeat can never be answered by
+                    // an idle client. It stays invisible to JS `onmessage`,
+                    // so the bridge timer above still runs on the text frame.
                     if sink
                         .send(WsMessage::Ping(Vec::new().into()))
                         .await
@@ -1667,12 +1690,15 @@ fn effective_session_permission_state(
             approval_policy: None,
         });
     }
-    // The dangerous default is granted ONLY where an EXPLICIT Full Access selection would also be
-    // allowed (codex P1/P2 on #1639): Local deployment mode (`effective_permissions_for_session`
-    // rejects DangerFullAccess for Tenant/Cloud — an unscoped default there would fail every
-    // unselected session/open) AND a session key that does not encode a non-solo tenant/cloud scope
-    // (the same defence-in-depth gate `permission_selection_allowed` applies, so a tenant-scoped
-    // session can't be handed host access via the fallback).
+    // The dangerous default is granted ONLY where an EXPLICIT Full Access
+    // selection would also be allowed (codex P1/P2 on #1639): Local
+    // deployment mode (`effective_permissions_for_session` rejects
+    // DangerFullAccess for Tenant/Cloud — an unscoped default there would
+    // fail every unselected session/open) AND a session key that does not
+    // encode a non-solo tenant/cloud scope (the same defence-in-depth gate
+    // `permission_selection_allowed` applies, so a tenant-scoped session
+    // can't be handed host access via the fallback). A session that fails
+    // either check falls through to the gated workspace-write default.
     if state.dangerous_default_permissions
         && state.deployment_mode == crate::config::DeploymentMode::Local
         && !session_id_encodes_non_solo_scope(session_id)
@@ -2144,9 +2170,12 @@ impl ConnectionUiFeatures {
             if *method == APPUI_METHOD_SERVER_SHUTDOWN && !supports_server_shutdown(state) {
                 continue;
             }
-            // `onboarding/workspace_probe` is a local-solo onboarding helper. Tenant/cloud
-            // deployments do not expose it because their workspace lifecycle is owned by their
-            // control plane, not by per-session canonicalize/probe calls.
+            // #1057: `onboarding/workspace_probe` is a local-solo onboarding
+            // helper. Tenant/cloud deployments do not expose it because their
+            // workspace lifecycle is owned by their control plane, not by
+            // per-session canonicalize/probe calls. Contract
+            // WEB-WORKSPACE-BROWSER-CONTRACT-5000 adds the two folder-browsing
+            // siblings under exactly the same rule.
             if matches!(
                 *method,
                 APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE
@@ -2637,8 +2666,11 @@ fn register_peer_wire_session(state: &Arc<AppState>, session_id: &SessionKey) {
         return;
     };
     peer_wire_registry().register(peer_wire_key(profile_id, slug), session_id.clone());
-    // If the durable close marker exists, skip re-homing so an injection queued just before the
-    // close is never migrated onto the reopened wire.
+    // #436 — a peer retired via peer_close must not resurrect: if the durable
+    // close marker exists, skip re-homing so an injection queued just before the
+    // close is never migrated onto the reopened wire. Belt-and-suspenders — the
+    // continuation-drain freshness gates also refuse a closed target — but this
+    // stops the re-home at the source.
     if resolve_session_profile_runtime(state, Some(profile_id))
         .is_some_and(|runtime| peer_is_closed(&runtime.data_dir.join("peers"), slug))
     {
@@ -3537,8 +3569,9 @@ fn appui_compact_context_if_over_threshold(
         return Vec::new();
     }
     let mut lifecycle_notifications = Vec::new();
-    // The started event precedes the (synchronous) pass; clients render the in-progress state from
-    // it and must tolerate started/completed arriving in one delivery batch.
+    // UPCR-2026-026: the started event precedes the (synchronous) pass;
+    // clients render the in-progress state from it and must tolerate
+    // started/completed arriving in one delivery batch.
     lifecycle_notifications.push(UiNotification::ContextCompactionStarted(
         ContextCompactionStartedEvent {
             session_id: session_id.clone(),
@@ -4029,9 +4062,11 @@ async fn handle_session_compact(
         return Err(RpcError::invalid_params("session_id is required"));
     };
     let profile_id = match raw_profile_id(&params, connection_profile_id) {
-        // A raw id carries no profile and an unscoped connection supplies none either — without
-        // this, compact would bootstrap a fresh `_main` runtime and compact the wrong profile's
-        // session.
+        // #2162: a raw id carries no profile and an unscoped connection
+        // supplies none either — without this, compact would bootstrap a
+        // fresh `_main` runtime and compact the wrong profile's session.
+        // Consult the open binding first, the same tier the sessions-manager
+        // lookup uses.
         profile if profile == MAIN_PROFILE_ID && nonempty(params.profile_id.clone()).is_none() => {
             session_open_profiles()
                 .lookup(&session_id)
@@ -4066,8 +4101,9 @@ async fn handle_session_compact(
         })?;
 
     let llm_provider = session_llm_provider_for(&session_id, &session_runtime);
-    // The per-project ledger lives under `sessions_root`, not `profile.data_dir` — the forced path
-    // must touch the SAME ledger the pre-turn path uses.
+    // #1666: the per-project ledger lives under `sessions_root`, not
+    // `profile.data_dir` — the forced path must touch the SAME ledger the
+    // pre-turn path uses.
     let data_dir = session_runtime.sessions_root.clone();
     let history: Vec<Message> = {
         let mut sessions = session_runtime.sessions.lock().await;
@@ -4317,8 +4353,10 @@ impl AppUiPromptContextBridge {
         scratch: &mut AppUiLoopPromptScratch,
         canonical: &ContextManager,
     ) -> usize {
-        // External records are deferred from the in-flight turn — adoption skips them so a row
-        // appended mid-turn cannot reach this turn's next model request.
+        // UPCR-2026-042: external records are deferred from the in-flight
+        // turn — adoption skips them so a row appended mid-turn cannot reach
+        // this turn's next model request. The copy-back below re-folds them
+        // into canonical instead.
         let adopted = scratch
             .manager
             .adopt_source_items_except_event_kind(canonical, EXTERNAL_RECORD_EVENT_KIND);
@@ -4419,7 +4457,15 @@ impl PromptContextManager for AppUiPromptContextBridge {
             .max(1);
         let mut compaction_performed = false;
         let mut compaction_attempted = false;
-        // Surface the MID-TURN pass to the client.
+        // UPCR-2026-026 follow-up: surface the MID-TURN pass to the client.
+        // This is where compaction actually happens for a session whose
+        // context fills during a long (multi-agent) turn — and the compacted
+        // snapshot persisted below starves the pre-turn (emitting) site, so
+        // without these events the user never sees any compaction UX at all.
+        // Events are COLLECTED here and emitted only after `scratch_guard`
+        // drops (codex round-2): on the stdio transport the delivery path can
+        // block on a bounded SyncSender under backpressure, and a blocking
+        // send while holding the scratch mutex would stall the bridge.
         let mut lifecycle_events: Vec<UiNotification> = Vec::new();
         let compaction_pass = if scratch
             .manager
@@ -4594,8 +4640,14 @@ impl PromptContextManager for AppUiPromptContextBridge {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             self.adopt_canonical_source_rows(scratch, &canonical);
-            // Deferred external records never entered the scratch, so the wholesale copy-back below
-            // would silently drop them.
+            // Deferred external records never entered the scratch, so the
+            // wholesale copy-back below would silently drop them. Fold them
+            // into a throwaway copy of the scratch state instead: they stay
+            // out of this turn's prompts and surface to the next turn's
+            // TurnStart clone (UPCR-2026-042). The rebase guard on the folded
+            // state then rejects any remaining newer canonical facts the
+            // fold did not carry over (compaction records, cache epoch,
+            // journal lineage).
             let has_external_rows = canonical.ledger_items().iter().any(|item| {
                 item.source_ref
                     .as_ref()
@@ -4674,9 +4726,10 @@ impl PromptContextManager for AppUiPromptContextBridge {
         // delivery batch) matches the pre-turn site, which also returns both
         // events together.
         drop(scratch_guard);
-        // Hand the installed compaction summary off as the session's single Conversation episode.
-        // Runs AFTER the scratch lock is released and never fails the turn; the durable-id check
-        // makes reconnects/restarts idempotent.
+        // #1620: hand the installed compaction summary off as the session's
+        // single Conversation episode. Runs AFTER the scratch lock is
+        // released and never fails the turn; the durable-id check makes
+        // reconnects/restarts idempotent.
         if let Some(handoff) = self.episode_handoff.as_ref() {
             crate::conversation_episode::handoff_conversation_episode(
                 &self.context_manager,
@@ -4853,12 +4906,23 @@ fn register_session_ledger_scope(
             .collect::<String>()
     });
     ledger.set_session_scope(&runtime.session_key, scope.clone());
-    // Residue — mirror the SAME cwd scope into the goal/autonomy store so a goal set in one folder
-    // does not leak into a fresh session that reuses this wire key in another folder.
+    // #1666 residue — mirror the SAME cwd scope into the goal/autonomy store so
+    // a goal set in one folder does not leak into a fresh session that reuses
+    // this wire key in another folder. The goal store was keyed by the bare
+    // wire key while #1666 only cwd-scoped the ledger, so the goal chip leaked
+    // across folders (same profile). Keeping the two scope maps in lock-step
+    // (registered at the same site, cleared together when the flag is off) is
+    // what makes the goal store isolate cwds exactly as the transcript already
+    // does. The goal continuation dispatch strips this scope back to the wire
+    // key when it reaches the session runtime / actor.
     let _ = default_agent_orchestrator().set_goal_scope(&runtime.session_key, scope.clone());
-    // Topic-suffixed sessions also emit ledger events under their BASE key: the alpha-9 file/visual
-    // bridges deliberately strip the `#topic` before appending so base-bucket subscribers see them
-    // (see `ui_protocol_alpha9_bridge.rs`).
+    // Topic-suffixed sessions also emit ledger events under their BASE key:
+    // the alpha-9 file/visual bridges deliberately strip the `#topic` before
+    // appending so base-bucket subscribers see them (see
+    // `ui_protocol_alpha9_bridge.rs`). Register the base alias with the same
+    // scope so those appends land in the same per-project dir instead of the
+    // unscoped legacy one (codex v2 P2). Same cwd → same scope, so this can
+    // never mis-route a different project's base-key session.
     let base = runtime.session_key.base_key();
     if base != runtime.session_key.0 {
         ledger.set_session_scope(&SessionKey(base.to_owned()), scope.clone());
@@ -5094,9 +5158,10 @@ async fn persist_assistant_with_media(
     let mut message = Message::assistant_with_thread(content, octos_core::ThreadId::new(thread_id));
     message.media = media;
     let committed_message = message.clone();
-    // Capture the stamped timestamp BEFORE the canonical persist consumes the message —
-    // `MessageCommitObserver` derives the wire `message_id` from `(session_id, committed_seq,
-    // message.timestamp)` for the canonical background-child payload.
+    // Capture the stamped timestamp BEFORE the canonical persist
+    // consumes the message — `MessageCommitObserver` derives the wire
+    // `message_id` from `(session_id, committed_seq, message.timestamp)`
+    // for the canonical background-child payload.
     let committed_seq =
         octos_bus::session::persist_message_through_canonical_path(data_dir, session_id, message)
             .await
@@ -5804,8 +5869,11 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
         // UPCR-2026-035: a once-only approval (a host-routed app tool's exact
         // call) is never answered by a remembered scope.
         let once_only = request.once_only;
-        // An external client's approval belongs to that client. The host and every other connection
-        // neither see it (live, on replay, in pending lists and hydrate) nor answer it.
+        // UPCR-2026-036 (OctoSense ADR 0004 G1): an external client's
+        // approval belongs to that client. The host and every other
+        // connection neither see it (live, on replay, in pending lists and
+        // hydrate) nor answer it. Registered before anything about it
+        // reaches the ledger.
         let external_turn = self.ws.is_external();
         if external_turn {
             super::host_managed::register_external_prompt(
@@ -5932,9 +6000,11 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             };
         }
 
-        // PRE-check — a CLOSED peer must never park. `peer_list` hides a closed peer and
-        // `peer_respond` refuses it, so a park registered here would be invisible AND unanswerable
-        // until the connection tears down.
+        // #1842(b) PRE-check — a CLOSED peer must never park. `peer_list` hides
+        // a closed peer and `peer_respond` refuses it, so a park registered
+        // here would be invisible AND unanswerable until the connection tears
+        // down. Fail closed with the same verdict the close sweep produces
+        // (dropped oneshot → Deny), and register nothing at all.
         let park_gate = PeerParkGate::for_session(&self.peers_root, &self.session_id);
         if peer_park_is_refused(park_gate.as_ref()) {
             tracing::debug!(
@@ -5946,8 +6016,12 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             return ToolApprovalDecision::Deny;
         }
 
-        // A host-routed call's approval belongs to the peer's host connection only: other
-        // connections neither see it (live or on replay) nor answer it.
+        // UPCR-2026-035: a host-routed call's approval belongs to the peer's
+        // host connection only: other connections neither see it (live or on
+        // replay) nor answer it. Registered before the ledger append below.
+        // The entry records the owning connection and the peer's route, so
+        // `approval/respond` checks connections, never a (client-chosen) turn
+        // id.
         let host_route = (event.approval_kind.as_deref() == Some(approval_kinds::HOST_TOOL))
             .then(|| {
                 crate::peers::host_tools::host_route_for_session(&self.peers_root, &self.session_id)
@@ -5966,7 +6040,12 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             self.contracts.approvals.mark_external(&approval_id);
         }
 
-        // Arm a guard keyed to THIS pending approval the instant it is registered.
+        // #1449 drop-guard: arm a guard keyed to THIS pending approval the
+        // instant it is registered. If our future is dropped before a clean
+        // resolution (per-tool timeout, turn interrupt, panic, connection
+        // close), the guard's `Drop` cancels the entry — guaranteeing the
+        // kept-pending-on-`Closed` wait below can never hang the turn forever
+        // on an approval no client will answer. Disarmed on every clean exit.
         let mut waiter_guard = PendingApprovalWaiterGuard::new(
             self.contracts.clone(),
             self.session_id.clone(),
@@ -5974,8 +6053,11 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             self.turn_id.clone(),
         );
 
-        // A close whose durable marker landed between the precheck and the register above would
-        // otherwise be missed by BOTH this park and the close's pending sweep.
+        // #1842(b) POST-check — closes the check-then-park window: a close
+        // whose durable marker landed between the precheck and the register
+        // above would otherwise be missed by BOTH this park and the close's
+        // pending sweep. Runs before the wake + the `approval/requested` send,
+        // so a refused park leaves nothing on the wire either.
         if refuse_registered_approval_park_for_closed_peer(
             park_gate.as_ref(),
             self.contracts.as_ref(),
@@ -6371,8 +6453,10 @@ impl octos_agent::UserQuestionRequester for SessionUserQuestionRequester {
             return UserQuestionOutcome::Cancelled;
         }
 
-        // An external client's question belongs to that client, like its approvals: the host and
-        // every other connection neither see it nor answer it.
+        // UPCR-2026-036 (OctoSense ADR 0004 G1): an external client's
+        // question belongs to that client, like its approvals: the host and
+        // every other connection neither see it nor answer it. Registered
+        // before the question is pending or reaches the ledger.
         if self.ws.is_external() {
             super::host_managed::register_external_prompt(
                 &question_id.0.to_string(),
@@ -6421,10 +6505,13 @@ impl octos_agent::UserQuestionRequester for SessionUserQuestionRequester {
             return UserQuestionOutcome::Cancelled;
         }
 
-        // A peer parking on a question is surfaced as `awaiting_input` and answered via
-        // `peer_respond` PURELY through the process-global pending store: `request_runtime` above
-        // registered this `(question_id, session)` entry (with its full per-question options),
-        // which peer_list / peer_respond read authoritatively.
+        // #peer-respond — a peer parking on a question is surfaced as
+        // `awaiting_input` and answered via `peer_respond` PURELY through the
+        // process-global pending store: `request_runtime` above registered this
+        // `(question_id, session)` entry (with its full per-question options),
+        // which peer_list / peer_respond read authoritatively. No peer-filesystem
+        // write happens here, so an OPEN peer can never park invisibly — and a
+        // CLOSED one never gets here at all (#1842 park gate above).
 
         // #peer-awaiting-wake — the peer is now GENUINELY parked (its pending
         // oneshot is registered by `request_runtime` above). WAKE its originator
@@ -6522,8 +6609,9 @@ fn approval_event_from_tool_request(
         request.body,
     );
 
-    // A host-routed app tool's approval always carries what the host needs to render its own sheet
-    // (the owning app, the tool, the exact arguments, the caller).
+    // UPCR-2026-035: a host-routed app tool's approval always carries what
+    // the host needs to render its own sheet (the owning app, the tool, the
+    // exact arguments, the caller). It is only ever sent to the host.
     if let Some(details) = request.host_tool {
         event.approval_kind = Some(approval_kinds::HOST_TOOL.to_owned());
         event.risk = Some(details.risk.clone());
@@ -6532,8 +6620,14 @@ fn approval_event_from_tool_request(
     }
 
     if features.typed_approvals {
-        // Risk is derived from the tool manifest, not from the tool's own payload — a malicious
-        // tool cannot self-attest as `low`.
+        // Risk is derived from the tool manifest, not from the tool's own
+        // payload — a malicious tool cannot self-attest as `low`. Default
+        // `unspecified` makes "manifest didn't say" visible in the UI badge
+        // instead of silently advertising `medium`. This applies to every
+        // tool surface (shell, plugin, future MCP) — audit #715: previously
+        // gated on `tool_name == "shell"`, leaving plugin approvals with no
+        // risk classification on the wire even though manifest-driven gating
+        // engaged server-side (PR #712).
         event.risk = Some(server_risk_for(&event.tool_name));
 
         // `bash` and `exec_command` are Codex-style aliases of `shell` (one
@@ -6634,8 +6728,16 @@ fn decide_ws_origin_gate(
                             return WsOriginDecision::Allow;
                         }
                     }
-                    // The bare `<base_domain>` is the canonical landing URL
-                    // (`https://ocean.ominix.io/chat`, `https://crew.ominix.io/chat`).
+                    // PR #929 bug-fix: the bare `<base_domain>` is the
+                    // canonical landing URL (`https://ocean.ominix.io/chat`,
+                    // `https://crew.ominix.io/chat`). The pre-fix gate only
+                    // accepted `<tenant>.<base>` subdomains, so users hitting
+                    // the bare host got HTTP 403 "disallowed origin" on the
+                    // WS upgrade. Allow `https://<base>` (no subdomain, no
+                    // port) ONLY when the request is already authenticated —
+                    // unauthenticated deployments rely on the Origin gate as
+                    // their sole CSRF protection and must keep the strict
+                    // tenant-subdomain rule.
                     if is_authenticated && host == base {
                         return WsOriginDecision::Allow;
                     }
@@ -6735,7 +6837,16 @@ pub async fn ws_handler(
     uri: Uri,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
-    // Gate the upgrade on Origin. See `decide_ws_origin_gate` for the full decision table.
+    // #923.3 + #924 BLOCK 5: gate the upgrade on Origin. See
+    // `decide_ws_origin_gate` for the full decision table.
+    //
+    // PR #929: pass through whether the request reached the handler with
+    // an authenticated identity so the gate can allow the bare
+    // `<base_domain>` landing host. The auth middleware runs before this
+    // handler, so `identity.is_some()` ⇔ the request carried a valid
+    // bearer / OTP session / trusted-proxy `X-Profile-Id`. In no-auth
+    // deployments (`has_auth == false` in `router.rs`) `identity` is
+    // `None` and the gate falls back to the strict tenant-subdomain rule.
     let is_authenticated = identity.is_some();
     match decide_ui_ws_origin_gate(&headers, &state, is_authenticated) {
         WsOriginDecision::Allow => {}
@@ -6789,8 +6900,13 @@ pub async fn ws_handler(
     // token entry. Clients that offer no subprotocol are unaffected.
     let ws = ws.protocols([super::router::UI_WS_SUBPROTOCOL]);
     let features = ConnectionUiFeatures::from_headers_and_query(&headers, uri.query());
-    // Auxiliary REST→WS dispatchers reuse the same REST handlers in `handlers.rs` for business
-    // logic, which means they need the same axum extractor inputs the REST routes received.
+    // M12 Phase D-1: auxiliary REST→WS dispatchers reuse the same REST
+    // handlers in `handlers.rs` for business logic, which means they
+    // need the same axum extractor inputs the REST routes received.
+    // Snapshot the HeaderMap and AuthIdentity onto the connection so
+    // each dispatcher arm can re-build the extractor tuple without a
+    // round-trip back through the router. None of the existing dispatch
+    // arms read these; only the new aux-REST-to-WS arms do.
     let auth_identity = identity.map(|Extension(identity)| identity);
     ws.on_upgrade(move |socket| {
         ui_protocol_connection(
@@ -6925,9 +7041,11 @@ async fn ui_protocol_connection(
     if connection_is_external {
         features.session_workspace_cwd = false;
     }
-    // Codex #1336 round-2 BLOCKER 1: seed the per-connection feature snapshot from the negotiated
-    // `features` so direct-sends apply the same capability filter the broadcast forwarder uses
-    // BEFORE any RPC traffic.
+    // Codex #1336 round-2 BLOCKER 1: seed the per-connection feature
+    // snapshot from the negotiated `features` so direct-sends apply
+    // the same capability filter the broadcast forwarder uses BEFORE
+    // any RPC traffic. `handle_client_hello_rpc` updates the snapshot
+    // again when the client re-negotiates after the handshake.
     ws.update_live_features(features);
     let active_turns = active_turns_registry();
     let connection_turns: SharedConnectionTurns = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -6992,18 +7110,23 @@ async fn ui_protocol_connection(
     // changes hit the wire). Drives the client's composer top-border indicator.
     let mut last_orchestration: HashMap<SessionKey, SessionOrchestrationEvent> = HashMap::new();
 
-    // Wake the read loop the instant a lifecycle/RPC send marks the connection failed. Without
-    // this, an idle socket with a failed write side would sit in `ws_rx.next().await` forever — the
-    // cleanup path only ran when the next client frame arrived, leaving subscribers and ledger
-    // fan-out registered.
+    // #924 BLOCK 1: wake the read loop the instant a lifecycle/RPC
+    // send marks the connection failed. Without this, an idle socket
+    // with a failed write side would sit in `ws_rx.next().await`
+    // forever — the cleanup path only ran when the next client frame
+    // arrived, leaving subscribers and ledger fan-out registered.
     let failed_notify = ws.failed_notify();
     let mut last_session_keepalive: Option<std::time::Instant> = None;
-    // Inbound-frame liveness meter, refreshed by every frame the peer sends (the Pongs our binary
-    // Pings elicit included).
+    // #2447: inbound-frame liveness meter, refreshed by every frame the peer
+    // sends (the Pongs our binary Pings elicit included). The keepalive tick
+    // below closes the connection once it goes stale.
     let mut last_inbound = std::time::Instant::now();
     let mut appui_continuation_tick = tokio::time::interval(Duration::from_secs(2));
     appui_continuation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Frames the housekeeping drain lifted off the socket while an inline dispatch was running.
+    // Frames the housekeeping drain lifted off the socket while an inline
+    // dispatch was running. They are replayed through the per-frame path
+    // below — draining must never swallow one, or its JSON-RPC id is never
+    // answered and a pipelining client hangs (#2447 review).
     let mut drained_frames: std::collections::VecDeque<WsMessage> =
         std::collections::VecDeque::new();
 
@@ -7056,10 +7179,11 @@ async fn ui_protocol_connection(
                 if read_gone {
                     break;
                 }
-                // No inbound frame for the liveness deadline — the peer is half-open. Close and
-                // fall through to the normal disconnect cleanup, or the connection's live
-                // forwarders (and every session the AppUI keepalive renews for them) pin cache
-                // slots until the process dies.
+                // #2447: no inbound frame for the liveness deadline — the peer
+                // is half-open. Close and fall through to the normal
+                // disconnect cleanup, or the connection's live forwarders
+                // (and every session the AppUI keepalive renews for them)
+                // pin cache slots until the process dies.
                 if last_inbound.elapsed() >= ws_liveness_deadline() {
                     metrics::counter!("ws.connection.liveness_timeout").increment(1);
                     tracing::warn!(
@@ -7082,9 +7206,11 @@ async fn ui_protocol_connection(
                 ) {
                     appui_keep_open_sessions_alive(&state, &open_sessions).await;
                 }
-                // `octos serve --host-managed`: an external connection never runs background
-                // continuations (the system agent's wakes, loops, goals); they would run with its
-                // restricted tools and stream to it.
+                // `octos serve --host-managed`: an external connection never
+                // runs background continuations (the system agent's wakes,
+                // loops, goals); they would run with its restricted tools and
+                // stream to it. The host's connection or the global drain
+                // runs them.
                 if !connection_is_external {
                     drain_appui_due_master_continuations(
                         &ws,
@@ -7115,8 +7241,10 @@ async fn ui_protocol_connection(
             }
         };
         last_inbound = std::time::Instant::now();
-        // Stop dispatch once a lifecycle/RPC send has been marked fatal so we don't quietly accept
-        // further requests we can never reply to.
+        // #922.2: stop dispatch once a lifecycle/RPC send has been
+        // marked fatal so we don't quietly accept further requests we
+        // can never reply to. The cleanup below still appends terminal
+        // events / cancels approvals via `abort_connection_turns`.
         if ws.is_failed() {
             break;
         }
@@ -7143,8 +7271,9 @@ async fn ui_protocol_connection(
         let request = match parse_ws_text_frame(text.as_str()) {
             Ok(ParsedFrame::Request(request)) => request,
             Ok(ParsedFrame::Notification(method)) => {
-                // Known inbound notifications (no `id`) are accepted silently. Unknown
-                // notifications get a debug trace but no reply — a notification by spec has no
+                // #922.1: known inbound notifications (no `id`) are
+                // accepted silently. Unknown notifications get a debug
+                // trace but no reply — a notification by spec has no
                 // response.
                 if !is_known_inbound_notification(&method) {
                     tracing::debug!(
@@ -7179,7 +7308,16 @@ async fn ui_protocol_connection(
         }
         // SECURITY (#1594): `handle_raw_appui_rpc` dispatches raw methods BEFORE
         // `route_rpc_command`, so they never reach the typed
-        // `validate_session_ingress_command_scope` gate below.
+        // `validate_session_ingress_command_scope` gate below. The raw handlers
+        // resolve their profile/session targets from request params
+        // independently of the credential (`raw_profile_id` prefers
+        // `params.profile_id`; autonomy targeting broadens to the base session
+        // key), so a per-session work-secret could drive autonomy on a sibling
+        // session or mutate an arbitrary profile. A caller-supplied `session_id`
+        // check alone cannot close that gap. Since legitimate ingress clients
+        // (the work-secret bridge) use only the typed surface, deny the entire
+        // raw surface for session-ingress connections — typed methods still flow
+        // to `validate_session_ingress_command_scope` untouched.
         if session_ingress_scope.is_some()
             && raw_method_is_dispatched(&request.method, features.stdio_transport)
         {
@@ -7205,7 +7343,8 @@ async fn ui_protocol_connection(
                 continue;
             }
         }
-        // The turns of a registered host peer's session are driven by its host connection only.
+        // UPCR-2026-035 (#2571): the turns of a registered host peer's
+        // session are driven by its host connection only.
         if let Some(error) =
             refuse_foreign_host_peer_session_call(&state, &ws, &request.method, &request.params)
         {
@@ -7369,9 +7508,18 @@ async fn ui_protocol_connection(
                         continue;
                     }
                 }
-                // Gap #2 (codex P2): record the profile this open RESOLVES to so a None-scoped
-                // (admin) connection's later turn/start + continuation drain can recover it,
-                // committed only on success.
+                // gap #2 (codex P2): record the profile this open RESOLVES to so
+                // a None-scoped (admin) connection's later turn/start +
+                // continuation drain can recover it, committed only on success.
+                // For a None connection `handle_session_open` ->
+                // `validate_session_scope` resolves
+                // `params.profile_id.or(session_id.profile_id())`, so mirror that
+                // exactly — do NOT carry the previous session's profile onto a
+                // profile-less open (that would mis-bind a session opened under
+                // the default/_main runtime to the prior profile). For an
+                // authenticated connection this value is unused downstream
+                // (connection_profile_id dominates the turn + drain filter); the
+                // auth gate stays in handle_session_open.
                 let resolved_open_profile = params
                     .profile_id
                     .clone()
@@ -7401,8 +7549,14 @@ async fn ui_protocol_connection(
                     external_opened_sessions.insert(opened_session);
                 }
                 if opened {
-                    // Codex P2 (re-review): a successful open always resolves to a concrete runtime
-                    // — a profile-less default open resolves to MAIN_PROFILE_ID, not "no profile".
+                    // codex P2 (re-review): a successful open always resolves to
+                    // a concrete runtime — a profile-less default open resolves
+                    // to MAIN_PROFILE_ID, not "no profile". Record that concrete
+                    // profile so the per-connection drain filter
+                    // (`connection.or(routed).or(session_open)`) scopes to this
+                    // session's profile instead of degrading to `None` (= ALL
+                    // profiles) for an unscoped/admin connection, which would let
+                    // it drain unrelated profiles' continuations.
                     session_open_profile_id =
                         Some(resolved_open_profile.unwrap_or_else(|| MAIN_PROFILE_ID.to_owned()));
                 }
@@ -7637,9 +7791,15 @@ async fn ui_protocol_connection(
                     }
                 }
             }
-            // -------- M12 Phase D-1 auxiliary REST → WS dispatchers -------- Each arm below
-            // delegates to the same REST handler in `crates/octos-cli/src/api/handlers.rs` (or
-            // `auth_handlers.rs`) that the REST route uses.
+            // -------- M12 Phase D-1 auxiliary REST → WS dispatchers --------
+            //
+            // Each arm below delegates to the same REST handler in
+            // `crates/octos-cli/src/api/handlers.rs` (or
+            // `auth_handlers.rs`) that the REST route uses. We rebuild
+            // the axum extractor tuple from the snapshotted connection
+            // headers + identity, await the handler, and forward the
+            // JSON body as the WS RPC result. No business logic is
+            // duplicated; the REST endpoints stay unchanged.
             UiCommand::SessionList(params) => {
                 handle_session_list(
                     &ws,
@@ -8236,7 +8396,10 @@ where
     let ledger = event_ledger(&state).await;
     let _ = diff_preview_store(&state, contracts.as_ref()).await;
     let mut features = ConnectionUiFeatures::stdio_defaults();
-    // A stdio client may send client_hello as its first request.
+    // A stdio client may send client_hello as its first request. Defer the
+    // one connection sample until that first request so a v2 hello is counted
+    // as v2 rather than as the temporary legacy default. A non-hello first
+    // request resolves to the stdio defaults and is recorded as legacy.
     let mut connection_mode_recorded = false;
     // See the ws loop's twin: detached asides must not outlive this stdio
     // connection (they hold the writer sender → EOF shutdown would block).
@@ -9149,7 +9312,8 @@ where
         ledger.as_ref(),
     )
     .await;
-    // All accepted output is ahead of this FIFO Close.
+    // All accepted output is ahead of this FIFO Close. Do not wait for every
+    // background sender clone to disappear before letting the writer exit.
     ws.mark_failed();
     if !writer_finished && let Some(writer) = ws.stdio_writer.as_ref() {
         let _ = writer.send(WsMessage::Close(None));
@@ -9392,8 +9556,14 @@ async fn abort_live_forwarders(forwarders: &SharedLiveForwarders, ledger: &UiPro
     if drained.is_empty() {
         return;
     }
-    // Abort every forwarder, then `await` each JoinHandle so the receiver-drop has provably
-    // happened before we prune.
+    // #923.2 + #924 NIT 8: abort every forwarder, then `await` each
+    // JoinHandle so the receiver-drop has provably happened before we
+    // prune. The old `yield_now()` was a single scheduling hint and
+    // could lose the race under load — leaving the ledger
+    // broadcaster believing it still had a live subscriber. Awaiting
+    // the JoinHandle is the canonical "task is fully done" signal in
+    // tokio. We ignore the JoinError for aborted tasks (that's the
+    // expected shape).
     let mut drained_sessions: Vec<SessionKey> = Vec::with_capacity(drained.len());
     for (session_id, handle) in drained {
         handle.abort();
@@ -9550,8 +9720,9 @@ fn reject_unknown_llm_upsert_fields(params: &Value) -> Result<(), RpcError> {
         .keys()
         .filter(|key| !LLM_UPSERT_KNOWN_TOP.contains(&key.as_str()))
         .filter(|key| {
-            // Only TOP-LEVEL foreign paths exclude a top-level key: a literal dotted key at the top
-            // level (legal in JSON) is an unknown key, not the nested foreign field (#2187).
+            // Only TOP-LEVEL foreign paths exclude a top-level key: a literal
+            // dotted key at the top level (legal in JSON) is an unknown key,
+            // not the nested foreign field (#2187).
             !LLM_FOREIGN_FIELDS
                 .iter()
                 .any(|(path, _)| !path.contains('.') && *path == key.as_str())
@@ -9682,8 +9853,9 @@ fn validate_llm_inference_fields(selection: &RawLlmSelection) -> Result<(), RpcE
     }
     check_f64_range(selection.temperature, "temperature", "0.0..=2.0", 0.0, 2.0)?;
     check_f64_range(selection.top_p, "top_p", "0.0..=1.0", 0.0, 1.0)?;
-    // The wire type accepts any JSON integer precisely so out-of-u32 values land here (typed range
-    // kind) rather than in serde's generic deserialize error.
+    // #2187: the wire type accepts any JSON integer precisely so out-of-u32
+    // values land here (typed range kind) rather than in serde's generic
+    // deserialize error.
     if let Some(context_window) = selection.context_window {
         let range = format!("1..={}", u32::MAX);
         if !(1..=i128::from(u32::MAX)).contains(&context_window.0) {
@@ -9973,6 +10145,11 @@ fn normalize_local_username(username: &str) -> Result<String, RpcError> {
         ));
     }
     // The username becomes BOTH the user id and the profile id.
+    // Profile ids reject reserved channel names (ambiguous session
+    // keys — see profiles::validate_profile_id), so reject here BEFORE
+    // any record persists: previously the user record was saved first
+    // and only the later profile save failed, leaving a valid user
+    // with no usable profile (codex #1613 r5).
     if octos_core::is_reserved_channel_name(&normalized) {
         return Err(local_profile_error(
             "profile_local_invalid_username",
@@ -10337,8 +10514,22 @@ fn create_fresh_local_solo_profile(
     let email_provided = provided_email.is_some();
     let email = provided_email.unwrap_or_else(|| synthesized_local_email(&profile_id));
 
-    // Final email-uniqueness gate, re-read from the live store immediately before the write. Our
-    // earlier snapshot (and the id-selection folding) is only consistent w.r.t.
+    // Final email-uniqueness gate, re-read from the live store immediately
+    // before the write. Our earlier snapshot (and the id-selection folding) is
+    // only consistent w.r.t. other creators that hold LOCAL_PROFILE_CREATE_LOCK;
+    // a writer OUTSIDE that lock (e.g. `admin::update_profile`, which sets a
+    // user's email directly) could claim `email` AFTER the snapshot. Re-reading
+    // here shrinks that cross-writer window to the sub-microsecond gap between
+    // this check and `save`.
+    //
+    // RESIDUAL (accepted): an admin/OTP email-write that lands in that tiny gap
+    // can still produce a duplicate top-level email. It is rare and adversarial
+    // (an admin setting some user's email to exactly a concurrently-minted
+    // `<id>@solo.local`) and self-heals — `resolve_solo_user` resolves by newest
+    // `created_at`, and the next create observes the claim. Fully closing it
+    // would require enforcing email uniqueness inside `UserStore::save` itself
+    // (so admin/OTP writers are covered too), a broader change than this
+    // onboarding path warrants; see the codex thread on this file.
     if let Some(existing) = user_store
         .get_by_email(&email)
         .map_err(|error| runtime_unavailable_error(format!("failed to read users: {error}")))?
@@ -10378,7 +10569,9 @@ fn create_fresh_local_solo_profile(
         .save(&user)
         .map_err(|error| runtime_unavailable_error(format!("failed to save user: {error}")))?;
 
-    // Only fresh onboarding profiles get the coding-ready public image.
+    // Only fresh onboarding profiles get the coding-ready public image. Keep
+    // the global default and every existing/legacy profile path unchanged;
+    // administrators can still override the image in the stored config.
     let mut config = crate::profiles::ProfileConfig::default();
     config.sandbox.docker.image = "node:22-bookworm".to_owned();
     let profile = crate::profiles::UserProfile {
@@ -10443,15 +10636,24 @@ pub(crate) fn create_or_get_local_solo_profile(
     let profile_store = profile_store(state)?;
     let user_store = user_store(state)?;
 
-    // Reserve the id + email and persist under one process-wide lock so a concurrent REST/WS
-    // double-submit cannot both pass the free-id / free-email checks before either save runs.
+    // Reserve the id + email and persist under one process-wide lock so a
+    // concurrent REST/WS double-submit cannot both pass the free-id / free-email
+    // checks before either save runs. Covers BOTH the fresh (requested_id /
+    // generated) path and the legacy username path (whose `.json.tmp`
+    // write-then-rename would otherwise race a same-username peer). Held only
+    // across synchronous store I/O below — the function returns (dropping the
+    // guard) before any caller `.await`s.
     let _create_guard = LOCAL_PROFILE_CREATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    // User-nameable onboarding: an explicit `requested_id` assigns a fresh, collision-suffixed id;
-    // a request that omits the legacy `username` derives the id from the display name (or generates
-    // one).
+    // User-nameable onboarding: an explicit `requested_id` assigns a fresh,
+    // collision-suffixed id; a request that omits the legacy `username` derives
+    // the id from the display name (or generates one). Both create a NEW
+    // profile — the assigned id is guaranteed free — instead of reconciling
+    // against an existing username the way the legacy path below does. A
+    // requested_id that normalizes to nothing usable (empty / reserved) is
+    // treated as absent, deferring to the username path when one was sent.
     let requested_slug = params
         .requested_id
         .as_deref()
@@ -10624,8 +10826,12 @@ fn configured_provider_json(
         "selected": selected,
         "available": true,
     });
-    // Echo back every configured inference/routing field so a client can distinguish "saved" from
-    // "inherited".
+    // #2166 typed inference schema round-trip: echo back every configured
+    // inference/routing field so a client can distinguish "saved" from
+    // "inherited". Keys are added ONLY when configured — a selection with no
+    // overrides serializes exactly as before #2166 (unconfigured default
+    // behavior unchanged), and `null` on the wire always means the same as
+    // an absent key: inherit.
     let object = provider
         .as_object_mut()
         .expect("configured_provider_json builds an object");
@@ -10672,8 +10878,18 @@ fn permission_profile_supported_selections(
             network: Network::Deny,
         },
     ];
-    // Codex P2 — keep list output consistent with the session-scope gate added to
-    // `permission_profile_set`.
+    // #1162 codex P2 — keep list output consistent with the
+    // session-scope gate added to `permission_profile_set`. On a Local
+    // server we only advertise `danger_full_access` for sessions whose
+    // structural profile_id is NOT tenant/cloud-scoped; tenant-scoped
+    // sessions get `permission_profile_disallowed` from `set`, so the
+    // list must omit the dead option rather than render it as a
+    // selectable profile.
+    //
+    // SECURITY KEYSTONE (yolo GAP #1): additionally require the `--solo`
+    // opt-in — a Caddy-fronted fleet daemon runs Local mode but must NOT
+    // advertise `danger_full_access` as selectable, mirroring the same gate
+    // in `permission_selection_allowed` / `effective_permissions_for_session`.
     let server_is_local = local_solo_danger_allowed(state);
     let session_is_non_solo_scoped = session_id_encodes_non_solo_scope(session_id);
     if server_is_local && !session_is_non_solo_scoped {
@@ -10839,7 +11055,12 @@ fn session_id_encodes_non_solo_scope(session_id: &SessionKey) -> bool {
     let second = parts.next();
     let third = parts.next();
 
-    // 1st segment when it is NOT a registered channel name.
+    // (1) Candidate profile_id slot: 1st segment when it is NOT a
+    // registered channel name. This is structural — chat-id text
+    // cannot occupy this slot because a 2-segment base key with a
+    // registered-channel 1st segment is a legacy
+    // `{channel}:{chat_id}` shape (and we don't read the 1st segment
+    // as profile_id in that case).
     if let Some(first) = first {
         if !is_registered_channel_name(first) && token_marks_non_solo(first) {
             return true;
@@ -10912,7 +11133,21 @@ fn permission_selection_allowed(
         PermissionNetworkPolicy as Network, PermissionProfileMode as Mode,
     };
 
-    // Only treat the request as solo-relaxed when it explicitly says so (or omits the override).
+    // Only treat the request as solo-relaxed when it explicitly says so
+    // (or omits the override). The UPCR-2026-018 runtime_mode override
+    // contract is "an explicit value may only tighten, never relax", so
+    // the relax path triggers only on `None`, empty, or exactly `solo`.
+    // Codex P1 #1086 first extended this to reject `local`/`tenant`/`cloud`
+    // explicit non-solo values. Codex P2 re-review on #1121 then flagged
+    // that any UNRECOGNIZED override (e.g. `multi_tenant`, whitespace-
+    // wrapped, future spec values) was falling through to the relaxed
+    // branch — we now fail closed by inverting the predicate: the gate
+    // relaxes ONLY for explicit solo / omitted, and tightens for
+    // everything else.
+    // Codex P2 re-review #3 on #1121: a blank-string or whitespace-only
+    // override is an explicit malformed value, not "omitted". Treat it
+    // as non-solo so the gate tightens. Only `None` (truly absent) and
+    // a normalized `solo` keep the relaxed path on a Local server.
     let normalized_override = requested_runtime_mode.map(|raw| raw.trim().to_ascii_lowercase());
     let request_relaxes_to_solo = matches!(normalized_override.as_deref(), None | Some("solo"));
     // SECURITY KEYSTONE (yolo GAP #1): the relax path requires the explicit
@@ -10920,9 +11155,12 @@ fn permission_selection_allowed(
     // Local mode, so `deployment_mode == Local` alone is not a safe proxy for
     // "single-user box" — see `local_solo_danger_allowed`.
     let server_is_local = local_solo_danger_allowed(state);
-    // Defense-in-depth. A session whose key encodes a non-solo tenant scope (e.g.
-    // `coding:tenant:m12-negative`) MUST tighten the gate even when the client omitted the
-    // `runtime_mode` override.
+    // #1162: defense-in-depth. A session whose key encodes a non-solo
+    // tenant scope (e.g. `coding:tenant:m12-negative`) MUST tighten the
+    // gate even when the client omitted the `runtime_mode` override.
+    // The M12-G soak negative probe relies on this signal so a
+    // non-conforming client cannot slip dangerous mode past the policy
+    // boundary by simply leaving the override out.
     let session_is_non_solo_scoped = session_id_encodes_non_solo_scope(session_id);
     let effective_local = server_is_local && request_relaxes_to_solo && !session_is_non_solo_scoped;
 
@@ -11223,8 +11461,9 @@ async fn authorize_existing_session_scope(
         authenticated_profile_id,
     )?
     .or_else(|| routing_profile_id.map(ToOwned::to_owned));
-    // The legacy flat store may contain only the base spelling while the canonical per-user store
-    // calls the same record `default`.
+    // The legacy flat store may contain only the base spelling while the
+    // canonical per-user store calls the same record `default`. Use one storage
+    // identity for preflight, runtime lookup, and the manager existence check.
     let storage_session_id = crate::runtime::session_ownership::raw_storage_identity(session_id);
     let session_id = &storage_session_id;
     if let Some(profile_id) = active_profile_id.as_deref() {
@@ -11300,8 +11539,9 @@ async fn authorize_existing_session_scope(
         )
         .await;
     }
-    // `ensure_session_profile_runtime` returns Ok(None) for the same legacy no-LLM/parent-profile
-    // cases that session/open persists in state.sessions.
+    // `ensure_session_profile_runtime` returns Ok(None) for the same legacy
+    // no-LLM/parent-profile cases that session/open persists in state.sessions.
+    // An actual profile/runtime initialization error was returned above.
     let sessions = state
         .sessions
         .clone()
@@ -11542,8 +11782,9 @@ async fn tool_status_list_result(
 ) -> Result<Value, RpcError> {
     let profile_runtime = ensure_session_profile_runtime(state, active_profile_id).await?;
     let session_runtime = if let Some(profile_runtime) = profile_runtime.as_ref() {
-        // Epoch BEFORE permission resolution so a concurrent downgrade can't pair a post-bump epoch
-        // with pre-bump permissions on a preempted caller (codex P1 round 4 on #1639).
+        // Epoch BEFORE permission resolution so a concurrent downgrade
+        // can't pair a post-bump epoch with pre-bump permissions on a
+        // preempted caller (codex P1 round 4 on #1639).
         let permissions_epoch = state.session_cache.session_generation(session_id);
         let permissions =
             effective_permissions_for_session(state, session_id, active_profile_id).await?;
@@ -12874,7 +13115,8 @@ fn tool_result_to_action_value(
     mut result: octos_agent::ToolResult,
     workspace_root: &Path,
 ) -> Value {
-    // Skill actions bypass the agent executor's metadata projection.
+    // Skill actions bypass the agent executor's metadata projection. Apply the
+    // same exclusion before the result reaches the client or background job store.
     if let Some(Value::Object(metadata)) = &mut result.structured_metadata {
         metadata.remove("file_created");
         metadata.remove("previous_content");
@@ -12998,8 +13240,12 @@ fn wire_goal_task_row_observers_for_cached_supervisor(
     profile_id: &str,
     profile_data_dir: &std::path::Path,
 ) {
-    // Round 3 — thin adapter over the SHARED installer so this site cannot drift from the per-turn
-    // / gateway wiring or from the effect tests.
+    // Round 3 — thin adapter over the SHARED installer so this site cannot
+    // drift from the per-turn / gateway wiring or from the effect tests.
+    // #8 — the COMPOSED variant: a cached WS supervisor can restore
+    // `peer_handoff` rows, so its restore must also adopt parked orphans whose
+    // `result.md` already sits on the blackboard (one shared `on_restore`
+    // callback; goal resolvers unchanged).
     crate::autonomy::agent_orchestrator::install_peer_restore_observers_resolving_at_callback(
         supervisor,
         session_id,
@@ -13481,9 +13727,10 @@ async fn raw_skill_action_invoke(
             let batch_permit = reserve_skill_action_batch()?;
             let profile_id = session_runtime.profile.profile_id.clone();
             let supervisor = session_runtime.tools.supervisor();
-            // Review round 2 (hole d) — background skill actions register on THIS cached
-            // supervisor, not the per-turn snapshot the turn path wires, so give it the
-            // goal-task-row observer pair here (resolve-at-callback; idempotent re-install).
+            // #2055 review round 2 (hole d) — background skill actions
+            // register on THIS cached supervisor, not the per-turn snapshot
+            // the turn path wires, so give it the goal-task-row observer
+            // pair here (resolve-at-callback; idempotent re-install).
             wire_goal_task_row_observers_for_cached_supervisor(
                 &supervisor,
                 &params.session_id,
@@ -13590,7 +13837,15 @@ async fn load_skill_action_job_view(
         Ok(runtime) => {
             let profile_id = runtime.profile.profile_id.clone();
             let supervisor = runtime.tools.supervisor();
-            // Round 2 (H2a) — wire the goal-task-row pair BEFORE this path's `enable_persistence`.
+            // #2056 round 2 (H2a) — wire the goal-task-row pair BEFORE this
+            // path's `enable_persistence`. This request can be the FIRST thing
+            // to touch the cached session supervisor after boot; a later
+            // wiring re-enables the same ledger path and returns at
+            // `enable_persistence`'s idempotence guard, so the restore would
+            // otherwise be observed by nobody. (`set_on_restore` also delivers
+            // an already-missed restore, which covers any future site that
+            // enables first — this keeps the observers present from the very
+            // first touch so registrations in between are recorded too.)
             wire_goal_task_row_observers_for_cached_supervisor(
                 &supervisor,
                 session_id,
@@ -13761,9 +14016,10 @@ async fn raw_profile_skills_registry_search(
 
     Ok(json!({
         "profile_id": profile_id,
-        // Report the Core host platform using the SAME `platform_key()` `install_reviewed`
-        // validates against, so the web can build a legal install request for source-only or
-        // multi-platform packages without guessing from the browser.
+        // T-0563: report the Core host platform using the SAME `platform_key()`
+        // `install_reviewed` validates against, so the web can build a legal
+        // install request for source-only or multi-platform packages without
+        // guessing from the browser.
         "server_platform": crate::commands::skills::platform_key(),
         "packages": packages,
     }))
@@ -14063,10 +14319,12 @@ async fn raw_profile_llm_select(
     }
     profile.config.llm = Some(llm);
 
-    // The switch must take effect on the NEXT turn, not the next restart: cached SessionRuntimes
-    // embed the old provider chain and the dynamic ProfileRuntime caches forever, so run the SAME
-    // post-commit transition as upsert/delete (#2164) — evict both caches (generation-guarded) and
-    // rebuild.
+    // The switch must take effect on the NEXT turn, not the next restart:
+    // cached SessionRuntimes embed the old provider chain and the dynamic
+    // ProfileRuntime caches forever, so run the SAME post-commit transition
+    // as upsert/delete (#2164) — evict both caches (generation-guarded) and
+    // rebuild. `applied` stays persistence-only; the runtime disposition is
+    // stamped onto the result separately.
     let transition = if !already_primary {
         profile.updated_at = Utc::now();
         store
@@ -14215,9 +14473,11 @@ async fn raw_profile_llm_upsert(
         profile.config.env_vars.insert(api_key_env.clone(), api_key);
     }
 
-    // The upsert payload is the COMPLETE inference configuration for the addressed selection —
-    // every optional field is `absent ≡ null ≡ inherit` (a re-upsert without it CLEARS a prior
-    // override), an explicit value is an override.
+    // #2166 typed inference schema: the upsert payload is the COMPLETE
+    // inference configuration for the addressed selection — every optional
+    // field is `absent ≡ null ≡ inherit` (a re-upsert without it CLEARS a
+    // prior override), an explicit value is an override. Rejected/unknown
+    // fields never reach this point (parse_llm_selection_params).
     let mut selection = crate::profiles::LlmModelSelectionConfig {
         family_id: Some(family_id),
         model_id: Some(model_id),
@@ -14231,9 +14491,10 @@ async fn raw_profile_llm_upsert(
         reasoning_effort: params.selection.reasoning_effort,
         ..Default::default()
     };
-    // Routing/QoS metadata that is deliberately OUTSIDE the AppUI schema (`cost_per_m`, `strong` —
-    // owned by routing research / QoS) must not be silently destroyed by an endpoint edit: carry
-    // the prior same-address values forward instead of resetting them.
+    // #2166: routing/QoS metadata that is deliberately OUTSIDE the AppUI
+    // schema (`cost_per_m`, `strong` — owned by routing research / QoS) must
+    // not be silently destroyed by an endpoint edit: carry the prior
+    // same-address values forward instead of resetting them.
     let prior_same_address = profile.config.llm.as_ref().and_then(|llm| {
         llm.fallbacks
             .iter()
@@ -14280,8 +14541,11 @@ async fn raw_profile_llm_upsert(
     store
         .save_with_merge(&mut profile)
         .map_err(|err| RpcError::internal_error(format!("failed to save profile: {err}")))?;
-    // A saved-but-still-cached provider chain used to serve the next turn (ensure returned the
-    // existing dynamic or startup runtime immediately).
+    // #2164: a saved-but-still-cached provider chain used to serve the next
+    // turn (ensure returned the existing dynamic or startup runtime
+    // immediately). Run the shared post-commit transition instead: evict the
+    // cached SessionRuntimes + ProfileRuntime (generation-guarded), then
+    // rebuild or report restart_required / persisted_but_not_live.
     let transition = commit_profile_llm_runtime_transition(
         state,
         &profile_id,
@@ -14384,8 +14648,9 @@ async fn raw_profile_llm_delete(
     store
         .save_with_merge(&mut profile)
         .map_err(|err| RpcError::internal_error(format!("failed to save profile: {err}")))?;
-    // The shared post-commit transition — deletion used to return `applied: true` while every
-    // cached runtime kept serving the deleted model (or the pre-promotion primary) until a restart.
+    // #2164: the shared post-commit transition — deletion used to return
+    // `applied: true` while every cached runtime kept serving the deleted
+    // model (or the pre-promotion primary) until a restart.
     let transition = commit_profile_llm_runtime_transition(
         state,
         &profile_id,
@@ -14484,16 +14749,22 @@ fn llm_selection_activation_error(
         ))
         .with_data(json!({ "kind": "llm_provider_unresolved" })));
     };
-    // Key requirement mirrors `create_provider_with_api_type`: the `anthropic`/`responses` protocol
-    // overrides always need a key (even on registry-keyless families), `custom` always needs one,
-    // otherwise the registry entry decides.
+    // Key requirement mirrors `create_provider_with_api_type`: the
+    // `anthropic`/`responses` protocol overrides always need a key (even on
+    // registry-keyless families), `custom` always needs one, otherwise the
+    // registry entry decides. A family the registry doesn't know cannot be
+    // constructed at all — reject rather than persist a guaranteed
+    // bootstrap failure (codex P1).
     let api_type = selection
         .route
         .as_ref()
         .and_then(|route| route.api_type.as_deref());
-    // Mirror `create_provider_with_api_type`'s ORDER exactly: `custom` short-circuits first, then
-    // the registry lookup gates everything — including the protocol overrides, which the factory
-    // only reaches for a registered entry.
+    // Mirror `create_provider_with_api_type`'s ORDER exactly: `custom`
+    // short-circuits first, then the registry lookup gates everything —
+    // including the protocol overrides, which the factory only reaches for
+    // a registered entry. An unknown family with `api_type: anthropic` and
+    // a key would otherwise validate here yet still fail the factory's
+    // lookup at bootstrap (codex P1 round 2).
     let requires_key = if family == "custom" {
         true
     } else {
@@ -15114,8 +15385,10 @@ fn snapshot_rows(manager: &octos_agent::SnapshotManager) -> Vec<Value> {
         .unwrap_or_default()
         .into_iter()
         .map(|info| {
-            // Turn-level undo points are labelled `pre-turn <turn_id>`; surface the id as a typed
-            // field so clients can map a round to its undo point without parsing prose.
+            // Turn-level undo points are labelled `pre-turn <turn_id>`; surface
+            // the id as a typed field so clients can map a round to its undo
+            // point without parsing prose. Older `pre-tool:` and `pre-restore`
+            // labels simply omit it.
             let turn_id = info
                 .label
                 .strip_prefix("pre-turn ")
@@ -15187,8 +15460,10 @@ async fn raw_snapshot_restore(
         .await
         .map_err(|err| RpcError::internal_error(format!("restore task failed: {err}")))?
         .map_err(|err| {
-            // A typed edit-conflict carries a structured reason and the workspace-RELATIVE paths
-            // (no absolute paths/credentials), so the client stops matching on error text.
+            // T-0467: a typed edit-conflict carries a structured reason and the
+            // workspace-RELATIVE paths (no absolute paths/credentials), so the
+            // client stops matching on error text. The message keeps the full
+            // chain (and the file names) for older clients.
             match err.downcast_ref::<octos_agent::SnapshotEditConflict>() {
                 Some(conflict) => RpcError::invalid_params(format!("restore failed: {err:#}"))
                     .with_data(json!({
@@ -15476,7 +15751,8 @@ async fn raw_peer_prepare(
     )?;
     let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
 
-    // The host names the owning system session, the app workspace and the memory namespace.
+    // UPCR-2026-034 — a host-owned app peer: the host names the owning
+    // system session, the app workspace and the memory namespace.
     let host_namespace = match params.memory_namespace.as_deref() {
         Some(raw) => Some(
             crate::runtime::memory_namespace::validate_memory_namespace(raw)
@@ -15510,9 +15786,13 @@ async fn raw_peer_prepare(
     let (model_lanes, model_primary) = profile_peer_model_view(state, &profile_id);
     let model_lane_keys: Vec<String> = model_lanes.iter().map(|sp| sp.key.clone()).collect();
 
-    // Workspace root: explicit cwd (validated like a session open) beats the calling session's
-    // root. A worktree needs SOME root; a plain peer does too (its session open will carry it as
-    // cwd).
+    // Workspace root: explicit cwd (validated like a session open) beats the
+    // calling session's root. A worktree needs SOME root; a plain peer does
+    // too (its session open will carry it as cwd).
+    // UPCR-2026-034 — a host-owned app peer without `cwd` gets a
+    // KERNEL-provisioned workspace under the profile data dir, named by its
+    // namespace. This is how a remote client (whose local paths mean nothing
+    // here) obtains a scoped workspace instead of broadening access.
     let provisioned_cwd = match (host_namespace.as_deref(), params.cwd.as_deref()) {
         (Some(namespace), None) => {
             let dir = crate::runtime::memory_namespace::app_workspace_root(&data_dir, namespace);
@@ -15727,8 +16007,9 @@ async fn raw_peer_prepare(
         let member_brief = brief.to_owned();
         let member_worktree = params.worktree;
         let member_token_budget = params.token_budget;
-        // Codex #6 — the originating session owns this member; `stage_peer` records it atomically
-        // BEFORE brief.md and rolls staging back on failure.
+        // codex #6 — the originating session owns this member; `stage_peer`
+        // records it atomically BEFORE brief.md and rolls staging back on
+        // failure. Absent session_id (profile-scoped prepare) = no owner.
         let member_originator = params
             .session_id
             .as_ref()
@@ -15780,7 +16061,8 @@ async fn raw_peer_prepare(
         // Track the member for the fleet-level rollback: the reserved dir is
         // the brief's parent (`peers/<slug>`), same claim `stage_peer` made.
         staged.push((member.slug.clone(), peers_root.join(&member.slug)));
-        // Record the lane the caller named (an unknown lane is a truthful note, never a failure)
+        // UPCR-2026-034 — `peer_handoff` model parity: record the lane the
+        // caller named (an unknown lane is a truthful note, never a failure)
         // and report the EFFECTIVE model.
         let model_note = record_peer_model_lane(
             &peers_root,
@@ -16354,7 +16636,8 @@ fn deliver_peer_send_input(
     if !peer_slug_is_safe(&slug) {
         return Err(format!("invalid peer slug '{slug}'"));
     }
-    // Only the peer's recorded originator may inject.
+    // #436 P1 #6 — authorize before any delivery path: only the
+    // peer's recorded originator may inject.
     peer_send_input_authorized(peers_root, &slug, origin_session)?;
     // A closed peer (retired via peer_close) refuses input on
     // BOTH delivery paths — check here, before the Path 1
@@ -16362,9 +16645,12 @@ fn deliver_peer_send_input(
     if peer_is_closed(peers_root, &slug) {
         return Err(format!("peer '{slug}' is closed and cannot receive input"));
     }
-    // The files the message's task declares are checked against the peer's working directory before
-    // anything is recorded or queued: a required one that is not there refuses the send, with every
-    // input's state, while the sender can still fix the declaration.
+    // UPCR-2026-RBC0874AA — the files the message's task declares are checked
+    // against the peer's working directory before anything is recorded or
+    // queued: a required one that is not there refuses the send, with every
+    // input's state, while the sender can still fix the declaration. Only the
+    // serve continuation queue carries a declaration to the turn that runs
+    // the message; the other two routes say so instead of sending it bare.
     let message_inputs = if req.inputs.is_empty() {
         None
     } else {
@@ -16392,8 +16678,10 @@ fn deliver_peer_send_input(
     };
     invalidate_peer_lifetime_for_input(peers_root, &slug)
         .map_err(|error| format!("cannot persist peer input lifetime: {error}"))?;
-    // A host-owned app peer's input goes to its host connection, which starts the peer's turn
-    // itself (host-driven: the peer's tools, the app's approvals).
+    // UPCR-2026-035: a host-owned app peer's input goes to its host
+    // connection, which starts the peer's turn itself (host-driven: the
+    // peer's tools, the app's approvals). No kernel-internal turn, and no
+    // delivery at all while the app is not connected.
     if crate::peers::app_binding::peer_is_host_owned(peers_root, &slug) {
         let delivery = crate::peers::host_tools::deliver_peer_input(
             peers_root,
@@ -16409,8 +16697,15 @@ fn deliver_peer_send_input(
         }
         return Ok(octos_agent::PeerSendInputDelivery::Queued);
     }
-    // Record the instruction as a numbered round (#2026), once, BEFORE the path split so BOTH
-    // delivery routes (gateway in-process inbox and serve continuation queue) capture it.
+    // Record the instruction as a numbered round (#2026), once,
+    // BEFORE the path split so BOTH delivery routes (gateway
+    // in-process inbox and serve continuation queue) capture it.
+    // `peer_send_input` lands in the peer's RUNNING session,
+    // which is not persisted, so without this the instruction
+    // that drove round N is unrecoverable after the fact.
+    // Anchored on the REAL staged dir so a swapped `<slug>`
+    // symlink cannot redirect the write; best-effort, so losing
+    // the audit copy never fails the injection itself.
     if let Some(dir) = staged_peer_dir(peers_root, &slug) {
         crate::peers::record_peer_brief(&dir, &req.message);
     }
@@ -16453,17 +16748,19 @@ fn deliver_peer_send_input(
                  the staged peer session before it can receive input"
         ));
     };
-    // A deleted peer must not silently swallow injections into a queue nothing will drain: require
-    // the staged dir to exist, anchored (O_NOFOLLOW|O_DIRECTORY) so a symlink swapped in for the
-    // removed `<slug>` can't spoof the gate (#1824).
+    // A deleted peer must not silently swallow injections into a
+    // queue nothing will drain: require the staged dir to exist,
+    // anchored (O_NOFOLLOW|O_DIRECTORY) so a symlink swapped in
+    // for the removed `<slug>` can't spoof the gate (#1824).
     if !peer_io::peer_dir_exists(&peers_root.join(&slug)) {
         return Err(format!(
             "peer '{slug}' no longer exists (its staged directory was removed)"
         ));
     }
-    // Enqueue keyed on the unique occurrence id (distinct calls never collapse) and map the REAL
-    // delivery status to the result: a durable-persist failure is an error, not a false success
-    // ack; Queued/Duplicate are ok.
+    // #436 P1 #3/#4 — enqueue keyed on the unique occurrence id
+    // (distinct calls never collapse) and map the REAL delivery
+    // status to the result: a durable-persist failure is an
+    // error, not a false success ack; Queued/Duplicate are ok.
     let unchecked = message_inputs
         .as_ref()
         .is_some_and(|inputs| !inputs.checked);
@@ -16608,8 +16905,9 @@ fn raw_peer_tools_unregister(
             format!("peer '{slug}' is not a host-owned app peer"),
         ));
     }
-    // Route-ownership gate (#2660): only the owning connection may release the route — a shared
-    // host token cannot unregister another connection's route out from under it.
+    // Route-ownership gate (#2660): only the owning connection may release
+    // the route — a shared host token cannot unregister another
+    // connection's route out from under it.
     if let Some(owner) = crate::peers::host_tools::host_route_connection(&peers_root, &slug) {
         if owner != ws.connection_id.0 {
             return Err(host_peer_error(
@@ -16744,9 +17042,10 @@ fn raw_session_tools_register(
         params.host_token.as_deref(),
         host_connection,
     )?;
-    // Route-ownership gate (#2660): the session's tool route belongs to the connection that
-    // registered it — another live connection registering would silently take over the session's
-    // kernel-tool surface (the same gate session/tool_list/set carries).
+    // Route-ownership gate (#2660): the session's tool route belongs to the
+    // connection that registered it — another live connection registering
+    // would silently take over the session's kernel-tool surface (the same
+    // gate session/tool_list/set carries).
     if let Some(owner) =
         crate::peers::host_tools::session_set_connection(peers_root, &params.session_id)
     {
@@ -17037,8 +17336,10 @@ fn raw_peer_tools_register(
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    // Route-ownership gate (#2660): refuse to take over a live route another connection still owns
-    // — a leaked or stolen host token cannot silently redirect another consumer's tool traffic.
+    // Route-ownership gate (#2660): refuse to take over a live route another
+    // connection still owns — a leaked or stolen host token cannot silently
+    // redirect another consumer's tool traffic. Release there (unregister)
+    // or purge first.
     if let Some(owner) = crate::peers::host_tools::host_route_connection(&peers_root, &slug) {
         if owner != ws.connection_id.0 {
             return Err(host_peer_error(
@@ -17542,10 +17843,13 @@ fn wake_master_and_record_park_escalation(
         return PeerAwaitingWakeOutcome::NotPeer;
     };
     let peers_root = data_dir.join("peers");
-    // Codex round — a park must never wake the master for a CLOSED peer: by then the `closed`
-    // marker is durable, `peer_respond` refuses the peer, and peer_close's ledger resolve has
-    // ALREADY run, so a wake would point the master at an unanswerable peer and a fresh escalation
-    // row would sit orphaned `open` forever.
+    // #1967 codex round — a park must never wake the master for a CLOSED peer:
+    // by then the `closed` marker is durable, `peer_respond` refuses the peer,
+    // and peer_close's ledger resolve has ALREADY run, so a wake would point the
+    // master at an unanswerable peer and a fresh escalation row would sit
+    // orphaned `open` forever. Since #1842 the requester's own [`PeerParkGate`]
+    // refuses such a park outright (this is the belt to that suspenders — the
+    // gate reads the SAME durable marker, and both must stay fail-closed).
     if peer_is_closed(&peers_root, slug) {
         tracing::debug!(
             slug,
@@ -17553,7 +17857,8 @@ fn wake_master_and_record_park_escalation(
             kind = park_kind.as_str(),
             "peer parked after close — suppressing master wake and escalation row"
         );
-        // A closed peer's park is suppressed at the gate, before any wake/escalation.
+        // #27g — the caller (and the #1967 test) observes WHY: a closed
+        // peer's park is suppressed at the gate, before any wake/escalation.
         return PeerAwaitingWakeOutcome::PeerClosed;
     }
     let wake_outcome =
@@ -17732,7 +18037,11 @@ fn write_peer_result_if_peer_session(
     tokens_consumed: u64,
     lifetime_turn: Option<&PeerLifetimeTurn>,
 ) {
-    // A request context's turn is charged to the owning peer's budget (#2500).
+    // UPCR-2026-035: a request context's turn is charged to the owning
+    // peer's budget (#2500). A plain context writes no blackboard result; a
+    // context with shared history (the person's lane, UPCR-2026-034) leaves
+    // its round on the peer's blackboard, labelled with its origin, so the
+    // system agent sees it through `peer_gather`.
     if session_id.topic().is_some_and(|topic| {
         topic.starts_with(crate::peers::app_binding::PEER_CONTEXT_TOPIC_PREFIX)
     }) {
@@ -17768,8 +18077,9 @@ fn write_peer_result_if_peer_session(
     let Some(peer_dir) = staged_peer_dir(&runtime.data_dir.join("peers"), slug) else {
         return;
     };
-    // If the endpoint refused image parts and they went out without an optional declared image, the
-    // report that called it delivered is corrected.
+    // UPCR-2026-RBC0874AA — the turn's requests are made: if the endpoint
+    // refused image parts and they went out without an optional declared
+    // image, the report that called it delivered is corrected.
     crate::peers::first_inputs::record_dropped_images(&peer_dir, &turn_id.0.to_string());
     if let Err(error) = charge_peer_token_budget(
         &runtime.data_dir.join("peers"),
@@ -17803,8 +18113,17 @@ fn write_peer_result_if_peer_session(
         TurnTerminalOutcome::RateLimited => "rate_limited",
     };
 
-    // The runtime TurnId is the join key to model/lifecycle ledger events. The count below is only
-    // a file ordinal: failed writes can skip a real runtime turn without incrementing this count.
+    // The runtime TurnId is the join key to model/lifecycle ledger events.
+    // The count below is only a file ordinal: failed writes can skip a real
+    // runtime turn without incrementing this count. Never infer an ID from it.
+    // #435: versioned result files prevent silent overwrite when a persistent
+    // peer runs multiple turns. Count existing result-*.md files to determine
+    // the turn number so the caller doesn't need to track state.
+    //
+    // UPCR-2026-034: a host-owned peer's person lane (a context with shared
+    // history) publishes rounds here too, concurrently with this session:
+    // numbering, the versioned file, `result.md` and the `turns.txt` line are
+    // one critical section under the peer's publish lock.
     let publish_lock = crate::peers::peer_round_publish_lock(&peer_dir);
     let publish_guard = publish_lock.lock().unwrap_or_else(|p| p.into_inner());
     let turn_count = count_peer_result_versions(&peer_dir) + 1;
@@ -17829,15 +18148,31 @@ fn write_peer_result_if_peer_session(
         tracing::warn!(?err, slug, "failed to record peer lifetime failure");
     }
 
-    // Backward-compatible latest copy — peer_gather reads this path.
+    // Backward-compatible latest copy — peer_gather reads this path. Written
+    // through the fd-anchored atomic writer (openat/renameat under the pinned
+    // peer dir fd) so a parent swap cannot redirect it (#1824).
+    //
+    // #27f (R3) — SINGLE-WRITER ownership: if the PEER has already written
+    // its own final `result.md` (it marks ownership with a
+    // `.result-owner: peer` sidecar leaf), the runtime MUST NOT overwrite
+    // it. Live case (s2-zai-lane, 2026-08-26): the peer's completed
+    // hand-written result was clobbered by this runtime frontmatter copy.
+    // The versioned `result-{turn}.md` below still records this turn's
+    // view, so no history is lost — only the "latest" pointer keeps the
+    // peer's authoritative final word. Ownership scheme chosen over flock:
+    // the peer side writes via plain shell tools (no portable advisory-lock
+    // handshake), while a sidecar leaf is a one-line `touch` that the peer
+    // guidance already encourages; fail-open (sidecar absent ⇒ runtime
+    // writes, preserving the pre-27f behavior for peers that don't opt in).
     let peer_owns_result = peer_io::read_peer_file(
         &peer_dir,
         ".result-owner",
         peer_io::PEER_FILE_READ_CAP_SMALL,
     )
-    // The OWNERSHIP JUDGMENT is the single shared implementation in octos-agent
-    // (`result_md_owner_content_is_peer`); this side keeps only its #1824-safe fd-anchored read, so
-    // the judgment can never drift between the peer-result writer and the budget checkpoint.
+    // #27h-r1 — the OWNERSHIP JUDGMENT is the single shared implementation
+    // in octos-agent (`result_md_owner_content_is_peer`); this side keeps
+    // only its #1824-safe fd-anchored read, so the judgment can never
+    // drift between the peer-result writer and the budget checkpoint.
     .map(|owner| octos_agent::result_md_owner_content_is_peer(&owner))
     .unwrap_or(false);
     let latest_result = if peer_owns_result {
@@ -17882,8 +18217,9 @@ fn write_peer_result_if_peer_session(
         );
     }
 
-    // Append to the turn index so peer_list and dashboard can discover historical results without
-    // globbing.
+    // Append to the turn index so peer_list and dashboard can discover
+    // historical results without globbing. fd-anchored append (O_NOFOLLOW +
+    // regular-file only) so a symlinked/FIFO `turns.txt` is refused (#1824).
     let index_line = format!("{turn_count} {outcome_str} {updated_unix}\n");
     if let Err(err) = peer_io::append_peer_line(&peer_dir, "turns.txt", &index_line) {
         tracing::warn!(?err, slug, turn_count, "failed to append to turns.txt");
@@ -17925,9 +18261,11 @@ fn write_peer_result_if_peer_session(
         let goal_id = lines.next().map(str::trim).filter(|s| !s.is_empty());
         let task_id = lines.next().map(str::trim).filter(|s| !s.is_empty());
         if let Some(goal_id) = goal_id {
-            // Read the peer's originator session (written by `stage_peer` at handoff) so the ledger
-            // write can enforce the goal-binding check: the goal record must be OWNED by the same
-            // session that staged this peer.
+            // Read the peer's originator session (written by `stage_peer`
+            // at handoff) so the ledger write can enforce the goal-binding
+            // check: the goal record must be OWNED by the same session that
+            // staged this peer. A peer without an originator file (legacy
+            // peer/prepare path) cannot bind to a goal — refuse the write.
             let originator =
                 peer_io::read_peer_file(&peer_dir, "originator", peer_io::PEER_FILE_READ_CAP_SMALL)
                     .map(|s| s.trim().to_owned())
@@ -17941,8 +18279,16 @@ fn write_peer_result_if_peer_session(
                 );
                 return;
             };
-            // Best-effort: a ledger write failure must NOT fail the peer's turn (the result.md is
-            // already written above and is the authoritative output).
+            // Best-effort: a ledger write failure must NOT fail the peer's
+            // turn (the result.md is already written above and is the
+            // authoritative output). We log and continue.
+            //
+            // #1965 — `tokens_consumed` charges the master goal's budget
+            // inside the recorder (it already holds the ownership-checked
+            // goal record) and lands as the Finding row's real `cost_tokens`.
+            // The returned `goal_still_active` is the POST-charge status:
+            // it gates the goal-progress wake below so a budget-crossing
+            // peer cannot queue one more uncharged master turn past the cap.
             let content_summary = peer_finding_assertion(outcome_str, body);
             let goal_still_active = match default_agent_orchestrator()
                 .model_goal_record_peer_finding(
@@ -17962,8 +18308,9 @@ fn write_peer_result_if_peer_session(
                         goal_id,
                         "peer-goal: failed to record peer finding to goal ledger"
                     );
-                    // Recording failed → the post-charge status is unknown; keep the wake
-                    // (pre-#1965 behaviour) so the master still learns of the peer result.
+                    // Recording failed → the post-charge status is unknown;
+                    // keep the wake (pre-#1965 behaviour) so the master still
+                    // learns of the peer result.
                     true
                 }
                 Ok((_, goal_still_active)) => {
@@ -17979,8 +18326,25 @@ fn write_peer_result_if_peer_session(
                 }
             };
 
-            // Peer-agent-based goal: wake the master session so it sees the new finding on its next
-            // turn WITHOUT having to poll `goal_get`.
+            // Peer-agent-based goal: wake the master session so it sees the
+            // new finding on its next turn WITHOUT having to poll `goal_get`.
+            // The wake is a peer-staged event the master's session loop
+            // consumes; it carries the goal_id + peer slug + outcome so the
+            // master can decide whether to `goal_get` for details, dispatch
+            // more tasks, or mark the goal complete.
+            //
+            // Best-effort: if the wake channel is unavailable (e.g. master
+            // session is offline), the ledger row above is still durable —
+            // the master will see the finding on its next `goal_get`.
+            //
+            // #1965 codex round — gated on the goal still being ACTIVE after
+            // the charge above. This External "goal_progress" wake bypasses
+            // goal-status scheduling and is not goal-accounted, so an ungated
+            // wake right after the charge flipped the goal to
+            // `budget_limited` would queue exactly the post-budget master
+            // turn the flip exists to stop. The wrap-up continuation the flip
+            // enqueued carries the reorientation instead; still-active goals
+            // wake exactly as before.
             if goal_still_active {
                 tracing::info!(
                     slug,
@@ -18067,10 +18431,23 @@ fn enqueue_goal_progress_wake(
         "[peer-goal] peer `{peer_slug}` completed turn {turn_count} with outcome `{outcome}` for goal `{goal_id}`"
     );
     let line = format!("{timestamp} {message}\n");
-    // Flock (shared) on a STABLE lockfile before appending: the reader takes an exclusive lock on
-    // the SAME lockfile before renaming `.notes`, so this shared lock serializes us with the reader
-    // — our append lands BEFORE the reader's rename (captured in this batch) or AFTER (lands in the
-    // fresh file).
+    // flock (shared) on a STABLE lockfile before appending: the reader takes
+    // an exclusive lock on the SAME lockfile before renaming `.notes`, so
+    // this shared lock serializes us with the reader — our append lands
+    // BEFORE the reader's rename (captured in this batch) or AFTER (lands
+    // in the fresh file). Using a separate `.lock` file (not `.notes`
+    // itself) is the load-bearing choice: `.notes` is renamed away by the
+    // reader, but the lockfile persists across renames, so the lock always
+    // refers to a stable inode (codex v12 issue #1944-1).
+    //
+    // BLOCKING lock (not try_lock): a writer that loses the race waits for
+    // the reader to finish its rename+read, then appends to the fresh
+    // `.notes`. This is the complete fix codex v12 flagged — try_lock
+    // ignoring failure is not full serialization.
+    // NOTE: std::fs::File::lock_shared/unlock are stable since Rust 1.89,
+    // but the workspace MSRV is 1.85. Use fs2::FileExt (supports 1.85).
+    // Clippy flags fs2::FileExt as unused because std has the same methods
+    // on the current toolchain, but we need the 1.85-compatible versions.
     #[allow(unused_imports)]
     use fs2::FileExt as _;
     let lock_path = data_dir.join("inbox").join(format!("{safe_session}.lock"));
@@ -18099,9 +18476,11 @@ fn enqueue_goal_progress_wake(
     // fs2::FileExt::unlock (supports MSRV 1.85; std::fs::File::unlock is 1.89+)
     #[allow(clippy::incompatible_msrv)]
     let _ = lock_file.unlock();
-    // Durable note is written; now ALSO enqueue a REAL master continuation so the master's actor
-    // loop fires immediately (codex PR review #2: previously this was only an append, not a true
-    // wake).
+    // Durable note is written; now ALSO enqueue a REAL master continuation
+    // so the master's actor loop fires immediately (codex PR review #2:
+    // previously this was only an append, not a true wake). Best-effort:
+    // if the continuation enqueue fails (e.g. master session offline), the
+    // durable note above is still readable on the master's next turn.
     let master_key = SessionKey(originator_session.to_owned());
     let _ = default_agent_orchestrator().enqueue_goal_progress_continuation(
         &master_key,
@@ -18149,8 +18528,12 @@ fn read_and_clear_goal_progress_notes(
 ) -> Option<String> {
     let safe_session = hash_session_for_inbox(session_id);
     let note_path = data_dir.join("inbox").join(format!("{safe_session}.notes"));
-    // Step 1 (O_NOFOLLOW): open the `.notes` leaf directly, refusing a symlink. We then `fstat` the
-    // OPENED HANDLE (not the path) to confirm a regular file.
+    // Step 1 (O_NOFOLLOW): open the `.notes` leaf directly, refusing a
+    // symlink. We then `fstat` the OPENED HANDLE (not the path) to confirm
+    // a regular file. This closes the TOCTOU window where a hostile actor
+    // swaps `.notes` to a symlink between our metadata check and our open
+    // (codex v11 issue #1944-3). On Unix we use O_NOFOLLOW; on other
+    // platforms we re-verify after open via `symlink_metadata` (best-effort).
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -18180,7 +18563,18 @@ fn read_and_clear_goal_progress_notes(
         return None;
     }
     drop(file);
-    // Flock (exclusive) on a STABLE lockfile BEFORE renaming.
+    // flock (exclusive) on a STABLE lockfile BEFORE renaming. This is the
+    // load-bearing serialization: any writer holding the shared lock on
+    // the same lockfile finishes their append BEFORE we proceed, so a
+    // writer that opened `.notes` before our rename cannot append through
+    // the stale fd after we've read+deleted the archive (codex v12 issue
+    // #1944-1). Using a separate `.lock` file (not `.notes` itself) means
+    // the lock refers to a stable inode across renames.
+    //
+    // BLOCKING lock: a reader that loses the race waits for the writer to
+    // finish their append, then proceeds with the rename. This is the
+    // complete fix codex v12 flagged — try_lock ignoring failure is not
+    // full serialization.
     use fs2::FileExt as _;
     let lock_path = data_dir.join("inbox").join(format!("{safe_session}.lock"));
     let lock_file = std::fs::OpenOptions::new()
@@ -18203,7 +18597,14 @@ fn read_and_clear_goal_progress_notes(
         }
     }
     let _guard = LockGuard(&lock_file);
-    // Step 2: rename the live file to a unique archive name.
+    // Step 2: rename the live file to a unique archive name. From this
+    // point on, any peer appending to the original path creates a NEW
+    // empty file — our read below cannot race with concurrent appends
+    // (they are blocked on the shared lock until we release the exclusive
+    // one, at which point they append to the fresh `.notes`).
+    // Archive name uses UUIDv7 (time-ordered, 128-bit, no collision) so
+    // two renames within the same nanosecond cannot collide (codex v11
+    // issue #1944-4).
     let archive_path = data_dir
         .join("inbox")
         .join(format!("{safe_session}.{}.archive", uuid::Uuid::now_v7()));
@@ -18246,8 +18647,9 @@ fn read_and_clear_goal_progress_notes(
     let mut buf = Vec::new();
     bounded.read_to_end(&mut buf).ok()?;
     if buf.len() as u64 > CAP {
-        // Archive grew past CAP between the metadata check and the read — skip it (rename aside,
-        // don't process).
+        // Archive grew past CAP between the metadata check and the read —
+        // skip it (rename aside, don't process). This is the OOM defense
+        // codex v11 flagged.
         let oversize_path = archive_path.with_extension("oversize");
         let _ = std::fs::rename(&archive_path, &oversize_path);
         return None;
@@ -18501,9 +18903,12 @@ fn gathered_peer_result(slug: &str, result: &str) -> Option<GatheredPeerResult> 
         .parse::<u64>()
         .ok()?;
     let round = lines.next()?.strip_prefix("turn: ")?.parse::<u32>().ok()?;
-    // The writer appends bookkeeping keys after `turn:` — `turn_id:` is always present (#2627),
-    // host-owned conversation turns add `origin:` (#2626), and a person context's round adds
-    // `context:` (UPCR-2026-034).
+    // The writer appends bookkeeping keys after `turn:` — `turn_id:` is
+    // always present (#2627), host-owned conversation turns add `origin:`
+    // (#2626), and a person context's round adds `context:` (UPCR-2026-034).
+    // Unknown keys still fail, so foreign frontmatter is not mistaken for a
+    // writer receipt; the receipt's identity is the whole-body digest, so
+    // the bookkeeping values need no validation.
     for line in lines {
         if !line.starts_with("turn_id: ")
             && !line.starts_with("origin: ")
@@ -18872,13 +19277,17 @@ fn build_peer_close_callback(
         if !peer_slug_is_safe(&slug) {
             return Err(format!("invalid peer slug '{slug}'"));
         }
-        // Originator-only, fail-closed. Reuses the exact check that gates `peer_send_input`, so
-        // only the session that staged the peer may retire it.
+        // #436 P1 #6 — originator-only, fail-closed. Reuses the exact check
+        // that gates `peer_send_input`, so only the session that staged the
+        // peer may retire it.
         peer_send_input_authorized(&peers_root, &slug, &origin_session)?;
-        // A host-owned app peer's lifetime belongs to its host app (ADR 0004, UPCR-2026-034): the
-        // app resumes it by its binding, and a close is permanent — the app could then neither
-        // resume it (`peer_closed`) nor stage a replacement on the same folder
-        // (`peer_binding_conflict`).
+        // A host-owned app peer's lifetime belongs to its host app (ADR 0004,
+        // UPCR-2026-034): the app resumes it by its binding, and a close is
+        // permanent — the app could then neither resume it (`peer_closed`)
+        // nor stage a replacement on the same folder
+        // (`peer_binding_conflict`). The system agent is its recorded
+        // originator, so the originator check above does not stop its model;
+        // refuse here, before any marker, queue or wire change.
         if crate::peers::app_binding::peer_is_host_owned(&peers_root, &slug) {
             return Err(format!(
                 "peer '{slug}' belongs to its host app, which owns its lifetime; \
@@ -18948,9 +19357,10 @@ fn close_authorized_peer(
     // AFTER the marker: collection is best-effort and must never leave a
     // peer un-closed.
     collect_peer_branch(peer_dir, slug);
-    // Leak fix — the marker now refuses NEW sends; actively CANCEL + tombstone any injection queued
-    // for this peer BEFORE the close so nothing stays stranded in the durable queue (the drain
-    // gates skip a closed target without ever popping/capping/tombstoning it).
+    // #436 leak fix — the marker now refuses NEW sends; actively CANCEL +
+    // tombstone any injection queued for this peer BEFORE the close so
+    // nothing stays stranded in the durable queue (the drain gates skip a
+    // closed target without ever popping/capping/tombstoning it).
     let cancelled = default_agent_orchestrator()
         .cancel_peer_send_input_continuations_for_peer(profile_id, slug);
     if cancelled > 0 {
@@ -18960,16 +19370,28 @@ fn close_authorized_peer(
             "cancelled pending peer_send_input injections on peer close"
         );
     }
-    // ABORT the peer's in-flight turn through the interrupt path `run_standalone_turn` honors, so a
-    // closed peer definitively STOPS and cannot park again after the sweep below.
+    // #1842(a) — ABORT the peer's in-flight turn through the interrupt path
+    // `run_standalone_turn` honors, so a closed peer definitively STOPS and
+    // cannot park again after the sweep below. Ordered after the durable
+    // marker (which already refuses any new park, #1842(b)) and before the
+    // wire eviction (which removes the slug→session mapping this resolves
+    // through). Best-effort and non-blocking.
     interrupt_closed_peer_turn(profile_id, slug);
-    // Cancel any pending approval/question this peer is parked on (from the authoritative store) so
-    // its in-flight turn is released fail-closed.
+    // #P1-2 — cancel any pending approval/question this peer is parked on
+    // (from the authoritative store) so its in-flight turn is released
+    // fail-closed. BEFORE the wire eviction below, which removes the
+    // slug→session mapping the cancel derives its trusted session key from.
     cancel_peer_pending_on_close(contracts, profile_id, slug, emit_cancelled);
-    // The cancel above released the live oneshot, but the escalation row written at park time
-    // (`model_goal_record_peer_escalation`) is DURABLE: with the peer now closed, `peer_respond`
-    // refuses it, so nothing would ever flip the row off `open` — a permanent phantom on the
-    // master's goal_get escalation surface.
+    // #1967 — the cancel above released the live oneshot, but the
+    // escalation row written at park time
+    // (`model_goal_record_peer_escalation`) is DURABLE: with the peer now
+    // closed, `peer_respond` refuses it, so nothing would ever flip the
+    // row off `open` — a permanent phantom on the master's goal_get
+    // escalation surface. Resolve it bulk-by-peer (the depth-1 peer has
+    // at most one open escalation, and every open row of a closed peer is
+    // by definition abandoned). Best-effort: a goal-less peer / missing
+    // ledger is a benign Ok(0), and a ledger failure must never fail the
+    // close (the marker is already durable).
     let goal_id = peer_io::read_peer_file(peer_dir, "goal", peer_io::PEER_FILE_READ_CAP_SMALL)
         .and_then(|body| body.lines().next().map(|l| l.trim().to_owned()))
         .filter(|s| !s.is_empty());
@@ -19253,7 +19675,9 @@ fn evaluate_peer_fleet_synthesis(
             return FleetSynthesisDecision::Hold;
         }
     }
-    // Fire only when there is something NEW to write up.
+    // #2024: fire only when there is something NEW to write up. A peer with no
+    // recorded mark reads as `synthesized_round == 0`, so a fresh fleet's first
+    // completed round fires exactly as before.
     if peers.iter().any(|peer| peer.round > peer.synthesized_round) {
         FleetSynthesisDecision::Fire
     } else {
@@ -19669,7 +20093,10 @@ fn read_owned_peer_entry(peers_root: &Path, slug: String) -> Option<(String, Own
     let originator =
         peer_io::read_peer_file(&dir, "originator", peer_io::PEER_FILE_READ_CAP_SMALL)?;
     let has_result = peer_io::peer_regular_file_exists(&dir, "result.md");
-    // How many rounds this peer has DELIVERED.
+    // #2024: how many rounds this peer has DELIVERED. Versioned results
+    // (`result-<n>.md`) have existed since #435, but a peer whose result
+    // predates them has only the bare `result.md` — floor it at 1 so it
+    // can still exceed a mark of 0 and synthesize at all.
     let round = if has_result {
         current_peer_result(peers_root, &slug)
             .map(|result| result.round)
@@ -19833,9 +20260,12 @@ async fn evaluate_and_enqueue_fleet_synthesis(
 ) {
     let master_key = SessionKey(master.to_owned());
 
-    // One lock: sessions with a live (non-terminal) turn. Exclude the session whose turn is
-    // terminating right now — it is still marked Active at this hook (the terminal transition runs
-    // just after).
+    // One lock: sessions with a live (non-terminal) turn. Exclude the session
+    // whose turn is terminating right now — it is still marked Active at this
+    // hook (the terminal transition runs just after). On the peer edge its
+    // result is already on the blackboard, so it counts as DONE, not mid-turn;
+    // on the master edge (#2003) excluding it is what lets `master_idle` become
+    // true on the very edge the master goes idle.
     let active_turns = active_turns_registry();
     let mut running = active_turn_sessions(&active_turns).await;
     running.remove(exclude_session);
@@ -19864,8 +20294,9 @@ async fn evaluate_and_enqueue_fleet_synthesis(
     let marks = read_peer_fleet_synthesis_marks(peers_root, master);
     let consumed = read_peer_consumption(peers_root, &master_key);
     let mut owned_slugs: Vec<String> = Vec::with_capacity(owned.len());
-    // The marks to persist if this evaluation fires: each peer AT THE ROUND this pass observed, so
-    // the write can never claim a round the synthesis did not actually cover.
+    // The marks to persist if this evaluation fires: each peer AT THE ROUND
+    // this pass observed, so the write can never claim a round the synthesis
+    // did not actually cover.
     let mut fired_marks: Vec<(String, u32)> = Vec::with_capacity(owned.len());
     let peers: Vec<OwnedPeerState> = owned
         .into_iter()
@@ -19916,6 +20347,26 @@ async fn evaluate_and_enqueue_fleet_synthesis(
         }
         FleetSynthesisDecision::Fire => {
             // ENQUEUE FIRST, advance the marks only if it actually queued.
+            //
+            // The synthesis continuation's dedupe key is STABLE PER MASTER
+            // (`external/<kind>/<master>`), so a second synthesis lands as a
+            // duplicate whenever the first is still pending or was claimed
+            // inside `RECENT_CLAIM_GUARD_WINDOW`. Advancing the marks before
+            // knowing that would record "round N summarized" for a turn that
+            // never ran, and nothing would ever retry it — the #2024 gate fix
+            // alone would then still lose the second synthesis, silently.
+            //
+            // Holding the marks back makes it self-healing instead: the gate
+            // still reads Fire on the next edge, and the round-1 synthesis
+            // turn's OWN terminal is that edge (the master-idle re-evaluation
+            // added in #2018), by which point the guard window has moved on.
+            //
+            // The inverted order is safe here precisely because the queue is
+            // in-memory: a crash between enqueue and mark-write loses the
+            // continuation too, so re-firing on restart is correct, not double
+            // work. Concurrent terminals are safe as well — the dedupe key
+            // collapses the paired enqueue, and the marks write is an atomic
+            // whole-record replace of the same observed rounds.
             let outcome = orchestrator.enqueue_peer_fleet_synthesis_continuation(
                 &master_key,
                 profile_id,
@@ -20250,8 +20701,9 @@ fn resolve_autonomy_profile_id(
     requested_profile_id: Option<&str>,
     connection_profile_id: Option<&str>,
 ) -> Result<String, RpcError> {
-    // A whitespace-only id must be refused here rather than mint a pseudo-profile the delivery
-    // filter normalizes to `_main`.
+    // #2081 — trim-align with `optional_profile_scope_matches`: a
+    // whitespace-only id must be refused here rather than mint a
+    // pseudo-profile the delivery filter normalizes to `_main`.
     if requested_profile_id.is_some_and(|profile_id| profile_id.trim().is_empty()) {
         return Err(RpcError::invalid_params("profile_id cannot be empty"));
     }
@@ -20564,8 +21016,9 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
             // resolvable from this pure handler; the profile data dir is the
             // default — NOT a sandbox boundary, same as serve-mode goal tools).
             let data_dir = profile_data_dir_for.and_then(|resolve| resolve(profile_id.as_str()));
-            // Blocker 6 — an UNKNOWN mode is a typed `monitor_invalid_spec` error, NOT a silent
-            // fallback to poll (which would arm a different watcher than the caller asked for).
+            // #1977 blocker 6 — an UNKNOWN mode is a typed `monitor_invalid_spec`
+            // error, NOT a silent fallback to poll (which would arm a different
+            // watcher than the caller asked for).
             let mode = match params.mode.as_deref().map(str::trim) {
                 None | Some("") | Some("poll") => {
                     crate::autonomy::monitor_runtime::MonitorMode::Poll {
@@ -20713,8 +21166,9 @@ async fn handle_raw_appui_rpc_with_identity(
         );
         return true;
     }
-    // Strict opt-in — the reviewed-install method is unknown to old cores and to connections that
-    // never negotiated the feature, so both see `method_not_supported` before any param parsing.
+    // UPCR-2026-R48CB467B: strict opt-in — the reviewed-install method is
+    // unknown to old cores and to connections that never negotiated the
+    // feature, so both see `method_not_supported` before any param parsing.
     if request.method == APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED
         && !features.skill_reviewed_install_v1
     {
@@ -20784,8 +21238,9 @@ async fn handle_raw_appui_rpc_with_identity(
 
     let result = match request.method.as_str() {
         method if is_autonomy_method(method) => {
-            // Fix B — profile data-dir resolver for the `goal_clear` durable-ledger sync (honors
-            // per-profile `data_dir` overrides via the store's own resolution).
+            // #1973 fix B — profile data-dir resolver for the `goal_clear`
+            // durable-ledger sync (honors per-profile `data_dir` overrides via
+            // the store's own resolution).
             let profile_data_dir_for = |profile_id: &str| -> Option<PathBuf> {
                 let store = state.profile_store.as_ref()?;
                 let profile = store.get(profile_id).ok().flatten()?;
@@ -21243,8 +21698,9 @@ async fn handle_raw_appui_rpc_with_identity(
             onboarding_workspace_probe_result(state, &params.path)
         }
         APPUI_METHOD_ONBOARDING_WORKSPACE_LIST => {
-            // WEB-WORKSPACE-BROWSER-CONTRACT-5000 §1: params may be omitted entirely, which means
-            // the same as `{"path": null}` — list the server's own working directory.
+            // WEB-WORKSPACE-BROWSER-CONTRACT-5000 §1: params may be omitted
+            // entirely, which means the same as `{"path": null}` — list the
+            // server's own working directory.
             let params: OnboardingWorkspaceListParams = match parse_optional_raw_params(request) {
                 Ok(params) => params,
                 Err(error) => {
@@ -21276,9 +21732,14 @@ async fn handle_raw_appui_rpc_with_identity(
         Ok(result) => {
             let continuation_target =
                 appui_continuation_target_from_raw_result(request.method.as_str(), &result);
-            // The PRODUCTION goal/loop runtime never emitted the `session/goal/updated` /
-            // `loop/updated` / `loop/fired` server→client notifications the autonomy soak verifier
-            // requires, nor the goal/loop evidence ledgers.
+            // M15-F5 (#44): the PRODUCTION goal/loop runtime never emitted the
+            // `session/goal/updated` / `loop/updated` / `loop/fired`
+            // server→client notifications the autonomy soak verifier requires,
+            // nor the goal/loop evidence ledgers. Derive them from the real
+            // orchestrator RPC result here and dispatch them durably so they
+            // reach the client AND get recorded in `appui-transcript.jsonl`.
+            // NO-OP in normal production (env-gated evidence write + the
+            // notifications are still correct production wire frames).
             for notification in record_autonomy_rpc_evidence(request.method.as_str(), &result) {
                 let _ = send_notification_durable(ws, ledger, notification);
             }
@@ -21357,8 +21818,17 @@ fn handle_client_hello_rpc(
             features.stdio_transport,
         );
     }
-    // Codex #1336 round-2 BLOCKER 1: keep the per-connection feature snapshot on WsConnection in
-    // lockstep with the local `features` copy.
+    // Codex #1336 round-2 BLOCKER 1: keep the per-connection feature
+    // snapshot on WsConnection in lockstep with the local `features`
+    // copy. The send-helpers (`send_notification_durable` /
+    // `send_notification_ephemeral` / `send_notification_lifecycle` /
+    // `send_ledger_event_durable`) consult `ws.snapshot_live_features()`
+    // to apply the same `live_event_passes_capability_filter` the
+    // broadcast forwarder uses — without this sync a connection that
+    // negotiated `projection.envelope.v1` mid-session would still
+    // receive legacy frames on direct sends.
+    // `octos serve --host-managed`: an external client never chooses a
+    // workspace; its sessions stay in the workspace octos bound them to.
     if ws.is_external() {
         features.session_workspace_cwd = false;
     }
@@ -21369,8 +21839,9 @@ fn handle_client_hello_rpc(
         "websocket"
     };
     let mut capabilities = features.advertised_capabilities(state);
-    // A session-ingress credential can only call the session-scoped surface, so don't advertise the
-    // raw/global methods it would be denied — keep advertised == callable.
+    // #1594 follow-up: a session-ingress credential can only call the
+    // session-scoped surface, so don't advertise the raw/global methods it
+    // would be denied — keep advertised == callable.
     if session_ingress {
         filter_capabilities_for_session_ingress(&mut capabilities);
     }
@@ -21500,9 +21971,10 @@ fn route_rpc_command(
         octos_core::ui_protocol::methods::SESSION_CHAT_CREATE => {
             Some(features.session_chat_workspace_v1)
         }
-        // `user_question/respond` is strict opt-in. A client that did not negotiate
-        // `user_question.v1` never received a `user_question/requested`, so it has nothing to
-        // answer; reject the method outright instead of routing a forged response.
+        // UPCR-2026-023: `user_question/respond` is strict opt-in. A client
+        // that did not negotiate `user_question.v1` never received a
+        // `user_question/requested`, so it has nothing to answer; reject the
+        // method outright instead of routing a forged response.
         octos_core::ui_protocol::methods::USER_QUESTION_RESPOND => Some(features.user_question_v1),
         _ => None,
     };
@@ -21510,7 +21982,9 @@ fn route_rpc_command(
         return Err(RpcError::method_not_supported(method_str));
     }
 
-    // Flavour 1: legacy header-present gates.
+    // Flavour 1: legacy header-present gates. Fire only when the
+    // client opted into negotiation per UPCR-2026-007 but skipped a
+    // specific feature.
     if features.header_present {
         let gated = match method_str {
             octos_core::ui_protocol::methods::SESSION_HYDRATE => Some(features.session_hydrate),
@@ -21932,9 +22406,15 @@ fn validate_authenticated_session_scope(
             connection_profile_id,
             Some(&session_profile_id),
         )),
-        // SPA convention: a fresh session uses a raw `web-N` id with no profile prefix. Accept it
-        // under profile auth — the auth layer is the gate, the session_id is just an opaque per-tab
-        // handle.
+        // SPA convention: a fresh session uses a raw `web-N` id with no
+        // profile prefix. Accept it under profile auth — the auth layer
+        // is the gate, the session_id is just an opaque per-tab handle.
+        // PR #857 originally landed this. PR #926 inadvertently added
+        // `auth_scope_violation: true` here, which the new 1008
+        // close-on-auth-scope-violation path then weaponized — every
+        // OTP-authenticated browser session was 1008-closed on
+        // `session/open` and the SPA fell into a reconnect storm.
+        // Mini5 OTP-flow probe (2026-05-13) reproduced this.
         None => Ok(()),
     }
 }
@@ -22026,8 +22506,10 @@ async fn handle_session_open_with_mode(
     questions: &PendingQuestionStore,
     live_forwarders: &SharedLiveForwarders,
     connection_profile_id: Option<&str>,
-    // The profile this connection is FROZEN to for its whole lifetime, or `None` when the transport
-    // has no such pin.
+    // #2067 — the profile this connection is FROZEN to for its whole lifetime,
+    // or `None` when the transport has no such pin. Used only to decide whether
+    // the session scope may serve as a DELIVERY filter; it never changes what
+    // the session resolves to. See `ledger_event_matches_profile_scope`.
     pinned_profile_id: Option<&str>,
     features: ConnectionUiFeatures,
     id: String,
@@ -22038,17 +22520,45 @@ async fn handle_session_open_with_mode(
     normalize_session_open_params_topic(&mut params);
     let topic_scope = params.topic.clone();
 
-    // Subscribe to the live ledger broadcast BEFORE the replay query so any event that lands while
-    // we're still computing replay/opened sits in the broadcast buffer and gets emitted by the
-    // forwarder once we hand it off (filtered to seq > replay snapshot head to avoid duplicating
-    // replay).
+    // Subscribe to the live ledger broadcast BEFORE the replay query so any
+    // event that lands while we're still computing replay/opened sits in the
+    // broadcast buffer and gets emitted by the forwarder once we hand it off
+    // (filtered to seq > replay snapshot head to avoid duplicating replay).
+    // Issue #760: without this, late background-task artifacts (deep_research
+    // result, mofa podcast, run_pipeline output, TTS audio) reach the ledger
+    // but never push to the live WS.
+    // #2890 follow-up: a `session_ref` open arrives with an EMPTY
+    // `session_id`; subscribing to that empty key would bind the live
+    // forwarder to a channel no real event is ever published on, so the
+    // ref-opened connection never receives title/status/message/terminal
+    // events. Resolve the ref up front (read-only lookup) and subscribe to
+    // the RESOLVED session identity instead. Legacy `session_id` opens are
+    // unchanged; an unresolvable ref falls through to the raw id and the
+    // open's own not_found error path below.
     let service = SessionTurnService::new(state, ledger);
     let session_id_for_subscribe = service.open_target(connection_profile_id, &params);
     let live_rx = ledger.subscribe(&session_id_for_subscribe);
 
-    // Retire the PREVIOUS forwarder for this session BEFORE `open_session_result` computes the
-    // replay baseline (order: subscribe new receiver → retire old lane → baseline → replay →
-    // response → pump).
+    // #2065 — retire the PREVIOUS forwarder for this session BEFORE
+    // `open_session_result` computes the replay baseline (order: subscribe
+    // new receiver → retire old lane → baseline → replay → response →
+    // pump). With the old order the previous pump stayed live through the
+    // new replay window and could deliver a post-baseline event
+    // CONCURRENTLY with the replay that also carries it. abort+join fully
+    // retires the lane:
+    // every await point in the forwarder (recv, the offloaded send's
+    // capacity park) is cancellable, and an enqueue is an atomic
+    // `try_send` — there is no detached in-flight segment for the join to
+    // miss (see `send_durable_offloaded`).
+    //
+    // Delivery semantics across the handover are AT-LEAST-ONCE, not
+    // exactly-once (#2065, tracked): a durable frame the
+    // old lane already delivered may be re-delivered by this open's replay
+    // (the client's `after` cursor lags what was enqueued), and the client
+    // merges durable frames by id/cursor — the normal reconnect-replay
+    // overlap every reopen already has. What the retire-before-baseline
+    // order guarantees is the absence of CONCURRENT old-pump/new-replay
+    // delivery, not global dedupe.
     let previous_forwarder = live_forwarders
         .lock()
         .await
@@ -22109,8 +22619,9 @@ async fn handle_session_open_with_mode(
     {
         Ok(outcome) => outcome,
         Err(refused) => {
-            // Drop the receiver, then opportunistically reclaim the broadcast sender slot if no
-            // other connection is subscribed (codex MUST-FIX-3: failure paths previously leaked one
+            // Drop the receiver, then opportunistically reclaim the
+            // broadcast sender slot if no other connection is subscribed
+            // (codex MUST-FIX-3: failure paths previously leaked one
             // sender per failed open).
             drop(live_rx);
             ledger.prune_subscriber_if_idle(&session_id_for_subscribe);
@@ -22118,10 +22629,13 @@ async fn handle_session_open_with_mode(
             return false;
         }
     };
-    // This session's resolved profile, captured for the live forwarder installed at the end of this
-    // function. It is deliberately a per-forwarder value and NOT connection-wide state: a
-    // connection keeps one forwarder PER SESSION, and an unscoped connection may open a second
-    // session under a different profile.
+    // #2067 (H2) — this session's resolved profile, captured for the live
+    // forwarder installed at the end of this function. It is deliberately a
+    // per-forwarder value and NOT connection-wide state: a connection keeps one
+    // forwarder PER SESSION, and an unscoped connection may open a second
+    // session under a different profile. Sharing one mutable cell across
+    // forwarders let the second open silently retarget the first session's
+    // pump, starving it of every profile-carrying frame.
     let live_profile_scope = outcome.profile_scope.clone();
     // A successful coding-session open joins its canonical workspace team.
     // App peers/context sessions keep their host-owned lifecycle and authority.
@@ -22141,9 +22655,14 @@ async fn handle_session_open_with_mode(
                 ws.connection_id.0,
                 &turn_active,
             ) {
-                // The join failure degrades to "opened, outside the team" (#2741): a fail-closed
-                // refusal here bricks long-lived workspaces — the lifetime member accumulation +
-                // the 1024 hard cap mean every open past the cap permanently fails.
+                // The join failure degrades to "opened, outside the team"
+                // (#2741): a fail-closed refusal here bricks long-lived
+                // workspaces — the lifetime member accumulation + the 1024
+                // hard cap mean every open past the cap permanently fails.
+                // The session stays fully usable (the memory/skills/history
+                // bindings are durable, not team-gated); the team features
+                // (shared history, team messaging) are absent, and the
+                // operator sees the reason in the logs.
                 tracing::error!(
                     session = %opened.session_id,
                     workspace = %workspace,
@@ -22154,8 +22673,12 @@ async fn handle_session_open_with_mode(
         }
     }
 
-    // A session-ingress connection may only call the session-scoped surface, so the SessionOpened
-    // reply it receives must not advertise the raw/global methods it would be denied.
+    // #1594 follow-up: a session-ingress connection may only call the
+    // session-scoped surface, so the SessionOpened reply it receives must not
+    // advertise the raw/global methods it would be denied. Filter only this
+    // direct reply; the ledger-broadcast copy other connections observe is
+    // untouched (it reflects the session's negotiated features, not this
+    // credential's scope).
     if session_ingress {
         filter_capabilities_for_session_ingress(&mut outcome.result.opened.capabilities);
     }
@@ -22214,7 +22737,12 @@ async fn handle_session_open_with_mode(
             UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(event)),
         );
     }
-    // Replay still-pending structured user-questions, gated by `user_question.v1`.
+    // UPCR-2026-023: replay still-pending structured user-questions, gated by
+    // `user_question.v1`. A client that did not negotiate the feature never
+    // received a `user_question/requested` it could answer, so it must not
+    // get one on reconnect either — run each through the same per-connection
+    // capability filter the live broadcast uses so replay and live stay in
+    // lockstep with the other replay gates above).
     for event in outcome.pending_questions {
         let ledger_event =
             UiProtocolLedgerEvent::Notification(UiNotification::UserQuestionRequested(event));
@@ -22224,6 +22752,9 @@ async fn handle_session_open_with_mode(
         let _ = send_ledger_event_durable(ws, ledger, ledger_event);
     }
     // Baseline = head_seq captured atomically with replay (codex MUST-FIX-1).
+    // Using opened_event.cursor.seq instead would silently filter out any
+    // event that happened to land between replay and the session/open
+    // append, exactly the gap codex flagged.
     let baseline_seq = outcome.replay_baseline_seq;
     let session_id = match &outcome.opened_event.event {
         UiProtocolLedgerEvent::Notification(UiNotification::SessionOpened(opened)) => {
@@ -22232,8 +22763,21 @@ async fn handle_session_open_with_mode(
         _ => session_id_for_subscribe,
     };
 
-    // C8 / GAP A: replay the supervisor's CURRENT task snapshot to this freshly-opened /
-    // reconnecting connection as `task/updated` events.
+    // C8 / GAP A: replay the supervisor's CURRENT task snapshot to this
+    // freshly-opened / reconnecting connection as `task/updated` events. A
+    // TUI starts with an empty `session.tasks` and only applies incremental
+    // updates, so without this it cannot see tasks that were already running
+    // when it connected (it would have to wait for the next live transition,
+    // and a stable long-running task may never produce one). Each task is
+    // routed through the SAME mapping live updates use
+    // (`background_task_to_progress_json` -> `map_progress_json`), so the wire
+    // shape is identical to a live `task/updated`.
+    //
+    // These are sent EPHEMERAL (direct to this connection, NOT appended to the
+    // ledger): the snapshot is catch-up state for one client, not a new event
+    // in session history. Any historical durable `task/updated` events were
+    // already shipped by the replay loop above; the client merges by `task_id`
+    // (last-write-wins), so a duplicate is harmless and the latest state wins.
     if let Some(store) = state.task_query_store.as_ref() {
         for (task, _data_dir) in store.raw_tasks_for_session(&session_id.0) {
             if let Some(notification) = replay_task_updated_notification(&session_id, &task) {
@@ -22242,8 +22786,12 @@ async fn handle_session_open_with_mode(
         }
     }
 
-    // The SessionOpened NOTIFICATION is a documented capability-discovery path (UPCR-2026-007), so
-    // an ingress connection's direct-sent copy must be filtered just like the RPC result was.
+    // #1594 follow-up: the SessionOpened NOTIFICATION is a documented
+    // capability-discovery path (UPCR-2026-007), so an ingress connection's
+    // direct-sent copy must be filtered just like the RPC result was. This
+    // mutates only the per-connection clone in `outcome`; the shared ledger
+    // entry (already appended, broadcast to other connections) is untouched, and
+    // `send_ledger_event_durable` sends without re-appending.
     if session_ingress {
         if let UiProtocolLedgerEvent::Notification(UiNotification::SessionOpened(opened)) =
             &mut outcome.opened_event.event
@@ -22298,10 +22846,20 @@ fn ledger_event_matches_topic_scope(
     event: &UiProtocolLedgerEvent,
     topic_scope: Option<&str>,
 ) -> bool {
-    // Topic scoping consults `event.topic()`, which now reads the explicit `topic` field carried on
-    // every variant whose emit site can drop the topic suffix from `session_id` (TurnStarted,
+    // Topic scoping consults `event.topic()`, which now reads the
+    // explicit `topic` field carried on every variant whose emit site
+    // can drop the topic suffix from `session_id` (TurnStarted,
     // MessageDelta, ToolStarted/Progress/Completed, Approval*, Task*,
-    // TurnCompleted/Error/SpawnComplete, projection envelopes, FileAttached, SessionEventBridged).
+    // TurnCompleted/Error/SpawnComplete, projection envelopes,
+    // FileAttached, SessionEventBridged). #1329 closes the P0-A class
+    // routing drop: emitters populate `topic` from the upstream
+    // SessionKey BEFORE any `base_key()` strip, so a topic-scoped
+    // subscriber routes the event correctly even when `session_id`
+    // was rebuilt from `base_key()` (the gap that previously
+    // dropped `file/attached` in slides soak round-13 and was
+    // patched with a single-variant exemption — the exemption is
+    // no longer needed now that every vulnerable variant carries
+    // explicit topic).
     let event_topic = event
         .topic()
         .map(str::trim)
@@ -22459,9 +23017,10 @@ fn ledger_event_matches_profile_scope(
         UiNotification::MonitorFired(fired) => {
             optional_profile_scope_matches(fired.profile_id.as_deref(), profile_id)
         }
-        // `monitor/expired` is stamped at the expiry transition from the STORED record (same
-        // turn-derived profile as `MonitorFired`), and the nested `monitor` snapshot carries it
-        // too; top-level first, then the nested fallback, mirroring every other monitor arm.
+        // #2080 — `monitor/expired` is stamped at the expiry transition from
+        // the STORED record (same turn-derived profile as `MonitorFired`), and
+        // the nested `monitor` snapshot carries it too; top-level first, then
+        // the nested fallback, mirroring every other monitor arm.
         UiNotification::MonitorExpired(expired) => optional_profile_scope_matches(
             expired.profile_id.as_deref().or_else(|| {
                 expired
@@ -22484,17 +23043,42 @@ fn ledger_event_matches_profile_scope(
         UiNotification::SessionOpened(opened) => {
             optional_profile_scope_matches(opened.active_profile_id.as_deref(), profile_id)
         }
-        // `background/activity` is raw OBSERVED text — a monitor's stdout, a fleet summary — and
-        // the ledger is its entire delivery mechanism: the sink appends it over a detached
-        // connection whose writer is drained to nowhere, so every real client receives it through
-        // replay or its own forwarder.
+        // `background/activity` is raw OBSERVED text — a monitor's stdout, a
+        // fleet summary — and the ledger is its entire delivery mechanism: the
+        // sink appends it over a detached connection whose writer is drained to
+        // nowhere, so every real client receives it through replay or its own
+        // forwarder.
+        //
+        // Its profile is NOT resolver-derived. The fleet origin is stamped from
+        // `FleetRecord.profile_id`, and the single production fleet-creation
+        // site is reached only from the model's `goal_plan` tool, so that id is
+        // always the TURN's `ProfileRuntime` id; the monitor origin is likewise
+        // `ProfileRuntime`-derived whenever the monitor came from
+        // `monitor_create` rather than the `monitor/create` RPC. Together with
+        // `MonitorFired` and `MonitorExpired` above, these are the only arms
+        // here whose stamp can come from the turn rather than from
+        // `resolve_autonomy_profile_id` —
+        // which is exactly why filtering is gated on
+        // `connection_filterable_profile_scope`, under which the two resolutions
+        // provably agree.
         UiNotification::BackgroundActivity(activity) => {
             optional_profile_scope_matches(activity.profile_id.as_deref(), profile_id)
         }
-        // These three were deliberately left unfiltered by #2075: their stamps are TURN-side (the
-        // agent record's / peer session's runtime profile), and the issue worried a filter could
-        // starve the producing connection when the turn-side resolution diverged from the
-        // connection scope.
+        // #2081 — these three were deliberately left unfiltered by #2075:
+        // their stamps are TURN-side (the agent record's / peer session's
+        // runtime profile), and the issue worried a filter could starve the
+        // producing connection when the turn-side resolution diverged from
+        // the connection scope. That divergence is only reachable on an
+        // UNAUTHENTICATED connection (routed `Host`/`X-Profile-Id` headers),
+        // and this filter never applies there — `profile_scope` is the
+        // #2067 PINNED connection profile, `None` for every unauthenticated
+        // or stdio connection, which takes the deliver-everything arm at
+        // the top. Where the filter DOES apply (an authenticated connection
+        // pinned to profile P) the scopes agree by construction: the open
+        // ran `validate_authenticated_session_scope`, so the session
+        // runtime, its background-task mirrors, and its peer staging all
+        // stamp P. The stamps here are REQUIRED wire fields (no legacy
+        // unstamped rows exist), so a plain comparison is lossless.
         UiNotification::AgentUpdated(update) => update.agent.profile_id == profile_id,
         UiNotification::PeerStaged(staged) => staged.profile_id == profile_id,
         UiNotification::PeerClosed(closed) => closed.profile_id == profile_id,
@@ -22726,9 +23310,10 @@ async fn forward_live_ledger_event(
     if !ledger_event_matches_topic_scope(&event.event, topic_scope) {
         return Ok(());
     }
-    // The profile scope is captured at session/open, never re-read from the connection: a later
-    // `session/open` on the same connection can resolve a different profile, and the shared cell
-    // would retarget this pump mid-flight.
+    // #2067 (H2) — the profile scope is captured at session/open, never
+    // re-read from the connection: a later `session/open` on the same
+    // connection can resolve a different profile, and the shared cell would
+    // retarget this pump mid-flight.
     if !ledger_event_matches_profile_scope(&event.event, profile_scope) {
         return Ok(());
     }
@@ -22738,9 +23323,11 @@ async fn forward_live_ledger_event(
     if !live_event_passes_capability_filter(&event_for_wire, features) {
         return Ok(());
     }
-    // A full stdio queue parks THIS task cooperatively (non-blocking probe + async sleep), never a
-    // blocking `SyncSender::send` on any thread — so the park is cancellable and an abort+join
-    // retires it with no detached in-flight work.
+    // #2065 — await-safe send: a full stdio
+    // queue parks THIS task cooperatively (non-blocking probe + async
+    // sleep), never a blocking `SyncSender::send` on any thread — so the
+    // park is cancellable and an abort+join retires it with no detached
+    // in-flight work.
     match send_ledger_event_durable_offloaded(ws, ledger, event_for_wire).await {
         Err(err @ (SendError::Closed | SendError::FatalClosed)) => Err(err),
         _ => Ok(()),
@@ -22798,12 +23385,29 @@ async fn spawn_live_forwarder(
 ) {
     use tokio::sync::broadcast::error::RecvError;
 
-    // Codex #1336 round-2 BLOCKER 1: keep the per-connection feature snapshot on WsConnection in
-    // lockstep with what we received.
+    // Codex #1336 round-2 BLOCKER 1: keep the per-connection feature
+    // snapshot on WsConnection in lockstep with what we received. The
+    // forwarder is the canonical source for "this connection's
+    // negotiated features" — the direct-send helpers
+    // (`send_notification_durable` / `send_notification_ephemeral` /
+    // `send_notification_lifecycle`) read this snapshot to apply the
+    // same `live_event_passes_capability_filter` the forwarder
+    // applies on the broadcast path. Without this sync, a test (or a
+    // production path that forgot to call `update_live_features`
+    // after `client/hello`) could see the forwarder filter the
+    // broadcast copy AND the direct-send path filter it again — or
+    // worse, the direct send pass through legacy frames a
+    // `projection.envelope.v1` client did not negotiate to receive.
     ws.update_live_features(features);
 
-    // Retire any PREVIOUS forwarder for this session BEFORE the replacement exists, so "one live
-    // lane per (connection, session)" holds across re-opens.
+    // #2065 — retire any PREVIOUS forwarder for
+    // this session BEFORE the replacement exists, so "one live lane per
+    // (connection, session)" holds across re-opens. The production open
+    // path already retired it even earlier — before the replay baseline
+    // was computed (see `handle_session_open`) — so this is
+    // an idempotent second line of defense for direct callers. abort+join
+    // is a full retirement: cancellation lands at a recv/park await and
+    // enqueues are atomic, so nothing detached survives the join.
     let previous = forwarders.lock().await.remove(&session_id);
     if let Some(previous) = previous {
         previous.abort();
@@ -22832,8 +23436,9 @@ async fn spawn_live_forwarder(
                             profile_scope.as_deref(),
                         )
                         .await,
-                        // A closed writer OR a latched failure both mean further pumps produce
-                        // FatalClosed forever; stop spinning.
+                        // #924 BLOCK 2: a closed writer OR a latched failure
+                        // both mean further pumps produce FatalClosed
+                        // forever; stop spinning.
                         Err(SendError::Closed | SendError::FatalClosed)
                     ) {
                         break;
@@ -22846,8 +23451,11 @@ async fn spawn_live_forwarder(
             }
         }
     });
-    // Store the full JoinHandle so the connection-cleanup path can `await` the aborted task before
-    // pruning idle subscribers.
+    // #924 NIT 8: store the full JoinHandle so the connection-cleanup
+    // path can `await` the aborted task before pruning idle subscribers.
+    // Any previous forwarder was retired ABOVE (and, on the open path,
+    // before the replay baseline), so this insert never displaces a live
+    // task.
     forwarders.lock().await.insert(session_id, task);
 }
 
@@ -22891,8 +23499,9 @@ fn project_lifecycle_event_to_v2_wire(
                     payload: PayloadV2::TurnTerminal {
                         outcome: TurnTerminalOutcome::Completed,
                         error: None,
-                        // Prefer the producer's exact usage; rows without it (legacy ledgers,
-                        // non-LLM paths) keep the input/output-only projection.
+                        // Prefer the producer's exact usage; rows without
+                        // it (legacy ledgers, non-LLM paths) keep the
+                        // input/output-only projection.
                         token_usage: Some(completed.token_usage.clone().unwrap_or_else(|| {
                             EnvelopeTokenUsage {
                                 input_tokens: completed.tokens_in.map(u64::from).unwrap_or(0),
@@ -22943,9 +23552,10 @@ fn project_lifecycle_event_to_v2_wire(
         }
         UiNotification::FileAttached(file) => {
             let thread_id = file.turn_id.0.to_string();
-            // The existing background sender emits its per-file legacy notifications after
-            // `turn/spawn_complete`. That completion is a linked v2 child stream and already
-            // carries its media, so never append a file envelope after the parent's terminal.
+            // The existing background sender emits its per-file legacy
+            // notifications after `turn/spawn_complete`. That completion is
+            // a linked v2 child stream and already carries its media, so
+            // never append a file envelope after the parent's terminal.
             if ledger.projection_v2_has_background_child(&file.session_id, &thread_id, cursor.seq) {
                 return None;
             }
@@ -23051,7 +23661,11 @@ fn live_event_passes_capability_filter(
         return true;
     }
 
-    // Every connection is a canonical v2 consumer.
+    // Every connection is a canonical v2 consumer. A source lifecycle record
+    // is superseded by its v2 projection (native envelope or projected
+    // terminal / file / background-child), so the raw record is never
+    // delivered on the wire — a replayed source event cannot leak beside its
+    // projection. Keep this before the historical capability gates below.
     if let UiProtocolLedgerEvent::Notification(
         UiNotification::MessageDelta(_)
         | UiNotification::ReasoningDelta(_)
@@ -23089,12 +23703,15 @@ fn live_event_passes_capability_filter(
         }
     }
     if !features.spawn_complete {
-        // Clients that did not negotiate this historical notification never receive it.
+        // Clients that did not negotiate this historical notification never
+        // receive it. New background results are v2 envelopes instead.
         if let UiProtocolLedgerEvent::Notification(UiNotification::TurnSpawnComplete(_)) = event {
             return false;
         }
     }
-    // `event.file_attached.v1` gate. Old clients never see the new `file/attached` envelope.
+    // UPCR-2026-014 M9-α-9: `event.file_attached.v1` gate. Old clients
+    // never see the new `file/attached` envelope. New
+    // clients see `file/attached` as an additional dedicated signal.
     if !features.file_attached {
         if let UiProtocolLedgerEvent::Notification(UiNotification::FileAttached(_)) = event {
             return false;
@@ -23117,8 +23734,13 @@ fn live_event_passes_capability_filter(
             return false;
         }
     }
-    // Goal-chip frames are gated on the SAME `coding.goal_runtime.v1` capability the goal RPC
-    // surface requires (`raw_method_feature_gate`).
+    // #2065 — goal-chip frames are gated on the SAME
+    // `coding.goal_runtime.v1` capability the goal RPC surface requires
+    // (`raw_method_feature_gate`). Every lane that can deliver a
+    // `session/goal/*` frame — session/open replay, the live pump, and the
+    // direct sends — funnels through this one filter, so a client that
+    // cannot call the goal surface has no chip to maintain and sees zero
+    // goal frames instead of ones it would report as unknown.
     if !features.goal_runtime_available() {
         if let UiProtocolLedgerEvent::Notification(
             UiNotification::SessionGoalUpdated(_) | UiNotification::SessionGoalCleared(_),
@@ -23127,18 +23749,24 @@ fn live_event_passes_capability_filter(
             return false;
         }
     }
-    // `event.background_activity.v1` gate. The human sink is a NEW notification shape; a client
-    // that did not negotiate it cannot render it and would report "unknown UI protocol
-    // notification" — the exact ui-protocol-v2-migration trap this pairing exists to avoid.
+    // #2019 `event.background_activity.v1` gate. The human sink is a NEW
+    // notification shape; a client that did not negotiate it cannot render it
+    // and would report "unknown UI protocol notification" — the exact
+    // ui-protocol-v2-migration trap this pairing exists to avoid. Applies on
+    // both the live broadcast and reconnect replay (both call this filter).
     if !features.background_activity {
         if let UiProtocolLedgerEvent::Notification(UiNotification::BackgroundActivity(_)) = event {
             return false;
         }
     }
-    // `user_question.v1` gate. A client that did not negotiate the structured-question capability
-    // never installed a `SessionUserQuestionRequester` and has no `user_question/respond` path, so
-    // it must never receive a `user_question/requested` it cannot answer — neither via the live
-    // broadcast NOR via reconnect replay (both routes call this filter).
+    // UPCR-2026-023 `user_question.v1` gate. A client that did not negotiate
+    // the structured-question capability never installed a
+    // `SessionUserQuestionRequester` and has no `user_question/respond` path,
+    // so it must never receive a `user_question/requested` it cannot answer —
+    // neither via the live broadcast NOR via reconnect replay (both routes
+    // call this filter). Mirrors the `ApprovalRequested` / typed-approval
+    // gating discipline: only deliver an interactive prompt to a connection
+    // that can act on it.
     if !features.user_question_v1 {
         if let UiProtocolLedgerEvent::Notification(
             UiNotification::UserQuestionRequested(_) | UiNotification::UserQuestionCancelled(_),
@@ -23153,8 +23781,13 @@ fn live_event_passes_capability_filter(
             return false;
         }
     }
-    // Blocker 6 — `monitor/*` notifications only reach connections that negotiated
-    // `coding.monitor_runtime.v1`.
+    // #1977 blocker 6 — `monitor/*` notifications only reach connections that
+    // negotiated `coding.monitor_runtime.v1`. Without this gate an old client
+    // (no monitor capability) sharing a session stream could receive a
+    // `monitor/updated` / `monitor/fired` / `monitor/expired` produced by
+    // another connection's RPC — a capability-contract violation. Applies on
+    // both the live broadcast and reconnect replay (both call this filter),
+    // mirroring the user_question / plan_todos gating discipline above.
     if !features.monitor_runtime_available() {
         if let UiProtocolLedgerEvent::Notification(
             UiNotification::MonitorUpdated(_)
@@ -23273,7 +23906,10 @@ async fn open_session_result_with_mode(
     let ledger_profile_id = active_profile_id
         .clone()
         .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
-    // See `ledger_event_matches_profile_scope`.
+    // #2067 — see `ledger_event_matches_profile_scope`. `validate_session_scope`
+    // returns the connection profile verbatim when there is one, so this equals
+    // `ledger_profile_id` in that case; naming the pin directly keeps the
+    // invariant (scope == the turn's profile) visible at the resolution site.
     let profile_scope = pinned_profile_id.map(ToOwned::to_owned);
     if let Some(profile_id) = active_profile_id.as_deref() {
         ensure_known_profile(state, profile_id)?;
@@ -23332,9 +23968,28 @@ async fn open_session_result_with_mode(
             &ledger_profile_id,
         )?;
     }
-    // When a profile is registered for this session, materialize the `SessionRuntime` against the
-    // validated workspace hint NOW so the subsequent `turn/start` (and any cached read of
+    // M11-E: when a profile is registered for this session, materialize
+    // the `SessionRuntime` against the validated workspace hint NOW so
+    // the subsequent `turn/start` (and any cached read of
     // `session_runtime.workspace_root`) observes the supplied cwd.
+    //
+    // The cache's `get_or_init` is single-flight: a same-key hit returns
+    // the EXISTING `Arc<SessionRuntime>` and IGNORES the new
+    // `workspace_hint`. That means a client cannot silently change a
+    // running session's cwd by re-opening with a different `cwd`
+    // parameter; the first cwd wins until the runtime is evicted (LRU,
+    // idle TTL, explicit `invalidate`). The `SessionOpened` reply is
+    // sourced from the cached runtime's `workspace_root` (not the
+    // requested hint) so the wire response truthfully reflects which
+    // workspace the next turn will use — closing the cache/wire
+    // divergence codex flagged on PR #884 follow-up.
+    //
+    // The `session_workspaces()` map is kept as a thin read-through view for
+    // the legacy WS dispatcher fallback (no profile registered — setup wizard
+    // / single-agent serve) and for pane snapshots that need a sync read of
+    // the workspace root. It stores both the effective root and the provenance
+    // of the runtime hint: a derived Tier-3 root remains available to tools and
+    // UI without being mistaken for an explicit cwd on a later cache lookup.
     let mut effective_workspace_root: Option<PathBuf> = None;
     let mut effective_runtime_hint: Option<PathBuf> = None;
     // The provider the open-time context snapshot derives its compaction
@@ -23344,17 +23999,19 @@ async fn open_session_result_with_mode(
     // (publish without compacting) rather than guess a window.
     let mut open_context_provider: Option<Arc<dyn octos_llm::LlmProvider>> = None;
     let mut open_episode_handoff = None;
-    // The declared `client_commands` the session runtime accepted. Stays `None` when the open
-    // declared none or no runtime materializes to apply them.
+    // UPCR-2026-038: the declared `client_commands` the session runtime
+    // accepted. Stays `None` when the open declared none or no runtime
+    // materializes to apply them.
     let mut accepted_client_commands: Option<Vec<String>> = None;
     if let Some(profile_runtime) =
         resolve_session_profile_runtime(state, active_profile_id.as_deref())
     {
         let hint = effective_workspace_hint.clone();
-        // Capture the session epoch BEFORE resolving permissions so any concurrent
-        // `permission/profile/set` (which bumps the epoch AFTER writing the store) that could have
-        // made these permissions stale also invalidates this epoch — the cache insert then rejects
-        // the stale bootstrap (codex P1 round 3 on #1639).
+        // Capture the session epoch BEFORE resolving permissions so any
+        // concurrent `permission/profile/set` (which bumps the epoch AFTER
+        // writing the store) that could have made these permissions stale
+        // also invalidates this epoch — the cache insert then rejects the
+        // stale bootstrap (codex P1 round 3 on #1639).
         let permissions_epoch = state.session_cache.session_generation(&params.session_id);
         let permissions = effective_permissions_for_session(
             state,
@@ -23381,8 +24038,9 @@ async fn open_session_result_with_mode(
         {
             Ok(runtime) => {
                 // Per-project ledger isolation (#1666): registered BEFORE the
-                // `replay_after_with_head` below, so this open replays (and this session's turns
-                // later append) under the per-cwd storage identity.
+                // `replay_after_with_head` below, so this open replays (and
+                // this session's turns later append) under the per-cwd
+                // storage identity. No-op when the store wasn't relocated.
                 register_session_ledger_scope(state, ledger, &runtime);
                 // Every open re-declares: a client that omits the field must
                 // not inherit commands another client declared earlier.
@@ -23457,7 +24115,9 @@ async fn open_session_result_with_mode(
             "active_profile_id": active_profile_id,
         })));
     } else if let Some(workspace_root) = effective_workspace_hint.as_ref() {
-        // No profile registered (legacy single-agent serve).
+        // No profile registered (legacy single-agent serve). Stash the
+        // effective hint in the read-through map so the legacy
+        // dispatcher's pane-snapshot path can pick it up.
         effective_workspace_root = Some(workspace_root.clone());
         effective_runtime_hint = Some(workspace_root.clone());
     }
@@ -23469,14 +24129,20 @@ async fn open_session_result_with_mode(
             effective_runtime_hint,
         );
     }
-    // Record a `peer-<slug>` session's wire key so `peer_send_input` (wired on the master's turn,
-    // which cannot know the peer's client-chosen wire id) can resolve the slug to the
-    // continuation-queue key it enqueues an injected turn under.
+    // #436 — record a `peer-<slug>` session's wire key so `peer_send_input`
+    // (wired on the master's turn, which cannot know the peer's client-chosen
+    // wire id) can resolve the slug to the continuation-queue key it enqueues
+    // an injected turn under. No-op for non-peer / unprofiled sessions.
     register_peer_wire_session(state, &params.session_id);
-    // Open-time context snapshot — deliberately BEFORE the replay head is taken: when the open-time
-    // threshold pass compacts an oversized rebuilt ledger, its started/completed lifecycle events
-    // are appended to the ledger HERE so this very open's replay delivers them in-band and the
-    // client renders the compaction UX (live block + sticky notice).
+    // Open-time context snapshot — deliberately BEFORE the replay head is
+    // taken: when the open-time threshold pass compacts an oversized rebuilt
+    // ledger, its started/completed lifecycle events are appended to the
+    // ledger HERE so this very open's replay delivers them in-band and the
+    // client renders the compaction UX (live block + sticky notice). A
+    // silent 1.17M→4K rewrite of the session's context is exactly the kind
+    // of event the UPCR-2026-026 surface exists for. Feature-gating is the
+    // replay filter's job (`ContextCompaction*` events are dropped for
+    // connections without `context_lifecycle`).
     let Some(sessions) = resolve_sessions_for_lookup(
         state,
         connection_profile_id,
@@ -23574,9 +24240,13 @@ async fn open_session_result_with_mode(
         })
         .collect::<Vec<_>>();
 
-    // Replay still-pending structured user-questions on reconnect, mirroring the pending-approval
-    // replay above EXACTLY — topic-scope filtered, and de-duplicated against any question already
-    // carried in the cursor replay window.
+    // UPCR-2026-023: replay still-pending structured user-questions on
+    // reconnect, mirroring the pending-approval replay above EXACTLY —
+    // topic-scope filtered, and de-duplicated against any question already
+    // carried in the cursor replay window. The `user_question.v1` capability
+    // gate is applied at the send site (`live_event_passes_capability_filter`
+    // / the dedicated send loop) so a non-negotiated client never receives a
+    // question it cannot answer.
     let replayed_question_ids = replay
         .iter()
         .filter_map(|event| match &event.event {
@@ -23607,16 +24277,18 @@ async fn open_session_result_with_mode(
         (None, None)
     };
 
-    // The cached SessionRuntime's `workspace_root` is the source of truth for the wire response
-    // when present.
+    // The cached SessionRuntime's `workspace_root` is the source of truth
+    // for the wire response when present. Fall back to the legacy lookup
+    // when no SessionRuntime was materialized (no profile registered).
     let workspace_root = effective_workspace_root.or_else(|| {
         session_workspace_root_for_profile(active_profile_id.as_deref(), &params.session_id)
     });
     let panes = features
         .pane_snapshots
         .then(|| build_pane_snapshot(&data_dir, &params.session_id, workspace_root.as_deref()));
-    // Advertise the negotiated capability set in-band so clients don't have to rely on out-of-band
-    // knowledge of which feature tokens the server honours.
+    // UPCR-2026-007: advertise the negotiated capability set in-band so
+    // clients don't have to rely on out-of-band knowledge of which feature
+    // tokens the server honours.
     let capabilities = features.advertised_capabilities(state);
     // Surface the server-persisted per-session reasoning/thinking effort so a
     // restarting/reconnecting TUI can restore its local `/thinking` state and
@@ -23688,9 +24360,18 @@ async fn open_session_result_with_mode(
     } else {
         None
     };
-    // A raw wire id opened under an explicit profile is otherwise unaddressable by later lookups on
-    // an unscoped connection — record the profile this open resolved so hydrate/status route to the
-    // same identity the open materialized.
+    // #2162: a raw wire id opened under an explicit profile is otherwise
+    // unaddressable by later lookups on an unscoped connection — record the
+    // profile this open resolved so hydrate/status route to the same
+    // identity the open materialized. Keyed by the id the reply echoes (what
+    // the client will send back); success-only, mirroring the WS loop's
+    // per-connection `resolved_open_profile` cell (which cannot scope one
+    // id per session on a multi-session socket). Only the case where the
+    // binding is load-bearing is recorded: a canonical id resolves through
+    // its own embedded profile, and a profile-less open shares the _main /
+    // process-wide manager with every lookup already — recording either
+    // would only add stale entries, and a profile-less reopen of a raw id
+    // would steal an existing binding onto `_main`.
     if opened.active_profile_id.is_some() && opened.session_id.profile_id().is_none() {
         session_open_profiles().record(opened.session_id.clone(), &ledger_profile_id);
     }
@@ -23919,11 +24600,37 @@ fn validate_session_workspace_allowed(
     active_profile_id: Option<&str>,
     workspace_root: &Path,
 ) -> Result<(), RpcError> {
-    // Per-session cwd is only honored on the profile-aware dispatch path (`SessionRuntime`
-    // materialized via `SessionRuntimeCache`).
+    // M11-F: per-session cwd is only honored on the profile-aware
+    // dispatch path (`SessionRuntime` materialized via
+    // `SessionRuntimeCache`). The legacy single-agent fallback was
+    // deleted in M11-F — `octos serve` bootstraps every profile in
+    // `ProfileStore::list()` at startup, so an unregistered profile
+    // here is a configuration bug. We still surface the
+    // `cwd_runtime_unavailable` typed error so the client sees a
+    // distinct shape from a path-safety rejection.
+    //
+    // We check the SPECIFIC routed profile, not just "any profile is
+    // registered" — a multi-profile deployment may have profiles A, B,
+    // and a request that routes to profile C should still get the
+    // `cwd_runtime_unavailable` rejection (codex round-3 fix). Reject
+    // early so the client sees a typed error instead of a silent
+    // wire/turn mismatch.
+    //
+    // Path safety mirrors `SessionRuntime::bootstrap`'s
+    // `validate_workspace_hint`: the cwd must canonicalize and must
+    // not be rooted under a banned system path (`/etc`, `/usr`,
+    // `/sbin`, …). Cross-session containment is intentionally NOT
+    // checked here — coding-agent UIs point sessions at arbitrary
+    // repos. Session-scope access control belongs in the auth /
+    // connection-profile gate (`validate_session_scope`), not the cwd
+    // validator.
     if resolve_session_profile_runtime(state, active_profile_id).is_none() {
-        // Distinguish "profile exists but no LLM configured" from "no profile registered at all" so
-        // the client can route the user to the right setup flow.
+        // Distinguish "profile exists but no LLM configured" from "no
+        // profile registered at all" so the client can route the user
+        // to the right setup flow. #952: solo `session/open` previously
+        // returned the generic `cwd_runtime_unavailable` even when the
+        // profile was simply missing its LLM selection — replace with
+        // typed `profile_unconfigured`.
         let candidate = active_profile_id.unwrap_or(MAIN_PROFILE_ID);
         if let Some(store) = state.profile_store.as_ref() {
             if let Ok(Some(profile)) = store.get(candidate) {
@@ -24589,9 +25296,11 @@ fn onboarding_workspace_create_result(
 /// `Permissions.mode()` cannot answer. The probe must reflect the answer
 /// the agent would get when it next tries to write.
 fn directory_is_writable(path: &Path) -> bool {
-    // Use a unique per-call probe filename so a stale file from a killed prior probe (or a
-    // user-created `.octos-workspace-probe`) doesn't cause `create_new` to fail with
-    // `AlreadyExists` and falsely report `writable=false`.
+    // #1147 codex P2: use a unique per-call probe filename so a stale
+    // file from a killed prior probe (or a user-created `.octos-workspace-probe`)
+    // doesn't cause `create_new` to fail with `AlreadyExists` and
+    // falsely report `writable=false`. PID + nanos + process-local
+    // atomic counter make collision practically impossible.
     use std::sync::atomic::{AtomicU64, Ordering};
     static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -24627,11 +25336,12 @@ fn workspace_policy_probe(root: Option<&Path>) -> Value {
             "kind": null,
         });
     };
-    // Probe the canonical runtime policy filename
-    // (`octos_agent::workspace_policy::WORKSPACE_POLICY_FILE`, currently `.octos-workspace.toml`) —
-    // the previous `workspace_policy.toml` hardcoded name didn't match what
-    // `SessionRuntime::bootstrap` actually reads, so the probe reported `present=false` for every
-    // real workspace.
+    // #1147 codex P2: probe the canonical runtime policy filename
+    // (`octos_agent::workspace_policy::WORKSPACE_POLICY_FILE`,
+    // currently `.octos-workspace.toml`) — the previous `workspace_policy.toml`
+    // hardcoded name didn't match what `SessionRuntime::bootstrap`
+    // actually reads, so the probe reported `present=false` for
+    // every real workspace.
     let policy_path = root.join(octos_agent::workspace_policy::WORKSPACE_POLICY_FILE);
     if !policy_path.exists() {
         return json!({
@@ -24950,7 +25660,10 @@ async fn ensure_session_profile_runtime_inner(
         return Ok(None);
     };
 
-    // First-page auxiliary requests and session/open can observe the same cold cache.
+    // First-page auxiliary requests and session/open can observe the same
+    // cold cache. Bootstrap only once per profile; otherwise our own parallel
+    // attempt holds redb's exclusive lock and the other reports a false
+    // "another process" failure (#2299). Recheck the cache under this guard.
     let bootstrap_lock = profile_bootstrap_lock(&key);
     let _bootstrap_guard = bootstrap_lock.lock().await;
 
@@ -24981,9 +25694,12 @@ async fn ensure_session_profile_runtime_inner(
         ));
     }
 
-    // A profile/llm select/upsert/delete that commits while this bootstrap is in flight bumps the
-    // generation and must not be undone by this insert — a runtime built from the PRE-commit file
-    // would silently serve the old provider chain for the next turn.
+    // #2164: a profile/llm select/upsert/delete that commits while this
+    // bootstrap is in flight bumps the generation and must not be undone by
+    // this insert — a runtime built from the PRE-commit file would silently
+    // serve the old provider chain for the next turn. Capture the generation
+    // up front, verify it at insert time, and on a lost race retry once from
+    // the freshly committed file.
     for attempt in 0..2 {
         let generation = current_profile_runtime_generation(&key);
         let profile = store.get(profile_id).map_err(|error| {
@@ -25113,7 +25829,14 @@ async fn rebuild_profile_runtime_after_skill_mutation(
     state: &AppState,
     profile_id: &str,
 ) -> Result<(), RpcError> {
-    // Capture the key and generation BEFORE fetching the runtime.
+    // #2186: capture the key and generation BEFORE fetching the runtime. The
+    // replacement derives from the CURRENT cached runtime, so it carries that
+    // runtime's provider chain — if a profile/llm commit lands anywhere after
+    // this point (generation bump + cache drop + fresh bootstrap), the guarded
+    // replace below refuses to overwrite the committed runtime with one
+    // rebuilt from the pre-commit chain. The per-profile skill mutation lock
+    // held by the callers serializes rebuilds against each other, but NOT
+    // against profile/llm commits, which is the race this guards.
     let key = dynamic_profile_runtime_key(state, profile_id);
     let generation = key.as_deref().map(current_profile_runtime_generation);
     let Some(current) =
@@ -25665,7 +26388,8 @@ async fn handle_review_start(
             return;
         }
     };
-    // A client-chosen review turn id is being admitted from here until the registry insert below.
+    // UPCR-2026-031: a client-chosen review turn id is being admitted from
+    // here until the registry insert below.
     let _admission = params
         .turn_id
         .as_ref()
@@ -26146,10 +26870,16 @@ async fn handle_voice_commit_admission(
         );
         return;
     }
-    // The commit starts the turn, so a registered host peer's session is committed by its host
-    // connection only. Placed after the idempotent short-circuit above, so a retry of an
-    // already-committed admission stays idempotent; the `turn/interrupt` semantics of
-    // `supersedes_turn_id` are covered by the same check.
+    // UPCR-2026-035 (#2623): the commit starts the turn, so a registered
+    // host peer's session is committed by its host connection only. Placed
+    // after the idempotent short-circuit above, so a retry of an
+    // already-committed admission stays idempotent; the `turn/interrupt`
+    // semantics of `supersedes_turn_id` are covered by the same check. The
+    // claim is released so a refused caller cannot hold the admission
+    // against the host's own retry. A foreign caller may therefore see an
+    // admission-shaped error (unknown, expired, mismatched) before the
+    // confinement error — that is the price of keeping the idempotent
+    // re-entry on every committed admission, and it starts nothing.
     if let Some(refused) =
         refuse_foreign_host_turn_control(state, &session_id, ws, "voice/commit_admission")
     {
@@ -26454,9 +27184,20 @@ async fn handle_turn_steer(
         let active = active_turns.lock().await;
         match active.get(&params.session_id) {
             Some(existing) => {
-                // A `Terminal` entry is a finished turn kept only so late `turn/interrupt`s see
-                // `terminal_state` — for steering it counts as "no active turn" (same predicate
-                // `turn/start`'s admission uses for `occupied`).
+                // A `Terminal` entry is a finished turn kept only so late
+                // `turn/interrupt`s see `terminal_state` — for steering it
+                // counts as "no active turn" (same predicate `turn/start`'s
+                // admission uses for `occupied`). `Interrupting` still
+                // counts as live: the client asked to stop, and a raced
+                // steer behaves like the codex loop-exit race (buffered,
+                // possibly dropped at turn end — logged, never mis-routed).
+                // task-return-unconsumed-steer-inputs: hold the turn-state
+                // guard across check AND push. `try_emit_terminal` settles
+                // the steer buffer right after it flips the state to
+                // `Terminal` (under this same lock) and BEFORE the terminal
+                // frame — so any input accepted here is either drained by
+                // the loop, or returned by that settlement; nothing can slip
+                // in between the settlement and the terminal frame.
                 let state = existing.state.lock().await;
                 let terminal = matches!(*state, TurnState::Terminal(_));
                 // task-turn-interrupt-steer-correlation-logs: input accepted
@@ -26669,8 +27410,12 @@ async fn maybe_spawn_appui_master_continuation_runner(
     // The PLAIN WIRE session id: the turn runs, the ledger/runtime resolve, and
     // the active-turn/connection bookkeeping key on this.
     session_id: SessionKey,
-    // Residue — the goal STORE identity (cwd-scoped for AppUI folders, == `session_id` for loops /
-    // gateway sessions).
+    // #1666 residue — the goal STORE identity (cwd-scoped for AppUI folders,
+    // == `session_id` for loops / gateway sessions). The continuation queue,
+    // the goal in-flight set, and the post-turn goal accountant all key on
+    // THIS; a scoped goal enqueued its continuation under this key and must be
+    // drained + charged under it. For unscoped targets it equals `session_id`,
+    // so the loop/gateway path is byte-identical to before.
     goal_storage_key: SessionKey,
     profile_id: String,
     features: ConnectionUiFeatures,
@@ -26702,9 +27447,17 @@ async fn maybe_spawn_appui_master_continuation_runner(
             .pending_for_session(&session_id)
             .is_empty(),
     );
-    // Round 3 (codex fix 2) — ATOMIC drain-and-claim, the same primitive the session actor uses:
-    // the in-flight claim and the pop happen under ONE state lock, so this path can never pop a
-    // one-shot it does not own.
+    // #2066 round 3 (codex fix 2) — ATOMIC drain-and-claim, the same
+    // primitive the session actor uses: the in-flight claim and the pop
+    // happen under ONE state lock, so this path can never pop a one-shot it
+    // does not own. The round-2 shape (separate occupancy check → pop →
+    // claim inside the spawned task) could pop an item, lose the claim race
+    // to another dispatcher, and complete the popped item UNEXECUTED — for a
+    // latched GoalWrapUp that meant permanently dropping the wrap-up
+    // (`wrap_up_emitted` never re-mints on a budget_limited goal). A held
+    // marker now drains NOTHING here (cross-subsystem occupancy, #1529,
+    // subsumed: the claim check is inside the same lock as the pop), and the
+    // returned guard travels into the spawned turn, released on every exit.
     let (mut drained, claim_guard) = default_agent_orchestrator()
         .drain_and_claim_ready_continuation_for_session(
             &goal_storage_key,
@@ -26725,26 +27478,54 @@ async fn maybe_spawn_appui_master_continuation_runner(
         return false;
     }
 
-    // FIX 5 — a peer retired via peer_close (durable `closed` marker) has its continuation RETIRED,
-    // not reinserted: it was already popped by the drain above, so tombstone it (record completed)
-    // so a restart never replays it and it does not strand.
+    // #436 FIX 5 — a peer retired via peer_close (durable `closed` marker) has
+    // its continuation RETIRED, not reinserted: it was already popped by the
+    // drain above, so tombstone it (record completed) so a restart never
+    // replays it and it does not strand. A reopened closed peer IS the current
+    // wire, so only the marker check catches an injection queued around the
+    // close. No-op for non-peer targets (never "closed").
     if peer_target_is_closed(state, &session_id) {
         default_agent_orchestrator()
             .mark_continuation_completed(&continuation, Some("retired_peer_closed".to_owned()));
         return false;
     }
-    // Re-check peer freshness AFTER the pop (the pre-pop gate in the global drain is stale under a
-    // concurrent reopen).
+    // #436 P1 #4 — re-check peer freshness AFTER the pop (the pre-pop gate in
+    // the global drain is stale under a concurrent reopen). If this peer wire
+    // is no longer the slug's CURRENT registered wire, do NOT dispatch under
+    // the obsolete wire: RE-INSERT the injection so a reopen's retarget re-homes
+    // it (or the next tick redrains it once it is current again).
     if !peer_target_is_current_wire(&session_id) {
         default_agent_orchestrator().reinsert_peer_continuation(continuation);
         return false;
     }
 
-    // KNOWN LIMITATION (#436, accepted — best-effort single-user delivery). The freshness re-check
-    // above is NOT atomic with the dispatch below.
+    // KNOWN LIMITATION (#436, accepted — best-effort single-user delivery).
+    // The freshness re-check above is NOT atomic with the dispatch below. A peer
+    // close+reopen that lands in the window between that check and the turn
+    // start can leave us dispatching under a wire that just went obsolete:
+    // the injection is delivered to the closing session (lost to the freshly
+    // reopened peer) or, if the process crashes mid-window before the turn's
+    // durable record completes, replayed on restart (duplicated). Closing this
+    // fully would require an atomic claim-and-dispatch spanning the wire
+    // registry, the continuation scheduler, and the turn spawn — disproportionate
+    // for a best-effort, single-user channel. An occasional lost/dup peer message
+    // under a concurrent close-reopen race is within the delivery semantics
+    // documented on `peer_send_input_authorized`. The window is small but NOT
+    // instantaneous: after this check the dispatch below builds the turn params,
+    // spawns the turn task (which awaits `start_rx`), briefly locks
+    // `connection_turns` to register the turn, then sends on `start_tx` to release
+    // it — a reopen interleaving anywhere in there is the race. It is narrow in
+    // practice (a peer close+reopen must land against a ~2s drain cadence and a
+    // multi-second human close+reopen) but nothing enforces a minimum gap, so it
+    // is a real accepted edge, not an impossibility. (The dup-on-restart case
+    // additionally requires a durable supervisor store; in pure in-memory serve
+    // the same race can only drop, never dup.)
 
-    // A scheduled loop fire (self-paced / fixed / maintenance) or goal continuation reaches the
-    // runtime here, NOT through the manual `loop/fire_now` RPC.
+    // M15-F5 (#44), Codex P2: a scheduled loop fire (self-paced / fixed /
+    // maintenance) or goal continuation reaches the runtime here, NOT through
+    // the manual `loop/fire_now` RPC. Emit the `loop/fired` /
+    // goal-continuation evidence + server→client notification so the soak
+    // verifier sees the scheduled fire on the wire and in the ledger.
     for notification in scheduled_continuation_notifications(
         &session_id,
         &profile_id,
@@ -26754,9 +27535,11 @@ async fn maybe_spawn_appui_master_continuation_runner(
     ) {
         let _ = send_notification_durable(ws, ledger, notification);
     }
-    // Blocker 8 — emit `monitor/fired` when a monitor wake drains, so a negotiated UI sees the
-    // event live (the capability filter gates it to connections that requested
-    // `coding.monitor_runtime.v1`).
+    // #1977 blocker 8 — emit `monitor/fired` when a monitor wake drains, so a
+    // negotiated UI sees the event live (the capability filter gates it to
+    // connections that requested `coding.monitor_runtime.v1`). The wake itself
+    // is delivered by the continuation turn + notes injection regardless; this
+    // is the UI-liveness signal.
     if let Some(notification) = monitor_fired_notification(&session_id, &profile_id, &continuation)
     {
         let _ = send_notification_durable(ws, ledger, notification);
@@ -26795,7 +27578,14 @@ async fn maybe_spawn_appui_master_continuation_runner(
     };
     let prompt = prompt_text(&params.input).unwrap_or_default();
     let routed_profile_id = Some(profile_id.clone());
-    // Capture the loop_id (if any) BEFORE we consume the continuation into the spawned task.
+    // #1128 codex P1 re-review #2: capture the loop_id (if any) BEFORE
+    // we consume the continuation into the spawned task. The actual
+    // self-paced rescheduling is now done INSIDE `run_standalone_turn`
+    // where the per-session `SessionRuntime.sessions` manager is in
+    // scope; an earlier shape read from `state.sessions` (AppState's
+    // legacy session manager) and never saw the just-persisted
+    // assistant reply, so self-paced loops fired through AppUI still
+    // stopped after one fire.
     let loop_id_for_self_paced = match continuation.reason {
         MasterContinuationReason::LoopFire => continuation
             .loop_id
@@ -26803,13 +27593,17 @@ async fn maybe_spawn_appui_master_continuation_runner(
             .map(|id| id.as_str().to_owned()),
         _ => None,
     };
-    // When the master continuation runner is draining a GoalContinue, capture the profile id BEFORE
-    // the spawn move so `run_standalone_turn` can fold the post-turn token spend + sentinel
-    // detection back into the goal record.
+    // #1133 — when the master continuation runner is draining a
+    // GoalContinue, capture the profile id BEFORE the spawn move so
+    // `run_standalone_turn` can fold the post-turn token spend +
+    // sentinel detection back into the goal record. Reasons other
+    // than `GoalContinue` pass `None` (the post-accountant is a no-op
+    // for them).
     let goal_context_for_appui = match continuation.reason {
-        // The wrap-up turn's tokens (easily 100K+) must land in `tokens_used` on this path too. The
-        // gateway session-actor accountant already charges wrap-up turns; without this the two
-        // paths disagree and the WS wrap-up spend vanishes.
+        // #1695 — GoalWrapUp included: the wrap-up turn's tokens (easily
+        // 100K+) must land in `tokens_used` on this path too. The gateway
+        // session-actor accountant already charges wrap-up turns; without
+        // this the two paths disagree and the WS wrap-up spend vanishes.
         MasterContinuationReason::GoalContinue | MasterContinuationReason::GoalWrapUp => {
             Some(GoalContinuationContext {
                 profile_id: continuation.profile_id.as_str().to_owned(),
@@ -26826,8 +27620,12 @@ async fn maybe_spawn_appui_master_continuation_runner(
         }
         _ => None,
     };
-    // A `peer_send_input` continuation's prompt is a real user turn: persist it as a `UserMessage`
-    // (transcript + durable history) rather than skipping it like a system-internal continuation.
+    // #436 — a `peer_send_input` continuation's prompt is a real user turn:
+    // persist it as a `UserMessage` (transcript + durable history) rather than
+    // skipping it like a system-internal continuation. OLP-CTRL 回合 3: a
+    // STEER continuation is likewise a real user turn (its prompt IS the
+    // steer, a standalone role=user message body) — persist it the same way
+    // so the steer lands as a UserMessage, never a prompt appendix.
     let persist_peer_input_prompt = matches!(
         &continuation.reason,
         MasterContinuationReason::External(kind)
@@ -26853,7 +27651,8 @@ async fn maybe_spawn_appui_master_continuation_runner(
             return false;
         }
     };
-    // Same per-turn token contract as the interactive turn-start path.
+    // UPCR-2026-R4946304A (T-0241): same per-turn token contract as the
+    // interactive turn-start path.
     let turn_cancel = tokio_util::sync::CancellationToken::new();
     let turn_cancel_for_agent = turn_cancel.clone();
     let handle = tokio::spawn(async move {
@@ -26867,8 +27666,36 @@ async fn maybe_spawn_appui_master_continuation_runner(
             reason = master_continuation_reason_name(&continuation.reason),
             "draining queued master continuation into AppUI turn runtime"
         );
-        // Stamp the goal's `last_continued_at_ms` AT DISPATCH so the scheduler tick (which can fire
-        // every ~2s) doesn't re-select this goal while the turn is still in flight.
+        // #1140 codex P2 follow-up: stamp the goal's
+        // `last_continued_at_ms` AT DISPATCH so the scheduler tick
+        // (which can fire every ~2s) doesn't re-select this goal
+        // while the turn is still in flight. We use
+        // `record_goal_dispatch_timestamp_only` which ONLY touches
+        // the timestamp — counter increments are reserved for the
+        // post-turn `record_goal_turn` call below (which runs with
+        // real token usage).
+        //
+        // #1140 codex P2 re-review #3/#4: the in-flight claim keeps
+        // `due_loop_targets`'s goal sweep + the enqueue paths off this
+        // session until the post-turn accountant finishes, and the RAII
+        // guard clears it on every exit (abort, early terminal, panic).
+        //
+        // #2066 round 3 (codex fix 2) — the claim is no longer taken here:
+        // it was taken ATOMICALLY WITH THE POP by
+        // `drain_and_claim_ready_continuation_for_session` and travels into
+        // this task. Claim-failure therefore pops nothing and completes
+        // nothing (the round-2 try-claim-in-task shape popped first and
+        // completed the item UNEXECUTED on claim failure — permanently
+        // dropping a latched GoalWrapUp). Held for EVERY continuation
+        // reason, matching the session actor's claim semantics.
+        //
+        // The post-claim goal RECHECK stays: with the claim held, a
+        // gone/mismatched goal is genuinely cleared/replaced (not a racing
+        // dispatcher), so completing the popped item is correct — launching
+        // the drained prompt would run a turn for a deleted goal. The abort
+        // stamps the internal turn slot Terminal (no wire event was emitted
+        // for this turn yet — the client never saw it) so the session's
+        // `active_turns` slot frees for the next dispatch.
         let _in_flight_guard = claim_guard;
         if let Some(ref ctx) = goal_context_for_appui {
             let session_key = SessionKey(continuation.session_id.as_str().to_owned());
@@ -26894,9 +27721,10 @@ async fn maybe_spawn_appui_master_continuation_runner(
             default_agent_orchestrator()
                 .record_goal_dispatch_timestamp_only(&session_key, &ctx.profile_id);
         }
-        // For a peer_send_input injection, track whether the turn actually dispatched the agent, so
-        // an UNDELIVERED injection (e.g. a failed `TurnStarted`) is NOT marked completed and stays
-        // durable for retry/replay.
+        // #436 P1 #2 — for a peer_send_input injection, track whether the turn
+        // actually dispatched the agent, so an UNDELIVERED injection (e.g. a
+        // failed `TurnStarted`) is NOT marked completed and stays durable for
+        // retry/replay. `None` for every other continuation kind (unchanged).
         let turn_dispatched = requires_message_dispatch
             .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         run_standalone_turn(
@@ -26916,13 +27744,15 @@ async fn maybe_spawn_appui_master_continuation_runner(
             true,
             loop_id_for_self_paced,
             goal_context_for_appui,
-            // Master continuations carry their accounting via `goal_context` (a `GoalContinue`
-            // charges through `record_goal_turn`); the interactive binding is never used.
+            // #1650 — master continuations carry their accounting via
+            // `goal_context` (a `GoalContinue` charges through
+            // `record_goal_turn`); the interactive binding is never used.
             None,
             // #436 — persist a peer_send_input injection as a UserMessage.
             persist_peer_input_prompt,
             turn_dispatched.clone(),
-            // Only a STEER continuation's turn may consume the reviewer-notes sidecar.
+            // OLP-CTRL 回合 4 (消费权归一): only a STEER continuation's
+            // turn may consume the reviewer-notes sidecar.
             matches!(
                 &continuation.reason,
                 MasterContinuationReason::External(kind)
@@ -26968,9 +27798,10 @@ async fn maybe_spawn_appui_master_continuation_runner(
                 Some("processed_by_appui_turn_runtime".to_owned()),
             );
         } else {
-            // The injection never reached the agent (e.g. a failed `TurnStarted`). Keep the durable
-            // record AND re-insert it so it is retried LIVE on the next tick (and re-homed by a
-            // reopen's retarget) — not stranded until a server restart's durable replay.
+            // #436 P1 #2 — the injection never reached the agent (e.g. a failed
+            // `TurnStarted`). Keep the durable record AND re-insert it so it is
+            // retried LIVE on the next tick (and re-homed by a reopen's
+            // retarget) — not stranded until a server restart's durable replay.
             tracing::warn!(
                 continuation_id = continuation.id.as_u64(),
                 "peer_send_input turn did not dispatch the agent; re-queuing the \
@@ -27094,9 +27925,12 @@ async fn drain_appui_due_master_continuations(
 ) {
     let orchestrator = default_agent_orchestrator();
     for (storage_key, profile_id) in orchestrator.due_loop_targets(profile_filter, 8) {
-        // Residue — a scoped goal target fires only for the currently active folder of its wire id
-        // (a backgrounded folder's goal is skipped until it is re-opened), so a stale-cwd
-        // continuation can never run against the wrong workspace.
+        // #1666 residue — a scoped goal target fires only for the currently
+        // active folder of its wire id (a backgrounded folder's goal is
+        // skipped until it is re-opened), so a stale-cwd continuation can never
+        // run against the wrong workspace. Unscoped targets (loops, gateway)
+        // always pass. The turn dispatches on the plain WIRE id while the goal
+        // record/queue/accountant stay on the scoped `storage_key`.
         if !orchestrator.goal_target_is_dispatchable(&storage_key) {
             continue;
         }
@@ -27202,10 +28036,15 @@ async fn turn_admission_refusal(
 ) -> Option<TurnAdmissionRefusal> {
     if let Some(existing) = active.get(session_id) {
         let existing_state = existing.state.lock().await;
-        // An entry whose turn was CLAIMED by the connection-abort path (`Interrupting` with origin
-        // `ConnectionClosed`) is being torn down on a dead transport — its graceful wind-down (tool
-        // grace + persist, up to seconds) must not block the next `turn/start` with
-        // `turn_in_progress`.
+        // T-0241: an entry whose turn was CLAIMED by the connection-abort
+        // path (`Interrupting` with origin `ConnectionClosed`) is being torn
+        // down on a dead transport — its graceful wind-down (tool grace +
+        // persist, up to seconds) must not block the next `turn/start` with
+        // `turn_in_progress`. The entry STAYS reserved (cleanup keeps its
+        // `registered.matches` identity guard, so a reused id can never
+        // hijack a newer turn); admission simply replaces it. A client-
+        // visible interrupt (`turn/interrupt`) keeps the old refusal so the
+        // interrupt ack semantics are unchanged.
         let replaceable = matches!(*existing_state, TurnState::Terminal(_))
             || matches!(
                 &*existing_state,
@@ -27389,9 +28228,10 @@ pub(crate) fn spawn_background_activity_sink(state: Arc<AppState>) {
                     reason = %err,
                     "background activity dropped: human sink queue full or closed"
                 );
-                // A drop must leave a VISIBLE, DURABLE gap. The producer only increments an
-                // in-memory counter (no IO); the DRAIN persists it below, so slow storage never
-                // stalls the emitter and drops noted before the ledger exists are still counted.
+                // #2021 — a drop must leave a VISIBLE, DURABLE gap. The producer
+                // only increments an in-memory counter (no IO); the DRAIN
+                // persists it below, so slow storage never stalls the emitter
+                // and drops noted before the ledger exists are still counted.
                 crate::autonomy::human_events::note_human_sink_drop(err.into_inner());
             }
         },
@@ -27533,14 +28373,30 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
             interval_secs = GLOBAL_MASTER_CONTINUATION_DRAIN_INTERVAL_SECS,
             "global master-continuation drain loop started (connection-independent)"
         );
-        // This loop ticks every 5s, but the sweep opens every goal-ledger db under every profile,
-        // so it runs at most once per minute.
+        // #1967 — escalation timeout sweep cadence: this loop ticks every 5s,
+        // but the sweep opens every goal-ledger db under every profile, so it
+        // runs at most once per minute. Loop-local throttle state on purpose
+        // (NOT in the orchestrator): the cadence belongs to this driver, and
+        // tests driving `sweep_escalation_timeouts` directly must never be
+        // throttled. `None` start = first in-loop tick sweeps immediately, so
+        // rows that expired while the serve was down resolve promptly.
         const ESCALATION_SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(60);
         let mut last_escalation_sweep: Option<std::time::Instant> = None;
         loop {
             tick.tick().await;
 
-            // MonitorRuntime reconcile pass.
+            // #1977 — MonitorRuntime reconcile pass. This is BOTH the boot
+            // re-arm (the first tick after a serve restart spawns a fresh
+            // watcher for every persisted `active` monitor — the loop
+            // boot-re-arm precedent, #1879) AND the self-heal (a watcher
+            // whose task died is respawned; a paused/expired/deleted
+            // monitor's watcher is torn down). It also expires overdue
+            // non-persistent monitors with a durable note. Pure convergence,
+            // so running it every tick is idempotent. The child PROCESS never
+            // survives a restart — only the spec does — so a fresh watcher +
+            // fresh child is spawned here; a stale child from the prior
+            // lifetime was reaped on shutdown (`kill_on_drop`) or orphaned to
+            // init with its pipe reader gone (it can no longer wake anything).
             {
                 let desired = default_agent_orchestrator().monitor_reconcile_pass();
                 let sink: std::sync::Arc<dyn crate::autonomy::monitor_runtime::MonitorSink> =
@@ -27551,8 +28407,24 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
                     .reconcile(desired, sink);
             }
 
-            // Sweep the instance inbox for unconsumed `.reviewer-notes` sidecars and enqueue a
-            // steer continuation per addressed session — the `octos steer` CLI only writes FILES.
+            // OLP-CTRL 首航第二/四回合 整改 (cross-process steer wake):
+            // sweep the instance inbox for unconsumed `.reviewer-notes`
+            // sidecars and enqueue a steer continuation per addressed
+            // session — the `octos steer` CLI only writes FILES. 回合 4:
+            // the inbox root MUST be the SAME resolution the steer CLI
+            // uses — the profile runtime's data_dir (what
+            // ProfileStore::resolve_data_dir yields), NOT the sessions
+            // manager's data_dir (which pointed at a different tree and
+            // made read_dir fail silently for 5 minutes). The sweep logs
+            // a throttled trace every pass (even 0 sidecars) and WARNs on
+            // a read_dir failure — silence here was the blind spot.
+            // 回合 5 (收官): sweep EVERY profile's data_dir — a steer may
+            // target any profile's session, and gating on
+            // `profiles.get(MAIN_PROFILE_ID)` was a dead door
+            // (MAIN_PROFILE_ID is "_main" while the runtime profile is
+            // "octos", so the sweep was never invoked). An EMPTY profiles
+            // table is itself a trace-worthy condition (throttled WARN) —
+            // the r4 no-silence rule applies to the call gate too.
             if state.profiles.is_empty() {
                 use std::sync::atomic::{AtomicI64, Ordering};
                 static LAST_EMPTY_WARN_MS: AtomicI64 = AtomicI64::new(0);
@@ -27574,14 +28446,21 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
                 default_agent_orchestrator().steer_inbox_sweep(&sweep_data_dir, profile_id);
             }
 
-            // Resolve expired open escalations across every profile's goal ledgers. Ledger-truth +
-            // master-visibility only: a live parked peer is NOT un-parked (see
-            // `sweep_escalation_timeouts` for why a hard cancel would be wrong).
+            // #1967 — resolve expired open escalations across every profile's
+            // goal ledgers. Ledger-truth + master-visibility only: a live
+            // parked peer is NOT un-parked (see `sweep_escalation_timeouts`
+            // for why a hard cancel would be wrong). Dormant until producers
+            // set `default_after_secs`.
             if last_escalation_sweep.is_none_or(|at| at.elapsed() >= ESCALATION_SWEEP_MIN_INTERVAL)
             {
                 last_escalation_sweep = Some(std::time::Instant::now());
-                // Codex round — the sweep is synchronous rusqlite I/O (opens every goal-ledger db),
-                // so run it on the blocking pool: it must never stall this drain tick.
+                // #1967 codex round — the sweep is synchronous rusqlite I/O
+                // (opens every goal-ledger db), so run it on the blocking
+                // pool: it must never stall this drain tick. Detached on
+                // purpose (handle dropped): the 60s throttle above bounds
+                // re-entry, and a pathological >60s sweep overlapping the
+                // next is harmless — `resolve_escalation_by_id` only ever
+                // flips rows still `open`.
                 let profile_dirs: Vec<(String, PathBuf)> = state
                     .profiles
                     .iter()
@@ -27602,8 +28481,11 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
                 });
             }
 
-            // Codex P2 (reap): this loop never closes, so the per-connection cleanup path
-            // (`abort_connection_turns` on socket close) never runs for the turns we spawn.
+            // codex P2 (reap): this loop never closes, so the per-connection
+            // cleanup path (`abort_connection_turns` on socket close) never runs
+            // for the turns we spawn. Without this, every disconnected session
+            // we drain would leave a Terminal active-turn entry behind forever.
+            // Drop our own entries once their turn has reached Terminal.
             {
                 let mut conns = connection_turns.lock().await;
                 if !conns.is_empty() {
@@ -27635,13 +28517,55 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
                 }
             }
 
-            // Drive the drain ourselves (rather than `drain_appui_due_master_continuations`) so we
-            // can gate each target on a known workspace.
+            // Drive the drain ourselves (rather than
+            // `drain_appui_due_master_continuations`) so we can gate each
+            // target on a known workspace.
+            //
+            // codex P1 + P2 (rounds 2-4): only run a headless turn for a session
+            // whose workspace is already established in-memory (opened this
+            // process run). A continuation rehydrated across a serve restart has
+            // no `session_workspaces()` entry yet; running it blind would
+            // bootstrap the profile-default workspace and could run tools in the
+            // wrong repo for a custom-cwd session — so such targets must be
+            // deferred to reconnect (session/open repopulates the workspace).
+            //
+            // The gate is pushed INTO `due_loop_targets_with_filter` so it is
+            // applied BEFORE the `max_items` limit: a bounded `DRAIN_SPAWN_CAP`
+            // window returns up to N *runnable* targets (bounded result +
+            // allocation), and deferred (workspace-unknown) sessions at the head
+            // of the queue can neither fill the window (starving runnable ones)
+            // nor force an unbounded per-tick scan/allocation under the
+            // orchestrator mutex.
+            // Request more RUNNABLE candidates than we will spawn so a
+            // candidate that can't advance this tick (already-active/occupied
+            // turn, or nothing drainable → `maybe_spawn` returns false) does not
+            // consume the per-tick spawn budget and skip runnable sessions
+            // behind it (codex round-5). Only SUCCESSFUL spawns count toward the
+            // cap. The window stays bounded (<= DRAIN_CANDIDATE_WINDOW); a
+            // session is "occupied" only while it holds an in-flight turn, so
+            // more than DRAIN_CANDIDATE_WINDOW simultaneously-occupied runnable
+            // sessions is not operationally reachable on a single serve.
             const DRAIN_SPAWN_CAP: usize = 8;
             const DRAIN_CANDIDATE_WINDOW: usize = 64;
-            // PR 4b — rehydration pre-pass: BEFORE the two workspace/scope gates, re-seed the
-            // in-memory maps a HEADLESS keeper (fleet outbox → keeper continuation, no live client)
-            // never got from a `session/open` after a serve restart.
+            // PR 4b — rehydration pre-pass: BEFORE the two workspace/scope gates,
+            // re-seed the in-memory maps a HEADLESS keeper (fleet outbox → keeper
+            // continuation, no live client) never got from a `session/open` after
+            // a serve restart. Each candidate PAIRS the workspace root and the cwd
+            // scope from the SAME pending continuation (codex round 2) so a wire's
+            // Gate A workspace and Gate D scope can never come from two different
+            // continuations (which would admit one folder's continuation and run
+            // it in another's). Both seeds key under the `wire_key_from_goal_key`
+            // form the gates probe and never overwrite an established entry.
+            //   (1) `session_workspaces()` clears the workspace-known gate below;
+            //       `run_standalone_turn` later reads the same entry as its
+            //       `workspace_hint`.
+            //   (2) `goal_scopes` (scoped keepers only) clears the SECOND gate
+            //       (`goal_target_is_dispatchable`, Gate D), which would otherwise
+            //       surface a scoped keeper yet `continue` it SILENTLY.
+            // Rolling-downgrade note: an old v2 binary that REWRITES the fleet
+            // record erases the unknown `controller_workspace_root` (the keeper
+            // then loses headless rehydration) — acceptable for v1's
+            // single-active-serve model; not a concern within one binary version.
             reseed_fleet_keeper_candidates(
                 &session_workspaces(),
                 default_agent_orchestrator(),
@@ -27673,9 +28597,11 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
                     continue;
                 }
                 let wire_key = wire_key_from_goal_key(&storage_key);
-                // FIX 5 — a peer retired via peer_close has its pending injections RETIRED
-                // (cancelled + tombstoned) here rather than skipped: a bare skip never pops them,
-                // so they would strand in the durable queue.
+                // #436 FIX 5 — a peer retired via peer_close has its pending
+                // injections RETIRED (cancelled + tombstoned) here rather than
+                // skipped: a bare skip never pops them, so they would strand in
+                // the durable queue. Pop + tombstone the whole set for the
+                // closed peer, then move on.
                 if peer_target_is_closed(&state, &wire_key) {
                     if let Some((closed_profile, closed_slug)) = peer_slug_and_profile(&wire_key) {
                         orchestrator.cancel_peer_send_input_continuations_for_peer(
@@ -27685,8 +28611,9 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
                     }
                     continue;
                 }
-                // Never run a peer injection under an obsolete wire (superseded by a reopen); it is
-                // delivered when the peer reopens (which re-homes it to the current wire).
+                // #436 P1 #3 — never run a peer injection under an obsolete
+                // wire (superseded by a reopen); it is delivered when the peer
+                // reopens (which re-homes it to the current wire).
                 if !peer_target_is_current_wire(&wire_key) {
                     continue;
                 }
@@ -28316,7 +29243,8 @@ async fn handle_user_question_respond(
         send_scope_error(ws, id, error);
         return;
     }
-    // Same rule as `handle_approval_respond` for a host-owned peer's questions (UPCR-2026-036).
+    // Same rule as `handle_approval_respond` for a host-owned peer's
+    // questions (UPCR-2026-036).
     if let Some(owner) = external_owner {
         if super::host_managed::is_peer_session(&params.session_id) {
             let _ = send_rpc_error(
@@ -28339,7 +29267,8 @@ async fn handle_user_question_respond(
             return;
         }
     }
-    // An external client's question is answered by that client only, never by the host or any other
+    // UPCR-2026-036 (OctoSense ADR 0004 G1): an external client's question
+    // is answered by that client only, never by the host or any other
     // connection.
     if !super::host_managed::external_prompt_visible(
         &params.question_id.0.to_string(),
@@ -28356,8 +29285,9 @@ async fn handle_user_question_respond(
         );
         return;
     }
-    // On a registered host peer's session a question is answered by its owning connection or the
-    // peer's host connection (the system agent answers through `peer_respond`, not here).
+    // UPCR-2026-035: on a registered host peer's session a question is
+    // answered by its owning connection or the peer's host connection (the
+    // system agent answers through `peer_respond`, not here).
     if !host_session_answer_allowed(
         state,
         &params.session_id,
@@ -28642,7 +29572,11 @@ async fn handle_task_list(
         return;
     }
 
-    // Octos#1380: gateway-mode mirrors task/cancel and task/restart_from_node.
+    // octos#1380: gateway-mode mirrors task/cancel and
+    // task/restart_from_node. In `octos serve`, the AppUI server has no local
+    // task_query_store because supervisors live in per-profile gateway API
+    // channels; proxy task/list to the owning gateway instead of advertising a
+    // method that can only return runtime_unavailable.
     if state.task_query_store.is_none() {
         if let Some(port) = gateway_task_api_port(state, connection_profile_id).await {
             match gateway_task_list_snapshot(
@@ -28715,8 +29649,10 @@ async fn handle_task_cancel(
 
     let task_id = params.task_id.clone();
 
-    // Octos#1380: gateway-mode — the `octos serve` API server owns no task supervisor
-    // (`task_query_store == None`); the supervisor lives in the gateway process.
+    // octos#1380: gateway-mode — the `octos serve` API server owns no task
+    // supervisor (`task_query_store == None`); the supervisor lives in the
+    // gateway process. Proxy the cancel to that process (mirroring the REST
+    // `/api/tasks/{id}/cancel` handler) instead of failing `runtime_unavailable`.
     if state.task_query_store.is_none() {
         if let Some(port) = gateway_task_api_port(state, connection_profile_id).await {
             if let Err(error) =
@@ -29497,8 +30433,9 @@ async fn handle_session_rollback(
                 tool_call_id: msg.tool_call_id.clone(),
                 tool_name: tool_name.map(str::to_owned),
                 tool_calls: hydrated_tool_calls(msg),
-                // Rollback's thread rows share the hydrate shape; the rollback path scans no
-                // retained references, so the outcome stays unknown rather than guessed.
+                // UPCR-2026-086: rollback's thread rows share the hydrate
+                // shape; the rollback path scans no retained references, so
+                // the outcome stays unknown rather than guessed.
                 is_error: None,
             })
             .collect::<Vec<_>>();
@@ -29507,9 +30444,14 @@ async fn handle_session_rollback(
     };
     let _ = orphans;
 
-    // Turn projection reuses the exact hydrate helper over the trimmed threads. The `replayed`
-    // snapshot was taken PRE-trim, so it still carries lifecycle + canonical projection events for
-    // the just-rolled-back turns.
+    // Turn projection reuses the exact hydrate helper over the trimmed threads.
+    // The `replayed` snapshot was taken PRE-trim, so it still carries lifecycle
+    // + canonical projection events for the just-rolled-back turns. Scope the
+    // projected turns to the SURVIVING threads (codex P2): a turn belongs to the
+    // trimmed thread iff its `thread_id` — surfaced from the ledger's
+    // projection envelope rows — is still present among the trimmed threads.
+    // Without this, `thread.turns` would leak lifecycle state for dropped turns
+    // even though `messages`/`threads` are trimmed.
     let surviving_thread_ids: std::collections::HashSet<&str> = threads
         .iter()
         .map(|entry| entry.thread_id.as_str())
@@ -29573,9 +30515,11 @@ impl ForkReservation {
     /// `None` when another fork to the same child key in the same
     /// sessions dir is in flight.
     fn try_acquire(sessions_dir: &Path, child_key: &SessionKey) -> Option<Self> {
-        // Canonicalized: two managers can reach one on-disk dir through different spellings (`..`
-        // segments, symlinked data_dir overrides) — distinct PathBufs would defeat the reservation
-        // (codex #1613 r3).
+        // Canonicalized: two managers can reach one on-disk dir through
+        // different spellings (`..` segments, symlinked data_dir
+        // overrides) — distinct PathBufs would defeat the reservation
+        // (codex #1613 r3). The dir exists (the manager created it), so
+        // canonicalize only fails on races — fall back to the raw path.
         let dir =
             std::fs::canonicalize(sessions_dir).unwrap_or_else(|_| sessions_dir.to_path_buf());
         let key = (dir, child_key.0.clone());
@@ -29639,8 +30583,9 @@ async fn handle_session_fork(
         send_scope_error(ws, id, error);
         return;
     }
-    // A fork drops the topic, so a forked app-peer session would lose its binding (workspace,
-    // memory namespace, tool set) while keeping a copy of the app's history.
+    // UPCR-2026-035: a fork drops the topic, so a forked app-peer session
+    // would lose its binding (workspace, memory namespace, tool set) while
+    // keeping a copy of the app's history. Refused for every caller.
     if session_is_app_peer_bound(state, &params.session_id, connection_profile_id) {
         let _ = send_rpc_error(
             ws,
@@ -29745,9 +30690,16 @@ async fn handle_session_fork(
             .copy_messages
             .map(|n| n as usize)
             .unwrap_or(usize::MAX);
-        // The child inherits the parent's EXPLICIT permission selection — without a record the
-        // fresh key falls through to the Code defaults (workspace_write/allow), silently widening a
-        // read_only/deny parent.
+        // T-0751 (P1, N13/T-0746): the child inherits the parent's EXPLICIT
+        // permission selection — without a record the fresh key falls
+        // through to the Code defaults (workspace_write/allow), silently
+        // widening a read_only/deny parent. The child's record is persisted
+        // BEFORE fork publishes the transcript (a process interruption can
+        // never leave a durable child without its record), and the data dir
+        // comes from the held guard or the resolved runtime — never a
+        // contended fallback to the process cwd. A poisoned parent record
+        // refuses the fork; an orphan record after a failed fork is inert
+        // (it keys a session that does not exist).
         let expected_child = params.session_id.fork_child(&params.new_chat_id);
         let fork_profile = expected_child
             .profile_id()
@@ -29819,10 +30771,11 @@ async fn handle_session_fork(
             }
             None => None,
         };
-        // Alan0x r5 (P1): with no parent selection to inherit, clear any ORPHAN record a crashed
-        // earlier fork left for this child key BEFORE the transcript is published — a crash between
-        // publish and a post-hoc clear would leave a live child stuck on a stale profile, and a
-        // clear failure is refused rather than logged.
+        // alan0x r5 (P1): with no parent selection to inherit, clear any
+        // ORPHAN record a crashed earlier fork left for this child key
+        // BEFORE the transcript is published — a crash between publish and
+        // a post-hoc clear would leave a live child stuck on a stale
+        // profile, and a clear failure is refused rather than logged.
         if inherit.is_none() {
             let orphan_key = candidate_key.clone();
             let orphan_profile = fork_profile.clone();
@@ -29869,8 +30822,12 @@ async fn handle_session_fork(
         }
     };
 
-    // `fork_child` of a raw parent id yields a raw child id, which — like a raw open — no later
-    // lookup can route on its own.
+    // #2162: `fork_child` of a raw parent id yields a raw child id, which
+    // — like a raw open — no later lookup can route on its own. Bind the
+    // child to the profile the parent resolved under, with the same guard
+    // as `session/open`'s record (a canonical child carries its own
+    // profile; an unmaterialized runtime leaves parent and lookups on the
+    // shared process-wide manager).
     if new_key.profile_id().is_none() {
         if let Some(profile_id) = resolved_profile_id.as_deref() {
             if resolve_session_profile_runtime(state, Some(profile_id)).is_some() {
@@ -30019,8 +30976,9 @@ async fn handle_session_append_message(
         return;
     }
 
-    // The label is shown verbatim inside memory-extraction input, so refuse anything that could
-    // break that line's framing rather than silently rewriting it.
+    // UPCR-2026-053: the label is shown verbatim inside memory-extraction
+    // input, so refuse anything that could break that line's framing rather
+    // than silently rewriting it.
     let participant = match params.participant.as_deref().map(str::trim) {
         None => None,
         Some(label)
@@ -30279,7 +31237,13 @@ async fn handle_thread_graph_get(
         build_thread_graph_entries(session)
     };
 
-    // When the caller pinned `at`, echo that cursor; otherwise return the current head.
+    // When the caller pinned `at`, echo that cursor; otherwise return the
+    // current head. Note: `at` as a true point-in-time projection of the
+    // grouping is bounded by what `Session::messages` exposes today;
+    // honouring `at` rigorously requires per-seq message snapshots in the
+    // session store, which is out of scope for PR G. The wire shape
+    // unconditionally reflects the current grouping; future UPCR can add
+    // strict point-in-time snapshots if pinning becomes a hard requirement.
     let cursor = params.at.unwrap_or(head_cursor);
 
     let result = ThreadGraphGetResult {
@@ -30322,8 +31286,14 @@ async fn handle_turn_state_get(
         return;
     }
 
-    // Reject `unknown_session` so the client distinguishes "wrong session id" from "session id
-    // known but turn missing" (which returns `state: unknown`).
+    // UPCR-2026-011: reject `unknown_session` so the client distinguishes
+    // "wrong session id" from "session id known but turn missing"
+    // (which returns `state: unknown`). When the sessions manager is
+    // unavailable we fall through to the default "unknown" path so the
+    // RPC remains callable in headless tests.
+    //
+    // #919.1: route to the profile's session manager when under profile
+    // auth so reads see the same store the turn writes used.
     let sessions = resolve_sessions_for_lookup(
         state,
         connection_profile_id,
@@ -30343,7 +31313,11 @@ async fn handle_turn_state_get(
         }
     }
 
-    // Look up in the active-turn registry first.
+    // Look up in the active-turn registry first. UPCR-2026-031: whether a
+    // start for this turn is mid-admission is read under the SAME registry
+    // lock — an admission inserts under this lock before dropping its marker,
+    // so a start that finishes on another connection is seen either as
+    // admitting or as registered, never as neither.
     let (registry_state, admitting) = {
         let registry = active_turns.lock().await;
         let admitting = TurnAdmission::in_progress(&params.session_id, &params.turn_id);
@@ -30360,8 +31334,11 @@ async fn handle_turn_state_get(
         (registry_state, admitting)
     };
 
-    // Pull the ledger projection so we can backfill thread_id / started_at / completed_at /
-    // committed_seqs even when the registry entry is absent or carries less metadata.
+    // Pull the ledger projection so we can backfill thread_id /
+    // started_at / completed_at / committed_seqs even when the registry
+    // entry is absent or carries less metadata. Turn-scoped read: the
+    // projection only consumes this turn's events, so a poll on a session
+    // with a long ledger must not deep-clone the whole ring (#2445).
     let projection = match ledger.snapshot_events_for_turn(&params.session_id, &params.turn_id) {
         Ok(events) => Some(project_turn_from_ledger(&params.turn_id, &events)),
         Err(_) => None,
@@ -30403,8 +31380,9 @@ async fn handle_turn_state_get(
     };
     let (context, context_state) = context_snapshot_for_features(context, context_state, features);
 
-    // Combine: registry beats projection for `state` (live truth) but projection backfills
-    // metadata.
+    // Combine: registry beats projection for `state` (live truth) but
+    // projection backfills metadata. When neither knows the turn, return
+    // `unknown` per UPCR-2026-011 (NOT an error).
     let (state_value, started_at, completed_at, completed_at_durable, thread_id) =
         match (registry_state, projection.as_ref()) {
             (Some(state), Some(proj)) => {
@@ -30432,8 +31410,12 @@ async fn handle_turn_state_get(
             (None, None) => (TurnLifecycleState::Unknown, None, None, None, None),
         };
 
-    // A turn this process neither holds, nor recorded, nor is admitting right now is certainly not
-    // running here.
+    // UPCR-2026-031: a turn this process neither holds, nor recorded, nor is
+    // admitting right now is certainly not running here. Only claimed when
+    // the session manager could vouch for the session (headless callers keep
+    // the plain UPCR-2026-011 `unknown`).
+    // A failed ledger read leaves `projection` as `None`: that is not proof of
+    // "no record", so the certainty is withheld.
     let running = (sessions.is_some()
         && registry_state.is_none()
         && projection.as_ref().is_some_and(|p| p.state.is_none())
@@ -30515,7 +31497,11 @@ fn btw_live_draft_append(session_id: &SessionKey, turn_id: &TurnId, text: &str) 
     };
     let key = (session_id.clone(), turn_id.clone());
     if !drafts.contains_key(&key) && drafts.len() >= BTW_LIVE_DRAFT_STORE_MAX_TURNS {
-        // A running turn's draft is part of the other lane's LIVE protocol projection.
+        // A running turn's draft is part of the other lane's LIVE protocol
+        // projection. Evicting it while approvals/questions remain visible in
+        // their own stores drops the in-progress row (T-0482). Only terminal
+        // drafts are reclaimable; when every entry is live, temporarily exceed
+        // the soft cap (bounded by shared_history's RUNNING_TURNS_MAX).
         let evict = drafts
             .keys()
             .find(|(session, turn_id)| {
@@ -30566,8 +31552,9 @@ fn btw_chat_config() -> octos_llm::ChatConfig {
         max_tokens: Some(BTW_ANSWER_MAX_TOKENS),
         temperature: Some(0.2),
         tool_choice: octos_llm::ToolChoice::None,
-        // ONE restricted LLM call per aside — the prompt (transcript tail + activity tail +
-        // question) is never replayed, so a cache write is pure premium.
+        // #2194 review: ONE restricted LLM call per aside — the prompt
+        // (transcript tail + activity tail + question) is never replayed, so
+        // a cache write is pure premium.
         cache_retention: octos_llm::CacheRetention::None,
         ..Default::default()
     }
@@ -30702,9 +31689,10 @@ async fn handle_session_btw(
     id: String,
     params: SessionBtwParams,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    // Fold the topic into the canonical session key FIRST (codex round-1 P1): the ingress gate
-    // scopes `session#topic`, so every lookup/guard below must use the same folded key or a
-    // topic-scoped credential could read a differently-scoped session's transcript.
+    // Fold the topic into the canonical session key FIRST (codex round-1 P1):
+    // the ingress gate scopes `session#topic`, so every lookup/guard below
+    // must use the same folded key or a topic-scoped credential could read a
+    // differently-scoped session's transcript.
     let session_id = session_key_with_optional_topic(&params.session_id, params.topic.as_deref());
     if let Err(error) = validate_session_scope(&session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -30721,9 +31709,10 @@ async fn handle_session_btw(
     }
 
     // ONE profile resolution shared by transcript AND provider, with
-    // `resolve_sessions_for_lookup`'s exact precedence (session key → connection → routed → the
-    // #2162 open binding) — a divergent pair would read one profile's transcript and bill another
-    // profile's provider.
+    // `resolve_sessions_for_lookup`'s exact precedence (session key →
+    // connection → routed → the #2162 open binding) — a divergent pair
+    // would read one profile's transcript and bill another profile's
+    // provider.
     let open_binding_profile = session_open_profiles().lookup(&session_id);
     let active_profile_id = session_id
         .profile_id()
@@ -31106,12 +32095,15 @@ fn build_thread_graph_entries(session: &octos_bus::Session) -> (Vec<ThreadGraphE
             thread_id: tid,
             root_seq,
             root_client_message_id: root_msg.client_message_id.clone(),
-            // The `Message` struct does not carry a typed `turn_id` today (PR-F in the structural
-            // plan adds it).
+            // The `Message` struct does not carry a typed `turn_id` today
+            // (PR-F in the structural plan adds it). Until then, leave the
+            // wire field absent for legacy rows.
             turn_id: None,
             message_seqs,
-            // Status is populated from the active-turn registry by the turn projection; without a
-            // typed `turn_id` link we surface `unknown` here.
+            // Status is populated from the active-turn registry by the
+            // turn projection; without a typed `turn_id` link we surface
+            // `unknown` here. Sibling UPCR-2026-011 fills in the per-turn
+            // detail via `turn/state/get`.
             status: thread_status::UNKNOWN.to_owned(),
         });
     }
@@ -31158,8 +32150,17 @@ fn send_serialized_rpc_result<T: Serialize>(
     }
 }
 
-// ===================== M12 Phase D-1 dispatchers ===================== Each handler below mirrors
-// a REST endpoint listed in `docs/adr/m12-phase-d-auxiliary-rest-to-ws.md`.
+// ===================== M12 Phase D-1 dispatchers =====================
+//
+// Each handler below mirrors a REST endpoint listed in
+// `docs/adr/m12-phase-d-auxiliary-rest-to-ws.md`. The strategy is to
+// invoke the existing REST handler function directly with the
+// connection's snapshotted `HeaderMap` and `AuthIdentity`, then forward
+// the resulting JSON body as the WS RPC result. This keeps the
+// auxiliary surface fed by exactly one code path (the REST handler in
+// `crates/octos-cli/src/api/handlers.rs` /
+// `crates/octos-cli/src/api/auth_handlers.rs`), so Phase D-5 retirement
+// later does not have to re-validate logic.
 
 /// Per-handler limit for extracting JSON bodies from a REST `Response`.
 /// Mirrors `MAX_TEXT_FRAME_BYTES` (1 MiB) so the WS write side cannot
@@ -31434,8 +32435,9 @@ async fn handle_session_files_list(
     let context = RestResourceContext::session(session_id_str);
     match result {
         Ok(files) => {
-            // The service returns the full body ({files, next_cursor?}); forward both, keeping the
-            // legacy {files} shape when no tree pagination is in play.
+            // UPCR-2026-RDA916EB5: the service returns the full body
+            // ({files, next_cursor?}); forward both, keeping the legacy
+            // {files} shape when no tree pagination is in play.
             if files.get("files").is_some() {
                 send_aux_rpc_result(ws, id, method, files);
             } else {
@@ -31534,8 +32536,9 @@ async fn handle_session_snapshot(
     id: String,
     params: SessionSnapshotParams,
 ) {
-    // Snapshot is a single round trip that collapses the three REST bootstrap calls (status, files,
-    // tasks). Run them concurrently and surface the first error.
+    // Snapshot is a single round trip that collapses the three REST
+    // bootstrap calls (status, files, tasks). Run them concurrently
+    // and surface the first error.
     let method = octos_core::ui_protocol::methods::SESSION_SNAPSHOT;
     let session_id_str = params.session_id.clone();
     let service = super::handlers::SessionQueryService::new(state.clone());
@@ -31696,8 +32699,11 @@ async fn handle_content_list(
 ) {
     let method = octos_core::ui_protocol::methods::CONTENT_LIST;
     let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: SPA bridge listens for close-code 1008 to trigger
-        // `crew:auth_expired` (clears token, routes to /login).
+        // Web PR #114 contract: SPA bridge listens for close-code 1008 to
+        // trigger `crew:auth_expired` (clears token, routes to /login). The
+        // RPC envelope alone leaves a stale-token client retrying forever.
+        // Codex BLOCK (2026-05-13): close must precede the error envelope so
+        // it survives backpressure when only one writer slot is free.
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
         }
@@ -31813,8 +32819,10 @@ async fn handle_content_delete(
             );
         }
         Err((status, message)) => {
-            // Content row miss → `RESOURCE_NOT_FOUND` with the content id echoed in
-            // `data.identifier`.
+            // Content row miss → `RESOURCE_NOT_FOUND` with the content
+            // id echoed in `data.identifier`. Previously this funnelled
+            // through `UNKNOWN_SESSION` and stuffed the method name in
+            // the `session_id` slot (codex review 2026-05-12).
             let context = RestResourceContext::resource("content", content_id);
             let _ = send_rpc_error(
                 ws,
@@ -32030,10 +33038,12 @@ async fn handle_memory_overview(
         .await;
     match result {
         Ok(overview) => match serde_json::to_value(&overview) {
-            // The REST body is forwarded whole under `overview` (the `system/status.get` wrap
-            // pattern) so the WS shape cannot drift from `MemoryOverviewResponse` field by field —
-            // then capped per document field so the result fits one WS frame with EXPLICIT flags
-            // instead of the framing guard's silent head+tail preview (codex #1621 r1 P1).
+            // The REST body is forwarded whole under `overview` (the
+            // `system/status.get` wrap pattern) so the WS shape cannot
+            // drift from `MemoryOverviewResponse` field by field — then
+            // capped per document field so the result fits one WS frame
+            // with EXPLICIT flags instead of the framing guard's silent
+            // head+tail preview (codex #1621 r1 P1).
             Ok(mut value) => {
                 apply_memory_overview_budgets(&mut value);
                 send_aux_rpc_result(ws, id, method, json!({ "overview": value }))
@@ -32101,6 +33111,9 @@ async fn handle_memory_entity(
     match result {
         Ok(entity) => {
             // `ok` is dropped — RPC success is carried by the envelope.
+            // Content is capped with an EXPLICIT flag so an over-frame
+            // page degrades to a declared prefix, never the framing
+            // guard's silent in-band preview (codex #1621 r1 P1).
             let mut content = entity.content;
             let content_total_bytes = content.len();
             let cut = cap_index_by_escaped_len(&content, MEMORY_RPC_ENTITY_CONTENT_BUDGET);
@@ -33403,7 +34416,8 @@ struct TaskListProjection {
     lifecycle_state: String,
     #[serde(default)]
     runtime_state: String,
-    // Extended projection fields.
+    // #966 / M13-B — extended projection fields. Optional so legacy
+    // snapshots from older TaskSupervisor query JSON deserialize cleanly.
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
@@ -33456,7 +34470,10 @@ fn task_list_entry_from_value(value: Value) -> Result<TaskListEntry, RpcError> {
         status: projected.status,
         lifecycle_state: projected.lifecycle_state,
         runtime_state: projected.runtime_state,
-        // Extended projection fields.
+        // #966 / M13-B — extended projection fields. Backed by
+        // additional optional fields in the TaskSupervisor query
+        // JSON; when absent (legacy snapshots), these stay None and
+        // are omitted from the wire.
         source: projected.source,
         role: projected.role,
         summary: projected.summary,
@@ -33528,9 +34545,12 @@ fn resolve_router_for_session(
     connection_profile_id: Option<&str>,
     routed_profile_id: Option<&str>,
 ) -> Result<Option<Arc<octos_llm::AdaptiveRouter>>, RpcError> {
-    // Tenant-scope gate (P1). Without it the `session_id.profile_id()`-first precedence below lets
-    // a tenant-B connection pass a `session_id` that embeds tenant-A's profile and resolve — then
-    // `set_mode` mutate / `get_metrics` read — tenant-A's `AdaptiveRouter`.
+    // Tenant-scope gate (P1). Without it the `session_id.profile_id()`-first
+    // precedence below lets a tenant-B connection pass a `session_id` that
+    // embeds tenant-A's profile and resolve — then `set_mode` mutate /
+    // `get_metrics` read — tenant-A's `AdaptiveRouter`. Placing the check
+    // inside the shared resolver protects BOTH router handlers by
+    // construction.
     authorize_router_session_scope(session_id, connection_profile_id, routed_profile_id)?;
     let active_profile_id = session_id
         .profile_id()
@@ -33921,9 +34941,15 @@ struct WsSupervisorEventSink {
 
 impl AppUiSupervisorEventSink for WsSupervisorEventSink {
     fn emit_supervisor_event(&self, method: &'static str, params: Value) {
-        // Stuck-chip fix (specialist lane): a TERMINAL `agent/updated` must survive the emitting
-        // connection — ephemeral delivery is dropped if the client blips or the frame races a
-        // reconnect, leaving the chip on the last non-terminal status forever.
+        // Stuck-chip fix (specialist lane): a TERMINAL `agent/updated` must
+        // survive the emitting connection — ephemeral delivery is dropped if
+        // the client blips or the frame races a reconnect, leaving the chip
+        // on the last non-terminal status forever. Mirror the background-task
+        // lane (`forward_terminal_agent_update_durable`): append terminal
+        // flips to the durable per-session ledger so cursor replay and the
+        // live broadcast forwarder both observe them. Non-terminal updates
+        // (spawned/running/heartbeats) stay ephemeral — appending each would
+        // bloat replay history with redundant in-flight states.
         if method == octos_core::ui_protocol::methods::AGENT_UPDATED {
             if let Some(event) = terminal_agent_updated_event(&params) {
                 let _ = send_notification_durable(
@@ -34325,9 +35351,10 @@ async fn run_native_code_review_turn(
             return;
         }
     };
-    // Per-project ledger isolation (#1666): the review turn appends durable task/turn events for
-    // this session — same idempotent registration as `run_standalone_turn`, covering runtimes that
-    // re-materialized without a fresh `session/open`.
+    // Per-project ledger isolation (#1666): the review turn appends durable
+    // task/turn events for this session — same idempotent registration as
+    // `run_standalone_turn`, covering runtimes that re-materialized without
+    // a fresh `session/open`.
     register_session_ledger_scope(&state, &ledger, &session_runtime);
 
     let profile_id = session_id
@@ -34344,9 +35371,11 @@ async fn run_native_code_review_turn(
     let workspace_root = session_runtime.workspace_root.clone();
     let llm_provider = session_runtime.profile.llm.clone();
     let memory_store = session_runtime.memory.episodes.clone();
-    // Review round 2 (hole c) — the review specialists run on a FRESH snapshot registry whose
-    // supervisor used to carry no observers, so their `native_agent` registrations were invisible
-    // to the goal ledger.
+    // #2055 review round 2 (hole c) — the review specialists run on a FRESH
+    // snapshot registry whose supervisor used to carry no observers, so
+    // their `native_agent` registrations were invisible to the goal ledger.
+    // Wire the cached supervisor first; the snapshot below inherits the
+    // observer pair (`snapshot_excluding` → `inherit_registration_observers`).
     wire_goal_task_row_observers_for_cached_supervisor(
         &session_runtime.tools.supervisor(),
         &session_id,
@@ -34355,9 +35384,10 @@ async fn run_native_code_review_turn(
     );
     let (tools, external_permissions) = native_review_tools(&session_runtime);
     let agent_config = session_runtime.agent.agent_config();
-    // UPCR follow-up to #1561: refresh named prompt segments (memory) on the cached session agent
-    // BEFORE snapshotting — WS turns build a fresh request agent from this snapshot and never run
-    // the cached agent's own turn-start refresh.
+    // UPCR follow-up to #1561: refresh named prompt segments (memory) on
+    // the cached session agent BEFORE snapshotting — WS turns build a
+    // fresh request agent from this snapshot and never run the cached
+    // agent's own turn-start refresh.
     session_runtime.agent.refresh_prompt_segments().await;
     let system_prompt_base = session_runtime.agent.system_prompt_snapshot();
     let review_dispatch_policy = Arc::new(octos_agent::DispatchPolicy::from_agent_gates(
@@ -35074,8 +36104,9 @@ fn review_join_chat_config() -> octos_llm::ChatConfig {
         max_tokens: Some(1800),
         temperature: Some(0.0),
         tool_choice: octos_llm::ToolChoice::None,
-        // The join runs once per review with a prompt unique to that join (objective + target +
-        // specialist outputs) — never replayed, so a cache write is pure premium.
+        // #2194 review: the join runs once per review with a prompt unique
+        // to that join (objective + target + specialist outputs) — never
+        // replayed, so a cache write is pure premium.
         cache_retention: octos_llm::CacheRetention::None,
         ..Default::default()
     }
@@ -35537,8 +36568,10 @@ async fn run_interactive_sentinel_completion(
             failure: None,
         };
     }
-    // The sentinel verifier runs AFTER the turn's routing scopes ended; restore originating-session
-    // attribution around it.
+    // #1958 (codex #3) — the sentinel verifier runs AFTER the turn's routing
+    // scopes ended; restore originating-session attribution around it. The
+    // event carries the WIRE id, so strip the cwd scope off the pinned key.
+    // evo-goal-verifier: the wrapper owns gate/charge/retry/ledger.
     let outcome = octos_llm::with_router_context(
         octos_llm::RouterContext {
             session_id: Some(wire_key_from_goal_key(pinned_goal_key).to_string()),
@@ -35748,48 +36781,74 @@ async fn run_standalone_turn(
     routed_profile_id: Option<String>,
     turn_state: Arc<TokioMutex<TurnState>>,
     mut interrupt_rx: mpsc::Receiver<()>,
-    // `turn/steer` pending-input buffer for THIS turn (codex `TurnState.pending_input`). The RPC
-    // pushes into it under the active-turns registry lock; here it is threaded onto the per-turn
-    // agent, whose loop drains it at each iteration boundary.
+    // `turn/steer` pending-input buffer for THIS turn (codex
+    // `TurnState.pending_input`). The RPC pushes into it under the
+    // active-turns registry lock; here it is threaded onto the per-turn
+    // agent, whose loop drains it at each iteration boundary. The drained
+    // callback registered below persists each steer row through the
+    // canonical session path (same commit-observer emit the `turn/start`
+    // prompt row gets) the moment it is folded into the conversation.
+    // `None` for non-steerable turns.
     steer_buffer: Option<octos_agent::SharedSteerBuffer>,
     internal_master_continuation: bool,
-    // Codex P1 re-review #2 — when this turn is draining a self-paced or maintenance LoopFire
-    // continuation, pass the loop id here so `run_standalone_turn` can re-schedule it from the
-    // model's `<<loop-next-in: ...>>` reply hint AFTER the assistant message has been persisted
-    // into the per-session `SessionRuntime.sessions` manager (which is the source of truth for the
-    // persisted turn).
+    // #1128 codex P1 re-review #2 — when this turn is draining a
+    // self-paced or maintenance LoopFire continuation, pass the loop
+    // id here so `run_standalone_turn` can re-schedule it from the
+    // model's `<<loop-next-in: ...>>` reply hint AFTER the assistant
+    // message has been persisted into the per-session
+    // `SessionRuntime.sessions` manager (which is the source of truth
+    // for the persisted turn). Earlier shapes captured `pre_assistant_count`
+    // off `state.sessions` (AppState's legacy manager) and never saw
+    // the just-written reply.
     loop_id_for_self_paced: Option<String>,
-    // When this turn is draining a `GoalContinue` master continuation, pass the goal context here
-    // so the post-turn accountant (`record_goal_turn` + `maybe_complete_goal_from_model`) can fold
-    // real `tokens_consumed` + elapsed seconds into the goal record AND detect the
-    // `<goal:complete>` sentinel — parity with the
+    // #1133 — when this turn is draining a `GoalContinue` master
+    // continuation, pass the goal context here so the post-turn
+    // accountant (`record_goal_turn` + `maybe_complete_goal_from_model`)
+    // can fold real `tokens_consumed` + elapsed seconds into the goal
+    // record AND detect the `<goal:complete>` sentinel — parity with the
     // `SessionActor::maybe_advance_goal_runtime_after_turn` chat path.
     goal_context: Option<GoalContinuationContext>,
-    // For an INTERACTIVE turn, the goal binding `(charge_profile, goal_id)` snapshotted by the
-    // turn-start handler at DISPATCH time — before this task is woken via `start_rx` — so a
-    // `session/goal/set` racing in after `turn/start` can't bind this already-submitted turn to a
-    // goal created after the fact (codex P2).
+    // #1650 — for an INTERACTIVE turn, the goal binding
+    // `(charge_profile, goal_id)` snapshotted by the turn-start handler
+    // at DISPATCH time — before this task is woken via `start_rx` — so a
+    // `session/goal/set` racing in after `turn/start` can't bind this
+    // already-submitted turn to a goal created after the fact (codex
+    // P2). `None` for a turn with no active goal at dispatch, and always
+    // `None` for master continuations (`goal_context` carries their
+    // accounting instead).
     interactive_goal_binding: Option<(String, String)>,
-    // When a master continuation's prompt IS a user turn that must land in the transcript + durable
-    // history (a `peer_send_input` injection), persist the internal user message instead of
-    // skipping it.
+    // #436 — when a master continuation's prompt IS a user turn that must land
+    // in the transcript + durable history (a `peer_send_input` injection),
+    // persist the internal user message instead of skipping it. `false` for
+    // system-internal continuations (goal/loop/child/recovery), whose
+    // `[system-internal]` prompt is intentionally not shown as a user row.
     persist_continuation_prompt_as_user: bool,
-    // Set to `true` right before the agent is dispatched, so the caller can tell whether the turn
-    // ACTUALLY processed the prompt.
+    // #436 P1 #2 — set to `true` right before the agent is dispatched, so the
+    // caller can tell whether the turn ACTUALLY processed the prompt. A turn
+    // that aborts before dispatch (e.g. a failed `TurnStarted` delivery) leaves
+    // it `false`, and the continuation runner then keeps a peer_send_input
+    // injection durable for retry/replay instead of marking it completed.
+    // `None` for the regular `turn/start` path, which doesn't need the signal.
     turn_dispatched: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    // `true` ONLY when this turn drains a STEER continuation — the sole turn allowed to
-    // read-and-clear the reviewer-notes sidecar and emit the steer_consumed receipt.
+    // OLP-CTRL 回合 4 (消费权归一): `true` ONLY when this turn drains a
+    // STEER continuation — the sole turn allowed to read-and-clear the
+    // reviewer-notes sidecar and emit the steer_consumed receipt. Every
+    // other turn (interactive, loop, goal) must NOT swallow a steer
+    // (round-2's coincidental consume was exactly that leak).
     is_steer_continuation_turn: bool,
-    // ② — when this is a steer continuation turn, the exact steer LINE it must consume (enqueue_ts,
-    // text) from the sidecar, so consumption is per-line (exactly-once), never a whole-file clear
+    // OLP-CTRL #8c ② — when this is a steer continuation turn, the exact
+    // steer LINE it must consume (enqueue_ts, text) from the sidecar, so
+    // consumption is per-line (exactly-once), never a whole-file clear
     // that would drop sibling steers enqueued but not yet run.
     steer_line_to_consume: Option<(String, String)>,
-    // The turn's cancellation token, created by the caller and ALSO stored on the ActiveTurn entry
-    // so every abort path (interrupt capture, connection close, revocation) fires the same signal
-    // the tool workers watch.
+    // UPCR-2026-R4946304A (T-0241): the turn's cancellation token, created
+    // by the caller and ALSO stored on the ActiveTurn entry so every abort
+    // path (interrupt capture, connection close, revocation) fires the same
+    // signal the tool workers watch.
     turn_cancel: tokio_util::sync::CancellationToken,
-    // The declaration queued with the `peer_send_input` message this turn delivers
-    // (`peers::first_inputs::check_for_message`).
+    // UPCR-2026-RBC0874AA — the declaration queued with the `peer_send_input`
+    // message this turn delivers (`peers::first_inputs::check_for_message`).
+    // `None` for every other turn.
     message_inputs: Option<String>,
 ) {
     let session_id = params.session_id.clone();
@@ -35822,21 +36881,47 @@ async fn run_standalone_turn(
         return;
     }
 
-    // Resolve the per-session view through the `ProfileRuntime` + `SessionRuntimeCache` path only.
+    // M11-F: resolve the per-session view through the
+    // `ProfileRuntime` + `SessionRuntimeCache` path only. The legacy
+    // single-agent fallback (`state.agent` / `validate_runtime`) was
+    // deleted — `octos serve` bootstraps every profile in
+    // `ProfileStore::list()` at startup, so an unregistered profile
+    // here is a configuration bug, not a runtime fallback. Fail closed
+    // with a typed `runtime_unavailable` terminal so the client sees
+    // the same error shape it would for a SessionRuntime::bootstrap
+    // failure.
     let active_profile_id = session_id
         .profile_id()
         .map(ToOwned::to_owned)
         .or(routed_profile_id.clone());
-    // The interactive goal binding `(charge_profile, goal_id)` was snapshotted by the turn-start
-    // handler at DISPATCH time (before this task was woken), so a `session/goal/set` racing in
-    // after `turn/start` can't retroactively bind this already-submitted turn to a goal created
-    // after the fact (codex P2).
+    // #1650 — the interactive goal binding `(charge_profile, goal_id)`
+    // was snapshotted by the turn-start handler at DISPATCH time (before
+    // this task was woken), so a `session/goal/set` racing in after
+    // `turn/start` can't retroactively bind this already-submitted turn
+    // to a goal created after the fact (codex P2). Split it into the
+    // pieces the post-loop accountant reads. Binding to the captured
+    // goal_id also means a mid-turn clear+recreate can't mischarge the
+    // replacement — the charge re-checks the id inside the helper. No
+    // in-flight marker is claimed: the charge runs right after the turn
+    // loop, BEFORE the voice-TTS / spawn_only tail, closing the
+    // scheduler/cancel window without a guard whose non-refcounted
+    // marker could collide with a concurrent SessionActor continuation.
     let (goal_charge_profile, interactive_goal_id) = match interactive_goal_binding {
         Some((profile, goal_id)) => (profile, Some(goal_id)),
         None => (MAIN_PROFILE_ID.to_owned(), None),
     };
-    // When this interactive turn will charge an active goal, keep that goal NON-RUNNABLE from now
-    // until the post-loop charge commits by claiming its in-flight marker.
+    // #1650 (codex P1) — when this interactive turn will charge an active
+    // goal, keep that goal NON-RUNNABLE from now until the post-loop
+    // charge commits by claiming its in-flight marker. `drain_and_claim`
+    // then defers any queued `GoalContinue` for the whole turn, so on the
+    // multi-threaded serve runtime a scheduler tick on another thread
+    // can't drain one in the gap between `try_emit_terminal` and the
+    // charge and run it past a just-crossed budget. The claim is
+    // owner-aware (returns `None` if a concurrent `SessionActor`
+    // continuation already holds the marker), so it never wipes another
+    // dispatcher's marker. The guard is dropped right after the charge
+    // block (before the voice-TTS tail) so a rapid follow-up turn can
+    // re-claim; it also drops via RAII on any early return / cancellation.
     let interactive_goal_guard = interactive_goal_id
         .is_some()
         .then(|| default_agent_orchestrator().try_claim_goal_in_flight(&session_id))
@@ -35876,8 +36961,10 @@ async fn run_standalone_turn(
     let hint = workspace_binding
         .as_ref()
         .and_then(|binding| binding.runtime_hint.clone());
-    // The optional OUP launch budget belongs to the peer slug, so reconnects cannot reset it by
-    // opening a different session id.
+    // The optional OUP launch budget belongs to the peer slug, so reconnects
+    // cannot reset it by opening a different session id. A turn may overshoot
+    // the limit; its spend is charged at the terminal boundary below.
+    // UPCR-2026-035: a request context's turns spend the OWNING peer's budget.
     if let Some(slug) = crate::peers::budget_peer_slug(&session_id) {
         let peer_budget_root = profile_runtime.data_dir.join("peers");
         match peer_token_budget_status(&peer_budget_root, slug) {
@@ -35924,8 +37011,15 @@ async fn run_standalone_turn(
             Ok(_) => {}
         }
     }
-    // On a goal turn, stash the resolved controller workspace root on the goal record (keyed by the
-    // SCOPED `goal_session_key`) BEFORE the keeper's `goal_plan` can run mid-turn.
+    // #1857 PR 5a — THE LOAD-BEARING SEAM: on a goal turn, stash the resolved
+    // controller workspace root on the goal record (keyed by the SCOPED
+    // `goal_session_key`) BEFORE the keeper's `goal_plan` can run mid-turn. It
+    // MUST equal the effective tool workspace (including the derived Tier-3
+    // root), so `Fleet::create` stamps the EXACT root a later `ChildDone` wake
+    // rehydrates a headless keeper with (PR 4b) — a fabricated root would
+    // silently execute against the wrong repo after a restart. A headless
+    // pre-fleet `GoalContinue` with no established binding still passes `None`,
+    // which leaves any previously captured root intact.
     if let Some(goal_ctx) = goal_context.as_ref() {
         default_agent_orchestrator().set_goal_workspace_binding(
             &goal_ctx.goal_session_key,
@@ -36028,7 +37122,17 @@ async fn run_standalone_turn(
     } else {
         None
     };
-    // `on_turn_end` fires at this turn's terminal below (completed, errored, or interrupted).
+    // #2244 — `on_turn_end` fires at this turn's terminal below (completed,
+    // errored, or interrupted). On the done/error arms it fires BEFORE the
+    // terminal frame is emitted, so a client that observes the turn's end —
+    // including a one-shot `octos chat -m` whose process exits right after —
+    // can rely on the hook having run; the interrupt arm fires right after
+    // its frame instead, to stay inside the 5s interrupt-ack deadline.
+    // Resolved once here from the same profile the turn's agent hooks come
+    // from; `None` (no hooks configured) makes each fire a no-op.
+    // UPCR-2026-034 — a cached runtime outlives its binding: re-check it at
+    // every turn start so a closed app peer or request context never runs
+    // again, even when its runtime is still cached.
     if let crate::peers::app_binding::SessionAppBinding::Refused(reason) =
         crate::peers::app_binding::resolve_session_app_binding(
             &session_runtime.profile.data_dir.join("peers"),
@@ -36085,11 +37189,21 @@ async fn run_standalone_turn(
     // registry entirely.
     let peers_root: Option<std::path::PathBuf> =
         peer_slug_and_profile(&session_id).map(|_| session_runtime.profile.data_dir.join("peers"));
-    // Per-project ledger isolation (#1666): every event this turn appends must land under the
-    // session's per-cwd storage identity.
+    // Per-project ledger isolation (#1666): every event this turn appends
+    // must land under the session's per-cwd storage identity. `session/open`
+    // registered it already for the normal flow; re-registering here is an
+    // idempotent no-op that also covers turns whose runtime re-materialized
+    // (e.g. after cache eviction) without a fresh open.
     register_session_ledger_scope(&state, &ledger, &session_runtime);
-    // Peer-goal soak fix (codex High #3): PIN this turn's cwd-scoped goal store key now, right
-    // after the scope was (re-)registered above, instead of re-resolving it at turn completion.
+    // Peer-goal soak fix (codex High #3): PIN this turn's cwd-scoped goal store
+    // key now, right after the scope was (re-)registered above, instead of
+    // re-resolving it at turn completion. `goal_scopes` is a process-global
+    // last-writer-wins map keyed by the plain wire id (`set_goal_scope`), so a
+    // second folder sharing this wire id that opens/activates mid-turn would
+    // overwrite it — and a turn-end re-resolve would then read that OTHER
+    // folder's goal and repaint it onto THIS connection's chip. Capturing here
+    // mirrors how the autonomous path pins `goal_ctx.goal_session_key` at
+    // dispatch.
     let turn_pinned_goal_key = default_agent_orchestrator().scoped_goal_key(&session_id);
     let usage_profile_id = active_profile_id
         .clone()
@@ -36108,9 +37222,14 @@ async fn run_standalone_turn(
             None
         }
     };
-    // Session-cumulative usage base for cost emissions (codex #1632 P1): this path builds a FRESH
-    // agent per turn, so without a seeded base every `cost_update` reported turn-only "session"
-    // figures.
+    // Session-cumulative usage base for cost emissions (codex #1632 P1):
+    // this path builds a FRESH agent per turn, so without a seeded base
+    // every `cost_update` reported turn-only "session" figures. Hydrate
+    // from the ledger this same path writes each completed run to —
+    // making the emitted `session_*` figures cover the whole session
+    // across turns, reconnects, and the per-turn agent rebuild. The
+    // completed-run write below lands before the client can start the
+    // next turn on this session, so the next hydration includes it.
     let session_usage_base = octos_agent::SharedSessionUsage::default();
     if let Some(ledger) = usage_ledger.as_ref() {
         match ledger.session_totals(&session_id.to_string()).await {
@@ -36138,10 +37257,22 @@ async fn run_standalone_turn(
     }
 
     // Source the per-session primitives from the SessionRuntime.
+    //
+    // `tool_registry` is an OWNED `ToolRegistry` we mutate per-turn
+    // (`set_background_result_sender`, `register(send_file_tool)`,
+    // `supervisor().set_on_change`). We snapshot from the shared
+    // `Arc<ToolRegistry>` so per-turn mutation does not race with the
+    // cached SessionRuntime.
     let sessions = session_runtime.sessions.clone();
     let gathered_peer_results = GatheredPeerResults::default();
-    // Codex P1 re-review #2 — pre-turn assistant-message count snapshot off the SessionRuntime's
-    // session manager (the source of truth for persisted turns).
+    // #1128 codex P1 re-review #2 — pre-turn assistant-message count
+    // snapshot off the SessionRuntime's session manager (the source
+    // of truth for persisted turns). Used at end-of-turn to find the
+    // model's reply and re-schedule self-paced / maintenance loops.
+    //
+    // Goal completion uses only the committed final-answer event; it must
+    // not use this legacy history fallback, which may contain partial or
+    // background assistant rows.
     let needs_pre_assistant_count = loop_id_for_self_paced.is_some();
     let pre_assistant_count_for_post_turn: Option<usize> = if needs_pre_assistant_count {
         let mut guard = sessions.lock().await;
@@ -36156,10 +37287,15 @@ async fn run_standalone_turn(
     } else {
         None
     };
-    // Wall-clock start for the goal-turn elapsed accountant.
+    // #1133 — wall-clock start for the goal-turn elapsed accountant.
+    // Captured outside the agent_task spawn so we measure end-to-end
+    // turn wall-clock (LLM + tool roundtrips + persistence), matching
+    // the chat path's `maybe_advance_goal_runtime_after_turn(goal_turn_start)`
+    // pattern in `SessionActor`.
     let goal_turn_start = goal_context.as_ref().map(|_| std::time::Instant::now());
-    // Wall-clock for the *interactive* (non-goal_context) path. An interactive turn can still be
-    // charged against the session's active goal (the counter must climb while the user drives), so
+    // #1650 — wall-clock for the *interactive* (non-goal_context) path.
+    // An interactive turn can still be charged against the session's
+    // active goal (the counter must climb while the user drives), so
     // capture its start here symmetrically to `goal_turn_start`.
     let interactive_turn_start = goal_context.is_none().then(std::time::Instant::now);
     // Voice-turn lean-prompt signal. Derived cheaply from the turn's media
@@ -36175,11 +37311,38 @@ async fn run_standalone_turn(
         .any(|file_ref| octos_bus::media::is_audio(&file_ref.path));
     let mut tool_registry = session_runtime.tools.snapshot_excluding(&[]);
     tool_registry.set_active_context(normalize_tool_context(params.tool_context.as_deref()));
-    // Stamp the per-turn snapshot with this session's key so `spawn::register_with_lineage` writes
-    // `session_key: Some(<session_id.0>)` onto every `BackgroundTask` it tracks (`spawn.rs:2672`).
+    // Stamp the per-turn snapshot with this session's key so
+    // `spawn::register_with_lineage` writes `session_key:
+    // Some(<session_id.0>)` onto every `BackgroundTask` it tracks
+    // (`spawn.rs:2672`). Without this, `snapshot_excluding` clears
+    // `session_key` to `None` and the
+    // `TaskSupervisor::get_tasks_for_session` filter
+    // (`task_supervisor.rs:2237`) drops every task — `session/tasks.list`
+    // returns `[]` even after the live supervisor is registered with
+    // `SessionTaskQueryStore` below. Mirrors `session_actor.rs:2671`
+    // for the WS path.
     tool_registry.set_session_key(session_id.to_string());
     // RFC-0 (#1289): the `activate_tools` meta-tool was removed — no per-turn
     // re-registration/rewiring needed.
+    // RFC-1 fixup (codex P2): apply the SAME freshness pattern to the
+    // `mofa_make` / `mofa_describe_content_type` dispatcher pair.
+    // `snapshot_excluding` clones `Arc<dyn Tool>` instances, so the
+    // dispatcher in the per-turn registry is the SAME object as the
+    // SessionRuntime's cached dispatcher. Calling
+    // `wire_mofa_make_registry_back_ref` further down (via
+    // `Agent::new_shared`'s central wire, see Fix #1) would mutate
+    // that shared dispatcher's `Mutex<Weak<ToolRegistry>>` to point
+    // at THIS turn's registry — and overlapping turns/background
+    // `mofa_make` runs on the cached session registry would then
+    // resolve through the WRONG registry (or, once the per-turn
+    // registry drops, an empty Weak → DISPATCHER_ERROR).
+    //
+    // Mint fresh `MofaMakeTool` + `MofaDescribeContentTypeTool`
+    // instances seeded from the existing dispatcher's catalog so the
+    // per-turn registry has its own dispatcher object whose Weak is
+    // safe to rewire. The SessionRuntime's cached dispatcher keeps
+    // its original Weak (set at SessionRuntime bootstrap), so other
+    // turns are unaffected.
     if let Some(existing) = tool_registry.get("mofa_make").cloned() {
         if let Some(dispatcher) = existing
             .as_any()
@@ -36202,9 +37365,20 @@ async fn run_standalone_turn(
         }
     }
 
-    // Slides session structural guardrail — PR #1265 follow-up. The gateway path applies the same
-    // activate-media + mofa_* retain in `session_actor.rs` (search for
-    // `keep_tool_in_slides_session`).
+    // Slides session structural guardrail — PR #1265 follow-up.
+    //
+    // The gateway path applies the same activate-media + mofa_* retain in
+    // `session_actor.rs` (search for `keep_tool_in_slides_session`). The
+    // WS turn handler was missing the equivalent, so slides topics opened
+    // through the web dashboard kept the full `mofa_*` plugin surface —
+    // weaker fallback models could and did misroute the workflow to
+    // `mofa_list_styles`, `mofa_site`, `mofa_youtube`, etc. instead of
+    // following the prompt's `glob("styles/*.toml")` + `mofa_slides`
+    // discipline (see `prompts/slides_default.txt`). Mirror the gateway
+    // pattern: retain only `mofa_slides` among the `mofa_*` skills.
+    // Non-`mofa_*` tools (file ops, web, shell, send_file, contract
+    // checks) are untouched. RFC-0 (#1289): no `activate("group:media")`
+    // step — deferral was removed, so all enabled tools are already visible.
     let is_slides_session = session_id
         .topic()
         .is_some_and(|topic| topic.starts_with("slides"));
@@ -36261,7 +37435,30 @@ async fn run_standalone_turn(
     if let Some(level) = resolved_effort {
         agent_config.reasoning_effort = Some(reasoning_effort_from_wire(level));
     }
-    // Per-session system prompt override.
+    // Per-session system prompt override. Gateway path reads
+    // `data_dir/session_prompts/<topic>.md` for structured-template
+    // sessions (`/new slides X`, `/new site X`) and CONCATENATES the
+    // session prompt onto its base prompt (see
+    // `gateway_runtime.rs:1864-1878` — `format!("{base}\n\n{session_prompt}")`).
+    // The AppUI/WS turn path never had any wiring for the session
+    // prompt, so slides/site sessions on the web UI fell back to the
+    // generic agent prompt and lost their workflow guidance.
+    //
+    // Mirror the gateway pattern: append the session prompt onto the
+    // profile snapshot rather than replacing it. The snapshot carries
+    // the profile's memory bank, skills index, persona, and other
+    // dynamic context — none of which the session prompt should
+    // supplant. The session prompt is workflow-specific guidance that
+    // augments rather than replaces.
+    // Same refresh-before-snapshot rule as the review path: the cached
+    // agent's memory segment must be current before the per-turn agent
+    // clones its prompt.
+    // The turn's prompt lets the memory segment rank bank pages for it.
+    // UPCR-2026-035: the app's private context (its memory namespace, its
+    // workspace, instructions and session prompt) reaches the model only on
+    // turns driven by the peer's host connection. A foreign connection's
+    // turn, and any kernel-internal continuation, on an app peer's session
+    // gets neither the app's context nor the profile's.
     let app_context_allowed = crate::peers::host_tools::app_context_allowed(
         &session_runtime.profile.data_dir.join("peers"),
         &session_id,
@@ -36302,13 +37499,18 @@ async fn run_standalone_turn(
         }
     };
 
-    // Emit an initial `router/status` snapshot adjacent to `turn/started` so clients can render the
-    // routing pill before the first token.
+    // Wave4-A: emit an initial `router/status` snapshot adjacent to
+    // `turn/started` so clients can render the routing pill before the
+    // first token. No-op when this profile has no `AdaptiveRouter`
+    // attached (single-provider or `enabled = false`).
     let adaptive_router_ref = session_runtime.profile.adaptive_router.clone();
     emit_router_status_durable(&ws, &ledger, &session_id, adaptive_router_ref.as_ref()).await;
 
-    // Subscribe to the AdaptiveRouter's broadcast channel and forward `FailoverEvent`s as
-    // `router/failover` notifications for the duration of this turn.
+    // Wave4-A: subscribe to the AdaptiveRouter's broadcast channel and
+    // forward `FailoverEvent`s as `router/failover` notifications for
+    // the duration of this turn. The abort handle ends the forwarder
+    // when the turn ends — see the `.abort()` call near
+    // `try_emit_terminal(, steer_buffer.as_ref())` below.
     let failover_forwarder = spawn_router_failover_forwarder(
         ws.clone(),
         ledger.clone(),
@@ -36330,8 +37532,11 @@ async fn run_standalone_turn(
         workspace_root: Some(session_runtime.workspace_root.clone()),
     };
     if let Some(reply) = ws_slash::try_dispatch_slash_command(&prompt, &slash_ctx).await {
-        // A `/`-prefixed injected message is CONSUMED here (the command runs + is persisted) and
-        // returns before the agent-dispatch flag point below.
+        // #436 P1 #3 — a `/`-prefixed injected message is CONSUMED here (the
+        // command runs + is persisted) and returns before the agent-dispatch
+        // flag point below. Mark it dispatched so the continuation runner
+        // COMPLETES it rather than keeping it durable — otherwise a slash-shaped
+        // peer_send_input injection would be re-delivered after a restart.
         if let Some(flag) = turn_dispatched.as_ref() {
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -36395,11 +37600,14 @@ async fn run_standalone_turn(
         context_lifecycle_notifications,
         _appui_context_registration,
     ) = appui_context_history_for_agent(
-        // Root the context ledger at the session's TRANSCRIPT root, not the profile-global data
-        // dir: with `appui.sessions_in_cwd` the transcript relocates to `<cwd>/.octos/<profile>`
-        // and a profile-rooted context ledger is SHARED across projects that reuse the same session
-        // key — project B's snapshot would beat project A's raw history on rebuild and leak B's
-        // conversation into A's LLM context (#1666).
+        // Root the context ledger at the session's TRANSCRIPT root, not the
+        // profile-global data dir: with `appui.sessions_in_cwd` the
+        // transcript relocates to `<cwd>/.octos/<profile>` and a
+        // profile-rooted context ledger is SHARED across projects that
+        // reuse the same session key — project B's snapshot would beat
+        // project A's raw history on rebuild and leak B's conversation
+        // into A's LLM context (#1666). Flag-OFF: `sessions_root ==
+        // profile.data_dir`, byte-identical.
         &session_runtime.sessions_root,
         &session_id,
         &raw_history,
@@ -36451,9 +37659,26 @@ async fn run_standalone_turn(
         tokio::sync::mpsc::channel::<String>(PROGRESS_CHANNEL_CAPACITY);
     let progress_dropped = Arc::new(AtomicU64::new(0));
 
-    // Wire `BackgroundResultSender` + `SendFileTool` so spawn_only tool completions and explicit
-    // `send_file` calls persist as assistant messages on the session and reach connected clients
-    // through the post-commit canonical v2 envelope path.
+    // Wire `BackgroundResultSender` + `SendFileTool` so spawn_only tool
+    // completions and explicit `send_file` calls persist as assistant
+    // messages on the session and reach connected clients through the
+    // post-commit canonical v2 envelope path. Without this, the api/serve
+    // path drops spawn_only file deliveries on the floor — gateway wires the
+    // equivalent in `session_actor.rs::deliver_background_notification`.
+    //
+    // The canonical persist
+    // (`octos_bus::session::persist_message_through_canonical_path`)
+    // serialises with other writers via a per-key Tokio mutex, so this is
+    // safe to invoke from a `tokio::spawn`-driven background task that may
+    // complete after the originating turn has ended. After each persist we
+    // invalidate the cached `SessionManager` so `session/hydrate` and
+    // `/api/sessions/:id/messages` reads pick up the new row instead of
+    // the pre-persist snapshot (matches `ApiChannel::persist_to_session`'s
+    // post-write invalidate at `api_channel.rs:1503`).
+    //
+    // A background commit carries task context through the task-local observer
+    // override, which emits exactly one `background_child_completed` payload
+    // after the canonical session write succeeds.
     {
         let bg_data_dir = sessions.lock().await.data_dir().to_path_buf();
         let bg_sessions = sessions.clone();
@@ -36463,9 +37688,30 @@ async fn run_standalone_turn(
         let task_state_path = ui_protocol_task_output::task_state_path(&bg_data_dir, &session_id);
         let task_supervisor = tool_registry.supervisor();
         background_work.attach(&task_supervisor);
-        // Wire the spawn_only post-spawn failure signal BEFORE `enable_persistence` so the
-        // orphan-task sweep at `task_supervisor.rs:1164-1166` — which can `mark_failed` resurrected
-        // tasks — does NOT silently drop the recovery turn.
+        // PR #1324 follow-up (L3 WS coverage gap): wire the spawn_only
+        // post-spawn failure signal BEFORE `enable_persistence` so the
+        // orphan-task sweep at `task_supervisor.rs:1164-1166` —
+        // which can `mark_failed` resurrected tasks — does NOT
+        // silently drop the recovery turn. We re-inject the failure
+        // into the global master continuation queue (drained on every
+        // `appui_continuation_tick`). `default_agent_orchestrator()`
+        // is a process-wide singleton, so the callback survives both
+        // the per-turn `tool_registry` drop AND a closed WS
+        // connection — on next subscribe, the queued
+        // `External("spawn_only_failure")` continuation fires and
+        // `master_continuation_prompt` renders the recovery body.
+        //
+        // #2020: the gateway now enqueues onto this same queue from its own
+        // `set_on_failure_signal` (it used to own a separate
+        // `ActorMessage::RecoveryHint` inbox), so both runtime modes
+        // re-enter through one transport.
+        //
+        // The per-connection drain filter
+        // (`maybe_spawn_appui_master_continuation_runner`) takes
+        // exactly one continuation per session per tick, so the
+        // dedupe key on the request collapses repeated `mark_failed`
+        // calls onto one recovery turn even if `notify_failure`
+        // re-fires through a sibling path.
         let failure_session_id = session_id.clone();
         let failure_profile_id = active_profile_id
             .clone()
@@ -36496,8 +37742,18 @@ async fn run_standalone_turn(
                 }
             });
         });
-        // C1 fix: wire the supervisor `on_change` callback BEFORE `enable_persistence` — same
-        // ordering rule as `set_on_failure_signal` above.
+        // C1 fix: wire the supervisor `on_change` callback BEFORE
+        // `enable_persistence` — same ordering rule as `set_on_failure_signal`
+        // above. The orphan-task sweep that runs inside `enable_persistence`
+        // fires terminal `mark_failed("orphaned across restart")`
+        // transitions; if `on_change` is installed AFTER persistence (the
+        // pre-C1 ordering, where it lived next to the per-turn agent build)
+        // the sweep's `notify_change` hits `on_change == None` and the
+        // `task_updated` WS event is silently dropped, leaving the TUI task
+        // count stuck at "N running" / chip "Orchestrating".
+        // M9-06: terminal updates (completed/failed/cancelled) must not be
+        // dropped under WebSocket backpressure either — see
+        // `forward_task_progress_to_channel`.
         let progress_tx_for_tasks = progress_tx.clone();
         let task_progress_dropped = progress_dropped.clone();
         // mini5 soak fix: thread the turn's resolved runtime profile into the
@@ -36510,10 +37766,16 @@ async fn run_standalone_turn(
             .clone()
             .or_else(|| routed_profile_id.clone())
             .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
-        // Stuck-chip fix: a spawn_only background task that goes TERMINAL after its spawning turn
-        // ended has no live `progress_tx_for_tasks` receiver (it was torn down at end-of-turn), so
-        // the terminal `task_progress` + `agent_updated` frames are silently dropped and the chip
-        // stays on "Orchestrating…".
+        // Stuck-chip fix: a spawn_only background task that goes TERMINAL after
+        // its spawning turn ended has no live `progress_tx_for_tasks` receiver
+        // (it was torn down at end-of-turn), so the terminal `task_progress` +
+        // `agent_updated` frames are silently dropped and the chip stays on
+        // "Orchestrating…". In addition to the best-effort per-turn channel
+        // forward below, mirror the TERMINAL agent record onto the DURABLE,
+        // connection-independent ledger (`send_notification_durable` →
+        // `ledger.append`) so a reconnecting / sibling client still observes the
+        // terminal flip via cursor replay + the live broadcast forwarder. See
+        // `forward_terminal_agent_update_durable` for the durability contract.
         let change_ws = ws.clone();
         let change_ledger = ledger.clone();
         let progress_work = background_work.clone();
@@ -36533,8 +37795,21 @@ async fn run_standalone_turn(
                 );
             });
         });
-        // Create the goal-ledger task row at registration time, wired next to the unified terminal
-        // sink below (whose settle half, #2054, flips the row at terminal).
+        // #2055 — create the goal-ledger task row at registration time,
+        // wired next to the unified terminal sink below (whose settle half,
+        // #2054, flips the row at terminal). The turn's goal binding is
+        // snapshotted HERE at wiring time, mirroring the #1650
+        // dispatch-time `interactive_goal_binding` semantics: an autonomous
+        // continuation carries `goal_context` (its goal resolves under the
+        // already-scoped store key it was enqueued with, family-2 — never
+        // re-scoped), an interactive turn uses the #1935
+        // `interactive_goal_id` snapshot. This wiring is REPLACED every
+        // turn, so a goal-less turn overwrites a prior goal turn's closure
+        // with the no-op rather than leaking a stale binding. No binding ⇒
+        // no rows — correct behavior, not an error. The recorder swallows
+        // every ledger error (registration must never fail, block, or
+        // panic on ledger I/O). The ledger lives under the PROFILE data
+        // dir (#1957 rule — never the relocatable sessions root).
         let register_goal_binding: Option<(String, String)> = goal_context
             .as_ref()
             .and_then(|goal_ctx| {
@@ -36547,8 +37822,22 @@ async fn run_standalone_turn(
                     .clone()
                     .map(|goal_id| (goal_id, goal_charge_profile.clone()))
             });
-        // The per-turn WS supervisor's restore observer is now the COMPOSED variant (goal resolvers
-        // + parked-peer adoption), identical to the gateway actor's `session_actor.rs` wiring.
+        // #14 (codex round 2, item A) — the per-turn WS supervisor's restore
+        // observer is now the COMPOSED variant (goal resolvers + parked-peer
+        // adoption), identical to the gateway actor's
+        // `session_actor.rs` wiring. This is the supervisor `peer_handoff`
+        // ACTUALLY registers against: `emit_staged` below binds the peer task
+        // via `tool_registry.supervisor()` — i.e. THIS fresh per-turn
+        // supervisor from `snapshot_excluding` — so the goal-only install
+        // here previously left the WS restart-recovery path parking peer
+        // rows without ever adopting them. The extra restore consumer in
+        // `install_peer_restore_observers_composed` REPLACES the single
+        // `on_restore` slot, so the turn-scoped reconcile resolver below
+        // would be silently dropped if we installed it first — hence the
+        // hand-built restore callback that adopts first, then reconciles
+        // through this turn's resolver chain (goal-context key preferred,
+        // wire-key fallback — the #2056 round-2 H2b semantics preserved
+        // verbatim), both halves over the POST-adoption table.
         let restore_goal_key = goal_context.as_ref().map(|goal_ctx| {
             (
                 goal_ctx.goal_session_key.clone(),
@@ -36562,9 +37851,12 @@ async fn run_standalone_turn(
             .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
         let peer_adopt_profile = session_runtime.profile.profile_id.clone();
         let peer_adopt_data_dir = session_runtime.profile.data_dir.clone();
-        // The composed callback is stored back into THIS supervisor's own `on_restore` slot, so a
-        // strong `Arc` clone would cycle (slot → closure → clone → the same allocation) and pin the
-        // whole per-turn supervisor until process shutdown.
+        // #2353 — capture a `Weak`, not strong clones: the composed callback
+        // is stored back into THIS supervisor's own `on_restore` slot, so a
+        // strong `Arc` clone would cycle (slot → closure → clone → the same
+        // allocation) and pin the whole per-turn supervisor until process
+        // shutdown. The upgrade can only fail once the turn's registry is
+        // gone, when there is nothing left to adopt or reconcile for.
         let restore_supervisor = Arc::downgrade(&task_supervisor);
         let peer_adopt_master = session_id.to_string();
         crate::autonomy::agent_orchestrator::install_peer_restore_observers_composed(
@@ -36609,9 +37901,16 @@ async fn run_standalone_turn(
                 }
             },
         );
-        // Gap-1 unification: the single terminal sink. Routes BOTH success (ChildCompleted) AND
-        // failure (recovery) re-entry through ONE profile-resolving call into the master
-        // continuation queue.
+        // Gap-1 unification: the single terminal sink. Routes BOTH success
+        // (ChildCompleted) AND failure (recovery) re-entry through ONE
+        // profile-resolving call into the master continuation queue. Runs
+        // alongside the legacy `set_on_change` (success) and
+        // `set_on_failure_signal` (failure, which still owns the deferred
+        // fail-before-ack re-emit) wiring — shared dedupe keys collapse the
+        // double delivery to one continuation. The threaded
+        // `terminal_profile_id` (mirrors `change_profile_id` /
+        // `failure_profile_id`) kills the `_main` failure-stranding by
+        // construction.
         let terminal_profile_id = active_profile_id
             .clone()
             .or_else(|| routed_profile_id.clone())
@@ -36690,15 +37989,23 @@ async fn run_standalone_turn(
                     .clone()
                     .unwrap_or_else(|| payload_thread_id.clone());
                 let task_label = payload.task_label.clone();
-                // `effective_envelope_media` carries the artifact list on the background-child
-                // payload. The `NotConfigured` `send_file` fallback contributes its sent-file
-                // paths; contract-satisfied payloads use their direct media list.
+                // `effective_envelope_media` carries the artifact list on
+                // the background-child payload. The `NotConfigured`
+                // `send_file` fallback contributes its sent-file paths;
+                // contract-satisfied payloads use their direct media list.
+                // OUP persists the SAME media on its canonical completion:
+                // replay/hydration verifies the exact durable row against
+                // that envelope. Empty per-file companions remain durable
+                // but are not visible answer rows. Other channel consumers
+                // retain the producer's separate media fields unchanged.
                 let media = super::ui_protocol_alpha9_bridge::effective_envelope_media(&payload);
                 let kind = payload.kind;
                 let raw_content = payload.content.clone();
                 let task_id = payload.task_id.clone();
-                // Pull the originating user cmid out before the async block so
-                // `background_child_completed` can set `response_to_client_message_id`.
+                // Pull the originating user cmid out before the async block
+                // so `background_child_completed` can set
+                // `response_to_client_message_id`. Empty strings collapse
+                // to `None` so the reducer never sees an unusable id.
                 let originating_client_message_id = payload
                     .originating_client_message_id
                     .clone()
@@ -36734,11 +38041,13 @@ async fn run_standalone_turn(
                             if raw_content.trim().is_empty() && !media.is_empty() {
                                 format!("✅ {} completed.", task_label)
                             } else {
-                                // Mini4 re-review forensic: the old `take(300) + "…"` preview (no
-                                // pointer, no recovery path) starved the parent of a child's
-                                // multi-KB report — combined with the then-empty
-                                // `read_task_output`, models concluded the result "was lost" and
-                                // re-did or overwrote the child's work.
+                                // Mini4 re-review forensic: the old
+                                // `take(300) + "…"` preview (no pointer, no
+                                // recovery path) starved the parent of a
+                                // child's multi-KB report — combined with the
+                                // then-empty `read_task_output`, models
+                                // concluded the result "was lost" and re-did
+                                // or overwrote the child's work.
                                 format_spawn_report_announcement(
                                     &task_label,
                                     &raw_content,
@@ -36841,9 +38150,11 @@ async fn run_standalone_turn(
             session_id.to_string(),
         )
         .with_provider_policy(tool_registry.provider_policy().cloned())
-        // Inherit the session's effective sandbox (the same `SandboxConfig` the parent
-        // `tool_registry` was built from) so the spawn/agent_mcp child completion path confines
-        // workspace-declared `Command` validators rather than running them on the host.
+        // #1607 (codex-review follow-up): inherit the session's effective
+        // sandbox (the same `SandboxConfig` the parent `tool_registry` was
+        // built from) so the spawn/agent_mcp child completion path confines
+        // workspace-declared `Command` validators rather than running them on
+        // the host.
         .with_sandbox(session_runtime.sandbox.clone())
         .with_agent_config(agent_config.clone())
         .with_task_supervisor(
@@ -36876,9 +38187,47 @@ async fn run_standalone_turn(
         if let Some(generator) = session_runtime.agent.subagent_summary_generator().cloned() {
             spawn_tool = spawn_tool.with_parent_subagent_summary_generator(generator);
         }
-        // Wire the child stream-chunk callback so live `StreamChunk` deltas from a running spawn
-        // child are emitted as `agent/output/delta` directly — bypassing the per-token `on_change`
-        // persistence path (codex plan review: per-token persistence is too heavy).
+        // Wire the child stream-chunk callback so live `StreamChunk` deltas
+        // from a running spawn child are emitted as `agent/output/delta`
+        // directly — bypassing the per-token `on_change` persistence path
+        // (codex plan review: per-token persistence is too heavy). The
+        // callback receives `(agent_id, cursor_offset, text)` where
+        // `agent_id` is the spawn's `task_id` (the same id surfaced via
+        // `TurnSpawnCompleteEvent` and the agent dock) and `cursor_offset`
+        // (`u64`, matching `OutputCursor::offset` end to end) is the
+        // cumulative byte offset BEFORE this chunk — the START of the
+        // delta's window, the same convention as every other cursor
+        // producer (`TaskOutputDeltaTracker`, the read RPCs). Monotonic —
+        // lets clients detect gaps / reorder on reconnect. Ephemeral send:
+        // deltas are explicitly non-durable (mirrors `message/delta`).
+        //
+        // #1799 follow-up — coalescing debounce. The raw callback can fire
+        // 100+ times/sec per child; each fire used to clone one
+        // notification and try-enqueue it onto the bounded WS writer
+        // channel (lossy drop-on-full), so bursts bought
+        // `BackpressureDrop`s. The callback now only pushes the fragment
+        // onto an unbounded channel; the per-turn pump below merges
+        // CONSECUTIVE fragments of the same child and flushes a merged
+        // frame on a ~16ms deadline armed at the window's FIRST buffered
+        // fragment (throttle, not trailing-edge debounce: a steady trickle
+        // cannot postpone the flush past one window), or immediately when
+        // the merged buffer reaches `CHILD_STREAM_COALESCE_MAX_BYTES` or
+        // another child's fragment interleaves. Merged-frame cursor
+        // semantics are unchanged: `cursor.offset` = the FIRST fragment's
+        // start offset, and fragments are contiguous by construction
+        // (`SpawnChildTranscriptReporter.stream_offset` increments by
+        // exactly the text length), so a merged frame spans
+        // `offset..offset + text.len()` just like an unmerged one.
+        //
+        // Lifetime: the pump owns the receiver and exits when every sender
+        // is gone. The only senders live inside the callback `Arc`, held by
+        // this turn's registry (dropped at turn end) and by each spawned
+        // child's `SpawnChildTranscriptReporter` (dropped when that child
+        // finishes) — so post-turn background children keep streaming (the
+        // point of #1799) and the pump always terminates after the last
+        // child. The flush still goes through
+        // `send_notification_ephemeral`: the ephemeral/lossy contract
+        // (drop-on-full, never ledgered) is unchanged.
         {
             let ws_for_stream = ws.clone();
             let ledger_for_stream = ledger.clone();
@@ -36897,8 +38246,13 @@ async fn run_standalone_turn(
                         },
                         text: frame.text,
                     };
-                    // Ephemeral: deltas must NOT be appended to the ledger (per-token persistence
-                    // is the overhead codex flagged).
+                    // Ephemeral: deltas must NOT be appended to the ledger
+                    // (per-token persistence is the overhead codex flagged).
+                    // The durable transcript is the reporter's
+                    // Response-arm append to the SubAgentOutputRouter file
+                    // (the StreamChunk arm deliberately does NOT write the
+                    // router file — doing both doubled every child message
+                    // in `<task_id>.out`).
                     let _ = send_notification_ephemeral(
                         &ws_for_stream,
                         &ledger_for_stream,
@@ -36960,9 +38314,10 @@ async fn run_standalone_turn(
                 });
         }
         let child_context_parent = context_manager.clone();
-        // Child (forked sub-agent) context ledgers belong to the parent's project store: with
-        // `appui.sessions_in_cwd` on, `sessions_root` is the per-cwd root; profile-rooting them
-        // would leak child context across projects sharing a child key (#1666).
+        // Child (forked sub-agent) context ledgers belong to the parent's
+        // project store: with `appui.sessions_in_cwd` on, `sessions_root` is
+        // the per-cwd root; profile-rooting them would leak child context
+        // across projects sharing a child key (#1666). Flag-OFF: identical.
         let child_context_data_dir = session_runtime.sessions_root.clone();
         let child_context_parent_session = session_id.clone();
         spawn_tool = spawn_tool.with_child_prompt_context_manager_factory(Arc::new(
@@ -37052,20 +38407,35 @@ async fn run_standalone_turn(
                 )) as Arc<dyn octos_agent::tools::Tool>
             }));
         }
-        // NEW-07 fix: mirror the gateway path (`session_actor.rs:2744-2748`) and attach the
-        // profile-scope `PipelineToolFactory` to the SpawnTool child registry so a child agent
-        // declaring `allowed_tools=["run_pipeline"]` clears the spawn preflight
-        // (`spawn.rs::ensure_subagent_tools_available`).
+        // NEW-07 fix: mirror the gateway path (`session_actor.rs:2744-2748`)
+        // and attach the profile-scope `PipelineToolFactory` to the
+        // SpawnTool child registry so a child agent declaring
+        // `allowed_tools=["run_pipeline"]` clears the spawn preflight
+        // (`spawn.rs::ensure_subagent_tools_available`). Round-7 soak
+        // (binary `5cfd85f3`) caught mini1 `deep_research` stalling for
+        // 900s when the LLM emitted
+        // `spawn(allowed_tools=["run_pipeline"])` and preflight failed
+        // with `required tool(s) not available on this host: run_pipeline`.
+        // Phase 2-A (PR #1203) plumbed scope through `RunPipelineTool`
+        // but did not extend child-registry wiring on this path; the
+        // `pipeline_factory` field on `ProfileRuntime` is populated by
+        // `ProfileRuntime::bootstrap` (see `runtime/profile.rs`), and we
+        // clone the `Arc` here for every spawn-tool child closure
+        // invocation.
+        // UPCR-2026-034: pipelines capture into the PROFILE's memory, so a
+        // namespaced (app-bound) session's children do not get them.
         if let Some(pipeline_factory) = session_runtime
             .profile
             .pipeline_factory
             .clone()
             .filter(|_| session_runtime.memory.namespace.is_none())
         {
-            // Bind spawn-child `run_pipeline` instances to the SESSION-effective sandbox
-            // (`session_runtime.sandbox`, set by `bootstrap_with_permissions_and_sandbox`), NOT the
-            // profile-time default the factory was built with — otherwise a read-only session's
-            // spawned pipeline validators regain removed writes/network.
+            // #1607 (codex round 4): bind spawn-child `run_pipeline` instances to
+            // the SESSION-effective sandbox (`session_runtime.sandbox`, set by
+            // `bootstrap_with_permissions_and_sandbox`), NOT the profile-time
+            // default the factory was built with — otherwise a read-only
+            // session's spawned pipeline validators regain removed
+            // writes/network.
             let child_sandbox = session_runtime.sandbox.clone();
             spawn_tool = spawn_tool
                 .with_child_tool_factory(Arc::new(move || pipeline_factory.create(&child_sandbox)));
@@ -37073,22 +38443,54 @@ async fn run_standalone_turn(
         tool_registry.register(spawn_tool);
         // RFC-0 (#1289): LRU deferral removed — no base-tool pin needed.
 
-        // V3 — LLM-initiated peer staging (`peer_handoff`). Mirrors the per-turn spawn-tool wiring
-        // above: the tool is constructed fresh for THIS turn with turn-scoped state baked into its
-        // callback (profile peers root, session workspace root, originating session key).
+        // #1801 v3 — LLM-initiated peer staging (`peer_handoff`). Mirrors the
+        // per-turn spawn-tool wiring above: the tool is constructed fresh for
+        // THIS turn with turn-scoped state baked into its callback (profile
+        // peers root, session workspace root, originating session key). A
+        // turn's handoffs are not counted or capped. Registered ONLY on this
+        // serve/WS path — gateway/chat/ACP have no client that can open
+        // sessions, the same verdict as the child stream callback above.
+        // Depth-1: a peer session (topic `peer-<slug>`) is skipped entirely,
+        // so the tool is not even visible to the model there and peers can
+        // never hand off recursively. The staged event is sent DURABLE so a
+        // briefly-disconnected client still opens the peer on replay.
         if peer_handoff_allowed_for_session(&session_id) {
             let peer_ws = ws.clone();
             let peer_ledger = ledger.clone();
-            // Phase 1 — enroll the peer as SUPERVISED work.
+            // #1868 Phase 1 — enroll the peer as SUPERVISED work. Peers were
+            // never registered with the `TaskSupervisor` (`goal_tool.rs` had
+            // zero supervisor references), so the master's task count never
+            // showed a peer, peers had no cancel token, and the in-flight
+            // liveness rule (#2014) had to read `state.agents` directly rather
+            // than ask the supervisor.
+            //
+            // The task is registered against the MASTER's session, not the
+            // peer's: it represents "this master has a peer working for it",
+            // which is exactly the question liveness asks. Retired in the
+            // `emit_closed` hook below — NOT on turn terminal, because a peer
+            // runs many turns and would otherwise retire after its first.
             let peer_supervisor = tool_registry.supervisor();
             let peer_task_profile = session_runtime.profile.profile_id.clone();
-            // Round 5 codex round 2 (board item #13 round 2) — stamp the registered peer task with
-            // THIS turn's workspace root, from the SAME `SessionRuntime.workspace_root` instance
-            // the interrupt-time `/stop` purge reads (`purge_workspace` below).
+            // #1707 round 5 codex round 2 (board item #13 round 2) — stamp
+            // the registered peer task with THIS turn's workspace root, from
+            // the SAME `SessionRuntime.workspace_root` instance the
+            // interrupt-time `/stop` purge reads (`purge_workspace` below).
+            // Both sides then compare ONE value; the pre-#13r2 derivation
+            // from `output_files[0]` never matched it in production (close
+            // path: empty output files → `cwd=None`; orphan adoption:
+            // `cwd=<profile-data>/peers/<slug>`).
+            // #21 (round-4, codex #17 B3) — LOSSLESS scope encoding: hex of
+            // the path's raw OsStr bytes (never `to_str()`, which collapses
+            // every non-UTF-8 root to None and desynced the stamp from the
+            // purge argument). The decode side (`/stop` purge) encodes its
+            // own `workspace_root` with the SAME helper, so both endpoints
+            // compare one representation.
             let peer_task_scope =
                 crate::peers::workspace_scope_encode(&session_runtime.workspace_root);
-            // The peers root for the registration-time task-id binding the restore-time adoption
-            // sweep exact-matches against (see `peers::persist_peer_task_id_binding`).
+            // #14 (codex round 2, item C) — the peers root for the
+            // registration-time task-id binding the restore-time adoption
+            // sweep exact-matches against (see
+            // `peers::persist_peer_task_id_binding`).
             let peer_binding_peers_root = session_runtime.profile.data_dir.join("peers");
             let emit_staged: Arc<dyn Fn(PeerStagedEvent) + Send + Sync> = Arc::new(
                 move |event: PeerStagedEvent| {
@@ -37167,7 +38569,13 @@ async fn run_standalone_turn(
             tool_registry.register(octos_agent::PeerHandoffTool::new(stage));
         }
 
-        // The read half of the peer loop (`peer_handoff` fans out, this fans results back in).
+        // #1801 v3 fan-in — `peer_gather`: the read half of the peer loop
+        // (`peer_handoff` fans out, this fans results back in). Registered
+        // NEXT to `peer_handoff` above but WITHOUT its depth guard: ALL
+        // serve sessions get it, INCLUDING peer- topics — peers reading
+        // sibling results off the blackboard is collaboration, and the tool
+        // is read-only (files under the profile's peers/ root), so there is
+        // no recursion hazard for a depth guard to contain.
         if peer_gather_allowed_for_session(&session_id) {
             let gather = build_peer_gather_callback_for_turn(
                 session_runtime.profile.data_dir.join("peers"),
@@ -37322,8 +38730,9 @@ async fn run_standalone_turn(
         if peer_handoff_allowed_for_session(&session_id) {
             let send_profile_id = session_runtime.profile.profile_id.clone();
             let send_peers_root = session_runtime.profile.data_dir.join("peers");
-            // The ORIGINATOR identity of THIS calling session, captured at wire time. Only the
-            // session that staged the peer may inject into it.
+            // #436 P1 #6 — the ORIGINATOR identity of THIS calling session,
+            // captured at wire time. Only the session that staged the peer may
+            // inject into it.
             let send_origin_session = session_id.to_string();
             let send_turn_id = turn_id.clone();
             let team_state = state.clone();
@@ -37369,8 +38778,12 @@ async fn run_standalone_turn(
             tool_registry
                 .register(octos_agent::PeerSendInputTool::new(send_input).with_answer(answer));
 
-            // `peer_close` — retire a running peer the caller created (#1842: the close STOPS it —
-            // the callback interrupts its in-flight turn).
+            // `peer_close` — retire a running peer the caller created (#1842:
+            // the close STOPS it — the callback interrupts its in-flight turn).
+            // Same depth-1 guard as peer_send_input (originator-authorized,
+            // never on peer sessions). Captures the same peers-root /
+            // origin-session / profile-id the send_input callback does (fresh
+            // values — those bindings moved into the closure above).
             let close_ws = ws.clone();
             let close_ledger = ledger.clone();
             // Durable `peer/closed` — mirrors the `peer/staged` emit so a
@@ -37378,9 +38791,11 @@ async fn run_standalone_turn(
             let close_supervisor = tool_registry.supervisor();
             let emit_closed: Arc<dyn Fn(PeerClosedEvent) + Send + Sync> =
                 Arc::new(move |event: PeerClosedEvent| {
-                    // Phase 1 — retire the supervised task bound at staging. `take` removes the
-                    // binding, so a second close is a no-op rather than re-marking a terminal task
-                    // (or, worse, a task id later reused).
+                    // #1868 Phase 1 — retire the supervised task bound at
+                    // staging. `take` removes the binding, so a second close is
+                    // a no-op rather than re-marking a terminal task (or, worse,
+                    // a task id later reused). A peer with no binding either
+                    // predates this wiring or was rejected by the task cap.
                     retire_peer_supervised_task(&close_supervisor, &event.profile_id, &event.slug);
                     let _ = send_notification_durable(
                         &close_ws,
@@ -37406,9 +38821,10 @@ async fn run_standalone_turn(
             );
             tool_registry.register(octos_agent::PeerCloseTool::new(close));
 
-            // Octos#2026 (T-0411) — native peer REOPEN / FORK. Same depth-1 gate as peer_close
-            // (this whole block is peer-handoff-gated, so peer sessions never see these tools); the
-            // callbacks enforce originator-only authorization and the host-app lifetime fence.
+            // octos#2026 (T-0411) — native peer REOPEN / FORK. Same depth-1
+            // gate as peer_close (this whole block is peer-handoff-gated, so
+            // peer sessions never see these tools); the callbacks enforce
+            // originator-only authorization and the host-app lifetime fence.
             let reopen_peers_root = session_runtime.profile.data_dir.join("peers");
             let reopen_origin_session = session_id.to_string();
             tool_registry.register(octos_agent::PeerReopenTool::new(Arc::new(
@@ -37459,8 +38875,9 @@ async fn run_standalone_turn(
             };
             let respond: octos_agent::PeerRespondCallback =
                 Arc::new(move |req: octos_agent::PeerRespondRequest| {
-                    // Emit `approval/decided` + audit for a master approval via the SAME helpers
-                    // the RPC handler uses, attributing the master session.
+                    // #P1-5 — emit `approval/decided` + audit for a master
+                    // approval via the SAME helpers the RPC handler uses,
+                    // attributing the master session.
                     let on_approval_decided =
                         |event: &ApprovalDecidedEvent, tool_name: Option<&str>| {
                             deliver_approval_decided(event, tool_name, |decided| {
@@ -37486,8 +38903,18 @@ async fn run_standalone_turn(
             tool_registry.register(octos_agent::PeerRespondTool::new(respond));
         }
 
-        // Wire the PARENT `send_file` for the legacy non-contract `files_to_send` path and any
-        // explicit agent calls.
+        // Wire the PARENT `send_file` for the legacy non-contract
+        // `files_to_send` path and any explicit agent calls. The
+        // spawn_only auto-background branch falls back to `send_file`
+        // when the workspace contract is `NotConfigured`
+        // (`execution.rs:549`) — without this registration, tools like
+        // `deep_search` (no default api-mode workspace policy) emit
+        // `files_to_send` that have nowhere to land.
+        //
+        // The `out_tx`/`send_file_base`/`send_file_extras`/`send_file_context_session`
+        // bindings were created above (before SpawnTool construction)
+        // so the SAME deps are used by both the parent tool and the
+        // child factory wired into `spawn_tool`.
         tool_registry.register(turn_send_file_tool(
             out_tx,
             &send_file_base,
@@ -37497,8 +38924,14 @@ async fn run_standalone_turn(
             &send_file_context_session,
         ));
 
-        // Drain `OutboundMessage`s emitted by `send_file` calls and persist each one as an
-        // assistant message + media via the same canonical path used by the spawn_only sender.
+        // Drain `OutboundMessage`s emitted by `send_file` calls and persist
+        // each one as an assistant message + media via the same canonical
+        // path used by the spawn_only sender. Drops out when the turn ends
+        // (the `out_tx` half is dropped along with the registry / agent
+        // when the turn-scoped state is freed).
+        //
+        // A spawn-only companion is transcript-only: the following linked v2
+        // background-child payload owns its media and visible completion.
         let consumer_sessions = bg_sessions.clone();
         let consumer_session_id = bg_session_id.clone();
         let consumer_thread_id = bg_thread_id.clone();
@@ -37534,19 +38967,36 @@ async fn run_standalone_turn(
     let progress_workspace_root = workspace_root
         .clone()
         .or_else(|| tool_registry.workspace_root().map(Path::to_path_buf));
-    // RFC-0 (#1289): LRU tool deferral + the `activate_tools` recovery meta-tool were removed.
-    // Voice turns now carry the full enabled tool set like every other turn.
+    // RFC-0 (#1289): LRU tool deferral + the `activate_tools` recovery
+    // meta-tool were removed. Voice turns now carry the full enabled tool set
+    // like every other turn.
+    // Re-apply the profile tool_policy AFTER this turn's per-session
+    // channel/dispatcher tools were registered (send_file, peer_*, spawn,
+    // run_pipeline, …). The snapshot at the top of the turn (31061) inherited
+    // the profile-BOOTSTRAP policy, but these tools are added here at
+    // turn-build time and would otherwise bypass an allow/deny list — so a
+    // profile `tool_policy` only constrained the bootstrap roster, not the
+    // per-turn roster the model actually sees. Symptom: octoscode ran a turn
+    // with `tools=31` despite an 8-tool allow-list, drowning small local
+    // models. Mirrors `session_actor.rs:3748` (the gateway path already does
+    // this). No-op when no policy is set, so cloud/default behavior is
+    // unchanged.
     if let Some(ref policy) = session_runtime.profile.tool_policy {
         tool_registry.apply_policy(policy);
     }
-    // Wrap the per-turn `ToolRegistry` in an `Arc` here so we retain a handle after
-    // `Agent::new_shared` consumes its own clone.
+    // Wrap the per-turn `ToolRegistry` in an `Arc` here so we retain a
+    // handle after `Agent::new_shared` consumes its own clone. The
+    // post-terminal drain task (issue #961) inspects
+    // `spawn_only_was_invoked()` to decide whether to continue forwarding
+    // background progress events after the agent's main loop emitted
+    // `done`/`error`.
     session_runtime
         .profile
         .apply_tool_envelope(&mut tool_registry);
-    // A host-owned app peer (or one of its request contexts) with a registered tool set: the host's
-    // own turns keep the usual tools and gain the host's app tools (routed to the host); any other
-    // turn gets none.
+    // UPCR-2026-035: a host-owned app peer (or one of its request contexts)
+    // with a registered tool set: the host's own turns keep the usual tools
+    // and gain the host's app tools (routed to the host); any other turn gets
+    // none. Re-read every turn, so a registration applies from the next turn.
     apply_turn_host_tool_rosters(
         &mut tool_registry,
         &session_runtime.profile.data_dir,
@@ -37554,10 +39004,11 @@ async fn run_standalone_turn(
         &turn_id.0.to_string(),
         host_tools_turn_connection(&ws, internal_master_continuation),
     );
-    // `octos serve --host-managed`: an external client's turn keeps only the external tool
-    // allowlist, applied to the FINISHED registry so nothing registered above (spawn, peer_*,
-    // send_file, task tools, MCP, plugins) survives, and only compiled-in tools: a plugin or MCP
-    // tool with an allowlisted name is dropped too (UPCR-2026-036).
+    // `octos serve --host-managed`: an external client's turn keeps only the
+    // external tool allowlist, applied to the FINISHED registry so nothing
+    // registered above (spawn, peer_*, send_file, task tools, MCP, plugins)
+    // survives, and only compiled-in tools: a plugin or MCP tool with an
+    // allowlisted name is dropped too (UPCR-2026-036).
     if ws.is_external() {
         super::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
@@ -37568,9 +39019,21 @@ async fn run_standalone_turn(
     }
     let tool_registry = Arc::new(tool_registry);
 
-    // C1 fix: `progress_tx` / `progress_dropped` are now created earlier (before the
-    // `enable_persistence` block) so the supervisor `on_change` callback can be wired before the
-    // orphan sweep runs.
+    // C1 fix: `progress_tx` / `progress_dropped` are now created earlier
+    // (before the `enable_persistence` block) so the supervisor `on_change`
+    // callback can be wired before the orphan sweep runs. See the note at
+    // their construction site.
+    // PR F (M8.10 thread-binding chain `#649 → #740`): bind the originating
+    // `TurnId` into the reporter so every progress event the agent emits
+    // carries `thread_id`. Closes the wire-side leak where standalone-turn
+    // SSE events landed unbound and the SPA reducer had to fall back to
+    // sticky-map heuristics.
+    // M9-α-2 wiring: wrap the channel-bound reporter with
+    // `LedgerToolProgressReporter` so `ProgressEvent::ToolProgress` events
+    // are mirrored onto the M9 ledger as `tool/progress.v1` notifications.
+    // Without this wrap the heartbeat publishes into the channel-only path
+    // and the SPA's tool-status bubble never refreshes for long-running
+    // spawn_only tools (podcast_generate, mofa_slides, ...).
     let channel_reporter =
         BoundedChannelReporter::new(progress_tx.clone(), progress_dropped.clone())
             .with_thread_id(Some(turn_id.0.to_string()));
@@ -37600,13 +39063,29 @@ async fn run_standalone_turn(
     };
 
     let progress_tx_for_result = progress_tx.clone();
-    // C1 fix: the supervisor `on_change` callback is now wired earlier (before
-    // `enable_persistence`, inside the background-result block) so the orphan sweep's terminal
-    // `task_updated` events are not dropped.
+    // C1 fix: the supervisor `on_change` callback is now wired earlier
+    // (before `enable_persistence`, inside the background-result block) so
+    // the orphan sweep's terminal `task_updated` events are not dropped. See
+    // the note at that wiring site.
     drop(progress_tx);
-    // The agent is built per-turn (so per-turn callbacks layer in without mutating shared session
-    // state), but its LLM, memory, sandbox, and base system prompt come from the SessionRuntime
+    // M11-E: the agent is built per-turn (so per-turn callbacks layer in
+    // without mutating shared session state), but its LLM, memory,
+    // sandbox, and base system prompt come from the SessionRuntime
     // (preferred) or the legacy `state.agent`.
+    //
+    // M11-F regression fix REG-3: also propagate the profile-scope
+    // hook executor (assembled once in `ProfileRuntime::bootstrap`
+    // from `config.hooks + plugin_result.hooks`) onto the per-turn
+    // rebuilt agent. Without this, every UI Protocol turn would bypass
+    // the configured `before_tool_call` / `after_tool_call` /
+    // `before_llm_call` / `after_llm_call` hooks because
+    // `Agent::new_shared` resets `hooks: None`. We thread it directly
+    // off the SessionRuntime's parent profile so the runtime layer
+    // remains the single source of truth.
+    // Volatile runtime state belongs at the semantic conversation tail. It
+    // used to be concatenated into the first System message below, which
+    // invalidated the entire provider KV prefix whenever a peer completed, a
+    // monitor fired, or a goal token counter advanced.
     let mut stable_system_prompt = append_workspace_root_hint(
         system_prompt_base.clone(),
         workspace_root.as_deref().filter(|_| app_context_allowed),
@@ -37764,9 +39243,11 @@ async fn run_standalone_turn(
         &mut history,
         tail_context_events,
     );
-    // The other lane's recent turns, read-only, on THIS turn's prompts only. The prompt bridge
-    // below adds it after the context manager projected each prompt, so it never reaches this
-    // session's transcript or context ledger.
+    // UPCR-2026-034, the parallel person context with shared history: the
+    // other lane's recent turns, read-only, on THIS turn's prompts only. The
+    // prompt bridge below adds it after the context manager projected each
+    // prompt, so it never reaches this session's transcript or context
+    // ledger. Only a turn with the app's context gets it.
     let shared_history_block = if app_context_allowed {
         shared_history_block_for_turn(&state, &session_runtime.profile, &session_id)
             .await
@@ -37774,8 +39255,9 @@ async fn run_standalone_turn(
     } else {
         None
     };
-    // Memory injected into the host's earlier turns lives in the session's context history; a turn
-    // without app context must not replay it.
+    // UPCR-2026-035: memory injected into the host's earlier turns lives in
+    // the session's context history; a turn without app context must not
+    // replay it.
     if !app_context_allowed {
         redact_memory_context_messages(&mut history);
     }
@@ -37827,11 +39309,16 @@ async fn run_standalone_turn(
     .with_system_prompt(stable_system_prompt)
     .with_prompt_cache_epoch_id(prompt_cache_epoch_id)
     .with_session_usage_base(session_usage_base.clone())
-    // Thread the session key into every ToolContext this turn builds.
+    // #1696 soak fix: thread the session key into every ToolContext this
+    // turn builds. Without it the goal tools (and anything else reading
+    // `ToolContext::parent_session_key`) see no session on AppUI turns —
+    // the live goal continuation failed with "no session context" while
+    // the gateway actor path carried it fine.
     .with_parent_session_key(session_id.to_string())
     .with_reporter(reporter)
-    // Tool workers built off this agent watch the token (shell kills its process group; batch
-    // records cancelled results; the loop ends the turn at the next iteration boundary).
+    // UPCR-2026-R4946304A (T-0241): tool workers built off this agent watch
+    // the token (shell kills its process group; batch records cancelled
+    // results; the loop ends the turn at the next iteration boundary).
     .with_turn_cancel(turn_cancel.clone());
     // Peer-agent-based goal: when THIS turn runs as a peer session (topic
     // `peer-<slug>`) AND the staged peer dir carries a `goal` file (written
@@ -37863,8 +39350,12 @@ async fn run_standalone_turn(
                     }
                 }
             }
-            // Peer-agent-based goal: capture the originator session ONCE at boot and inject into
-            // the Agent.
+            // Peer-agent-based goal: capture the originator session ONCE at
+            // boot and inject into the Agent. This is the (codex v9 High #2)
+            // fix: previously `goal_get` re-read the originator file on
+            // every call, which is a mutable, symlink-vulnerable read that
+            // could rebind a known goal_id to a different session mid-turn.
+            // Capturing it here pins the value for the whole turn.
             if let Some(originator) =
                 peer_io::read_peer_file(&peer_dir, "originator", peer_io::PEER_FILE_READ_CAP_SMALL)
                     .map(|s| s.trim().to_owned())
@@ -37915,10 +39406,11 @@ async fn run_standalone_turn(
             }
         }
     }
-    // In-loop compaction delivery (UPCR-2026-026 follow-up): mirror the pre-turn lifecycle delivery
-    // — durable direct send for clients that negotiated `context.lifecycle.v1`, ledger-only
-    // otherwise — so the MID-TURN compaction pass (the one that actually fires when context fills
-    // during a long turn) is visible to the client, not silent.
+    // In-loop compaction delivery (UPCR-2026-026 follow-up): mirror the
+    // pre-turn lifecycle delivery — durable direct send for clients that
+    // negotiated `context.lifecycle.v1`, ledger-only otherwise — so the
+    // MID-TURN compaction pass (the one that actually fires when context
+    // fills during a long turn) is visible to the client, not silent.
     let context_lifecycle_notify: ContextLifecycleNotify = {
         let ws = ws.clone();
         let ledger = ledger.clone();
@@ -37960,15 +39452,22 @@ async fn run_standalone_turn(
     if let Some(hooks) = session_runtime.profile.hook_executor.clone() {
         request_agent = request_agent.with_hooks(hooks);
     }
-    // The per-turn rebuild starts from `Agent::new_shared`, so the bootstrap agent's hook context
-    // does not carry over; re-apply it here (same ids the session's spawn tool receives above).
+    // #2246 — the per-turn rebuild starts from `Agent::new_shared`, so the
+    // bootstrap agent's hook context does not carry over; re-apply it here
+    // (same ids the session's spawn tool receives above).
     request_agent = request_agent.with_hook_context(octos_agent::HookContext {
         session_id: Some(session_id.to_string()),
         profile_id: Some(session_runtime.profile.profile_id.clone()),
     });
-    // The per-turn rebuild from `Agent::new_shared` used to drop the bootstrap agent's snapshot
-    // manager, so `snapshots.enabled` produced zero undo points on every WS turn (the #1768 wiring
-    // only reached the chat/gateway agents).
+    // #1768 serve-path fix + T-0346 turn undo: the per-turn rebuild from
+    // `Agent::new_shared` used to drop the bootstrap agent's snapshot
+    // manager, so `snapshots.enabled` produced zero undo points on every
+    // WS turn (the #1768 wiring only reached the chat/gateway agents).
+    // Re-attach it so the per-batch pre-mutation hook fires here too, and
+    // record ONE turn-level undo point before the agent runs — a single
+    // `snapshot/restore` then reverts everything the round changed, no
+    // matter how many tool batches it contained. Snapshot failure (git
+    // missing, index contention) is logged and never blocks the turn.
     if let Some(snapshot_manager) = session_runtime.agent.snapshot_manager() {
         request_agent = request_agent.with_snapshot_manager(snapshot_manager.clone());
         if let Err(error) = snapshot_manager
@@ -37979,14 +39478,69 @@ async fn run_standalone_turn(
                 "pre-turn workspace snapshot failed; turn runs without a round-level undo point");
         }
     }
-    // Phase 3-A plumbing follow-up (Phase 1 gap): propagate the `SessionScope` the cached
-    // `SessionRuntime` constructed at `runtime/session.rs::bootstrap` onto this per-turn rebuilt
-    // agent.
+    // Phase 3-A plumbing follow-up (Phase 1 gap): propagate the
+    // `SessionScope` the cached `SessionRuntime` constructed at
+    // `runtime/session.rs::bootstrap` onto this per-turn rebuilt agent.
+    // Without this, every WS turn served by `Agent::new_shared` here
+    // would observe `session_scope: None` and the Phase-2-A/B/C/D
+    // consumers (run_pipeline working dir, plugin work_dir + path
+    // validation, file tools' base_dir + path classification, shell +
+    // spawn child CWD) would silently fall through to legacy paths —
+    // re-introducing the mini5 NEW-06 contamination class on the WS
+    // chat transport.
+    //
+    // Phase 3-A codex round-2 P1: when the cached scope's workspace
+    // does NOT match `session_runtime.workspace_root` (i.e. a
+    // coding-agent UI session opened with an explicit `cwd` hint via
+    // `SessionOpenParams.cwd` or `appui.default_session_cwd` —
+    // `resolve_workspace_root` honoured the hint while
+    // `SessionRuntime::bootstrap` still built the cached
+    // `SessionScope` from the canonical
+    // `<data>/users/<id>/workspace` layout), build a fresh
+    // **solo** scope rooted at the effective `workspace_root` and
+    // propagate THAT.
+    //
+    // Round-1 of this PR tried to fix the mismatch by SKIPPING
+    // propagation in this case, but codex correctly pointed out that
+    // leaves hint sessions on the legacy unread-scope path — which
+    // means `plugins::tool::PluginTool` falls back to its legacy
+    // absolute-path rewrite branch (no workspace-boundary validation),
+    // re-opening the path-escape class for hinted AppUI turns that
+    // invoke a plugin with `audio_path=/etc/passwd` and friends.
+    // A workspace-rooted solo scope keeps the Phase-2 consumers happy
+    // (they see a valid scope, file tools / shell / pipeline workers
+    // bind to the user-selected repo, and the plugin tool's
+    // scope-aware path validation kicks in) without depending on the
+    // pending bootstrap-side reconciliation.
     if let Some(scope) = session_runtime.agent.session_scope() {
         if scope.workspace() == session_runtime.workspace_root.as_path() {
             request_agent = request_agent.with_session_scope(scope.clone());
         } else {
-            // This branch is now a DEFENSIVE FALLBACK that should be unreachable.
+            // #1377 Phase-3-B: this branch is now a DEFENSIVE FALLBACK
+            // that should be unreachable. `SessionRuntime::bootstrap`
+            // now roots the scope at the session's REAL `workspace_root`
+            // for every shape — channel-prefixed (`:`) ids via the
+            // encoded-path workspace, and coding-agent `workspace_hint`
+            // sessions via a repo-rooted scope (root == workspace) — so
+            // `scope.workspace() == session_runtime.workspace_root`
+            // holds by construction and the `if` branch above fires.
+            //
+            // The earlier rounds deliberately skipped propagation for
+            // the workspace-mismatch (hint) case because the scoped
+            // resolver misclassified `up/...` handles and absolute
+            // upload-tmpdir paths as OutOfScope. That blocker is gone:
+            // uploads are now materialized into `<workspace>/uploads/`
+            // at turn start and read by their workspace-relative path,
+            // so there are no raw `up/` handles left for the scoped
+            // resolver to misclassify (a pasted foreign `up/` handle is
+            // instead REFUSED by the tenant-ownership gate — the goal).
+            //
+            // If we ever DO land here (a scope whose workspace does not
+            // match the turn's workspace_root), propagating it would
+            // misresolve relative paths against the wrong directory, so
+            // the safe action is still to skip and fall back to the
+            // legacy resolver. Log at warn so the unexpected mismatch is
+            // visible rather than silent.
             tracing::warn!(
                 session = %session_id.0,
                 turn = %turn_id.0,
@@ -37998,7 +39552,14 @@ async fn run_standalone_turn(
             );
         }
     }
-    // Wire the `activate_tools` back-reference on the per-turn rebuilt agent.
+    // M11-F regression fix REG-1 follow-up (codex review): wire the
+    // `activate_tools` back-reference on the per-turn rebuilt agent.
+    // `ProfileRuntime::bootstrap` defers non-core groups + registers
+    // the tool; without this wiring call, the LLM sees the tool in
+    // `specs()` but `activate_tools` is unable to reach the registry
+    // (its internal `Weak<ToolRegistry>` is empty). Gateway does the
+    // equivalent at `session_actor.rs:2500`.
+    // RFC-1: wire mofa_make.
     request_agent.wire_mofa_make_dispatcher();
 
     let agent_session_id = session_id.clone();
@@ -38015,9 +39576,10 @@ async fn run_standalone_turn(
             turn_id: turn_id.clone(),
             features,
         });
-    // Install the structured-user-question bridge ONLY when the connection negotiated
-    // `user_question.v1`. When unset the task-local stays empty, so the agent's `ask_user_question`
-    // tool degrades to its structured-metadata fallback and the turn never hard-blocks.
+    // UPCR-2026-023: install the structured-user-question bridge ONLY when the
+    // connection negotiated `user_question.v1`. When unset the task-local stays
+    // empty, so the agent's `ask_user_question` tool degrades to its
+    // structured-metadata fallback and the turn never hard-blocks.
     let user_question_requester: Option<Arc<dyn octos_agent::UserQuestionRequester>> =
         features.user_question_v1.then(|| {
             Arc::new(SessionUserQuestionRequester {
@@ -38030,9 +39592,12 @@ async fn run_standalone_turn(
                 turn_id: turn_id.clone(),
             }) as Arc<dyn octos_agent::UserQuestionRequester>
         });
-    // PR F (M8.10): capture the originating `TurnId` as a string so the tokio::spawn closure (which
-    // moves everything it touches) can pre-stamp each persisted Assistant/Tool message with the
-    // correct thread_id.
+    // PR F (M8.10): capture the originating `TurnId` as a string so the
+    // tokio::spawn closure (which moves everything it touches) can pre-stamp
+    // each persisted Assistant/Tool message with the correct thread_id.
+    // Required because Patch 8 fails the persist closed if Assistant/Tool
+    // arrives unbound — the previous derive-from-history fallback picked
+    // the WRONG sibling user under rapid-fire concurrent turns.
     let turn_thread_id_for_persist = turn_id.0.to_string();
     let turn_thread_id_for_done = turn_thread_id_for_persist.clone();
     let context_manager_for_result = context_manager.clone();
@@ -38081,7 +39646,21 @@ async fn run_standalone_turn(
     let usage_profile_id_for_result = usage_profile_id.clone();
     let usage_session_id_for_result = session_id.to_string();
     let usage_run_id_for_result = turn_id.0.to_string();
-    // Pull the pre-uploaded media paths off the params and feed them to the agent loop.
+    // UPCR-2026-015 (M9-β-1): pull the pre-uploaded media paths off
+    // the params and feed them to the agent loop. `process_message`
+    // already accepts a `Vec<String>` of paths (used by the
+    // `octos chat` CLI and gateway-mode message handler) — wiring it
+    // here restores the legacy SSE chat handler's media delivery on
+    // the WS transport. The legacy `rewrite_for` field is logged at
+    // debug level for now; durable in-place rewrites land in a
+    // follow-up that touches the per-session ledger replace path.
+    // #1377: materialize non-image uploads into `<workspace>/uploads/` so the
+    // agent reads them as ordinary workspace files (read_file/grep/list_dir/glob
+    // all work) and global `up/` resolution can be refused for tenant isolation.
+    // Images pass through unchanged (vision reads them directly). The persisted
+    // user-row media (set from this list inside the agent loop) therefore stores
+    // `uploads/<name>` so the `up/` handle never resurfaces in later turns; the
+    // client-facing `UserMessage` envelope keeps the original handle for display.
     let raw_media: Vec<String> = params
         .media
         .iter()
@@ -38089,8 +39668,12 @@ async fn run_standalone_turn(
         .collect();
     let mut turn_media_paths: Vec<String> = octos_bus::file_handle::materialize_turn_uploads(
         &session_runtime.workspace_root,
-        // Bind to the session's OWNING TENANT so the materializer only copies uploads owned by this
-        // tenant (cross-tenant handles dropped).
+        // #1377: bind to the session's OWNING TENANT so the materializer only
+        // copies uploads owned by this tenant (cross-tenant handles dropped).
+        // Use the runtime's profile id — NOT `scope.tenant_id()` — because
+        // profile-qualified AppUI sessions (`:`-keyed) run under a profile but
+        // may have no attached `SessionScope`; deriving the tenant only from the
+        // scope would skip the ownership check for them (codex round-5 P1).
         Some(session_runtime.profile.profile_id.as_str()),
         &raw_media,
     );
@@ -38259,7 +39842,12 @@ async fn run_standalone_turn(
     }
     let voice_transcripts = voice_asr.accepted_transcripts;
     let had_audio_input = !voice_transcripts.is_empty();
-    // Content persisted as the voice turn's user message.
+    // #1555 review finding 2: content persisted as the voice turn's user
+    // message. Captured below as the COMBINED user-visible content (typed
+    // prompt + transcript, exactly as merged into the LLM prompt) BEFORE the
+    // `[语音模式:…]` scaffolding is appended, so a mixed typed+voice turn
+    // keeps its typed text in history. `None` for non-voice turns leaves the
+    // persisted message untouched.
     let mut voice_user_content_for_persist: Option<String> = None;
     if had_audio_input {
         let joined = voice_transcripts.join("\n");
@@ -38332,22 +39920,32 @@ async fn run_standalone_turn(
             "turn/start carries rewrite_for; current build forwards the prompt without in-place ledger rewrite (β-1 advisory)"
         );
     }
-    // Stamp the originating session/turn id into a tokio task_local so the AdaptiveRouter's
-    // failover publisher can attribute events to the right session.
+    // Wave4-A (Codex P1): stamp the originating session/turn id into a
+    // tokio task_local so the AdaptiveRouter's failover publisher can
+    // attribute events to the right session. Without this, sessions
+    // sharing a profile-scoped router would re-emit one another's
+    // failovers (the router fans out to all subscribers).
     let router_ctx = octos_llm::RouterContext {
         session_id: Some(session_id.0.clone()),
         turn_id: Some(turn_id.0.to_string()),
     };
-    // RFC-3 (#1292): resolve the session's topic to a capability lane and stamp it onto a
-    // task-local so the AdaptiveRouter narrows candidate-selection to the lane's `(provider,
-    // model)` list.
+    // RFC-3 (#1292): resolve the session's topic to a capability lane
+    // and stamp it onto a task-local so the AdaptiveRouter narrows
+    // candidate-selection to the lane's `(provider, model)` list. The
+    // gateway/SessionActor side does the same — both turn paths need
+    // identical plumbing for slides/code/research topics to land on
+    // the right model regardless of which transport opened the
+    // session. Built-in defaults apply when the profile has no
+    // `lane_routing` block, so fleet profiles see no behavior change
+    // unless they opt in via config.
     let lane_ctx = octos_llm::LaneContext::for_topic(
         session_id.topic(),
         session_runtime.profile.lane_routing.as_ref(),
     );
-    // Feed turn-end latency into the AdaptiveRouter's per-session auto-escalation state machine so
-    // the web/serve path benefits from the same Lane → Hedge auto-flip the gateway has had since
-    // FA-11.
+    // Wave-4c (#945): feed turn-end latency into the AdaptiveRouter's
+    // per-session auto-escalation state machine so the web/serve path
+    // benefits from the same Lane → Hedge auto-flip the gateway has had
+    // since FA-11.
     let auto_escalation_router = session_runtime.profile.adaptive_router.clone();
     let auto_escalation_session_id = session_id.0.clone();
     // #436 — a `peer_send_input` continuation carries a real user turn: keep
@@ -38355,25 +39953,41 @@ async fn run_standalone_turn(
     // transcript + durable history via the canonical `MessageCommitObserver`.
     let skip_internal_user_persist =
         internal_master_continuation && !persist_continuation_prompt_as_user;
-    // Codex P1 re-review #2 — clone the session manager Arc before the agent_task spawn moves the
-    // original. We need the clone alive in this outer scope for the post-turn self-paced reschedule
-    // read below.
+    // #1128 codex P1 re-review #2 — clone the session manager Arc
+    // before the agent_task spawn moves the original. We need the
+    // clone alive in this outer scope for the post-turn self-paced
+    // reschedule read below.
     let sessions_for_reschedule = sessions.clone();
-    // Capture the turn's final `response.content` (the agent's actual EndTurn payload) directly out
-    // of `agent_task` so the post-turn self-paced reschedule block can parse the `<<loop-next-in:
-    // ...>>` hint from the LLM reply without scanning the session history.
+    // #1134 — capture the turn's final `response.content` (the agent's
+    // actual EndTurn payload) directly out of `agent_task` so the
+    // post-turn self-paced reschedule block can parse the
+    // `<<loop-next-in: ...>>` hint from the LLM reply without scanning
+    // the session history. The session-history walk picks the LAST
+    // assistant-row, which is wrong when a spawn_only / send_file path
+    // persists a background assistant message AFTER the model's final
+    // reply: `.last()` selects the background row (often with no
+    // hint) and `apply_self_paced_response` falls back to the default
+    // delay. A oneshot is the right shape because the spawn emits at
+    // most one final response and we only need it once in the post-turn
+    // block.
     let (final_reply_tx, final_reply_rx) = tokio::sync::oneshot::channel::<Option<String>>();
-    // Voice rich output (#1477): the agent task lifts the trailing in-band `[[VISUAL:...]]`
-    // directive out of `response.content` (and strips it from every authoritative surface) and
-    // hands it here for the post-turn background dispatch.
+    // Voice rich output (#1477): the agent task lifts the trailing in-band
+    // `[[VISUAL:...]]` directive out of `response.content` (and strips it from
+    // every authoritative surface) and hands it here for the post-turn
+    // background dispatch. `None` for text turns or replies without a marker.
     let (visual_directive_tx, visual_directive_rx) =
         tokio::sync::oneshot::channel::<Option<crate::api::voice_turn::VisualDirective>>();
-    // Voice exit intent (UPCR-2026-025): the agent task lifts the trailing in-band `[[EXIT]]`
-    // marker out of `response.content` (stripping it from every authoritative surface) and signals
-    // here whether the user asked to leave.
+    // Voice exit intent (UPCR-2026-025): the agent task lifts the trailing
+    // in-band `[[EXIT]]` marker out of `response.content` (stripping it from
+    // every authoritative surface) and signals here whether the user asked to
+    // leave. The post-turn block emits the typed `voice/exit` event so the
+    // client returns home after the farewell audio. `false` for text turns or
+    // replies without the marker.
     let (exit_directive_tx, exit_directive_rx) = tokio::sync::oneshot::channel::<bool>();
-    // We are past every pre-dispatch early-return (failed `TurnStarted`, runtime-unavailable,
-    // etc.); the agent is about to process the prompt.
+    // #436 P1 #2 — we are past every pre-dispatch early-return (failed
+    // `TurnStarted`, runtime-unavailable, etc.); the agent is about to process
+    // the prompt. Record that so the continuation runner knows the injection
+    // was actually consumed and may be marked completed.
     let peer_lifetime_turn = match begin_peer_lifetime_turn(
         &session_runtime.profile.data_dir.join("peers"),
         &session_id,
@@ -38403,13 +40017,28 @@ async fn run_standalone_turn(
     if let Some(flag) = turn_dispatched.as_ref() {
         flag.store(true, std::sync::atomic::Ordering::Release);
     }
-    // `token_tracker_task` is moved into the spawned agent task below; the original `token_tracker`
-    // stays in THIS scope so the drain loop can read an interrupted turn's partial spend after the
+    // #1969 — shared token tracker: `token_tracker_task` is moved into the
+    // spawned agent task below; the original `token_tracker` stays in THIS scope
+    // so the drain loop can read an interrupted turn's partial spend after the
     // task future is dropped.
     let token_tracker = std::sync::Arc::new(octos_agent::TokenTracker::new());
     let token_tracker_task = std::sync::Arc::clone(&token_tracker);
-    // Round 4 (codex fix 2) — the AppUI twin of the session actor's #2003 in-flight heartbeat: keep
-    // this goal turn's dispatch marker fresh WHILE the turn is genuinely producing.
+    // #2066 round 4 (codex fix 2) — the AppUI twin of the session actor's
+    // #2003 in-flight heartbeat: keep this goal turn's dispatch marker fresh
+    // WHILE the turn is genuinely producing. AppUI had NO refresh at all, so
+    // a legitimately long (>30min) goal turn's marker read stale — its settle
+    // tombstone purged before the late charge arrived, and a concurrent
+    // `/goal clear` could claim the "free" slot without parking a tombstone.
+    // Progress-gated exactly like the actor's: the refresh fires only when
+    // the shared TokenTracker has ADVANCED since the last tick, so a wedged
+    // turn stops being refreshed and ages out normally (#2003's contract).
+    // Touches the SCOPED goal store key — the key the drain claimed the
+    // marker under — not the wire session id. #2066 round 5 (codex fix 1):
+    // GENERATION-MATCHED — the refresh names the marker incarnation THIS
+    // turn's drain-and-claim took, so a stale predecessor that resumes
+    // producing after eviction can never keep a replacement turn's marker
+    // alive (no generation ⇒ no claim was taken ⇒ no heartbeat). Aborted on
+    // every exit with the turn (AbortOnDrop).
     let _in_flight_heartbeat = goal_context.as_ref().and_then(|ctx| {
         let claim_generation = ctx.claim_generation?;
         let tracker = std::sync::Arc::clone(&token_tracker);
@@ -38432,8 +40061,13 @@ async fn run_standalone_turn(
             abort: heartbeat.abort_handle(),
         })
     });
-    // A peer staged with inputs gets them in the first message of its conversation, and a
+    // UPCR-2026-RBC0874AA — declared task inputs: a peer staged with inputs
+    // gets them in the first message of its conversation, and a
     // `peer_send_input` message that declared inputs brings them with it.
+    // They are read under this session's own reach and before the message is
+    // committed, so the first model request of the task carries them and
+    // every later one replays them.
+    // Where the prompt as asked ends and attached inputs begin, when any are.
     let mut asked_len = None;
     if !skip_internal_user_persist && (opens_the_conversation || message_inputs.is_some()) {
         let authority = match request_agent.session_scope() {
@@ -38466,16 +40100,23 @@ async fn run_standalone_turn(
         turn_media_paths = first.media;
         asked_len = Some(typed_len);
     }
-    // Task-turn-interrupt-steer-correlation-logs: every agent-side log line (LLM calls, tool
-    // batches, steer drains, EndTurn rounds) inherits `session`/`turn` from this span (postfix
-    // `.instrument` keeps the block itself untouched).
+    // task-turn-interrupt-steer-correlation-logs: every agent-side log line
+    // (LLM calls, tool batches, steer drains, EndTurn rounds) inherits
+    // `session`/`turn` from this span (postfix `.instrument` keeps the block
+    // itself untouched).
     let turn_span = crate::turn_trace::turn_span(&session_id, &turn_id);
-    // Snapshot the turn summary now that every prompt rewrite above (STT transcription merge,
-    // voice-mode suffix) has landed; `prompt` itself moves into the agent task below.
+    // #2244 — snapshot the turn summary now that every prompt rewrite above
+    // (STT transcription merge, voice-mode suffix) has landed; `prompt`
+    // itself moves into the agent task below.
+    // It is of what the turn was asked: the declared inputs attached above
+    // are files, and their text is not handed to a turn-end hook as a summary.
     let turn_end_summary =
         crate::session_actor::git_turn_summary(&prompt[..asked_len.unwrap_or(prompt.len())]);
-    // Until this turn's response reaches the transcript (at its end), the other lane sees the text
-    // streamed so far and what it waits on.
+    // UPCR-2026-034, the parallel person context with shared history: until
+    // this turn's response reaches the transcript (at its end), the other
+    // lane sees the text streamed so far and what it waits on. The request
+    // is committed before execution and deduplicated against this projection.
+    // Dropped with this scope, whichever way the turn ends. No-op outside lanes.
     let _running_turn = crate::peers::shared_history::begin_running_turn(
         &session_id,
         &turn_id.0.to_string(),
@@ -38483,11 +40124,17 @@ async fn run_standalone_turn(
             .then(|| voice_user_content_for_persist.as_deref().unwrap_or(&prompt)),
         running_turn_probe(&contracts, &session_id, &turn_id),
     );
-    // The agent task owns the sender, so it drops (and the loop's AgentFinished arm fires) the
-    // moment the body ends, whichever exit it takes — including a panic or an abort.
+    // #2807 — agent-completion signal for the drain loop: the agent task
+    // owns the sender, so it drops (and the loop's AgentFinished arm fires)
+    // the moment the body ends, whichever exit it takes — including a panic
+    // or an abort. Closed alone cannot do this: the rotator, the delivery
+    // worker, and the task supervisor keep their progress-sender clones
+    // alive past this task.
     let (agent_finished_tx, mut agent_finished_rx) = tokio::sync::mpsc::channel::<()>(1);
     let progress_dropped_for_agent = Arc::clone(&progress_dropped);
-    // Keep the finalized prompt and persistence handles outside the agent task for abnormal exits.
+    // Keep the finalized prompt and persistence handles outside the agent
+    // task for abnormal exits. Internal continuations retain their existing
+    // do-not-persist semantics (#2831, #2881).
     let interrupted_turn_prompt = (!skip_internal_user_persist).then(|| {
         voice_user_content_for_persist
             .clone()
@@ -38505,16 +40152,35 @@ async fn run_standalone_turn(
         // Held for the whole body; dropped on every exit path.
         let _agent_finished_tx = agent_finished_tx;
         let start = std::time::Instant::now();
-        // RFC-3 (#1292): wrap the agent.process_message future in the lane scope FIRST (innermost
-        // task-local), then router context, so the AdaptiveRouter sees both when chat() recurses
-        // through the agent loop.
+        // RFC-3 (#1292): wrap the agent.process_message future in the
+        // lane scope FIRST (innermost task-local), then router
+        // context, so the AdaptiveRouter sees both when chat()
+        // recurses through the agent loop. Lane and router contexts
+        // are orthogonal — lane filters slot eligibility, router
+        // context attributes failover events.
+        // UPCR-2026-023: nest the user-question task-local INSIDE the approval
+        // scope, mirroring how `TOOL_APPROVAL_CTX` wraps the turn. The two are
+        // orthogonal blocking bridges. The scope is installed only when the
+        // connection negotiated `user_question.v1` (`user_question_requester`
+        // is `Some`); otherwise the agent's `ask_user_question` tool sees no
+        // requester and degrades to its structured-metadata fallback.
+        // #1478: thread the explicit live-video signal into the turn so the
+        // agent loop's video-call note (and the rich-output camera-frame
+        // grounding) fire only when the client says this is a live camera turn
+        // — never inferred from attachment types. Other attachment-context
+        // fields stay at their serve-path defaults.
         let turn_attachments = octos_agent::TurnAttachmentContext {
             live_video: params.live_video,
             ..Default::default()
         };
-        // Feed the shared token tracker (its clone `token_tracker_task` was moved into this spawned
-        // agent task; the original stays in the outer scope) so an INTERRUPTED turn's partial spend
-        // is readable after the drain loop.
+        // #1969 — feed the shared token tracker (its clone `token_tracker_task`
+        // was moved into this spawned agent task; the original stays in the
+        // outer scope) so an INTERRUPTED turn's partial spend is readable after
+        // the drain loop. Mirrors the pattern `session_actor` already uses.
+        // Commit before calling the provider so a refresh during execution
+        // hydrates the original prompt, including materialized attachments.
+        // This child owns the session lock through the append; abnormal-exit
+        // cleanup already waits for that lock before cancelling it (#2881).
         let prompt_commit = if skip_internal_user_persist {
             Ok(None)
         } else {
@@ -38624,12 +40290,19 @@ async fn run_standalone_turn(
         };
         match result {
             Ok(mut response) => {
-                // Voice control markers: lift the trailing in-band `[[VISUAL:...]]` (#1477) and
-                // `[[EXIT]]` (UPCR-2026-025) directives out of the reply and strip them from
-                // `response.content` AND every Assistant carrier in `response.messages` BEFORE
-                // capture / persist / done, so the internal control protocol never reaches the wire
-                // (`message/delta` from `done`, canonical projection envelopes) or storage (session
-                // JSONL).
+                // Voice control markers: lift the trailing in-band
+                // `[[VISUAL:...]]` (#1477) and `[[EXIT]]` (UPCR-2026-025)
+                // directives out of the reply and strip them from
+                // `response.content` AND every Assistant carrier in
+                // `response.messages` BEFORE capture / persist / done, so the
+                // internal control protocol never reaches the wire
+                // (`message/delta` from `done`, canonical projection envelopes) or storage
+                // (session JSONL). Stacked markers in either order are both
+                // peeled (review fix). The directives are dispatched post-turn
+                // from the oneshots below; the client learns a visual is coming
+                // from `visual/generating` and an exit from `voice/exit`. Gated
+                // on voice turns. No-op (returns `(None, false)`, mutates
+                // nothing) without a real trailing marker.
                 let (visual_directive, exit_requested) = prepare_voice_directives(
                     &mut response.content, &mut response.messages, had_audio_input, incomplete_message.is_some(),
                 );
@@ -38639,17 +40312,57 @@ async fn run_standalone_turn(
                     &mut response.messages,
                     voice_user_content_for_persist.as_deref(),
                 );
-                // Capture the LLM reply for the post-turn self-paced reschedule block.
+                // #1134 — capture the LLM reply for the post-turn
+                // self-paced reschedule block. The receiver of this
+                // oneshot uses the captured content instead of
+                // `history.last()`, so background assistant rows
+                // (spawn_only / send_file companion writes) that
+                // land below the LLM reply cannot mask the model's
+                // `<<loop-next-in: ...>>` hint. We CLONE the string
+                // so the in-spawn `done` event below can still emit
+                // `response.content`.
+                //
+                // #1158 codex P2 follow-up: send the captured reply
+                // ONLY AFTER persistence has committed. If the spawn
+                // task is interrupted (or panics) between
+                // `process_message` returning and persistence
+                // completing, an early send would let the post-turn
+                // block call `apply_self_paced_response` from a
+                // reply that never made it into session history.
+                // Defer the send until below the persist block.
                 let mut captured_final_reply = response.content.clone();
                 let mut cursor = None;
-                // Issue #1332: capture the wire `message_id` for the final assistant row so the
-                // `done` event can surface it on `turn/completed.session_result.message_id`.
+                // Issue #1332: capture the wire `message_id` for the
+                // final assistant row so the `done` event can surface
+                // it on `turn/completed.session_result.message_id`.
+                // Format mirrors `MessageCommitObserver`:
+                // `{session_id}:{committed_seq}:{timestamp_ns}`. Only
+                // populated on the success branch of
+                // `add_message_with_seq`, so the consumer sees a
+                // `Some` only when the durable row actually exists.
                 let mut final_assistant_message_id: Option<String> = None;
-                // Issue #1337 codex round-2: capture the committed seq for the assistant carrier
-                // row at the SAME moment we stamp `final_assistant_message_id`.
+                // Issue #1337 codex round-2: capture the committed seq
+                // for the assistant carrier row at the SAME moment we
+                // stamp `final_assistant_message_id`. The loop-wide
+                // `cursor` is updated for every persisted row and can
+                // therefore advance past the assistant carrier when an
+                // assistant row with `tool_calls` is followed by tool
+                // rows in the trimmed-dedupe path documented above.
+                // Using `cursor.seq` to build `TurnSessionResult` would
+                // then surface a tool-row seq alongside the assistant
+                // `message_id`, breaking the durable per-row identity
+                // contract. This field pins the seq to the carrier
+                // exactly like `final_assistant_message_id`.
                 let mut final_assistant_committed_seq: Option<u64> = None;
-                // `add_message_with_seq` can fail (e.g. a session JSONL I/O error). Track whether
-                // the assistant row carrying `response.content` actually persisted.
+                // #1158 codex P2 rev2 follow-up: `add_message_with_seq`
+                // can fail (e.g. a session JSONL I/O error). Track whether
+                // the assistant row carrying
+                // `response.content` actually persisted. If not, the
+                // captured reply must NOT be released to the post-turn
+                // reschedule block — that would let it call
+                // `apply_self_paced_response` from a reply that never
+                // hit session history, which is the exact failure mode
+                // this fix is meant to prevent.
                 let mut final_assistant_persisted = false;
                 let mut first_persistence_error: Option<eyre::Report> = None;
                 {
@@ -38663,23 +40376,63 @@ async fn run_standalone_turn(
                         &agent_session_id,
                     );
                     let final_assistant = final_assistant_message_for_response(&response);
-                    // Fleet-UX soak NEW-03 (mini3/mini5, 2026-05-23): the #1183 fix hid the
-                    // synthesised spawn_only ack from the old wire surface, but the JSONL row was
-                    // still committed with `role: assistant`.
+                    // Fleet-UX soak NEW-03 (mini3/mini5, 2026-05-23):
+                    // the #1183 fix hid the synthesised spawn_only ack
+                    // from the old wire surface, but the JSONL row was still committed
+                    // with `role: assistant`. The page handler at
+                    // `handle_session_messages_page` walks JSONL
+                    // directly with NO source filter, so any SPA
+                    // refresh / replay re-rendered the suppressed
+                    // bubble. Soak captured 33 occurrences of the
+                    // ack text in messages_page payloads under one
+                    // turn — the "ghost ack" bug.
+                    //
+                    // Post-fix: when `synthesized_from_spawn_only`
+                    // is set, skip the ack persist entirely. The
+                    // background task's real outcome still flows via
+                    // `BackgroundResultSender` (its own persist +
+                    // canonical v2 child envelope), so the
+                    // legitimate "task finished" signal is unaffected.
+                    // Only the foreground synthesised "started" bubble
+                    // — which the foreground cannot actually verify
+                    // is dropped.
                     let skip_synthesized_spawn_only_ack =
                         should_skip_synthesized_spawn_only_ack_persist(
                             response.synthesized_from_spawn_only,
                             final_assistant.is_some(),
                         );
-                    // Codex round-2/3 P2 on this PR: track the LAST non-empty preamble assistant
-                    // content that lands. When we skip the synthesised ack and a preamble row
-                    // carried content (e.g. self-paced loop says "Starting...
+                    // Codex round-2/3 P2 on this PR: track the LAST
+                    // non-empty preamble assistant content that lands.
+                    // When we skip the synthesised ack and a preamble
+                    // row carried content (e.g. self-paced loop says
+                    // "Starting... <<loop-next-in: 60s>>" plus the
+                    // spawn_only tool call), we substitute this
+                    // captured text for `response.content` on the
+                    // oneshot. That makes `apply_self_paced_response`
+                    // parse the PREAMBLE's hint directly — bypassing
+                    // the history-fallback walk which is unsafe in the
+                    // presence of fast background completions (the
+                    // walk uses `.last()` on assistant rows, so a
+                    // BackgroundResultSender row that lands before the
+                    // post-turn reschedule would otherwise win and
+                    // drop the preamble's hint).
                     let mut last_persisted_preamble_assistant: Option<String> = None;
                     let mut skipped_internal_user = false;
-                    // NEW-16 defense-in-depth: per-turn message-index cursor. The main fix is the
-                    // append-only `turn_output_log` upstream — but if some edge path re-entered
-                    // this persist loop for the SAME `(session, turn)` pair, we MUST NOT
-                    // double-write the same indexed row.
+                    // NEW-16 defense-in-depth: per-turn message-index
+                    // cursor. The main fix is the append-only
+                    // `turn_output_log` upstream — but if some edge
+                    // path re-entered this persist loop for the SAME
+                    // `(session, turn)` pair, we MUST NOT double-write
+                    // the same indexed row.
+                    //
+                    // Codex round-3 P1+P2: switched from immediate
+                    // end-of-turn GC to TTL-based opportunistic
+                    // pruning. The entry stays alive long enough for
+                    // any realistic queued re-entry to observe it,
+                    // and stale entries (from abort/panic paths
+                    // where the outer task was cancelled) get
+                    // pruned by subsequent persist activity rather
+                    // than relying on cancellation-safe cleanup.
                     let persist_cursors = turn_persist_cursors();
                     let cursor_key = (
                         agent_session_id.0.clone(),
@@ -38721,9 +40474,26 @@ async fn run_standalone_turn(
                         if first_persistence_error.is_some() {
                             continue;
                         }
-                        // Detect the exact row that carries `response.content` BEFORE pre-stamp /
-                        // persist, so we can flip `final_assistant_persisted` only on its Ok
-                        // branch.
+                        // Detect the exact row that carries
+                        // `response.content` BEFORE pre-stamp /
+                        // persist, so we can flip
+                        // `final_assistant_persisted` only on its
+                        // Ok branch.
+                        //
+                        // NEW-10 codex round-1 P2: extended from
+                        // byte-exact equality to trimmed-equality
+                        // via `is_final_assistant_carrier_under_trimmed_equality`
+                        // so the carrier-flip stays in lockstep with
+                        // the synth-skip helper
+                        // (`final_assistant_content_already_persisted`).
+                        // Without that, a trimmed-equal iter-N row
+                        // that the synth-skip helper recognised as
+                        // the duplicate carrier would land with
+                        // `final_assistant_persisted=false`,
+                        // `final_send` would resolve to `None`, and
+                        // self-paced loops with `<<loop-next-in: ...>>`
+                        // hints in the EndTurn text would fall back
+                        // to the unsafe `.last()` history scan.
                         let is_final_assistant_carrier =
                             response.assistant_segments.message_iterations.iter().any(|(index, iteration)|
                                 *index == message_index && *iteration == response.assistant_segments.final_iteration)
@@ -38748,10 +40518,16 @@ async fn run_standalone_turn(
                             .await
                         {
                             Ok(seq) => {
-                            // NEW-16: advance the per-turn cursor ONLY after the JSONL write
-                            // succeeded (and inside the session lock — note that `sessions` is the
-                            // lock guard, so anyone re-entering the persist loop on this `(session,
-                            // turn)` will see the updated cursor on their next read).
+                            // NEW-16: advance the per-turn cursor
+                            // ONLY after the JSONL write succeeded
+                            // (and inside the session lock — note
+                            // that `sessions` is the lock guard, so
+                            // anyone re-entering the persist loop on
+                            // this `(session, turn)` will see the
+                            // updated cursor on their next read).
+                            //
+                            // Codex round-3: timestamp the entry so
+                            // the TTL pruner can evict it.
                             {
                                 let mut cursors = persist_cursors.lock().await;
                                 let now = std::time::Instant::now();
@@ -38773,17 +40549,22 @@ async fn run_standalone_turn(
                             });
                             if is_final_assistant_carrier {
                                 final_assistant_persisted = true;
-                                // Issue #1332: stamp the wire message_id for the carrier row so
-                                // `done` can populate `session_result.message_id`.
+                                // Issue #1332: stamp the wire message_id
+                                // for the carrier row so `done` can
+                                // populate `session_result.message_id`.
                                 let ts_ns = saved_for_context
                                     .timestamp
                                     .timestamp_nanos_opt()
                                     .unwrap_or(0);
                                 final_assistant_message_id =
                                     Some(format!("{}:{seq}:{ts_ns}", agent_session_id.0,));
-                                // Issue #1337 codex round-2: pin the committed seq to the assistant
-                                // carrier row so `session_result.committed_seq` stays aligned with
-                                // `message_id`.
+                                // Issue #1337 codex round-2: pin the
+                                // committed seq to the assistant carrier
+                                // row so `session_result.committed_seq`
+                                // stays aligned with `message_id`. The
+                                // loop's outer `cursor` may advance to a
+                                // following tool row when the assistant
+                                // emitted `tool_calls`.
                                 final_assistant_committed_seq = Some(seq as u64);
                             }
                             if let Some(content) = preamble_assistant_content {
@@ -38801,16 +40582,66 @@ async fn run_standalone_turn(
                     let any_preamble_assistant_persisted =
                         last_persisted_preamble_assistant.is_some();
                     if let Some(message) = final_assistant {
-                        // Fleet-UX soak NEW-03: when the loop fabricated the synthesised
-                        // "Background work started for `<tool>`." ack, skip the JSONL persist
-                        // entirely (see the `skip_synthesized_spawn_only_ack` comment above for the
-                        // full rationale).
+                        // Fleet-UX soak NEW-03: when the loop fabricated
+                        // the synthesised "Background work started for
+                        // `<tool>`." ack, skip the JSONL persist
+                        // entirely (see the
+                        // `skip_synthesized_spawn_only_ack` comment
+                        // above for the full rationale).
+                        //
+                        // Codex P2 (rounds 1-2) on this PR: a
+                        // self-paced / `maintenance` loop firing a
+                        // BARE spawn_only call with NO LLM preamble
+                        // has only the synthesised ack as its
+                        // turn-final assistant content. If we skip
+                        // the ack persist AND leave
+                        // `final_assistant_persisted=false`,
+                        // `final_send` becomes `None`, the
+                        // history-fallback scan also finds no
+                        // non-empty row (because we skipped the
+                        // persist), and `apply_self_paced_response`
+                        // never fires. Since fire-time clears
+                        // `next_run_at_ms` until
+                        // `apply_self_paced_response` stamps a fresh
+                        // delay, the loop would stall.
+                        //
+                        // BUT codex round-2 caught the dual:
+                        // unconditionally flipping
+                        // `final_assistant_persisted` regresses
+                        // turns that DID emit a non-empty preamble
+                        // carrying a model-provided
+                        // `<<loop-next-in: 60s>>` hint. The post-turn
+                        // rescheduler would prefer the captured
+                        // (synthesised, hint-less) ack on the
+                        // oneshot over the persisted preamble's
+                        // hint, falling back to the 15-min default
+                        // and dropping the model's requested delay.
+                        //
+                        // So flip ONLY when no non-empty assistant
+                        // row landed during the preamble loop. With
+                        // a preamble row present, leave
+                        // `final_assistant_persisted` at false here
+                        // — the rescheduler walks history, picks the
+                        // preamble row, and honours its hint.
                         if skip_synthesized_spawn_only_ack {
-                            // Codex rounds 1-3 P2 on this PR: route a self-paced / `maintenance`
-                            // loop's reschedule signal deterministically WITHOUT touching the
-                            // unsafe history-fallback walk (whose `.last()` semantics can race with
-                            // a fast `BackgroundResultSender` row landing before the post-turn
-                            // block runs).
+                            // Codex rounds 1-3 P2 on this PR: route a
+                            // self-paced / `maintenance` loop's
+                            // reschedule signal deterministically WITHOUT
+                            // touching the unsafe history-fallback walk
+                            // (whose `.last()` semantics can race with a
+                            // fast `BackgroundResultSender` row landing
+                            // before the post-turn block runs).
+                            //
+                            // Strategy: always flip
+                            // `final_assistant_persisted` to true on
+                            // the skip path, and substitute the
+                            // captured_final_reply with the persisted
+                            // preamble's content when present
+                            // (round-3 fix) — or fall back to the
+                            // synth-ack text for a bare-spawn-only
+                            // turn (round-1 fix). See
+                            // `captured_final_reply_for_synth_ack_skip`
+                            // for the truth table.
                             debug!(
                                 session = %agent_session_id,
                                 preamble_present = %any_preamble_assistant_persisted,
@@ -38824,10 +40655,23 @@ async fn run_standalone_turn(
                             );
                             final_assistant_persisted = true;
                         } else {
-                            // The `final_assistant` row is the synthesised carrier of
-                            // `response.content`. By construction this is an Assistant row (so the
-                            // skip_internal_user_persist branch does not apply) and its content
-                            // equals `response.content` (so it is the final-assistant carrier).
+                            // The `final_assistant` row is the synthesised
+                            // carrier of `response.content`. By
+                            // construction this is an Assistant row (so
+                            // the skip_internal_user_persist branch does
+                            // not apply) and its content equals
+                            // `response.content` (so it is the
+                            // final-assistant carrier).
+                            //
+                            // NEW-16 codex review P1: extend the per-turn
+                            // cursor guard to cover the synthesised final
+                            // assistant row too. Treat it as VIRTUAL
+                            // index `response.messages.len()` — the slot
+                            // immediately past the last log row. If a
+                            // re-entry into this persist block sees the
+                            // cursor advanced to `messages.len() + 1`,
+                            // the final row has already been written and
+                            // the second invocation must skip.
                             let final_virtual_index = response.messages.len();
                             let cursor_already_at_final = {
                                 let c = persist_cursors.lock().await;
@@ -38882,20 +40726,25 @@ async fn run_standalone_turn(
                                         seq: seq as u64,
                                     });
                                     final_assistant_persisted = true;
-                                    // Issue #1332: stamp message_id for the synthesised
-                                    // final-assistant row too (parity with the carrier branch above
-                                    // so `done`'s `session_result` is populated whichever branch
-                                    // wrote the row).
+                                    // Issue #1332: stamp message_id for
+                                    // the synthesised final-assistant
+                                    // row too (parity with the carrier
+                                    // branch above so `done`'s
+                                    // `session_result` is populated
+                                    // whichever branch wrote the row).
                                     let ts_ns = saved_for_context
                                         .timestamp
                                         .timestamp_nanos_opt()
                                         .unwrap_or(0);
                                     final_assistant_message_id =
                                         Some(format!("{}:{seq}:{ts_ns}", agent_session_id.0,));
-                                    // Issue #1337 codex round-2: parity with the carrier branch —
-                                    // pin the committed seq to this synthesised assistant row so
-                                    // the consumer can build `TurnSessionResult` from a seq that
-                                    // actually points at the assistant row (not whatever last
+                                    // Issue #1337 codex round-2: parity
+                                    // with the carrier branch — pin the
+                                    // committed seq to this synthesised
+                                    // assistant row so the consumer can
+                                    // build `TurnSessionResult` from a
+                                    // seq that actually points at the
+                                    // assistant row (not whatever last
                                     // touched `cursor`).
                                     final_assistant_committed_seq = Some(seq as u64);
                                     }
@@ -38975,8 +40824,10 @@ async fn run_standalone_turn(
                             let model = request_agent.model_id();
                             (!model.is_empty()).then(|| model.to_string())
                         });
-                    // Attributed by the agent loop: each response priced at the model that produced
-                    // it.
+                    // Attributed by the agent loop: each response priced at
+                    // the model that produced it. Re-pricing the turn total
+                    // at the final model mispriced cross-model turns (codex
+                    // #1632 P1); the reprice fallback covers legacy paths.
                     let estimated_cost_usd = response.estimated_spend_usd.or_else(|| {
                         model.as_deref().and_then(model_pricing).map(|pricing| {
                             pricing.cost_with_cache_for_provider(
@@ -39021,8 +40872,18 @@ async fn run_standalone_turn(
                         );
                     }
                 }
-                // Issue #1332: include `message_id` so the consumer can build `TurnSessionResult`
-                // for the `turn/completed` lifecycle envelope.
+                // Issue #1332: include `message_id` so the consumer
+                // can build `TurnSessionResult` for the
+                // `turn/completed` lifecycle envelope. Absent when no
+                // final-assistant row persisted (no synthesis +
+                // skipped carrier + JSONL write failures).
+                //
+                // Issue #1337 codex round-2: also include
+                // `final_assistant_committed_seq` so the consumer can
+                // build `TurnSessionResult.committed_seq` from the
+                // assistant carrier's seq instead of the loop's last
+                // `cursor.seq` (which may point at a tool row when the
+                // assistant emitted `tool_calls`).
                 if let Some(error) = first_persistence_error {
                     let message = format!(
                         "OUP transcript persistence failed; streamed text is partial/degraded and the turn is not durably complete: {error:#}"
@@ -39086,8 +40947,12 @@ async fn run_standalone_turn(
                     "content": response.content,
                     "tokens_in": response.token_usage.input_tokens,
                     "tokens_out": response.token_usage.output_tokens,
-                    // Cache reads/writes are DISJOINT from `input_tokens` (anthropic: prompt =
-                    // input + cache_read + cache_creation).
+                    // #1650 — cache reads/writes are DISJOINT from
+                    // `input_tokens` (anthropic: prompt = input + cache_read
+                    // + cache_creation). They are still real tokens the goal
+                    // budget must count, so carry them for the goal
+                    // accountant. `tokens_in`/`tokens_out` keep their prior
+                    // meaning for every other consumer of this event.
                     "tokens_cache": (response.token_usage.cache_read_tokens as u64)
                         + (response.token_usage.cache_write_tokens as u64),
                     "token_usage": EnvelopeTokenUsage {
@@ -39110,15 +40975,38 @@ async fn run_standalone_turn(
                 .await;
             }
             Err(error) => {
-                // Signal the post-turn block that no LLM reply is available on the error path.
+                // #1134 — signal the post-turn block that no LLM reply
+                // is available on the error path. The receiver falls
+                // back to the session-history scan, matching the
+                // pre-#1134 behaviour.
                 let _ = final_reply_tx.send(None);
                 // No reply → no rich-output directive to dispatch.
                 let _ = visual_directive_tx.send(None);
-                // Codex round-2 MAJOR 2: prefer the typed user-actionable message over the raw LLM
-                // Display string.
+                // Codex round-2 MAJOR 2: prefer the typed user-actionable
+                // message over the raw LLM Display string. The agent
+                // loop's classifier (`HarnessError::classify_report` at
+                // loop_runner.rs:419) maps a raw `LlmError` to a
+                // user-friendly `HarnessError` variant whose
+                // `message()` says "top up or switch provider" /
+                // "check your API key" — but the loop currently bails
+                // with the ORIGINAL `eyre::Report` (still wrapping
+                // `LlmError`), so `error.to_string()` here would emit
+                // the raw `"API error (lane): provider quota exhausted
+                // — HTTP 403 ..."` instead. Downcast and re-classify
+                // so the SPA sees the actionable text.
                 let wire_message = classify_runtime_error_message(&error);
-                // The agent loop now attaches the turn's accumulated usage to the bailed error
-                // (`PartialTurnUsage`, via `attach_partial_usage`).
+                // #1969 — the agent loop now attaches the turn's accumulated
+                // usage to the bailed error (`PartialTurnUsage`, via
+                // `attach_partial_usage`). Surface it on the error event —
+                // mirroring the `done` event's `tokens_in`/`tokens_out`/
+                // `tokens_cache` — so the drain loop can fold it into
+                // `final_tokens_consumed`. Without this an errored/rate-limited
+                // peer or goal turn that burned real tokens before failing
+                // under-charges the goal by 0. `downcast_ref` still sees the
+                // carrier through the `LlmError` classification above (both stay
+                // reachable: `wrap_err` layers the carrier without hiding the
+                // inner error). Absent carrier (non-loop error) → zeros, the
+                // pre-#1969 behaviour.
                 let (err_tokens_in, err_tokens_out, err_tokens_cache) = error
                     .downcast_ref::<octos_agent::PartialTurnUsage>()
                     .map(|partial| {
@@ -39188,8 +41076,13 @@ async fn run_standalone_turn(
     let mut task_output_delta_tracker = TaskOutputDeltaTracker::default();
     let progress_context = ProgressMappingContext::new(session_id.clone(), turn_id.clone());
     let mut interrupt_observed = false;
-    // Fold the `done` event's `tokens_in + tokens_out` into a running total so the post-turn goal
-    // accountant can call `record_goal_turn(..., tokens_consumed, elapsed)` with real numbers.
+    // #1133 — fold the `done` event's `tokens_in + tokens_out` into a
+    // running total so the post-turn goal accountant can call
+    // `record_goal_turn(..., tokens_consumed, elapsed)` with real
+    // numbers. The agent_task only ever emits one `done` per turn (the
+    // outer match below breaks immediately), so this is effectively
+    // a once-write; using a mutable u64 keeps the wiring narrow and
+    // avoids a second pass through `response.token_usage`.
     let mut final_tokens_consumed: u64 = 0;
     // Only the current turn's committed final answer may claim completion.
     // Errored fragments and unrelated history rows are never candidates.
@@ -39211,7 +41104,10 @@ async fn run_standalone_turn(
     } else {
         None
     };
-    // Voice turn: marker-aware UI delta filter (#1477).
+    // Voice turn: marker-aware UI delta filter (#1477). Streams the reply to the
+    // chat bubble token-by-token while holding back the trailing
+    // `[[VISUAL:...]]` marker, so the live `message/delta` wire never carries the
+    // internal control protocol (durable surfaces are stripped in the agent task).
     let mut voice_assistant_iteration = None;
     let mut voice_delta_filter = if had_audio_input {
         Some(crate::api::voice_turn::VisibleDeltaFilter::new())
@@ -39338,8 +41234,16 @@ async fn run_standalone_turn(
                 if let Some(prompt) = dispatched_prompt.as_ref() {
                     prompt.persist(&session_id).await;
                 }
-                // The agent body ended but no terminal event made it through the drain (its send
-                // was shed past TERMINAL_SEND_BUDGET, or the task panicked).
+                // #2807 — the agent body ended but no terminal event made it
+                // through the drain (its send was shed past
+                // TERMINAL_SEND_BUDGET, or the task panicked). Terminate the
+                // turn here instead of parking in recv() forever: the rotator
+                // and the delivery worker keep the progress channel open, so
+                // `Closed` alone never fires. The shed terminal frame is
+                // disclosed by the replay_lossy counter flushed below. The
+                // closing work mirrors the error arm minus the event-carried
+                // fields (the goal sentinel died with the shed event; the
+                // usage below charges the live tracker instead, #2811).
                 final_tokens_consumed =
                     final_tokens_consumed.saturating_add(tracker_live_spend(&token_tracker));
                 let lost_message =
@@ -39427,14 +41331,18 @@ async fn run_standalone_turn(
                         }
                     }
                 }
-                // Capture the agent task's reported token spend for the post-turn goal accountant.
-                // The agent_task spawn builds this JSON from `response.token_usage` so we observe
-                // the SAME numbers that flow through the cost accountant / supervisor hooks.
+                // #1133 — capture the agent task's reported token spend
+                // for the post-turn goal accountant. The agent_task spawn
+                // builds this JSON from `response.token_usage` so we
+                // observe the SAME numbers that flow through the cost
+                // accountant / supervisor hooks. Saturating add keeps the
+                // accumulator total-safe for malformed payloads.
                 let tokens_in = event.get("tokens_in").and_then(Value::as_u64).unwrap_or(0);
                 let tokens_out = event.get("tokens_out").and_then(Value::as_u64).unwrap_or(0);
-                // Include cache reads/writes (disjoint from `tokens_in`) so a cache-heavy turn
-                // charges the goal its TRUE token cost instead of just the uncached suffix +
-                // output.
+                // #1650 — include cache reads/writes (disjoint from
+                // `tokens_in`) so a cache-heavy turn charges the goal its
+                // TRUE token cost instead of just the uncached suffix +
+                // output. Absent on older/malformed payloads → treated as 0.
                 let tokens_cache = event
                     .get("tokens_cache")
                     .and_then(Value::as_u64)
@@ -39443,16 +41351,30 @@ async fn run_standalone_turn(
                     .saturating_add(tokens_in)
                     .saturating_add(tokens_out)
                     .saturating_add(tokens_cache);
-                // Issue #1332: thread `done` payload data into the `turn/completed` lifecycle
-                // event. Tokens come from the same `response.token_usage` values the cost
-                // accountant sees; `session_result` is built from the cursor + message_id the
-                // persist block stamped when the final assistant row committed.
+                // Issue #1332: thread `done` payload data into the
+                // `turn/completed` lifecycle event. Tokens come from the
+                // same `response.token_usage` values the cost accountant
+                // sees; `session_result` is built from the cursor +
+                // message_id the persist block stamped when the final
+                // assistant row committed. The SSE bridge that
+                // originally fed these fields was removed in
+                // M9-α-5/α-6 (PR #855) — without this wiring the
+                // capability-gated fields stayed `None` for every
+                // WS-driven turn, leaving capability-aware clients
+                // unable to tell "no data" from "stub".
                 let done_cursor: Option<UiCursor> = event
                     .get("cursor")
                     .filter(|value| !value.is_null())
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
-                // Issue #1337 codex round-2: prefer the carrier-pinned committed_seq for
-                // `TurnSessionResult`.
+                // Issue #1337 codex round-2: prefer the carrier-pinned
+                // committed_seq for `TurnSessionResult`. The
+                // assistant-row carrier captures its seq at stamp time;
+                // the loop's `cursor` may have advanced past it onto a
+                // following tool row in the trimmed-dedupe path (where
+                // an assistant row with tool_calls is followed by tool
+                // rows). Building `session_result.committed_seq` from
+                // `cursor.seq` would break per-row identity because
+                // `message_id` still points at the assistant row.
                 let session_result = build_turn_session_result_from_done(&event);
                 if session_result.is_some() {
                     final_goal_reply = event
@@ -39470,8 +41392,11 @@ async fn run_standalone_turn(
                         .and_then(|usage| serde_json::from_value(usage.clone()).ok()),
                     partial_result: None,
                 };
-                // A peer session's terminal leaves its result on the blackboard (result.md beside
-                // the brief).
+                // #1801 v2: a peer session's terminal leaves its result on
+                // the blackboard (result.md beside the brief). #1965 — the
+                // turn's accumulated spend (folded from this `done` event
+                // just above) rides along so a goal-bound peer charges the
+                // master goal's budget.
                 if let Err(error) = state.ui_protocol.workspace_teams.record_result(
                     &session_runtime.profile.data_dir,
                     &session_runtime.workspace_root,
@@ -39499,8 +41424,10 @@ async fn run_standalone_turn(
                 // result still counts toward readiness (it does not block) but
                 // does not itself kick off a synthesis.
                 maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
-                // Also evaluate on the MASTER-idle edge. No-ops for a peer session (handled just
-                // above) and for a session with no fleet.
+                // #2003 — also evaluate on the MASTER-idle edge. No-ops for a peer
+                // session (handled just above) and for a session with no fleet.
+                // FIX-04: flush any accumulated drops before the lifecycle
+                // terminal so the client knows the cursor is incomplete.
                 flush_replay_lossy(&ws, &ledger, &session_id, &progress_dropped);
                 // #2244 — the turn reached its outcome; fire `on_turn_end`
                 // BEFORE the terminal frame (see the binding above).
@@ -39566,8 +41493,14 @@ async fn run_standalone_turn(
                     .and_then(Value::as_str)
                     .unwrap_or("turn failed")
                     .to_string();
-                // Fold the errored turn's accumulated usage into `final_tokens_consumed` BEFORE the
-                // peer-result write and the post-turn `record_goal_turn`, mirroring the `done` arm.
+                // #1969 — fold the errored turn's accumulated usage into
+                // `final_tokens_consumed` BEFORE the peer-result write and the
+                // post-turn `record_goal_turn`, mirroring the `done` arm. The
+                // agent loop now attaches the turn total to the bailed error
+                // and the agent task surfaces it on this event, so a peer/goal
+                // turn that burned tokens before failing charges its real spend
+                // instead of under-charging 0. Absent (older/malformed payload,
+                // or a non-loop error with no carrier) → 0, as before.
                 let tokens_in = event.get("tokens_in").and_then(Value::as_u64).unwrap_or(0);
                 let tokens_out = event.get("tokens_out").and_then(Value::as_u64).unwrap_or(0);
                 let tokens_cache = event
@@ -39626,9 +41559,10 @@ async fn run_standalone_turn(
                 } else {
                     TurnTerminalOutcome::Errored
                 };
-                // `final_tokens_consumed` now carries the errored turn's real accumulated spend
-                // (folded from this event's token fields just above), so a goal-bound peer that
-                // rate-limited mid-run charges the master goal instead of 0.
+                // #1965/#1969 — `final_tokens_consumed` now carries the errored
+                // turn's real accumulated spend (folded from this event's token
+                // fields just above), so a goal-bound peer that rate-limited
+                // mid-run charges the master goal instead of 0.
                 if let Err(error) = state.ui_protocol.workspace_teams.record_result(
                     &session_runtime.profile.data_dir,
                     &session_runtime.workspace_root,
@@ -39647,9 +41581,11 @@ async fn run_standalone_turn(
                     final_tokens_consumed,
                     peer_lifetime_turn.as_ref(),
                 );
-                // Codex #2 — an ERRORED/interrupted/rate-limited peer still wrote a result.md;
-                // evaluate the fleet here too so a fleet whose LAST peer errors still triggers
-                // synthesis (the error body is part of what the master consolidates).
+                // codex #2 — an ERRORED/interrupted/rate-limited peer still
+                // wrote a result.md; evaluate the fleet here too so a fleet
+                // whose LAST peer errors still triggers synthesis (the error
+                // body is part of what the master consolidates). Same fleet
+                // gate as the completed arm; no-op for non-peer sessions.
                 maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
                 // #2003 — also evaluate on the MASTER-idle edge. No-ops for a peer
                 // session (handled just above) and for a session with no fleet.
@@ -39699,10 +41635,11 @@ async fn run_standalone_turn(
                 break;
             }
             _ => {
-                // Voice turn: accumulate streamed `token` text and hand off each complete sentence
-                // to the FIFO TTS worker for immediate synthesis, AND emit the same text — minus
-                // the trailing `[[VISUAL:...]]` marker — as the UI `message/delta`, then SKIP the
-                // generic token forward so the raw marker never reaches the wire (#1477).
+                // Voice turn: accumulate streamed `token` text and hand off each
+                // complete sentence to the FIFO TTS worker for immediate synthesis,
+                // AND emit the same text — minus the trailing `[[VISUAL:...]]`
+                // marker — as the UI `message/delta`, then SKIP the generic token
+                // forward so the raw marker never reaches the wire (#1477).
                 if let (Some(tx), Some(sp), Some(uf)) = (
                     voice_tx.as_ref(),
                     voice_splitter.as_mut(),
@@ -39718,9 +41655,11 @@ async fn run_standalone_turn(
                             }
                             let visible = uf.push(t);
                             if !visible.is_empty() {
-                                // Dual-emit the canonical envelope so projection.envelope.v1
-                                // clients also receive the voice delta — a bare ephemeral send is
-                                // filtered out for them.
+                                // #1477 P2: dual-emit the canonical envelope so
+                                // projection.envelope.v1 clients also receive the
+                                // voice delta — a bare ephemeral send is filtered
+                                // out for them. Mirrors forward_progress_event's
+                                // MessageDelta handling (emit envelope, then legacy).
                                 let delta = UiNotification::MessageDelta(MessageDeltaEvent {
                                     session_id: session_id.clone(),
                                     topic: None,
@@ -39758,8 +41697,12 @@ async fn run_standalone_turn(
         }
     }
 
-    // An interrupt breaks the drain loop above before the done/error arm folds the turn's token
-    // usage, so `final_tokens_consumed` is still 0.
+    // #1969 — an interrupt breaks the drain loop above before the done/error
+    // arm folds the turn's token usage, so `final_tokens_consumed` is still 0.
+    // Read the live tracker so an INTERRUPTED master/peer goal turn charges its
+    // real partial spend via `record_goal_turn` below instead of 0. The
+    // interactive accountant below also charges actual consumed work; only
+    // completion-sentinel evaluation requires a Completed terminal.
     final_tokens_consumed =
         interrupted_goal_charge(interrupt_observed, final_tokens_consumed, &token_tracker);
     // Completed and errored peer turns charged in the terminal writer above.
@@ -39778,10 +41721,55 @@ async fn run_standalone_turn(
         tracing::warn!(slug, %error, "failed to charge interrupted peer token budget");
     }
 
-    // Interactive goal accountant.
+    // #1650 — interactive goal accountant. Placed HERE — immediately
+    // after the turn loop and BEFORE the voice-TTS / spawn_only
+    // post-terminal tail — so the (synchronous) charge lands while the
+    // window is short: a WebSocket close during the seconds-long TTS
+    // wait (`abort_connection_turns`) can't cancel the task before the
+    // goal is charged, and the ~2s scheduler tick can't drain a queued
+    // `GoalContinue` past a budget-crossing turn during that tail
+    // (codex P1). The remaining window — loop exit → this block — has no
+    // long awaits, so no in-flight guard (and its non-refcounted marker)
+    // is needed.
+    //
+    // The interactive charge is synchronous before terminal-state inspection.
+    // The autonomous accountant below still runs after the post-terminal tail;
+    // durable accounting across an abort of that tail is a separate concern.
+    //
+    // Fires only for a genuine interactive turn that had an active goal
+    // at turn start (`interactive_goal_id` is Some ⇒ `goal_context` is
+    // None AND not a master continuation): never a `GoalContinue`
+    // (charged by the accountant below) nor a `LoopFire` /
+    // `ChildCompleted` autonomous turn — loop work is not goal work.
+    //
+    // Accounting is DECOUPLED from marker ownership (codex P2): charge on
+    // `interactive_goal_id`, NOT on holding `_interactive_goal_guard`. The
+    // guard is best-effort protection — when we claimed it (the common
+    // case) it defers concurrent `GoalContinue` drains for the whole
+    // turn, closing the multi-threaded race. When another dispatcher
+    // already owned the marker we still charge: skipping would silently
+    // drop this completed turn's spend whenever the holder is a
+    // `LoopFire` / `ChildCompleted` / `External` continuation (which hold
+    // the marker but do NOT invoke the goal accountant). Charging then is
+    // still safe from a concurrent GoalContinue — that holder's own
+    // marker blocks drains while it runs — and the only residual is the
+    // inherent post-turn soft-cap overshoot (≤ one turn) shared with the
+    // autonomous path once the holder releases.
+    //
+    // Charge consumed work even on error/truncation/interruption. Completion
+    // claims are separate: they require the winning Completed terminal and
+    // the current turn's committed final reply, never a history fallback.
     if let Some(charge_goal_id) = interactive_goal_id.as_deref() {
-        // Charge on nonzero elapsed OR tokens (codex P2): a successful turn reporting zero token
-        // usage but nonzero wall-clock still advances `time_used_seconds` / `updated_at_ms`.
+        // Charge on nonzero elapsed OR tokens (codex P2): a
+        // successful turn reporting zero token usage but nonzero
+        // wall-clock still advances `time_used_seconds` /
+        // `updated_at_ms`. `charge_active_goal_tokens` binds to
+        // `charge_goal_id` and matches the profile, so a mid-turn
+        // goal replacement or a cross-tenant turn is rejected inside
+        // the helper. It touches ONLY `tokens_used` /
+        // `time_used_seconds` / `updated_at_ms` (plus the
+        // budget-limited flip on crossing): no rate-window or
+        // completion-sentinel machinery runs for a user-driven turn.
         let elapsed_seconds = interactive_turn_start
             .map(|start| start.elapsed().as_secs())
             .unwrap_or(0);
@@ -39799,11 +41787,29 @@ async fn run_standalone_turn(
                 goal_event_json,
             ) {
                 Ok(event) => {
-                    // Deliver to the OWNING connection via an ephemeral direct-send to `ws` (codex
-                    // P1): a durable ledger append is fanned to EVERY session subscriber by their
-                    // live forwarder, which does not filter on `profile_id`, and would leak this
-                    // profile's goal state to a different profile that co-opened the same
-                    // unprofiled session id.
+                    // Deliver to the OWNING connection via an
+                    // ephemeral direct-send to `ws` (codex P1): a
+                    // durable ledger append is fanned to EVERY
+                    // session subscriber by their live forwarder,
+                    // which does not filter on `profile_id`, and
+                    // would leak this profile's goal state to a
+                    // different profile that co-opened the same
+                    // unprofiled session id. `ws` is the turn's own
+                    // connection, already proven by the charge-side
+                    // profile match to belong to the goal's owner.
+                    //
+                    // A backpressure drop of a token-count update
+                    // self-heals: the next interactive turn re-pushes
+                    // the fresh count while the goal stays `active`.
+                    // The one exception (codex P2, tracked as a
+                    // follow-up) is the `budget_limited` TRANSITION
+                    // push — once the goal leaves `active`,
+                    // `active_goal_id` returns `None` and no later
+                    // turn re-pushes, so a dropped transition frame
+                    // leaves the chip stale until an explicit
+                    // `goal/get`. A durable-but-owning-connection-only
+                    // delivery (or a retry of the terminal transition)
+                    // would close it without reopening the leak.
                     let _ = send_notification_ephemeral(
                         &ws,
                         &ledger,
@@ -39819,16 +41825,29 @@ async fn run_standalone_turn(
                 }
             }
         }
-        // A completed interactive turn whose final reply claims `<goal:complete>` runs the
-        // INDEPENDENT verifier and, on a Done verdict, flips the bound goal to `complete` — parity
-        // with the autonomous `goal_context` accountant below, which was previously the ONLY
-        // sentinel path (an interactive completion claim did nothing unless the model used the
-        // `goal_update` tool).
+        // #1935 — interactive sentinel detection: a completed
+        // interactive turn whose final reply claims `<goal:complete>`
+        // runs the INDEPENDENT verifier and, on a Done verdict, flips
+        // the bound goal to `complete` — parity with the autonomous
+        // `goal_context` accountant below, which was previously the
+        // ONLY sentinel path (an interactive completion claim did
+        // nothing unless the model used the `goal_update` tool).
+        // Detection reads the final answer committed by THIS
+        // turn. Runs while the in-flight
+        // guard is still held, so a concurrent `GoalContinue` drain
+        // stays deferred until the verdict lands. The chip repaint is
+        // NOT pushed here — the unconditional interactive
+        // `SessionGoalUpdated` push at the end of this function emits
+        // the final snapshot (including the completion + the verifier
+        // charge) via the same `turn_pinned_goal_key`.
         let interactive_reply =
             goal_completion_reply(&*turn_state.lock().await, final_goal_reply.as_deref());
         if let Some(reply) = interactive_reply {
-            // Grade on the INDEPENDENT verifier lane when the profile configures one
-            // (`sub_providers` key `goal_verifier`); otherwise the turn's own provider.
+            // #1935 — grade on the INDEPENDENT verifier lane when the
+            // profile configures one (`sub_providers` key
+            // `goal_verifier`); otherwise the turn's own provider.
+            // Configured construction failures stay fail-closed rather
+            // than becoming an unconfigured self-grading fallback.
             let verifier_provider = crate::runtime::profile::select_goal_verifier_provider(
                 &session_runtime.profile.goal_verifier_llm,
                 llm_provider.clone(),
@@ -39840,8 +41859,9 @@ async fn run_standalone_turn(
                 &goal_charge_profile,
                 charge_goal_id,
                 &reply,
-                // The goal ledger lives under the PROFILE data dir, not the session store root (see
-                // the autonomous accountant's `goal_ledger_data_dir` note).
+                // #1957 (codex #1) — the goal ledger lives under the
+                // PROFILE data dir, not the session store root (see the
+                // autonomous accountant's `goal_ledger_data_dir` note).
                 Some(session_runtime.profile.data_dir.as_path()),
             )
             .await;
@@ -39863,9 +41883,13 @@ async fn run_standalone_turn(
             }
         }
     }
-    // Release the in-flight marker now that the charge has committed (goal already flipped
-    // `budget_limited` if it crossed) and BEFORE the voice-TTS / spawn_only tail + `evict_turn`, so
-    // a rapid follow-up interactive turn on this session can re-claim it.
+    // #1650 — release the in-flight marker now that the charge has
+    // committed (goal already flipped `budget_limited` if it crossed) and
+    // BEFORE the voice-TTS / spawn_only tail + `evict_turn`, so a rapid
+    // follow-up interactive turn on this session can re-claim it. A no-op
+    // when the guard is `None` (no goal, or a concurrent SessionActor
+    // continuation owned the marker). Early-return / cancellation paths
+    // that skip this still drop the guard via RAII.
     drop(interactive_goal_guard);
 
     // Voice turn: flush the trailing partial sentence (marker already held back
@@ -39888,8 +41912,9 @@ async fn run_standalone_turn(
             if !interrupt_observed {
                 let recovered = uf.finish();
                 if !recovered.is_empty() {
-                    // Dual-emit the envelope (see the streaming path above) so
-                    // projection.envelope.v1 clients also get the recovered tail delta.
+                    // #1477 P2: dual-emit the envelope (see the streaming path
+                    // above) so projection.envelope.v1 clients also get the
+                    // recovered tail delta.
                     let delta = UiNotification::MessageDelta(MessageDeltaEvent {
                         session_id: session_id.clone(),
                         topic: None,
@@ -39913,13 +41938,24 @@ async fn run_standalone_turn(
         {
             warn!(%error, "failed to record interrupted peer lifetime");
         }
-        // Fire the turn token FIRST so in-flight tool workers self-terminate (shell kills its
-        // process group) and record honest cancelled results, then give the agent task a bounded
-        // grace to wind down (the loop ends the turn at the next iteration boundary instead of
-        // starting another LLM call) BEFORE the hard abort.
+        // UPCR-2026-R4946304A (T-0241): fire the turn token FIRST so
+        // in-flight tool workers self-terminate (shell kills its process
+        // group) and record honest cancelled results, then give the agent
+        // task a bounded grace to wind down (the loop ends the turn at the
+        // next iteration boundary instead of starting another LLM call)
+        // BEFORE the hard abort. Without the grace the abort raced the
+        // cancelled-result recording and the transcript kept a dangling
+        // tool_call.
         turn_cancel.cancel();
-        // Host-routed calls run in their own tool tasks, which `agent_abort.abort()` does not
-        // reach.
+        // UPCR-2026-035: host-routed calls run in their own tool tasks, which
+        // `agent_abort.abort()` does not reach. End their waits FIRST — before
+        // the grace below: the host gets `peer/tool/cancel`, a non-read call
+        // is audited as an unknown outcome (not resent), and the call task
+        // returns promptly, which is exactly what lets the agent finish
+        // INSIDE the grace instead of being hard-aborted. (Firing this only
+        // after the grace raced the T-0241 tool-cancel drop: the guard was
+        // removed from the pending set first and the cancel — plus its
+        // `outcome: "unknown"` audit row — never landed.)
         crate::peers::host_tools::cancel_host_calls_for_turn(&session_id, &turn_id.0.to_string());
         // Stop the agent so any in-flight LLM/tool await unblocks promptly.
         if let Some(prompt) = dispatched_prompt.as_ref() {
@@ -39932,24 +41968,65 @@ async fn run_standalone_turn(
             let _ = tokio::time::timeout(TURN_TOOL_CANCEL_GRACE, agent_finished.clone()).await;
             agent_abort.abort();
         }
-        // Esc/`/stop`/`turn/interrupt` did not used to break a still-running `spawn_only`
-        // background task (e.g. `run_pipeline` / `deep_research`): those detach into their OWN
-        // `tokio::spawn` whose `JoinHandle` is dropped, not awaited, so `agent_task.abort()` above
-        // never touched them and a hung pipeline kept running for minutes after the user asked to
-        // stop.
+        // Esc/`/stop`/`turn/interrupt` did not used to break a still-running
+        // `spawn_only` background task (e.g. `run_pipeline` / `deep_research`):
+        // those detach into their OWN `tokio::spawn` whose `JoinHandle` is
+        // dropped, not awaited, so `agent_task.abort()` above never touched
+        // them and a hung pipeline kept running for minutes after the user
+        // asked to stop. Cancel every non-terminal background task this
+        // session registered (turns are serialized per session, so the live
+        // ones belong to the turn being interrupted). `supervisor.cancel`
+        // fires the per-task cancel token the spawn_only worker now races
+        // against (`agent/execution.rs`), dropping the in-flight pipeline /
+        // LLM / web_search future at its next poll. Idempotent: already-
+        // terminal tasks return `AlreadyTerminal` and are skipped.
         cancel_session_spawn_only_tasks(
             state.task_query_store.as_ref(),
             &tool_registry.supervisor(),
             &session_id,
         );
-        // The abort above killed the agent task before its end-of-turn persist loop could run, so
-        // the dispatched prompt was never durable and reload discarded its source-less ledger twin.
+        // #2831: the abort above killed the agent task before its
+        // end-of-turn persist loop could run, so the dispatched prompt was
+        // never durable and reload discarded its source-less ledger twin.
+        // Commit it before the terminal; a dying task that already
+        // persisted it (mid-persist interrupt race) is recognized under
+        // the session lock and skipped.
         if let Some(prompt) = dispatched_prompt.as_ref() {
             prompt.persist(&session_id).await;
         }
-        // A terminal mirror that lands AFTER this interrupt (task-status re-forward, restart replay
-        // into a fresh runtime) must not re-enter the session as a ChildCompleted /
-        // ScatterJoinComplete continuation — the user just asked for everything to stop.
+        // #1707 round 5 (board item #7): a terminal mirror that lands AFTER
+        // this interrupt (task-status re-forward, restart replay into a
+        // fresh runtime) must not re-enter the session as a
+        // ChildCompleted / ScatterJoinComplete continuation — the user just
+        // asked for everything to stop. Purge the session's pending
+        // terminal continuations under one state lock, tombstone them
+        // durably (single batched `record_continuations_coalesced`), and
+        // stamp the delivered marks so a same-process re-forward collapses.
+        // Scoped to the terminal pair only: GoalContinue/GoalWrapUp/LoopFire/
+        // External own their lifecycle (goal pause, loop delete, fleet
+        // outbox). Idempotent: a replayed interrupt finds nothing pending
+        // and returns 0.
+        //
+        // #1707 round 5 codex round 2 (board item #13) — the purge is scoped
+        // to the full `(session, profile, workspace)` triple, not the bare
+        // session id: a same-named session under another profile, or the same
+        // profile+session rebound to a different project folder
+        // (`sessions_in_cwd`), keeps its own pending terminal items. The
+        // profile is THIS turn's resolved runtime profile
+        // (`session_runtime.profile.profile_id`) — the same id every agent
+        // the turn spawned was registered with. The workspace is THIS turn's
+        // effective tool workspace (`session_runtime.workspace_root`), the
+        // same root the tool registry was bound to and the canonical cwd the
+        // children inherited (the continuations' `payload:workspace` stamps
+        // come from `agent.cwd`). An empty root string normalizes to `None`,
+        // matching unstamped items only.
+        //
+        // #21 (round-4, codex #17 B3) — BOTH endpoints now encode the root
+        // with `workspace_scope_encode` (hex of the raw OsStr bytes): the
+        // stamp side (peer task registration) and this purge side share one
+        // lossless representation, so a non-UTF-8 root stamps and purges as
+        // the SAME scope instead of one side collapsing to `None` via
+        // `to_str()` and silently widening the match.
         let purge_workspace = crate::peers::workspace_scope_encode(&session_runtime.workspace_root);
         let purged = default_agent_orchestrator().clear_pending_terminal_continuations_for_session(
             &session_id,
@@ -40004,10 +42081,12 @@ async fn run_standalone_turn(
             )
             .await;
         }
-        // Drain pending structured user-questions for the interrupted turn, mirroring the approval
-        // drain. Dropping each oneshot resolves the blocked `ask_user_question` tool to a
-        // `Cancelled` outcome; the turn then terminates via the `turn/error code=interrupted`
-        // emitted below.
+        // UPCR-2026-023: drain pending structured user-questions for the
+        // interrupted turn, mirroring the approval drain. Dropping each
+        // oneshot resolves the blocked `ask_user_question` tool to a
+        // `Cancelled` outcome; the turn then terminates via the
+        // `turn/error code=interrupted` emitted below. Each drained question
+        // also has its own durable terminal notification.
         cancel_turn_questions_durable(
             &ws,
             &ledger,
@@ -40035,7 +42114,11 @@ async fn run_standalone_turn(
         )
         .await
         .unwrap_or_else(report_terminal_delivery_error);
-        // The turn reached its outcome; fire `on_turn_end`.
+        // #2244 — the turn reached its outcome; fire `on_turn_end`. Unlike the
+        // done/error arms this fires AFTER the terminal frame: the interrupt
+        // handler is blocked on that frame within a 5s ack deadline
+        // (INTERRUPT_ACK_TIMEOUT), so an up-to-`timeout_ms` hook wait must not
+        // sit between the state flip and the ack.
         crate::session_actor::emit_lifecycle_hook_payload(
             turn_end_hooks.as_ref(),
             &session_id,
@@ -40045,9 +42128,14 @@ async fn run_standalone_turn(
             ),
         )
         .await;
-        // Codex #2 residual — a client-interrupted peer takes THIS branch, not the
-        // Completed/errored arms, so its fleet was never evaluated: a last interrupted peer could
-        // leave the fleet unsynthesized.
+        // codex #2 residual — a client-interrupted peer takes THIS branch, not
+        // the Completed/errored arms, so its fleet was never evaluated: a last
+        // interrupted peer could leave the fleet unsynthesized. Evaluate here
+        // too. An interrupt writes no fresh result.md, so if this was the peer's
+        // only turn the fleet-done check correctly HOLDS (it's not done); a
+        // persistent peer with a prior result is synthesized against that. The
+        // point is to not SKIP evaluation on the interrupt path. No-op for
+        // non-peer sessions.
         maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
         // #2003 — also evaluate on the MASTER-idle edge. No-ops for a peer
         // session (handled just above) and for a session with no fleet.
@@ -40109,19 +42197,34 @@ async fn run_standalone_turn(
     // subsequent persist activity rather than relying on a
     // cancellation-safe cleanup path.
 
-    // Emit a final `router/status` snapshot adjacent to `turn/completed` so clients see the actual
-    // provider that ran the turn + any breaker / lane-score deltas.
+    // Wave4-A: emit a final `router/status` snapshot adjacent to
+    // `turn/completed` so clients see the actual provider that ran
+    // the turn + any breaker / lane-score deltas. No-op when no
+    // AdaptiveRouter is attached.
     emit_router_status_durable(&ws, &ledger, &session_id, adaptive_router_ref.as_ref()).await;
 
-    // Tear down the failover forwarder task AND await its JoinHandle so the detached task cannot
-    // outlive the turn — without the await, the forwarder could keep forwarding to a half-torn-down
-    // writer.
+    // Wave4-A (Codex P1): tear down the failover forwarder task AND
+    // await its JoinHandle so the detached task cannot outlive the
+    // turn — without the await, the forwarder could keep forwarding
+    // to a half-torn-down writer.
     stop_failover_forwarder(failover_forwarder).await;
 
-    // Issue #961: when the LLM invoked a `spawn_only` tool (e.g. `run_pipeline`), the agent's main
-    // loop emits `done`/`error` and the function would otherwise return — but the spawned
-    // background task continues running for minutes, emitting `tool/progress` and `task/updated`
-    // events via the supervisor's `set_on_change` hook.
+    // Issue #961: when the LLM invoked a `spawn_only` tool (e.g.
+    // `run_pipeline`), the agent's main loop emits `done`/`error` and the
+    // function would otherwise return — but the spawned background task
+    // continues running for minutes, emitting `tool/progress` and
+    // `task/updated` events via the supervisor's `set_on_change` hook.
+    // Those events would be silently rejected with `Closed(..)` because
+    // `progress_rx` is about to drop. Hand the receiver to a detached
+    // drain task that keeps forwarding events until every sender clone
+    // is released (which happens when the spawn task's `bg_reporter` Arc
+    // drops at completion).
+    //
+    // We intentionally do NOT drain on `interrupt_observed`: the user
+    // asked us to stop, so further progress is moot. We also do NOT
+    // handle `done`/`error` event types in the drain — those are
+    // agent-main-loop terminal signals that have already been emitted
+    // above; the drain is strictly post-terminal.
     if !interrupt_observed && tool_registry.spawn_only_was_invoked() {
         let drain_ws = ws.clone();
         let drain_ledger = ledger.clone();
@@ -40137,9 +42240,10 @@ async fn run_standalone_turn(
                     Ok(value) => value,
                     Err(_) => continue,
                 };
-                // `done`/`error` were already emitted by the agent's main-loop terminal path;
-                // `token` would resurrect the now-completed foreground turn on legacy clients (the
-                // input-gate wedge).
+                // `done`/`error` were already emitted by the agent's
+                // main-loop terminal path; `token` would resurrect the
+                // now-completed foreground turn on legacy clients (the
+                // input-gate wedge). See `drain_should_skip_event`.
                 if drain_should_skip_event(event.get("type").and_then(Value::as_str)) {
                     continue;
                 }
@@ -40178,12 +42282,20 @@ async fn run_standalone_turn(
     // half is guaranteed to be either delivered or dropped — this
     // `await` will not block.
     let final_response_content: Option<String> = final_reply_rx.await.ok().flatten();
-    // Voice rich output (#1477): the directive was lifted + stripped inside the agent task; receive
-    // it here (`None` for text turns / replies with no marker).
+    // Voice rich output (#1477): the directive was lifted + stripped inside the
+    // agent task; receive it here (`None` for text turns / replies with no
+    // marker). `final_response_content` is now the clean spoken reply (marker
+    // already gone), so it doubles as the HTML author's "spoken_reply" context.
     let visual_directive = visual_directive_rx.await.ok().flatten();
 
-    // Voice exit intent (UPCR-2026-025): the agent task signalled whether the user asked to leave
-    // (the `[[EXIT]]` marker was lifted + stripped there).
+    // Voice exit intent (UPCR-2026-025): the agent task signalled whether the
+    // user asked to leave (the `[[EXIT]]` marker was lifted + stripped there).
+    // Receive the flag now, but DEFER emitting `voice/exit` until AFTER the
+    // farewell reply audio has been attached (the streamed path above, or the
+    // whole-reply fallback synth below) — review fix: emitting here would let a
+    // no-sentence-boundary reply's `voice/exit` reach the client before its
+    // farewell `file/attached`, so the client could navigate away before the
+    // goodbye is heard, violating the "farewell first" contract.
     let exit_requested = exit_directive_rx.await.unwrap_or(false);
 
     // Voice rich output: dispatch the in-band [[VISUAL]] directive.
@@ -40207,10 +42319,11 @@ async fn run_standalone_turn(
                 &turn_id,
                 directive.kind.as_str(),
             );
-            // Register the visual generation as a SUPERVISED background task (not a bare detached
-            // spawn) so it is observable in the admin dashboard, carries terminal status, and is
-            // cancelable — both via the session interrupt path (`cancel_session_spawn_only_tasks`)
-            // and its own cancel token, which the worker races below.
+            // #1477 P2: register the visual generation as a SUPERVISED background
+            // task (not a bare detached spawn) so it is observable in the admin
+            // dashboard, carries terminal status, and is cancelable — both via
+            // the session interrupt path (`cancel_session_spawn_only_tasks`) and
+            // its own cancel token, which the worker races below.
             let r_supervisor = tool_registry.supervisor();
             let r_task_call_id = format!("voice-visual-{}", uuid::Uuid::now_v7());
             // Register under the FULL session key (incl. any `#topic` /
@@ -40232,8 +42345,12 @@ async fn run_standalone_turn(
             let r_registry = tool_registry.clone();
             let r_transcript = voice_transcripts.join("\n");
             let r_spoken = final_response_content.clone().unwrap_or_default();
-            // This turn's camera frame(s) → forwarded to the Illustrated path as reference images
-            // so the generated illustration depicts the real subject in front of the camera.
+            // This turn's camera frame(s) → forwarded to the Illustrated path as
+            // reference images so the generated illustration depicts the real
+            // subject in front of the camera. Gated on the EXPLICIT live-video
+            // signal (#1478), consistent with the loop_runner video-call note —
+            // never inferred from "there's an image attached" (a voice note +
+            // uploaded image is not a live camera frame).
             let r_ref_images: Vec<String> = if params.live_video {
                 asr_media
                     .iter()
@@ -40246,9 +42363,11 @@ async fn run_standalone_turn(
             tracing::info!(
                 kind = ?directive.kind,
                 brief = %directive.brief,
-                // Diagnostics for camera-frame grounding: `live_video` is the explicit signal from
-                // the client; `ref_images` is how many camera frames are forwarded to the
-                // illustration generator.
+                // Diagnostics for camera-frame grounding: `live_video` is the
+                // explicit signal from the client; `ref_images` is how many
+                // camera frames are forwarded to the illustration generator.
+                // Both 0/false here means the generated image cannot be
+                // grounded on the real subject in front of the camera.
                 live_video = params.live_video,
                 ref_images = r_ref_images.len(),
                 "voice rich: dispatching visual directive"
@@ -40259,9 +42378,12 @@ async fn run_standalone_turn(
                 // (its `brief` is moved into the skill calls); needed for the
                 // typed `visual/succeeded` on the success branch.
                 let r_kind = directive.kind.as_str();
-                // Bound the background visual task. Image generation + HTML authoring are
-                // network/LLM calls with no other ceiling on this detached path, so cap them so a
-                // hung skill / provider cannot leak a task for the process lifetime.
+                // #1477 P2: bound the background visual task. Image generation +
+                // HTML authoring are network/LLM calls with no other ceiling on
+                // this detached path, so cap them so a hung skill / provider
+                // cannot leak a task for the process lifetime. On timeout we
+                // deliver nothing (observable via the warn below), matching the
+                // other failure branches.
                 const VISUAL_DISPATCH_TIMEOUT: std::time::Duration =
                     std::time::Duration::from_secs(180);
                 let produce = async {
@@ -40401,6 +42523,12 @@ async fn run_standalone_turn(
                     tracing::info!(files = ?rels, "voice rich: delivering artifact(s)");
                     r_supervisor.mark_completed(&r_task_id, rels.clone());
                     // Deliver the artifact(s) AND emit the typed success signal.
+                    // `file/attached` stays a pure artifact-delivery event; the
+                    // visual lifecycle terminates on `visual/succeeded` (#1477),
+                    // so the client never has to infer success from a file
+                    // extension — and the lifecycle survives a future
+                    // `projection.envelope.v1` cutover that supersedes
+                    // `file/attached`.
                     super::ui_protocol_alpha9_bridge::emit_files_attached_from_background(
                         &r_ledger,
                         &r_session,
@@ -40417,12 +42545,17 @@ async fn run_standalone_turn(
         }
     }
 
-    // ── 语音轮 TTS（serve 路径）──────────────────────────────────── 仅当本轮有音频输入（语音轮）时，把最终文本回复合成为音频并下发，
-    // 客户端据此自动播放。失败静默跳过，不影响文本回复。 下发复用既有 file/attached 机制（spawn_only / send_file 产物走的 同一条通路）：把合成出的
-    // .wav 写到 turn 的 workspace_root 下， 再通过 `emit_files_attached_from_background` 发一个 file/attached
-    // 信封。SPA 把它折进当前 assistant 消息的 `files`，并经 buildFileUrl 拉取（workspace_root 即 spawn_only
-    // 产物的同一可达目录）。 Fallback: only synthesize the whole reply at once if the sentence-streamed path
-    // above produced no audio (e.g. a reply with no sentence boundaries).
+    // ── 语音轮 TTS（serve 路径）────────────────────────────────────
+    // 仅当本轮有音频输入（语音轮）时，把最终文本回复合成为音频并下发，
+    // 客户端据此自动播放。失败静默跳过，不影响文本回复。
+    //
+    // 下发复用既有 file/attached 机制（spawn_only / send_file 产物走的
+    // 同一条通路）：把合成出的 .wav 写到 turn 的 workspace_root 下，
+    // 再通过 `emit_files_attached_from_background` 发一个 file/attached
+    // 信封。SPA 把它折进当前 assistant 消息的 `files`，并经 buildFileUrl
+    // 拉取（workspace_root 即 spawn_only 产物的同一可达目录）。
+    // Fallback: only synthesize the whole reply at once if the sentence-streamed
+    // path above produced no audio (e.g. a reply with no sentence boundaries).
     if had_audio_input && voice_streamed_count == 0 {
         if let Some(reply) = final_response_content.as_deref() {
             // Strip any in-band [[VISUAL:...]] marker so the fallback synth does
@@ -40470,9 +42603,13 @@ async fn run_standalone_turn(
         }
     }
 
-    // Voice exit intent (UPCR-2026-025): NOW that the farewell reply audio has been attached
-    // (streamed sentences awaited above, or the whole-reply fallback synth just above), emit the
-    // typed `voice/exit`.
+    // Voice exit intent (UPCR-2026-025): NOW that the farewell reply audio has
+    // been attached (streamed sentences awaited above, or the whole-reply
+    // fallback synth just above), emit the typed `voice/exit`. Emitting here —
+    // strictly AFTER the farewell `file/attached` — guarantees the client has
+    // the goodbye audio queued before it sees the exit signal, so it plays the
+    // farewell before leaving /voice (the events share the ordered ledger live
+    // path). No in-band marker is on the wire.
     if had_audio_input && !interrupt_observed && exit_requested {
         super::ui_protocol_alpha9_bridge::emit_voice_exit_from_background(
             &ledger,
@@ -40481,8 +42618,22 @@ async fn run_standalone_turn(
         );
     }
 
-    // Codex P1 re-review #2 — apply self-paced rescheduling AFTER the model reply has been
-    // persisted to the per-session session manager.
+    // #1128 codex P1 re-review #2 — apply self-paced rescheduling
+    // AFTER the model reply has been persisted to the per-session
+    // session manager. This is the AppUI parity for what
+    // `SessionActor::drain_master_continuations` does for the chat
+    // path.
+    //
+    // #1134 — prefer the captured `response.content` from the
+    // agent_task spawn. The session-history scan it replaces picks
+    // `.last()` of all non-empty assistant rows after `pre`; when a
+    // spawn_only / send_file path persists a background row AFTER
+    // the model's final reply, `.last()` selects the background row
+    // and `apply_self_paced_response` falls back to the default
+    // delay. The captured content is the actual EndTurn payload, so
+    // the `<<loop-next-in: ...>>` hint always wins. Fall back to the
+    // session-history scan ONLY if the oneshot didn't fire (interrupt
+    // / agent error path).
     if let (Some(loop_id), Some(pre)) = (
         loop_id_for_self_paced.as_ref(),
         pre_assistant_count_for_post_turn,
@@ -40548,15 +42699,34 @@ async fn run_standalone_turn(
     // to read post-abort — an interrupted turn simply does not exhaust the
     // goal's budget (tracked follow-up).
     if let Some(goal_ctx) = goal_context.as_ref() {
-        // The turn-start dispatch stamp can go stale on long goal turns (model + tool work > 30s
-        // exceeds GOAL_MIN_CONTINUATION_INTERVAL_MS).
+        // #1140 codex P2 re-review #2: the turn-start dispatch stamp
+        // can go stale on long goal turns (model + tool work > 30s
+        // exceeds GOAL_MIN_CONTINUATION_INTERVAL_MS). Refresh the
+        // timestamp IMMEDIATELY before the post-turn accountant runs
+        // so a scheduler tick landing in the gap between turn-terminal
+        // emission and `record_goal_turn` can't observe the goal as
+        // due. The refresh is a no-op if the goal was already
+        // transitioned (paused/complete), so it's safe to call
+        // unconditionally for goal_context turns. Note that
+        // `record_goal_turn` below also stamps `last_continued_at_ms
+        // = now`, but terminal-state inspection below can yield first.
+        // #1666 residue — the goal record lives under the cwd-scoped store key
+        // (`goal_ctx.goal_session_key`), NOT the plain wire `session_id` the
+        // turn runs under. Charge/complete the goal via the scoped key so a
+        // folder-A goal turn actually accrues its spend (a wire-keyed lookup
+        // would find nothing and the goal would recur past its budget forever).
         let goal_key = &goal_ctx.goal_session_key;
         default_agent_orchestrator()
             .record_goal_dispatch_timestamp_only(goal_key, &goal_ctx.profile_id);
         let assistant_reply =
             goal_completion_reply(&*turn_state.lock().await, final_goal_reply.as_deref());
-        // The goal ledger lives under the PROFILE data dir (`goal_get`, the peer-finding sync, and
-        // `GoalUpdateTool` all key off `profile.data_dir`), NOT the session store root.
+        // #1957 (codex #1) — the goal ledger lives under the PROFILE data dir
+        // (`goal_get`, the peer-finding sync, and `GoalUpdateTool` all key off
+        // `profile.data_dir`), NOT the session store root. Under
+        // `appui.sessions_in_cwd` the two diverge (`sessions_root` relocates to
+        // `<cwd>/.octos`), so resolving the ledger dir from the sessions manager
+        // would write a sentinel completion into a SPLIT ledger the master
+        // never reads. Pin it to the profile data dir.
         let goal_ledger_data_dir = session_runtime.profile.data_dir.clone();
         let elapsed_seconds = goal_turn_start
             .map(|start| start.elapsed().as_secs())
@@ -40565,39 +42735,58 @@ async fn run_standalone_turn(
         if let Some(snapshot) = orchestrator.record_goal_turn(
             goal_key,
             &goal_ctx.profile_id,
-            // A mid-turn clear(+recreate) settles the cleared goal's tombstone, never the
-            // replacement goal.
+            // #2066 round 2 (codex R1c) — goal-id-bound charge: a mid-turn
+            // clear(+recreate) settles the cleared goal's tombstone, never
+            // the replacement goal.
             goal_ctx.bound_goal_id.as_deref(),
             final_tokens_consumed,
             elapsed_seconds,
-            // The turn's charge settles additively into the durable goal ledger under the owning
-            // profile's data dir (the same dir the terminal reconcile below uses).
+            // #2083 — the turn's charge settles additively into the durable
+            // goal ledger under the owning profile's data dir (the same dir
+            // the terminal reconcile below uses).
             Some(goal_ledger_data_dir.as_path()),
         ) {
-            // A goal completed/blocked mid-turn froze its ledger tokens at the pre-completion
-            // total; reconcile the durable record with the full turn's spend now.
+            // #1982 — a goal completed/blocked mid-turn froze its ledger tokens
+            // at the pre-completion total; reconcile the durable record with the
+            // full turn's spend now.
             orchestrator.reconcile_terminal_goal_ledger(goal_key, &snapshot, &goal_ledger_data_dir);
         }
         if let Some(reply) = assistant_reply {
-            // Loop-engineering completion gate: only spend the INDEPENDENT verifier LLM call when
-            // the agent actually CLAIMS completion — and only when a goal snapshot exists to verify
-            // against.
+            // Loop-engineering completion gate: only spend the INDEPENDENT
+            // verifier LLM call when the agent actually CLAIMS completion —
+            // and only when a goal snapshot exists to verify against. The
+            // verifier judges the objective against the reply evidence and
+            // returns Done/NotDone; maybe_complete_goal_from_model then
+            // requires the sentinel AND a Done verdict AND a live record
+            // still matching the snapshot.
+            //
+            // #1935 codex round 3 (TOCTOU): goal_id + objective are captured
+            // together under ONE state lock (`goal_verification_snapshot`),
+            // so a clear/recreate between two separate reads can no longer
+            // pair the OLD objective with the NEW goal_id (or a
+            // same-objective recreate slip both checks). No goal / wrong
+            // profile ⇒ no snapshot ⇒ no verifier spend.
             let verification = if orchestrator.goal_completion_claimed(&reply) {
                 orchestrator.goal_verification_snapshot(goal_key, &goal_ctx.profile_id)
             } else {
                 None
             };
             if let Some(snapshot) = verification {
-                // Grade on the INDEPENDENT verifier lane when the profile configures one
-                // (`sub_providers` key `goal_verifier`); otherwise the turn's own provider,
-                // unchanged.
+                // #1935 — grade on the INDEPENDENT verifier lane when the
+                // profile configures one (`sub_providers` key `goal_verifier`);
+                // otherwise the turn's own provider, unchanged. Configured
+                // construction failures stay fail-closed.
                 let verifier_provider = crate::runtime::profile::select_goal_verifier_provider(
                     &session_runtime.profile.goal_verifier_llm,
                     llm_provider.clone(),
                 );
-                // The sentinel verifier runs AFTER the turn's routing scopes ended, so restore
-                // originating-session attribution around it (a failover would otherwise publish
-                // unattributed / under another session).
+                // #1958 (codex #3) — the sentinel verifier runs AFTER the turn's
+                // routing scopes ended, so restore originating-session
+                // attribution around it (a failover would otherwise publish
+                // unattributed / under another session). Autonomous turns are
+                // Normal policy, so only the router context needs restoring.
+                // evo-goal-verifier: the wrapper owns gate/charge/retry/ledger;
+                // per-attempt usage is charged inside it.
                 let outcome = octos_llm::with_router_context(
                     octos_llm::RouterContext {
                         session_id: Some(session_id.to_string()),
@@ -40628,9 +42817,10 @@ async fn run_standalone_turn(
                     // #1957 (codex #1) — sync a sentinel completion into the ledger.
                     Some(goal_ledger_data_dir.as_path()),
                 );
-                // Evo-goal-verifier M1 (cross A3): the AUTONOMOUS sentinel station also surfaces
-                // the structured failure kind — same canonical Display line, same ephemeral Warning
-                // channel, SessionGoalUpdated schema untouched.
+                // evo-goal-verifier M1 (cross A3): the AUTONOMOUS sentinel
+                // station also surfaces the structured failure kind — same
+                // canonical Display line, same ephemeral Warning channel,
+                // SessionGoalUpdated schema untouched.
                 if !outcome.is_done() {
                     tracing::warn!(
                         session_id = %session_id,
@@ -40645,9 +42835,13 @@ async fn run_standalone_turn(
                 }
             }
         }
-        // Push the post-turn goal snapshot to the OWNING connection so autonomous transitions
-        // repaint the chip live: complete (goal_update tool or sentinel), blocked (circuit
-        // breaker), budget_limited, and plain token-count growth.
+        // #1696/#1698 — push the post-turn goal snapshot to the OWNING
+        // connection so autonomous transitions repaint the chip live:
+        // complete (goal_update tool or sentinel), blocked (circuit
+        // breaker), budget_limited, and plain token-count growth. Same
+        // ephemeral owning-connection delivery as the interactive charge
+        // above — a durable append would fan the goal to every subscriber
+        // of an unprofiled shared session id regardless of profile.
         if let Some(goal_event_json) =
             orchestrator.session_goal_updated_event_json(goal_key, &goal_ctx.profile_id)
         {
@@ -40670,13 +42864,34 @@ async fn run_standalone_turn(
                 }
             }
         }
-        // Do NOT call `clear_goal_dispatch_in_flight` explicitly here. The RAII
-        // `GoalDispatchInFlightGuard` in the AppUI spawn closure clears the marker on Drop AFTER
-        // `run_standalone_turn` returns, which is the single canonical clear-point.
+        // #1140 codex P2 re-review #5: do NOT call
+        // `clear_goal_dispatch_in_flight` explicitly here. The RAII
+        // `GoalDispatchInFlightGuard` in the AppUI spawn closure
+        // clears the marker on Drop AFTER `run_standalone_turn`
+        // returns, which is the single canonical clear-point.
+        // Calling `clear_goal_dispatch_in_flight` here AND letting
+        // the guard fire on Drop opens a tiny race: between the
+        // explicit clear and the closure's actual return, a new
+        // AppUI tick can mark the session in-flight (mark/clear is
+        // not generation-scoped), and then the old guard's Drop
+        // wipes the NEW marker. Single-source-of-truth via the
+        // guard avoids that.
     }
 
-    // Peer-goal soak fix (bug 5): INTERACTIVE turns pass `goal_context = None`, so the post-turn
-    // chip repaint above (gated on `Some(goal_ctx)`) never runs.
+    // Peer-goal soak fix (bug 5): INTERACTIVE turns pass `goal_context = None`,
+    // so the post-turn chip repaint above (gated on `Some(goal_ctx)`) never
+    // runs. A model-driven `goal_update(complete|blocked)` during an
+    // interactive turn therefore left the goal chip stale at `active` while
+    // `goal_get` already reported `complete`. Emit the same ephemeral
+    // `SessionGoalUpdated` for interactive turns so the chip repaints live.
+    // Use the TURN-PINNED scoped key (codex High #3 — do not re-resolve the
+    // last-writer-wins scope map at turn end) and `usage_profile_id` (codex
+    // Med #4 — the runtime-resolved profile, which is `_main` for a
+    // profile-less session, not the `""` a raw `session_id.profile_id()` would
+    // yield → the `_main` goal would never match).
+    // `session_goal_updated_event_json` emits the wire id in the event for the
+    // client, and returns `None` (no emit) when this session has no goal, so a
+    // plain chat turn stays silent.
     if goal_context.is_none() {
         if let Some(goal_event_json) = default_agent_orchestrator()
             .session_goal_updated_event_json(&turn_pinned_goal_key, &usage_profile_id)
@@ -40948,8 +43163,10 @@ async fn try_emit_terminal(
     // flips to Terminal and BEFORE the terminal frame below — see
     // `settle_leftover_steers`.
     steer_buffer: Option<&octos_agent::SharedSteerBuffer>,
-    // Outer-loop #4 (§4.2): the peers root for a PEER session's build-cache slot release at an
-    // error or interrupted terminal.
+    // Outer-loop #4 (§4.2): the peers root for a PEER session's build-cache
+    // slot release at an error or interrupted terminal. `None` on paths that
+    // cannot be a peer turn (M9 fixtures, review scatter-join, slash
+    // dispatch) — those sessions hold no slot, so the release no-ops.
     peers_root: Option<&std::path::Path>,
 ) -> Result<(), SendError> {
     // Single terminal gate: state → Terminal, then the steer settlement
@@ -40976,8 +43193,9 @@ async fn try_emit_terminal(
             let details = completion_details.unwrap_or_default();
             let tokens_in = details.tokens_in;
             let tokens_out = details.tokens_out;
-            // The terminal frame goes through the offloaded lane so a stalled stdio host reader
-            // pins no executor worker while the drain loop emits it.
+            // #2807 — the terminal frame goes through the offloaded lane so a
+            // stalled stdio host reader pins no executor worker while the
+            // drain loop emits it.
             let result = send_notification_lifecycle_offloaded(
                 ws,
                 ledger,
@@ -40986,9 +43204,11 @@ async fn try_emit_terminal(
                     topic: None,
                     turn_id: turn_id.clone(),
                     cursor: details.cursor,
-                    // Addendum fields. The SSE bridge that originally fed `session_result` was
-                    // removed in M9-α-5/α-6 (PR #855); issue #1332 wires the same values straight
-                    // from the agent task's `done` event so the WS path is no longer dormant.
+                    // UPCR-2026-014 (M9-α-9) addendum fields. The SSE
+                    // bridge that originally fed `session_result` was
+                    // removed in M9-α-5/α-6 (PR #855); issue #1332 wires
+                    // the same values straight from the agent task's
+                    // `done` event so the WS path is no longer dormant.
                     tokens_in,
                     tokens_out,
                     session_result: details.session_result,
@@ -41334,7 +43554,12 @@ async fn forward_progress_event(
         &mut mapping,
     );
     for notification in mapping.notifications {
-        // Every legacy notification gets a canonical envelope appended to the ledger alongside it.
+        // UPCR-2026-014 M9-γ dual-emit: every legacy notification gets a
+        // canonical envelope appended to the ledger alongside it. The
+        // per-connection live filter (`live_event_passes_capability_filter`)
+        // routes each connection to exactly one shape: legacy clients see
+        // only the legacy notification, projection.envelope.v1 clients
+        // see only the envelope.
         emit_progress_envelope(
             ledger,
             session_id,
@@ -41989,10 +44214,20 @@ fn preview_frame_with_budget(text: String, max_bytes: usize, target_bytes: usize
     if text.len() <= max_bytes {
         return text;
     }
-    // The truncation below is hundreds of ms of pure CPU per multi-MB frame (parse + measure +
-    // full-tree walk + up to two full serializations; the structural fallback re-serializes per
-    // round), and every outbound frame flows through here on the connection task's executor —
-    // inlined, every task sharing that worker starves for the whole stretch.
+    // #2446: the truncation below is hundreds of ms of pure CPU per multi-MB
+    // frame (parse + measure + full-tree walk + up to two full
+    // serializations; the structural fallback re-serializes per round), and
+    // every outbound frame flows through here on the connection task's
+    // executor — inlined, every task sharing that worker starves for the
+    // whole stretch. Hand the stretch to the runtime: `block_in_place`
+    // parks this worker's scheduler so other tasks migrate while the
+    // truncation runs. `block_in_place` is only legal on a multi-threaded
+    // runtime worker — not on current-thread runtimes (panics), not inside
+    // a LocalSet (panics even under a multi-threaded handle; no LocalSet
+    // exists in this workspace today) — so anything else keeps the inline
+    // path. The output is byte-identical either way, only where it runs
+    // changes; if every worker is inside this preview at once, tasks wait
+    // just like the old inline behavior (never worse).
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| preview_uncapped_frame(text, target_bytes))
@@ -42091,8 +44326,10 @@ fn preview_uncapped_frame(text: String, target_bytes: usize) -> String {
         return serialized;
     }
 
-    // Still over target -> structural case (many huge sibling strings each stubbed, or giant
-    // non-string payload). Fall back to the array-shrink loop, reusing the original helpers.
+    // Still over target -> structural case (many huge sibling strings each
+    // stubbed, or giant non-string payload). Fall back to the array-shrink
+    // loop, reusing the original helpers. Bounded: each round removes >= 1
+    // element and there are finitely many.
     let mut rounds = 0usize;
     loop {
         rounds += 1;
@@ -42261,8 +44498,14 @@ fn shrink_largest_array(value: &mut Value) -> bool {
     let Some(Value::Array(items)) = field_at_path_mut(value, &array_path) else {
         return false;
     };
-    // Remove ~half of the elements from the middle, but always at least one and at least enough to
-    // make progress on a very large array.
+    // Remove ~half of the elements from the middle, but always at least one and
+    // at least enough to make progress on a very large array. Keep the head and
+    // tail so the start/end of the list survive.
+    // T-0281: the structural loop may shrink in several rounds. Fold any
+    // omission marker from a prior round into a running total FIRST (and remove
+    // it), so exactly ONE cumulative marker survives — a per-round marker would
+    // itself be dropped as a middle element on the next round, silently losing
+    // the earlier count.
     let mut prior_omitted = 0u64;
     items.retain(|el| {
         // Fold only the EXACT marker shape the writer emits (count u64 plus
@@ -42296,7 +44539,13 @@ fn shrink_largest_array(value: &mut Value) -> bool {
     let head = keep.div_ceil(2);
     let tail = keep - head;
     let total = items.len();
-    // Do NOT drop the middle silently.
+    // T-0281: do NOT drop the middle silently. Replace it with ONE omission
+    // marker element carrying the CUMULATIVE dropped count and the kept
+    // head/tail sizes, so the client can render "N rows omitted" instead of
+    // mistaking the bounded preview for the complete history. Additive (a new
+    // element shape under `__octos_preview_omitted__`); clients that predate it
+    // see one extra object row rather than a silent gap.
+    // UPCR-2026-R66A2FE31 (T-0281): bounded previews mark the omitted middle.
     let marker = serde_json::json!({
         "__octos_preview_omitted__": {
             "count": prior_omitted.saturating_add(drop_count as u64),
@@ -42587,9 +44836,14 @@ fn autonomy_rpc_notifications(method: &str, result: &Value) -> Vec<UiNotificatio
                 notifications.push(UiNotification::SessionGoalCleared(event));
             }
         }
-        // Codex P2: `loop/create` AND the `loop/pause` `loop/resume` `loop/delete` state controls
-        // all return a `loop` snapshot — emit a `loop/updated` so a UI tracking these notifications
-        // sees the new loop state without re-polling.
+        // Codex P2: `loop/create` AND the `loop/pause` `loop/resume`
+        // `loop/delete` state controls all return a `loop` snapshot — emit a
+        // `loop/updated` so a UI tracking these notifications sees the new
+        // loop state without re-polling. (`loop/fire_now` is deliberately NOT
+        // here: the single `loop/fired` for a manual fire is emitted once at
+        // the scheduler drain site, when the continuation actually fires, to
+        // avoid double-counting the fire — see
+        // `scheduled_continuation_notifications`.)
         methods::LOOP_CREATE
         | methods::LOOP_PAUSE
         | methods::LOOP_RESUME
@@ -42598,8 +44852,11 @@ fn autonomy_rpc_notifications(method: &str, result: &Value) -> Vec<UiNotificatio
                 notifications.push(UiNotification::LoopUpdated(event));
             }
         }
-        // Monitor create + pause/resume/delete all return a `monitor` snapshot; emit
-        // `monitor/updated` so a tracking UI sees the new state without re-polling.
+        // #1977 — monitor create + pause/resume/delete all return a
+        // `monitor` snapshot; emit `monitor/updated` so a tracking UI sees
+        // the new state without re-polling. `monitor/fired` and
+        // `monitor/expired` are emitted at their own runtime sites (the
+        // wake enqueue / the expiry sweep), never from an RPC result.
         methods::MONITOR_CREATE
         | methods::MONITOR_PAUSE
         | methods::MONITOR_RESUME
@@ -42761,11 +45018,12 @@ fn send_raw_notification_ephemeral(
     params: Value,
 ) -> Result<(), SendError> {
     use octos_core::ui_protocol::methods as ui_methods;
-    // Envelope-superseded legacy methods are off-limits to the raw helper — they MUST flow through
-    // the typed `UiNotification` path so `send_notification_ephemeral` /
-    // `send_notification_durable` / `send_notification_lifecycle` can apply the per-connection
-    // capability filter AND `emit_envelope_for_legacy_notification` can publish the canonical
-    // envelope dual-emit.
+    // Envelope-superseded legacy methods are off-limits to the raw
+    // helper — they MUST flow through the typed `UiNotification` path
+    // so `send_notification_ephemeral` / `send_notification_durable` /
+    // `send_notification_lifecycle` can apply the per-connection
+    // capability filter AND `emit_envelope_for_legacy_notification`
+    // can publish the canonical envelope dual-emit.
     if matches!(
         method,
         ui_methods::MESSAGE_DELTA
@@ -43008,8 +45266,11 @@ fn spawn_router_failover_forwarder(
         loop {
             match rx.recv().await {
                 Ok(event) => {
-                    // Codex P1: filter on originating_session_id. When the publisher provided a
-                    // session id, only forward events that match this forwarder's session.
+                    // Codex P1: filter on originating_session_id. When
+                    // the publisher provided a session id, only forward
+                    // events that match this forwarder's session. When
+                    // it didn't (test paths / CLI smoke), pass through
+                    // so headless tests still observe failover events.
                     if let Some(originating) = event.originating_session_id.as_deref() {
                         if originating != session_id_str {
                             continue;
@@ -43052,7 +45313,10 @@ fn spawn_router_failover_forwarder(
                             elapsed_ms: event.elapsed_ms,
                         },
                     );
-                    // Best-effort durable — failover events ledger for reconnect-replay.
+                    // Best-effort durable — failover events ledger for
+                    // reconnect-replay. Hard-close errors (FatalClosed,
+                    // Closed) mean the client is gone; break out so
+                    // this task can't outlive the connection (Codex P1).
                     match send_notification_durable(&ws, &ledger, notif) {
                         Ok(()) => {}
                         Err(SendError::FatalClosed) | Err(SendError::Closed) => {
@@ -43259,8 +45523,16 @@ fn close_ws_with_code(ws: &WsConnection, code: u16, reason: &str) -> Result<(), 
 /// Close frame would end the stdio writer loop (#2040).
 fn send_scope_error(ws: &WsConnection, id: String, error: RpcError) {
     let auth_violation = is_auth_scope_violation(&error);
-    // Codex BLOCK (2026-05-13): when the writer channel has just one free slot, the close-code is
-    // the load-bearing signal — the SPA uses it to detect auth-expiry and clear its token.
+    // Codex BLOCK (2026-05-13): when the writer channel has just one free
+    // slot, the close-code is the load-bearing signal — the SPA uses it to
+    // detect auth-expiry and clear its token. Enqueue the close FIRST so it
+    // survives backpressure even if the courtesy error envelope is dropped.
+    //
+    // #2040: the close is a WebSocket-only signal. A stdio connection has no
+    // auth identity (its scope comes from the session/open candidate, not a
+    // token), and a Close frame ends the stdio writer loop — dropping the
+    // error envelope queued behind it and tearing down the transport with
+    // the request unanswered. Stdio gets the error reply only.
     if auth_violation && !ws.is_stdio() {
         let _ = close_ws_with_code(ws, 1008, "auth_expired");
     }
@@ -43433,8 +45705,11 @@ fn goal_event_generation_admits(
     if generation <= last {
         return false;
     }
-    // Bound the process-global watermark map. There is no session-close hook here, so cap growth:
-    // once the map is large, drop the watermarks.
+    // #1959 (codex #7) — bound the process-global watermark map. There is no
+    // session-close hook here, so cap growth: once the map is large, drop the
+    // watermarks. A reset only re-admits the NEXT event per session (each event
+    // has a fresh higher generation), so the worst case is losing stale-drop
+    // protection for one racy window after a reset — far rarer than the leak.
     const MAX_TRACKED_SESSIONS: usize = 8192;
     if last_by_session.len() >= MAX_TRACKED_SESSIONS && !last_by_session.contains_key(session) {
         last_by_session.clear();
@@ -43563,16 +45838,26 @@ fn send_notification_ephemeral(
     if !goal_event_passes_generation_guard(&notification) {
         return Ok(());
     }
-    // Ephemeral frames are NOT appended to the ledger — they are explicitly non-durable per spec §
-    // 9. Drops never need a `replay_lossy` summary.
+    // Ephemeral frames are NOT appended to the ledger — they are explicitly
+    // non-durable per spec § 9. Drops never need a `replay_lossy` summary.
+    // Every legacy `message/delta` send funnels through here exactly once
+    // (the producing turn task's direct send) — feed the `session/btw`
+    // live-draft tail BEFORE the capability filter so envelope-negotiated
+    // connections still record it. TurnId keying isolates streams.
     if let UiNotification::MessageDelta(delta) = &notification {
         btw_live_draft_append(&delta.session_id, &delta.turn_id, &delta.text);
     }
     let method = notification.method().to_string();
-    // Codex #1336 round-2 BLOCKER 1: apply the per-connection capability filter to ephemeral direct
-    // sends too. `MessageDelta` is the load-bearing case — every keystroke from the LLM is an
-    // ephemeral direct send, and a `projection.envelope.v1` client expects the canonical envelope
-    // shape exclusively.
+    // Codex #1336 round-2 BLOCKER 1: apply the per-connection
+    // capability filter to ephemeral direct sends too. `MessageDelta`
+    // is the load-bearing case — every keystroke from the LLM is an
+    // ephemeral direct send, and a `projection.envelope.v1` client
+    // expects the canonical envelope shape exclusively.
+    //
+    // Ephemerals are NOT in the ledger so we wrap the notification in
+    // a synthetic `Notification` ledger event for the filter check
+    // only (it never reaches disk). This keeps the filter helper
+    // signature uniform across direct-send paths.
     let filter_event = UiProtocolLedgerEvent::Notification(notification.clone());
     let delivery_metric = ui_protocol_delivery_metric(&filter_event);
     if !direct_send_passes_capability_filter(ws, &filter_event) {
@@ -43611,12 +45896,20 @@ fn send_ledger_event_durable(
     // `event` already carries its cursor (set by the ledger before storage)
     // — pull a copy out before consuming the event into a frame.
     let cursor = ledger_event_cursor(&event);
-    // Codex #1336 round-2 BLOCKER 1: this helper is called from THREE paths — (a) the live
-    // forwarder, which already filters via `live_event_passes_capability_filter(features)` BEFORE
-    // invoking; (b) the session/open replay loop, which ALSO already filters before invoking; (c)
-    // handler-direct paths that flush a ledger event they just appended (progress status,
-    // opened-event, synthetic emits) — these always send shapes that aren't gated by
-    // `projection_envelope` (Progress, SessionOpened, etc.).
+    // Codex #1336 round-2 BLOCKER 1: this helper is called from THREE
+    // paths — (a) the live forwarder, which already filters via
+    // `live_event_passes_capability_filter(features)` BEFORE invoking;
+    // (b) the session/open replay loop, which ALSO already filters
+    // before invoking; (c) handler-direct paths that flush a ledger
+    // event they just appended (progress status, opened-event,
+    // synthetic emits) — these always send shapes that aren't gated
+    // by `projection_envelope` (Progress, SessionOpened, etc.).
+    // Adding a second filter pass here would double up with (a) +
+    // (b) — and in tests where the forwarder's `features` arg is set
+    // explicitly without syncing `WsConnection::live_features`, the
+    // second pass would drop events the forwarder approved. The
+    // `send_notification_*` family is where γ-cutover direct sends
+    // arrive and where the per-connection filter is applied.
     let frame = match frame_from_ledger(event) {
         Some(frame) => frame,
         None => return Err(SendError::BackpressureDrop),
@@ -43700,7 +45993,15 @@ fn ledger_event_method(event: &UiProtocolLedgerEvent) -> &'static str {
 }
 
 fn ledger_event_cursor(event: &UiProtocolLedgerEvent) -> Option<UiCursor> {
-    // Exhaustive on both `UiProtocolLedgerEvent` AND the inner `UiNotification`.
+    // #924 NIT 7: exhaustive on both `UiProtocolLedgerEvent` AND the
+    // inner `UiNotification`. A `_ => None` catchall would let a
+    // future cursor-bearing variant compile cleanly while silently
+    // being skipped for replay-lossy cursor extraction (#921 was
+    // exactly that bug for cursor-bearing notification variants).
+    // The rule for new variants: if you add a `cursor: UiCursor` or
+    // `cursor: Option<UiCursor>` field, add it here too. Variants
+    // whose "cursor" is an `OutputCursor` (task output stream) are
+    // explicitly NOT surfaced here — that's a separate replay channel.
     match event {
         UiProtocolLedgerEvent::Notification(notification) => match notification {
             UiNotification::SessionOpened(SessionOpened { cursor, .. }) => cursor.clone(),
@@ -43768,7 +46069,9 @@ fn ledger_event_cursor(event: &UiProtocolLedgerEvent) -> Option<UiCursor> {
             | UiNotification::MonitorUpdated(_)
             | UiNotification::MonitorFired(_)
             | UiNotification::MonitorExpired(_)
-            // Context lifecycle notifications carry context generation hashes, not replay cursors.
+            // M16 context lifecycle notifications carry context generation
+            // hashes, not replay cursors. The durable ledger cursor is on
+            // the surrounding LedgeredUiProtocolEvent.
             | UiNotification::ContextCompactionCompleted(_)
             | UiNotification::ContextCompactionStarted(_)
             | UiNotification::ContextNormalizationReported(_)
@@ -43783,8 +46086,9 @@ fn ledger_event_cursor(event: &UiProtocolLedgerEvent) -> Option<UiCursor> {
             // peer/closed likewise carries only teardown facts (slug / topic),
             // not a replay cursor — same authoritative-ledger-cursor rule.
             | UiNotification::PeerClosed(_)
-            // The human sink carries an origin + text + timestamp, not a replay cursor; the
-            // surrounding ledger event's cursor is what a reconnecting client resumes from.
+            // #2019: the human sink carries an origin + text + timestamp, not
+            // a replay cursor; the surrounding ledger event's cursor is what
+            // a reconnecting client resumes from.
             | UiNotification::BackgroundActivity(_) => None,
         },
         UiProtocolLedgerEvent::Progress(_) => None,
