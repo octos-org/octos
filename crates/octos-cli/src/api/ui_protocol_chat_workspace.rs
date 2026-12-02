@@ -39,13 +39,15 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          quoting counts, groups or totals, or use a reproducible calculation on the exact records \
          delivered. If verification is unavailable, refer to the file and omit unverified numbers. \
          Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
-         Compare source figures in this order in both the brief and the reply. First give each \
-         source and its exact counting phrase. Then give the arithmetic difference. Finally state \
-         what explains it, citing the source that says so. Without that evidence, finish with what \
-         remains unknown and what records would settle it. Use neutral headings in the user's \
-         language. In headings, tables and recaps, describe a difference in wording as such. \
-         Being listed in a bulletin establishes neither citywide coverage nor different counting rules. \
-         Keep ownership and overlap open as well. Label hypotheses locally when explicitly requested. \
+         If the sources do not explain a discrepancy, use the same three points in the brief and \
+         the reply: each source and its exact counting phrase, the arithmetic difference, and why \
+         the cause remains unknown. Keep each source's qualifiers with its figure throughout. \
+         Different wording is evidence only of how the counts were described. A claim that the \
+         counts use different rules, dates or populations needs the definitions from both sources. \
+         If either definition is missing, say whether the actual rules, dates or coverage differ \
+         is unknown. Leave ownership and overlap unknown unless a source establishes them. Apply \
+         this to headings, tables and recaps too. Cite any stated cause, and offer hypotheses only \
+         when asked for them, labeled as unverified where they appear. \
          When a user confirms the format in a later turn, reopen the original sources before writing. \
          Your previous draft is not a source.\n\n\
          For a file the user wants to forward or share, honor any specified format. ",
