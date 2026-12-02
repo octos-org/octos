@@ -85,9 +85,10 @@ JSON, images and `crates/octos-cli/static/`.
     more comment lines than code lines fails: deleting comments is not
     slimming (core maintainers can add `comment-cut-ok`).
 
-Only rule 6 (files over 1,500 lines) accepts the `core-review-ok`
-label when @BH3GEI added it and the author is @BH3GEI, @anantheparty or
-@ymote.
+`core-review-ok` exempts only the size limits: Markdown over 100 lines
+(rule 5), files over 1,500 lines and new files over 800 lines (rule 6). It
+counts only when @BH3GEI added it and the author is @BH3GEI, @anantheparty
+or @ymote. Rules 8, 9 and 11 have no label exemption.
 
 Rules 8–10 skip net-deletion PRs. See also the hard rules at the top of
 `AGENTS.md`.

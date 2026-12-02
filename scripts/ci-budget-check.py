@@ -89,7 +89,11 @@ if number:
     if any(f["status"] == "removed" for f in files) or grows < 0:
         if "how to revert" not in body.lower():
             errors.append("deletes code; body needs a 'How to Revert / Restore' section")
-    if sum(f["additions"] - f["deletions"] for f in files if f["filename"].endswith(".md")) > 100:
+    # core-review-ok counts only when BH3GEI added it, and only for trusted authors.
+    core_ok = author in TRUSTED and "core-review-ok" in labels and any(
+        e["event"] == "labeled" and e["label"]["name"] == "core-review-ok" and e["actor"]["login"] == "BH3GEI"
+        for e in gh(f"repos/{REPO}/issues/{number}/events?per_page=100"))
+    if sum(f["additions"] - f["deletions"] for f in files if f["filename"].endswith(".md")) > 100 and not core_ok:
         errors.append("more than 100 new lines of Markdown")
     if "allow-lint-ok" not in labels:
         for f in files:
@@ -97,12 +101,8 @@ if number:
                 if f["filename"].endswith(".rs") and line.startswith("+") and \
                         re.search(r"\btodo!\(|\bunimplemented!\(|#!?\[allow\([^)]*(dead_code|unused|clippy::)", line):
                     errors.append(f"{f['filename']}: {line[1:].strip()}")
-    # core-review-ok counts only when BH3GEI added it, and only for trusted authors.
-    core_ok = author in TRUSTED and "core-review-ok" in labels and any(
-        e["event"] == "labeled" and e["label"]["name"] == "core-review-ok" and e["actor"]["login"] == "BH3GEI"
-        for e in gh(f"repos/{REPO}/issues/{number}/events?per_page=100"))
     for f in source:
-        if f["status"] == "added" and f["additions"] > 800:
+        if f["status"] == "added" and f["additions"] > 800 and not core_ok:
             errors.append(f"new file {f['filename']} has {f['additions']} lines (max 800)")
         elif f["status"] != "added" and f["additions"] - f["deletions"] > 30:
             old = subprocess.run(["gh", "api", f"repos/{REPO}/contents/{f['filename']}?ref={pr['base']['sha']}",
