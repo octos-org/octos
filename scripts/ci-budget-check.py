@@ -30,7 +30,8 @@ MAX_DOC_LINES = 100
 LARGE_FILE = 1500
 MAX_LARGE_FILE_GROWTH = 30
 MAX_NEW_FILE = 800
-MAINTAINERS = {"BH3GEI", "anantheparty", "alan0x"}
+TRUSTED_AUTHORS = {"BH3GEI", "anantheparty", "ymote"}
+MAINTAINERS = {"BH3GEI", "anantheparty", "ymote", "alan0x"}
 LINT_DODGES = re.compile(r"^\+.*(\btodo!\s*\(|\bunimplemented!\s*\(|#!?\[allow\([^)]*(dead_code|unused|clippy::))")
 NOT_SOURCE = (".lock", "package-lock.json", ".md", ".svg", ".png", ".jpg", ".pdf", ".json")
 GENERATED = ("crates/octos-cli/static/",)
@@ -254,8 +255,8 @@ def check_pr():
                 fail(f"{f['filename']} ({size} lines) grows by {grow}; files over {LARGE_FILE} lines may only shrink (limit +{MAX_LARGE_FILE_GROWTH})")
 
     # 7. Outside authors need a maintainer approval to grow the source.
-    if src_add > src_del and author != OWNER and not (approvers() & MAINTAINERS):
-        fail(f"grows the source and {author} is not @{OWNER}; needs an APPROVED review on the current head from one of {sorted(MAINTAINERS)}")
+    if src_add > src_del and author not in TRUSTED_AUTHORS and not (approvers() & MAINTAINERS):
+        fail(f"grows the source and {author} is not one of {sorted(TRUSTED_AUTHORS)}; needs an APPROVED review on the current head from one of {sorted(MAINTAINERS)}")
 
 
 

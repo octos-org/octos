@@ -64,9 +64,10 @@ JSON, images and `crates/octos-cli/static/`.
    `#[allow(clippy::…)]` fail, unless @BH3GEI adds `allow-lint-ok`.
 6. A source file that already has more than 1,500 lines may grow by at most
    30 lines; a new source file has at most 800 lines.
-7. A PR that grows the source and is not authored by @BH3GEI needs an
-   APPROVED review on its current head from @BH3GEI, @anantheparty or
-   @alan0x. Net-deletion PRs and @BH3GEI's PRs merge with no review.
+7. A PR that grows the source and is not authored by @BH3GEI, @anantheparty
+   or @ymote needs an APPROVED review on its current head from @BH3GEI,
+   @anantheparty, @ymote or @alan0x. Their own PRs and net-deletion PRs
+   merge with no review.
 
 After editing the body, labels or reviews, re-run the failed `CI required`
 job.
