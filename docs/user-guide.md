@@ -22,12 +22,10 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
     - [Deep Search](#122-deep-search)
     - [Deep Crawl](#123-deep-crawl)
     - [Send Email](#124-send-email)
-    - [Account Manager](#125-account-manager)
     - [Clock](#126-clock)
     - [Weather](#127-weather)
     - [WeChat Bridge](#128-wechat-bridge)
     - [Smart Home](#129-smart-home)
-    - [Skill Evolve](#1210-skill-evolve)
     - [Harness Starters](#1211-harness-starters)
 13. [Platform Skills (ASR/TTS)](#13-platform-skills-asrtts)
 14. [Custom Skill Installation](#14-custom-skill-installation)
@@ -971,77 +969,7 @@ Sub-accounts are child bot instances that inherit their parent profile's LLM pro
 - **Inherits from parent:** LLM provider, model, API keys, fallback chain
 - **Has its own:** Data directory, sessions, memory, skills, system prompt, channels
 - **ID format:** `{parent-id}--{slug}` (e.g., `dspfac--work-bot`)
-- **Managed via:** The `manage_account` tool (available in-chat) or the admin API
-
-### 9.2 In-Chat Sub-Account Management
-
-The `account-manager` bundled skill provides the `manage_account` tool. Users can manage sub-accounts by chatting with their bot naturally:
-
-#### List Sub-Accounts
-
-```
-User: Show me all my sub-accounts
-
-Bot: [uses manage_account tool with action="list"]
-     Here are your sub-accounts:
-     1. work-bot (dspfac--work-bot) - Running
-     2. news-bot (dspfac--news-bot) - Stopped
-```
-
-#### Create a Sub-Account
-
-```
-User: Create a new sub-account called "coding assistant" with the system prompt
-      "You are a coding expert specializing in Rust and Python."
-      Connect it to Telegram with token 123:ABC...
-
-Bot: [uses manage_account tool with action="create"]
-     Created sub-account "coding assistant" (dspfac--coding-assistant).
-     Telegram channel configured. Starting...
-```
-
-#### Start / Stop / Restart
-
-```
-User: Stop the work-bot sub-account
-Bot: [uses manage_account with action="stop", sub_account_id="dspfac--work-bot"]
-     Stopped work-bot.
-
-User: Restart the news-bot
-Bot: [uses manage_account with action="restart", sub_account_id="dspfac--news-bot"]
-     Restarted news-bot.
-```
-
-#### Update Configuration
-
-```
-User: Update my work-bot to only allow messages from Telegram user 5460262597
-
-Bot: [uses manage_account with action="update", sub_account_id="dspfac--work-bot",
-      telegram_senders="5460262597"]
-     Updated work-bot: Telegram sender whitelist set to [5460262597].
-```
-
-#### Delete a Sub-Account
-
-```
-User: Delete the old-bot sub-account
-
-Bot: [uses manage_account with action="delete", sub_account_id="dspfac--old-bot"]
-     Deleted sub-account old-bot and all its data.
-```
-
-#### Get Sub-Account Info
-
-```
-User: Show me details about the work-bot
-
-Bot: [uses manage_account with action="info", sub_account_id="dspfac--work-bot"]
-     work-bot (dspfac--work-bot):
-     - Status: Running
-     - Channels: Telegram (allowed: 5460262597)
-     - System prompt: "You are a work assistant."
-```
+- **Managed via:** The admin API
 
 ---
 
@@ -1316,7 +1244,7 @@ Check for new issues in the GitHub repo and summarize any urgent ones.
 
 Bundled app skills ship as compiled binaries alongside the `octos` binary. On gateway startup they are written into `<octos_home>/bundled-app-skills/<name>/`, while operator or user customizations are installed into the active profile's `~/.octos/profiles/<profile>/data/skills/` directory so a re-deploy never overwrites them. The full list lives in `BUNDLED_APP_SKILLS` (`crates/octos-agent/src/bundled_app_skills.rs`):
 
-> **Bundled (auto-installed):** news, deep-search, deep-crawl, send-email, account-manager, time (binary `clock`), weather, smart-home, skill-evolve. Plus the platform-skill `voice`.
+> **Bundled (auto-installed):** news, deep-search, deep-crawl, send-email, time (binary `clock`), weather, smart-home. Plus the platform-skill `voice`.
 
 Sections 12.8 (WeChat Bridge) and 12.11 (Harness Starters) below describe **workspace example crates** under `crates/app-skills/` that are *not* in `BUNDLED_APP_SKILLS` — they ship in the source tree as templates / transport helpers, not as auto-installed runtime skills.
 
@@ -1569,39 +1497,6 @@ Bot: [uses send_email with attachments=[{path: "/path/to/report.pdf"}]]
 
 ---
 
-### 12.5 Account Manager
-
-**Tool name:** `manage_account`
-
-Manages sub-accounts under the current profile. See [Section 9](#9-sub-account-management) for detailed usage and examples.
-
-#### Actions
-
-| Action | Description |
-|--------|-------------|
-| `list` | List all sub-accounts |
-| `create` | Create a new sub-account |
-| `update` | Update sub-account settings |
-| `delete` | Delete a sub-account |
-| `info` | Get detailed sub-account info |
-| `start` | Start the sub-account's gateway |
-| `stop` | Stop the sub-account's gateway |
-| `restart` | Restart the sub-account's gateway |
-
-#### Sample Chat Usage
-
-```
-User: Create a sub-account for my work team with a Telegram bot
-
-Bot: [uses manage_account with action="create", name="work team",
-      system_prompt="You are a work assistant for the engineering team.",
-      telegram_token="123:ABC...", enable=true]
-     Created sub-account "work team" (mybot--work-team) and started it.
-     Telegram bot is now active.
-```
-
----
-
 ### 12.6 Clock
 
 **Tool name:** `get_time`
@@ -1737,24 +1632,6 @@ User: 把客厅的灯调暗一点
 Bot: [uses smart_home_control_device with device_id="lamp_1", params={"brightness": 30}]
      Sent to lamp_1: brightness=30
 ```
-
-### 12.10 Skill Evolve
-
-**Binary:** `skill-evolve`
-**Tool:** `skill_evolve` (single tool, foreground — not `spawn_only`)
-
-Manages **skill-evolution patches** that the runtime auto-generates whenever a plugin tool fails. Patches are proposed edits to a skill's `SKILL.md` that would have prevented the failure (clarified argument descriptions, missing trigger keywords, etc.). The agent invokes `skill_evolve` to inspect and act on the queue.
-
-`action` field selects the operation:
-
-| action | Effect |
-|---|---|
-| `list` | Show pending patches across all skills |
-| `apply` | Apply a queued patch to its target `SKILL.md` |
-| `discard` | Drop a queued patch without applying |
-| `consolidate` | Fold multiple related patches into a single edit |
-
-Patches are reviewed/applied through this tool — the skill does not self-modify silently. Useful when adapting a starter template to a specific deployment, or when a long-running deep-search session generated repeated friction-pattern feedback.
 
 ### 12.11 Harness Starters
 
@@ -2459,11 +2336,9 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 │   ├── deep-search/            # multi-step research (plugin protocol v2)
 │   ├── deep-crawl/             # site crawl + synthesis (plugin protocol v2)
 │   ├── send-email/             # SMTP send
-│   ├── account-manager/        # sub-account ops
 │   ├── time/                   # time / timezone (binary "clock")
 │   ├── weather/                # Open-Meteo weather
 │   ├── smart-home/             # List/control devices via profile bridge
-│   └── skill-evolve/           # SKILL.md patch queue (foreground)
 ├── skills/                     # User-installed custom skills (precedence:
 │   │                           #  project > profile > global; not overwritten
 │   │                           #  by re-deploy).
