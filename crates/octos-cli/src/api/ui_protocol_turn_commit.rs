@@ -259,7 +259,7 @@ async fn execute(
     }
     let ledger = event_ledger(state).await;
     let authorization =
-        authorize_existing_session_scope(state, &session, None, authenticated, routed)
+        authorize_existing_session_scope(state, &session, None, authenticated, routed, false)
             .await
             .map_err(|_| error(DENIED))?;
     let profile_id = workspace_profile_scope(authorization.profile_id.as_deref(), &session);

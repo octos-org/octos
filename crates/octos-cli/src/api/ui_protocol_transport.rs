@@ -12382,13 +12382,22 @@ async fn permission_profile_list_result(
         None,
         authenticated_profile_id,
         routing_profile_id,
+        true,
     ))
     .await?;
+    let profile_id = _authorization.profile_id.as_deref();
+    let data_dir = resolve_session_profile_runtime(state, profile_id)
+        .map(|runtime| runtime.data_dir.clone())
+        .unwrap_or_else(|| _authorization._sessions_guard.data_dir());
+    session_permission_profiles()
+        .reread_failed_write(&data_dir, profile_id, &params.session_id)
+        .await
+        .map_err(session_permission_error_to_rpc)?;
     ensure_session_permission_loaded_with_fallback(
         state,
         &params.session_id,
         _authorization.profile_id.as_deref(),
-        Some(_authorization._sessions_guard.data_dir()),
+        Some(data_dir),
     )
     .await?;
     let current = effective_session_permission_state(
@@ -12417,6 +12426,7 @@ async fn permission_profile_set_result(
         None,
         authenticated_profile_id,
         routing_profile_id,
+        false,
     ))
     .await?;
     let storage_session_id =
@@ -13081,6 +13091,7 @@ async fn raw_session_status_result(
         params.profile_id.as_deref(),
         authenticated_profile_id,
         connection_profile_id,
+        false,
     ))
     .await?;
     let profile_id = authorization
