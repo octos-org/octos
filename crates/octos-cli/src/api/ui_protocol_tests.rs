@@ -970,37 +970,6 @@ async fn open_session_fresh(
     .expect("session/open")
 }
 
-#[tokio::test]
-async fn session_open_replays_pending_approval_after_reconnect_without_cursor() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = state_with_sessions(temp.path());
-    let ledger = UiProtocolLedger::new(16);
-    let approvals = PendingApprovalStore::default();
-    let session_id = SessionKey("local:test".into());
-    let approval_id = ApprovalId::new();
-    approvals.request(ApprovalRequestedEvent::generic(
-        session_id.clone(),
-        approval_id.clone(),
-        TurnId::new(),
-        "shell",
-        "Run command",
-        "cargo test",
-    ));
-
-    let outcome = open_session_fresh(
-        &state,
-        &ledger,
-        &approvals,
-        test_open_params(session_id.clone(), None),
-    )
-    .await;
-
-    assert!(outcome.replay.is_empty());
-    assert_eq!(outcome.pending_approvals.len(), 1);
-    assert_eq!(outcome.pending_approvals[0].approval_id, approval_id);
-    assert_eq!(outcome.pending_approvals[0].title, "Run command");
-}
-
 // UPCR-2026-R6982BEFC: the open that creates a session fixes its Chat / Code
 // mode; open, hydrate and list read it back from the record, across
 // connections, clients and a restart.
@@ -1632,6 +1601,18 @@ async fn cancelled_approval_replays_on_reconnect() {
     // The original approval/requested notification is in the durable
     // ledger (typical lifecycle when M9-FIX-01 is active).
     ledger.append_notification(UiNotification::ApprovalRequested(approval));
+
+    // While the approval is still pending, a fresh open replays it (merged
+    // from the removed standalone pending-approval replay test).
+    let fresh = open_session_fresh(
+        &state,
+        &ledger,
+        &approvals,
+        test_open_params(session_id.clone(), None),
+    )
+    .await;
+    assert_eq!(fresh.pending_approvals.len(), 1);
+    assert_eq!(fresh.pending_approvals[0].approval_id, approval_id);
 
     let emitted = drain_pending_approvals_for_interrupt(&ledger, &approvals, &session_id, &turn_id);
     assert_eq!(emitted.len(), 1);

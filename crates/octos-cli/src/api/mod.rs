@@ -41,6 +41,7 @@ mod smart_home_bridge;
 mod smart_home_panel;
 pub(crate) mod solo_auth;
 pub(crate) mod static_files;
+pub mod storage_accounting;
 pub mod swarm;
 mod ui_protocol_alpha2_bridge;
 mod ui_protocol_alpha9_bridge;
@@ -362,6 +363,7 @@ pub struct AppState {
     pub allowlist_store: Option<Arc<LoginAllowlistStore>>,
     /// Persistent audit log for state-changing admin actions.
     pub admin_audit_store: Option<Arc<AdminAuditStore>>,
+    pub storage_cleanup_plans: std::sync::Mutex<storage_accounting::StorageCleanupPlans>,
     /// Auth manager for email OTP and sessions.
     pub auth_manager: Option<Arc<AuthManager>>,
     /// Shared HTTP client for webhook proxying.
@@ -578,6 +580,9 @@ impl AppState {
             user_store: None,
             allowlist_store: None,
             admin_audit_store: None,
+            storage_cleanup_plans: std::sync::Mutex::new(
+                storage_accounting::StorageCleanupPlans::new(),
+            ),
             auth_manager: None,
             http_client: reqwest::Client::new(),
             config_path: None,

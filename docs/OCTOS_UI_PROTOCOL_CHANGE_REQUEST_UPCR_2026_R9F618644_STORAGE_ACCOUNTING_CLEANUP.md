@@ -25,3 +25,21 @@ For snapshots, reuse the isolated snapshot store, its restore pins and object-re
 Servers can support reads without cleanup. Older connections retain a read-only listing subtotal and snapshot count. New clients show unknown for unavailable sizes and never approximate them from message count or encoded content. Gate mutation both at dispatch and in the client.
 
 Test two sessions sharing a workspace, a separate profile, attached data with shared ownership, a real zero and a failed measurement. Exercise cancellation, double submission, a stale plan, partial failure, pinned snapshots, active-session recreation and a retained user-file sentinel on Linux and macOS. Verify ordinary files are byte-identical, the latest restore point still works and retry cannot remove newly eligible items.
+
+## Wire freeze (T-0988 implementation)
+
+Methods advertised independently: `storage/usage`, plus capability features `storage.usage.v1` and `storage.cleanup.v1` (preview/apply ship together or not at all).
+
+`storage/usage` params `{profile_id?: string, session_id?: string}`. Result:
+```
+{ "profile_id": string, "session_id": string|null, "scanned_at": unix_seconds,
+  "categories": {
+    "workspace": Cat, "snapshots": Cat, "attachments": Cat,
+    "history": Cat, "deleted_session_residue": Cat } }
+Cat = { "bytes": u64|null, "reason": string|null, "shared": bool, "incomplete": bool }
+```
+`bytes: null` carries a machine-snake `reason` (`no_session`, `snapshots_disabled`, `no_workspace`, `scan_failed`); a genuine empty category is `0` with `reason: null`. No filenames or content anywhere.
+
+`storage/cleanup/preview` params `{profile_id?: string, target: "old_snapshots"|"deleted_session_residue", session_id?: string}` (`session_id` required for `old_snapshots`). Result `{target, owner_profile_id, session_id, eligible_count, estimated_bytes: u64|null, plan_id, expires_at}`. No client-supplied paths/refs/lists are accepted (400-invalid-params otherwise).
+
+`storage/cleanup/apply` params `{plan_id: string}` only. Result `{target, removed, skipped, released_bytes: u64|null, failures: [{"item": string, "reason": string}]}`. Error reasons in `error.data.reason`: `plan_unknown`, `plan_expired`, `plan_profile_mismatch`, `plan_stale`, `target_changed`. Reusing an applied plan returns its original result verbatim. Plans live 10 minutes server-side and are never persisted.

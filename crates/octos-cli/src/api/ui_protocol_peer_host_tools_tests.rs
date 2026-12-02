@@ -394,21 +394,6 @@ fn app_approver(
     })
 }
 
-async fn wait_for_pending(
-    contracts: &UiProtocolContractStores,
-    key: &SessionKey,
-) -> Vec<ApprovalRequestedEvent> {
-    let deadline = std::time::Instant::now() + TURN_ARRIVAL_BUDGET;
-    while std::time::Instant::now() < deadline {
-        let pending = contracts.approvals.pending_for_session(key);
-        if !pending.is_empty() {
-            return pending;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("no approval was raised");
-}
-
 #[tokio::test]
 async fn should_run_a_destructive_tool_only_after_the_persons_approval() {
     let fx = fixture().await;
@@ -448,7 +433,7 @@ async fn should_run_a_destructive_tool_only_after_the_persons_approval() {
             }),
         )
     };
-    let pending = wait_for_pending(&contracts, &key).await;
+    let pending = wait_for_pending_approval(&contracts, &key).await;
     assert_eq!(pending.len(), 1);
     let approval_id = pending[0].approval_id.clone();
 
@@ -555,7 +540,7 @@ async fn should_never_answer_or_remember_a_host_tool_approval_by_scope() {
             }),
         )
     };
-    let pending = wait_for_pending(&contracts, &key).await;
+    let pending = wait_for_pending_approval(&contracts, &key).await;
 
     // Answering with a scope decides this call only and records no scope.
     let mut params = ApprovalRespondParams::new(

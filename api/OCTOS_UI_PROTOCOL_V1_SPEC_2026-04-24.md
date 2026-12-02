@@ -695,6 +695,13 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   its undo point. The capability remains opt-in (`snapshots.enabled`) and
   default OFF; `snapshot/list` reports `enabled`/`available` honestly when
   it is off or git is unavailable.
+- `storage/usage`, `storage/cleanup/preview`, `storage/cleanup/apply`
+  (UPCR-2026-R9F618644 storage accounting and plan-bound, operator-confirmed
+  cleanup; usage returns per-category nonnegative logical bytes or null with
+  a reason — never filenames or content; preview enumerates the eligible set
+  server-side and returns a 10-minute opaque `plan_id`; apply revalidates
+  identity/scope/expiry under the same lifecycle and turn gates, never
+  deletes outside the plan, and replays the original result on retry).
 - `peer/prepare` (#1800 peer-agent spin-off staging: writes the durable task
   brief under the profile data dir (`peers/<slug>/brief.md`) and optionally
   creates a fenced git worktree on branch `peer/<slug>`; returns
