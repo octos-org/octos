@@ -719,15 +719,6 @@ pub enum PatchField<T> {
     Value(T),
 }
 
-impl<T> PatchField<T> {
-    pub fn into_value(self) -> Option<T> {
-        match self {
-            Self::Value(value) => Some(value),
-            Self::Absent | Self::Clear => None,
-        }
-    }
-}
-
 impl<'de, T> Deserialize<'de> for PatchField<T>
 where
     T: Deserialize<'de>,
