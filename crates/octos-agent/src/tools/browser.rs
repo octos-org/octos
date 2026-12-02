@@ -290,7 +290,7 @@ impl Tool for BrowserTool {
         if input.action == "close" {
             if let Some(browser) = &self.managed {
                 let _action = browser.action.lock().await;
-                browser.stop(None).await;
+                browser.stop(None, None).await;
             } else if let Some(session) = self.session.lock().await.take() {
                 session.shutdown().await;
             }
@@ -379,8 +379,9 @@ impl Tool for BrowserTool {
                     .rejected_navigation
                     .load(std::sync::atomic::Ordering::Acquire);
                 let result = Self::perform_action(&page, input).await?;
-                let committed = managed::document_url(&page).await?;
-                if committed != "about:blank" && !browser.config.allows(&committed) {
+                let committed = view::document(&page).await?;
+                if committed.address != "about:blank" && !browser.config.allows(&committed.address)
+                {
                     page.goto("about:blank").await?;
                     return Ok(failed_action(
                         "Navigation left the configured browser origins",
@@ -400,7 +401,7 @@ impl Tool for BrowserTool {
             return match tokio::time::timeout(timeout, run).await {
                 Ok(result) => result,
                 Err(_) => {
-                    browser.stop(None).await;
+                    browser.stop(None, Some("crashed")).await;
                     Ok(failed_action("Session browser action timed out"))
                 }
             };
