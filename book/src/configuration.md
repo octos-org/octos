@@ -236,7 +236,7 @@ public origin.
 
 ## Runtime Tool Profiles
 
-`octos chat` and `octos acp` resolve a **runtime profile** at startup that
+`octos chat` resolves a **runtime profile** at startup that
 controls tool authorization and agent setup. Model requests use a fixed set
 of common tools and dispatch gateways; optional schemas are returned through
 discovery instead of being serialized into every request.

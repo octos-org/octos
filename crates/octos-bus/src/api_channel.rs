@@ -67,11 +67,11 @@ pub enum TaskRelaunchOutcome {
 
 /// Callback that cancels a tracked task by id. Returns the structured
 /// outcome so the API channel can map it to an HTTP status code.
-pub type TaskCancelFn = dyn Fn(&str) -> TaskCancelOutcome + Send + Sync;
+pub(crate) type TaskCancelFn = dyn Fn(&str) -> TaskCancelOutcome + Send + Sync;
 
 /// Callback that relaunches a tracked task by id. The optional
 /// `from_node` argument mirrors `RelaunchOpts::from_node`.
-pub type TaskRelaunchFn = dyn Fn(&str, Option<&str>) -> TaskRelaunchOutcome + Send + Sync;
+pub(crate) type TaskRelaunchFn = dyn Fn(&str, Option<&str>) -> TaskRelaunchOutcome + Send + Sync;
 
 /// Callback invoked when a session is deleted via the API.
 /// The gateway runtime wires this to stop the session actor.
@@ -452,29 +452,6 @@ impl ApiChannel {
     pub fn with_on_session_deleted(mut self, f: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.on_session_deleted = Some(Arc::new(f));
         self
-    }
-
-    /// Test helper: subscribe to the watchers fanout for a (chat_id, topic)
-    /// without going through the HTTP `/sessions/:id/events/stream` handler.
-    /// Mirrors the subscribe path that the real SSE handler uses (see
-    /// `handle_session_event_stream`), so integration tests can assert that
-    /// outbound messages carrying `_session_result` metadata are broadcast
-    /// to watchers even when the primary turn's `pending` channel has
-    /// already been removed (FA-11 defect B regression guard).
-    #[doc(hidden)]
-    pub async fn subscribe_watcher_for_tests(
-        &self,
-        chat_id: &str,
-        topic: Option<&str>,
-    ) -> broadcast::Receiver<String> {
-        let mut watchers = self.watchers.lock().await;
-        watchers
-            .entry(watcher_key(chat_id, topic))
-            .or_insert_with(|| {
-                let (tx, _rx) = new_sse_channel();
-                tx
-            })
-            .subscribe()
     }
 
     fn session_artifact_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {

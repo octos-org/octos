@@ -93,13 +93,17 @@ if number:
                 if f["filename"].endswith(".rs") and line.startswith("+") and \
                         re.search(r"\btodo!\(|\bunimplemented!\(|#!?\[allow\([^)]*(dead_code|unused|clippy::)", line):
                     errors.append(f"{f['filename']}: {line[1:].strip()}")
+    # core-review-ok counts only when BH3GEI added it, and only for trusted authors.
+    core_ok = author in TRUSTED and "core-review-ok" in labels and any(
+        e["event"] == "labeled" and e["label"]["name"] == "core-review-ok" and e["actor"]["login"] == "BH3GEI"
+        for e in gh(f"repos/{REPO}/issues/{number}/events?per_page=100"))
     for f in source:
         if f["status"] == "added" and f["additions"] > 800:
             errors.append(f"new file {f['filename']} has {f['additions']} lines (max 800)")
         elif f["status"] != "added" and f["additions"] - f["deletions"] > 30:
             old = subprocess.run(["gh", "api", f"repos/{REPO}/contents/{f['filename']}?ref={pr['base']['sha']}",
                                   "-H", "Accept: application/vnd.github.raw"], capture_output=True, text=True).stdout
-            if old.count("\n") > 1500:
+            if old.count("\n") > 1500 and not core_ok:
                 errors.append(f"{f['filename']} is over 1500 lines and grows by {f['additions'] - f['deletions']} (max 30)")
     def words(name):
         return {w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)}
@@ -115,14 +119,21 @@ if number:
                 if re.search(r"\b(fn|struct|enum|trait|mod)\s+\w*smoke|^\+\s*(name:.*smoke|[\w-]*smoke[\w-]*:\s*$)", line, re.I):
                     errors.append(f"{path}: no smoke tests (Yao 12-01): {line[1:].strip()[:100]}")
                 m = re.search(r"\b(struct|enum|trait|mod)\s+(\w+)", line)
-                if m and words(m.group(2)) & CEREMONY:
+                if m and words(m.group(2)) & CEREMONY and not core_ok:
                     errors.append(f"{path}: new {m.group(1)} {m.group(2)}; no Gate/Latch/Receipt/Evidence/Contract-style wrappers")
             if f["status"] == "added" and "smoke" in path.lower():
                 errors.append(f"new file {path}; no smoke tests (Yao 12-01)")
-            if f["status"] == "added" and words(os.path.basename(path)) & CEREMONY:
+            if f["status"] == "added" and words(os.path.basename(path)) & CEREMONY and not core_ok:
                 errors.append(f"new file {path}; no Gate/Latch/Receipt/Evidence/Contract-style modules")
             if f["status"] == "added" and path.startswith(("scripts/", ".github/")) and author not in REVIEWERS:
                 errors.append(f"new file {path}; only core maintainers add scripts or CI files")
+    # Deleting comments to pad the line count (Yao 12-01 21:11).
+    removed = [line[1:].strip() for f in source for line in (f.get("patch") or "").splitlines()
+               if line.startswith("-") and not line.startswith("---") and line[1:].strip()]
+    comments = sum(line.startswith(("//", "/*")) for line in removed)
+    if comments > 300 and comments > len(removed) - comments and "comment-cut-ok" not in labels:
+        errors.append(f"deletes {comments} comment lines and only {len(removed) - comments} code lines; "
+                      "slimming by deleting comments does not count")
     if grows > 0 and author not in TRUSTED and not approved & REVIEWERS:
         errors.append(f"{author} grows the source; needs an approval on this head from one of {sorted(REVIEWERS)}")
 
