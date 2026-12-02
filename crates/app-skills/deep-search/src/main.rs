@@ -1320,79 +1320,18 @@ async fn ddg_search(query: &str, count: u8) -> Result<Vec<SearchHit>, String> {
     if octos_research::access::is_bot_challenge(&html) {
         return Err("DuckDuckGo answered with a bot check (not solved)".to_string());
     }
-    Ok(parse_ddg_results(&html, count as usize)
-        .into_iter()
-        .map(|(title, url, snippet)| SearchHit {
-            url,
-            title,
-            snippet,
-            provider: "duckduckgo".to_string(),
-            ..Default::default()
-        })
-        .collect())
-}
-
-fn parse_ddg_results(html: &str, max: usize) -> Vec<(String, String, String)> {
-    let mut results = Vec::new();
-    let marker = "class=\"result__a\"";
-    let mut search_from = 0;
-    while results.len() < max {
-        let pos = match html[search_from..].find(marker) {
-            Some(p) => search_from + p + marker.len(),
-            None => break,
-        };
-        search_from = pos;
-        let chunk = &html[pos..];
-        let raw_href = match extract_attr(chunk, "href=\"") {
-            Some(h) => h,
-            None => continue,
-        };
-        let url = decode_ddg_url(&raw_href);
-        if !url.starts_with("http") || url.contains("duckduckgo.com/y.js") {
-            continue;
-        }
-        let title = match chunk.find('>') {
-            Some(gt) => {
-                let after = &chunk[gt + 1..];
-                match after.find("</a>") {
-                    Some(end) => strip_tags(&after[..end]),
-                    None => continue,
-                }
-            }
-            None => continue,
-        };
-        if title.is_empty() {
-            continue;
-        }
-        let snippet_marker = "class=\"result__snippet\"";
-        let snippet = if let Some(sp) = chunk.find(snippet_marker) {
-            let after_marker = &chunk[sp + snippet_marker.len()..];
-            match after_marker.find('>') {
-                Some(gt) => {
-                    let content = &after_marker[gt + 1..];
-                    match content.find("</a>") {
-                        Some(end) => strip_tags(&content[..end]),
-                        None => String::new(),
-                    }
-                }
-                None => String::new(),
-            }
-        } else {
-            String::new()
-        };
-        results.push((title, url, snippet));
-    }
-    results
-}
-
-fn decode_ddg_url(raw: &str) -> String {
-    if let Some(start) = raw.find("uddg=") {
-        let encoded = &raw[start + 5..];
-        let end = encoded.find('&').unwrap_or(encoded.len());
-        urldecoded(&encoded[..end])
-    } else {
-        raw.to_string()
-    }
+    Ok(
+        octos_research::serp::parse_ddg_results(&html, count as usize)
+            .into_iter()
+            .map(|(title, url, snippet)| SearchHit {
+                url,
+                title,
+                snippet,
+                provider: "duckduckgo".to_string(),
+                ..Default::default()
+            })
+            .collect(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1905,62 +1844,6 @@ fn urlencoded(s: &str) -> String {
 }
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
-fn urldecoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hi = bytes.next().and_then(hex_val);
-            let lo = bytes.next().and_then(hex_val);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h << 4 | l) as char);
-            }
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn extract_attr(html: &str, prefix: &str) -> Option<String> {
-    let start = html.find(prefix)? + prefix.len();
-    let end = html[start..].find('"')? + start;
-    Some(decode_html_entities(&html[start..end]))
-}
-
-fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    decode_html_entities(out.trim())
-}
-
-fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&nbsp;", " ")
-}
 
 /// Normalize a URL for deduplication (strip fragment, trailing slash, lowercase host).
 fn normalize_url(url: &str) -> String {

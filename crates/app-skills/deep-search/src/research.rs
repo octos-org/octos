@@ -112,17 +112,7 @@ impl Options {
     /// Languages to search in: the requested ones, else a guess from the
     /// query script, else "provider default" (`None`).
     pub fn search_langs(&self, query: &str) -> Vec<Option<String>> {
-        let mut langs: Vec<Option<String>> = if self.filters.langs.is_empty() {
-            vec![octos_research::lang::guess_from_script(query).map(String::from)]
-        } else {
-            self.filters.langs.iter().cloned().map(Some).collect()
-        };
-        for l in self.query_by_lang.keys() {
-            if !langs.iter().flatten().any(|x| x == l) {
-                langs.push(Some(l.clone()));
-            }
-        }
-        langs
+        octos_research::lang::search_langs(&self.filters.langs, &self.query_by_lang, query)
     }
 
     /// The query for one language round.
