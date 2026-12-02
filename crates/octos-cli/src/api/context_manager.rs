@@ -615,19 +615,19 @@ pub(crate) struct ContextCompactionRecord {
     pub(crate) pinned_token_estimate: Option<usize>,
     #[serde(default)]
     pub(crate) budget_outcome: ContextCompactionBudgetOutcome,
-    /// Exact policy identity used for immediate-install idempotence.
+    /// Exact policy used for immediate-install idempotence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) policy_fingerprint: Option<String>,
+    pub(crate) policy: Option<CompactContextPolicy>,
     /// When set, automatic compaction remains suppressed while the active
     /// model-visible projection has this exact content hash. Appending or
     /// changing any source/context row naturally releases the suppression.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) retry_suppressed_projection_hash: Option<String>,
-    /// Identity of the compactable candidate prefix. Long turns can append
-    /// pinned tail rows without changing what a retry would summarize; this
-    /// prevents one failed/infeasible lifecycle pair per iteration.
+    /// The compactable candidate prefix. Long turns can append pinned tail
+    /// rows without changing what a retry would summarize; this prevents one
+    /// failed/infeasible lifecycle pair per iteration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) retry_suppressed_candidate_fingerprint: Option<String>,
+    pub(crate) retry_suppressed_candidate: Option<RetryCandidate>,
     pub(crate) error: Option<String>,
 }
 
@@ -961,31 +961,9 @@ fn verify_and_adopt_source_history(manager: &mut ContextManager, messages: &[Mes
     // them answers the question. The slow path below replays the whole history
     // through the recorder, which costs ~0.65 s on a 2 500-message session and
     // runs on EVERY `session/open`.
-    if source_history_fingerprint_enabled()
-        && let Some(chain) = manager.source_history()
-        && chain
-            .ledger
-            .is_none_or(|witness| witness == manager.source_ledger_witness())
-    {
-        let covered =
-            chain.messages == messages.len() && chain.digest == source_history_digest(messages);
-        if !covered {
-            // A miss pays the very replay this chain exists to avoid, so make
-            // it observable instead of a silent slowdown.
-            tracing::debug!(
-                chain_messages = chain.messages,
-                history_messages = messages.len(),
-                "context ledger chain does not match durable history; replaying"
-            );
-        }
-        if covered && chain.ledger.is_none() {
-            manager.source_history = manager.witnessed_source_history(Some(chain));
-            manager.snapshot_repaired = true;
-        }
-        return covered;
+    if let Some(chain) = manager.source_history() {
+        return chain.messages == messages.len() && chain.digest == source_history_digest(messages);
     }
-    #[cfg(test)]
-    REPLAYED_COVERAGE_CHECKS.with(|count| count.set(count.get() + 1));
     let expected = ContextManager::from_session_history(
         manager.session_id.clone(),
         manager.thread_id.clone(),
@@ -998,23 +976,6 @@ fn verify_and_adopt_source_history(manager: &mut ContextManager, messages: &[Mes
     }
     manager.adopt_verified_source_history(messages);
     true
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many coverage checks fell through to the replay, per test thread.
-    /// Lets a test assert the fast path was actually taken, so deleting it
-    /// fails the suite. Thread-local: the suite runs tests in parallel.
-    static REPLAYED_COVERAGE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Kill switch for the source-history fast path: set
-/// `OCTOS_CONTEXT_FINGERPRINT=0` to force the exact replay on every check.
-fn source_history_fingerprint_enabled() -> bool {
-    !matches!(
-        std::env::var("OCTOS_CONTEXT_FINGERPRINT").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
 }
 
 /// A ledger's record of exactly which durable messages it consumed.
@@ -1035,22 +996,6 @@ pub(crate) struct SourceHistoryChain {
     pub(crate) messages: usize,
     /// Chain digest over exactly those messages, in order.
     pub(crate) digest: String,
-    /// The ledger shape the chain was written against. The chain is the
-    /// writer's claim; this makes the LEDGER corroborate it, so a snapshot
-    /// that lost or gained source rows without the chain noticing — a future
-    /// writer bug, an edited file — falls back to the replay instead of
-    /// loading silently. Absent on chains written before this field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ledger: Option<SourceLedgerWitness>,
-}
-
-/// The shape of the ledger a [`SourceHistoryChain`] was written against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SourceLedgerWitness {
-    /// Rows carrying a source ref.
-    pub(crate) source_rows: usize,
-    /// Highest source seq among them, if any.
-    pub(crate) watermark: Option<usize>,
 }
 
 /// Seed of an empty chain.
@@ -1149,25 +1094,30 @@ fn coalesce_goal_snapshot_revisions(items: &mut Vec<TranscriptItem>) {
     items.retain(|item| !superseded.contains(&item.id));
 }
 
-/// Identity of what an automatic compaction pass under `policy` would
-/// summarize. Two passes with the same fingerprint select the same candidate
-/// rows under the same budgets, so a retry cannot succeed where the previous
-/// pass failed or stayed infeasible.
-fn compaction_candidate_fingerprint_for(
+/// What an automatic compaction pass under `policy` would summarize. Two
+/// passes with the same candidate select the same rows under the same
+/// budgets, so a retry cannot succeed where the previous pass failed or
+/// stayed infeasible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RetryCandidate {
+    target_tokens_after_compaction: Option<usize>,
+    keep_recent_tokens: Option<usize>,
+    keep_recent_items: usize,
+    include_reasoning_in_budget: bool,
+    dropped_item_ids: Vec<TranscriptItemId>,
+}
+
+fn compaction_candidate_for(
     policy: &CompactContextPolicy,
     dropped_item_ids: &[TranscriptItemId],
-) -> String {
-    hash_json(&json!({
-        "schema": "octos.context-compaction-candidate.v1",
-        "target_tokens_after_compaction": policy.target_tokens_after_compaction,
-        "keep_recent_tokens": policy.keep_recent_tokens,
-        "keep_recent_items": policy.keep_recent_items,
-        "include_reasoning_in_budget": policy.include_reasoning_in_budget,
-        "dropped_item_ids": dropped_item_ids
-            .iter()
-            .map(TranscriptItemId::as_str)
-            .collect::<Vec<_>>(),
-    }))
+) -> RetryCandidate {
+    RetryCandidate {
+        target_tokens_after_compaction: policy.target_tokens_after_compaction,
+        keep_recent_tokens: policy.keep_recent_tokens,
+        keep_recent_items: policy.keep_recent_items,
+        include_reasoning_in_budget: policy.include_reasoning_in_budget,
+        dropped_item_ids: dropped_item_ids.to_vec(),
+    }
 }
 
 fn transcript_hash_for_projection(
@@ -1516,10 +1466,6 @@ impl ContextManager {
             source_history: Some(SourceHistoryChain {
                 messages: 0,
                 digest: EMPTY_SOURCE_HISTORY_DIGEST.to_owned(),
-                ledger: Some(SourceLedgerWitness {
-                    source_rows: 0,
-                    watermark: None,
-                }),
             }),
             snapshot_repaired: false,
         }
@@ -1745,9 +1691,9 @@ impl ContextManager {
         })
     }
 
-    fn compaction_candidate_fingerprint(&self, policy: &CompactContextPolicy) -> String {
+    fn compaction_candidate(&self, policy: &CompactContextPolicy) -> RetryCandidate {
         let (_, _, dropped_item_ids) = self.compaction_replacement_items(policy);
-        compaction_candidate_fingerprint_for(policy, &dropped_item_ids)
+        compaction_candidate_for(policy, &dropped_item_ids)
     }
 
     /// Whether an automatic pass under `policy` can do anything a previous
@@ -1756,10 +1702,12 @@ impl ContextManager {
     /// not the compactable prefix.
     #[cfg(feature = "api")]
     pub(crate) fn should_retry_compaction(&self, policy: &CompactContextPolicy) -> bool {
-        let fingerprint = self.compaction_candidate_fingerprint(policy);
-        !self.compactions.iter().rev().any(|record| {
-            record.retry_suppressed_candidate_fingerprint.as_deref() == Some(fingerprint.as_str())
-        })
+        let candidate = self.compaction_candidate(policy);
+        !self
+            .compactions
+            .iter()
+            .rev()
+            .any(|record| record.retry_suppressed_candidate.as_ref() == Some(&candidate))
     }
 
     /// Deterministic semantic-block projection of the active item vector.
@@ -1963,30 +1911,6 @@ impl ContextManager {
         self.source_history.clone()
     }
 
-    /// The ledger shape a chain is checked against (see [`SourceLedgerWitness`]).
-    fn source_ledger_witness(&self) -> SourceLedgerWitness {
-        SourceLedgerWitness {
-            source_rows: self
-                .ledger_items
-                .iter()
-                .filter(|item| item.source_ref.is_some())
-                .count(),
-            watermark: self.source_high_watermark(),
-        }
-    }
-
-    /// Stamp a freshly advanced chain with the ledger it now describes.
-    fn witnessed_source_history(
-        &self,
-        chain: Option<SourceHistoryChain>,
-    ) -> Option<SourceHistoryChain> {
-        let witness = self.source_ledger_witness();
-        chain.map(|chain| SourceHistoryChain {
-            ledger: Some(witness),
-            ..chain
-        })
-    }
-
     /// Adopt `messages` as this ledger's source history.
     ///
     /// Only for a caller that has just PROVEN coverage by the exact replay: a
@@ -1997,7 +1921,6 @@ impl ContextManager {
         let adopted = SourceHistoryChain {
             messages: messages.len(),
             digest: source_history_digest(messages),
-            ledger: Some(self.source_ledger_witness()),
         };
         self.snapshot_repaired |= self.source_history.as_ref() != Some(&adopted);
         self.source_history = Some(adopted);
@@ -2022,8 +1945,6 @@ impl ContextManager {
             .map(|chain| SourceHistoryChain {
                 messages: chain.messages + 1,
                 digest: extend_source_history_digest(&chain.digest, message),
-                // Witnessed by the caller once this message's rows are in.
-                ledger: None,
             })
     }
 
@@ -2385,7 +2306,7 @@ impl ContextManager {
                 source_event_kind: message.role.as_str().to_owned(),
             }),
         );
-        self.source_history = self.witnessed_source_history(advanced);
+        self.source_history = advanced;
         recorded
     }
 
@@ -2399,7 +2320,7 @@ impl ContextManager {
         // for every durable row, so the chain lives or dies here.
         let advanced = self.advanced_source_history(source_seq, message);
         let recorded = self.record_merged_prompt_equivalent_inner(message, source_seq, true);
-        self.source_history = self.witnessed_source_history(advanced);
+        self.source_history = advanced;
         recorded
     }
 
@@ -2416,7 +2337,7 @@ impl ContextManager {
     ) -> Vec<TranscriptItemId> {
         let advanced = self.advanced_source_history(source_seq, message);
         let recorded = self.record_merged_prompt_equivalent_inner(message, source_seq, false);
-        self.source_history = self.witnessed_source_history(advanced);
+        self.source_history = advanced;
         recorded
     }
 
@@ -3251,7 +3172,6 @@ impl ContextManager {
         let input_item_count = self.items.len();
         let token_estimate_before =
             estimate_items_tokens_for_reasoning(&self.items, policy.include_reasoning_in_budget);
-        let policy_fingerprint = hash_json(&json!(&policy));
 
         // Installing twice without any intervening projection change would
         // summarize the just-installed summary and rotate the cache epoch a
@@ -3259,7 +3179,7 @@ impl ContextManager {
         // operation, even if the caller regenerated different summary prose.
         if let Some(previous) = self.compactions.last()
             && previous.status == ContextCompactionStatus::Installed
-            && previous.policy_fingerprint.as_deref() == Some(policy_fingerprint.as_str())
+            && previous.policy.as_ref() == Some(&policy)
             && previous.output_generation == Some(self.generation)
             && previous.installed_transcript_hash.as_deref() == Some(input_hash.as_str())
         {
@@ -3282,17 +3202,12 @@ impl ContextManager {
                 semantic_dropped_count = semantic_dropped.len(),
                 legacy_retained_count = legacy_retained.len(),
                 legacy_dropped_count = legacy_dropped.len(),
-                semantic_retained_hash = %hash_json(&json!(semantic_retained)),
-                semantic_dropped_hash = %hash_json(&json!(semantic_dropped)),
-                legacy_retained_hash = %hash_json(&json!(legacy_retained)),
-                legacy_dropped_hash = %hash_json(&json!(legacy_dropped)),
                 "semantic compaction shadow comparison"
             );
         }
         let (mut retained, retained_item_ids, dropped_item_ids) =
             self.compaction_replacement_items(&policy);
-        let candidate_fingerprint =
-            compaction_candidate_fingerprint_for(&policy, &dropped_item_ids);
+        let candidate = compaction_candidate_for(&policy, &dropped_item_ids);
         let summary_item_id = TranscriptItemId::new(format!("ctxitem_{:06}", self.next_item_seq));
         let recorded_at_ms = Utc::now().timestamp_millis();
         let summary_insert_index = compaction_summary_insert_index(&retained);
@@ -3394,9 +3309,9 @@ impl ContextManager {
                         target_tokens_after_compaction: Some(target),
                         pinned_token_estimate,
                         budget_outcome,
-                        policy_fingerprint: Some(policy_fingerprint),
+                        policy: Some(policy),
                         retry_suppressed_projection_hash: Some(input_projection_hash),
-                        retry_suppressed_candidate_fingerprint: Some(candidate_fingerprint),
+                        retry_suppressed_candidate: Some(candidate),
                         error: Some(error),
                     };
                     self.compactions.push(record.clone());
@@ -3450,12 +3365,12 @@ impl ContextManager {
             target_tokens_after_compaction: policy.target_tokens_after_compaction,
             pinned_token_estimate,
             budget_outcome,
-            policy_fingerprint: Some(policy_fingerprint),
             // An infeasible install keeps its suppression keyed to the
             // post-install candidate: that is what a retry would see.
-            retry_suppressed_candidate_fingerprint: retry_suppressed_projection_hash
+            retry_suppressed_candidate: retry_suppressed_projection_hash
                 .is_some()
-                .then(|| self.compaction_candidate_fingerprint(&policy)),
+                .then(|| self.compaction_candidate(&policy)),
+            policy: Some(policy),
             retry_suppressed_projection_hash,
             error: budget_warning,
         };
@@ -3550,8 +3465,7 @@ impl ContextManager {
         let now = Utc::now().timestamp_millis();
         let input_hash = self.transcript_hash();
         let input_projection_hash = self.active_projection_content_hash();
-        let policy_fingerprint = hash_json(&json!(&policy));
-        let candidate_fingerprint = self.compaction_candidate_fingerprint(&policy);
+        let candidate = self.compaction_candidate(&policy);
         let target_tokens_after_compaction = policy.target_tokens_after_compaction;
         let pinned_token_estimate = target_tokens_after_compaction.map(|_| {
             let pinned_ids = self.semantic_compaction_pinned_item_ids(&policy);
@@ -3606,9 +3520,9 @@ impl ContextManager {
             } else {
                 ContextCompactionBudgetOutcome::NotEnforced
             },
-            policy_fingerprint: Some(policy_fingerprint),
+            policy: None,
             retry_suppressed_projection_hash: pinned_infeasible.then_some(input_projection_hash),
-            retry_suppressed_candidate_fingerprint: Some(candidate_fingerprint),
+            retry_suppressed_candidate: Some(candidate),
             error: Some(error),
         };
         self.compactions.push(record.clone());
