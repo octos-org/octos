@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::runtime::session_permissions::{gateway_session_permissions, gateway_session_sandbox};
 use metrics::counter;
 use octos_agent::compaction::CompactionRunner;
 use octos_agent::tools::spawn::{
@@ -24,7 +25,7 @@ use octos_agent::tools::{
 use octos_agent::{
     Agent, AgentConfig, AgentVerifierConfig, ApprovalDecision, ApprovalRequestEnvelope,
     ApprovalResponsePayload, ApprovalTimeoutBehavior, CompactionSummarizerKind,
-    ConversationResponse, HookContext, HookExecutor, HookPayload, HookResult,
+    ConversationResponse, EffectivePermissions, HookContext, HookExecutor, HookPayload, HookResult,
     HumanPendingApprovalStore, LoopRetryState, PendingApproval, PendingApprovalDraft,
     PromptContextManager, PromptContextPhase, PromptContextReport, PromptContextRequest,
     TaskSupervisor, TokenTracker, TurnAttachmentContext, WorkspacePolicy, read_workspace_policy,
@@ -139,7 +140,7 @@ type ActorPublish = Box<dyn FnOnce() + Send + Sync + 'static>;
 
 pub(crate) struct ActorParts {
     tx: mpsc::Sender<ActorMessage>,
-    cancelled: bool,
+    rejection: Option<&'static str>,
     actor: Option<SessionActor>,
     forwarder: Option<ForwarderParams>,
     start: Option<oneshot::Sender<()>>,
@@ -149,10 +150,14 @@ pub(crate) struct ActorParts {
 
 impl ActorParts {
     fn cancelled() -> Self {
+        Self::rejected("session construction was cancelled; retry")
+    }
+
+    fn rejected(reason: &'static str) -> Self {
         let (tx, _rx) = mpsc::channel(1);
         Self {
             tx,
-            cancelled: true,
+            rejection: Some(reason),
             actor: None,
             forwarder: None,
             start: None,
@@ -3342,10 +3347,9 @@ impl ActorRegistry {
                 return;
             }
         };
-        if parts.cancelled {
+        if let Some(reason) = parts.rejection {
             for queued in starting.queued {
-                self.reject_queued(queued, "session construction was cancelled; retry")
-                    .await;
+                self.reject_queued(queued, reason).await;
             }
             abort_and_join_forwarders(starting.retired_forwarders).await;
             return;
@@ -3355,7 +3359,7 @@ impl ActorRegistry {
         let test_events = parts.test_events.clone();
         let ActorParts {
             tx,
-            cancelled: _,
+            rejection: _,
             actor,
             forwarder,
             start,
@@ -3795,6 +3799,24 @@ pub trait ToolRegistryFactory: Send + Sync {
         workspace: &std::path::Path,
         sandbox: Box<dyn octos_agent::Sandbox>,
     ) -> ToolRegistry;
+
+    /// Keep custom workspace tool envelopes when applying a saved session policy.
+    fn create_session_registry(
+        &self,
+        workspace: &std::path::Path,
+        sandbox: &octos_agent::SandboxConfig,
+        permissions: EffectivePermissions,
+    ) -> ToolRegistry {
+        let base =
+            self.create_registry_for_workspace(workspace, octos_agent::create_sandbox(sandbox));
+        let mut tools = base.rebind_cwd_with_permissions(
+            workspace,
+            octos_agent::create_sandbox(sandbox),
+            permissions,
+        );
+        tools.retain(|name| base.get(name).is_some());
+        tools
+    }
 }
 
 /// Trait for creating per-session pipeline tool instances.
@@ -3843,9 +3865,20 @@ impl ToolRegistryFactory for SnapshotToolRegistryFactory {
         workspace: &std::path::Path,
         sandbox: Box<dyn octos_agent::Sandbox>,
     ) -> ToolRegistry {
-        // Re-bind cwd-bound tools to the per-user workspace while
-        // preserving non-cwd tools (web_search, browser, MCP, plugins, etc.)
         self.base.rebind_cwd(workspace, sandbox)
+    }
+
+    fn create_session_registry(
+        &self,
+        workspace: &std::path::Path,
+        sandbox: &octos_agent::SandboxConfig,
+        permissions: EffectivePermissions,
+    ) -> ToolRegistry {
+        self.base.rebind_cwd_with_permissions(
+            workspace,
+            octos_agent::create_sandbox(sandbox),
+            permissions,
+        )
     }
 }
 
@@ -3973,6 +4006,17 @@ impl ActorFactory {
                 result
             }};
         }
+        let selection = match gateway_session_permissions(
+            &self.data_dir,
+            tenant_id.as_deref(),
+            &session_key,
+        ) {
+            Ok(selection) => selection,
+            Err(error) => {
+                warn!(session = %session_key, kind = error.kind, "cannot bind gateway session permissions");
+                return ActorParts::rejected("session permissions unavailable for gateway");
+            }
+        };
         let (tx, rx) = mpsc::channel(ACTOR_INBOX_SIZE);
 
         // Create a per-session proxy channel. ALL outbound messages from this
@@ -4202,10 +4246,23 @@ impl ActorFactory {
         // Create tool registry with cwd-bound tools pointing to the per-user workspace.
         // A fresh sandbox is created per user so the SBPL profile restricts writes
         // to this user's workspace directory (kernel-enforced on macOS).
-        let user_sandbox = octos_agent::create_sandbox(&self.sandbox_config);
-        let mut tools = self
-            .tool_registry_factory
-            .create_registry_for_workspace(&user_workspace, user_sandbox);
+        let mut permissions = selection.unwrap_or_default();
+        if let Some(policy) = &self.tool_policy {
+            permissions.bash_file_writes = policy.bash_file_writes;
+        }
+        let sandbox = gateway_session_sandbox(&self.sandbox_config, selection);
+        let mut tools = if selection.is_some() {
+            self.tool_registry_factory.create_session_registry(
+                &user_workspace,
+                &sandbox,
+                permissions,
+            )
+        } else {
+            self.tool_registry_factory.create_registry_for_workspace(
+                &user_workspace,
+                octos_agent::create_sandbox(&sandbox),
+            )
+        };
         let supervisor = tools.supervisor();
         // Wire BOTH supervisor callbacks (on_failure_signal AND on_change)
         // BEFORE `enable_persistence`. The orphan-task sweep at
@@ -4419,11 +4476,11 @@ impl ActorFactory {
         )
         .with_provider_policy(self.provider_policy.clone())
         // #1607 (codex-review follow-up): thread the same sandbox config the
-        // parent `ToolRegistry` was built with (`create_sandbox(&self.sandbox_config)`
+        // parent `ToolRegistry` was built with (`create_sandbox(&sandbox)`
         // above) so the spawn/agent_mcp child completion path confines
         // workspace-declared `Command` validators instead of running them on
         // the host.
-        .with_sandbox(self.sandbox_config.clone())
+        .with_sandbox(sandbox.clone())
         .with_agent_config(self.agent_config.clone())
         .with_task_supervisor(
             supervisor.clone(),
@@ -4464,7 +4521,7 @@ impl ActorFactory {
             // #1607 (codex round 4): hand each spawn-child `run_pipeline`
             // instance the SESSION-effective sandbox (the same one the actor's
             // tool registry uses), not a profile-time default.
-            let child_sandbox = self.sandbox_config.clone();
+            let child_sandbox = sandbox.clone();
             spawn_tool = spawn_tool
                 .with_child_tool_factory(Arc::new(move || pipeline_factory.create(&child_sandbox)));
         }
@@ -4584,9 +4641,9 @@ impl ActorFactory {
                 .with_task_supervisor(supervisor.clone(), session_key.to_string())
                 // #1607: thread the session sandbox onto delegated children so
                 // their completion-phase command validators run confined —
-                // mirrors the SpawnTool `.with_sandbox(self.sandbox_config...)`
+                // mirrors the SpawnTool `.with_sandbox(sandbox...)`
                 // wiring above.
-                .with_sandbox(self.sandbox_config.clone())
+                .with_sandbox(sandbox.clone())
                 .with_child_prompt_context_manager_factory(delegate_factory);
         if let Some(ref prompt) = self.worker_prompt {
             delegate_tool = delegate_tool.with_worker_prompt(prompt.clone());
@@ -4622,7 +4679,7 @@ impl ActorFactory {
         if let Some(ref pf) = self.pipeline_factory {
             // #1607 (codex round 4): the parent `run_pipeline` also uses the
             // session-effective sandbox this actor's registry was built with.
-            let pt = pf.create(&self.sandbox_config);
+            let pt = pf.create(&sandbox);
             tools.register_arc(pt);
             tools.mark_spawn_only(
                 "run_pipeline",
@@ -4978,6 +5035,8 @@ impl ActorFactory {
             channel: channel.to_string(),
             chat_id: chat_id.to_string(),
             tenant_id,
+            gateway_permissions: selection,
+            permission_binding_stale: false,
             inbox: rx,
             agent: Arc::new(agent),
             hooks: self.hooks.clone(),
@@ -5049,7 +5108,7 @@ impl ActorFactory {
         info!(session = %session_key, channel, chat_id, "constructed session actor");
         ActorParts {
             tx,
-            cancelled: false,
+            rejection: None,
             actor: Some(actor),
             forwarder: Some(forwarder),
             start: Some(start_tx),
@@ -5416,6 +5475,8 @@ struct SessionActor {
     /// in `copy_media_to_workspace` — the authoritative tenant, matching the id
     /// `build_gateway_session_scope` binds onto the agent's `SessionScope`.
     tenant_id: Option<String>,
+    gateway_permissions: Option<EffectivePermissions>,
+    permission_binding_stale: bool,
 
     inbox: mpsc::Receiver<ActorMessage>,
 
@@ -7160,6 +7221,13 @@ impl SessionActor {
                 }
             }
 
+            // Let an admitted primary finish even when a speculative follow-up
+            // observed new permissions. The dispatcher rebuilds the closed actor.
+            if self.permission_binding_stale {
+                self.fail_queued_start("session permissions changed or unavailable; retry")
+                    .await;
+                break;
+            }
             if self.global_shutdown.load(Ordering::Acquire)
                 || self.cancelled.load(Ordering::Acquire)
             {
@@ -8564,21 +8632,42 @@ impl SessionActor {
             .set_host_tool_allowlist(allowed.as_deref());
     }
 
-    async fn admit_turn_incarnation(&self, inbound: &InboundMessage) -> bool {
-        let checked = self.session_handle.lock().await.check_incarnation().await;
+    async fn admit_turn_incarnation(&mut self, inbound: &InboundMessage) -> bool {
+        let data_dir = self.data_dir.clone();
+        let key = self.session_key.clone();
+        let tenant = self.tenant_id.clone();
+        let selection = tokio::task::spawn_blocking(move || {
+            gateway_session_permissions(&data_dir, tenant.as_deref(), &key)
+        })
+        .await;
+        let checked = match selection {
+            Ok(Ok(current)) if current == self.gateway_permissions => {
+                self.session_handle.lock().await.check_incarnation().await
+            }
+            _ => {
+                self.permission_binding_stale = true;
+                Err(eyre::eyre!("session permissions changed or unavailable"))
+            }
+        };
         let Err(error) = checked else {
             return true;
         };
         warn!(session = %self.session_key, %error, "cannot start queued session turn");
-        let message =
-            format!("Session could not start: {error:#}. Retry when storage is available.");
+        let message = format!("Session could not start: {error:#}. Please retry.");
+        // A follow-up rejected during an active turn shares the primary SSE
+        // sender. Actor-rebuild completions release only the requesting thread.
+        let error_code = if self.permission_binding_stale {
+            "session_actor_starting"
+        } else {
+            "session_unavailable"
+        };
         // Use the existing error completion, without persisting a synthetic
         // model reply or keeping a failed admission's SSE sender alive.
         let metadata = serde_json::json!({
             "_completion": self.channel == "api",
             "thread_id": inbound_client_message_id(inbound),
             "outcome": "incomplete", "truncated": true,
-            "error_code": "session_unavailable", "error": message,
+            "error_code": error_code, "error": message, "retryable": true,
             "_history_persisted": false,
         });
         if let Err(send_error) = self
@@ -8641,7 +8730,7 @@ impl SessionActor {
 
         // ── Setup (needs &mut self briefly for permit + reporter) ────────
 
-        let _permit = match self.semaphore.acquire().await {
+        let _permit = match self.semaphore.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -8994,6 +9083,9 @@ impl SessionActor {
                             // instead of spawning an overflow agent.
                             if message.content.trim().starts_with('/') {
                                 overflow_commands.push(message);
+                                continue;
+                            }
+                            if !self.admit_turn_incarnation(&message).await {
                                 continue;
                             }
                             let elapsed = started.elapsed();
@@ -10577,7 +10669,7 @@ impl SessionActor {
         let is_runtime_internal_inbound = runtime_internal_inbound(&inbound);
 
         // Acquire concurrency permit
-        let _permit = match self.semaphore.acquire().await {
+        let _permit = match self.semaphore.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => return, // semaphore closed
         };
@@ -11438,6 +11530,8 @@ pub(crate) fn session_actor_for_goal_test(
         channel: "api".to_owned(),
         chat_id: String::new(),
         tenant_id: None,
+        gateway_permissions: None,
+        permission_binding_stale: false,
         inbox,
         agent,
         hooks: None,
