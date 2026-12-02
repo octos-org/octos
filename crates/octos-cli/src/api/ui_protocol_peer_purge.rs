@@ -505,16 +505,8 @@ async fn execute_peer_purge(
             false
         }
     };
-    // Workspace: all of it when the kernel provisioned it; otherwise only the
-    // kernel-made context folders inside the host's folder.
-    // Nothing is erased through a symlink: the bound workspace must still be
-    // the real (canonical) folder it was bound as, and every removal stays
-    // inside its expected root.
-    // A workspace that is gone has nothing left to protect: an earlier
-    // attempt of this very purge may have erased it before stopping, and a
-    // retry must finish rather than fail forever on our own leftover. Only
-    // a path still on disk that is no longer its canonical form (a swapped
-    // symlink) is refused.
+    // Workspace: all of it when the kernel provisioned it; otherwise only the kernel-made context
+    // folders inside the host's folder.
     let workspace_missing = std::fs::symlink_metadata(&binding.cwd)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     let workspace_is_real = !workspace_missing && is_real_path(&binding.cwd);

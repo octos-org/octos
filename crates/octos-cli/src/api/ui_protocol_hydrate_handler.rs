@@ -323,12 +323,10 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
                         .filter(|(_, turn)| {
                             match project_turn_from_ledger(turn, &retained).thread_id {
                                 Some(thread) => surviving_threads.contains(thread.as_str()),
-                                // alan0x r5: the start fell outside retention —
-                                // is_none_or would admit a rolled-back turn's
-                                // completion. Keep an unlinked completion only
-                                // when no retained start for this call id
-                                // belongs to a DIFFERENT turn (evidence the id
-                                // was reused across turns).
+                                // alan0x r5: the start fell outside retention — is_none_or would
+                                // admit a rolled-back turn's completion. Keep an unlinked
+                                // completion only when no retained start for this call id belongs
+                                // to a DIFFERENT turn (evidence the id was reused across turns).
                                 None => !retained.iter().any(|event| {
                                     let UiProtocolLedgerEvent::Notification(
                                         UiNotification::EnvelopeV2(envelope),

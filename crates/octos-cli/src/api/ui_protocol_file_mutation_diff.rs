@@ -53,12 +53,8 @@ fn finish_diff_preview(stdout: Vec<u8>) -> Option<String> {
     (!diff.is_empty()).then_some(diff)
 }
 
-/// Render a newly-created UNTRACKED file as an all-additions diff via
-/// `git diff --no-index /dev/null <file>` (read-only — it never touches the
-/// index). `--no-index` exits 1 when the two paths differ (the normal case),
-/// so a renderable diff is judged by non-empty output rather than the exit
-/// code. `/dev/null` is Unix-only; on other platforms the file keeps today's
-/// behavior (empty preview, no regression).
+/// Render a newly-created UNTRACKED file as an all-additions diff via `git diff --no-index
+/// /dev/null <file>` (read-only — it never touches the index).
 #[cfg(unix)]
 fn render_untracked_file_as_additions(
     git_root: &Path,
@@ -68,13 +64,9 @@ fn render_untracked_file_as_additions(
     if !absolute_path.is_file() || !file_is_untracked(git_root, relative_path) {
         return None;
     }
-    // Containment guard: this fallback reads the file directly, so a notice
-    // path that escapes the repo — a `..` component, or a symlinked directory
-    // that the lexical `strip_prefix` accepted — must NOT be read. Resolve BOTH
-    // sides (so a symlinked repo root, e.g. macOS `/tmp` -> `/private/tmp`,
-    // still matches) and derive the repo-relative path from the *canonical*
-    // file. `strip_prefix` succeeds only when the file lives below the real git
-    // root, so it doubles as the containment check.
+    // Containment guard: this fallback reads the file directly, so a notice path that escapes the
+    // repo — a `..` component, or a symlinked directory that the lexical `strip_prefix` accepted —
+    // must NOT be read.
     let canonical_root = git_root.canonicalize().ok()?;
     let canonical_file = absolute_path.canonicalize().ok()?;
     let safe_relative = canonical_file.strip_prefix(&canonical_root).ok()?;
@@ -82,13 +74,8 @@ fn render_untracked_file_as_additions(
     // git does not re-follow a symlink we already resolved, and the preview
     // still shows the tidy repo-relative path.
     //
-    // Residual TOCTOU (accepted): a concurrent process could swap one of the
-    // now-real parent directories for an outside-pointing symlink between this
-    // check and git's open. Closing that fully needs `openat2(RESOLVE_BENEATH)`
-    // / a capability-`Dir`, which this `deny(unsafe_code)` crate can't express
-    // without a carve-out; in the multi-tenant deployment the sandbox's
-    // per-tenant FS isolation bounds that race, and the static `..`/symlink
-    // vectors (the reachable ones) are closed above.
+    // Residual TOCTOU (accepted): a concurrent process could swap one of the now-real parent
+    // directories for an outside-pointing symlink between this check and git's open.
     let output = Command::new("git")
         .arg("-C")
         .arg(&canonical_root)
@@ -111,11 +98,9 @@ fn render_untracked_file_as_additions(
     None
 }
 
-/// True when git is not tracking `relative_path` (newly created, never
-/// `git add`ed). `git ls-files --error-unmatch` exits 0 when the path IS
-/// tracked, 1 when it is not, and 128 on a genuine git error. Treat ONLY the
-/// explicit unmatched code (1) as untracked, so a repo-level failure is never
-/// mistaken for "new file" (which would wrongly render it as wholly-added).
+/// True when git is not tracking `relative_path` (newly created, never `git add`ed). `git ls-files
+/// --error-unmatch` exits 0 when the path IS tracked, 1 when it is not, and 128 on a genuine git
+/// error.
 #[cfg(unix)]
 fn file_is_untracked(git_root: &Path, relative_path: &Path) -> bool {
     Command::new("git")

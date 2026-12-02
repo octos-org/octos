@@ -3,15 +3,10 @@
 // the quality ratchet; the items below live in the same module via
 // `include!`.
 
-/// R-05 (robust audit): every `session/open` used to install a forwarder
-/// task + map entry + durable ledger append with NO per-connection or
-/// process-wide quota — the ledger's own 1024-session LRU never evicts a
-/// forwarder whose receiver is still alive, so a client opening distinct
-/// sessions grew tasks, memory and disk without bound. These caps bound
-/// the fan-out a single connection (and the whole process) can hold.
-/// 128 distinct open sessions per connection is far past any real client
-/// (the dashboard opens a handful); 4096 process-wide bounds the
-/// multi-tenant sum.
+/// R-05 (robust audit): every `session/open` used to install a forwarder task + map entry + durable
+/// ledger append with NO per-connection or process-wide quota — the ledger's own 1024-session LRU
+/// never evicts a forwarder whose receiver is still alive, so a client opening distinct sessions
+/// grew tasks, memory and disk without bound.
 const MAX_LIVE_FORWARDERS_PER_CONNECTION: usize = 128;
 const MAX_LIVE_FORWARDERS_GLOBAL: usize = 4096;
 static LIVE_FORWARDERS_GLOBAL: std::sync::atomic::AtomicUsize =
@@ -58,12 +53,8 @@ enum ForwarderAdmission {
     Refused(&'static str),
 }
 
-/// R-05: reap finished forwarders (their entries otherwise linger until a
-/// reopen or connection cleanup) and decide whether this open may install
-/// a forwarder. `reopening` is `true` when the caller already retired the
-/// previous forwarder for this same session above (abort + await, which
-/// also released its global slot). The counter is injectable so tests do
-/// not share the process-global one.
+/// R-05: reap finished forwarders (their entries otherwise linger until a reopen or connection
+/// cleanup) and decide whether this open may install a forwarder.
 async fn admit_live_forwarder(
     forwarders: &SharedLiveForwarders,
     session_id: &SessionKey,
@@ -101,12 +92,10 @@ async fn admit_live_forwarder_with_counter(
     if !replacing && at_cap {
         return ForwarderAdmission::Refused("connection");
     }
-    // A reopen replaces a forwarder whose global slot was already released
-    // when the retired task ended, so taking a fresh permit cannot
-    // double-count — while SKIPPING the acquire on reopens would leak the
-    // counter downward (the replacement would run holding no slot, and
-    // reopen churn would silently disable the process-wide cap). At the
-    // exact cap boundary a reopen can therefore be refused transiently.
+    // A reopen replaces a forwarder whose global slot was already released when the retired task
+    // ended, so taking a fresh permit cannot double-count — while SKIPPING the acquire on reopens
+    // would leak the counter downward (the replacement would run holding no slot, and reopen churn
+    // would silently disable the process-wide cap).
     match GlobalLiveForwarderPermit::try_acquire(counter) {
         Some(permit) => ForwarderAdmission::Admitted(permit),
         None => ForwarderAdmission::Refused("global"),

@@ -383,13 +383,7 @@ impl<'a> SessionTurnService<'a> {
             .map(str::trim)
             .filter(|t| !t.is_empty())
         {
-            // Replace the SessionKey with the topic-suffixed form. Splice
-            // any existing topic suffix away first so a client that sends
-            // both `session_id: "x:y#old"` and `topic: "new"` lands in a
-            // single, unambiguous bucket (`x:y#new`) rather than the
-            // double-suffixed garbage `x:y#old#new`. The base parser
-            // already handles `#`-stripped lookups, but we want the
-            // canonical form on the wire-trip back to clients.
+            // Replace the SessionKey with the topic-suffixed form.
             let base = params.session_id.base_key().to_owned();
             params.session_id = SessionKey(format!("{base}#{topic}"));
         }
@@ -438,11 +432,9 @@ impl<'a> SessionTurnService<'a> {
         {
             return Err(Refused::Scope(error));
         }
-        // The shared peer conversation: who speaks in this turn of a host-owned
-        // app peer's own session (decided before the `peer/input` claim below,
-        // so a refused relabel does not answer the input). The kernel's marker
-        // leads the prompt, so the model, the transcript and history/replay all
-        // carry it.
+        // The shared peer conversation: who speaks in this turn of a host-owned app peer's own
+        // session (decided before the `peer/input` claim below, so a refused relabel does not
+        // answer the input).
         let peer_turn_origin = match resolve_peer_turn_origin(
             state,
             caller,
@@ -462,12 +454,8 @@ impl<'a> SessionTurnService<'a> {
         let prompt = match prompt_text(&params.input) {
             Some(p) => p,
             None => {
-                // Voice turns carry audio media and NO text item — the
-                // serve-path STT inside `run_standalone_turn` transcribes the
-                // audio into the prompt. Accept such a turn with an empty
-                // prompt; reject only when there is neither text nor audio to
-                // act on (the original "requires a text input item" contract
-                // for text-only clients).
+                // Voice turns carry audio media and NO text item — the serve-path STT inside
+                // `run_standalone_turn` transcribes the audio into the prompt.
                 if params
                     .media
                     .iter()
@@ -613,11 +601,8 @@ impl<'a> SessionTurnService<'a> {
         let grant_guard = lock_background_grant_observation(&session_id, &grant_profile).await;
         let background_grants = load_background_grants(state).await;
         await_ingress_bind_admission_gate(&session_id).await;
-        // `None` => admitted. `Some(refusal)` => refused; an occupied session
-        // carries the id of the turn that actually holds it. The id is captured in the SAME
-        // lock scope that makes the decision (never by re-acquiring the registry
-        // afterwards, which could name a different turn) and it costs no new
-        // await under the lock — it is a clone of a field already in hand.
+        // `None` => admitted. `Some(refusal)` => refused; an occupied session carries the id of the
+        // turn that actually holds it.
         let admission = {
             let mut active = active_turns.lock().await;
             // Allow replacing a `Terminal(_)` entry — the prior turn is finished;
@@ -822,11 +807,9 @@ impl<'a> SessionTurnService<'a> {
                 Ok(TurnInterruptResult::interrupted_ok())
             }
             InterruptOutcome::Captured { ack_rx } => {
-                // State is now `Interrupting { ack }`; the turn task is wired to
-                // observe `interrupt_rx`, abort its agent, emit exactly one
-                // `TurnError(interrupted)`, and signal `ack`. We do NOT abort the
-                // outer turn future here — that would race with the terminal
-                // emission and could lose the wire-side event.
+                // State is now `Interrupting { ack }`; the turn task is wired to observe
+                // `interrupt_rx`, abort its agent, emit exactly one `TurnError(interrupted)`, and
+                // signal `ack`.
                 let result = tokio::time::timeout(INTERRUPT_ACK_TIMEOUT, ack_rx).await;
                 crate::turn_trace::log_interrupt_ack(
                     &params.session_id,
@@ -973,11 +956,8 @@ impl<'a> SessionTurnService<'a> {
         let tool_name = outcome.context.as_ref().map(|ctx| ctx.tool_name.clone());
         let event = decided_event.expect("successful guarded respond records its decided event");
 
-        // FIX-06: if the user picked a recordable scope and we have the original
-        // request context, register the policy entry. Open-registry rule:
-        // unknown scope strings collapse to `approve_once` and are not recorded
-        // — preserving backward compat with clients that send future scope
-        // tokens we don't yet recognise.
+        // FIX-06: if the user picked a recordable scope and we have the original request context,
+        // register the policy entry.
         record_approval_scope(
             contracts,
             &session_id,

@@ -24,27 +24,18 @@ pub(super) fn prepare_lifecycle_send(
         UiNotification::TurnCompleted(_) | UiNotification::TurnError(_)
     ) && (features.projection_envelope_v2 || ws.has_live_forwarder(notification.session_id()))
     {
-        // A canonical v2 persisted row is produced by the commit observer and
-        // reaches this connection through the ordered ledger forwarder. If we
-        // direct-send the terminal here, it can overtake that forwarder even
-        // though the persisted row has the smaller durable cursor. The client
-        // then finalizes an empty/partial turn and rejects the late canonical
-        // row as post-terminal — the real first-turn soak failure.
+        // A canonical v2 persisted row is produced by the commit observer and reaches this
+        // connection through the ordered ledger forwarder. If we direct-send the terminal here, it
+        // can overtake that forwarder even though the persisted row has the smaller durable cursor.
         //
-        // Put v2 terminals onto the same broadcast lane instead. Appending
-        // without the originating-connection suppression tag makes this
-        // connection's forwarder deliver it after every earlier ledger row.
-        // The v2 stream is cursor-replayable, so a writer failure is recovered
-        // by session hydration rather than by letting a lifecycle-priority
-        // frame violate the projection's ordering contract.
+        // Put v2 terminals onto the same broadcast lane instead. Appending without the
+        // originating-connection suppression tag makes this connection's forwarder deliver it after
+        // every earlier ledger row.
         //
-        // A connection without v2 takes this lane too whenever a live
-        // forwarder runs for the session: it receives the same v2
-        // projection, and on the direct lane a `serve --stdio` client saw
-        // `turn_terminal` seq 48 ahead of the turn's queued `assistant_delta`
-        // rows 16..47. With no forwarder (`turn/start` without
-        // `session/open`) nothing would deliver an untagged terminal, so it
-        // keeps the direct lifecycle path below.
+        // A connection without v2 takes this lane too whenever a live forwarder runs for the
+        // session: it receives the same v2 projection, and on the direct lane a `serve --stdio`
+        // client saw `turn_terminal` seq 48 ahead of the turn's queued `assistant_delta` rows
+        // 16..47.
         ledger
             .try_append_notification(notification)
             .map_err(|error| SendError::LifecycleFailure(error.to_string()))?;
@@ -90,12 +81,10 @@ pub(super) fn prepare_durable_send(
     if !goal_event_passes_generation_guard(&notification) {
         return Ok(None);
     }
-    // A lifecycle source that `project_lifecycle_event_to_v2_wire` turns
-    // into a v2 row takes the ordered forwarder lane while a live forwarder
-    // runs for its session, like the terminal in `send_notification_lifecycle`:
-    // its projected per-thread `seq` follows every earlier ledger row, so a
-    // direct send could overtake rows still queued on that forwarder. Without
-    // one, the direct path below is the only live delivery.
+    // A lifecycle source that `project_lifecycle_event_to_v2_wire` turns into a v2 row takes the
+    // ordered forwarder lane while a live forwarder runs for its session, like the terminal in
+    // `send_notification_lifecycle`: its projected per-thread `seq` follows every earlier ledger
+    // row, so a direct send could overtake rows still queued on that forwarder.
     if matches!(
         &notification,
         UiNotification::TurnCompleted(_)

@@ -114,12 +114,9 @@ async fn abort_connection_turns(
         // turn end, using the same single-fire transition as the normal
         // lifecycle to avoid racing natural completion or interruption.
         if let Some(state) = aborted_state {
-            // task-return-unconsumed-steer-inputs: same terminal gate as the
-            // live path — state Terminal → `turn/steer_dropped` (ledger-only:
-            // the connection is gone, the reconnecting client replays it) →
-            // terminal. Without this the aborted turn task's safety-net drain
-            // would land AFTER this terminal and a same-process reconnect
-            // would lose the steer.
+            // task-return-unconsumed-steer-inputs: same terminal gate as the live path — state
+            // Terminal → `turn/steer_dropped` (ledger-only: the connection is gone, the
+            // reconnecting client replays it) → terminal.
             if let Some(transition) = transition_to_terminal_settling_steers(
                 state.as_ref(),
                 TerminalReason::Interrupted,

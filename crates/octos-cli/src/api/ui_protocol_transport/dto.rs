@@ -163,12 +163,9 @@ pub(crate) struct RawLlmRoute {
 /// (#2166). Test and Save parse the identical shape, so a payload that
 /// probes successfully is byte-for-byte the payload that persists.
 ///
-/// Absent/null semantics for every optional inference field: `absent ≡
-/// null ≡ inherit` (clear any prior override — the upsert payload is the
-/// COMPLETE inference configuration for the addressed selection); an
-/// explicit value is an override. Omitted fields always mean "defer to the
-/// next tier of the precedence chain", never "silently keep serving a value
-/// the caller cannot see in the list response".
+/// Absent/null semantics for every optional inference field: `absent ≡ null ≡ inherit` (clear any
+/// prior override — the upsert payload is the COMPLETE inference configuration for the addressed
+/// selection); an explicit value is an override.
 ///
 /// Ownership (what this schema deliberately does NOT accept):
 /// - `max_output_tokens` → owned by the profile gateway contract

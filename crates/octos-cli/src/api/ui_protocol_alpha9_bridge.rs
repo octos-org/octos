@@ -254,25 +254,15 @@ fn mime_from_path(path: &str) -> Option<String> {
 /// media after reload. Empty per-file companion rows remain durable; the
 /// producer's split fields remain unchanged for other channel consumers.
 ///
-/// The two media lists let the producer preserve durable transcript data
-/// while placing artifacts on the canonical projection. The cost is that EVERY consumer that needs
-/// to render attachments has to coalesce the two: pre-helper, the
-/// `BackgroundResultSender` closure inlined an `if envelope_media
-/// is_empty { media } else { envelope_media }` fallback, and a future
-/// caller that forgot to mirror that fallback would silently drop
-/// half of the live spawn-only completion shapes.
+/// The two media lists let the producer preserve durable transcript data while placing artifacts on
+/// the canonical projection.
 ///
-/// This helper centralises the fallback so the canonical child-envelope
-/// builder, the `emit_files_attached_from_background` caller,
-/// and future consumers all see the same effective list. Returning a
-/// fresh `Vec<String>` (rather than a borrowed slice) keeps callers
-/// free to retain ownership when both sources outlive the call site.
+/// This helper centralises the fallback so the canonical child-envelope builder, the
+/// `emit_files_attached_from_background` caller, and future consumers all see the same effective
+/// list.
 ///
-/// The slides soak round-13 (2026-05-25) confirmed the production
-/// shape: `mofa_slides` enters the `Satisfied` branch with
-/// `media: [deck.pptx]` and `envelope_media: []`. Without the
-/// fallback, background-child and `file/attached` consumers both
-/// see an empty list and the SPA never renders a download button.
+/// The slides soak round-13 (2026-05-25) confirmed the production shape: `mofa_slides` enters the
+/// `Satisfied` branch with `media: [deck.pptx]` and `envelope_media: []`.
 pub(super) fn effective_envelope_media(payload: &BackgroundResultPayload) -> Vec<String> {
     if payload.envelope_media.is_empty() {
         payload.media.clone()

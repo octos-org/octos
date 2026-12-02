@@ -67,13 +67,9 @@ async fn handle_session_delete(cx: &UiCommandCx<'_>, id: String, params: Session
     .await;
     let status = response.status();
     if status.is_success() {
-        // R-05: the deleted session's live forwarder (if this connection
-        // opened one) is now pumping a session that no longer exists —
-        // retire it and free the broadcast subscriber slot instead of
-        // leaving the task parked on a dead channel until reconnect.
-        // session/open may have qualified the key with a topic suffix
-        // (`session_key_with_optional_topic`); a delete addressed at the
-        // bare id must still find that forwarder.
+        // R-05: the deleted session's live forwarder (if this connection opened one) is now pumping
+        // a session that no longer exists — retire it and free the broadcast subscriber slot
+        // instead of leaving the task parked on a dead channel until reconnect.
         let (forwarder, forwarder_key) = {
             let mut map = live_forwarders.lock().await;
             let bare = SessionKey(session_id_str.clone());

@@ -201,12 +201,9 @@ pub(crate) async fn resolve_and_persist_reasoning_effort(
             }
             Some(level)
         }
-        // Turn omits the effort. A USER turn that omits it means the user chose
-        // "default" — clear any stored override so future turns (including
-        // server-initiated continuations) use the profile default rather than the
-        // previously-stored level. Continuation turns (from_user_turn=false) keep
-        // falling back to the stored value so a mid-loop continuation doesn't lose
-        // the session's effort.
+        // Turn omits the effort. A USER turn that omits it means the user chose "default" — clear
+        // any stored override so future turns (including server-initiated continuations) use the
+        // profile default rather than the previously-stored level.
         None => {
             if from_user_turn {
                 if stored.is_some() {
