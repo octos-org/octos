@@ -3527,10 +3527,7 @@ impl Tool for SpawnTool {
                 allow_list_is_caller_explicit,
             )
             .map_err(|error| eyre::eyre!(error))?;
-            let policy = build_subagent_tool_policy(
-                allowed_tools,
-                manifest_disallowed_tools,
-            );
+            let policy = build_subagent_tool_policy(allowed_tools, manifest_disallowed_tools);
             tools.apply_permissions_to_plugin_tools(child_permissions);
             tools.apply_policy(&policy);
             if let Some(ref pp) = self.provider_policy {
@@ -4273,10 +4270,7 @@ impl Tool for SpawnTool {
                     allow_list_is_caller_explicit,
                 )
                 .map_err(|error| eyre::eyre!(error));
-                let policy = build_subagent_tool_policy(
-                    allowed_tools,
-                    manifest_disallowed_tools,
-                );
+                let policy = build_subagent_tool_policy(allowed_tools, manifest_disallowed_tools);
                 tools.apply_permissions_to_plugin_tools(child_permissions);
                 tools.apply_policy(&policy);
                 if let Some(pp) = provider_policy {
