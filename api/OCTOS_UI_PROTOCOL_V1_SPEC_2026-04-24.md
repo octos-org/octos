@@ -2095,6 +2095,9 @@ Clients must use that method list to enable or disable slash commands.
   the marker, long IDs use bounded hash-suffixed
   filenames, and missing/corrupt/mismatched markers fail closed
 - returns `current` plus server-supported permission profiles
+- after a failed replacement, LIST can recover the previously saved selection by
+  validating the exact existing record (UPCR-2026-R6E885387). A missing or
+  unreadable record leaves the session in error. Recovery does not retry SET.
 - a successful explicit selection survives Core restart; only a missing durable
   record inherits the configured server default (UPCR-2026-R2E4C10A7)
 - omitted and explicit `default` topics share the durable record, payload identity,
