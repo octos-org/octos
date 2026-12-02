@@ -14,7 +14,7 @@
 //! hand-rolled client's spec gaps (missing `initialized`, hardcoded version,
 //! one-line-per-request desync).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -184,6 +184,20 @@ fn default_mcp_enabled() -> bool {
 }
 
 impl McpServerConfig {
+    /// Stable authority retained by a discovered Chat transport, apart from its display label.
+    pub fn same_chat_transport(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.enabled == other.enabled
+            && self.allowlist_entry_id == other.allowlist_entry_id
+            && self.url == other.url
+            && self.command == other.command
+            && self.args == other.args
+            && self.env == other.env
+            && self.headers == other.headers
+            && self.oauth == other.oauth
+            && self.scopes == other.scopes
+            && self.resolved_concurrency_class() == other.resolved_concurrency_class()
+    }
     /// Stable id for management/status APIs. Legacy entries fall back to the
     /// display name and are assigned an id on the next management mutation.
     pub fn connector_id(&self) -> String {
@@ -464,11 +478,27 @@ struct McpServerRuntimeStatus {
 /// A discovered MCP tool bound to its live session.
 #[derive(Clone)]
 struct McpToolSpec {
+    connector_id: Option<String>,
     name: String,
     description: String,
     input_schema: serde_json::Value,
     service: McpService,
     concurrency_class: crate::tools::ConcurrencyClass,
+}
+
+/// A Chat grant must identify exactly one management row, including offline and legacy rows.
+pub fn unique_chat_connector_ids(configs: &[McpServerConfig]) -> HashSet<String> {
+    let mut eligible = HashMap::new();
+    for config in configs {
+        eligible
+            .entry(config.connector_id())
+            .and_modify(|unique| *unique = false)
+            .or_insert_with(|| config.id.as_ref().is_some_and(|id| !id.trim().is_empty()));
+    }
+    eligible
+        .into_iter()
+        .filter_map(|(id, unique)| unique.then_some(id))
+        .collect()
 }
 
 /// A running set of MCP server connections and the tools they expose.
@@ -543,6 +573,7 @@ impl McpClient {
         let mut tools = Vec::new();
         let mut statuses = Vec::new();
 
+        let chat_ids = unique_chat_connector_ids(configs);
         for config in configs {
             let server_name = config.display_name().to_string();
             if !config.enabled {
@@ -618,6 +649,11 @@ impl McpClient {
                             continue;
                         }
                         tools.push(McpToolSpec {
+                            connector_id: config
+                                .id
+                                .as_ref()
+                                .filter(|id| chat_ids.contains(*id))
+                                .cloned(),
                             name: tool.name.to_string(),
                             description: tool
                                 .description
@@ -647,6 +683,14 @@ impl McpClient {
             services,
             tools,
             statuses,
+        })
+    }
+
+    /// Does this discovery snapshot still describe the exact configured service?
+    pub fn connected_for_chat(&self, config: &McpServerConfig) -> bool {
+        self.statuses.iter().any(|row| {
+            row.config.same_chat_transport(config)
+                && row.service.as_ref().is_some_and(|svc| !svc.is_closed())
         })
     }
 
@@ -825,6 +869,36 @@ impl McpClient {
             spec.register(registry, None);
         }
     }
+
+    /// Add tools for a negotiated Chat turn. A grant selects a stable provider
+    /// ID captured during discovery; name-only legacy connectors stay closed.
+    pub fn register_chat_tools(
+        &self,
+        registry: &mut ToolRegistry,
+        grants: &std::collections::HashMap<String, Arc<dyn McpChatApproval>>,
+    ) {
+        let mut candidates = std::collections::BTreeMap::new();
+        for spec in &self.tools {
+            let Some(grant) = spec.connector_id.as_ref().and_then(|id| grants.get(id)) else {
+                continue;
+            };
+            if Self::PROTECTED_NAMES.contains(&spec.name.as_str())
+                || registry.is_builtin_name(&spec.name)
+                || registry.get_tool(&spec.name).is_some()
+            {
+                continue;
+            }
+            // The model calls by name. Two eligible services declaring the
+            // same name cannot safely share that slot.
+            candidates
+                .entry(&spec.name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some((spec, grant)));
+        }
+        for (spec, grant) in candidates.into_values().flatten() {
+            spec.clone().register(registry, Some(Arc::clone(grant)));
+        }
+    }
 }
 
 impl McpToolSpec {
@@ -849,14 +923,18 @@ impl McpToolSpec {
 #[async_trait]
 pub trait McpChatApproval: Send + Sync {
     /// Refuse a grant already revoked when acquiring the dispatch guard.
-    async fn authorize(&self, tool: &str, args: &serde_json::Value) -> Result<McpChatPermit>;
+    async fn authorize(
+        self: Arc<Self>,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<McpChatPermit>;
 }
 
 pub struct McpChatPermit {
     /// Held until the transport accepts this request. Revocation takes the
     /// corresponding exclusive lock, so queued calls cannot cross it.
     pub dispatch_guard: Box<dyn Send + Sync>,
-    pub revoked: tokio_util::sync::CancellationToken,
+    pub revoked: futures::future::BoxFuture<'static, ()>,
 }
 
 /// A tool backed by an MCP server session.
@@ -931,26 +1009,45 @@ impl Tool for McpTool {
             Some(approval) => tokio::select! {
                 biased;
                 _ = &mut turn_stopped => return interrupted_before_send(),
-                permit = approval.authorize(&self.name, args) => Some(permit?),
+                permit = approval.clone().authorize(&self.name, args) => Some(permit?),
             },
             None => None,
         };
         // Approval may complete as the user stops the turn. Keep cancellation
         // ahead of dispatch, including while the transport queue is full.
-        let handle = tokio::select! {
-            biased;
-            _ = &mut turn_stopped => return interrupted_before_send(),
-            handle = self.service.send_cancellable_request(
-                request, rmcp::service::PeerRequestOptions::no_options(),
-            ) => handle.map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?,
-        };
-        let revoked = permit.map(|permit| permit.revoked);
+        let send = self
+            .service
+            .send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options());
+        let handle = if permit.is_some() {
+            // A Chat permit serializes local revocation with the transport handoff.
+            // Never park an executor thread holding that guard on a full MCP queue.
+            use futures::FutureExt;
+            if ctx
+                .turn_cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return interrupted_before_send();
+            }
+            send.now_or_never()
+                .ok_or_else(|| eyre::eyre!("MCP transport busy; call was not sent"))?
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut turn_stopped => return interrupted_before_send(),
+                handle = send => handle,
+            }
+        }
+        .map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?;
+        let revoked = permit
+            .map(|permit| permit.revoked)
+            .unwrap_or_else(|| Box::pin(std::future::pending()));
         let request_id = handle.id.clone();
         let timed = timeout(TOOL_CALL_TIMEOUT, handle.await_response());
         let result = tokio::select! {
             result = timed => Ok(result),
             _ = &mut turn_stopped => Err("turn interrupted"),
-            _ = cancelled(revoked) => Err("connector access revoked"),
+            _ = revoked => Err("connector access revoked"),
         };
         let result = match result {
             Ok(result) => result,

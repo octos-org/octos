@@ -411,6 +411,10 @@ fn is_whitespace_only_assistant(msg: &Message) -> bool {
     true
 }
 
+fn roots_user_turn(msg: &Message) -> bool {
+    matches!(msg.role, MessageRole::User) && !crate::session::is_peer_message_record(msg)
+}
+
 /// Count the number of distinct user turns in `messages`.
 ///
 /// A "user turn" is the message group sharing one `User` message's
@@ -418,11 +422,17 @@ fn is_whitespace_only_assistant(msg: &Message) -> bool {
 /// assistant/tool replies that inherit a turn's thread_id never start a new
 /// turn, so the count equals the number of distinct thread_ids rooted by a
 /// `User` message.
+///
+/// A recorded workspace peer message (UPCR-2026-RF506E103) is a `User` row
+/// another agent wrote. It roots no user turn: a client that did not ask for
+/// those records never sees the row, so counting it would move the turn its
+/// `num_turns` names. The turn it started is kept like any other turn no
+/// person's message roots.
 pub(crate) fn count_user_turns(messages: &[Message]) -> u32 {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut count = 0_u32;
     for msg in messages {
-        if matches!(msg.role, MessageRole::User) {
+        if roots_user_turn(msg) {
             if let Some(tid) = msg.thread_id.as_deref() {
                 if seen.insert(tid) {
                     count = count.saturating_add(1);
@@ -455,7 +465,7 @@ pub(crate) fn drop_last_n_user_turns(messages: &mut Vec<Message>, n: u32) -> u32
     let mut user_threads: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for msg in messages.iter() {
-        if matches!(msg.role, MessageRole::User) {
+        if roots_user_turn(msg) {
             if let Some(tid) = msg.thread_id.clone() {
                 if seen.insert(tid.clone()) {
                     user_threads.push(tid);

@@ -2,6 +2,8 @@
 
 use octos_core::ui_protocol::user_question_cancelled_reasons;
 
+#[path = "ui_protocol_chat_connector.rs"]
+mod chat_connector;
 #[cfg(unix)]
 #[path = "ui_protocol_delivered_text.rs"]
 mod delivered_text;
@@ -1994,6 +1996,9 @@ fn m9_fixture_echo_literal(prompt: &str) -> Option<String> {
 /// normal persist loop from racing a fallback append.
 struct DispatchedTurnPrompt {
     text: String,
+    /// UPCR-2026-RF506E103: set when the prompt is a recorded workspace peer
+    /// message, so a recovered row stays attributed.
+    attribution: Option<postturn_context_batch::PromptAttribution>,
     sessions: Arc<TokioMutex<octos_bus::SessionManager>>,
     thread_id: String,
     data_dir: std::path::PathBuf,
@@ -2024,6 +2029,7 @@ impl DispatchedTurnPrompt {
             session,
             &self.thread_id,
             &self.text,
+            self.attribution.as_ref(),
             &self.data_dir,
             &self.context,
         )
@@ -2188,6 +2194,11 @@ pub(crate) struct ConnectionUiFeatures {
     session_append_full_history_retry_v1: bool,
     /// UPCR-2026-053: client asked whether `participant` is persisted.
     session_append_participant_v1: bool,
+    /// UPCR-2026-RF506E103: client renders the record of a delivered
+    /// workspace peer message. Strictly opt-in on every transport: without
+    /// it the connection gets neither `peer/team/message_received` nor the
+    /// hydrated row.
+    peer_team_message_record_v1: bool,
     /// UPCR-2026-R6982BEFC: durable Chat / Code `work_mode` on sessions.
     session_work_mode_v1: bool,
     /// UPCR-2026-R1EFC56A3: `session/chat/create` and chat listings.
@@ -2204,6 +2215,7 @@ pub(crate) struct ConnectionUiFeatures {
     catalog_bootstrap_v1: bool,
     /// UPCR-2026-062: profile-scoped MCP connector management.
     mcp_connector_manage_v1: bool,
+    chat_connector_consent: bool,
     /// UPCR-2026-062: OAuth authorization for MCP connectors.
     mcp_oauth_v1: bool,
     /// `true` when the client sent at least one feature token via the
@@ -2345,6 +2357,11 @@ impl ConnectionUiFeatures {
                 query,
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
             ),
+            peer_team_message_record_v1: has_ui_feature(
+                headers,
+                query,
+                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
+            ),
             session_work_mode_v1: has_ui_feature(
                 headers,
                 query,
@@ -2377,6 +2394,7 @@ impl ConnectionUiFeatures {
                 query,
                 UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1,
             ),
+            chat_connector_consent: has_ui_feature(headers, query, chat_connector::FEATURE),
             mcp_connector_manage_v1: has_ui_feature(
                 headers,
                 query,
@@ -2435,6 +2453,9 @@ impl ConnectionUiFeatures {
             turn_steer_active_only_v1: false,
             session_append_full_history_retry_v1: false,
             session_append_participant_v1: false,
+            // A client that never negotiated cannot be assumed to render the
+            // record, so stdio defaults keep it off like every other opt-in.
+            peer_team_message_record_v1: false,
             // Adds `work_mode` to replies; a stdio client must ask for it.
             session_work_mode_v1: false,
             session_chat_workspace_v1: false,
@@ -2446,6 +2467,7 @@ impl ConnectionUiFeatures {
             // clients without a feature list must keep the legacy listing.
             workspace_session_refs_v1: false,
             catalog_bootstrap_v1: false,
+            chat_connector_consent: false,
             mcp_connector_manage_v1: true,
             mcp_oauth_v1: true,
             notification_access: false,
@@ -2505,6 +2527,9 @@ impl ConnectionUiFeatures {
             session_append_participant_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
             ),
+            peer_team_message_record_v1: has(
+                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
+            ),
             session_work_mode_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
             ),
@@ -2523,6 +2548,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             ),
             catalog_bootstrap_v1: has(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
+            chat_connector_consent: !stdio_transport && has(chat_connector::FEATURE),
             mcp_connector_manage_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
             ),
@@ -2662,6 +2688,10 @@ impl ConnectionUiFeatures {
             requested
                 .push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1);
         }
+        if self.peer_team_message_record_v1 {
+            requested
+                .push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1);
+        }
         if self.session_work_mode_v1 {
             requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1);
         }
@@ -2738,6 +2768,15 @@ impl ConnectionUiFeatures {
 
     fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
+        if chat_connector::available(state, self) {
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                chat_connector::FEATURE,
+            );
+            for method in [chat_connector::SET_ACCESS, chat_connector::FORGET_TOOL] {
+                capabilities.supported_methods.push(method.to_owned());
+            }
+        }
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
             push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
             if self.delivered_html {
@@ -6008,6 +6047,28 @@ fn message_commit_observer(ledger: Arc<UiProtocolLedger>) -> octos_bus::MessageC
                     }
                 }
                 MessageRole::User => {
+                    // UPCR-2026-RF506E103: a recorded workspace peer message
+                    // is not typed input. It never becomes a `user_message`
+                    // envelope (which every client renders as the user's own
+                    // prompt); connections that negotiated the record get it
+                    // as an attributed notification instead.
+                    if let Some(peer_message) = workspace_team::message_record(message) {
+                        let received = UiNotification::PeerTeamMessageReceived(
+                            octos_core::ui_protocol::PeerTeamMessageReceivedEvent {
+                                session_id: session_key.clone(),
+                                topic: None,
+                                thread_id,
+                                message_id,
+                                seq: committed_seq as u64,
+                                persisted_at: message.timestamp,
+                                peer_message,
+                            },
+                        );
+                        if let Err(error) = ledger.try_append_notification(received) {
+                            warn_ledger_failure("workspace peer message record", &error);
+                        }
+                        return;
+                    }
                     let files: Vec<FileRef> = message
                         .media
                         .iter()
@@ -6615,6 +6676,19 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             self.features,
         );
 
+        self.request_event(event, once_only, None).await
+    }
+}
+
+impl UiProtocolApprovalRequester {
+    async fn request_event(
+        &self,
+        event: ApprovalRequestedEvent,
+        once_only: bool,
+        connector: Option<crate::contracts::approvals::ConnectorDecision>,
+    ) -> ToolApprovalDecision {
+        let approval_id = event.approval_id.clone();
+        let external_turn = self.ws.is_external();
         // Scope-policy short circuit: if the user previously chose
         // `approve_for_*` for a matching tool/turn/session, resolve this
         // approval automatically. Emit BOTH:
@@ -6758,6 +6832,7 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             Some(self.ws.connection_id().0),
             once_only,
             host_route.clone(),
+            connector,
         );
         if let Some(route) = host_route {
             crate::peers::host_tools::register_host_approval(&approval_id.0.to_string(), route);
@@ -7768,6 +7843,9 @@ async fn ui_protocol_connection(
     };
     features.notification_access = ws.notification_identity.is_some();
     ws.set_external(connection_is_external);
+    if !ws.server_owns_turns() {
+        features.chat_connector_consent = false;
+    }
     if connection_is_external {
         features.session_workspace_cwd = false;
     }
@@ -22456,6 +22534,18 @@ async fn handle_raw_appui_rpc_with_identity(
             }
             return true;
         }
+        chat_connector::SET_ACCESS | chat_connector::FORGET_TOOL => {
+            if !chat_connector::available(state, features) || !ws.server_owns_turns() {
+                Err(RpcError::method_not_supported(&request.method))
+            } else {
+                chat_connector::change(
+                    state,
+                    connection_profile_id,
+                    &request.method,
+                    &request.params,
+                )
+            }
+        }
         APPUI_METHOD_MCP_STATUS_LIST | APPUI_METHOD_TOOL_STATUS_LIST => {
             let params: RawProfileParams = match parse_raw_params(request) {
                 Ok(params) => params,
@@ -22484,14 +22574,18 @@ async fn handle_raw_appui_rpc_with_identity(
                 }
             };
             if request.method == APPUI_METHOD_MCP_STATUS_LIST {
-                Ok(super::mcp_connectors::status_list(
+                let mut value = super::mcp_connectors::status_list(
                     state,
                     &session_id,
                     active_profile_id.as_deref(),
                     connection_profile_id,
                     features.mcp_connector_manage_v1,
                     ws.is_external(),
-                ))
+                );
+                if chat_connector::available(state, features) && ws.server_owns_turns() {
+                    chat_connector::project(state, connection_profile_id, &session_id, &mut value);
+                }
+                Ok(value)
             } else {
                 match tool_status_list_result(state, &session_id, active_profile_id.as_deref())
                     .await
@@ -22646,6 +22740,9 @@ fn handle_client_hello_rpc(
     // receive legacy frames on direct sends.
     // `octos serve --host-managed`: an external client never chooses a
     // workspace; its sessions stay in the workspace octos bound them to.
+    if !ws.server_owns_turns() {
+        features.chat_connector_consent = false;
+    }
     if ws.is_external() {
         features.session_workspace_cwd = false;
     }
@@ -22902,6 +22999,8 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_AUTH_SEND_CODE
             | APPUI_METHOD_AUTH_VERIFY
             | APPUI_METHOD_AUTH_LOGOUT
+            | chat_connector::SET_ACCESS
+            | chat_connector::FORGET_TOOL
             | APPUI_METHOD_MCP_STATUS_LIST
             | APPUI_METHOD_MCP_CONNECTOR_CREATE
             | APPUI_METHOD_MCP_CONNECTOR_UPDATE
@@ -24577,6 +24676,17 @@ fn live_event_passes_capability_filter(
     // both the live broadcast and reconnect replay (both call this filter).
     if !features.background_activity {
         if let UiProtocolLedgerEvent::Notification(UiNotification::BackgroundActivity(_)) = event {
+            return false;
+        }
+    }
+    // UPCR-2026-RF506E103 `peer.team_message_record.v1` gate. The record of a
+    // delivered workspace peer message is a new notification shape; a client
+    // that did not negotiate it keeps seeing exactly what it saw before the
+    // record existed. Applies on the live broadcast and on reconnect replay.
+    if !features.peer_team_message_record_v1 {
+        if let UiProtocolLedgerEvent::Notification(UiNotification::PeerTeamMessageReceived(_)) =
+            event
+        {
             return false;
         }
     }
@@ -28465,12 +28575,30 @@ async fn maybe_spawn_appui_master_continuation_runner(
     // STEER continuation is likewise a real user turn (its prompt IS the
     // steer, a standalone role=user message body) — persist it the same way
     // so the steer lands as a UserMessage, never a prompt appendix.
-    let persist_peer_input_prompt = matches!(
-        &continuation.reason,
-        MasterContinuationReason::External(kind)
-            if kind == crate::autonomy::agent_orchestrator::PEER_SEND_INPUT_EXTERNAL_KIND
-                || kind == crate::autonomy::agent_orchestrator::STEER_EXTERNAL_KIND
-    );
+    //
+    // UPCR-2026-RF506E103: a workspace peer message is recorded too, as a row
+    // attributed to the sending agent — a record of another agent's input,
+    // never something this session's user typed. Without the row the reply it
+    // caused has no visible cause, in the transcript or in later model context.
+    let prompt_attribution = match &continuation.reason {
+        MasterContinuationReason::External(kind) if kind == workspace_team::MESSAGE_KIND => Some(
+            postturn_context_batch::PromptAttribution::workspace_peer_message(
+                continuation
+                    .metadata
+                    .get("envelope")
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+            ),
+        ),
+        _ => None,
+    };
+    let persist_peer_input_prompt = prompt_attribution.is_some()
+        || matches!(
+            &continuation.reason,
+            MasterContinuationReason::External(kind)
+                if kind == crate::autonomy::agent_orchestrator::PEER_SEND_INPUT_EXTERNAL_KIND
+                    || kind == crate::autonomy::agent_orchestrator::STEER_EXTERNAL_KIND
+        );
     let requires_message_dispatch = persist_peer_input_prompt
         || matches!(
             &continuation.reason,
@@ -28597,6 +28725,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
             None,
             // #436 — persist a peer_send_input injection as a UserMessage.
             persist_peer_input_prompt,
+            prompt_attribution,
             turn_dispatched.clone(),
             // OLP-CTRL 回合 4 (消费权归一): only a STEER continuation's
             // turn may consume the reviewer-notes sidecar.
@@ -31216,11 +31345,14 @@ async fn handle_session_rollback(
         publish_appui_context_status(&params.session_id, &rebuilt_context);
         // Same message projection as `handle_session_hydrate` for a
         // non-negotiated client: seqs are the trimmed transcript's indices.
+        let record_features = ws.snapshot_live_features();
         let messages = session
             .messages
             .iter()
             .zip(hydrated_tool_names(&session.messages))
             .enumerate()
+            // UPCR-2026-RF506E103: same visibility rule as `session/hydrate`.
+            .filter(|(_, (msg, _))| hydrate_shows_row(msg, record_features))
             .map(|(seq, (msg, tool_name))| HydratedMessage {
                 seq: seq as u64,
                 role: msg.role.as_str().to_owned(),
@@ -31236,6 +31368,7 @@ async fn handle_session_rollback(
                 tool_call_id: msg.tool_call_id.clone(),
                 tool_name: tool_name.map(str::to_owned),
                 tool_calls: hydrated_tool_calls(msg),
+                peer_message: workspace_team::message_record(msg),
                 // UPCR-2026-086: rollback's thread rows share the hydrate
                 // shape; the rollback path scans no retained references, so
                 // the outcome stays unknown rather than guessed.
@@ -39380,6 +39513,10 @@ async fn run_standalone_turn(
     // system-internal continuations (goal/loop/child/recovery), whose
     // `[system-internal]` prompt is intentionally not shown as a user row.
     persist_continuation_prompt_as_user: bool,
+    // UPCR-2026-RF506E103 — provenance for a persisted prompt that records
+    // another agent's input (a workspace peer message). `None` for a prompt
+    // the session's own user or operator supplied.
+    prompt_attribution: Option<postturn_context_batch::PromptAttribution>,
     // #436 P1 #2 — set to `true` right before the agent is dispatched, so the
     // caller can tell whether the turn ACTUALLY processed the prompt. A turn
     // that aborts before dispatch (e.g. a failed `TurnStarted` delivery) leaves
@@ -41571,11 +41708,38 @@ async fn run_standalone_turn(
     if ws.is_external() {
         super::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
+    let approval_requester = Arc::new(UiProtocolApprovalRequester {
+        ws: ws.clone(),
+        ledger: ledger.clone(),
+        contracts: contracts.clone(),
+        state: state.clone(),
+        // #1842(b) — `peers/` of the profile this turn was ADMITTED under,
+        // the exact root peer_close/stage_peer use for this profile.
+        peers_root: session_runtime.profile.data_dir.join("peers"),
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        features,
+    });
     // A chat's turn keeps only the chat tools, whatever was registered above.
     let chat_turn = session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id);
     if chat_turn {
         chat_workspace::confine_chat_tools(&mut tool_registry);
+        if !internal_master_continuation
+            && ws.server_owns_turns()
+            && chat_connector::available(&state, features)
+            && session_runtime.chat_root.is_some()
+        {
+            chat_connector::register(
+                approval_requester.clone(),
+                &session_runtime.profile,
+                &mut tool_registry,
+            );
+            session_runtime
+                .profile
+                .apply_tool_envelope(&mut tool_registry);
+        }
     }
+    let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> = approval_requester;
     let tool_registry = Arc::new(tool_registry);
 
     // C1 fix: `progress_tx` / `progress_dropped` are now created earlier
@@ -42122,19 +42286,7 @@ async fn run_standalone_turn(
     request_agent.wire_mofa_make_dispatcher();
 
     let agent_session_id = session_id.clone();
-    let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> =
-        Arc::new(UiProtocolApprovalRequester {
-            ws: ws.clone(),
-            ledger: ledger.clone(),
-            contracts: contracts.clone(),
-            state: state.clone(),
-            // #1842(b) — `peers/` of the profile this turn was ADMITTED under,
-            // the exact root peer_close/stage_peer use for this profile.
-            peers_root: session_runtime.profile.data_dir.join("peers"),
-            session_id: session_id.clone(),
-            turn_id: turn_id.clone(),
-            features,
-        });
+
     // UPCR-2026-023: install the structured-user-question bridge ONLY when the
     // connection negotiated `user_question.v1`. When unset the task-local stays
     // empty, so the agent's `ask_user_question` tool degrades to its
@@ -42700,6 +42852,8 @@ async fn run_standalone_turn(
             .unwrap_or_else(|| prompt.clone())
     });
     let interrupt_persist_sessions = sessions.clone();
+    let interrupt_persist_attribution = prompt_attribution.clone();
+    let prompt_attribution_for_agent = prompt_attribution;
     let interrupt_persist_thread = turn_thread_id_for_persist.clone();
     let interrupt_persist_context_manager = context_manager_for_result.clone();
     let interrupt_persist_context_data_dir = context_data_dir_for_result.clone();
@@ -42763,7 +42917,10 @@ async fn run_standalone_turn(
             turn_persist_cursors().lock().await.remove(&(
                 agent_session_id.0.clone(), turn_thread_id_for_persist.clone(),
             ));
-            let mut user = Message::user(voice_user_content_for_persist.as_deref().unwrap_or(&prompt));
+            let mut user = postturn_context_batch::prompt_row(
+                voice_user_content_for_persist.as_deref().unwrap_or(&prompt),
+                prompt_attribution_for_agent.as_ref(),
+            );
             user.media = turn_media_paths.clone();
             postturn_context_batch::persist_turn_prompt(
                 &sessions, &agent_session_id, &turn_thread_id_for_persist, user,
@@ -43645,6 +43802,7 @@ async fn run_standalone_turn(
     let dispatched_prompt = interrupted_turn_prompt.map(|text| {
         Arc::new(DispatchedTurnPrompt {
             text,
+            attribution: interrupt_persist_attribution,
             sessions: interrupt_persist_sessions,
             thread_id: interrupt_persist_thread,
             data_dir: interrupt_persist_context_data_dir,
@@ -49366,7 +49524,10 @@ fn ledger_event_cursor(event: &UiProtocolLedgerEvent) -> Option<UiCursor> {
             // #2019: the human sink carries an origin + text + timestamp, not
             // a replay cursor; the surrounding ledger event's cursor is what
             // a reconnecting client resumes from.
-            | UiNotification::BackgroundActivity(_) => None,
+            | UiNotification::BackgroundActivity(_)
+            // UPCR-2026-RF506E103: `seq` here is the history index of the
+            // recorded row, not a replay cursor.
+            | UiNotification::PeerTeamMessageReceived(_) => None,
         },
         UiProtocolLedgerEvent::Progress(_) => None,
     }

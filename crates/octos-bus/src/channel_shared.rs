@@ -1,7 +1,7 @@
 //! Helpers shared by several channel adapters.
 
-/// HMAC-SHA256 for webhook signature validation (LINE, DingTalk).
-#[cfg(any(feature = "line", feature = "dingtalk"))]
+/// HMAC-SHA256 for webhook signature validation (DingTalk).
+#[cfg(feature = "dingtalk")]
 pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     const BLOCK_SIZE: usize = 64;
@@ -29,12 +29,12 @@ pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     Sha256::digest(&outer).into()
 }
 
-/// TLS connector for channel WebSockets (Feishu, QQ Bot, WeCom Bot).
+/// TLS connector for channel WebSockets (Feishu, WeCom Bot).
 ///
 /// Explicitly builds a rustls ClientConfig to avoid the CryptoProvider
 /// auto-detection panic when both `ring` and `aws-lc-rs` are present.
 /// `label` names the channel in the error message.
-#[cfg(any(feature = "feishu", feature = "qq-bot", feature = "wecom-bot"))]
+#[cfg(any(feature = "feishu", feature = "wecom-bot"))]
 pub(crate) fn make_tls_connector(label: &str) -> eyre::Result<tokio_tungstenite::Connector> {
     use eyre::WrapErr;
     use std::sync::Arc;

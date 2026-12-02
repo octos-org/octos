@@ -254,7 +254,7 @@ pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub robot: Option<RobotConfig>,
     /// Channel configurations.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_supported_channels")]
     pub channels: Vec<ChannelCredentials>,
     /// Gateway-specific settings.
     #[serde(default)]
@@ -1251,6 +1251,27 @@ impl LlmModelSelectionConfig {
     }
 }
 
+/// Profiles saved before a channel type was removed still list it; drop those
+/// entries instead of failing to load the whole profile.
+fn deserialize_supported_channels<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ChannelCredentials>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut channels = Vec::new();
+    for raw in Vec::<serde_json::Value>::deserialize(deserializer)? {
+        match serde_json::from_value(raw) {
+            Ok(channel) => channels.push(channel),
+            Err(e) if e.to_string().starts_with("unknown variant") => {
+                tracing::warn!("dropping removed channel type from profile: {e}");
+            }
+            Err(e) => return Err(serde::de::Error::custom(e)),
+        }
+    }
+    Ok(channels)
+}
+
 /// Channel-specific credentials (tagged by type).
 // The Matrix variant carries many user-mode fields; boxing a serde
 // `tag`-serialized struct variant isn't worth the (de)serialization churn.
@@ -1398,33 +1419,12 @@ pub enum ChannelCredentials {
         #[serde(default = "crate::config::default_true")]
         require_mention: bool,
     },
-    #[serde(rename = "qq-bot")]
-    QQBot {
-        #[serde(default)]
-        app_id: String,
-        #[serde(default = "default_qq_bot_secret_env")]
-        client_secret_env: String,
-    },
     #[serde(rename = "wechat")]
     WeChat {
         #[serde(default = "default_wechat_token_env")]
         token_env: String,
         #[serde(default = "default_wechat_base_url")]
         base_url: String,
-    },
-    Line {
-        #[serde(default = "default_line_secret_env")]
-        channel_secret_env: String,
-        #[serde(default = "default_line_token_env")]
-        channel_access_token_env: String,
-        #[serde(default)]
-        allowed_senders: String,
-        #[serde(default)]
-        webhook_port: Option<u16>,
-        #[serde(default)]
-        require_mention: bool,
-        #[serde(default)]
-        bot_user_id: String,
     },
 }
 
@@ -1497,20 +1497,11 @@ fn default_matrix_auto_join() -> String {
 fn default_matrix_group_policy() -> String {
     "allowlist".into()
 }
-fn default_qq_bot_secret_env() -> String {
-    "QQ_BOT_CLIENT_SECRET".into()
-}
 fn default_wechat_token_env() -> String {
     "WECHAT_BOT_TOKEN".into()
 }
 fn default_wechat_base_url() -> String {
     "https://ilinkai.weixin.qq.com".into()
-}
-fn default_line_secret_env() -> String {
-    "LINE_CHANNEL_SECRET".into()
-}
-fn default_line_token_env() -> String {
-    "LINE_CHANNEL_ACCESS_TOKEN".into()
 }
 
 /// Gateway-specific settings.
@@ -1786,6 +1777,11 @@ impl ProfileStore {
             std::fs::create_dir_all(data_dir.join(sub)).ok();
         }
 
+        let consent = crate::runtime::chat_workspace::connector_revisions::ProfileLock::acquire(
+            self,
+            &normalized.id,
+        )?;
+        consent.before_change(self, &normalized.id, Some(&normalized))?;
         let path = self.profile_path(&normalized.id);
         let mut serialized =
             serde_json::to_value(&normalized).wrap_err("failed to serialize profile")?;
@@ -1877,6 +1873,9 @@ impl ProfileStore {
         if !path.exists() {
             return Ok(false);
         }
+        let consent =
+            crate::runtime::chat_workspace::connector_revisions::ProfileLock::acquire(self, id)?;
+        consent.before_change(self, id, None)?;
         std::fs::remove_file(&path).wrap_err_with(|| format!("failed to delete profile: {id}"))?;
         Ok(true)
     }
@@ -2854,12 +2853,10 @@ pub(crate) fn config_from_profile(
                     entry["settings"]["bridge_url"] = serde_json::json!(url);
                 }
             }
-            // Override webhook_port if auto-assigned (Feishu webhook / LINE)
+            // Override webhook_port if auto-assigned (Feishu / DingTalk webhook)
             if matches!(
                 ch,
-                ChannelCredentials::Feishu { .. }
-                    | ChannelCredentials::Line { .. }
-                    | ChannelCredentials::DingTalk { .. }
+                ChannelCredentials::Feishu { .. } | ChannelCredentials::DingTalk { .. }
             ) {
                 if let Some(port) = feishu_port_override {
                     entry["settings"]["webhook_port"] = serde_json::json!(port);
@@ -3230,16 +3227,6 @@ fn channel_to_entry(cred: &ChannelCredentials) -> serde_json::Value {
                 "settings": settings,
             })
         }
-        ChannelCredentials::QQBot {
-            app_id,
-            client_secret_env,
-        } => serde_json::json!({
-            "type": "qq-bot",
-            "settings": {
-                "app_id": app_id,
-                "client_secret_env": client_secret_env,
-            }
-        }),
         ChannelCredentials::WeChat {
             token_env,
             base_url,
@@ -3250,36 +3237,6 @@ fn channel_to_entry(cred: &ChannelCredentials) -> serde_json::Value {
                 "base_url": base_url,
             }
         }),
-        ChannelCredentials::Line {
-            channel_secret_env,
-            channel_access_token_env,
-            allowed_senders,
-            webhook_port,
-            require_mention,
-            bot_user_id,
-        } => {
-            let senders: Vec<&str> = allowed_senders
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let mut settings = serde_json::json!({
-                "channel_secret_env": channel_secret_env,
-                "channel_access_token_env": channel_access_token_env,
-                "require_mention": require_mention,
-            });
-            if let Some(port) = webhook_port {
-                settings["webhook_port"] = serde_json::json!(port);
-            }
-            if !bot_user_id.is_empty() {
-                settings["bot_user_id"] = serde_json::json!(bot_user_id);
-            }
-            serde_json::json!({
-                "type": "line",
-                "allowed_senders": senders,
-                "settings": settings,
-            })
-        }
     }
 }
 
@@ -3412,21 +3369,6 @@ pub fn feishu_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
     None
 }
 
-/// Check if a profile has a LINE channel and return its webhook port configuration.
-///
-/// Returns:
-/// - `Some(Some(port))` — LINE channel exists with explicit webhook port
-/// - `Some(None)` — LINE channel exists but needs an auto-assigned port
-/// - `None` — no LINE channel
-pub fn line_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
-    for ch in &profile.config.channels {
-        if let ChannelCredentials::Line { webhook_port, .. } = ch {
-            return Some(*webhook_port);
-        }
-    }
-    None
-}
-
 /// Check if a profile has a DingTalk channel and return its webhook port configuration.
 ///
 /// Returns:
@@ -3444,9 +3386,7 @@ pub fn dingtalk_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
 
 /// Webhook port needed by any profile channel that listens for HTTP webhooks.
 pub fn profile_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
-    feishu_webhook_port(profile)
-        .or_else(|| line_webhook_port(profile))
-        .or_else(|| dingtalk_webhook_port(profile))
+    feishu_webhook_port(profile).or_else(|| dingtalk_webhook_port(profile))
 }
 
 /// Get the API channel port from a profile, if one is configured.

@@ -929,6 +929,7 @@ Runtime, auth, profile, and onboarding inspection (server-handled
 - `mcp/connector/create`, `mcp/connector/update`, `mcp/connector/delete`,
   `mcp/connector/set_enabled`, `mcp/connector/reconnect`
   (gate `mcp.connector.manage.v1`, UPCR-2026-062)
+- `mcp/chat/set_access`, `mcp/chat/forget_tool` (negotiated `mcp.chat_consent.v1` and `approval.typed.v1`)
 - `mcp/oauth/start`, `mcp/oauth/complete`, `mcp/oauth/cancel`, `mcp/oauth/revoke`
   (gate `mcp.oauth.v1`, UPCR-2026-062)
 - `onboarding/workspace_probe` (gate `onboarding.workspace_probe.v1`,
@@ -1082,6 +1083,9 @@ Peer staging (#1801 v3, ungated):
 
 - `peer/team/updated` — ephemeral complete team snapshot for a connection
   that called `peer/team/list` or `peer/team/leader/set`; re-list after reconnect.
+- `peer/team/message_received` (gate `peer.team_message_record.v1`, proposed
+  `UPCR-2026-RF506E103`) — durable record of a workspace peer message
+  delivered to this session; contract in the workspace teams section below.
 - `peer/staged` — agent-initiated peer staging: the model's `peer_handoff`
   tool staged a sovereign peer session server-side (durable brief + optional
   fenced worktree), and the client auto-opens the staged session (topic
@@ -2299,6 +2303,23 @@ Clients must use that method list to enable or disable slash commands.
   disabled/connected/failed/closed state from the profile's live MCP client.
 - Limits: 32 connectors per profile and one explicit reconnect per connector
   every 5 seconds. Mutations use the existing next-turn runtime transition.
+
+Chat connector consent is available to an interactive WebSocket client that requests
+both `mcp.chat_consent.v1` and `approval.typed.v1`. For a canonical Chat in its
+authorized profile, `mcp/status/list` adds `chat_access` with `enabled` and
+`always_allowed_tools` to eligible connector rows. A persisted ID must be unique
+across all configured rows, including disabled and legacy rows. Chats start with
+every connector off. `mcp/chat/set_access` takes `session_id`, `connector_id`
+and a boolean `enabled`. `mcp/chat/forget_tool` takes the same IDs and a
+`tool_name`. Both return the IDs and the updated `chat_access`.
+
+An MCP approval carries `typed_details.kind = "mcp_tool"` and
+`typed_details.mcp_tool = {connector_id, tool_name, arguments}`. An interactive
+client may approve once, deny, or approve with `approval_scope = "chat_connector_tool"`
+to remember that exact tool for the current grant. Revoking the grant, disabling
+or deleting the connector, and changing its transport invalidate prior authority.
+Attempts to answer with a broader scope fail. For queued or in-flight calls,
+see [the Chat connector consent contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R0B2F353C_CHAT_CONNECTOR_CONSENT.md).
 
 `mcp/oauth/*` (UPCR-2026-062, gate `mcp.oauth.v1`, PR2):
 
@@ -4460,6 +4481,38 @@ turns additionally receive `peer_assign`, which checks the persisted leadership
 epoch at admission. Assignments already admitted can finish after a transfer.
 Messages are attributed synthetic input, never direct human authorization.
 The existing scheduler serializes delivery against active turns and approvals.
+
+### Message record (`peer.team_message_record.v1`, UPCR-2026-RF506E103)
+
+Each delivered message is committed to the recipient's history before the
+model runs, as one `user` row with `source: "workspace_peer_message"` and
+`participant` set to the sending agent id. Its `content` is the attributed
+prompt the model is given, so a later turn never replays another agent's words
+as a direct human instruction. The row is written for every recipient and is
+never projected as a `user_message` envelope.
+
+A connection that requests `peer.team_message_record.v1` additionally gets:
+
+- `peer/team/message_received`, a durable notification routed on the recipient
+  session: `{session_id, topic?, thread_id, message_id, seq, persisted_at,
+  peer_message}`. It is emitted once when the row commits, before the reply it
+  causes, and is replayed on reconnect.
+- `peer_message` on the recorded row in `session/hydrate` and
+  `session/rollback` results.
+
+`peer_message` is `{from_agent, text, assignment?}`; `assignment` is omitted
+when false. `seq`, `thread_id` and `message_id` are equal on the notification
+and the hydrated row, so a client shows one record for both. Clients render
+`peer_message`, attributed to `from_agent`, and never present the row as input
+its own user typed.
+
+The capability is never implied. A connection without it receives no
+notification and no recorded row from `session/hydrate` or `session/rollback`;
+`seq` stays the history index, so the omission does not renumber other rows.
+
+For every connection the recorded row is not the person's prompt: it roots no
+user turn counted by `session/rollback` `num_turns`, never titles the session,
+and is never the `last_prompt` of `session/list`.
 
 `server/instance.get` requires normal authenticated OUP access and is available
 only on `serve --shared --solo --host 127.0.0.1`. It returns
