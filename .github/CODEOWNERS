@@ -12,7 +12,6 @@
 /.github/                 @ymote @BH3GEI
 /scripts/branch-audit.sh  @ymote
 /scripts/branch-cleanup.sh @ymote @BH3GEI
-/scripts/quality-ratchet.sh @ymote
 /.github/CODEOWNERS       @BH3GEI
 
 # Workspace dependency graph / lint policy.
