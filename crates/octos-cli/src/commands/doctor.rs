@@ -240,7 +240,7 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
     report.push(shadow_check(&located, &method, &spec));
 
     // --- Embedded web UI bundles --------------------------------------------
-    // What this binary can actually serve at /app and /admin. The
+    // What this binary can actually serve at /admin. The
     // SPAs are embedded from gitignored static/ trees, so a source-clone
     // build without the scripts/build-*.sh step 503s at every UI route
     // (#2384) — surface that before the first serve.
@@ -359,6 +359,11 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
             })
             .filter(|feature| {
                 *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1
+            })
+            // And for the workspace peer message record (UPCR-2026-RF506E103).
+            .filter(|feature| {
+                *feature
+                    != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1
             }),
     ));
 

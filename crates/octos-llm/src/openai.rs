@@ -1451,7 +1451,7 @@ fn unretried_body(keeps_images: bool, body: &str) -> String {
 }
 
 /// Leads the error of a request refused for an image its task requires.
-pub const REQUIRED_IMAGE_REFUSED: &str = "required image not delivered: the endpoint refuses \
+pub(crate) const REQUIRED_IMAGE_REFUSED: &str = "required image not delivered: the endpoint refuses \
     image input, and the request was not sent again without it.";
 
 /// Whether the request carries at least one user-uploaded image we would have

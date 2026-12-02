@@ -151,7 +151,7 @@ Key options:
 | `--auth-token <T>` | Admin bearer token for API access. Visible in the process list (`ps`) — prefer the `OCTOS_AUTH_TOKEN` env var or the config file |
 | `--config <P>` | Config file path |
 
-Serves the embedded SPAs at `/app/` (chat/studio) and `/admin/` (operator dashboard) plus the WS UI Protocol at `/api/ui-protocol/ws`. A `/metrics` endpoint provides Prometheus-format metrics (`octos_tool_calls_total`, `octos_tool_call_duration_seconds`, `octos_llm_tokens_total`). Multiple instances can run in parallel with distinct `--data-dir` + `--port`.
+Serves the embedded `/admin/` operator dashboard plus the WS UI Protocol at `/api/ui-protocol/ws`. A `/metrics` endpoint provides Prometheus-format metrics (`octos_tool_calls_total`, `octos_tool_call_duration_seconds`, `octos_llm_tokens_total`). Multiple instances can run in parallel with distinct `--data-dir` + `--port`.
 
 ---
 

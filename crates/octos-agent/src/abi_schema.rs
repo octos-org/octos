@@ -32,7 +32,7 @@ pub const WORKSPACE_POLICY_SCHEMA_VERSION: u32 = 1;
 /// artifacts/invariants, preflight threshold, tool-result pruning policy, and
 /// the summarizer flavour. Persisted instances include this field so durable
 /// policy files replay across harness upgrades.
-pub const COMPACTION_POLICY_SCHEMA_VERSION: u32 = 1;
+pub(crate) const COMPACTION_POLICY_SCHEMA_VERSION: u32 = 1;
 
 /// Current schema version for `HookPayload`.
 pub const HOOK_PAYLOAD_SCHEMA_VERSION: u32 = 1;
@@ -46,7 +46,7 @@ pub const PROGRESS_EVENT_SCHEMA_VERSION: u32 = 1;
 /// event emitted by long-running child workflows through
 /// `octos.harness.event.v1`. This is the parent-visible progress ABI
 /// that folds into durable task status snapshots.
-pub const HARNESS_PROGRESS_EVENT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const HARNESS_PROGRESS_EVENT_SCHEMA_VERSION: u32 = 1;
 
 /// Current schema version for `TaskResult`.
 pub const TASK_RESULT_SCHEMA_VERSION: u32 = 1;
@@ -58,7 +58,7 @@ pub const TASK_RESULT_SCHEMA_VERSION: u32 = 1;
 /// payload emitted when the harness dispatches work to an MCP-exposed
 /// sub-agent. Callers MUST validate the version on deserialization via
 /// [`check_supported`] before using any v1-specific fields.
-pub const SUB_AGENT_DISPATCH_SCHEMA_VERSION: u32 = 1;
+pub(crate) const SUB_AGENT_DISPATCH_SCHEMA_VERSION: u32 = 1;
 
 /// Current schema version for the typed
 /// [`HarnessEventPayload::SwarmDispatch`](crate::harness_events::HarnessEventPayload::SwarmDispatch)
@@ -78,7 +78,7 @@ pub const SWARM_DISPATCH_SCHEMA_VERSION: u32 = 1;
 /// in the ledger. Downstream tooling MUST validate the version on
 /// deserialization via [`check_supported`] before reading v1-specific
 /// fields so new additive fields stay backward compatible.
-pub const COST_ATTRIBUTION_SCHEMA_VERSION: u32 = 1;
+pub(crate) const COST_ATTRIBUTION_SCHEMA_VERSION: u32 = 1;
 
 /// Current schema version for the typed
 /// [`HarnessEventPayload::SwarmReviewDecision`](crate::harness_events::HarnessEventPayload::SwarmReviewDecision)
@@ -99,22 +99,14 @@ pub const SWARM_REVIEW_DECISION_SCHEMA_VERSION: u32 = 1;
 /// take the value from either crate interchangeably.
 pub const SESSION_SUMMARY_SCHEMA_VERSION: u32 = octos_core::SESSION_SUMMARY_SCHEMA_VERSION;
 
-/// Current schema version for the `routing.decision` harness event payload
-/// introduced in M6.6 (content-classified smart model routing).
-///
-/// The `kind`, `tier`, and `reasons` fields are stable. `lane` and
-/// `input_chars` are additive experimental fields today; bumping this
-/// version is only required when renaming or removing a stable field.
-pub const ROUTING_DECISION_SCHEMA_VERSION: u32 = 1;
-
 /// Current schema version for `CredentialPoolConfig` persisted in profile
 /// files (M6.5). Bumped when the persisted state shape or the `Config`
 /// patch contract evolves in a non-backward-compatible way.
-pub const CREDENTIAL_POOL_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub(crate) const CREDENTIAL_POOL_CONFIG_SCHEMA_VERSION: u32 = 1;
 
 /// Current schema version for `HarnessError` events (M6.1, issue #488).
 /// Emitted as part of `octos.harness.event.v1` with `kind: "error"`.
-pub const HARNESS_ERROR_SCHEMA_VERSION: u32 = 1;
+pub(crate) const HARNESS_ERROR_SCHEMA_VERSION: u32 = 1;
 
 /// Typed error returned when a deserialized value advertises a schema version
 /// the running harness does not know how to handle.

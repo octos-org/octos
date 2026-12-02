@@ -194,9 +194,9 @@ export interface BulkActionResponse {
   count: number
 }
 
-export type ChannelType = 'telegram' | 'discord' | 'dingtalk' | 'slack' | 'whatsapp' | 'feishu' | 'line' | 'email'
+export type ChannelType = 'telegram' | 'discord' | 'dingtalk' | 'slack' | 'whatsapp' | 'feishu' | 'email'
 
-export const CHANNEL_TYPES: ChannelType[] = ['telegram', 'discord', 'dingtalk', 'slack', 'whatsapp', 'feishu', 'line', 'email']
+export const CHANNEL_TYPES: ChannelType[] = ['telegram', 'discord', 'dingtalk', 'slack', 'whatsapp', 'feishu', 'email']
 
 export const CHANNEL_COLORS: Record<ChannelType, string> = {
   telegram: 'bg-blue-500',
@@ -205,7 +205,6 @@ export const CHANNEL_COLORS: Record<ChannelType, string> = {
   slack: 'bg-purple-500',
   whatsapp: 'bg-green-500',
   feishu: 'bg-cyan-500',
-  line: 'bg-green-600',
   email: 'bg-orange-500',
 }
 
@@ -216,7 +215,6 @@ export const CHANNEL_LABELS: Record<ChannelType, string> = {
   slack: 'SL',
   whatsapp: 'WA',
   feishu: 'FS',
-  line: 'LN',
   email: 'EM',
 }
 

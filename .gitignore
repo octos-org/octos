@@ -44,8 +44,6 @@ crates/octos-cli/static/admin/
 
 # Swarm-app build output
 
-# octos-web build output (scripts/build-web-app.sh; embedded at /app)
-crates/octos-cli/static/web/
 
 # Environment
 .env

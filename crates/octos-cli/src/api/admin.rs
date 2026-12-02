@@ -4123,9 +4123,7 @@ pub async fn config_check(
             crate::profiles::ChannelCredentials::Api { .. } => "api",
             crate::profiles::ChannelCredentials::WeComBot { .. } => "wecom-bot",
             crate::profiles::ChannelCredentials::Matrix { .. } => "matrix",
-            crate::profiles::ChannelCredentials::QQBot { .. } => "qq-bot",
             crate::profiles::ChannelCredentials::WeChat { .. } => "wechat",
-            crate::profiles::ChannelCredentials::Line { .. } => "line",
         })
         .collect();
 
@@ -4302,21 +4300,8 @@ fn collect_env_var_refs(config: &ProfileConfig) -> Vec<EnvVarReferenceStatus> {
             crate::profiles::ChannelCredentials::WeComBot { secret_env, .. } => {
                 insert_ref(secret_env, "channels");
             }
-            crate::profiles::ChannelCredentials::QQBot {
-                client_secret_env, ..
-            } => {
-                insert_ref(client_secret_env, "channels");
-            }
             crate::profiles::ChannelCredentials::WeChat { token_env, .. } => {
                 insert_ref(token_env, "channels");
-            }
-            crate::profiles::ChannelCredentials::Line {
-                channel_secret_env,
-                channel_access_token_env,
-                ..
-            } => {
-                insert_ref(channel_secret_env, "channels");
-                insert_ref(channel_access_token_env, "channels");
             }
             crate::profiles::ChannelCredentials::WhatsApp { .. }
             | crate::profiles::ChannelCredentials::Api { .. }

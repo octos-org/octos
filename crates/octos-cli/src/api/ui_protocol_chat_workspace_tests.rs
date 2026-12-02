@@ -270,13 +270,14 @@ async fn hot_installed_skill_reaches_the_next_session_lookup_without_restart() {
     let (mut state, profile, _cleanup) =
         state_with_profile_llm(temp.path(), PROFILE, unused_llm()).await;
     with_profile_store(&mut state, &temp.path().join("store"), &profile);
-    let has_skill =
-        |rt: &Arc<crate::runtime::ProfileRuntime>| rt.system_prompt.contains("hot-skill-iris");
-    let before = ensure_session_profile_runtime(&state, Some(PROFILE))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!has_skill(&before));
+    let has_skill = async || {
+        let runtime = ensure_session_profile_runtime(&state, Some(PROFILE))
+            .await
+            .unwrap()
+            .unwrap();
+        runtime.system_prompt.contains("hot-skill-iris")
+    };
+    assert!(!has_skill().await);
 
     // The "external install": plain filesystem writes, no in-process event.
     let skill = profile.data_dir.join("skills").join("hot-skill-iris");
@@ -286,21 +287,12 @@ async fn hot_installed_skill_reaches_the_next_session_lookup_without_restart() {
         "---\nname: hot-skill-iris\ndescription: hot iris\n---\nUse LOCAL-SKILL-IRIS-713.",
     )
     .unwrap();
-    let after_install = ensure_session_profile_runtime(&state, Some(PROFILE))
-        .await
-        .unwrap()
-        .unwrap();
     assert!(
-        has_skill(&after_install),
-        "the next lookup must see the externally installed skill"
+        has_skill().await,
+        "the installed skill must reach the next lookup"
     );
-
     std::fs::remove_dir_all(&skill).unwrap();
-    let after_remove = ensure_session_profile_runtime(&state, Some(PROFILE))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!has_skill(&after_remove), "a removed skill stops injecting");
+    assert!(!has_skill().await, "a removed skill stops injecting");
 }
 
 /// TEST-DIET category 3: a chat's tools refuse `../`, absolute paths and

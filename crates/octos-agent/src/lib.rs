@@ -80,52 +80,42 @@ pub const MALFORMED_TOOLCALL_EXHAUSTED_MARKER: &str =
     "malformed tool-call feedback budget exhausted";
 
 pub use abi_schema::{
-    COMPACTION_POLICY_SCHEMA_VERSION, COST_ATTRIBUTION_SCHEMA_VERSION,
-    CREDENTIAL_POOL_CONFIG_SCHEMA_VERSION, HARNESS_ERROR_SCHEMA_VERSION,
-    HARNESS_PROGRESS_EVENT_SCHEMA_VERSION, HOOK_PAYLOAD_SCHEMA_VERSION,
-    PROGRESS_EVENT_SCHEMA_VERSION, SESSION_SUMMARY_SCHEMA_VERSION,
-    SUB_AGENT_DISPATCH_SCHEMA_VERSION, SWARM_DISPATCH_SCHEMA_VERSION,
-    SWARM_REVIEW_DECISION_SCHEMA_VERSION, TASK_RESULT_SCHEMA_VERSION,
-    UnsupportedSchemaVersionError, WORKSPACE_POLICY_SCHEMA_VERSION, check_supported,
-    default_credential_pool_config_schema_version,
+    HOOK_PAYLOAD_SCHEMA_VERSION, PROGRESS_EVENT_SCHEMA_VERSION, SESSION_SUMMARY_SCHEMA_VERSION,
+    SWARM_DISPATCH_SCHEMA_VERSION, SWARM_REVIEW_DECISION_SCHEMA_VERSION,
+    TASK_RESULT_SCHEMA_VERSION, UnsupportedSchemaVersionError, WORKSPACE_POLICY_SCHEMA_VERSION,
+    check_supported, default_credential_pool_config_schema_version,
 };
 pub use agent::{
     Agent, AgentConfig, AssistantSegmentProvenance, ConversationResponse,
     DEFAULT_SESSION_TIMEOUT_SECS, DEFAULT_TOOL_TIMEOUT_SECS, DEFAULT_WORKER_PROMPT,
-    FailedConversationProgress, IncompleteResponseError, MAX_TOOL_TIMEOUT_SECS, PartialTurnUsage,
-    PromptSegmentProvider, RealtimeController, TASK_REPORTER, TokenTracker,
+    FailedConversationProgress, IncompleteResponseError, PartialTurnUsage, PromptSegmentProvider,
+    RealtimeController, TASK_REPORTER, TokenTracker,
     loop_state::{
         LoopDecision, LoopRetryCounters, LoopRetryLimits, LoopRetryState, OCTOS_LOOP_RETRY_TOTAL,
-        SHELL_SPIRAL_VARIANT,
     },
     memory::MIN_EPISODE_SIMILARITY,
     normalize_tool_call_id,
     realtime::{
-        AgentError, Heartbeat, HeartbeatState, RealtimeConfig, RealtimeHookEnricher,
-        SensorContextInjector, SensorSnapshot, SensorSource,
+        Heartbeat, HeartbeatState, RealtimeConfig, RealtimeHookEnricher, SensorContextInjector,
+        SensorSnapshot, SensorSource,
     },
     rich_output,
-    turn_failure::{TurnFailure, is_voice_empty_response},
-    verifier::{
-        AgentVerifierConfig, ErrorClass, TURN_LEDGER_SCHEMA_VERSION, TurnLedgerEntry, TurnOutcome,
-        VerifierVerdict,
-    },
+    turn_failure::TurnFailure,
+    verifier::{AgentVerifierConfig, ErrorClass, VerifierVerdict},
 };
 pub use approval::{
     ApprovalDecision, ApprovalRequestEnvelope, ApprovalRequestSpec, ApprovalResponsePayload,
     ApprovalRiskLevel, ApprovalRule, ApprovalRuleAction, ApprovalTimeoutBehavior,
     ApprovalValidationError, HumanApprovalRules, PendingApproval, PendingApprovalDraft,
-    PendingApprovalStore as HumanPendingApprovalStore, digest_tool_args, digest_tool_call,
+    PendingApprovalStore as HumanPendingApprovalStore,
 };
 pub use compaction_tiered::{
     ApiMicroCompactionConfig, DEFAULT_TIER1_MAX_AGE_TURNS, DEFAULT_TIER1_MAX_SIZE_BYTES_PER_RESULT,
-    DEFAULT_TIER2_KEEP_LAST_N_TURNS, FullCompactor, MicroCompactionPolicy, Tier1Report,
-    Tier3Report, TieredCompactionRunner, is_anthropic_provider,
+    FullCompactor, MicroCompactionPolicy, Tier1Report, TieredCompactionRunner,
 };
 pub use cost_ledger::{
-    BudgetProjection, BudgetRejectionReason, COST_ATTRIBUTION_COUNTER, COST_LEDGER_FILE,
-    COST_USD_HISTOGRAM, ContractCostRollup, CostAccountant, CostAttributionEvent, CostBudgetPolicy,
-    CostLedger, PersistentCostLedger, project_cost_usd,
+    BudgetProjection, BudgetRejectionReason, ContractCostRollup, CostAccountant,
+    CostAttributionEvent, CostBudgetPolicy, CostLedger, PersistentCostLedger, project_cost_usd,
 };
 pub use dispatch_policy::{
     DispatchBackendMetadata, DispatchPolicy, DispatchTarget, GateDenial, enforce_dispatch_gates,
@@ -133,29 +123,23 @@ pub use dispatch_policy::{
 };
 pub use event_bus::{EventBus, EventSubscriber};
 pub use exec_env::{DockerEnvironment, ExecEnvironment, ExecOutput, LocalEnvironment};
-pub use file_state_cache::{
-    CacheEntry as FileCacheEntry, DEFAULT_MAX_ENTRIES as FILE_CACHE_DEFAULT_MAX_ENTRIES,
-    DEFAULT_MAX_TOTAL_BYTES as FILE_CACHE_DEFAULT_MAX_TOTAL_BYTES, FILE_UNCHANGED_STUB_PREFIX,
-    FileStateCache, FileStateCacheBuilder, format_file_unchanged_stub,
-};
+pub use file_state_cache::{CacheEntry as FileCacheEntry, FileStateCache, FileStateCacheBuilder};
 pub use harness_errors::{HarnessError, HarnessErrorEvent, OCTOS_LOOP_ERROR_TOTAL, RecoveryHint};
 pub use harness_events::{
     HARNESS_EVENT_SCHEMA_V1, HarnessArtifactEvent, HarnessCostAttributionEvent,
-    HarnessCredentialRotationEvent, HarnessCredentialRotationSink, HarnessEvent, HarnessEventError,
-    HarnessEventPayload, HarnessEventSink, HarnessFailureEvent, HarnessMcpServerCallEvent,
-    HarnessPhaseEvent, HarnessProgressEvent, HarnessRetryEvent, HarnessSessionSanitizedEvent,
-    HarnessSubAgentDispatchEvent, HarnessSubagentProgressEvent, HarnessSwarmDispatchEvent,
-    HarnessSwarmReviewDecisionEvent, HarnessValidatorResultEvent, MAX_HARNESS_EVENT_LINE_BYTES,
-    emit_registered_credential_rotation_event,
+    HarnessCredentialRotationEvent, HarnessEvent, HarnessEventError, HarnessEventPayload,
+    HarnessFailureEvent, HarnessMcpServerCallEvent, HarnessPhaseEvent, HarnessProgressEvent,
+    HarnessRetryEvent, HarnessSessionSanitizedEvent, HarnessSubAgentDispatchEvent,
+    HarnessSubagentProgressEvent, HarnessSwarmDispatchEvent, HarnessSwarmReviewDecisionEvent,
+    HarnessValidatorResultEvent,
 };
 pub use hooks::{
-    HookConfig, HookContext, HookDeniedError, HookEvent, HookExecutor, HookPayload,
-    HookPayloadEnricher, HookResult,
+    HookConfig, HookContext, HookEvent, HookExecutor, HookPayload, HookPayloadEnricher, HookResult,
 };
 pub use mcp::{McpClient, McpServerConfig, McpServerStatus};
 pub use memory_segment::{
-    MEMORY_CAPTURE_POLICY, MEMORY_SEGMENT_NAME, MemorySegmentProvider, compose_memory_segment,
-    stable_memory_instructions, volatile_memory_content,
+    MEMORY_SEGMENT_NAME, MemorySegmentProvider, compose_memory_segment, stable_memory_instructions,
+    volatile_memory_content,
 };
 pub use permissions::{InvalidSafetyTier, SafetyTier};
 pub use plugins::{
@@ -171,11 +155,9 @@ pub use prompt_context::{
 };
 pub use prompt_layer::PromptLayerBuilder;
 pub use provider_tools::{ProviderToolsets, ToolAdjustment};
-pub use recorder::{BlackBoxRecorder, RecordEntry};
+pub use recorder::BlackBoxRecorder;
 pub use role_template::{
-    APPROVAL_ASK, APPROVAL_NEVER, ModelPreference, ROLE_EXPLORER, ROLE_IMPLEMENTER, ROLE_REVIEWER,
-    ROLE_TEST_WORKER, RoleTemplate, RoleTemplateSummary, SANDBOX_AUTO, SANDBOX_NONE,
-    UnknownModelPreference,
+    ModelPreference, ROLE_REVIEWER, RoleTemplate, RoleTemplateSummary, UnknownModelPreference,
 };
 pub use sandbox::{Sandbox, SandboxConfig, SandboxMode, SandboxReadOnlyView, create_sandbox};
 pub use session::{SessionLimits, SessionState, SessionStateHandle, SessionUsage};
@@ -189,66 +171,56 @@ pub use steering::{
     SharedSteerBuffer, SteerBuffer, SteerDrainedCallback, SteeringMessage, SteeringReceiver,
     SteeringSender,
 };
-pub use subagent_output::{
-    AppendResult, DEFAULT_GC_AGE, DEFAULT_MAX_BYTES_PER_TASK, DEFAULT_MAX_BYTES_TOTAL,
-    DEFAULT_PREVIEW_BYTES, SubAgentOutputRouter,
-};
+pub use subagent_output::{AppendResult, SubAgentOutputRouter};
 pub use subagent_summary::{
-    AgentSummaryGenerator, DEFAULT_SUBAGENT_SUMMARY_MIN_RUNTIME, DEFAULT_SUBAGENT_SUMMARY_TICK,
-    DEFAULT_SUBAGENT_SUMMARY_WINDOW, SubAgentSummaryRegistry, SubAgentSummaryWatcher,
+    AgentSummaryGenerator, SubAgentSummaryRegistry, SubAgentSummaryWatcher,
 };
-pub use summarizer::{ExtractiveSummarizer, Summarizer};
+pub use summarizer::Summarizer;
 pub use task_supervisor::{
-    BackgroundTask, RegisterTaskError, RelaunchOpts, RelaunchRequest, SpawnOnlyFailureSignal,
-    TaskCancelError, TaskCancelToken, TaskLifecycleState, TaskLivenessLease, TaskRelaunchError,
-    TaskRuntimeState, TaskStatus, TaskSupervisor, TaskTerminalGuard, TerminalEvent,
-    TerminalOutcome, parse_alternatives, task_is_live,
+    BackgroundTask, RegisterTaskError, RelaunchOpts, SpawnOnlyFailureSignal, TaskCancelError,
+    TaskCancelToken, TaskLifecycleState, TaskLivenessLease, TaskRelaunchError, TaskRuntimeState,
+    TaskStatus, TaskSupervisor, TaskTerminalGuard, TerminalEvent, TerminalOutcome,
+    parse_alternatives, task_is_live,
 };
 pub use tools::{
     AskUserQuestionTool, BackgroundResultKind, BackgroundResultPayload, BrowserTool,
     CheckBackgroundTasksTool, CheckWorkspaceContractTool, ConcurrencyClass, ConfigureToolTool,
-    DEFAULT_DISPATCH_TIMEOUT_SECS, DEFAULT_HTTP_CONNECT_TIMEOUT_SECS,
-    DEFAULT_HTTP_READ_TIMEOUT_SECS, DELEGATED_DENY_GROUP, DELEGATION_METRIC, DeepSearchTool,
-    DelegateTool, DelegationEvent, DelegationOutcome, DepthBudget, DiffEditTool,
-    DispatchContextContract, DispatchOutcome, DispatchRequest, DispatchResponse, EditFileTool,
-    GlobTool, GrepTool, HostRoutedTool, HostToolAudit, HostToolCall, HostToolCallOutcome,
-    HostToolCaller, HostToolConfirm, HostToolDecl, HostToolRisk, HostToolRouter, HttpMcpAgent,
-    ListDirTool, MAX_DEPTH, MakeTypeEntry, ManageSkillsTool, McpAgentBackend,
-    McpAgentBackendConfig, MemoryLoadTool, MemoryNoteTool, MemorySearchTool, MessageTool,
-    MofaDescribeContentTypeTool, MofaMakeTool, OccurrenceClaim, PeerCloseCallback, PeerCloseTool,
-    PeerForkCallback, PeerForkTool, PeerGatherCallback, PeerGatherTool, PeerHandoffCallback,
-    PeerHandoffRequest, PeerHandoffStaged, PeerHandoffTool, PeerListCallback, PeerListTool,
-    PeerPublishCallback, PeerPublishTool, PeerReopenCallback, PeerReopenTool, PeerRespondAnswer,
-    PeerRespondCallback, PeerRespondRequest, PeerRespondTool, PeerSendInputAnswerCallback,
-    PeerSendInputCallback, PeerSendInputDelivery, PeerSendInputRefusal, PeerSendInputRequest,
-    PeerSendInputTool, PolicyDecision, ReadFileTool, ReadTaskOutputTool, RecallMemoryTool,
-    RecordMemoryUseTool, RobotToolRegistry, SaveMemoryTool, SendAppCardTool, SendFileTool,
-    SharedBackend, ShellTool, SpawnTool, StdioMcpAgent, SynthesizeResearchTool, Tool,
-    ToolApprovalDecision, ToolApprovalRequest, ToolApprovalRequester, ToolConfigStore, ToolOrigin,
-    ToolPolicy, ToolRegistry, ToolResult, TurnAttachmentContext, UserQuestionOutcome,
-    UserQuestionRequest, UserQuestionRequester, WebFetchTool, WebSearchTool, WriteFileTool,
+    DeepSearchTool, DelegateTool, DiffEditTool, DispatchContextContract, DispatchOutcome,
+    DispatchRequest, DispatchResponse, EditFileTool, GlobTool, GrepTool, HostRoutedTool,
+    HostToolAudit, HostToolCall, HostToolCallOutcome, HostToolCaller, HostToolConfirm,
+    HostToolDecl, HostToolRisk, HostToolRouter, HttpMcpAgent, ListDirTool, MakeTypeEntry,
+    ManageSkillsTool, McpAgentBackend, McpAgentBackendConfig, MemoryLoadTool, MemoryNoteTool,
+    MemorySearchTool, MessageTool, MofaDescribeContentTypeTool, MofaMakeTool, OccurrenceClaim,
+    PeerCloseCallback, PeerCloseTool, PeerForkTool, PeerGatherCallback, PeerGatherTool,
+    PeerHandoffCallback, PeerHandoffRequest, PeerHandoffStaged, PeerHandoffTool, PeerListCallback,
+    PeerListTool, PeerPublishTool, PeerReopenTool, PeerRespondAnswer, PeerRespondCallback,
+    PeerRespondRequest, PeerRespondTool, PeerSendInputAnswerCallback, PeerSendInputCallback,
+    PeerSendInputDelivery, PeerSendInputRefusal, PeerSendInputRequest, PeerSendInputTool,
+    PolicyDecision, ReadFileTool, ReadTaskOutputTool, RecallMemoryTool, RecordMemoryUseTool,
+    RobotToolRegistry, SaveMemoryTool, SendAppCardTool, SendFileTool, SharedBackend, ShellTool,
+    SpawnTool, StdioMcpAgent, SynthesizeResearchTool, Tool, ToolApprovalDecision,
+    ToolApprovalRequest, ToolApprovalRequester, ToolConfigStore, ToolOrigin, ToolPolicy,
+    ToolRegistry, ToolResult, TurnAttachmentContext, UserQuestionOutcome, UserQuestionRequest,
+    UserQuestionRequester, WebFetchTool, WebSearchTool, WriteFileTool,
     admin::{AdminApiContext, register_admin_api_tools},
-    build_backend_from_config, build_delegated_child_policy, build_dispatch_event_payload,
-    dispatch_with_metrics, install_robot_registry, keep_tool_in_slides_session,
+    build_backend_from_config, install_robot_registry, keep_tool_in_slides_session,
     make_dispatcher_with_entries, record_dispatch,
 };
 pub use turn::{Turn, TurnKind, turns_to_messages};
 pub use validators::{
-    VALIDATOR_RESULT_SCHEMA_VERSION, ValidatorInvocation, ValidatorLedger, ValidatorOutcome,
-    ValidatorPhase, ValidatorRunner, ValidatorStatus, kill_child_process, run_workspace_validators,
+    ValidatorInvocation, ValidatorLedger, ValidatorOutcome, ValidatorPhase, ValidatorRunner,
+    ValidatorStatus, kill_child_process, run_workspace_validators,
 };
 pub use workspace_git::{
     WorkspaceArtifactStatus, WorkspaceCheckStatus, WorkspaceContractStatus, WorkspaceProjectKind,
-    WorkspaceValidationFailure, WorkspaceValidationPhase, commit_all_if_dirty,
-    detect_workspace_repo, init_workspace_repo, initialize_and_commit, inspect_workspace_contract,
-    inspect_workspace_contract_at_root, inspect_workspace_contracts, list_workspace_repos,
-    snapshot_workspace_change, snapshot_workspace_turn,
+    WorkspaceValidationFailure, WorkspaceValidationPhase, initialize_and_commit,
+    inspect_workspace_contract, inspect_workspace_contract_at_root, inspect_workspace_contracts,
+    list_workspace_repos, snapshot_workspace_turn,
 };
 pub use workspace_policy::{
     CompactionPolicy, CompactionSummarizerKind, ValidationPolicy, Validator, ValidatorPhaseKind,
     ValidatorSpec, WORKSPACE_POLICY_FILE, WorkspaceArtifactsPolicy, WorkspacePolicy,
     WorkspacePolicyKind, WorkspaceSnapshotTrigger, WorkspaceSpawnTaskPolicy,
     WorkspaceTrackingPolicy, WorkspaceVersionControlPolicy, WorkspaceVersionControlProvider,
-    read_workspace_policy, upgrade_workspace_policy_if_legacy, workspace_policy_path,
-    write_workspace_policy,
+    read_workspace_policy, workspace_policy_path, write_workspace_policy,
 };

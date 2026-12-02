@@ -2,7 +2,7 @@
 #
 # Note: these are *review requests*, not a merge gate, until
 # "Require review from Code Owners" is enabled in the main branch protection
-# (see scripts/setup-branch-protection.sh). There are no org teams configured
+# (repository ruleset). There are no org teams configured
 # for octos-org, so individual handles are used. Adjust to current maintainers.
 #
 # Only sensitive paths get an owner. A `*` default would request the same two

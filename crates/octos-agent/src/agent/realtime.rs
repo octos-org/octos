@@ -29,7 +29,7 @@ use crate::hooks::{HookEvent, HookPayload, HookPayloadEnricher};
 /// react differently to a stall (e.g. send safe-hold commands) should
 /// `err.downcast_ref::<AgentError>()` at the top-level `run_task` boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AgentError {
+pub(crate) enum AgentError {
     /// The heartbeat reported `Stalled` before the next iteration could begin.
     HeartbeatStalled { iteration: u32, timeout_ms: u64 },
 }
@@ -211,7 +211,7 @@ pub struct SensorSnapshot {
 
 impl SensorSnapshot {
     /// Format as a compact text line for LLM context injection.
-    pub fn to_context_line(&self) -> String {
+    pub(crate) fn to_context_line(&self) -> String {
         let age_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -283,7 +283,7 @@ impl SensorContextInjector {
     }
 
     /// Format all snapshots as a text block for LLM context injection.
-    pub fn to_context_block(&self) -> String {
+    pub(crate) fn to_context_block(&self) -> String {
         let buf = self.buffer.read().unwrap_or_else(|e| e.into_inner());
         if buf.is_empty() {
             return String::new();
@@ -301,15 +301,9 @@ impl SensorContextInjector {
         buf.iter().rev().find(|s| s.sensor_id == sensor_id).cloned()
     }
 
-    /// Return the most recently pushed snapshot (any sensor_id).
-    pub fn latest_any(&self) -> Option<SensorSnapshot> {
-        let buf = self.buffer.read().unwrap_or_else(|e| e.into_inner());
-        buf.back().cloned()
-    }
-
     /// Pull fresh snapshots from the configured `SensorSource` and push them
     /// into the ring buffer. Missing/empty sources degrade silently (no-op).
-    pub fn refresh_from_source(&self) {
+    pub(crate) fn refresh_from_source(&self) {
         let Some(source) = self.source.as_ref() else {
             return;
         };
@@ -423,7 +417,7 @@ impl RealtimeController {
     ///   immediately before aborting.
     /// - `Alive` beats the heartbeat so the iteration count matches the beat
     ///   count, satisfying the "beat_count == iteration_count" invariant.
-    pub fn beat_and_check(&self) -> HeartbeatState {
+    pub(crate) fn beat_and_check(&self) -> HeartbeatState {
         let state = self.heartbeat.state();
         if state == HeartbeatState::Alive {
             self.heartbeat.beat();
@@ -434,7 +428,7 @@ impl RealtimeController {
     /// Produce a sensor summary for the current system prompt, bounded by the
     /// configured token budget. Returns `None` when no injector is configured
     /// (e.g. `realtime.enabled = true` without a `SensorSource`).
-    pub fn sensor_summary(&self) -> Option<String> {
+    pub(crate) fn sensor_summary(&self) -> Option<String> {
         let injector = self.injector.as_ref()?;
         injector.refresh_from_source();
         if injector.is_empty() {

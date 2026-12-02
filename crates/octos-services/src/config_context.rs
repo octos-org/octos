@@ -219,7 +219,7 @@ pub fn resolve_config_context(cli_data_dir: Option<&Path>) -> ConfigContext {
 ///   "config/auth still read from legacy" rather than data loss).
 ///
 /// Returns `true` when a copy was performed.
-pub fn atomic_copy_into(src: &Path, dest: &Path, mode: Option<u32>) -> bool {
+pub(crate) fn atomic_copy_into(src: &Path, dest: &Path, mode: Option<u32>) -> bool {
     if dest.exists() || !src.exists() {
         return false;
     }
@@ -380,11 +380,3 @@ pub fn run_migrations(ctx: &ConfigContext) {
         }
     }
 }
-
-/// Process-wide lock for tests that mutate the global `HOME` / `OCTOS_HOME` /
-/// `OCTOS_CONFIG_DIR` environment variables. These vars are process-global, so
-/// EVERY env-pivoting test in the crate (here and in `config.rs`) must
-/// serialize against this single mutex — separate per-module locks would let
-/// tests in different modules race each other and flake.
-#[cfg(any(test, feature = "test-util"))]
-pub static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

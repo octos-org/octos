@@ -7,6 +7,7 @@
 - No fallback chains, repeated validation or self-proving logs for imagined failures. Trust the types; return a `Result` on error. Bad: validate, re-validate, log "validated", fall back.
 - No new `scripts/` check scripts or process documents.
 - No smoke tests: no fake-model or scripted smoke flows, no new smoke/smoketest files, scripts or CI jobs. Verify with a real model in real use.
+- No padding the slimming numbers by deleting comments or doc comments, or squeezing code onto one line. Such PRs are closed.
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
@@ -23,8 +24,7 @@ cargo fmt --all -- --check       # Check formatting
 cargo install --path crates/octos-cli \
     --features "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
                                           # Install CLI locally with the
-                                          # canonical feature default
-                                          # (matches scripts/milestone-ci.sh).
+                                          # canonical feature default.
                                           # Default features include
                                           # `embed-llama` (the bundled
                                           # llama.cpp embedder): building

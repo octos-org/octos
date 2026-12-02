@@ -9,6 +9,8 @@
 //! are treated as version 1 during reads so a future backfill can import legacy
 //! observations idempotently before a migration tightens the schema.
 
+pub mod spend;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
