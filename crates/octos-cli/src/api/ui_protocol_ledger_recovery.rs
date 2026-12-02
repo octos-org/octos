@@ -42,7 +42,11 @@ fn repair_latest_log(
     Ok(Some((path, end)))
 }
 
-/// Roll a partially written record back to `len`.
+/// Roll a partially written record back to `len`. The truncate runs on a
+/// dedicated write-only handle opened by PATH, not on the append handle:
+/// Windows maps `.append(true)` to FILE_APPEND_DATA (ignoring the write bit),
+/// and SetEndOfFile on such a handle fails with Os 5. A GENERIC_WRITE handle
+/// truncates correctly on every platform.
 fn finish_record_rollback(path: &Path, pending: &mut Option<u64>) -> std::io::Result<()> {
     if let Some(len) = *pending {
         let file = OpenOptions::new().write(true).open(path)?;

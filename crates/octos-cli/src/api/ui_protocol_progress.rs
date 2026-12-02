@@ -194,14 +194,19 @@ fn map_task_started(context: &ProgressMappingContext, event: &Value) -> UiProgre
                 role: string_field(event, &["role"]),
                 summary: string_field(event, &["summary"]),
                 artifact_count: u32_field(event, &["artifact_count"]),
-                // Codex P2 follow-up: a `null` runtime_policy_stamp from the progress producer must
-                // be treated as ABSENT (None), not Some(Value::Null).
+                // Codex P2 follow-up: a `null` runtime_policy_stamp from
+                // the progress producer must be treated as ABSENT (None),
+                // not Some(Value::Null). Otherwise serde emits
+                // `"runtime_policy_stamp": null` on `task/updated` and
+                // clients that cache the stamp see it wiped on every
+                // update tick.
                 runtime_policy_stamp: event
                     .get("runtime_policy_stamp")
                     .cloned()
                     .filter(|v| !v.is_null()),
-                // Thread the server clock and relaunch lineage from the producer JSON; absent on
-                // legacy emitters, which keep the pre-#1595 bare wire shape.
+                // #1595: thread the server clock and relaunch lineage from
+                // the producer JSON; absent on legacy emitters, which keep
+                // the pre-#1595 bare wire shape.
                 started_at: datetime_field(event, &["started_at"]),
                 relaunched_from: string_field(event, &["relaunched_from"]),
                 // C1 step 4: stamp the originating turn id (see map_task_updated).
@@ -229,8 +234,14 @@ fn map_task_updated(context: &ProgressMappingContext, event: &Value) -> UiProgre
 
     let title =
         string_field(event, &["title", "tool", "tool_name"]).unwrap_or_else(|| "Task".into());
-    // Distinguish "no state field at all" (legacy task_started events) from "state field present
-    // but unrecognised".
+    // M9 review fix MEDIUM #4: distinguish "no state field at all" (legacy
+    // task_started events) from "state field present but unrecognised".
+    // The former keeps the historical default of `Running` so legacy callers
+    // continue to render correctly. The latter emits a `warning` notification
+    // — the previous unwrap_or fallback masked typos and unmapped terminal
+    // states (notably `cancelled` before this PR) by reporting them as
+    // running, so adding a recognised variant would only fix one symptom and
+    // the next future state would regress the same way.
     let raw_state = string_field(
         event,
         &["state", "lifecycle_state", "status", "runtime_state"],
@@ -260,16 +271,22 @@ fn map_task_updated(context: &ProgressMappingContext, event: &Value) -> UiProgre
         title,
         state,
         runtime_detail: string_field(event, &["runtime_detail", "message", "status_message"]),
-        // Thread the M13-B projection fields from the underlying progress JSON (produced by
-        // `background_task_to_progress_json`) onto the `task/updated` notification.
+        // #1123 codex P2 follow-up to #1113: thread the M13-B
+        // projection fields from the underlying progress JSON
+        // (produced by `background_task_to_progress_json`) onto the
+        // `task/updated` notification. Unset values stay `None`, which
+        // skip_serializing_if drops from the wire shape — so legacy
+        // emitters that don't supply the fields produce a bare
+        // payload identical to the pre-M13-B shape.
         source: string_field(event, &["source"]),
         role: string_field(event, &["role"]),
         summary: string_field(event, &["summary"]),
         artifact_count: u32_field(event, &["artifact_count"]),
-        // Codex P2 rev2 follow-up: same null-to-absent filtering as map_task_started above — a
-        // `null` stamp from the producer must not pass through, otherwise serde emits
-        // `"runtime_policy_stamp": null` on the regular `task/updated` tick and any client that
-        // caches the stamp sees it wiped.
+        // Codex P2 rev2 follow-up: same null-to-absent filtering as
+        // map_task_started above — a `null` stamp from the producer must
+        // not pass through, otherwise serde emits
+        // `"runtime_policy_stamp": null` on the regular `task/updated`
+        // tick and any client that caches the stamp sees it wiped.
         runtime_policy_stamp: event
             .get("runtime_policy_stamp")
             .cloned()
@@ -279,8 +296,14 @@ fn map_task_updated(context: &ProgressMappingContext, event: &Value) -> UiProgre
         // legacy emitters, which keep the pre-#1595 bare wire shape.
         started_at: datetime_field(event, &["started_at"]),
         relaunched_from: string_field(event, &["relaunched_from"]),
-        // C1 step 4: stamp the originating turn id so the client can reconcile its per-turn "N
-        // running" task count when a sub-agent reaches a terminal state.
+        // C1 step 4: stamp the originating turn id so the client can
+        // reconcile its per-turn "N running" task count when a sub-agent
+        // reaches a terminal state. The source is the in-flight standalone
+        // turn's `TurnId` carried on `ProgressMappingContext` — the task
+        // snapshot itself records only a `client_message_id` (cmid), not a
+        // TurnId, so the context turn is the authoritative turn identity for
+        // events emitted during this turn. The producer JSON may override it
+        // with an explicit `turn_id` field when present.
         turn_id: turn_id_field(event).or_else(|| Some(context.turn_id.clone())),
     })])
 }
@@ -466,8 +489,11 @@ fn map_cost_update(context: &ProgressMappingContext, event: &Value) -> UiProgres
     update.response_cost = f64_field(event, &["response_cost"]);
     update.session_cost = f64_field(event, &["session_cost"]);
     update.currency = string_field(event, &["currency"]);
-    // Carry the model id forward when the agent emit layer populated it — the chat client renders
-    // `model · tokens_in / tokens_out · duration` footers from `metadata.token_cost.model`.
+    // Carry the model id forward when the agent emit layer populated it
+    // — the chat client renders `model · tokens_in / tokens_out · duration`
+    // footers from `metadata.token_cost.model`. Legacy clients that
+    // sniff `metadata.label` continue to work (we still emit the field
+    // omitted when absent).
     update.model = string_field(event, &["model"]);
     // Carry the model context window so clients render an honest ctx-fill
     // gauge against the real window instead of a hardcoded default.
@@ -478,8 +504,11 @@ fn map_cost_update(context: &ProgressMappingContext, event: &Value) -> UiProgres
     UiProgressMapping::status(context, metadata)
 }
 
-/// Map the per-turn status-word rotator's frame (`{"type":"status_word", "label":"Pondering"}`)
-/// onto a `progress/updated{kind:"status_word"}` notification.
+/// Map the per-turn status-word rotator's frame
+/// (`{"type":"status_word", "label":"Pondering"}`) onto a
+/// `progress/updated{kind:"status_word"}` notification. The SPA
+/// `ThinkingIndicator` subscribes via the bridge's `crew:status_word`
+/// dispatcher and swaps the word in the in-flight bubble.
 fn map_status_word(context: &ProgressMappingContext, event: &Value) -> UiProgressMapping {
     let word = string_field(event, &["label", "word"]).filter(|s| !s.is_empty());
     let Some(word) = word else {
@@ -598,7 +627,9 @@ fn turn_id_field(value: &Value) -> Option<TurnId> {
         .map(TurnId)
 }
 
-/// Extract an RFC 3339 server timestamp from the producer progress JSON when present.
+/// #1595: extract an RFC 3339 server timestamp from the producer progress
+/// JSON when present. An absent or unparsable value maps to None so legacy
+/// emitters keep the pre-#1595 bare wire shape.
 fn datetime_field(value: &Value, keys: &[&str]) -> Option<DateTime<Utc>> {
     string_field(value, keys)
         .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
@@ -612,18 +643,29 @@ fn ui_task_runtime_state(state: &str) -> Option<UiTaskRuntimeState> {
         | "delivering_outputs" | "cleaning_up" | "verifying" => Some(UiTaskRuntimeState::Running),
         "completed" | "ready" => Some(UiTaskRuntimeState::Completed),
         "failed" => Some(UiTaskRuntimeState::Failed),
-        // Review fix (MEDIUM #4) — governed by accepted UPCR-2026-004. The agent emits
-        // `TaskLifecycleState::Cancelled` (snake_case `"cancelled"`) for tasks cancelled via the
-        // supervisor's `cancel()` primitive (e.g. `POST /api/tasks/{id}/cancel`).
+        // M9 review fix (MEDIUM #4) — governed by accepted UPCR-2026-004.
+        // The agent emits `TaskLifecycleState::Cancelled` (snake_case
+        // `"cancelled"`) for tasks cancelled via the supervisor's `cancel()`
+        // primitive (e.g. `POST /api/tasks/{id}/cancel`). The US-spelling
+        // alias `"canceled"` is accepted defensively because some upstream
+        // sources spell it that way.
         "cancelled" | "canceled" => Some(UiTaskRuntimeState::Cancelled),
         _ => None,
     }
 }
 
 pub(crate) fn background_task_to_progress_json(task: &octos_agent::BackgroundTask) -> Value {
-    // Carry `tool_call_id` on every `task_updated` snapshot so the mapper below threads it onto
-    // `TaskUpdatedEvent`. The client uses the wire-side mapping instead of racing a `task/updated`
-    // watcher to build `task_id → tool_call_id` post-hoc.
+    // Carry `tool_call_id` on every `task_updated` snapshot so the
+    // mapper below threads it onto `TaskUpdatedEvent`. The client uses
+    // the wire-side mapping instead of racing a `task/updated` watcher
+    // to build `task_id → tool_call_id` post-hoc.
+    //
+    // Codex P2 follow-up (#1113): the M13-B projection fields
+    // (source/role/summary/artifact_count/runtime_policy_stamp) live
+    // on `BackgroundTask` after `set_m13b_projection` runs, but the
+    // live `task/updated` JSON used to drop them, so connected
+    // subscribers had to refresh `task/list` to see the metadata.
+    // Include them here so the live wire matches the snapshot view.
     let mut payload = json!({
         "type": "task_updated",
         "task_id": task.id,
@@ -631,14 +673,16 @@ pub(crate) fn background_task_to_progress_json(task: &octos_agent::BackgroundTas
         "title": task.tool_name,
         "state": task.lifecycle_state(),
         "runtime_detail": stable_task_runtime_detail(task),
-        // Server clock on every frame so clients order rows that share one `tool_call_id` (pipeline
-        // families, relaunch chains) by server time instead of client receipt time.
+        // #1595: server clock on every frame so clients order rows that
+        // share one `tool_call_id` (pipeline families, relaunch chains)
+        // by server time instead of client receipt time.
         "started_at": task.started_at,
     });
     if let Value::Object(obj) = &mut payload {
         if let Some(relaunched_from) = task.relaunched_from.as_ref() {
-            // First-class relaunch lineage — the runtime_detail JSON stamp only survives until the
-            // next mark_runtime_state, this field rides every frame.
+            // #1595: first-class relaunch lineage — the runtime_detail
+            // JSON stamp only survives until the next mark_runtime_state,
+            // this field rides every frame.
             obj.insert("relaunched_from".into(), json!(relaunched_from));
         }
         if let Some(source) = task.source.as_ref() {
@@ -660,8 +704,24 @@ pub(crate) fn background_task_to_progress_json(task: &octos_agent::BackgroundTas
     payload
 }
 
-/// C8 / GAP A: build the `task/updated` notification used to REPLAY an already-known supervisor task
-/// to a freshly-opened / reconnecting client.
+/// C8 / GAP A: build the `task/updated` notification used to REPLAY an
+/// already-known supervisor task to a freshly-opened / reconnecting client.
+///
+/// A reconnecting TUI starts with an empty `session.tasks` and only applies
+/// incremental `task/updated` deltas, so without replaying the current task
+/// list on `session/open` the existing tasks are invisible until their next
+/// live transition. This routes the raw [`octos_agent::BackgroundTask`]
+/// through the SAME mapping live updates use
+/// ([`background_task_to_progress_json`] -> [`map_progress_json`]), so the
+/// replayed wire shape is byte-identical to a live `task/updated`.
+///
+/// Unlike a live update, a replay is NOT tied to an in-flight turn, so the
+/// originating `turn_id` is cleared (`None`) — the client only needs the task
+/// to populate its list; the per-turn "N running" reconciliation that
+/// `turn_id` drives applies to live transitions during a turn, not to a
+/// snapshot replay. Returns `None` if the task JSON cannot be mapped (the
+/// only failure mode is an unmappable task_id / lifecycle state, which
+/// [`map_progress_json`] turns into a `warning` rather than a notification).
 pub(crate) fn replay_task_updated_notification(
     session_id: &SessionKey,
     task: &octos_agent::BackgroundTask,

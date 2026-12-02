@@ -85,8 +85,44 @@ pub(super) fn emit_file_attached(
     append_alpha9_notification(ledger, notification);
 }
 
-/// Emit one `file/attached` envelope per delivered artefact when a `spawn_only` background tool's
-/// `BackgroundResultPayload` lands on the AppUI WS path.
+/// Emit one `file/attached` envelope per delivered artefact when a
+/// `spawn_only` background tool's `BackgroundResultPayload` lands on
+/// the AppUI WS path.
+///
+/// Coalesces the payload's persisted-row media (`media`) and
+/// projection-only media (`envelope_media`, surfaced on the canonical
+/// background-child envelope) into a single
+/// deduplicated stream of paths — clients receive ONE `file/attached`
+/// per unique artefact regardless of which path source carried it. A
+/// path that appears in both sources still emits exactly one envelope.
+///
+/// Defensive against the production failure mode the slides soak
+/// captured (2026-05-24): PPTX artefacts that landed on disk and were
+/// verified by the workspace contract never surfaced a clickable
+/// button on the SPA because the old background completion carriers
+/// both required the SPA's
+/// content-bearing-envelope reducers to fire correctly. A dedicated
+/// per-file envelope is the redundant signal that keeps the user-
+/// visible delivery resilient against placement / sticky-thread bugs
+/// in those richer reducers.
+///
+/// Best-effort: ledger append failures are logged inside the ledger
+/// and do not propagate. Callers MUST run this after the persist /
+/// canonical background-child projection block so the placement context (turn_id,
+/// session_id) is stable. No-op when both source lists are empty.
+///
+/// **P0-A wire-gap (2026-05-26):** the helper strips any `#<topic>`
+/// suffix from the incoming `session_id` before publishing each
+/// envelope onto the ledger. The SPA subscribes only to the BASE
+/// SessionKey via `session/open`; `handle_turn_start` folds the topic
+/// into `params.session_id` but never re-subscribes. Result: every
+/// `file_attached` event published on a topic-suffixed broadcast
+/// bucket fans out to zero subscribers. Publishing on the base key
+/// keeps the live subscribers (and replay) receiving the envelope.
+///
+/// The SPA dedupes by `tool_call_id` client-side, so the loss of
+/// topic info on the wire has no UX cost — see the rationale in
+/// 35a68cb9 (the topic-scope-filter exemption companion fix).
 pub(super) fn emit_files_attached_from_background(
     ledger: &Arc<UiProtocolLedger>,
     session_id: &SessionKey,
@@ -96,12 +132,15 @@ pub(super) fn emit_files_attached_from_background(
     tool_call_id: Option<String>,
 ) {
     use std::collections::BTreeSet;
-    // Capture topic BEFORE stripping the suffix below. The strip is required for routing (SPA
-    // subscribes on base only), but the event itself must still carry the topic so the topic-scoped
-    // classifier accepts it.
+    // #1336 round-2: capture topic BEFORE stripping the suffix below.
+    // The strip is required for routing (SPA subscribes on base only),
+    // but the event itself must still carry the topic so the
+    // topic-scoped classifier accepts it. See [`emit_file_attached`]
+    // for the full rationale.
     let topic = session_id.topic().map(ToOwned::to_owned);
-    // Publish on the base SessionKey (no `#<topic>` suffix). The SPA's `session/open` subscription
-    // is keyed on the base form; topic-suffixed broadcasts reach zero live subscribers.
+    // P0-A wire-gap fix: publish on the base SessionKey (no `#<topic>`
+    // suffix). The SPA's `session/open` subscription is keyed on the
+    // base form; topic-suffixed broadcasts reach zero live subscribers.
     let base_session = SessionKey(session_id.base_key().to_owned());
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for path in media.iter().chain(envelope_media.iter()) {
@@ -124,9 +163,11 @@ pub(super) fn emit_files_attached_from_background(
     }
 }
 
-/// Announce that a background visual artifact began generating, so the client can show a
-/// "generating" placeholder driven by this typed event instead of scraping an in-band marker out of
-/// the assistant text.
+/// #1477 voice rich output: announce that a background visual artifact began
+/// generating, so the client can show a "generating" placeholder driven by this
+/// typed event instead of scraping an in-band marker out of the assistant text.
+/// Routed on the BASE session key (like [`emit_files_attached_from_background`])
+/// while still carrying the topic so topic-scoped subscribers accept it.
 pub(super) fn emit_visual_generating_from_background(
     ledger: &Arc<UiProtocolLedger>,
     session_id: &SessionKey,
@@ -146,7 +187,13 @@ pub(super) fn emit_visual_generating_from_background(
     );
 }
 
-/// The background visual task produced its artifact(s).
+/// #1477 voice rich output: the background visual task produced its artifact(s).
+/// The structured success counterpart of
+/// [`emit_visual_generating_from_background`] — the client clears the
+/// "generating" placeholder off THIS, keeping the visual lifecycle decoupled
+/// from `file/attached` (emitted alongside it, NOT in place of it). `files` are
+/// the workspace-relative artifact names, same as the accompanying
+/// `file/attached`.
 pub(super) fn emit_visual_succeeded_from_background(
     ledger: &Arc<UiProtocolLedger>,
     session_id: &SessionKey,
@@ -189,8 +236,12 @@ pub(super) fn emit_visual_failed_from_background(
     );
 }
 
-/// Announce that the voice turn detected an end / goodbye / mute intent, so the client leaves the
-/// `/voice` screen and returns home.
+/// UPCR-2026-025 voice exit intent: announce that the voice turn detected an
+/// end / goodbye / mute intent, so the client leaves the `/voice` screen and
+/// returns home. The marker `[[EXIT]]` was already stripped from every
+/// model-/client-facing surface; this typed event is the sole signal. Routed on
+/// the BASE session key (like the visual lifecycle) while still carrying the
+/// topic so topic-scoped subscribers accept it.
 pub(super) fn emit_voice_exit_from_background(
     ledger: &Arc<UiProtocolLedger>,
     session_id: &SessionKey,
@@ -208,9 +259,17 @@ pub(super) fn emit_voice_exit_from_background(
     );
 }
 
-/// Lightweight extension-based MIME sniffer used by [`emit_files_attached_from_background`].
-/// `file/attached` clients render attachments from the `mime` hint when present and fall back to
-/// extension parsing otherwise.
+/// Lightweight extension-based MIME sniffer used by
+/// [`emit_files_attached_from_background`].
+///
+/// `file/attached` clients render attachments from the `mime` hint
+/// when present and fall back to extension parsing otherwise. We
+/// populate it with the artefact families the spawn_only producers
+/// actually emit — `.pptx`, `.html`, `.md`, `.mp3`, `.mp4`, `.png`,
+/// `.jpg`. Anything else returns `None` and clients fall back to
+/// extension-based rendering. We deliberately do NOT crack open the
+/// file (no I/O on the dispatch hot path); the wire shape is best-
+/// effort so extension drift is recovered by the client.
 fn mime_from_path(path: &str) -> Option<String> {
     let lower = path.to_lowercase();
     let suffix = lower.rsplit('.').next()?;
@@ -254,15 +313,25 @@ fn mime_from_path(path: &str) -> Option<String> {
 /// media after reload. Empty per-file companion rows remain durable; the
 /// producer's split fields remain unchanged for other channel consumers.
 ///
-/// The two media lists let the producer preserve durable transcript data while placing artifacts on
-/// the canonical projection.
+/// The two media lists let the producer preserve durable transcript data
+/// while placing artifacts on the canonical projection. The cost is that EVERY consumer that needs
+/// to render attachments has to coalesce the two: pre-helper, the
+/// `BackgroundResultSender` closure inlined an `if envelope_media
+/// is_empty { media } else { envelope_media }` fallback, and a future
+/// caller that forgot to mirror that fallback would silently drop
+/// half of the live spawn-only completion shapes.
 ///
-/// This helper centralises the fallback so the canonical child-envelope builder, the
-/// `emit_files_attached_from_background` caller, and future consumers all see the same effective
-/// list.
+/// This helper centralises the fallback so the canonical child-envelope
+/// builder, the `emit_files_attached_from_background` caller,
+/// and future consumers all see the same effective list. Returning a
+/// fresh `Vec<String>` (rather than a borrowed slice) keeps callers
+/// free to retain ownership when both sources outlive the call site.
 ///
-/// The slides soak round-13 (2026-05-25) confirmed the production shape: `mofa_slides` enters the
-/// `Satisfied` branch with `media: [deck.pptx]` and `envelope_media: []`.
+/// The slides soak round-13 (2026-05-25) confirmed the production
+/// shape: `mofa_slides` enters the `Satisfied` branch with
+/// `media: [deck.pptx]` and `envelope_media: []`. Without the
+/// fallback, background-child and `file/attached` consumers both
+/// see an empty list and the SPA never renders a download button.
 pub(super) fn effective_envelope_media(payload: &BackgroundResultPayload) -> Vec<String> {
     if payload.envelope_media.is_empty() {
         payload.media.clone()
