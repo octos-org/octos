@@ -31,10 +31,10 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 /// Default maximum number of cached entries. Matches Claude Code's 100.
-pub const DEFAULT_MAX_ENTRIES: usize = 100;
+pub(crate) const DEFAULT_MAX_ENTRIES: usize = 100;
 
 /// Default maximum total cached bytes. Matches Claude Code's 25 MB.
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 
 /// Prefix used for the typed "file unchanged" tool-result placeholder.
 ///
@@ -42,12 +42,12 @@ pub const DEFAULT_MAX_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 /// `"[FILE_UNCHANGED] No changes since last read: {path} (cached view
 /// {start}..{end}). Use the previous tool result."` — see
 /// [`format_file_unchanged_stub`].
-pub const FILE_UNCHANGED_STUB_PREFIX: &str = "[FILE_UNCHANGED]";
+pub(crate) const FILE_UNCHANGED_STUB_PREFIX: &str = "[FILE_UNCHANGED]";
 
 /// Format the canonical `FILE_UNCHANGED_STUB` output used by file tools.
 ///
 /// `view_range` is optional — pass `None` for a full-file view.
-pub fn format_file_unchanged_stub(path: &Path, view_range: Option<(u64, u64)>) -> String {
+pub(crate) fn format_file_unchanged_stub(path: &Path, view_range: Option<(u64, u64)>) -> String {
     match view_range {
         Some((start, end)) => format!(
             "{} No changes since last read: {} (cached view {}..{}). Use the previous tool result.",
@@ -163,11 +163,6 @@ impl FileStateCache {
     /// Maximum number of cached entries.
     pub fn max_entries(&self) -> usize {
         self.max_entries
-    }
-
-    /// Maximum total cached bytes across all entries.
-    pub fn max_total_bytes(&self) -> usize {
-        self.max_total_bytes
     }
 
     /// Total bytes currently cached.
@@ -363,7 +358,7 @@ impl FileStateCache {
     ///
     /// The check is deliberately cheap: if the first 4 KB is valid UTF-8 and
     /// contains no `\0` byte, we treat it as text.
-    pub fn is_text_cacheable(content: &[u8]) -> bool {
+    pub(crate) fn is_text_cacheable(content: &[u8]) -> bool {
         let prefix_len = content.len().min(4096);
         let prefix = &content[..prefix_len];
         if prefix.contains(&0u8) {
@@ -381,7 +376,7 @@ impl FileStateCache {
     ];
 
     /// Whether `path`'s extension is in the known-binary deny list.
-    pub fn has_binary_extension(path: &Path) -> bool {
+    pub(crate) fn has_binary_extension(path: &Path) -> bool {
         path.extension()
             .and_then(|e| e.to_str())
             .map(|ext| {
@@ -418,12 +413,6 @@ impl FileStateCacheBuilder {
     /// Maximum number of cached entries (must be >= 1).
     pub fn max_entries(mut self, value: usize) -> Self {
         self.max_entries = value.max(1);
-        self
-    }
-
-    /// Maximum total cached bytes (must be >= 1).
-    pub fn max_total_bytes(mut self, value: usize) -> Self {
-        self.max_total_bytes = value.max(1);
         self
     }
 

@@ -69,7 +69,7 @@ use crate::tools::ToolRegistry;
 
 /// Current profile schema version. Manifests whose `version` differs from
 /// this constant are rejected at load time.
-pub const PROFILE_SCHEMA_VERSION: u32 = 1;
+pub(crate) const PROFILE_SCHEMA_VERSION: u32 = 1;
 
 /// Crate-shipped profiles available as a built-in fallback after the
 /// user-config search. Ordered (name, raw JSON text).
@@ -296,7 +296,10 @@ impl ProfileDefinition {
     /// `AgentDefinitions` registry. Returns the list of unknown ids so
     /// the caller can either reject the profile or warn the operator.
     /// Empty result means every referenced manifest exists.
-    pub fn unknown_agent_ids(&self, registry: &crate::agents::AgentDefinitions) -> Vec<String> {
+    pub(crate) fn unknown_agent_ids(
+        &self,
+        registry: &crate::agents::AgentDefinitions,
+    ) -> Vec<String> {
         self.agents
             .iter()
             .filter(|id| registry.get(id).is_none())
@@ -326,7 +329,7 @@ impl ProfileDefinition {
     }
 
     /// Parse a profile from JSON text. Validates on success.
-    pub fn from_json_str(text: &str) -> Result<Self> {
+    pub(crate) fn from_json_str(text: &str) -> Result<Self> {
         let def: Self =
             serde_json::from_str(text).wrap_err("failed to parse ProfileDefinition as JSON")?;
         def.validate()?;
@@ -334,7 +337,7 @@ impl ProfileDefinition {
     }
 
     /// Parse a profile from TOML text. Validates on success.
-    pub fn from_toml_str(text: &str) -> Result<Self> {
+    pub(crate) fn from_toml_str(text: &str) -> Result<Self> {
         let def: Self =
             toml::from_str(text).wrap_err("failed to parse ProfileDefinition as TOML")?;
         def.validate()?;
@@ -376,7 +379,7 @@ impl ProfileDefinition {
     }
 
     /// List built-in profile ids. Useful for CLI help output and tests.
-    pub fn builtin_ids() -> Vec<&'static str> {
+    pub(crate) fn builtin_ids() -> Vec<&'static str> {
         BUILTIN_PROFILES.iter().map(|(id, _)| *id).collect()
     }
 
@@ -391,7 +394,7 @@ impl ProfileDefinition {
     /// Variant of [`Self::load`] that takes an explicit home directory so
     /// unit tests can exercise the user-dir lookup without touching the
     /// real filesystem.
-    pub fn load_with_home(arg: &str, home: Option<&Path>) -> Result<(Self, ProfileSource)> {
+    pub(crate) fn load_with_home(arg: &str, home: Option<&Path>) -> Result<(Self, ProfileSource)> {
         if looks_like_path(arg) {
             let resolved = expand_tilde(arg, home);
             let def = Self::from_file(&resolved)?;

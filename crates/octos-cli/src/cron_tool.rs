@@ -25,15 +25,6 @@ pub struct CronTool {
 }
 
 impl CronTool {
-    pub fn new(service: Arc<CronService>) -> Self {
-        Self {
-            service,
-            default_channel: std::sync::Mutex::new(String::new()),
-            default_chat_id: std::sync::Mutex::new(String::new()),
-            default_origin: std::sync::Mutex::new(CronOrigin::default()),
-        }
-    }
-
     /// Create a new CronTool with context pre-set (for per-session instances).
     pub fn with_context(
         service: Arc<CronService>,

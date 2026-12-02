@@ -90,29 +90,13 @@ pub struct SessionUsage {
 }
 
 impl SessionUsage {
-    /// Check if a tool call is allowed by the session limits.
-    pub fn check_tool_allowed(&self, tool_name: &str, limits: &SessionLimits) -> bool {
-        if let Some(max_rounds) = limits.max_tool_rounds {
-            if self.tool_rounds >= max_rounds {
-                return false;
-            }
-        }
-        if let Some(&max_calls) = limits.per_tool_limits.get(tool_name) {
-            let used = self.tool_calls.get(tool_name).copied().unwrap_or(0);
-            if used >= max_calls {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Record a tool call.
     pub fn record_tool_call(&mut self, tool_name: &str) {
         *self.tool_calls.entry(tool_name.to_string()).or_insert(0) += 1;
     }
 
     /// Record a tool round (one batch of parallel tool calls).
-    pub fn record_tool_round(&mut self) {
+    pub(crate) fn record_tool_round(&mut self) {
         self.tool_rounds += 1;
     }
 }

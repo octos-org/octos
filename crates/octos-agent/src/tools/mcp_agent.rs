@@ -46,13 +46,13 @@ use crate::tools::ssrf::check_ssrf_with_addrs;
 
 /// Default connect and read timeouts for the HTTP backend. Mirrors the
 /// webhook proxy convention of 10 seconds per leg.
-pub const DEFAULT_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
-pub const DEFAULT_HTTP_READ_TIMEOUT_SECS: u64 = 10;
+pub(crate) const DEFAULT_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+pub(crate) const DEFAULT_HTTP_READ_TIMEOUT_SECS: u64 = 10;
 
 /// Default wallclock budget for a single `tools/call` dispatch. The
 /// backend kills the subprocess and fails the dispatch if the remote agent
 /// has not produced a response by this point.
-pub const DEFAULT_DISPATCH_TIMEOUT_SECS: u64 = 180;
+pub(crate) const DEFAULT_DISPATCH_TIMEOUT_SECS: u64 = 180;
 
 /// Upper bound on a single JSON-RPC line read from a stdio child. Shares
 /// [`crate::mcp`]'s frame cap so oversize frames do not OOM the parent.
@@ -149,28 +149,6 @@ impl McpAgentBackendConfig {
             Self::Local { cmd, .. } | Self::Cli { cmd, .. } => cmd.clone(),
             Self::Remote { url, .. } => url.clone(),
         }
-    }
-
-    /// Per-dispatch wallclock budget resolved against
-    /// [`DEFAULT_DISPATCH_TIMEOUT_SECS`]. Used by the backend
-    /// implementations and exposed for tests that want to assert default
-    /// timeouts without re-deriving the fallback.
-    pub fn dispatch_timeout(&self) -> Duration {
-        let secs = match self {
-            Self::Local {
-                dispatch_timeout_secs,
-                ..
-            } => dispatch_timeout_secs,
-            Self::Remote {
-                dispatch_timeout_secs,
-                ..
-            } => dispatch_timeout_secs,
-            Self::Cli {
-                dispatch_timeout_secs,
-                ..
-            } => dispatch_timeout_secs,
-        };
-        Duration::from_secs(secs.unwrap_or(DEFAULT_DISPATCH_TIMEOUT_SECS))
     }
 }
 
@@ -516,14 +494,8 @@ impl StdioMcpAgent {
     }
 
     /// Set the working directory for spawned children.
-    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+    pub(crate) fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
-        self
-    }
-
-    /// Override the dispatch timeout (useful in tests).
-    pub fn with_dispatch_timeout(mut self, timeout: Duration) -> Self {
-        self.dispatch_timeout = timeout;
         self
     }
 
@@ -685,14 +657,8 @@ impl CliAgentBackend {
     }
 
     /// Set the working directory for spawned children.
-    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+    pub(crate) fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
-        self
-    }
-
-    /// Override the dispatch timeout (useful in tests).
-    pub fn with_dispatch_timeout(mut self, timeout: Duration) -> Self {
-        self.dispatch_timeout = timeout;
         self
     }
 
@@ -1387,24 +1353,6 @@ impl HttpMcpAgent {
         })
     }
 
-    /// Override the dispatch timeout (used in tests).
-    pub fn with_dispatch_timeout(mut self, timeout: Duration) -> Self {
-        self.dispatch_timeout = timeout;
-        self
-    }
-
-    /// Test-only escape hatch that lets integration tests stand up a
-    /// loopback HTTP peer without tripping the SSRF guard. The
-    /// production config path never takes this branch — callers have to
-    /// opt in explicitly, and the setter is gated behind a `#[doc(hidden)]`
-    /// marker so it does not appear in rustdoc. Using it in production
-    /// code is a configuration mistake.
-    #[doc(hidden)]
-    pub fn with_loopback_allowed_for_tests(mut self) -> Self {
-        self.allow_loopback_for_tests = true;
-        self
-    }
-
     async fn dispatch_inner(&self, request: DispatchRequest) -> DispatchResponse {
         // SSRF is enforced at the URL layer so the connect timeout does not
         // protect private endpoints by accident.
@@ -1637,7 +1585,7 @@ pub fn record_dispatch(backend: &str, outcome: DispatchOutcome) {
 /// Build a typed [`HarnessEventPayload::SubAgentDispatch`] payload from a
 /// completed dispatch. The caller is expected to wrap this in a full
 /// [`crate::harness_events::HarnessEvent`] before writing to the sink.
-pub fn build_dispatch_event_payload(
+pub(crate) fn build_dispatch_event_payload(
     session_id: impl Into<String>,
     task_id: impl Into<String>,
     workflow: Option<impl Into<String>>,
@@ -1728,7 +1676,7 @@ pub fn session_backend(
 /// Helper used by `SpawnTool` to perform a single dispatch, record the
 /// metric, and return a [`DispatchEventSummary`] for the caller to fold
 /// into a typed harness event.
-pub async fn dispatch_with_metrics(
+pub(crate) async fn dispatch_with_metrics(
     backend: &dyn McpAgentBackend,
     request: DispatchRequest,
 ) -> (DispatchResponse, DispatchEventSummary) {

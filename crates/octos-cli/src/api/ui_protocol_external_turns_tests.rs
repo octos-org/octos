@@ -7,9 +7,29 @@ use super::*;
 /// waits for `release` first. It records the prompts it saw and the tools it
 /// was offered.
 pub(crate) struct ScriptedLlm {
-    pub(crate) prompts: StdMutex<Vec<String>>,
+    calls: StdMutex<Vec<Vec<Message>>>,
+    hold_entered: tokio::sync::Notify,
     tools: StdMutex<Vec<String>>,
     pub(crate) release: tokio::sync::Semaphore,
+}
+
+fn last_prompt(messages: &[Message]) -> &str {
+    messages
+        .iter()
+        .rfind(|message| message.role == MessageRole::User)
+        .map(|message| message.content.as_str())
+        .unwrap_or_default()
+}
+
+impl ScriptedLlm {
+    pub(crate) fn prompts(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| last_prompt(call).to_owned())
+            .collect()
+    }
 }
 
 #[async_trait::async_trait]
@@ -20,14 +40,11 @@ impl octos_llm::LlmProvider for ScriptedLlm {
         tools: &[octos_llm::ToolSpec],
         _config: &octos_llm::ChatConfig,
     ) -> eyre::Result<octos_llm::ChatResponse> {
-        let prompt = messages
-            .iter()
-            .rfind(|m| m.role == MessageRole::User)
-            .map(|m| m.content.clone())
-            .unwrap_or_default();
-        self.prompts.lock().unwrap().push(prompt.clone());
+        let prompt = last_prompt(messages);
+        self.calls.lock().unwrap().push(messages.to_vec());
         (self.tools.lock().unwrap()).extend(tools.iter().map(|tool| tool.name.clone()));
         if prompt.contains("hold") {
+            self.hold_entered.notify_one();
             self.release.acquire().await.unwrap().forget();
         }
         Ok(stub_reply(Some(&format!("reply: {prompt}")), Vec::new()))
@@ -42,7 +59,8 @@ impl octos_llm::LlmProvider for ScriptedLlm {
 
 pub(crate) fn scripted() -> Arc<ScriptedLlm> {
     Arc::new(ScriptedLlm {
-        prompts: StdMutex::default(),
+        calls: StdMutex::default(),
+        hold_entered: tokio::sync::Notify::new(),
         tools: StdMutex::default(),
         release: tokio::sync::Semaphore::new(0),
     })
@@ -75,6 +93,13 @@ pub(crate) async fn serve(dir: &Path, llm: Arc<ScriptedLlm>) -> Fixture {
     }
 }
 
+pub(crate) async fn served_chat(dir: &Path, name: &str) -> (Arc<ScriptedLlm>, Fixture, BoundChat) {
+    let llm = scripted();
+    let fx = serve(dir, llm.clone()).await;
+    let chat = fx.chat(&unique(name)).await;
+    (llm, fx, chat)
+}
+
 /// `serve` again over `dir`, as after a restart. A new process finds the
 /// episode store closed. In this process the last serve's turn tasks can
 /// still hold it for a moment after their turns ended, and nothing signals
@@ -97,6 +122,29 @@ pub(crate) fn unique(name: &str) -> SessionKey {
 }
 
 impl Fixture {
+    async fn start_socket_turn(
+        &self,
+        ws: &WsConnection,
+        chat: &BoundChat,
+        turn: &TurnId,
+        text: &str,
+    ) {
+        handle_turn_start(
+            ws,
+            &self.state,
+            &self.ledger,
+            &self.contracts,
+            &active_turns_registry(),
+            &Arc::default(),
+            Some(CHAT_PROFILE),
+            None,
+            ConnectionUiFeatures::default(),
+            "start".into(),
+            turn_start_params(chat.session_id(), turn, text),
+        )
+        .await;
+    }
+
     pub(crate) async fn chat(&self, key: &SessionKey) -> BoundChat {
         create_chat(&self.state, key.clone()).await.unwrap();
         BoundChat::verify(self.profile.clone(), key.clone()).unwrap()
@@ -189,30 +237,14 @@ async fn only_an_existing_chat_of_a_served_profile_can_be_bound() {
 #[tokio::test]
 async fn a_turn_on_the_ledger_connection_writes_what_an_external_socket_turn_writes() {
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let (by_socket, by_entry) = (
-        fx.chat(&unique("socket")).await,
-        fx.chat(&unique("entry")).await,
-    );
+    let (llm, fx, by_socket) = served_chat(dir.path(), "socket").await;
+    let by_entry = fx.chat(&unique("entry")).await;
     let (socket_turn, entry_turn) = (TurnId::new(), TurnId::new());
 
     let (ws, _frames) = ws_connection_for_test(1024);
     ws.set_external(true);
-    handle_turn_start(
-        &ws,
-        &fx.state,
-        &fx.ledger,
-        &fx.contracts,
-        &active_turns_registry(),
-        &Arc::default(),
-        Some(CHAT_PROFILE),
-        None,
-        ConnectionUiFeatures::default(),
-        "start".into(),
-        turn_start_params(by_socket.session_id(), &socket_turn, "hello"),
-    )
-    .await;
+    fx.start_socket_turn(&ws, &by_socket, &socket_turn, "hello")
+        .await;
     let started = fx.entry.start(&by_entry, entry_turn.clone(), "hello").await;
     assert_eq!(started.unwrap(), Started::Now);
 
@@ -245,12 +277,8 @@ async fn a_turn_on_the_ledger_connection_writes_what_an_external_socket_turn_wri
 #[tokio::test]
 async fn a_turn_id_runs_once_and_only_in_its_own_chat() {
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let (chat, other) = (
-        fx.chat(&unique("once")).await,
-        fx.chat(&unique("other")).await,
-    );
+    let (llm, fx, chat) = served_chat(dir.path(), "once").await;
+    let other = fx.chat(&unique("other")).await;
     let turn = TurnId::new();
     let start = || fx.entry.start(&chat, turn.clone(), "hold once");
     assert_eq!(start().await.unwrap(), Started::Now);
@@ -264,7 +292,7 @@ async fn a_turn_id_runs_once_and_only_in_its_own_chat() {
         start().await.unwrap(),
         Started::Already(TurnRecord::Completed)
     );
-    assert_eq!(*llm.prompts.lock().unwrap(), ["hold once"]);
+    assert_eq!(llm.prompts(), ["hold once"]);
     // The same id is no turn of another chat.
     assert_eq!(
         fx.entry.record(&other, &turn).await.unwrap(),
@@ -377,21 +405,18 @@ async fn after_a_restart_each_recorded_turn_is_settled_by_its_exact_id() {
         start(&interrupted, "again").await,
         Started::Already(TurnRecord::Orphaned)
     );
-    assert_eq!(*llm.prompts.lock().unwrap(), ["before", "other", "after"]);
+    assert_eq!(llm.prompts(), ["before", "other", "after"]);
 }
 
 #[tokio::test]
 async fn the_entry_answers_and_stops_only_its_own_turns_and_records_no_scope() {
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let chat = fx.chat(&unique("own")).await;
+    let (llm, fx, chat) = served_chat(dir.path(), "own").await;
     let session = chat.session_id().clone();
 
     let (ws, _frames) = ws_connection_for_test(1024);
-    let raise =
-        |connection| g1_raise_approval(connection, &fx.ledger, &fx.contracts, &fx.state, &session);
-    let (theirs_task, theirs) = raise(&ws).await;
+    let (theirs_task, theirs) =
+        g1_raise_approval(&ws, &fx.ledger, &fx.contracts, &fx.state, &session).await;
     let (ours_task, ours) = g1_raise_approval(
         &fx.entry.connection,
         &fx.ledger,
@@ -401,11 +426,12 @@ async fn the_entry_answers_and_stops_only_its_own_turns_and_records_no_scope() {
     )
     .await;
     let approve = |approval_id| octos_core::ui_protocol::ApprovalRespondParams {
-        session_id: session.clone(),
-        approval_id,
-        decision: ApprovalDecision::Approve,
         approval_scope: Some("approve_for_session".into()),
-        client_note: None,
+        ..octos_core::ui_protocol::ApprovalRespondParams::new(
+            session.clone(),
+            approval_id,
+            ApprovalDecision::Approve,
+        )
     };
     assert!(
         fx.entry
@@ -428,20 +454,8 @@ async fn the_entry_answers_and_stops_only_its_own_turns_and_records_no_scope() {
 
     // A turn the socket started is not this entry's to stop.
     let socket_turn = TurnId::new();
-    handle_turn_start(
-        &ws,
-        &fx.state,
-        &fx.ledger,
-        &fx.contracts,
-        &active_turns_registry(),
-        &Arc::default(),
-        Some(CHAT_PROFILE),
-        None,
-        ConnectionUiFeatures::default(),
-        "start".into(),
-        turn_start_params(&session, &socket_turn, "hold theirs"),
-    )
-    .await;
+    fx.start_socket_turn(&ws, &chat, &socket_turn, "hold theirs")
+        .await;
     assert!(
         fx.entry
             .interrupt(&chat, socket_turn.clone())
@@ -460,74 +474,13 @@ async fn the_entry_answers_and_stops_only_its_own_turns_and_records_no_scope() {
     assert_eq!(fx.ended(&chat, &own_turn).await, TurnRecord::Interrupted);
 }
 
-/// T-0757 (T-0749 F-02): a provider that records every message of every
-/// call, so the triage can see the FINAL context a queued turn got.
-struct ContextCapture {
-    calls: StdMutex<Vec<Vec<(String, String)>>>,
-    /// Set once a "hold" prompt has ENTERED the provider call — lets the
-    /// test interrupt mid-inference instead of racing cancellation against
-    //  admission (alan0x r4).
-    hold_entered: tokio::sync::watch::Sender<bool>,
-}
-
-#[async_trait::async_trait]
-impl octos_llm::LlmProvider for ContextCapture {
-    async fn chat(
-        &self,
-        messages: &[Message],
-        _tools: &[octos_llm::ToolSpec],
-        _config: &octos_llm::ChatConfig,
-    ) -> eyre::Result<octos_llm::ChatResponse> {
-        let seen = messages
-            .iter()
-            .map(|m| (m.role.as_str().to_owned(), m.content.clone()))
-            .collect::<Vec<_>>();
-        self.calls.lock().unwrap().push(seen);
-        let prompt = messages
-            .iter()
-            .rfind(|m| m.role == MessageRole::User)
-            .map(|m| m.content.clone())
-            .unwrap_or_default();
-        if prompt.contains("hold") {
-            let _ = self.hold_entered.send(true);
-            tokio::time::sleep(Duration::from_secs(600)).await;
-        }
-        Ok(stub_reply(Some(&format!("reply: {prompt}")), Vec::new()))
-    }
-    fn model_id(&self) -> &str {
-        "context-capture"
-    }
-    fn provider_name(&self) -> &str {
-        "stub"
-    }
-}
-
 // Interrupt a held turn, then run the queued turn: its provider context is
 // the session history plus the queued text as the LAST user message — no
 // duplicated turns, nothing from another chat.
 #[tokio::test]
 async fn a_queued_turn_after_interrupt_gets_history_plus_its_own_text() {
     let dir = tempfile::tempdir().unwrap();
-    let (hold_tx, mut hold_rx) = tokio::sync::watch::channel(false);
-    let llm = Arc::new(ContextCapture {
-        calls: StdMutex::default(),
-        hold_entered: hold_tx,
-    });
-    let (state, _unused_profile, _profile_cleanup) =
-        state_with_profile_llm(dir.path(), CHAT_PROFILE, llm.clone()).await;
-    let ledger = event_ledger(&state).await;
-    let contracts = Arc::new(UiProtocolContractStores::default());
-    let entry = ExternalTurns::new(state.clone(), ledger.clone(), contracts.clone());
-    let profile = BoundProfile::verify(&state, CHAT_PROFILE).await.unwrap();
-    let fx = Fixture {
-        state,
-        _hidden: _profile_cleanup,
-        ledger,
-        contracts,
-        entry,
-        profile,
-    };
-    let chat = fx.chat(&unique("ctx")).await;
+    let (llm, fx, chat) = served_chat(dir.path(), "ctx").await;
     // Another chat's marker must never cross sessions.
     let other = fx.chat(&unique("ctx-other")).await;
     let marker = TurnId::new();
@@ -545,10 +498,9 @@ async fn a_queued_turn_after_interrupt_gets_history_plus_its_own_text() {
     // alan0x r4: `start` returns at admission — wait for the provider call
     // to actually begin, so the interrupt exercises mid-inference
     // cancellation instead of pre-inference abort.
-    tokio::time::timeout(Duration::from_secs(5), hold_rx.wait_for(|entered| *entered))
+    tokio::time::timeout(Duration::from_secs(5), llm.hold_entered.notified())
         .await
-        .expect("the held turn reached the provider")
-        .unwrap();
+        .expect("the held turn reached the provider");
     fx.entry.interrupt(&chat, old_turn.clone()).await.unwrap();
     assert_eq!(fx.ended(&chat, &old_turn).await, TurnRecord::Interrupted);
 
@@ -568,42 +520,29 @@ async fn a_queued_turn_after_interrupt_gets_history_plus_its_own_text() {
         .iter()
         .find(|call| {
             call.iter()
-                .any(|(_, text)| text.contains("KEY749_QUEUED_DONE"))
+                .any(|message| message.content.contains("KEY749_QUEUED_DONE"))
         })
         .expect("the queued turn called the provider");
     let users: Vec<&String> = queued_call
         .iter()
-        .filter(|(role, _)| role == "user")
-        .map(|(_, text)| text)
+        .filter(|message| message.role == MessageRole::User)
+        .map(|message| &message.content)
         .collect();
-    // Exactly one user row carries the queued text, and it is the final
-    // user row — a duplicated queue delivery must fail this (alan0x r3).
-    assert_eq!(
-        users
-            .iter()
-            .filter(|text| text.contains("KEY749_QUEUED_DONE"))
-            .count(),
-        1,
-        "{users:?}"
-    );
+    // Both the queued and interrupted prompts survive exactly once. A duplicate
+    // queue delivery or a missing history entry must fail this check (alan0x r3).
+    for marker in ["KEY749_QUEUED_DONE", "逐条编号写出三百条"] {
+        let count = users.iter().filter(|text| text.contains(marker)).count();
+        assert_eq!(count, 1, "{marker}: {users:?}");
+    }
     assert_eq!(
         users.last().unwrap().as_str(),
         "KEY749-QUEUE：只回复 KEY749_QUEUED_DONE，不用工具。"
-    );
-    // The interrupted turn's prompt survives as history, exactly once.
-    assert_eq!(
-        users
-            .iter()
-            .filter(|text| text.contains("逐条编号写出三百条"))
-            .count(),
-        1,
-        "{users:?}"
     );
     // No other session's rows crossed in.
     assert!(
         !queued_call
             .iter()
-            .any(|(_, text)| text.contains("OTHER-CHAT-MARKER-749"))
+            .any(|message| message.content.contains("OTHER-CHAT-MARKER-749"))
     );
 }
 

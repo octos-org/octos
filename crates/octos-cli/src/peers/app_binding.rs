@@ -149,6 +149,9 @@ pub(crate) fn binding_conflict(
 /// One request context's durable binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PeerContextBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) initial_permission:
+        Option<crate::runtime::session_permissions::InitialPeerPermission>,
     pub(crate) version: u32,
     /// Canonical workspace, inside the peer's workspace.
     pub(crate) cwd: PathBuf,

@@ -198,7 +198,7 @@ pub fn max_output_tokens(model_id: &str) -> u32 {
 }
 
 /// Default max tokens per LLM call.
-pub fn default_max_tokens() -> u32 {
+pub(crate) fn default_max_tokens() -> u32 {
     16_384
 }
 
@@ -288,15 +288,6 @@ tokio::task_local! {
     /// (the built-in mechanical refit is used); the session layer may inject a
     /// full-compaction resizer for the turn.
     static ROUTE_RESIZER: std::sync::Arc<dyn RouteResizer>;
-}
-
-/// Run `fut` with `resizer` available to the router's per-route re-fit
-/// (#2143 part 2). Nest inside a turn scope alongside `with_router_context`.
-pub async fn with_route_resizer<F, T>(resizer: std::sync::Arc<dyn RouteResizer>, fut: F) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    ROUTE_RESIZER.scope(resizer, fut).await
 }
 
 fn current_route_resizer() -> Option<std::sync::Arc<dyn RouteResizer>> {
