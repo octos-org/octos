@@ -75,6 +75,9 @@ JSON, images and `crates/octos-cli/static/`.
     `scripts/` or `.github/`.
 11. No smoke tests (Yao 12-01): no new file, CI job, test or function named
     smoke or smoketest. Behaviour is verified by real use with a real model.
+12. A PR that deletes more than 300 comment lines (`//`, `///`, `/*`) and
+    more comment lines than code lines fails: deleting comments is not
+    slimming (core maintainers can add `comment-cut-ok`).
 
 Rules 8–10 skip net-deletion PRs. See also the hard rules at the top of
 `AGENTS.md`.

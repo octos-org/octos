@@ -123,6 +123,13 @@ if number:
                 errors.append(f"new file {path}; no Gate/Latch/Receipt/Evidence/Contract-style modules")
             if f["status"] == "added" and path.startswith(("scripts/", ".github/")) and author not in REVIEWERS:
                 errors.append(f"new file {path}; only core maintainers add scripts or CI files")
+    # Deleting comments to pad the line count (Yao 12-01 21:11).
+    removed = [line[1:].strip() for f in source for line in (f.get("patch") or "").splitlines()
+               if line.startswith("-") and not line.startswith("---") and line[1:].strip()]
+    comments = sum(line.startswith(("//", "/*")) for line in removed)
+    if comments > 300 and comments > len(removed) - comments and "comment-cut-ok" not in labels:
+        errors.append(f"deletes {comments} comment lines and only {len(removed) - comments} code lines; "
+                      "slimming by deleting comments does not count")
     if grows > 0 and author not in TRUSTED and not approved & REVIEWERS:
         errors.append(f"{author} grows the source; needs an approval on this head from one of {sorted(REVIEWERS)}")
 
