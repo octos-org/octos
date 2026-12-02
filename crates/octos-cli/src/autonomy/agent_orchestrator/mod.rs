@@ -47,6 +47,13 @@ use octos_memory::EpisodeStore;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+/// Insert `key => value` pairs into a metadata map, each value via `json!`.
+macro_rules! meta {
+    ($map:expr, $($key:expr => $value:expr),+ $(,)?) => {
+        $( $map.insert($key.into(), json!($value)); )+
+    };
+}
+
 mod contract;
 // The contract split must not ripple: every historical
 // `crate::autonomy::agent_orchestrator::…` path (≈150 fan-in sites) keeps
@@ -12946,34 +12953,83 @@ fn session_controls_target(requested: &SessionKey, target: &SessionKey) -> bool 
     requested == target || requested.base_key() == target.base_key()
 }
 
+/// Reject access to an entity owned by another profile or by a session the
+/// requester does not control.
+#[allow(clippy::too_many_arguments)]
+fn ensure_entity_scope(
+    kind: &'static str,
+    noun: &str,
+    entity: (&str, &str),
+    owner_profile_id: &str,
+    owner_session_id: &SessionKey,
+    requested_session_id: Option<&SessionKey>,
+    profile_id: &str,
+) -> Result<(), RpcError> {
+    let scope = if owner_profile_id != profile_id {
+        "profile"
+    } else if requested_session_id
+        .is_some_and(|requested| !session_controls_target(requested, owner_session_id))
+    {
+        "session"
+    } else {
+        return Ok(());
+    };
+    Err(autonomy_error(
+        kind,
+        format!("{noun} is outside the requested {scope} scope"),
+        requested_session_id.or(Some(owner_session_id)),
+        Some(profile_id),
+        Some(entity),
+        true,
+    ))
+}
+
 fn ensure_agent_control_scope(
     agent: &AutonomyAgentRecord,
     requested_session_id: Option<&SessionKey>,
     profile_id: &str,
 ) -> Result<(), RpcError> {
-    if agent.profile_id != profile_id {
-        return Err(autonomy_error(
-            kinds::AGENT_CONTROL_FORBIDDEN,
-            "agent is outside the requested profile scope",
-            requested_session_id.or(Some(&agent.session_id)),
-            Some(profile_id),
-            Some(("agent_id", agent.agent_id.as_str())),
-            true,
-        ));
-    }
-    if let Some(requested_session_id) = requested_session_id {
-        if !session_controls_target(requested_session_id, &agent.session_id) {
-            return Err(autonomy_error(
-                kinds::AGENT_CONTROL_FORBIDDEN,
-                "agent is outside the requested session scope",
-                Some(requested_session_id),
-                Some(profile_id),
-                Some(("agent_id", agent.agent_id.as_str())),
-                true,
-            ));
-        }
-    }
-    Ok(())
+    ensure_entity_scope(
+        kinds::AGENT_CONTROL_FORBIDDEN,
+        "agent",
+        ("agent_id", &agent.agent_id),
+        &agent.profile_id,
+        &agent.session_id,
+        requested_session_id,
+        profile_id,
+    )
+}
+
+fn ensure_monitor_scope(
+    record: &AutonomyMonitorRecord,
+    requested_session_id: Option<&SessionKey>,
+    profile_id: &str,
+) -> Result<(), RpcError> {
+    ensure_entity_scope(
+        kinds::MONITOR_POLICY_DENIED,
+        "monitor",
+        ("monitor_id", &record.monitor_id),
+        &record.profile_id,
+        &record.session_id,
+        requested_session_id,
+        profile_id,
+    )
+}
+
+fn ensure_loop_scope(
+    loop_record: &AutonomyLoopRecord,
+    requested_session_id: Option<&SessionKey>,
+    profile_id: &str,
+) -> Result<(), RpcError> {
+    ensure_entity_scope(
+        kinds::LOOP_POLICY_DENIED,
+        "loop",
+        ("loop_id", &loop_record.loop_id),
+        &loop_record.profile_id,
+        &loop_record.session_id,
+        requested_session_id,
+        profile_id,
+    )
 }
 
 fn cron_fire_request(
@@ -15337,14 +15393,14 @@ fn queued_continuation_record(
     attempt: u32,
 ) -> PendingContinuationRecord {
     let mut metadata = SupervisorMetadata::new();
-    metadata.insert("session_id".into(), json!(continuation.session_id.as_str()));
-    metadata.insert("profile_id".into(), json!(continuation.profile_id.as_str()));
-    metadata.insert(
-        "reason".into(),
-        json!(master_continuation_reason_wire_name(&continuation.reason)),
+    meta!(
+        metadata,
+        "session_id" => continuation.session_id.as_str(),
+        "profile_id" => continuation.profile_id.as_str(),
+        "reason" => master_continuation_reason_wire_name(&continuation.reason),
+        "dedupe_key" => continuation.dedupe_key.as_str(),
+        "priority" => continuation.priority.rank(),
     );
-    metadata.insert("dedupe_key".into(), json!(continuation.dedupe_key.as_str()));
-    metadata.insert("priority".into(), json!(continuation.priority.rank()));
     if let Some(goal_id) = continuation.goal_id.as_ref() {
         metadata.insert("goal_id".into(), json!(goal_id.as_str()));
     }
@@ -15487,14 +15543,47 @@ fn restore_autonomy_records_from_supervisor_state(
 
 /// Restore the change baseline before re-arming the monitor so its
 /// first poll can detect changes across downtime.
+/// Typed reads over a supervisor metadata bag, with the defaults restore uses.
+struct MetaReader<'a>(&'a SupervisorMetadata);
+
+impl<'a> MetaReader<'a> {
+    fn str(&self, key: &str) -> Option<&'a str> {
+        supervisor_metadata_str(self.0, key)
+    }
+    fn string(&self, key: &str) -> Option<String> {
+        self.str(key).map(str::to_owned)
+    }
+    fn string_or(&self, key: &str, default: &str) -> String {
+        self.str(key).unwrap_or(default).to_owned()
+    }
+    fn u64(&self, key: &str) -> Option<u64> {
+        supervisor_metadata_u64(self.0, key)
+    }
+    fn i64(&self, key: &str) -> Option<i64> {
+        supervisor_metadata_i64(self.0, key)
+    }
+    fn bool(&self, key: &str) -> Option<bool> {
+        supervisor_metadata_bool(self.0, key)
+    }
+    fn u32_or(&self, key: &str, default: u32) -> u32 {
+        self.u64(key)
+            .unwrap_or(u64::from(default))
+            .min(u64::from(u32::MAX)) as u32
+    }
+    /// Millisecond timestamp, falling back to a group timestamp.
+    fn ms_or(&self, key: &str, fallback: u64) -> i64 {
+        self.i64(key)
+            .unwrap_or(fallback.try_into().unwrap_or(i64::MAX))
+    }
+}
+
 fn restore_monitor_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedGroupRecord) {
-    let Some(session_id) = supervisor_metadata_str(&group.metadata, "session_id") else {
-        return;
-    };
-    let Some(profile_id) = supervisor_metadata_str(&group.metadata, "profile_id") else {
-        return;
-    };
-    let Some(monitor_id) = supervisor_metadata_str(&group.metadata, "monitor_id") else {
+    let md = MetaReader(&group.metadata);
+    let (Some(session_id), Some(profile_id), Some(monitor_id)) = (
+        md.str("session_id"),
+        md.str("profile_id"),
+        md.str("monitor_id"),
+    ) else {
         return;
     };
     let argv: Vec<String> = group
@@ -15512,53 +15601,34 @@ fn restore_monitor_from_group(state: &mut AutonomyRuntimeState, group: &Supervis
     if argv.is_empty() {
         return;
     }
+    use crate::autonomy::monitor_runtime::{
+        MONITOR_DEFAULT_BATCH_MS, MONITOR_DEFAULT_MAX_EVENTS_PER_HOUR,
+    };
     let record = AutonomyMonitorRecord {
         monitor_id: monitor_id.to_owned(),
         session_id: SessionKey(session_id.to_owned()),
         profile_id: profile_id.to_owned(),
-        name: supervisor_metadata_str(&group.metadata, "name")
-            .unwrap_or(monitor_id)
-            .to_owned(),
+        name: md.string_or("name", monitor_id),
         argv,
-        filter_regex: supervisor_metadata_str(&group.metadata, "filter_regex").map(str::to_owned),
-        mode: supervisor_metadata_str(&group.metadata, "mode")
-            .unwrap_or("poll")
-            .to_owned(),
-        interval_seconds: supervisor_metadata_u64(&group.metadata, "interval_seconds"),
-        batch_ms: supervisor_metadata_u64(&group.metadata, "batch_ms")
-            .unwrap_or(u64::from(
-                crate::autonomy::monitor_runtime::MONITOR_DEFAULT_BATCH_MS,
-            ))
-            .min(u64::from(u32::MAX)) as u32,
-        max_events_per_hour: supervisor_metadata_u64(&group.metadata, "max_events_per_hour")
-            .unwrap_or(u64::from(
-                crate::autonomy::monitor_runtime::MONITOR_DEFAULT_MAX_EVENTS_PER_HOUR,
-            ))
-            .min(u64::from(u32::MAX)) as u32,
-        persistent: supervisor_metadata_bool(&group.metadata, "persistent").unwrap_or(false),
-        status: supervisor_metadata_str(&group.metadata, "status")
-            .unwrap_or("paused")
-            .to_owned(),
-        pause_reason: supervisor_metadata_str(&group.metadata, "pause_reason").map(str::to_owned),
-        goal_id: supervisor_metadata_str(&group.metadata, "goal_id").map(str::to_owned),
-        cwd: supervisor_metadata_str(&group.metadata, "cwd").map(str::to_owned),
-        data_dir: supervisor_metadata_str(&group.metadata, "data_dir").map(str::to_owned),
-        last_emit_hash: supervisor_metadata_str(&group.metadata, "last_emit_hash")
-            .map(str::to_owned),
-        rate_window_start_ms: supervisor_metadata_i64(&group.metadata, "rate_window_start_ms")
-            .unwrap_or(0),
-        rate_window_count: supervisor_metadata_u64(&group.metadata, "rate_window_count")
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32,
-        last_fired_at_ms: supervisor_metadata_i64(&group.metadata, "last_fired_at_ms"),
-        fires_used: supervisor_metadata_u64(&group.metadata, "fires_used")
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32,
-        expires_at_ms: supervisor_metadata_i64(&group.metadata, "expires_at_ms"),
-        created_at_ms: supervisor_metadata_i64(&group.metadata, "created_at_ms")
-            .unwrap_or(group.created_at_ms.try_into().unwrap_or(i64::MAX)),
-        updated_at_ms: supervisor_metadata_i64(&group.metadata, "updated_at_ms")
-            .unwrap_or(group.updated_at_ms.try_into().unwrap_or(i64::MAX)),
+        filter_regex: md.string("filter_regex"),
+        mode: md.string_or("mode", "poll"),
+        interval_seconds: md.u64("interval_seconds"),
+        batch_ms: md.u32_or("batch_ms", MONITOR_DEFAULT_BATCH_MS),
+        max_events_per_hour: md.u32_or("max_events_per_hour", MONITOR_DEFAULT_MAX_EVENTS_PER_HOUR),
+        persistent: md.bool("persistent").unwrap_or(false),
+        status: md.string_or("status", "paused"),
+        pause_reason: md.string("pause_reason"),
+        goal_id: md.string("goal_id"),
+        cwd: md.string("cwd"),
+        data_dir: md.string("data_dir"),
+        last_emit_hash: md.string("last_emit_hash"),
+        rate_window_start_ms: md.i64("rate_window_start_ms").unwrap_or(0),
+        rate_window_count: md.u32_or("rate_window_count", 0),
+        last_fired_at_ms: md.i64("last_fired_at_ms"),
+        fires_used: md.u32_or("fires_used", 0),
+        expires_at_ms: md.i64("expires_at_ms"),
+        created_at_ms: md.ms_or("created_at_ms", group.created_at_ms),
+        updated_at_ms: md.ms_or("updated_at_ms", group.updated_at_ms),
     };
     state.next_monitor_seq = state
         .next_monitor_seq
@@ -15567,27 +15637,25 @@ fn restore_monitor_from_group(state: &mut AutonomyRuntimeState, group: &Supervis
 }
 
 fn restore_goal_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedGroupRecord) {
-    let Some(session_id) = supervisor_metadata_str(&group.metadata, "session_id") else {
+    let md = MetaReader(&group.metadata);
+    let Some(session_id) = md.str("session_id") else {
         return;
     };
     let session_id = SessionKey(session_id.to_owned());
-    if supervisor_metadata_bool(&group.metadata, AUTONOMY_GOAL_CLEARED).unwrap_or(false) {
+    if md.bool(AUTONOMY_GOAL_CLEARED).unwrap_or(false) {
         // Cleared goals still occupy IDs in durable ledgers. Count them before
         // the early return to prevent ID reuse.
-        if let Some(goal_id) = supervisor_metadata_str(&group.metadata, "goal_id") {
+        if let Some(goal_id) = md.str("goal_id") {
             state.next_goal_seq = state.next_goal_seq.max(sequence_suffix(goal_id));
         }
         state.goals.remove(&session_id);
         return;
     }
-    let Some(profile_id) = supervisor_metadata_str(&group.metadata, "profile_id") else {
+    let (Some(profile_id), Some(goal_id)) = (md.str("profile_id"), md.str("goal_id")) else {
         return;
     };
-    let Some(goal_id) = supervisor_metadata_str(&group.metadata, "goal_id") else {
-        return;
-    };
-    let restored_tokens = supervisor_metadata_u64(&group.metadata, "tokens_used").unwrap_or(0);
-    let restored_time = supervisor_metadata_u64(&group.metadata, "time_used_seconds").unwrap_or(0);
+    let restored_tokens = md.u64("tokens_used").unwrap_or(0);
+    let restored_time = md.u64("time_used_seconds").unwrap_or(0);
     // Detached writes can outlive rehydration. Preserve additive ownership
     // and monotonic totals only for the same goal incarnation.
     let (tokens_used, time_used_seconds, ledger_additive_tokens, ledger_additive_time_seconds) =
@@ -15608,96 +15676,54 @@ fn restore_goal_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedG
         profile_id: profile_id.to_owned(),
         goal_id: goal_id.to_owned(),
         no_progress_turns: 0,
-        objective: supervisor_metadata_str(&group.metadata, "objective")
-            .unwrap_or_default()
-            .to_owned(),
-        status: supervisor_metadata_str(&group.metadata, "status")
-            .unwrap_or("paused")
-            .to_owned(),
-        token_budget: supervisor_metadata_u64(&group.metadata, "token_budget")
-            .unwrap_or(GOAL_DEFAULT_TOKEN_BUDGET),
+        objective: md.string_or("objective", ""),
+        status: md.string_or("status", "paused"),
+        token_budget: md.u64("token_budget").unwrap_or(GOAL_DEFAULT_TOKEN_BUDGET),
         tokens_used,
         time_used_seconds,
         ledger_additive_tokens,
         ledger_additive_time_seconds,
-        created_at_ms: supervisor_metadata_i64(&group.metadata, "created_at_ms")
-            .unwrap_or(group.created_at_ms.try_into().unwrap_or(i64::MAX)),
-        updated_at_ms: supervisor_metadata_i64(&group.metadata, "updated_at_ms")
-            .unwrap_or(group.updated_at_ms.try_into().unwrap_or(i64::MAX)),
-        continuations_used: supervisor_metadata_u64(&group.metadata, "continuations_used")
-            .unwrap_or(0)
-            .min(u32::MAX as u64) as u32,
-        last_continued_at_ms: supervisor_metadata_i64(&group.metadata, "last_continued_at_ms")
-            .unwrap_or(0),
-        rate_window_start_ms: supervisor_metadata_i64(&group.metadata, "rate_window_start_ms")
-            .unwrap_or(0),
-        rate_window_count: supervisor_metadata_u64(&group.metadata, "rate_window_count")
-            .unwrap_or(0)
-            .min(u32::MAX as u64) as u32,
-        wrap_up_emitted: supervisor_metadata_bool(&group.metadata, "wrap_up_emitted")
-            .unwrap_or(false),
-        consecutive_failed_turns: supervisor_metadata_u64(
-            &group.metadata,
-            "consecutive_failed_turns",
-        )
-        .unwrap_or(0)
-        .min(u32::MAX as u64) as u32,
-        fleet_id: supervisor_metadata_str(&group.metadata, "fleet_id").map(str::to_owned),
-        controller_workspace_root: supervisor_metadata_str(
-            &group.metadata,
-            "controller_workspace_root",
-        )
-        .map(str::to_owned),
-        controller_workspace_has_runtime_hint: supervisor_metadata_bool(
-            &group.metadata,
-            "controller_workspace_has_runtime_hint",
-        ),
-        revision: supervisor_metadata_u64(&group.metadata, "revision").unwrap_or(0),
-        wrap_up_generation: supervisor_metadata_u64(&group.metadata, "wrap_up_generation")
-            .unwrap_or(0)
-            .min(u32::MAX as u64) as u32,
+        created_at_ms: md.ms_or("created_at_ms", group.created_at_ms),
+        updated_at_ms: md.ms_or("updated_at_ms", group.updated_at_ms),
+        continuations_used: md.u32_or("continuations_used", 0),
+        last_continued_at_ms: md.i64("last_continued_at_ms").unwrap_or(0),
+        rate_window_start_ms: md.i64("rate_window_start_ms").unwrap_or(0),
+        rate_window_count: md.u32_or("rate_window_count", 0),
+        wrap_up_emitted: md.bool("wrap_up_emitted").unwrap_or(false),
+        consecutive_failed_turns: md.u32_or("consecutive_failed_turns", 0),
+        fleet_id: md.string("fleet_id"),
+        controller_workspace_root: md.string("controller_workspace_root"),
+        controller_workspace_has_runtime_hint: md.bool("controller_workspace_has_runtime_hint"),
+        revision: md.u64("revision").unwrap_or(0),
+        wrap_up_generation: md.u32_or("wrap_up_generation", 0),
     };
     state.next_goal_seq = state.next_goal_seq.max(sequence_suffix(&goal.goal_id));
     state.goals.insert(session_id, goal);
 }
 
 fn restore_loop_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedGroupRecord) {
-    let Some(session_id) = supervisor_metadata_str(&group.metadata, "session_id") else {
-        return;
-    };
-    let Some(profile_id) = supervisor_metadata_str(&group.metadata, "profile_id") else {
-        return;
-    };
-    let Some(loop_id) = supervisor_metadata_str(&group.metadata, "loop_id") else {
+    let md = MetaReader(&group.metadata);
+    let (Some(session_id), Some(profile_id), Some(loop_id)) = (
+        md.str("session_id"),
+        md.str("profile_id"),
+        md.str("loop_id"),
+    ) else {
         return;
     };
     let loop_record = AutonomyLoopRecord {
         loop_id: loop_id.to_owned(),
         session_id: SessionKey(session_id.to_owned()),
         profile_id: profile_id.to_owned(),
-        prompt: supervisor_metadata_str(&group.metadata, "prompt")
-            .unwrap_or_default()
-            .to_owned(),
-        mode: supervisor_metadata_str(&group.metadata, "mode")
-            .unwrap_or("self_paced")
-            .to_owned(),
-        interval_seconds: supervisor_metadata_u64(&group.metadata, "interval_seconds"),
-        status: supervisor_metadata_str(&group.metadata, "status")
-            .unwrap_or("paused")
-            .to_owned(),
-        next_run_at_ms: supervisor_metadata_i64(&group.metadata, "next_run_at_ms"),
-        last_run_at_ms: supervisor_metadata_i64(&group.metadata, "last_run_at_ms"),
-        expires_at_ms: supervisor_metadata_i64(&group.metadata, "expires_at_ms")
-            .unwrap_or(group.updated_at_ms.try_into().unwrap_or(i64::MAX)),
-        created_at_ms: supervisor_metadata_i64(&group.metadata, "created_at_ms")
-            .unwrap_or(group.created_at_ms.try_into().unwrap_or(i64::MAX)),
-        updated_at_ms: supervisor_metadata_i64(&group.metadata, "updated_at_ms")
-            .unwrap_or(group.updated_at_ms.try_into().unwrap_or(i64::MAX)),
-        // The lifetime fire budget survives re-arm. Records without a counter
-        // start at zero.
-        fires_used: supervisor_metadata_u64(&group.metadata, "fires_used")
-            .unwrap_or(0)
-            .min(u32::MAX as u64) as u32,
+        prompt: md.string_or("prompt", ""),
+        mode: md.string_or("mode", "self_paced"),
+        interval_seconds: md.u64("interval_seconds"),
+        status: md.string_or("status", "paused"),
+        next_run_at_ms: md.i64("next_run_at_ms"),
+        last_run_at_ms: md.i64("last_run_at_ms"),
+        expires_at_ms: md.ms_or("expires_at_ms", group.updated_at_ms),
+        created_at_ms: md.ms_or("created_at_ms", group.created_at_ms),
+        updated_at_ms: md.ms_or("updated_at_ms", group.updated_at_ms),
+        fires_used: md.u32_or("fires_used", 0),
     };
     state.next_loop_seq = state
         .next_loop_seq
@@ -15934,80 +15960,36 @@ fn persist_goal_state_with_store(
         group_status_for_goal(&goal.status)
     };
     group.updated_at_ms = now;
-    group
-        .metadata
-        .insert(AUTONOMY_RECORD_KIND.into(), json!(AUTONOMY_RECORD_GOAL));
-    group
-        .metadata
-        .insert(AUTONOMY_GOAL_CLEARED.into(), json!(cleared));
-    group
-        .metadata
-        .insert("session_id".into(), json!(session_id.to_string()));
-    group
-        .metadata
-        .insert("profile_id".into(), json!(goal.profile_id));
-    group.metadata.insert("goal_id".into(), json!(goal.goal_id));
-    group
-        .metadata
-        .insert("objective".into(), json!(goal.objective));
-    group.metadata.insert("status".into(), json!(goal.status));
-    group
-        .metadata
-        .insert("token_budget".into(), json!(goal.token_budget));
-    group
-        .metadata
-        .insert("tokens_used".into(), json!(goal.tokens_used));
-    group
-        .metadata
-        .insert("time_used_seconds".into(), json!(goal.time_used_seconds));
-    group
-        .metadata
-        .insert("created_at_ms".into(), json!(goal.created_at_ms));
-    group
-        .metadata
-        .insert("updated_at_ms".into(), json!(goal.updated_at_ms));
-    group.metadata.insert(
-        "continuations_used".into(),
-        json!(goal.continuations_used as u64),
-    );
-    group.metadata.insert(
-        "last_continued_at_ms".into(),
-        json!(goal.last_continued_at_ms),
-    );
-    group.metadata.insert(
-        "rate_window_start_ms".into(),
-        json!(goal.rate_window_start_ms),
-    );
-    group.metadata.insert(
-        "rate_window_count".into(),
-        json!(goal.rate_window_count as u64),
-    );
-    group
-        .metadata
-        .insert("wrap_up_emitted".into(), json!(goal.wrap_up_emitted));
-    group.metadata.insert(
-        "consecutive_failed_turns".into(),
-        json!(goal.consecutive_failed_turns),
-    );
-    group
-        .metadata
-        .insert("revision".into(), json!(goal.revision));
-    group.metadata.insert(
-        "wrap_up_generation".into(),
-        json!(goal.wrap_up_generation as u64),
+    meta!(
+        group.metadata,
+        AUTONOMY_RECORD_KIND => AUTONOMY_RECORD_GOAL,
+        AUTONOMY_GOAL_CLEARED => cleared,
+        "session_id" => session_id.to_string(),
+        "profile_id" => goal.profile_id,
+        "goal_id" => goal.goal_id,
+        "objective" => goal.objective,
+        "status" => goal.status,
+        "token_budget" => goal.token_budget,
+        "tokens_used" => goal.tokens_used,
+        "time_used_seconds" => goal.time_used_seconds,
+        "created_at_ms" => goal.created_at_ms,
+        "updated_at_ms" => goal.updated_at_ms,
+        "continuations_used" => goal.continuations_used as u64,
+        "last_continued_at_ms" => goal.last_continued_at_ms,
+        "rate_window_start_ms" => goal.rate_window_start_ms,
+        "rate_window_count" => goal.rate_window_count as u64,
+        "wrap_up_emitted" => goal.wrap_up_emitted,
+        "consecutive_failed_turns" => goal.consecutive_failed_turns,
+        "revision" => goal.revision,
+        "wrap_up_generation" => goal.wrap_up_generation as u64,
     );
     // Optional bindings travel in the metadata bag so records without
     // fleet ownership restore with empty bindings.
-    group
-        .metadata
-        .insert("fleet_id".into(), json!(goal.fleet_id));
-    group.metadata.insert(
-        "controller_workspace_root".into(),
-        json!(goal.controller_workspace_root),
-    );
-    group.metadata.insert(
-        "controller_workspace_has_runtime_hint".into(),
-        json!(goal.controller_workspace_has_runtime_hint),
+    meta!(
+        group.metadata,
+        "fleet_id" => goal.fleet_id,
+        "controller_workspace_root" => goal.controller_workspace_root,
+        "controller_workspace_has_runtime_hint" => goal.controller_workspace_has_runtime_hint,
     );
     let event_id = format!(
         "autonomy_goal_state:{}:{}",
@@ -16038,47 +16020,22 @@ fn persist_loop_state_with_store(
         GroupStatus::Running
     };
     group.updated_at_ms = now;
-    group
-        .metadata
-        .insert(AUTONOMY_RECORD_KIND.into(), json!(AUTONOMY_RECORD_LOOP));
-    group.metadata.insert(
-        "session_id".into(),
-        json!(loop_record.session_id.to_string()),
+    meta!(
+        group.metadata,
+        AUTONOMY_RECORD_KIND => AUTONOMY_RECORD_LOOP,
+        "session_id" => loop_record.session_id.to_string(),
+        "profile_id" => loop_record.profile_id,
+        "loop_id" => loop_record.loop_id,
+        "prompt" => loop_record.prompt,
+        "mode" => loop_record.mode,
+        "interval_seconds" => loop_record.interval_seconds,
+        "status" => loop_record.status,
+        "next_run_at_ms" => loop_record.next_run_at_ms,
+        "last_run_at_ms" => loop_record.last_run_at_ms,
+        "expires_at_ms" => loop_record.expires_at_ms,
+        "created_at_ms" => loop_record.created_at_ms,
+        "updated_at_ms" => loop_record.updated_at_ms,
     );
-    group
-        .metadata
-        .insert("profile_id".into(), json!(loop_record.profile_id));
-    group
-        .metadata
-        .insert("loop_id".into(), json!(loop_record.loop_id));
-    group
-        .metadata
-        .insert("prompt".into(), json!(loop_record.prompt));
-    group
-        .metadata
-        .insert("mode".into(), json!(loop_record.mode));
-    group.metadata.insert(
-        "interval_seconds".into(),
-        json!(loop_record.interval_seconds),
-    );
-    group
-        .metadata
-        .insert("status".into(), json!(loop_record.status));
-    group
-        .metadata
-        .insert("next_run_at_ms".into(), json!(loop_record.next_run_at_ms));
-    group
-        .metadata
-        .insert("last_run_at_ms".into(), json!(loop_record.last_run_at_ms));
-    group
-        .metadata
-        .insert("expires_at_ms".into(), json!(loop_record.expires_at_ms));
-    group
-        .metadata
-        .insert("created_at_ms".into(), json!(loop_record.created_at_ms));
-    group
-        .metadata
-        .insert("updated_at_ms".into(), json!(loop_record.updated_at_ms));
     // Persist lifetime usage with the schedule so a daemon restart cannot
     // renew the loop's fire allowance.
     group
@@ -16115,75 +16072,39 @@ fn persist_monitor_state_with_store(
         GroupStatus::Running
     };
     group.updated_at_ms = now;
-    group
-        .metadata
-        .insert(AUTONOMY_RECORD_KIND.into(), json!(AUTONOMY_RECORD_MONITOR));
-    group
-        .metadata
-        .insert("session_id".into(), json!(record.session_id.to_string()));
-    group
-        .metadata
-        .insert("profile_id".into(), json!(record.profile_id));
-    group
-        .metadata
-        .insert("monitor_id".into(), json!(record.monitor_id));
-    group.metadata.insert("name".into(), json!(record.name));
-    group.metadata.insert("argv".into(), json!(record.argv));
-    group
-        .metadata
-        .insert("filter_regex".into(), json!(record.filter_regex));
-    group.metadata.insert("mode".into(), json!(record.mode));
-    group
-        .metadata
-        .insert("interval_seconds".into(), json!(record.interval_seconds));
-    group
-        .metadata
-        .insert("batch_ms".into(), json!(record.batch_ms));
-    group.metadata.insert(
-        "max_events_per_hour".into(),
-        json!(record.max_events_per_hour),
+    meta!(
+        group.metadata,
+        AUTONOMY_RECORD_KIND => AUTONOMY_RECORD_MONITOR,
+        "session_id" => record.session_id.to_string(),
+        "profile_id" => record.profile_id,
+        "monitor_id" => record.monitor_id,
+        "name" => record.name,
+        "argv" => record.argv,
+        "filter_regex" => record.filter_regex,
+        "mode" => record.mode,
+        "interval_seconds" => record.interval_seconds,
+        "batch_ms" => record.batch_ms,
+        "max_events_per_hour" => record.max_events_per_hour,
+        "persistent" => record.persistent,
+        "status" => record.status,
+        "pause_reason" => record.pause_reason,
+        "goal_id" => record.goal_id,
+        "cwd" => record.cwd,
+        "data_dir" => record.data_dir,
     );
-    group
-        .metadata
-        .insert("persistent".into(), json!(record.persistent));
-    group.metadata.insert("status".into(), json!(record.status));
-    group
-        .metadata
-        .insert("pause_reason".into(), json!(record.pause_reason));
-    group
-        .metadata
-        .insert("goal_id".into(), json!(record.goal_id));
-    group.metadata.insert("cwd".into(), json!(record.cwd));
-    group
-        .metadata
-        .insert("data_dir".into(), json!(record.data_dir));
     // The first poll after re-arm compares against the persisted baseline
     // so an unchanged value cannot wake the master.
-    group
-        .metadata
-        .insert("last_emit_hash".into(), json!(record.last_emit_hash));
-    group.metadata.insert(
-        "rate_window_start_ms".into(),
-        json!(record.rate_window_start_ms),
+    meta!(
+        group.metadata,
+        "last_emit_hash" => record.last_emit_hash,
+        "rate_window_start_ms" => record.rate_window_start_ms,
+        "rate_window_count" => record.rate_window_count,
+        "last_fired_at_ms" => record.last_fired_at_ms,
+        "fires_used" => record.fires_used as u64,
+        "expires_at_ms" => record.expires_at_ms,
+        "created_at_ms" => record.created_at_ms,
+        "updated_at_ms" => record.updated_at_ms,
     );
-    group
-        .metadata
-        .insert("rate_window_count".into(), json!(record.rate_window_count));
-    group
-        .metadata
-        .insert("last_fired_at_ms".into(), json!(record.last_fired_at_ms));
-    group
-        .metadata
-        .insert("fires_used".into(), json!(record.fires_used as u64));
-    group
-        .metadata
-        .insert("expires_at_ms".into(), json!(record.expires_at_ms));
-    group
-        .metadata
-        .insert("created_at_ms".into(), json!(record.created_at_ms));
-    group
-        .metadata
-        .insert("updated_at_ms".into(), json!(record.updated_at_ms));
     let event_id = format!(
         "autonomy_monitor_state:{}:{}",
         group.group_id,
@@ -16237,36 +16158,6 @@ fn monitor_expired_event(record: &AutonomyMonitorRecord, reason: &str) -> Monito
     }
 }
 
-fn ensure_monitor_scope(
-    record: &AutonomyMonitorRecord,
-    requested_session_id: Option<&SessionKey>,
-    profile_id: &str,
-) -> Result<(), RpcError> {
-    if record.profile_id != profile_id {
-        return Err(autonomy_error(
-            kinds::MONITOR_POLICY_DENIED,
-            "monitor is outside the requested profile scope",
-            requested_session_id.or(Some(&record.session_id)),
-            Some(profile_id),
-            Some(("monitor_id", record.monitor_id.as_str())),
-            true,
-        ));
-    }
-    if let Some(requested_session_id) = requested_session_id {
-        if !session_controls_target(requested_session_id, &record.session_id) {
-            return Err(autonomy_error(
-                kinds::MONITOR_POLICY_DENIED,
-                "monitor is outside the requested session scope",
-                Some(requested_session_id),
-                Some(profile_id),
-                Some(("monitor_id", record.monitor_id.as_str())),
-                true,
-            ));
-        }
-    }
-    Ok(())
-}
-
 struct AgentOutputWindow {
     start_offset: usize,
     end_offset: usize,
@@ -16303,36 +16194,6 @@ fn agent_output_cursor_offset(cursor: Option<&OutputCursor>, text: &str) -> usiz
         offset += 1;
     }
     offset
-}
-
-fn ensure_loop_scope(
-    loop_record: &AutonomyLoopRecord,
-    requested_session_id: Option<&SessionKey>,
-    profile_id: &str,
-) -> Result<(), RpcError> {
-    if loop_record.profile_id != profile_id {
-        return Err(autonomy_error(
-            kinds::LOOP_POLICY_DENIED,
-            "loop is outside the requested profile scope",
-            requested_session_id.or(Some(&loop_record.session_id)),
-            Some(profile_id),
-            Some(("loop_id", loop_record.loop_id.as_str())),
-            true,
-        ));
-    }
-    if let Some(requested_session_id) = requested_session_id {
-        if !session_controls_target(requested_session_id, &loop_record.session_id) {
-            return Err(autonomy_error(
-                kinds::LOOP_POLICY_DENIED,
-                "loop is outside the requested session scope",
-                Some(requested_session_id),
-                Some(profile_id),
-                Some(("loop_id", loop_record.loop_id.as_str())),
-                true,
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn autonomy_agent_json(agent: &AutonomyAgentRecord) -> Value {
