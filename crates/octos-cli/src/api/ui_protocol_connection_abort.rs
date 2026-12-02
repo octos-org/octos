@@ -82,27 +82,17 @@ async fn abort_connection_turns(
         if let Some(active) = owned {
             aborted_state = Some(active.state.clone());
             aborted_steer = active.steer.clone();
-            // UPCR-2026-R4946304A (T-0241): CLAIM the interrupt BEFORE the
-            // token and grace below. Without this capture, the agent loop's
-            // graceful wind-down (the T-0241 early-return) records
-            // `Terminal(Completed)` DURING the grace and the `Interrupted`
-            // transition at the bottom of this function becomes a no-op —
-            // a revoked/aborted turn read to reconnecting clients as a
-            // normal completion (regressed #2979). The state mutex makes
-            // this single-fire: an already-terminal or already-interrupting
-            // turn just falls through to the same code as before.
+            // CLAIM the interrupt BEFORE the token and grace below.
             let _ = capture_turn_interrupt(
                 active.state.clone(),
                 active.interrupt_tx.clone(),
                 InterruptOrigin::ConnectionClosed,
             )
             .await;
-            // UPCR-2026-R4946304A (T-0241): fire the turn token FIRST so
-            // in-flight tool workers kill their subprocesses and record
-            // cancelled results — work-secret revocation/expiry reaches
-            // this path via the socket close, so a revoked client's
-            // running shell no longer finishes its writes after the
-            // connection is torn down. Bounded grace before the abort.
+            // Fire the turn token FIRST so in-flight tool workers kill their subprocesses and
+            // record cancelled results — work-secret revocation/expiry reaches this path via the
+            // socket close, so a revoked client's running shell no longer finishes its writes after
+            // the connection is torn down.
             active.turn_cancel.cancel();
             if let Some(prompt) = active.dispatched_prompt {
                 let _ = tokio::time::timeout(TURN_TOOL_CANCEL_GRACE, prompt.agent_finished.clone())
@@ -175,11 +165,8 @@ async fn abort_connection_turns(
             }
         }
         cancel_connection_turn_prompts(&session_id, &turn_id, ledger, approvals, user_questions);
-        // FIX-06: connection close is the de-facto "session close" hook in
-        // v1alpha1 — drop every recorded scope for this session so it cannot
-        // outlive the WebSocket. Per M9-FIX-06 § "Out of scope", an explicit
-        // `session/close` wire event would be a cleaner trigger; until then
-        // this best-effort hook is the canonical place.
+        // FIX-06: connection close is the de-facto "session close" hook in v1alpha1 — drop every
+        // recorded scope for this session so it cannot outlive the WebSocket.
         let mut active = active_turns.lock().await;
         if active
             .get(&session_id)
@@ -217,10 +204,9 @@ fn retire_background_continuations(
     contracts.scopes.evict_session(session);
 }
 
-/// Serialize snapshot read and generation observation per session/profile.
-/// Different sessions keep running during slow storage, while an older read
-/// cannot complete after a replacement and overwrite its newer grant stamp.
-/// Lock order: grant observation → active_turns → BackgroundWorkStore.
+/// Serialize snapshot read and generation observation per session/profile. Different sessions keep
+/// running during slow storage, while an older read cannot complete after a replacement and
+/// overwrite its newer grant stamp.
 async fn lock_background_grant_observation(
     session: &SessionKey,
     profile: &str,
@@ -264,13 +250,9 @@ fn observe_background_grant_read(
     let grants = match read {
         Ok(snapshot) => snapshot.records().to_vec(),
         Err(error) if !fail_closed_on_error => {
-            // Ordinary browser / non-ingress turn (T-0309): a corrupt or
-            // unreadable grants file must not strip existing browser
-            // capabilities, and must NOT be read as a revocation (which would
-            // retire and cancel legitimate background work). Degrade to a
-            // read-only observation of the current generation; nothing is
-            // cached, so the next admission after the file is repaired
-            // observes normally. The error detail names no credential.
+            // Ordinary browser / non-ingress turn (T-0309): a corrupt or unreadable grants file
+            // must not strip existing browser capabilities, and must NOT be read as a revocation
+            // (which would retire and cancel legitimate background work).
             warn!(%error,
                 "cannot read ingress grants; admitting non-ingress turn without generation change");
             return Ok(contracts.background_work.peek(session, profile));

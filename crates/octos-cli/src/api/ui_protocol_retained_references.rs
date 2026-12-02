@@ -29,10 +29,9 @@ pub(crate) fn file_mutation(event: &UiProtocolLedgerEvent) -> Option<&UiFileMuta
     }
 }
 
-/// A tool-start envelope row: the call→thread linkage a hydrate file
-/// mutation resolves through (T-0752 r2). Kept by the same retained scan
-/// so a rolled-back start inside the cursor window maps exactly like the
-/// mutation it owns.
+/// A tool-start envelope row: the call→thread linkage a hydrate file mutation resolves through
+/// (T-0752 r2). Kept by the same retained scan so a rolled-back start inside the cursor window maps
+/// exactly like the mutation it owns.
 pub(crate) fn tool_start_reference(event: &UiProtocolLedgerEvent) -> Option<(&str, &str)> {
     let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) = event else {
         return None;
@@ -45,9 +44,8 @@ pub(crate) fn tool_start_reference(event: &UiProtocolLedgerEvent) -> Option<(&st
     Some((tool_call_id, &envelope.envelope.thread_id))
 }
 
-/// A retained tool completion's `(tool_call_id, success)` outcome — the
-/// hydrate rows derive `is_error` from these (UPCR-2026-086), never from
-/// the row text.
+/// A retained tool completion's `(tool_call_id, success)` outcome — the hydrate rows derive
+/// `is_error` from these (UPCR-2026-086), never from the row text.
 pub(crate) fn tool_completed_outcome(
     event: &UiProtocolLedgerEvent,
 ) -> Option<(String, Option<bool>, octos_core::ui_protocol::TurnId)> {
@@ -196,10 +194,9 @@ impl<'a, F: Fn(&UiProtocolLedgerEvent) -> bool> References<'a, F> {
             }
             self.mutation_count += 1;
         }
-        // BH3GEI r2: an outcome-only tool/completed carries up to 2 KiB of
-        // output_preview the outcome map never reads — strip it so a long
-        // tool-heavy session does not blow the reference byte cap the
-        // pre-T-0732 scans never charged it against.
+        // BH3GEI r2: an outcome-only tool/completed carries up to 2 KiB of output_preview the
+        // outcome map never reads — strip it so a long tool-heavy session does not blow the
+        // reference byte cap the pre-T-0732 scans never charged it against.
         let event = if file_mutation(event).is_none() && !identity_reference(event) {
             strip_outcome_preview(event)
         } else {

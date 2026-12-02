@@ -1,24 +1,4 @@
-/// Resolve the canonical `SessionManager` handle for read operations
-/// (hydrate, state, etc.). Closes #919.1: turn persistence writes to
-/// the profile's `SessionRuntime.sessions`, so reads under profile
-/// auth MUST hit the same handle — otherwise `state.sessions` (the
-/// top-level data-dir store) reports `unknown_session` on reconnect.
-///
-/// Returns the per-profile session manager if a `ProfileRuntime` is
-/// registered for the resolved profile and the cache can bootstrap
-/// a `SessionRuntime` for `session_id`. Falls back to
-/// `state.sessions` so the legacy no-profile flow continues to work.
-///
-/// #924 BLOCK 4: the active-profile precedence MUST mirror
-/// `handle_turn_start` — `session_id.profile_id()` first (the key
-/// itself encodes the owner profile), then `connection_profile_id`
-/// (token-auth scope), then `routed_profile_id` (host/header
-/// routing). Without the `session_id` precedence + the routed
-/// fallback, a host-routed admin session on a hosted subdomain
-/// hydrated from `_main`/`state.sessions` instead of the right
-/// profile runtime — and turns whose `SessionKey` already carried
-/// `<profile>:api:...` resolved to a different store than the one
-/// that persisted them.
+/// Resolve the canonical `SessionManager` handle for read operations (hydrate, state, etc.).
 pub(crate) async fn resolve_sessions_for_lookup(
     state: &Arc<AppState>,
     connection_profile_id: Option<&str>,
@@ -85,9 +65,8 @@ pub(crate) async fn resolve_sessions_for_mutation(
     if strict && session_id.profile_id().is_none() && session_id.channel() == "api" {
         return Ok(state.sessions.clone());
     }
-    // #2162: last resort for a raw id on an unscoped, un-routed connection —
-    // the profile a successful `session/open` resolved it under. Never
-    // overrides the explicit scopes below.
+    // Last resort for a raw id on an unscoped, un-routed connection — the profile a successful
+    // `session/open` resolved it under.
     let open_binding_profile = session_open_profiles().lookup(session_id);
     let active_profile_id = session_id
         .profile_id()

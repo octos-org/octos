@@ -125,10 +125,8 @@ pub(super) async fn run_admitted_turn(connection: Arc<dyn TurnConnection>, run: 
         run.steer_buffer,
         false,
         None,
-        // #1133 — regular `turn/start` path is user-initiated;
-        // it never runs as a goal continuation, so no goal
-        // accountant wiring. Only the master continuation
-        // runner sets this to `Some(...)` for `GoalContinue`.
+        // Regular `turn/start` path is user-initiated; it never runs as a goal continuation, so no
+        // goal accountant wiring.
         None,
         // #1650 — interactive goal binding snapshotted at admission.
         run.interactive_goal_binding,
@@ -168,9 +166,8 @@ impl Refused {
     }
 }
 
-/// A `turn/start` decided. The admission markers stay up until the caller has
-/// answered it, so `turn/state/get` keeps calling the turn "being admitted"
-/// until then (UPCR-2026-031).
+/// A `turn/start` decided. The admission markers stay up until the caller has answered it, so
+/// `turn/state/get` keeps calling the turn "being admitted" until then (UPCR-2026-031).
 pub(super) struct TurnStart {
     pub(super) outcome: Result<AdmittedTurn, Refused>,
     _admission: TurnAdmission,
@@ -326,14 +323,10 @@ impl<'a> SessionTurnService<'a> {
                     caller.connection_id().0,
                     &turn_active,
                 ) {
-                    // The join failure degrades to "opened, outside the team"
-                    // (#2741): a fail-closed refusal here bricks long-lived
-                    // workspaces — the lifetime member accumulation + the 1024
-                    // hard cap mean every open past the cap permanently fails.
-                    // The session stays fully usable (the memory/skills/history
-                    // bindings are durable, not team-gated); the team features
-                    // (shared history, team messaging) are absent, and the
-                    // operator sees the reason in the logs.
+                    // The join failure degrades to "opened, outside the team" (#2741): a
+                    // fail-closed refusal here bricks long-lived workspaces — the lifetime member
+                    // accumulation + the 1024 hard cap mean every open past the cap permanently
+                    // fails.
                     tracing::error!(
                         session = %opened.session_id,
                         workspace = %workspace,
@@ -344,21 +337,15 @@ impl<'a> SessionTurnService<'a> {
             }
         }
 
-        // #1594 follow-up: a session-ingress connection may only call the
-        // session-scoped surface, so the SessionOpened reply it receives must not
-        // advertise the raw/global methods it would be denied. Filter only this
-        // direct reply; the ledger-broadcast copy other connections observe is
-        // untouched (it reflects the session's negotiated features, not this
-        // credential's scope).
+        // A session-ingress connection may only call the session-scoped surface, so the
+        // SessionOpened reply it receives must not advertise the raw/global methods it would be
+        // denied.
         if session_ingress {
             filter_capabilities_for_session_ingress(&mut outcome.result.opened.capabilities);
         }
-        // #1594 follow-up: the SessionOpened NOTIFICATION is a documented
-        // capability-discovery path (UPCR-2026-007), so an ingress connection's
-        // direct-sent copy must be filtered just like the RPC result was. This
-        // mutates only the per-connection clone in `outcome`; the shared ledger
-        // entry (already appended, broadcast to other connections) is untouched, and
-        // `send_ledger_event_durable` sends without re-appending.
+        // The SessionOpened NOTIFICATION is a documented capability-discovery path (UPCR-2026-007),
+        // so an ingress connection's direct-sent copy must be filtered just like the RPC result
+        // was.
         if session_ingress {
             if let UiProtocolLedgerEvent::Notification(UiNotification::SessionOpened(opened)) =
                 &mut outcome.opened_event.event
@@ -384,21 +371,12 @@ impl<'a> SessionTurnService<'a> {
         mut params: TurnStartParams,
         pre_admitted_voice: Option<PreAdmittedVoice>,
     ) -> TurnStart {
-        // UPCR-2026-031: while this start is being admitted (it is not in the
-        // registry yet), `turn/state/get` must not report the turn as certainly
-        // not running. Keyed by the ids exactly as the client sent them, which is
-        // how it later asks about the turn.
+        // While this start is being admitted (it is not in the registry yet), `turn/state/get` must
+        // not report the turn as certainly not running.
         let _admission = TurnAdmission::enter(&params.session_id, &params.turn_id);
         let raw_session_id = params.session_id.clone();
-        // UPCR-2026-015 (M9-β-1): if the client carried a `topic` field
-        // alongside the session_id, fold it into the resolved SessionKey
-        // BEFORE scope validation. The rest of the turn pipeline keys
-        // exclusively off `params.session_id`, so adopting the topic-
-        // suffixed form here means history lookup, ledger appends, and
-        // `task/list` filtering all see the per-topic bucket
-        // automatically. Empty / whitespace-only topics fall through to
-        // the bare session shape (matching `SessionKey::with_topic`'s
-        // own empty-string short-circuit).
+        // If the client carried a `topic` field alongside the session_id, fold it into the resolved
+        // SessionKey BEFORE scope validation.
         if let Some(topic) = params
             .topic
             .as_deref()
@@ -511,14 +489,8 @@ impl<'a> SessionTurnService<'a> {
             None => prompt,
         };
 
-        // M11-F: validate that a `ProfileRuntime` is registered for the
-        // routed profile BEFORE spawning the turn task. The legacy
-        // `validate_runtime` (which checked `state.agent` /
-        // `state.sessions`) was deleted; the equivalent gate now is
-        // "the SessionRuntimeCache can resolve a ProfileRuntime for
-        // this session's profile id". Fail fast with the same
-        // `runtime_unavailable` shape so existing clients see no wire
-        // change.
+        // Validate that a `ProfileRuntime` is registered for the routed profile BEFORE spawning the
+        // turn task.
         let active_profile_id = params
             .session_id
             .profile_id()
@@ -581,32 +553,8 @@ impl<'a> SessionTurnService<'a> {
             .map(ToOwned::to_owned)
             .or_else(|| resolved_profile_id.clone())
             .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
-        // #1650 — snapshot the interactive goal binding NOW, synchronously,
-        // at dispatch time — before the turn task is spawned and woken via
-        // `start_rx`. A `session/goal/set` that arrives after this `turn/start`
-        // (same or another connection) therefore can't bind this already-
-        // submitted turn to a goal created after the fact (codex P2).
-        //
-        // Resolve the profile through the SAME `resolve_autonomy_profile_id`
-        // the raw `goal/set` handler uses (codex P2), so the binding matches
-        // exactly where the goal was stored. `profile_for_stamp` was subtly
-        // different — it falls back to the routed profile, whereas `goal/set`
-        // for an unscoped connection on an unprofiled session resolves to
-        // `_main` — which left accounting silently disabled for that flow. A
-        // scope error (unreachable here — `handle_turn_start` already ran
-        // `validate_session_scope` with the same inputs) or a session with no
-        // active goal both bind to `None` and never charge.
-        //
-        // KNOWN LIMITATION (codex P2): a `turn/start` carries no goal
-        // profile, so when an unscoped/admin connection sets a goal with an
-        // EXPLICIT `profile_id` on a bare session key, this resolves to
-        // `_main` and misses the tenant-scoped goal — that turn goes
-        // uncharged. Binding by session-key alone (ignoring profile) would
-        // fix it but risks the cross-tenant leak the profile match exists to
-        // prevent, since "unscoped ⇒ authorized for any profile" is
-        // deployment-dependent. A safe fix threads the goal's stored profile
-        // (or an authorized bind-by-session for admin connections) and is
-        // tracked as a follow-up.
+        // Snapshot the interactive goal binding NOW, synchronously, at dispatch time — before the
+        // turn task is spawned and woken via `start_rx`.
         let interactive_goal_binding =
             resolve_autonomy_profile_id(Some(&session_id), None, connection_profile_id)
                 .ok()
@@ -626,9 +574,8 @@ impl<'a> SessionTurnService<'a> {
             Err(error) => return Err(Refused::Error(error)),
         };
         let prompt_for_turn = prompt.clone();
-        // UPCR-2026-R4946304A (T-0241): one token per admitted turn — cloned
-        // into the agent (tool workers watch it) and into the ActiveTurn entry
-        // (abort paths fire it).
+        // One token per admitted turn — cloned into the agent (tool workers watch it) and into the
+        // ActiveTurn entry (abort paths fire it).
         let turn_cancel = tokio_util::sync::CancellationToken::new();
         let turn_cancel_for_agent = turn_cancel.clone();
         let runner = caller.turn_runner();
@@ -657,10 +604,8 @@ impl<'a> SessionTurnService<'a> {
                 .await;
         });
 
-        // Serialize observation only within this session/profile. Different
-        // sessions retain independent storage and admission progress. Read the
-        // fenced snapshot before the global admission lock, then keep its guard
-        // through observation, background-work admission, and ActiveTurn insert.
+        // Serialize observation only within this session/profile. Different sessions retain
+        // independent storage and admission progress.
         let grant_profile = background_profile
             .as_deref()
             .unwrap_or(&profile_for_stamp)
@@ -686,10 +631,9 @@ impl<'a> SessionTurnService<'a> {
                 state.host_managed.is_some(),
             )
             .await;
-            // UPCR-2026-035: the turn is admitted, so it now answers the
-            // `peer/input` that handed its id out — decided under the same lock,
-            // so a concurrent `peer/input/reject` either lands first (and this
-            // start is refused) or finds the input started.
+            // The turn is admitted, so it now answers the `peer/input` that handed its id out —
+            // decided under the same lock, so a concurrent `peer/input/reject` either lands first
+            // (and this start is refused) or finds the input started.
             let admission = match occupied {
                 Some(refusal) => Err(refusal.into_error(caller.is_external())),
                 None => Ok(()),
@@ -896,11 +840,10 @@ impl<'a> SessionTurnService<'a> {
                 let payload = match result {
                     Ok(Ok(())) => TurnInterruptResult::interrupted_ok(),
                     Ok(Err(_)) => {
-                        // Sender dropped without ack — the task panicked or was
-                        // cancelled before reaching the terminal arm. The state
-                        // remains `Interrupting`; report timeout-style result so
-                        // the caller knows the wire-side terminal is uncertain.
-                        // Codified by accepted UPCR-2026-008.
+                        // Sender dropped without ack — the task panicked or was cancelled before
+                        // reaching the terminal arm. The state remains `Interrupting`; report
+                        // timeout-style result so the caller knows the wire-side terminal is
+                        // uncertain.
                         TurnInterruptResult::ack_timed_out()
                     }
                     Err(_) => TurnInterruptResult::ack_timed_out(),
@@ -927,10 +870,8 @@ impl<'a> SessionTurnService<'a> {
         {
             return Err(Refused::Scope(error));
         }
-        // `octos serve --host-managed`: a host-owned app peer's approvals belong
-        // to the person, in the app (UPCR-2026-034). An external client (web or
-        // terminal UI on the external token) never answers them; the approval
-        // stays parked. UPCR-2026-036.
+        // `octos serve --host-managed`: a host-owned app peer's approvals belong to the person, in
+        // the app (UPCR-2026-034).
         if let Some(owner) = external_owner {
             if crate::api::host_managed::is_peer_session(&params.session_id) {
                 return Err(Refused::Error(
@@ -952,9 +893,8 @@ impl<'a> SessionTurnService<'a> {
             }
             params.approval_scope = None;
         }
-        // UPCR-2026-036 (OctoSense ADR 0004 G1): an external client's approval
-        // is answered by that client only, never by the host (whose automation
-        // must not decide for an external client) or any other connection.
+        // An external client's approval is answered by that client only, never by the host (whose
+        // automation must not decide for an external client) or any other connection.
         if !crate::api::host_managed::external_prompt_visible(
             &params.approval_id.0.to_string(),
             caller.connection_id().0,
@@ -967,10 +907,8 @@ impl<'a> SessionTurnService<'a> {
                 crate::api::host_managed::external_approval_owner_only(),
             ));
         }
-        // UPCR-2026-035: a host-routed call's approval is answered only on the
-        // connection that raised it or the peer's current host connection.
-        // Every other approval on a host peer's session (a kernel tool's, in a
-        // host-driven turn) likewise: its owning connection or the host's.
+        // A host-routed call's approval is answered only on the connection that raised it or the
+        // peer's current host connection.
         let host_owner_ok = match contracts.approvals.host_route_owner(&params.approval_id) {
             Some((route, raised_on)) => crate::peers::host_tools::host_approval_answerable(
                 &route,

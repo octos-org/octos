@@ -1,8 +1,4 @@
-// UPCR-2026-R1EFC56A3: one server-created workspace per chat. Included by
-// ui_protocol_transport.rs. Folder, record and the session-runtime fence live
-// in `crate::runtime::chat_workspace`; this file is the protocol side:
-// `session/chat/create`, `session/list { work_mode: "chat" }` and the
-// `session/open` binding.
+// One server-created workspace per chat. Included by ui_protocol_transport.rs.
 
 use crate::runtime::chat_workspace::{self, ChatWorkspace};
 use octos_core::ui_protocol::{ChatCreateParams, ChatCreateResult, SessionListResult};

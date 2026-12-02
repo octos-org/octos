@@ -5,9 +5,8 @@ fn cancel_connection_turn_prompts(
     approvals: &PendingApprovalStore,
     user_questions: &PendingQuestionStore,
 ) {
-    // #920.2: cancel every still-pending approval for the aborted
-    // turn and append a durable `approval/cancelled` for each so a
-    // reconnect doesn't re-show a modal for a dead turn.
+    // Cancel every still-pending approval for the aborted turn and append a durable
+    // `approval/cancelled` for each so a reconnect doesn't re-show a modal for a dead turn.
     let cancelled = approvals.cancel_pending_for_turn(
         session_id,
         turn_id,

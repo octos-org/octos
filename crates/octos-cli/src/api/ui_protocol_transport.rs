@@ -210,20 +210,11 @@ use crate::user_store::UserRole;
 
 const MAX_DIFF_PREVIEW_BYTES: usize = 256 * 1024;
 const PROGRESS_CHANNEL_CAPACITY: usize = 1024;
-/// #2807 — wall-clock budget for the agent task's directly-sent terminal
-/// event (the `done`/`error` JSON it sends into the shared progress
-/// channel). A consumer stalled past this forfeits the frame instead of
-/// parking turn termination indefinitely: the shed is counted into the
-/// turn's drop counter, so the turn-boundary `replay_lossy` discloses the
-/// loss and the completion-signal arm delivers the terminal. Same stall
-/// model and budget as `progress_delivery::FLUSH_DEADLINE`.
+/// Wall-clock budget for the agent task's directly-sent terminal event (the `done`/`error` JSON it
+/// sends into the shared progress channel).
 const TERMINAL_SEND_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-/// #2815 — wall-clock budget for the agent task's own approval/question
-/// prompt sends (`approval/requested`, `approval/decided`,
-/// `approval/auto_resolved`, `user_question/requested`). These run on the
-/// agent task while it holds the turn's completion sender, so a send that
-/// parks past this budget sheds instead of parking the whole turn forever
-/// — the same stall model as [`TERMINAL_SEND_BUDGET`].
+/// Wall-clock budget for the agent task's own approval/question prompt sends (`approval/requested`,
+/// `approval/decided`, `approval/auto_resolved`, `user_question/requested`).
 const PROMPT_SEND_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 const APPUI_CONTEXT_COMPACT_RATIO_NUMERATOR: usize = 7;
 const APPUI_CONTEXT_COMPACT_RATIO_DENOMINATOR: usize = 10;
@@ -236,10 +227,7 @@ const APPUI_CONTEXT_COMPACT_TARGET_DENOMINATOR: usize = 3;
 /// zombie sends if the consumer is permanently gone. See
 /// `forward_task_progress_to_channel` for the durability contract.
 const TERMINAL_TASK_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Per-session ring buffer cap. Bumped from 1024 (M9.6 default) to
-/// 4096 in M9-FIX-05 — a tool-heavy turn was clipping the start of the
-/// current turn from replay. Disk log is now the source of truth, so
-/// this is the LRU hot-cache size, not the durable retention.
+/// Per-session ring buffer cap.
 const EVENT_LEDGER_RETAINED_PER_SESSION: usize = 4096;
 const UI_FEATURES_HEADER: &str = "x-octos-ui-features";
 /// Spec §10 `unknown_turn` (M9-FIX-02 wires this into `RpcError::unknown_turn`).
@@ -249,11 +237,9 @@ const UNKNOWN_TURN_CODE: i64 = -32101;
 /// Maximum time we wait for the turn task to acknowledge an interrupt before
 /// returning `ack_timeout` to the caller.
 const INTERRUPT_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// UPCR-2026-R4946304A (T-0241): after firing the turn's cancellation token,
-/// wait this long for in-flight tool workers to self-terminate (shell kills
-/// its process group in ~0.6s; the octos-agent side gives each tool 1.5s)
-/// before the agent task is hard-aborted. Comfortably inside
-/// [`INTERRUPT_ACK_TIMEOUT`].
+/// After firing the turn's cancellation token, wait this long for in-flight tool workers to
+/// self-terminate (shell kills its process group in ~0.6s; the octos-agent side gives each tool
+/// 1.5s) before the agent task is hard-aborted.
 const TURN_TOOL_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Per-connection bounded channel for outgoing WS frames. Decouples send
 /// callers from the actual socket so a slow client cannot wedge unrelated
@@ -271,12 +257,9 @@ const WS_WRITER_CHANNEL_CAPACITY: usize = 1024;
 /// seconds (protocol e2e shortens it; deployments can tune it against proxy
 /// idle timeouts).
 const WS_LIVENESS_PING_SECS_DEFAULT: u64 = 20;
-/// Close a connection once this many ping intervals pass with zero inbound
-/// frames (#2447). Three missed Pings mean the peer is half-open (NAT
-/// timeout, killed client that never got to send Close); the fourth interval
-/// is slack for scheduler jitter. Without the deadline the read loop waits
-/// forever and the connection's live forwarders — plus every session the
-/// AppUI keepalive renews for them — stay pinned against the idle sweep.
+/// Close a connection once this many ping intervals pass with zero inbound frames (#2447). Three
+/// missed Pings mean the peer is half-open (NAT timeout, killed client that never got to send
+/// Close); the fourth interval is slack for scheduler jitter.
 const WS_LIVENESS_MISSED_PINGS: u32 = 3;
 
 /// Resolve the keepalive cadence override: `Some(secs)` when the value is a
@@ -319,13 +302,8 @@ fn ws_liveness_deadline_from_ping_interval(ping: std::time::Duration) -> std::ti
 /// drains more.
 const WS_TICK_DRAIN_MAX_FRAMES: usize = 64;
 
-/// One bounded non-blocking pass over the socket for the housekeeping tick:
-/// every frame the kernel has already delivered refreshes the liveness meter
-/// and is QUEUED for the normal per-frame path. The drain exists so the
-/// deadline check reads a fresh meter instead of one frozen before an inline
-/// dispatch — it must never consume a frame: a swallowed Text frame's
-/// JSON-RPC id is never answered and a pipelining client hangs (#2447
-/// review). Returns `true` when the stream is gone (error or closed).
+/// One bounded non-blocking pass over the socket for the housekeeping tick: every frame the kernel
+/// has already delivered refreshes the liveness meter and is QUEUED for the normal per-frame path.
 async fn drain_queued_ws_frames<S, E>(
     ws_rx: &mut S,
     out: &mut std::collections::VecDeque<WsMessage>,
@@ -347,13 +325,7 @@ where
     false
 }
 
-/// #2036 — how much of a peer's result survives into the DURABLE goal-ledger
-/// finding. Since #1990 that finding is what the completion verifier reads, so
-/// this budget decides whether a multi-peer goal can ever be verified: the
-/// previous 400 was a notification-sized cut that destroyed real audit reports
-/// before the verifier ever saw them. Sized to hold an ordinary multi-finding
-/// peer report whole; the verifier's own input stays bounded by
-/// `MAX_LEDGER_EVIDENCE_ASSERTION_CHARS` at the assembly site.
+/// How much of a peer's result survives into the DURABLE goal-ledger finding.
 const MAX_PEER_FINDING_RECORD_CHARS: usize = 4_000;
 /// The peer-progress WAKE is a notification — the master reads the durable
 /// finding for detail — so it keeps the short budget.
@@ -363,25 +335,7 @@ const MAX_PEER_WAKE_SUMMARY_CHARS: usize = 400;
 // on the master's next turn. Enforced at compile time so it cannot drift.
 const _: () = assert!(MAX_PEER_WAKE_SUMMARY_CHARS < MAX_PEER_FINDING_RECORD_CHARS);
 
-/// #2036 — build the DURABLE goal-ledger assertion for a peer's result.
-///
-/// Since #1990 this string is what the completion verifier judges, so it must
-/// not be cut to the size of a notification. At the previous 400-char bare
-/// `take` a real multi-defect peer report lost every finding — one observed
-/// live stopped inside its findings-table header row — and the verifier
-/// rejected completion on exactly that basis until the goal was abandoned as
-/// `blocked`.
-///
-/// Two properties matter and neither held before: the budget is large enough
-/// for an ordinary peer report to arrive whole, and when it does bite the
-/// abridgement is MARKED — an unmarked mid-token cut reads to a verifier as
-/// corrupt evidence rather than as an abridged report. The verifier's own
-/// input stays bounded independently, by `MAX_LEDGER_EVIDENCE_ASSERTION_CHARS`
-/// at the assembly site in `goal_tool`.
-/// OLP L1 (slice 5): emit the `finding_recorded` structured event for a
-/// peer's delivered finding. Best-effort; model_lane is the peer's
-/// recorded lane, defaulting to "primary" (contract scenario
-/// "peer 交付追加结构化事件且带 model_lane").
+/// Build the DURABLE goal-ledger assertion for a peer's result.
 fn emit_finding_recorded_event(data_dir: &Path, goal_id: &str, slug: &str, detail: &str) {
     let lane = crate::peers::read_peer_model_lane(&data_dir.join("peers"), slug);
     crate::obs_events::append_obs_event(
@@ -398,18 +352,13 @@ fn peer_finding_assertion(outcome: &str, body: &str) -> String {
     format!("[{outcome}] {content}")
 }
 const APPROVAL_CANCELLED_REASON_REQUEST_SEND_FAILED: &str = "request_send_failed";
-/// Reason recorded when a pending APPROVAL entry is cancelled because the
-/// approval-requesting tool's waiting future was dropped (turn interrupt/abort,
-/// per-tool timeout, panic, connection close) before a client decision arrived
-/// — the approval-store analogue of [`user_question_cancelled_reasons::WAITER_DROPPED`].
-/// This is what gives a kept-pending approval (a `Closed`/`FatalClosed` direct
-/// send that waits for reconnect/replay, #1449) a guaranteed release path
-/// instead of hanging the turn forever when no client ever answers.
+/// Reason recorded when a pending APPROVAL entry is cancelled because the approval-requesting tool's
+/// waiting future was dropped (turn interrupt/abort, per-tool timeout, panic, connection close)
+/// before a client decision arrived — the approval-store analogue of
+/// [`user_question_cancelled_reasons::WAITER_DROPPED`].
 const APPROVAL_CANCELLED_REASON_WAITER_DROPPED: &str = "waiter_dropped";
-/// Reason recorded when a pending approval/question is cancelled because its
-/// PEER was retired via `peer_close` while parked on it (#P1-2). The dropped
-/// oneshot sender releases the peer's in-flight turn fail-closed (Deny /
-/// Cancelled) instead of wedging it forever awaiting an answer no one will give.
+/// Reason recorded when a pending approval/question is cancelled because its PEER was retired via
+/// `peer_close` while parked on it (#P1-2).
 const APPROVAL_CANCELLED_REASON_PEER_CLOSED: &str = "peer_closed";
 const APPUI_METHOD_CONFIG_CAPABILITIES_LIST: &str =
     octos_core::ui_protocol::methods::CONFIG_CAPABILITIES_LIST;
@@ -470,26 +419,18 @@ const APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE: &str = "profile/sub_providers/r
 const APPUI_METHOD_SNAPSHOT_LIST: &str = "snapshot/list";
 /// `snapshot/restore`: restore the session workspace to a snapshot (#1768).
 const APPUI_METHOD_SNAPSHOT_RESTORE: &str = "snapshot/restore";
-/// `peer/prepare` (#1800): stage a peer-agent spin-off — write the durable
-/// task brief under the profile data dir (`peers/<slug>/brief.md`) and
-/// optionally create a fenced git worktree for it. Touches NO session state:
-/// the client drives the standard `session/open` + `turn/start` with the
-/// returned cwd/topic, so the peer is an ordinary sovereign session whose
-/// contract survives on disk (reviewable, diffable, respawnable).
+/// `peer/prepare` (#1800): stage a peer-agent spin-off — write the durable task brief under the
+/// profile data dir (`peers/<slug>/brief.md`) and optionally create a fenced git worktree for it.
 const APPUI_METHOD_PEER_PREPARE: &str = "peer/prepare";
 const APPUI_FEATURE_PEER_PREPARE_INPUTS: &str = "peer.prepare.inputs.v1";
-/// `peer/gather` (#1801 v2): read the profile's peer blackboard — every
-/// staged peer's brief + latest result file (written on the peer's turn
-/// terminals). The manual fan-in: `/gather` composes these into the caller's
-/// session. Read-only; results survive client crashes/reconnects because
-/// they are files, not connection state.
+/// `peer/gather` (#1801 v2): read the profile's peer blackboard — every staged peer's brief + latest
+/// result file (written on the peer's turn terminals).
 const APPUI_METHOD_PEER_GATHER: &str = "peer/gather";
 /// UPCR-2026-034 `peer/model/set`: the ORIGINATOR changes (or clears) an
 /// existing peer's configured model lane; applies from the peer's next turn.
 const APPUI_METHOD_PEER_MODEL_SET: &str = "peer/model/set";
-/// UPCR-2026-034 `peer/context/open`: open (idempotently) a bound request
-/// context of a host-owned app peer — a separate transcript, workspace and
-/// child memory namespace under the peer, with a kernel-derived session key.
+/// Open (idempotently) a bound request context of a host-owned app peer — a separate transcript,
+/// workspace and child memory namespace under the peer, with a kernel-derived session key.
 const APPUI_METHOD_PEER_CONTEXT_OPEN: &str = "peer/context/open";
 /// UPCR-2026-034 `peer/context/close`: close a request context for good,
 /// interrupting its in-flight turn; the context session never runs again.
@@ -511,22 +452,11 @@ const APPUI_METHOD_SESSION_TOOL_LIST_GET: &str = "session/tool_list/get";
 /// UPCR-2026-034 `peer/purge` (#2604): the host erases a host-owned app peer
 /// (closing it first) and frees its (app, account) binding.
 const APPUI_METHOD_PEER_PURGE: &str = "peer/purge";
-/// UPCR-2026-035 `peer/tools/unregister`: the host releases a host-owned app
-/// peer (the app closed, or its agent was turned off) without closing its
-/// connection; the peer's route is dropped, so later input fails visibly.
+/// The host releases a host-owned app peer (the app closed, or its agent was turned off) without
+/// closing its connection; the peer's route is dropped, so later input fails visibly.
 const APPUI_METHOD_PEER_TOOLS_UNREGISTER: &str = "peer/tools/unregister";
-/// `turn/steer` — mid-turn prompt injection into the ACTIVE turn (codex
-/// parity: app-server `turn/steer` → `Session::steer_input`). Params
-/// `{session_id, expected_turn_id?, input}`; result `{turn_id, steered}`.
-/// With a live turn, the input is pushed into that turn's pending-input
-/// buffer under the active-turns registry lock and drained by the agent
-/// loop at the next iteration boundary as a plain `role: user` message
-/// (`steered: true` + the ACTIVE turn id). `expected_turn_id` mismatch →
-/// `invalid_params` (codex `ExpectedTurnMismatch`). With NO live turn, the
-/// call falls back to the ordinary `turn/start` admission path and returns
-/// `steered: false` + the NEW turn id (codex `user_input_or_turn_inner`'s
-/// `NoActiveTurn` fallback). Steering is NOT an interrupt — the in-flight
-/// round always completes; `turn/interrupt` stays a separate op.
+/// `turn/steer` — mid-turn prompt injection into the ACTIVE turn (codex parity: app-server
+/// `turn/steer` → `Session::steer_input`).
 const APPUI_METHOD_TURN_STEER: &str = "turn/steer";
 #[path = "session_history.rs"]
 mod session_history;
@@ -537,38 +467,23 @@ const APPUI_METHOD_SESSION_HISTORY_LIST: &str = "session/history/list";
 const APPUI_METHOD_PROFILE_SKILLS_LIST: &str = "profile/skills/list";
 const APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH: &str = "profile/skills/registry/search";
 const APPUI_METHOD_PROFILE_SKILLS_INSTALL: &str = "profile/skills/install";
-/// UPCR-2026-R48CB467B `profile/skills/install_reviewed`: install exactly the
-/// reviewed object — the request immutably binds the full source commit and,
-/// for binary-bearing packages, the expected artifact SHA-256 + signature;
-/// the server re-checks them against the CURRENT registry and the downloaded
-/// bytes before any disk publish, and reports the actual commit+digest in the
-/// receipt. Strictly gated behind
-/// [`APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1`]: an old core has
-/// neither the method nor the feature, so a web client has NO install entry
-/// point there — nothing depends on unknown fields being silently ignored.
+/// Install exactly the reviewed object — the request immutably binds the full source commit and, for
+/// binary-bearing packages, the expected artifact SHA-256 + signature; the server re-checks them
+/// against the CURRENT registry and the downloaded bytes before any disk publish, and reports the
+/// actual commit+digest in the receipt.
 const APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED: &str = "profile/skills/install_reviewed";
 const APPUI_METHOD_PROFILE_SKILLS_REMOVE: &str = "profile/skills/remove";
 const APPUI_METHOD_SKILL_ACTION_LIST: &str = "skill/action/list";
 const APPUI_METHOD_SKILL_ACTION_INVOKE: &str = "skill/action/invoke";
 const APPUI_METHOD_SKILL_ACTION_JOB_LIST: &str = "skill/action/job/list";
 const APPUI_METHOD_SKILL_ACTION_JOB_READ: &str = "skill/action/job/read";
-/// #1057: M22 TUI Solo Onboarding backend support contract.
-///
-/// Backend-owned workspace validation/status for onboarding. Resolves the
-/// canonical path, reports existence and writability, parses
-/// `workspace_policy.toml` (presence + parse-error surfacing), and rejects
-/// candidates that root under a banned system path
-/// (`validate_session_workspace_path_safety`). Local-solo only — tenant /
-/// cloud deployments reject with `profile_local_unsupported` so TUI clients
-/// see the same typed shape they get from `profile/local/create`.
+/// M22 TUI Solo Onboarding backend support contract. Backend-owned workspace validation/status for
+/// onboarding.
 const APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE: &str = "onboarding/workspace_probe";
-/// WEB-WORKSPACE-BROWSER-CONTRACT-5000: server-side folder browsing for the
-/// web "Add workspace" form. The browser cannot read the server's filesystem
-/// and its own directory picker returns a handle with no path, so the server
-/// lists directories (`onboarding/workspace_list`) and creates one
-/// (`onboarding/workspace_create`). Siblings of `onboarding/workspace_probe`:
-/// local-solo only, same `profile_local_unsupported` refusal, same
-/// banned-system-root rule, same `~` expansion.
+/// WEB-WORKSPACE-BROWSER-CONTRACT-5000: server-side folder browsing for the web "Add workspace"
+/// form. The browser cannot read the server's filesystem and its own directory picker returns a
+/// handle with no path, so the server lists directories (`onboarding/workspace_list`) and creates
+/// one (`onboarding/workspace_create`).
 const APPUI_METHOD_ONBOARDING_WORKSPACE_LIST: &str = "onboarding/workspace_list";
 const APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE: &str = "onboarding/workspace_create";
 const APPUI_METHOD_REVIEW_START: &str = octos_core::ui_protocol::methods::REVIEW_START;
@@ -599,26 +514,17 @@ const APPUI_FEATURE_RUNTIME_POLICY_STAMP_V1: &str = "runtime.policy_stamp.v1";
 const APPUI_FEATURE_CONTEXT_LIFECYCLE_V1: &str = "context.lifecycle.v1";
 const APPUI_FEATURE_SKILL_ACTIONS_V1: &str = "skill.actions.v1";
 const APPUI_FEATURE_SKILL_ACTION_JOBS_V1: &str = "skill.action_jobs.v1";
-/// UPCR-2026-R48CB467B capability gate for
-/// [`APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED`]. Announced whenever the
-/// profile skills surface exists; the METHOD is strict opt-in — a client
-/// that never negotiated the feature gets `method_not_supported`, never a
-/// silently-weakened install.
+/// Capability gate for [`APPUI_METHOD_PROFILE_SKILLS_INSTALL_REVIEWED`]. Announced whenever the
+/// profile skills surface exists; the METHOD is strict opt-in — a client that never negotiated the
+/// feature gets `method_not_supported`, never a silently-weakened install.
 const APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1: &str = "profile.skills.reviewed_install.v1";
 const MAX_SKILL_ACTION_BATCH_FILES: usize = 32;
 const MAX_ACTIVE_SKILL_ACTION_BATCHES: usize = 8;
-/// #1057: backend onboarding support contract — TUI Solo Onboarding (M22).
-/// Advertises `onboarding/workspace_probe`, which canonicalizes a workspace
-/// candidate path, reports existence/writability, surfaces
-/// `workspace_policy.toml` presence + parse errors, and rejects roots that
-/// escape under banned system paths. Backend-owned runtime truth so the TUI
-/// (a separate `octoscode` repo) only stages user intent — the canonical
-/// answer is the server's.
+/// Backend onboarding support contract — TUI Solo Onboarding (M22).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_probe.v1";
-/// WEB-WORKSPACE-BROWSER-CONTRACT-5000 gate. Advertised next to
-/// `onboarding.workspace_probe.v1` for local-solo deployments; a client that
-/// does not see it keeps the typed-path form and hides every browsing
-/// affordance (fail closed).
+/// WEB-WORKSPACE-BROWSER-CONTRACT-5000 gate. Advertised next to `onboarding.workspace_probe.v1` for
+/// local-solo deployments; a client that does not see it keeps the typed-path form and hides every
+/// browsing affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
 use octos_core::ui_protocol::delivered_text::FEATURE as EDIT_FEATURE;
 const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
@@ -759,17 +665,9 @@ type SharedConnectionTurns = Arc<tokio::sync::Mutex<HashMap<SessionKey, Connecti
 type DynamicProfileRuntimeMap =
     std::sync::RwLock<HashMap<String, Arc<crate::runtime::ProfileRuntime>>>;
 
-/// Per-connection registry of live ledger-forwarder tasks keyed by session.
-/// Each entry pumps `LedgeredUiProtocolEvent`s from the ledger broadcast
-/// into the WS write channel for the lifetime of the connection. Dropping
-/// or aborting a handle terminates the pump.
-///
-/// #924 NIT 8: keep the full `JoinHandle` (not just the `AbortHandle`) so
-/// the connection-cleanup path can `await` the aborted task before pruning
-/// idle subscribers. With only an `AbortHandle`, a single `yield_now()`
-/// after `abort()` was best-effort — under load the receiver might not
-/// have dropped before `prune_subscriber_if_idle` ran, leaving the ledger
-/// broadcaster believing it still had a live subscriber.
+/// Per-connection registry of live ledger-forwarder tasks keyed by session. Each entry pumps
+/// `LedgeredUiProtocolEvent`s from the ledger broadcast into the WS write channel for the lifetime
+/// of the connection.
 type SharedLiveForwarders =
     Arc<tokio::sync::Mutex<HashMap<SessionKey, tokio::task::JoinHandle<()>>>>;
 
@@ -791,10 +689,7 @@ pub(crate) enum SendError {
     /// a short reason for the calling turn to abort cleanly and mark the
     /// ledger entry `delivery_failed`.
     LifecycleFailure(String),
-    /// #924 BLOCK 2: a prior lifecycle/RPC send already latched the
-    /// connection as failed. Background tasks (turn forwarders, live
-    /// forwarders, ledger fan-out) MUST stop enqueueing onto a dead
-    /// channel — callers treat this exactly like `Closed`.
+    /// A prior lifecycle/RPC send already latched the connection as failed.
     FatalClosed,
 }
 
@@ -873,29 +768,17 @@ pub(crate) struct WsConnection {
     /// connection can drop the broadcast copy and avoid duplicate
     /// delivery to the WS.
     connection_id: ConnectionId,
-    /// #922.2: latched when a lifecycle/RPC send hits backpressure or a
-    /// closed writer. The read loop polls this and breaks cleanly so a
-    /// silently-dropped RPC reply does not strand the client.
+    /// Latched when a lifecycle/RPC send hits backpressure or a closed writer. The read loop polls
+    /// this and breaks cleanly so a silently-dropped RPC reply does not strand the client.
     failed: Arc<std::sync::atomic::AtomicBool>,
-    /// #924 BLOCK 1: a Notify woken in tandem with `failed.store(true)`.
-    /// The connection main loop `select!`s on this alongside the inbound
-    /// frame stream so a lifecycle/RPC send failure on an idle socket
-    /// triggers cleanup immediately rather than waiting indefinitely
-    /// for the next client frame.
+    /// A Notify woken in tandem with `failed.store(true)`. The connection main loop `select!`s on
+    /// this alongside the inbound frame stream so a lifecycle/RPC send failure on an idle socket
+    /// triggers cleanup immediately rather than waiting indefinitely for the next client frame.
     failed_notify: Arc<tokio::sync::Notify>,
-    /// Codex #1336 round-2 BLOCKER 1: snapshot of the connection's
-    /// negotiated `ConnectionUiFeatures`. The send-helper layer
-    /// consults this to apply `live_event_passes_capability_filter`
-    /// to DIRECT sends, mirroring what the replay/live-forwarder
-    /// paths already do. Without it, a connection that negotiated
-    /// `projection.envelope.v1` still received the legacy
-    /// `MessageDelta` / `TurnCompleted` / tool / canonical projection
-    /// frames directly from handler code — violating the mutual
-    /// exclusion the γ cutover gate is supposed to enforce.
-    ///
-    /// Mutated only by `handle_client_hello_rpc` (via
-    /// [`update_live_features`]). Reads are far more frequent than
-    /// writes, so `RwLock` is the right fit.
+    /// Codex #1336 round-2 BLOCKER 1: snapshot of the connection's negotiated
+    /// `ConnectionUiFeatures`. The send-helper layer consults this to apply
+    /// `live_event_passes_capability_filter` to DIRECT sends, mirroring what the
+    /// replay/live-forwarder paths already do.
     live_features: Arc<std::sync::RwLock<ConnectionUiFeatures>>,
     /// `octos serve --host-managed`: this connection is an external client
     /// (anything but the host token). Turns it starts get no tool that
@@ -1024,17 +907,12 @@ impl WsConnection {
     }
 
     /// True for the `octos serve --stdio` transport (see [`Self::new_stdio`]).
-    /// Stdio carries no auth identity, and `write_stdio_message` answers a
-    /// `Close` frame by ENDING the writer loop — so WebSocket-only signals
-    /// (e.g. the 1008 auth-expiry close) must not be enqueued on it (#2040).
     fn is_stdio(&self) -> bool {
         self.stdio_writer.is_some()
     }
 
-    /// Codex #1336 round-2 BLOCKER 1: snapshot the per-connection
-    /// feature set so the send helpers can apply the same capability
-    /// filter the broadcast forwarder uses. Cheap because
-    /// `ConnectionUiFeatures` is `Copy`.
+    /// Codex #1336 round-2 BLOCKER 1: snapshot the per-connection feature set so the send helpers
+    /// can apply the same capability filter the broadcast forwarder uses.
     fn snapshot_live_features(&self) -> ConnectionUiFeatures {
         match self.live_features.read() {
             Ok(guard) => *guard,
@@ -1042,10 +920,9 @@ impl WsConnection {
         }
     }
 
-    /// Codex #1336 round-2 BLOCKER 1: update the per-connection
-    /// feature set after `client/hello` negotiation. Called by
-    /// `handle_client_hello_rpc` so subsequent direct-sends apply the
-    /// new filter immediately.
+    /// Codex #1336 round-2 BLOCKER 1: update the per-connection feature set after `client/hello`
+    /// negotiation. Called by `handle_client_hello_rpc` so subsequent direct-sends apply the new
+    /// filter immediately.
     fn update_live_features(&self, features: ConnectionUiFeatures) {
         let mut guard = match self.live_features.write() {
             Ok(guard) => guard,
@@ -1125,12 +1002,6 @@ impl WsConnection {
     }
 
     /// Lifecycle: turn lifecycle / RPC reply. Caller acts on the failure.
-    ///
-    /// #922.2: a lifecycle-frame backpressure drop is treated as a
-    /// connection failure. The latched `failed` flag tells the read
-    /// loop to stop dispatch and tear down — better than silently
-    /// dropping RPC replies (which left clients timing out while the
-    /// server thought the call succeeded).
     fn send_lifecycle(&self, frame: WsMessage) -> Result<(), SendError> {
         match self.enqueue_durable_or_lifecycle(frame) {
             Ok(_) => Ok(()),
@@ -1241,21 +1112,7 @@ impl WsConnection {
         }
     }
 
-    /// #2065 — await-safe durable enqueue for the live-forwarder task. The
-    /// sync stdio durable lane (`enqueue_durable_or_lifecycle`) fails closed
-    /// on a full queue (R-04: a blocking `SyncSender::send` there parked
-    /// executor workers and froze dispatch/cancellation); hopping the sync
-    /// senders to `spawn_blocking` would trade that for a worse hazard,
-    /// because an in-flight blocking closure survives the task's abort and
-    /// can enqueue a stale frame AFTER the lane was retired. Here the stdio
-    /// lane instead parks COOPERATIVELY: a non-blocking `try_send` probe with
-    /// a bounded async sleep between probes. That keeps the stdio never-drop
-    /// durable semantics on THIS lane (the frame waits for capacity), never
-    /// occupies an executor worker, and is cancellable at every await with
-    /// an ATOMIC enqueue: after abort+join there is no
-    /// detached in-flight work that could still enqueue. The WS lane keeps
-    /// its non-blocking `try_send`+`replay_lossy` semantics via
-    /// [`Self::send_durable`], byte-identical to the sync callers.
+    /// Await-safe durable enqueue for the live-forwarder task.
     async fn send_durable_offloaded(
         &self,
         frame: WsMessage,
@@ -1298,15 +1155,11 @@ impl WsConnection {
         }
     }
 
-    /// Async twin of [`Self::send_lifecycle`] (#2807): identical error
-    /// semantics, but the stdio lane parks COOPERATIVELY (non-blocking
-    /// probe then async sleep, mirroring [`Self::send_durable_offloaded`])
-    /// where the sync lane fails closed on a full queue (R-04: its callers
-    /// cannot await, and a blocking `SyncSender::send` there pinned an
-    /// executor worker while the turn drain loop emits its terminal
-    /// forward). The WS lane delegates to [`Self::send_lifecycle`]
-    /// unchanged, keeping the #922.2 latched-failure mapping byte-identical
-    /// to the sync callers.
+    /// Async twin of [`Self::send_lifecycle`] (#2807): identical error semantics, but the stdio lane
+    /// parks COOPERATIVELY (non-blocking probe then async sleep, mirroring
+    /// [`Self::send_durable_offloaded`]) where the sync lane fails closed on a full queue (R-04: its
+    /// callers cannot await, and a blocking `SyncSender::send` there pinned an executor worker while
+    /// the turn drain loop emits its terminal forward).
     async fn send_lifecycle_offloaded(&self, frame: WsMessage) -> Result<(), SendError> {
         if self.stdio_writer.is_none() {
             return self.send_lifecycle(frame);
@@ -1784,9 +1637,8 @@ enum InterruptOrigin {
     ContextClose,
     /// UPCR-2026-034 `peer/purge` erased the peer (#2604).
     PeerPurge,
-    /// The connection-bound turn's transport closed (`abort_connection_turns`)
-    /// — including a work-secret revocation reaching the turn through its
-    /// socket close (T-0241).
+    /// The connection-bound turn's transport closed (`abort_connection_turns`) — including a
+    /// work-secret revocation reaching the turn through its socket close (T-0241).
     ConnectionClosed,
 }
 
@@ -1902,27 +1754,16 @@ struct ActiveTurn {
     /// Single-shot wake-up so the turn loop can return from `progress_rx.recv`
     /// promptly when an interrupt arrives. `None` once consumed.
     interrupt_tx: Arc<TokioMutex<Option<mpsc::Sender<()>>>>,
-    /// Per-turn pending-input buffer for `turn/steer` (codex
-    /// `TurnState.pending_input` parity). `Some` for regular standalone
-    /// turns — `turn/steer` pushes into it under the registry lock and the
-    /// agent loop drains at the next iteration boundary. `None` for
-    /// non-steerable turns (code review, M9 protocol fixtures), mirroring
-    /// codex's `ActiveTurnNotSteerable` for review/compact turn kinds.
+    /// Per-turn pending-input buffer for `turn/steer` (codex `TurnState.pending_input` parity).
+    /// `Some` for regular standalone turns — `turn/steer` pushes into it under the registry lock and
+    /// the agent loop drains at the next iteration boundary.
     steer: Option<octos_agent::SharedSteerBuffer>,
     abort: AbortHandle,
     dispatched_prompt: Option<Arc<DispatchedTurnPrompt>>,
-    /// UPCR-2026-R4946304A (T-0241): per-turn cancellation token. Fired by
-    /// every abort path (turn/interrupt capture, connection close/revocation
-    /// cleanup) BEFORE the agent task is aborted, so in-flight tool workers
-    /// terminate their subprocesses and record honest cancelled results
-    /// instead of running to their own timeout after the client was told
-    /// the turn stopped.
+    /// Per-turn cancellation token.
     turn_cancel: tokio_util::sync::CancellationToken,
-    /// The connection whose request started the turn (`turn/start`,
-    /// `review/start`); `None` for server-initiated turns (continuations).
-    /// `octos serve --host-managed` lets an external connection steer,
-    /// interrupt and answer only turns it owns (UPCR-2026-036): turn ids are
-    /// client-chosen, so a bare id proves nothing.
+    /// The connection whose request started the turn (`turn/start`, `review/start`); `None` for
+    /// server-initiated turns (continuations).
     owner: Option<ConnectionId>,
 }
 
@@ -2249,10 +2090,6 @@ impl ConnectionUiFeatures {
 }
 
 /// Stage 4 telemetry retained after the Stage 5 deletion gate.
-///
-/// The legacy persisted-delivery counter was removed with the legacy lane:
-/// new server delivery samples cover canonical v2 envelopes only. Connection
-/// mode and v2 replay-gap counters remain useful operational signals.
 fn record_ui_protocol_connection_mode(features: ConnectionUiFeatures, transport: &'static str) {
     let mode = if features.projection_envelope_v2 {
         "v2"
@@ -2361,10 +2198,8 @@ fn push_capability_feature(features: &mut Vec<String>, feature: &str) {
     }
 }
 
-/// True when the client sent any non-empty `X-Octos-Ui-Features` token
-/// through the header or the URL query. Used by UPCR-2026-007 to
-/// distinguish "no negotiation attempted" from "negotiation attempted with
-/// no honoured tokens".
+/// True when the client sent any non-empty `X-Octos-Ui-Features` token through the header or the URL
+/// query.
 fn has_any_ui_feature_token(headers: &HeaderMap, query: Option<&str>) -> bool {
     let header_has_token = headers
         .get(UI_FEATURES_HEADER)
@@ -2507,16 +2342,8 @@ fn turn_persist_cursors() -> TurnPersistCursors {
         .clone()
 }
 
-/// Codex round-4 P2: throttle the full `HashMap::retain` scan
-/// to at most once per `TURN_PERSIST_CURSOR_PRUNE_INTERVAL`.
-/// `retain` is O(capacity), and `HashMap` capacity can stay
-/// high after a burst. Without the throttle, thousands of
-/// concurrent turns/sec would all serialise behind a full-map
-/// scan under the global cursor mutex. When the throttle says
-/// "too soon," the read returns immediately and stale entries
-/// get evicted on the next eligible scan. Memory growth is
-/// bounded by `persist rate * (TTL + PRUNE_INTERVAL)` in the
-/// worst case — still O(active turns × constant).
+/// Codex round-4 P2: throttle the full `HashMap::retain` scan to at most once per
+/// `TURN_PERSIST_CURSOR_PRUNE_INTERVAL`.
 const TURN_PERSIST_CURSOR_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Per-process throttle marker for `prune_stale_turn_persist_cursors`.
@@ -2557,18 +2384,8 @@ fn session_workspaces() -> Arc<SessionWorkspaceStore> {
         .clone()
 }
 
-/// #2162 — server-owned binding from a successfully opened session's wire id
-/// to the profile the open resolved it under. `session/open` accepts a raw
-/// id (no embedded profile) plus an explicit `profile_id`, but follow-up
-/// methods resolve the profile from the id, the connection's auth scope, or
-/// the routed host — an unscoped admin connection supplies none of those, so
-/// a session that just opened successfully reports `unknown_session` on
-/// hydrate and `_main` (unresolved) on status. Every successful open records
-/// the resolved profile here — reopening the same wire id under another
-/// profile rebinds it (last open owns the wire id) — and the lookup paths
-/// consult it as the weakest tier after id / connection / routed profiles.
-/// Per-process only: after a serve restart the binding is gone and lookups
-/// degrade to today's behavior.
+/// Server-owned binding from a successfully opened session's wire id to the profile the open
+/// resolved it under.
 #[derive(Default)]
 struct SessionOpenProfileStore {
     entries: std::sync::Mutex<HashMap<SessionKey, SessionSideEntry<String>>>,
@@ -2614,9 +2431,8 @@ pub(crate) fn session_bound_profile_id(session_id: &SessionKey) -> Option<String
         .or_else(|| session_open_profiles().lookup(session_id))
 }
 
-/// Clear process-local metadata that would otherwise resurrect deleted session
-/// state on a later open. Workspace bindings are profile-scoped; the remaining
-/// legacy stores are keyed by their full SessionKey and are removed per candidate.
+/// Clear process-local metadata that would otherwise resurrect deleted session state on a later
+/// open.
 pub(crate) fn clear_session_side_metadata(profile_id: &str, session_id: &SessionKey) {
     session_workspaces().remove(profile_id, session_id);
     session_permission_profiles().remove(session_id, Some(profile_id));
@@ -2628,10 +2444,8 @@ pub(crate) fn clear_session_side_metadata(profile_id: &str, session_id: &Session
     session_compaction_llm_overrides().remove(session_id);
 }
 
-/// Register a `peer-<slug>` session's wire key so `peer_send_input` can resolve
-/// it, and re-home any injections queued against the peer's PREVIOUS wire key
-/// onto this one (#436 P1 #1 reconnect). No-op for non-peer / unprofiled
-/// sessions.
+/// Register a `peer-<slug>` session's wire key so `peer_send_input` can resolve it, and re-home any
+/// injections queued against the peer's PREVIOUS wire key onto this one (#436 P1 #1 reconnect).
 fn register_peer_wire_session(state: &Arc<AppState>, session_id: &SessionKey) {
     let Some((profile_id, slug)) = peer_slug_and_profile(session_id) else {
         return;
@@ -2658,9 +2472,8 @@ fn register_peer_wire_session(state: &Arc<AppState>, session_id: &SessionKey) {
     }
 }
 
-/// Evict a `peer-<slug>` session's wire mapping on session/connection close so
-/// a closed peer is not a stale injection target (#436 P1 #5). Conditional on
-/// the mapping still pointing at THIS session, so a concurrent reopen wins.
+/// Evict a `peer-<slug>` session's wire mapping on session/connection close so a closed peer is not
+/// a stale injection target (#436 P1 #5).
 fn evict_peer_wire_session(session_id: &SessionKey) {
     let Some((profile_id, slug)) = peer_slug_and_profile(session_id) else {
         return;
@@ -3584,28 +3397,8 @@ fn appui_compact_context_if_over_threshold(
     lifecycle_notifications
 }
 
-/// Session-open flavor of [`appui_context_inspection_snapshot`]: same
-/// load → publish → persist, but first runs the SAME threshold compaction the
-/// pre-turn path would run on the next message. Without this, a session whose
-/// ledger was REBUILT from a long raw history (legacy/stale/invalid snapshot)
-/// publishes an over-window estimate that sits on the client's context gauge
-/// from open until the first turn — field report 2026-08-07: a freshly booted
-/// serve hydrated a 3k-message session to a 1.17M-token ledger and the TUI
-/// read `ctx 1.2M/1M` while idle.
-///
-/// `llm_provider` is the SAME provider the session's turns resolve (peer lane
-/// → profile primary); its `context_window()` derives the threshold. `None`
-/// (no materialized session runtime) fails OPEN — publish as-is — because
-/// compacting against a guessed default window could destructively
-/// over-compact a long-window session's context.
-///
-/// The compaction here is always the DETERMINISTIC summarizer
-/// (`llm_compaction_enabled=false`): `session/open` is an interactive RPC and
-/// must not spend an LLM call per session at boot. The returned lifecycle
-/// started/completed notifications (empty when nothing compacted) must be
-/// appended to the session's ledger BEFORE the open computes its replay head,
-/// so the open's own replay delivers them and the client renders the
-/// compaction UX — an open-time 1.17M→4K rewrite must not be silent.
+/// Session-open flavor of [`appui_context_inspection_snapshot`]: same load → publish → persist, but
+/// first runs the SAME threshold compaction the pre-turn path would run on the next message.
 fn appui_context_open_snapshot(
     data_dir: &Path,
     session_id: &SessionKey,
@@ -4100,10 +3893,6 @@ struct AppUiLoopPromptScratch {
     /// Cleared/replaced when a new TurnStart phase fires.
     runtime_system: Option<Message>,
     /// Highest durable source sequence absorbed from the canonical manager.
-    /// Non-external rows committed by a concurrent mid-turn path after this
-    /// watermark are adopted before the next prompt projection and before
-    /// scratch copyback; `external_record` rows are deferred from the scratch
-    /// entirely (UPCR-2026-042) and re-folded into canonical at copyback.
     source_watermark: Option<usize>,
     /// Token estimate last pushed to the client as `context/state_reported`
     /// this turn (`context.state.v1`). `None` until the first report, so a
@@ -4139,13 +3928,9 @@ struct AppUiPromptContextBridge {
     /// When true, the outgoing model prompt is capped at
     /// [`VOICE_TURN_MAX_PROMPT_TOKENS`] (see [`Self::outgoing_prompt_policy`]).
     voice_turn: bool,
-    /// UPCR-2026-026 follow-up: the in-loop compaction pass previously ran
-    /// SILENTLY (tracing + passive status store only), so a session whose
-    /// context fills mid-turn never surfaced any compaction UX — and the
-    /// compacted snapshot it persisted then starved the pre-turn (emitting)
-    /// site forever. When set, the threshold block in
-    /// [`Self::prepare_prompt`] emits `ContextCompactionStarted`/`Completed`
-    /// through this hook. `None` in tests and paths without a client.
+    /// The in-loop compaction pass previously ran SILENTLY (tracing + passive status store only), so
+    /// a session whose context fills mid-turn never surfaced any compaction UX — and the compacted
+    /// snapshot it persisted then starved the pre-turn (emitting) site forever.
     context_lifecycle_notify: Option<ContextLifecycleNotify>,
     /// `context.state.v1` negotiated: [`Self::prepare_prompt`] also pushes
     /// `context/state_reported` through the lifecycle hook as the estimate
@@ -4162,11 +3947,8 @@ struct AppUiPromptContextBridge {
     /// UPCR-2026-035: render earlier `memory_update` context events as "no
     /// memory" in the outgoing prompt (a turn without the app's context).
     redact_memory_events: bool,
-    /// UPCR-2026-034: a prompt-only message (the other lane's recent turns,
-    /// read-only) put in front of the turn's own prompt on every model call
-    /// of the turn. It is added AFTER the context manager projected the
-    /// prompt and is never recorded, so it reaches neither the transcript
-    /// nor the context ledger.
+    /// A prompt-only message (the other lane's recent turns, read-only) put in front of the turn's
+    /// own prompt on every model call of the turn.
     ephemeral_block: Option<Message>,
     /// The turn's own prompt row (the last user row at `TurnStart`), before
     /// which [`Self::ephemeral_block`] goes.
@@ -4790,9 +4572,8 @@ fn replace_voice_user_message_content(messages: &mut [Message], transcript: Opti
     }
 }
 
-/// The legacy `turn/start` path only has nothing to process when silent audio
-/// is the request's sole input. The two-phase voice admission path rejects
-/// no-speech before a turn reaches this function.
+/// The legacy `turn/start` path only has nothing to process when silent audio is the request's sole
+/// input. The two-phase voice admission path rejects no-speech before a turn reaches this function.
 fn should_short_circuit_no_speech(
     had_audio_media: bool,
     had_non_audio_media: bool,
@@ -4802,14 +4583,9 @@ fn should_short_circuit_no_speech(
     had_audio_media && !had_non_audio_media && !had_audio_input && prompt_is_empty
 }
 
-/// User-visible content of a voice turn: the typed prompt (if any) combined
-/// with the ASR transcript, exactly as the LLM prompt is assembled — but
-/// WITHOUT the `[语音模式:…]` scaffolding that gets appended to the prompt
-/// afterwards. This is both the base the prompt builds on and the value
-/// persisted into history via [`replace_voice_user_message_content`], so a
-/// mixed typed-text + audio turn keeps the typed text in the persisted user
-/// message (#1555 review). Pure-voice turns (empty typed prompt) persist the
-/// bare transcript, unchanged from before.
+/// User-visible content of a voice turn: the typed prompt (if any) combined with the ASR transcript,
+/// exactly as the LLM prompt is assembled — but WITHOUT the `[语音模式:…]` scaffolding that gets
+/// appended to the prompt afterwards.
 fn combine_typed_prompt_with_transcript(typed_prompt: &str, transcript: &str) -> String {
     if typed_prompt.trim().is_empty() {
         transcript.to_owned()
@@ -4818,23 +4594,8 @@ fn combine_typed_prompt_with_transcript(typed_prompt: &str, transcript: &str) ->
     }
 }
 
-/// Register the per-project ledger storage scope for a just-materialized
-/// [`SessionRuntime`] — the UI-protocol half of `appui.sessions_in_cwd`
-/// isolation (#1666).
-///
-/// The ledger is owned by the application runtime, rooted at its data dir, and
-/// it keys each session's ring/dir by the session id alone. With
-/// `sessions_in_cwd` the SAME wire id can belong to different projects, so a
-/// relocated session (`sessions_root != profile.data_dir`) registers a
-/// 16-hex digest of its canonical `sessions_root`; the ledger then keeps that
-/// project's events under a distinct storage identity. Flag-OFF (or no cwd
-/// hint) resolves `sessions_root == profile.data_dir` → scope `None` →
-/// byte-identical legacy behavior (and clears a stale registration if the
-/// flag was toggled off).
-///
-/// MUST be called before the flow replays the session (`session/open` calls
-/// it right after the runtime cache materializes, before
-/// `replay_after_with_head`) so replay and subsequent appends agree.
+/// Register the per-project ledger storage scope for a just-materialized [`SessionRuntime`] — the
+/// UI-protocol half of `appui.sessions_in_cwd` isolation (#1666).
 fn register_session_ledger_scope(
     state: &AppState,
     ledger: &UiProtocolLedger,
@@ -4931,25 +4692,8 @@ pub(super) async fn event_ledger(state: &AppState) -> Arc<UiProtocolLedger> {
     installed
 }
 
-/// #1973 fix-round — the once-init core of [`event_ledger`]: build the ledger
-/// (running DISK RECOVERY for a durable config) strictly INSIDE the
+/// Build the ledger (running DISK RECOVERY for a durable config) strictly INSIDE the
 /// `OnceLock::get_or_init` closure, which runs at most once per lock.
-///
-/// Before, recovery ran BEFORE `get_or_init`: two callers racing the first
-/// initialization (the global master-continuation drain and the stdio
-/// connection both call [`event_ledger`] at serve boot) could BOTH replay the
-/// same on-disk JSONL and BOTH synthesize orphan-terminal records —
-/// interleaving appends into the live log before one loser's ledger was
-/// discarded. `get_or_init` blocks the losing racer until the winner's
-/// closure returns; recovery is fast boot-time disk replay and runs once per
-/// runtime, so briefly parking a second initializer is the correct trade
-/// (and the pre-existing behavior already ran this same blocking I/O on the
-/// async path).
-///
-/// Returns the installed ledger plus whether THIS call ran the init closure —
-/// the caller uses that to spawn the eviction sweep / commit observer exactly
-/// once. Extracted (with the `OnceLock` injected) so a test can race N
-/// threads against a fresh lock and pin the exactly-once guarantee.
 fn event_ledger_init_once(
     once: &OnceLock<Arc<UiProtocolLedger>>,
     data_dir: Option<PathBuf>,
@@ -4979,40 +4723,13 @@ fn event_ledger_init_once(
     (installed, installed_now)
 }
 
-/// Install the durable-commit observer that records every successful
-/// `add_message_with_seq` commit as a canonical v2 projection envelope.
-///
-/// Per UPCR-2026-012 the observer fires AFTER `add_message_with_seq`'s
-/// disk write returned Ok and the in-memory mirror was updated, so any
-/// recorded notification always reflects a row that is durably visible.
-/// A commit failure (size cap, fsync error) returns Err from
-/// `append_to_disk` and the observer is skipped — the
-/// "MUST NOT emit on commit failure" invariant.
-///
-/// The v2 emitter takes the per-session global lock, assigns the durable
-/// cursor during append, and serializes concurrent commits in commit order.
-///
-/// Delivery model: the envelope is persisted to the ledger ring (disk +
-/// in-memory). Clients receive the canonical v2 projection via two paths,
-/// whichever wins the race: (a) cursor-based replay on
-/// `session/open { after: <cursor> }`, or (b) the per-session live
-/// publish-subscribe broadcast (`UiProtocolLedger::subscribe`) drained
-/// by `spawn_live_forwarder` for currently connected WebSocket clients.
-/// Both paths are reconciled by the forwarder's `baseline_seq` filter
-/// (replay snapshot head) and `from_connection` self-suppression so
-/// each event reaches each WS exactly once. Issue #760 / PR #761
-/// closed the original "no live fan-out" gap; clients that go offline
-/// still resync via cursor on reconnect.
-/// Bounded channel capacity for the per-session `SendFileTool` sink. Each
-/// session drains its own channel into the canonical-persist path, so 64
-/// pending messages is generous; if a runaway tool ever exceeds this we'd
-/// rather backpressure the agent loop than balloon memory.
+/// Install the durable-commit observer that records every successful `add_message_with_seq` commit
+/// as a canonical v2 projection envelope.
 const SEND_FILE_CHANNEL_CAPACITY: usize = 64;
 
-/// Context supplied by the background-result path to the post-commit
-/// observer. The observer is the only place that can turn a successful
-/// canonical session write into a durable UI event, so this avoids a second
-/// post-persist notification lane and keeps commit ordering authoritative.
+/// Context supplied by the background-result path to the post-commit observer. The observer is the
+/// only place that can turn a successful canonical session write into a durable UI event, so this
+/// avoids a second post-persist notification lane and keeps commit ordering authoritative.
 #[derive(Clone)]
 struct BackgroundChildProjection {
     parent_turn_id: String,
@@ -5038,22 +4755,8 @@ tokio::task_local! {
     static MESSAGE_PROJECTION_OVERRIDE: Option<MessageProjectionOverride>;
 }
 
-/// Pre-stamp `thread_id` on a row about to be persisted by the standalone
-/// turn loop so every User/Assistant/Tool row from the same turn shares the
-/// originating `TurnId`-derived thread id.
-///
-/// Caller-supplied `thread_id` values are preserved. System rows are left
-/// alone (they aren't thread-scoped). For `User`/`Assistant`/`Tool` rows
-/// missing a `thread_id`, the supplied `turn_thread_id` is stamped.
-///
-/// **M10 Phase 6.1**: extending this from Assistant/Tool only to also cover
-/// `User` closes the empty-placeholder bubble. `process_message_inner`
-/// builds the user row with `client_message_id: None`, so without the
-/// pre-stamp `derive_thread_id_for_new_write` falls back to a fresh
-/// `now_v7()` for the user row while assistant rows are stamped with the
-/// `TurnId`. The SPA reducer keys threads on `thread_id`; a divergent user
-/// thread leaves an empty pending bubble in the user's thread and creates
-/// an orphan thread for the assistant rows.
+/// Pre-stamp `thread_id` on a row about to be persisted by the standalone turn loop so every
+/// User/Assistant/Tool row from the same turn shares the originating `TurnId`-derived thread id.
 fn pre_stamp_turn_thread_id(message: Message, turn_thread_id: &str) -> Message {
     let mut to_save = message;
     if to_save.thread_id.is_none()
@@ -5067,21 +4770,8 @@ fn pre_stamp_turn_thread_id(message: Message, turn_thread_id: &str) -> Message {
     to_save
 }
 
-/// Shared persist helper used by the api/serve background-result sender
-/// (spawn_only completions) and the `send_file` sink. Builds an assistant
-/// `Message` with the given content + media + thread_id, writes it through
-/// the canonical session helper (which serialises with other writers via
-/// the per-key Tokio mutex and triggers `MessageCommitObserver`), then
-/// invalidates the cached `SessionManager` entry so subsequent
-/// `session/hydrate` and `/api/sessions/:id/messages` reads pick up the
-/// new row instead of the pre-persist snapshot. Mirrors the gateway's
-/// `session_actor.rs::deliver_background_notification` post-write
-/// invalidate at `api_channel.rs:1503`.
-///
-/// Returns the exact committed message and sequence on success so callers
-/// that own an OUP ContextManager can advance its canonical source head in
-/// the same commit path. Persist failures remain in the returned error so
-/// turn-owning callers can emit a failed terminal instead of false success.
+/// Shared persist helper used by the api/serve background-result sender (spawn_only completions) and
+/// the `send_file` sink.
 async fn persist_assistant_with_media(
     sessions: &Arc<TokioMutex<octos_bus::SessionManager>>,
     data_dir: &Path,
@@ -5111,30 +4801,7 @@ async fn persist_assistant_with_media(
     Ok((committed_message, committed_seq))
 }
 
-/// M9-γ-7 (issue #844): the agent loop's iterative tool-calling pattern
-/// commits an Assistant `Message` per LLM iteration. When the LLM returns
-/// only `tool_calls` (no text content) and no media — the metadata-only
-/// shape that bracketed every `tool/started` → `tool/completed` cycle —
-/// the persisted row is invisible to the user but still triggers
-/// `MessageCommitObserver`. Pre-fix the ledger emitted N
-/// assistant-persisted projection envelopes per turn for an N-iteration loop, all
-/// carrying the same `thread_id`. The web reducer keyed off `thread_id`
-/// merged them into a "phantom" empty assistant bubble that briefly
-/// flickered into the chat pane (the 2026-05-09 phantom-bubble bug).
-///
-/// The defensive web-side fix in octos-web #92 hid those bubbles. The
-/// authoritative server-side fix is to suppress the v2 assistant-persisted
-/// emit for these intermediate metadata-only assistant rows so the wire
-/// surface emits exactly one canonical assistant-persisted envelope per turn for the final
-/// user-visible assistant text.
-///
-/// Filter: skip emission when the row is `Assistant`, content is
-/// empty after `trim()`, and `media` is empty. Tool messages (role
-/// `Tool`) and assistant rows with text or media are unaffected. Once
-/// the SSE chat path is deleted (α-5/α-6) and the WS turn loop is sole
-/// transport, this filter remains correct because the filtering criteria
-/// describe a metadata-only row (no rendering surface) regardless of
-/// transport.
+/// The agent loop's iterative tool-calling pattern commits an Assistant `Message` per LLM iteration.
 fn is_metadata_only_assistant_row(message: &octos_core::Message) -> bool {
     message.role == octos_core::MessageRole::Assistant
         && message.content.trim().is_empty()
@@ -5284,10 +4951,9 @@ impl Drop for AbortOnDrop {
 /// (`tick % 8 == 0`) so the cadence feels identical across surfaces.
 const STATUS_WORD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// #2066 round 4 (codex fix 2) — cadence of the AppUI goal-turn in-flight
-/// heartbeat, mirroring the session actor's `IN_FLIGHT_HEARTBEAT_INTERVAL`
-/// (#2003): well under the 30-minute staleness horizon, coarse enough to be
-/// free.
+/// Round 4 (codex fix 2) — cadence of the AppUI goal-turn in-flight heartbeat, mirroring the session
+/// actor's `IN_FLIGHT_HEARTBEAT_INTERVAL` (#2003): well under the 30-minute staleness horizon,
+/// coarse enough to be free.
 const APPUI_IN_FLIGHT_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Bounds for how often a connection renews the session-runtime cache entry
@@ -5445,11 +5111,9 @@ mod progress_delivery;
 
 struct BoundedChannelReporter {
     delivery: progress_delivery::ProgressDelivery,
-    /// PR F (M8.10 thread-binding): bound `thread_id` for every progress
-    /// event this reporter emits. Set once at turn-start to the originating
-    /// `TurnId`; from then on every JSON payload carries `thread_id` so the
-    /// SPA reducer can demultiplex without a sticky-map fallback. `None`
-    /// preserves the legacy untagged path for callers that haven't migrated.
+    /// PR F (M8.10 thread-binding): bound `thread_id` for every progress event this reporter emits.
+    /// Set once at turn-start to the originating `TurnId`; from then on every JSON payload carries
+    /// `thread_id` so the SPA reducer can demultiplex without a sticky-map fallback.
     thread_id: Option<String>,
 }
 
@@ -5479,40 +5143,17 @@ impl octos_agent::ProgressReporter for BoundedChannelReporter {
         ));
     }
 
-    /// Issue #960 fix: expose the per-turn `thread_id` bound at
-    /// construction (`with_thread_id(Some(turn_id.0.to_string()))`) so
-    /// `agent/execution.rs`'s spawn_only intercept can capture it as
-    /// `bg_originating_client_message_id` and surface it on the
-    /// `turn/spawn_complete` envelope's
-    /// `response_to_client_message_id`. Without this override the
-    /// default `None` implementation strips the binding even though the
-    /// struct field is populated, and the SPA reducer's thread-map
-    /// lookup falls through and silently drops the completion bubble.
+    /// Issue #960 fix: expose the per-turn `thread_id` bound at construction
+    /// (`with_thread_id(Some(turn_id.0.to_string()))`) so `agent/execution.rs`'s spawn_only
+    /// intercept can capture it as `bg_originating_client_message_id` and surface it on the
+    /// `turn/spawn_complete` envelope's `response_to_client_message_id`.
     fn thread_id(&self) -> Option<&str> {
         self.thread_id.as_deref()
     }
 }
 
-/// Forward a `BackgroundTask` snapshot from `TaskSupervisor::set_on_change`
-/// into the per-turn progress channel.
-///
-/// **Terminal updates** (`completed` / `failed` / `cancelled`) MUST NOT be
-/// dropped under WebSocket backpressure — dropping one leaves the UI
-/// stuck on `running` indefinitely even though the agent has long since
-/// moved on (M9 review finding #6). For these, a `try_send` failure
-/// upgrades to a spawned `tx.send().await` with a [`TERMINAL_TASK_SEND_TIMEOUT`]
-/// budget so the update is durable through ordinary backpressure but does
-/// not pile up zombies if the consumer is permanently gone.
-///
-/// **Non-terminal updates** are coalesce-friendly: the next update will
-/// overwrite, so a drop has no correctness impact and we keep the
-/// non-blocking `try_send` fast-path.
-///
-/// `progress_dropped` increments on the immediate `try_send` failure (so
-/// the `protocol/replay_lossy` machinery is informed), regardless of
-/// terminal status. The dedicated `ws.send.timeout.terminal` metric fires
-/// only when even the awaited send hits the timeout — i.e., the case the
-/// fix exists to make observable.
+/// Forward a `BackgroundTask` snapshot from `TaskSupervisor::set_on_change` into the per-turn
+/// progress channel.
 fn forward_task_progress_to_channel(
     tx: &tokio::sync::mpsc::Sender<String>,
     progress_dropped: &Arc<AtomicU64>,
@@ -5550,29 +5191,8 @@ fn forward_task_progress_to_channel(
     }
 }
 
-/// Mirror a TERMINAL `BackgroundTask` snapshot onto the durable, per-session
-/// ledger as an `agent/updated` notification.
-///
-/// **Why this exists (stuck-chip root cause):** the per-turn progress channel
-/// (`forward_task_progress_to_channel` → `progress_tx`) is torn down when the
-/// spawning turn ends. A spawn_only background child that outlives its turn and
-/// only THEN goes terminal has no live receiver — the terminal `task_progress`
-/// AND `agent_updated` frames are both dropped ("terminal task update dropped:
-/// progress receiver gone"), so the client's chip never flips off
-/// "Orchestrating…".
-///
-/// [`send_notification_durable`] appends the event to the per-session ledger
-/// (in-memory ring + disk + `publish_live` broadcast) BEFORE it attempts live
-/// delivery to `ws`. That append is connection-independent, so the terminal
-/// flip survives the originating connection being gone: a reconnecting client
-/// replays it via cursor, and any sibling connection on the same session sees
-/// it on the live broadcast forwarder. The carried [`UiAgentRecord`] includes
-/// `task_id` + `status`, which the TUI uses to reconcile its chip.
-///
-/// Only TERMINAL snapshots (`completed` / `failed` / `cancelled`) are mirrored
-/// here — non-terminal updates already flow on the live per-turn channel and
-/// are coalesce-friendly, so appending each to the durable ledger would only
-/// bloat replay history with redundant in-flight states.
+/// Mirror a TERMINAL `BackgroundTask` snapshot onto the durable, per-session ledger as an
+/// `agent/updated` notification.
 fn forward_terminal_agent_update_durable(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
@@ -5720,19 +5340,9 @@ fn peer_park_is_refused(gate: Option<&PeerParkGate>) -> bool {
     gate.is_some_and(PeerParkGate::peer_is_closed)
 }
 
-/// #1842(b) POST-check leg for an APPROVAL park: a close whose marker landed
-/// AFTER this park registered — the check-then-park window — must not leave a
-/// live pending entry (`peer_list` hides a closed peer and `peer_respond`
-/// refuses it, so it would stay parked until the connection tears down).
-/// Cancels the just-registered entry fail-closed, with the SAME reason the
-/// close sweep ([`cancel_peer_pending_on_close`]) uses. Returns whether the
-/// park was refused.
-///
-/// Together with the precheck this is race-free: the close writes its durable
-/// marker BEFORE sweeping the pending store, and the park registers BEFORE
-/// re-reading the marker — so either this post-check observes the marker, or
-/// the registration happened before the marker write and the close's own sweep
-/// observes the entry. Never neither.
+/// A close whose marker landed AFTER this park registered — the check-then-park window — must not
+/// leave a live pending entry (`peer_list` hides a closed peer and `peer_respond` refuses it, so it
+/// would stay parked until the connection tears down).
 fn refuse_registered_approval_park_for_closed_peer(
     gate: Option<&PeerParkGate>,
     contracts: &UiProtocolContractStores,
@@ -5785,12 +5395,8 @@ struct UiProtocolApprovalRequester {
     /// `state.sessions.lock().data_dir()` on the auto-resolved decision
     /// path (and any future direct-decision paths).
     state: Arc<AppState>,
-    /// #1842(b) — `peers/` under the RESOLVED runtime profile this turn was
-    /// admitted under (`session_runtime.profile.data_dir`). The closed-peer park
-    /// gate keys off THIS, never off a profile parsed from `session_id` (a raw
-    /// client session key carries no profile — exactly how a reverted attempt
-    /// stayed bypassable) and never off a `state.profiles` re-lookup (a dynamic
-    /// profile runtime is not in that map). See [`PeerParkGate`].
+    /// `peers/` under the RESOLVED runtime profile this turn was admitted under
+    /// (`session_runtime.profile.data_dir`).
     peers_root: PathBuf,
     session_id: SessionKey,
     turn_id: TurnId,
@@ -6081,13 +5687,9 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
     }
 }
 
-/// #2811 — async so the cancel notification enqueues through the same
-/// budgeted offloaded durable lane the calling arms use (#2815): a send
-/// that failed on a stalled consumer left the very same queue full, so an
-/// unbudgeted cooperative park here would move the hang one frame later.
-/// The `approval/cancelled` ledger row is appended by `prepare_durable_send`
-/// before the enqueue attempt, so a shed cancel frame still reaches a
-/// reconnecting client via replay.
+/// Async so the cancel notification enqueues through the same budgeted offloaded durable lane the
+/// calling arms use (#2815): a send that failed on a stalled consumer left the very same queue full,
+/// so an unbudgeted cooperative park here would move the hang one frame later.
 async fn cancel_approval_after_request_send_failure(
     contracts: &UiProtocolContractStores,
     ws: &dyn TurnConnection,
@@ -6174,31 +5776,8 @@ fn cancel_question_notification(
     ))
 }
 
-/// RAII drop-guard around the approval requester's wait on `response_rx`
-/// (#1449) — the approval-store analogue of [`PendingQuestionWaiterGuard`].
-///
-/// #1449 keeps an approval PENDING when the direct `approval/requested` send
-/// fails with `Closed`/`FatalClosed` (betting on a reconnect + ledger replay to
-/// redeliver it), instead of failing closed with an immediate deny. That is the
-/// right call for a transient disconnect, but it removes the one thing that
-/// previously guaranteed the waiting tool future could not block forever. If
-/// the client never reconnects AND the turn is autonomous (so it outlives the
-/// connection and the `cancel_pending_for_turn` drain never fires),
-/// `response_rx.await` would otherwise park indefinitely on an approval no
-/// client can answer.
-///
-/// This guard ties cleanup to the lifetime of the waiting future itself: if the
-/// future is dropped before a clean resolution — a per-tool timeout firing, a
-/// turn interrupt aborting the task, a panic unwinding, or the connection
-/// closing — `Drop` CANCELS the matching pending approval. Cancellation drops
-/// the entry's runtime sender, so `response_rx.await` resolves to `Err` and the
-/// tool fails closed (`Deny`) rather than hanging. It also closes the same
-/// cancel-on-interrupt race the question guard does (an approval inserted after
-/// the turn-interrupt drain would otherwise leak).
-///
-/// DISARMED on a clean resolution (a decision arrived, or an explicit
-/// send-failure cancel already ran). `cancel_pending_approval` only acts on a
-/// still-`Pending` entry, so an armed drop after a clean resolution is harmless.
+/// RAII drop-guard around the approval requester's wait on `response_rx` (#1449) — the
+/// approval-store analogue of [`PendingQuestionWaiterGuard`].
 struct PendingApprovalWaiterGuard {
     contracts: Arc<UiProtocolContractStores>,
     session_id: SessionKey,
@@ -6248,16 +5827,9 @@ impl Drop for PendingApprovalWaiterGuard {
     }
 }
 
-/// UPCR-2026-023 bridge: implements the agent's [`UserQuestionRequester`]
-/// trait by minting a `question_id`, parking the request in the
-/// [`PendingQuestionStore`], emitting `user_question/requested`, and awaiting
-/// the oneshot the `user_question/respond` handler resolves. Mirrors
-/// [`UiProtocolApprovalRequester`] end-to-end.
-///
-/// The requester is gated on the connection negotiating `user_question.v1`:
-/// when the feature is NOT negotiated this requester is never installed (the
-/// task-local stays unset), so the `ask_user_question` tool degrades to its
-/// structured-metadata fallback and the turn never hard-blocks.
+/// Implements the agent's [`UserQuestionRequester`] trait by minting a `question_id`, parking the
+/// request in the [`PendingQuestionStore`], emitting `user_question/requested`, and awaiting the
+/// oneshot the `user_question/respond` handler resolves.
 struct SessionUserQuestionRequester {
     ws: Arc<dyn TurnConnection>,
     ledger: Arc<UiProtocolLedger>,
@@ -6273,27 +5845,7 @@ struct SessionUserQuestionRequester {
     turn_id: TurnId,
 }
 
-/// RAII drop-guard around the requester's wait on `response_rx`
-/// (UPCR-2026-023, fix #2). If the `ask_user_question` tool's future is
-/// dropped while it is parked on the answer — a per-tool timeout firing, a
-/// turn interrupt aborting the task, a panic unwinding, or the connection
-/// closing — this guard's `Drop` CANCELS the matching pending-question store
-/// entry (resolving the waiter as cancelled and removing the entry) instead
-/// of leaking it forever.
-///
-/// This closes the cancel-on-interrupt race codex flagged: the turn-interrupt
-/// drain (`cancel_pending_for_turn`) only cancels entries that are visible at
-/// drain time, so a question inserted AFTER the drain (the narrow window
-/// between drain and the agent task actually stopping) would otherwise leak.
-/// The guard makes cancellation robust regardless of drain timing because it
-/// is keyed to the lifetime of the waiting future itself, not to a one-shot
-/// sweep.
-///
-/// The guard is DISARMED on a clean resolution (`Answered`/`Cancelled`/wire
-/// send failure), where the store entry has already moved out of `Pending`
-/// and re-cancelling would be a no-op anyway. `cancel_pending_question` only
-/// acts on a still-`Pending` entry, so an armed drop after a clean resolution
-/// is harmless — disarming just skips the redundant lock.
+/// RAII drop-guard around the requester's wait on `response_rx` (UPCR-2026-023, fix #2).
 struct PendingQuestionWaiterGuard {
     ledger: Arc<UiProtocolLedger>,
     contracts: Arc<UiProtocolContractStores>,
@@ -6579,20 +6131,8 @@ fn server_risk_for(tool_name: &str) -> String {
     octos_core::ui_protocol::tool_approval_risk(tool_name)
 }
 
-/// #924 BLOCK 5 — outcome of the WS upgrade Origin gate.
-///
-/// CORS doesn't apply to WS handshakes, so without this gate a browser
-/// tab on any origin could open the socket as long as it has a valid
-/// token. Non-browser clients (TUI, gateway, scripts, server-to-server)
-/// typically omit the Origin header — allow that. Some server-to-server
-/// clients send the header with an empty value (`Origin: `); treat
-/// present-but-empty as absent and allow. A header with non-ASCII
-/// bytes (`to_str().is_err()`) still rejects — that is malformed input,
-/// not the same as omitting the header.
-///
-/// PR #929: the bare `<base_domain>` host (the canonical landing URL,
-/// e.g. `https://ocean.ominix.io/chat`) is also allowed when the request
-/// is authenticated. See `decide_ws_origin_gate` for the rationale.
+/// Outcome of the WS upgrade Origin gate. CORS doesn't apply to WS handshakes, so without this gate
+/// a browser tab on any origin could open the socket as long as it has a valid token.
 #[derive(Debug, PartialEq, Eq)]
 enum WsOriginDecision {
     Allow,
@@ -6650,16 +6190,6 @@ fn decide_ws_origin_gate(
 }
 
 /// `octos serve --host-managed`: the WS upgrade Origin gate.
-///
-/// Only the host's configured origins are trusted (no legacy, development or
-/// per-tenant entries). A browser always sends `Origin` on a WebSocket
-/// handshake, so an upgrade carrying the browser-only `Sec-Fetch-*` headers
-/// WITHOUT `Origin` is refused; a non-browser client (the host itself, a
-/// terminal UI) sends neither and is admitted to the token check.
-///
-/// Origin is only a guard against other web pages driving a browser that
-/// holds a token. It is not authentication: any local process can send any
-/// Origin. The token is the control.
 fn decide_host_managed_ws_origin_gate(headers: &HeaderMap, state: &AppState) -> WsOriginDecision {
     let origin = headers
         .get(axum::http::header::ORIGIN)
@@ -8186,8 +7716,6 @@ pub(crate) async fn stdio_connection(state: Arc<AppState>) -> eyre::Result<()> {
 }
 
 /// Lifecycle owned by a local frontend, not a second execution policy.
-/// Admission starts reserved for its foreground input; the adapter explicitly
-/// enables background dispatch while it is listening for that work.
 #[derive(Clone, Default)]
 pub(crate) struct EmbeddedStdioControl {
     pub shutdown: tokio_util::sync::CancellationToken,
@@ -9457,11 +8985,9 @@ struct PreAdmittedVoice {
     transcript: String,
 }
 
-/// Wire form of `selection.context_window` (#2187): accepts ANY JSON integer
-/// (signed or unsigned 64-bit) so out-of-`u32` values reach the typed
-/// `llm_param_out_of_range` check instead of serde's generic deserialize
-/// error. Non-integers (floats, strings) still fail deserialization as
-/// before — those are type errors, not range errors.
+/// Wire form of `selection.context_window` (#2187): accepts ANY JSON integer (signed or unsigned
+/// 64-bit) so out-of-`u32` values reach the typed `llm_param_out_of_range` check instead of serde's
+/// generic deserialize error.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WireContextWindow(i128);
 
@@ -9529,12 +9055,9 @@ const LLM_FOREIGN_FIELDS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Pre-pass for the AppUI LLM mutation RPCs (#2166): collect EVERY unknown
-/// field (with its dotted path) and every foreign-owned field BEFORE any
-/// store mutation, so the caller gets one typed `invalid_params` naming all
-/// of them and the prior configuration is untouched. serde's
-/// `deny_unknown_fields` (on the structs above) remains as the second
-/// layer for shapes this walk does not model.
+/// Pre-pass for the AppUI LLM mutation RPCs (#2166): collect EVERY unknown field (with its dotted
+/// path) and every foreign-owned field BEFORE any store mutation, so the caller gets one typed
+/// `invalid_params` naming all of them and the prior configuration is untouched.
 fn reject_unknown_llm_upsert_fields(params: &Value) -> Result<(), RpcError> {
     let Some(obj) = params.as_object() else {
         return Ok(()); // non-object falls through to serde's own type error
@@ -9644,10 +9167,8 @@ fn reject_unknown_llm_upsert_fields(params: &Value) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Range/finite validation for the typed inference fields (#2166): runs
-/// BEFORE any store mutation, so an invalid value leaves the prior
-/// configuration untouched. (JSON cannot carry NaN/Inf, but the guard keeps
-/// the invariant local to the schema instead of trusting the transport.)
+/// Range/finite validation for the typed inference fields (#2166): runs BEFORE any store mutation,
+/// so an invalid value leaves the prior configuration untouched.
 fn validate_llm_inference_fields(selection: &RawLlmSelection) -> Result<(), RpcError> {
     fn check_f64_range(
         value: Option<f64>,
@@ -10287,23 +9808,7 @@ fn resolve_optional_local_email(
     }
 }
 
-/// Create a fresh, uniquely-named local solo profile. Used when the client
-/// sends a `requested_id` (normalized + collision-suffixed) or omits the legacy
-/// `username` entirely (id derived from the display name, else generated).
-/// Unlike the legacy username path this always creates a NEW profile: the
-/// assigned id is guaranteed free, so there is never an existing record to
-/// reconcile.
-///
-/// When the client sends NO email we synthesize `<id>@solo.local`. Because the
-/// id and its synthesized email must BOTH be unique, the id-selection loop is
-/// given a one-shot snapshot of claimed emails and picks the id and its
-/// `<id>@solo.local` together — so the synthesized address is unique and
-/// length-safe (local part = id, ≤64) by construction, with no per-candidate
-/// email rescan. A client-PROVIDED email keeps its hard-error-on-collision
-/// behavior and does not influence id selection. A final `get_by_email`
-/// revalidation runs immediately before the write to also catch an email
-/// claimed by a writer OUTSIDE `LOCAL_PROFILE_CREATE_LOCK` after the snapshot
-/// (see the residual-race note at that check).
+/// Create a fresh, uniquely-named local solo profile.
 fn create_fresh_local_solo_profile(
     profile_store: &crate::profiles::ProfileStore,
     user_store: &crate::user_store::UserStore,
@@ -10863,18 +10368,9 @@ fn session_id_encodes_non_solo_scope(session_id: &SessionKey) -> bool {
     false
 }
 
-/// Registered gateway-channel name set used by
-/// `session_id_encodes_non_solo_scope` to distinguish a legacy
-/// `{channel}:{chat_id_with_colons}` session from a tenant-scoped
-/// `{profile}:tenant:{chat}` session. This is a SUPERSET of
-/// `octos_core::types::is_channel_name` — core's list omits
-/// feature-gated channels (`line`, `wechat`, `mock`) that the
-/// gateway / bus crates emit in `BusMessage.channel`. Codex round 4
-/// review (#1167) caught the gap: a legacy
-/// `SessionKey::new("line", "tenant:123")` whose chat-id text starts
-/// with `tenant:` would be misclassified as tenant-scoped without
-/// recognising `line` here. Keep in sync when new gateway channels
-/// are added.
+/// Registered gateway-channel name set used by `session_id_encodes_non_solo_scope` to distinguish a
+/// legacy `{channel}:{chat_id_with_colons}` session from a tenant-scoped `{profile}:tenant:{chat}`
+/// session.
 fn is_registered_channel_name(value: &str) -> bool {
     matches!(
         value,
@@ -11150,9 +10646,6 @@ async fn legacy_raw_session_ownership(
 }
 
 /// Authorize an existing-session follow-up and resolve its authoritative store.
-/// UPCR-2026-RC81B9296: ownership and existence precede permission reads/writes.
-/// `authenticated_profile_id` comes only from the WS AuthIdentity; stdio's
-/// last-open profile is a trusted local routing hint, not an authenticated user.
 struct AuthorizedExistingSession {
     profile_id: Option<String>,
     // Hold the authoritative manager through the follow-up read/write so a
@@ -12981,17 +12474,10 @@ async fn invoke_skill_action_tool_binding(
     Ok(Value::Object(response))
 }
 
-/// #2055 review round 2 (coverage holes c + d) — wire the goal-task-row
-/// observer pair onto a CACHED session supervisor (`session_runtime.tools`),
-/// which outlives goals coming and going, so the goal binding resolves at
-/// CALLBACK time via `active_goal_id` — the gateway idiom, not the per-turn
-/// dispatch snapshot. Installed idempotently at each point of use, the same
-/// pattern as [`install_skill_action_job_projection_listener`] below (the
-/// SessionRuntime constructor is deliberately left out of the loop: the
-/// session-cache layer has no autonomy coupling today, and point-of-use
-/// wiring keeps it that way). Snapshots taken from this registry
-/// (`snapshot_excluding` — e.g. the native-review specialist swarm) inherit
-/// the pair onto their fresh supervisors.
+/// Review round 2 (coverage holes c + d) — wire the goal-task-row observer pair onto a CACHED
+/// session supervisor (`session_runtime.tools`), which outlives goals coming and going, so the goal
+/// binding resolves at CALLBACK time via `active_goal_id` — the gateway idiom, not the per-turn
+/// dispatch snapshot.
 fn wire_goal_task_row_observers_for_cached_supervisor(
     supervisor: &Arc<octos_agent::TaskSupervisor>,
     session_id: &SessionKey,
@@ -13802,15 +13288,7 @@ async fn raw_profile_skills_install(
     }))
 }
 
-/// UPCR-2026-R48CB467B `profile/skills/install_reviewed`: install exactly
-/// the reviewed object (pinned commit + bound artifact digest/signature).
-/// The registry is re-fetched and every expected value re-checked BEFORE
-/// any download or disk publish; the publish is an atomic rename with the
-/// previous install preserved until the runtime rebuild confirms — a rebuild
-/// failure rolls the disk state back and reports an error, so the receipt
-/// never falsely claims success. The call is synchronous and one-shot: a
-/// timed-out or unknown result is never replayed server-side, and a removed
-/// skill is only ever restored by a fresh explicit request.
+/// Install exactly the reviewed object (pinned commit + bound artifact digest/signature).
 async fn raw_profile_skills_install_reviewed(
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
@@ -14293,15 +13771,8 @@ async fn raw_profile_llm_upsert(
     Ok(result)
 }
 
-/// `profile/llm/delete`: remove one configured model — primary or fallback —
-/// addressed by family + model + route (the same address comparison the
-/// upsert/select paths use). Deleting the primary promotes the first fallback
-/// so the profile keeps a working model whenever one exists; deleting the
-/// last model leaves `llm.primary` empty (recoverable via `/model` → Add).
-/// A non-matching address returns the unchanged state with `applied: false`.
-/// On a successful commit it runs the SAME post-commit transition as
-/// select/upsert (#2164): evict the cached runtimes and rebuild — deleting
-/// the active primary used to leave the old chain serving the next turn.
+/// `profile/llm/delete`: remove one configured model — primary or fallback — addressed by family +
+/// model + route (the same address comparison the upsert/select paths use).
 async fn raw_profile_llm_delete(
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
@@ -14411,13 +13882,8 @@ fn upsert_llm_fallback(
     }
 }
 
-/// Full selection *identity*: the [`same_llm_selection_address`] (which
-/// normalizes a missing route_id to the synthetic `"official"`) plus the
-/// endpoint. Two entries that agree on both resolve to the same provider —
-/// defined in terms of the address comparison so the two predicates cannot
-/// drift on route_id normalization (codex P2 round 3: a raw `Option`
-/// comparison here kept a route_id-less fallback alongside an identical
-/// `"official"` primary as a redundant retry-chain duplicate).
+/// Full selection *identity*: the [`same_llm_selection_address`] (which normalizes a missing
+/// route_id to the synthetic `"official"`) plus the endpoint.
 fn same_llm_selection_identity(
     left: &crate::profiles::LlmModelSelectionConfig,
     right: &crate::profiles::LlmModelSelectionConfig,
@@ -14903,12 +14369,10 @@ impl ProfileLlmRuntimeTransition {
     }
 }
 
-/// The ONE post-commit transition shared by `profile/llm/select`, `upsert`,
-/// and `delete` (#2164): evict every cached SessionRuntime for the profile,
-/// bump the dynamic-runtime generation and drop the cached ProfileRuntime,
-/// then either rebuild it (dynamic profile) or report `restart_required`
-/// (startup-pinned boot snapshot). A caller whose persistence FAILED must not
-/// reach this — a healthy runtime stays healthy.
+/// The ONE post-commit transition shared by `profile/llm/select`, `upsert`, and `delete` (#2164):
+/// evict every cached SessionRuntime for the profile, bump the dynamic-runtime generation and drop
+/// the cached ProfileRuntime, then either rebuild it (dynamic profile) or report `restart_required`
+/// (startup-pinned boot snapshot).
 pub(crate) async fn commit_profile_llm_runtime_transition(
     state: &AppState,
     profile_id: &str,
@@ -15155,10 +14619,9 @@ fn raw_snapshot_list(
     }))
 }
 
-/// `snapshot/restore` (#1768): roll the session workspace back to a
-/// snapshot. Refused while the session has an in-flight turn — restoring
-/// under a running agent would yank files out from under its tools. The
-/// restore itself takes a pre-restore snapshot first, so it is undoable.
+/// `snapshot/restore` (#1768): roll the session workspace back to a snapshot. Refused while the
+/// session has an in-flight turn — restoring under a running agent would yank files out from under
+/// its tools.
 async fn raw_snapshot_restore(
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
@@ -15215,21 +14678,17 @@ struct RawPeerPrepareParams {
     /// preserves the existing unrestricted peer behavior.
     #[serde(default)]
     token_budget: Option<u64>,
-    /// Fleet size (#1801 v2): stage N peers from ONE brief (identical brief
-    /// files, suffixed slugs, per-peer worktrees when `worktree`). The
-    /// client varies each kickoff (lens/index) — reproducible spawn
-    /// conditions are the point of a shared brief. Default 1, max 8.
+    /// Fleet size (#1801 v2): stage N peers from ONE brief (identical brief files, suffixed slugs,
+    /// per-peer worktrees when `worktree`).
     #[serde(default)]
     n: Option<u32>,
     /// Optional human title — seeds the slug (else the brief's first words).
     /// Legacy (unnamed) fleet path only; ignored when `names` is given.
     #[serde(default)]
     title: Option<String>,
-    /// Required-when-present peer NAMES: one per fleet member (`len == n`).
-    /// Each is the peer's primary address — non-empty, unique within the list
-    /// AND against existing peers (case-insensitive), and must derive a usable
-    /// slug. When omitted the legacy unnamed (title-seeded, auto-suffixed) path
-    /// is used.
+    /// Required-when-present peer NAMES: one per fleet member (`len == n`). Each is the peer's
+    /// primary address — non-empty, unique within the list AND against existing peers
+    /// (case-insensitive), and must derive a usable slug.
     #[serde(default)]
     names: Option<Vec<String>>,
     /// Create a git worktree (branch `peer/<slug>`) under the profile data
@@ -15245,22 +14704,17 @@ struct RawPeerPrepareParams {
     session_id: Option<SessionKey>,
     #[serde(default)]
     profile_id: Option<String>,
-    /// UPCR-2026-034 — `peer_handoff` parity: an optional model LANE key
-    /// naming a configured `sub_provider`. A valid lane is recorded for the
-    /// peer; an unknown lane is reported in `model_note` and the peer runs on
-    /// the primary model. The result's `model` reports the effective choice.
+    /// An optional model LANE key naming a configured `sub_provider`. A valid lane is recorded for
+    /// the peer; an unknown lane is reported in `model_note` and the peer runs on the primary model.
     #[serde(default)]
     model: Option<String>,
-    /// UPCR-2026-034 — marks a HOST-OWNED APP PEER and binds it to this
-    /// app/account memory namespace. Requires `session_id` (the owning system
-    /// agent session, recorded as originator), `cwd` (the app's host-owned
-    /// workspace), exactly one name and no worktree. Every session of the
-    /// peer then runs only in `cwd` and on the namespace's memory stores.
+    /// Marks a HOST-OWNED APP PEER and binds it to this app/account memory namespace. Requires
+    /// `session_id` (the owning system agent session, recorded as originator), `cwd` (the app's
+    /// host-owned workspace), exactly one name and no worktree.
     #[serde(default)]
     memory_namespace: Option<String>,
-    /// UPCR-2026-034 — create-or-resume for a host-owned app peer: when the
-    /// named peer already exists with the SAME originator, namespace and
-    /// workspace, return it (`resumed: true`) instead of refusing the name.
+    /// When the named peer already exists with the SAME originator, namespace and workspace, return
+    /// it (`resumed: true`) instead of refusing the name.
     #[serde(default)]
     resume: bool,
     /// UPCR-2026-034 — the host token returned when this host-owned app peer
@@ -15269,15 +14723,9 @@ struct RawPeerPrepareParams {
     host_token: Option<String>,
 }
 
-/// UPCR-2026-034 — the profile's peer-model view, resolved as ONE read so the
-/// lanes and the primary identity (#2674) cannot straddle a concurrent
-/// profile commit: from the bootstrapped runtime when there is one (what
-/// turns actually resolve against) and otherwise from the stored profile.
-/// The lanes deliberately stay the profile's OWN `sub_providers` (never
-/// inherited); the primary identity goes through the store's resolution so a
-/// sub-account reports the primary it actually runs on. `None` identity when
-/// nothing names a primary, so legacy env-only profiles keep the bare
-/// `{"lane": "primary"}` wire shape.
+/// The profile's peer-model view, resolved as ONE read so the lanes and the primary identity (#2674)
+/// cannot straddle a concurrent profile commit: from the bootstrapped runtime when there is one
+/// (what turns actually resolve against) and otherwise from the stored profile.
 fn profile_peer_model_view(
     state: &AppState,
     profile_id: &str,
@@ -15307,18 +14755,16 @@ fn profile_peer_model_view(
         .unwrap_or_default()
 }
 
-/// #2674 — the display identity of a profile's primary model (provider
-/// family + model id, never credentials). `None` unless both halves are
-/// configured.
+/// The display identity of a profile's primary model (provider family + model id, never
+/// credentials). `None` unless both halves are configured.
 fn primary_model_identity(config: &crate::profiles::ProfileConfig) -> Option<(String, String)> {
     let provider = config.primary_provider()?.to_owned();
     let model = config.primary_model()?.to_owned();
     Some((provider, model))
 }
 
-/// UPCR-2026-034 — the effective model of a peer: its recorded lane's
-/// provider/model, or the profile's primary identity (`{"lane": "primary"}`
-/// alone when no primary is resolvable, #2674). Never carries credentials.
+/// Its recorded lane's provider/model, or the profile's primary identity (`{"lane": "primary"}`
+/// alone when no primary is resolvable, #2674).
 fn peer_effective_model_json(
     lanes: &[crate::config::SubProviderConfig],
     lane: Option<&str>,
@@ -15442,11 +14888,9 @@ fn resume_host_peer(
     Ok(Value::Object(result))
 }
 
-/// `peer/prepare` (#1800): stage a peer-agent spin-off. Writes the durable
-/// brief and (optionally) creates a fenced worktree; the client then opens
-/// the session and starts the kickoff turn through the ordinary core
-/// methods. Pure resource staging — no session state is touched here, so a
-/// crash between prepare and open leaks at most an inert directory.
+/// `peer/prepare` (#1800): stage a peer-agent spin-off. Writes the durable brief and (optionally)
+/// creates a fenced worktree; the client then opens the session and starts the kickoff turn through
+/// the ordinary core methods.
 async fn raw_peer_prepare(
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
@@ -15885,11 +15329,9 @@ struct RawPeerModelSetParams {
     host_token: Option<String>,
 }
 
-/// UPCR-2026-034 `peer/model/set` — change an existing peer's model lane.
-/// Originator-only. An unknown lane is REFUSED (nothing changes), unlike the
-/// staging paths, because the caller asked for this change explicitly. The
-/// lane is read at each turn start, so the change applies between turns;
-/// the profile default and credentials are untouched.
+/// `peer/model/set` — change an existing peer's model lane. Originator-only. An unknown lane is
+/// REFUSED (nothing changes), unlike the staging paths, because the caller asked for this change
+/// explicitly.
 fn raw_peer_model_set(
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
@@ -15969,18 +15411,12 @@ struct RawPeerContextParams {
     /// The host token of the owning app peer.
     #[serde(default)]
     host_token: Option<String>,
-    /// UPCR-2026-034 "Parallel person context with shared history":
-    /// `{last_n?, max_bytes?}` opens the context as the person's lane of the
-    /// peer, running in parallel with the peer's own session, each lane shown
-    /// the other's recent turns read-only. Only the peer's host connection
-    /// may set it. Fixed at creation: a re-open must restate it.
+    /// `{last_n?, max_bytes?}` opens the context as the person's lane of the peer, running in
+    /// parallel with the peer's own session, each lane shown the other's recent turns read-only.
     #[serde(default)]
     share_history: Option<crate::peers::shared_history::ShareHistoryParams>,
-    /// UPCR-2026-034 "Read-only view of the peer's folder": `true` lets the
-    /// context's turns READ the peer's folder (never another context's
-    /// folder under `contexts/`), while writes stay fenced to the context's
-    /// own folder. Only the peer's host connection may set it. Fixed at
-    /// creation: a re-open must restate it.
+    /// `true` lets the context's turns READ the peer's folder (never another context's folder under
+    /// `contexts/`), while writes stay fenced to the context's own folder.
     #[serde(default)]
     read_parent: bool,
 }
@@ -16327,11 +15763,8 @@ fn peer_send_input_scope(
         .cloned()
 }
 
-/// One `peer_send_input` call of the session `origin_session` (its turn
-/// `turn_id`) in profile `profile_id`: authorize it, then deliver the input.
-/// A host-owned app peer's input goes to its host connection as `peer/input`
-/// (UPCR-2026-035) and never runs as a kernel-internal turn; every other
-/// peer's input takes the gateway inbox or the serve continuation queue.
+/// One `peer_send_input` call of the session `origin_session` (its turn `turn_id`) in profile
+/// `profile_id`: authorize it, then deliver the input.
 fn deliver_peer_send_input(
     profile_id: &str,
     peers_root: &Path,
@@ -16797,13 +16230,10 @@ fn raw_session_tools_register(
     }))
 }
 
-/// #2605 — who may set or read a host session's durable kernel tool list:
-/// never an external connection; the host's own connection (the `serve
-/// --stdio` pipe, or a host-token connection of `serve --host-managed`)
-/// needs nothing more; elsewhere the
-/// holder of the host token of an app peer that `session` prepared (as for a
-/// host session tool set). An app peer's session or request context is
-/// refused: its kernel tools come from its peer's `generic_tools`.
+/// Who may set or read a host session's durable kernel tool list: never an external connection; the
+/// host's own connection (the `serve --stdio` pipe, or a host-token connection of `serve
+/// --host-managed`) needs nothing more; elsewhere the holder of the host token of an app peer that
+/// `session` prepared (as for a host session tool set).
 fn authorize_session_tool_list_call(
     ws: &WsConnection,
     state: &Arc<AppState>,
@@ -17000,9 +16430,8 @@ fn registered_tools_json(set: &crate::peers::host_tools::PeerHostToolSet) -> Vec
         .collect()
 }
 
-/// UPCR-2026-035 `peer/tools/register` — declare (replace) a host-owned app
-/// peer's tool set (or a host session's) and route its app tool calls to THIS
-/// connection.
+/// `peer/tools/register` — declare (replace) a host-owned app peer's tool set (or a host session's)
+/// and route its app tool calls to THIS connection.
 fn raw_peer_tools_register(
     ws: &WsConnection,
     state: &Arc<AppState>,
@@ -17526,11 +16955,10 @@ fn wake_master_on_peer_awaiting_input(
     );
 }
 
-/// The `AppState`-free body of [`wake_master_on_peer_awaiting_input`] (split
-/// out in the #1967 codex round so the park-time effects are unit-testable
-/// with a tempdir `data_dir`): enqueue the awaiting-input wake on the peer's
-/// originator, then persist the park as a durable `Escalation` row when the
-/// peer carries a goal context.
+/// The `AppState`-free body of [`wake_master_on_peer_awaiting_input`] (split out in the #1967 codex
+/// round so the park-time effects are unit-testable with a tempdir `data_dir`): enqueue the
+/// awaiting-input wake on the peer's originator, then persist the park as a durable `Escalation` row
+/// when the peer carries a goal context.
 fn wake_master_and_record_park_escalation(
     data_dir: &Path,
     peer_session: &SessionKey,
@@ -17699,30 +17127,8 @@ fn reserve_peer_build_cache_turn(
     Ok(BuildCacheTurnReservation(owner, turn_state.clone()))
 }
 
-/// #1801 v2: peer sessions leave a durable result on the blackboard — a
-/// `result.md` beside the brief, overwritten on every turn terminal (latest
-/// state). Files, not connection state: `/gather`, the future mailbox, and
-/// post-mortems all survive client crashes, reconnects, and limit outages.
-/// Only a session whose topic is `peer-<slug>` AND whose staged dir exists
-/// gets a write — an unstaged `peer-` topic must not create directories.
-///
-/// #438 persistent peer sessions: peer sessions are persistent by design —
-/// they survive turn completion and only close on WebSocket disconnect
-/// (FIX-06 `evict_session` at connection-close hook, line 27850). There is
-/// no per-turn auto-close. The TUI keeps the session alive across multiple
-/// turns; this function is called at every turn terminal to update the
-/// blackboard with the latest result (and a versioned historical copy).
-///
-/// #1965 — `tokens_consumed` is the turn's accumulated token spend (the same
-/// `final_tokens_consumed` total the master goal accountants charge from).
-/// When the peer is goal-bound, the finding write below charges it against
-/// the master goal's shared budget pool. #1969 — both COMPLETED and
-/// ERRORED/rate-limited turns now carry real usage: the agent loop attaches
-/// the turn total to the bailed error (`PartialTurnUsage`) and the `error`
-/// arm folds it into `final_tokens_consumed`, so a peer that burned tokens
-/// before failing charges its real spend. INTERRUPTED turns do not reach this
-/// writer; the caller charges their tracked partial spend separately before
-/// emitting the interrupt terminal.
+/// Peer sessions leave a durable result on the blackboard — a `result.md` beside the brief,
+/// overwritten on every turn terminal (latest state).
 fn write_peer_result_if_peer_session(
     state: &Arc<AppState>,
     session_id: &SessionKey,
@@ -18032,17 +17438,9 @@ fn write_peer_result_if_peer_session(
     }
 }
 
-/// Enqueue a wake note for the master session when a goal-scoped peer
-/// completes a turn. The note is appended to the master's session-scoped
-/// `inbox/` file so the next master turn sees it as a system message.
-/// Returns `Err` if the inbox directory cannot be created or the note
-/// cannot be appended (best-effort — the caller logs and continues).
-///
-/// The filename is a SHA-256 hash of the session id (first 32 hex chars)
-/// so two distinct sessions cannot collide on a sanitized name (the
-/// lossy-replacement bug codex flagged: `a:b`, `a/b`, `a.b` would all
-/// map to `a_b.notes`). Hashing is collision-resistant per the hash
-/// function's guarantees and stable across restarts.
+/// Enqueue a wake note for the master session when a goal-scoped peer completes a turn. The note is
+/// appended to the master's session-scoped `inbox/` file so the next master turn sees it as a system
+/// message.
 #[allow(clippy::too_many_arguments)]
 fn enqueue_goal_progress_wake(
     data_dir: &std::path::Path,
@@ -18428,23 +17826,15 @@ fn compose_peer_gather_text_with_truncation(rows: &[PeerBlackboardRow]) -> (Stri
     (format!("{NOTE}{}", sections.join("\n")), true)
 }
 
-/// #1801 v3 fan-in: `peer_gather` is registered for EVERY serve session —
-/// INCLUDING `peer-` topics. Deliberate contrast with
-/// [`peer_handoff_allowed_for_session`]: peers reading sibling results off
-/// the blackboard is collaboration, and the tool is read-only, so there is
-/// no recursion hazard for a depth guard to contain. The predicate exists
-/// (rather than inlining `true` at the wiring site) to keep that policy
-/// decision explicit at the same seam the handoff depth guard uses — and
-/// locked by the same tests.
+/// `peer_gather` is registered for EVERY serve session — INCLUDING `peer-` topics. Deliberate
+/// contrast with [`peer_handoff_allowed_for_session`]: peers reading sibling results off the
+/// blackboard is collaboration, and the tool is read-only, so there is no recursion hazard for a
+/// depth guard to contain.
 fn peer_gather_allowed_for_session(_session_id: &SessionKey) -> bool {
     true
 }
 
-/// #1801 v3 fan-in: build the `peer_gather` read callback for ONE turn of
-/// the serve/WS path. The profile's `peers/` root is resolved at wiring
-/// time (exactly like `build_peer_handoff_callback`); the callback reads
-/// the blackboard through the SAME row reader the `peer/gather` RPC uses
-/// ([`read_peer_blackboard`]) and composes plain text for the model.
+/// Build the `peer_gather` read callback for ONE turn of the serve/WS path.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct GatheredPeerResult {
     round: u32,
@@ -18735,32 +18125,7 @@ fn peer_list_allowed_for_session(_session_id: &SessionKey) -> bool {
     true
 }
 
-/// #1842(a) — on peer close, ABORT the peer's IN-FLIGHT turn.
-///
-/// Cancelling the prompt a peer is parked on ([`cancel_peer_pending_on_close`])
-/// releases that ONE oneshot but leaves the turn running, so a closed peer could
-/// park AGAIN right after the sweep — or reopen under a fresh wire and park —
-/// into a prompt `peer_list` hides (closed peers are filtered) and
-/// `peer_respond` refuses (closed check). That park then survives until the
-/// connection tears down.
-///
-/// The abort rides the `interrupt_tx` path (`Active` → `Interrupting` + a signal
-/// on the per-turn channel) via the SAME [`capture_turn_interrupt`] routine
-/// `turn/interrupt` uses. That is the only signal `run_standalone_turn` honors:
-/// it breaks the progress loop and calls `agent_task.abort()` on the INNER agent
-/// task, cancels the session's `spawn_only` background tasks, and drains the
-/// turn's pending approvals before emitting exactly one terminal event. A prior
-/// reverted attempt fired the registry's `abort: AbortHandle` instead — that
-/// targets the OUTER turn wrapper's `JoinHandle`, which merely DETACHES the
-/// inner agent task rather than aborting it, leaving the parked oneshot's waiter
-/// alive.
-///
-/// Dispatched onto the current runtime rather than awaited: `PeerCloseCallback`
-/// is a sync `Fn` while the turn-state guard is an async mutex, and the close
-/// has no reason to block on the interrupting turn's ack (the turn emits its own
-/// terminal event). Must run BEFORE the wire eviction — that removes the
-/// slug→session mapping this resolves through. No-op when the peer has no live
-/// wire, has no active turn, or when there is no runtime (unit callers).
+/// On peer close, ABORT the peer's IN-FLIGHT turn.
 fn interrupt_closed_peer_turn(profile_id: &str, slug: &str) {
     let Some(peer_session) = peer_trusted_session(profile_id, slug) else {
         return;
@@ -18790,22 +18155,8 @@ fn interrupt_closed_peer_turn(profile_id: &str, slug: &str) {
     });
 }
 
-/// #P1-2 — on peer close, CANCEL every pending approval/question the peer is
-/// parked on, so a peer retired while `awaiting_input` does not wedge its
-/// in-flight turn forever. It reads the AUTHORITATIVE store (not any filesystem
-/// scan), so a missing/corrupt marker can never let a live entry escape
-/// cancellation. Cancelling drops the store entry's oneshot sender, so the peer
-/// requester's `await` errs → fail-closed (Deny / Cancelled). Uses the peer's
-/// TRUSTED session key from the wire registry (#P1-1); when the peer is not open
-/// (no wire) there is no live oneshot, so this is a no-op. Emits
-/// the matching durable cancellation notification for each prompt. Best-effort.
-///
-/// This sweep is one of THREE layers that make a close final (#1842); on its own
-/// it only covers the prompts visible at sweep time. The other two:
-/// [`interrupt_closed_peer_turn`] stops the peer's in-flight turn so it cannot
-/// reach another park point, and [`PeerParkGate`] refuses any park by a closed
-/// `(profile, slug)` — including one that lands in the window between this sweep
-/// and the wire eviction, or one from a peer reopened under a fresh wire.
+/// On peer close, CANCEL every pending approval/question the peer is parked on, so a peer retired
+/// while `awaiting_input` does not wedge its in-flight turn forever.
 fn cancel_peer_pending_on_close(
     contracts: &UiProtocolContractStores,
     profile_id: &str,
@@ -18843,15 +18194,7 @@ fn cancel_peer_pending_on_close(
     }
 }
 
-/// Build the `peer_close` callback for ONE turn of the serve/WS path. Closing
-/// RETIRES a peer the caller created: authorize (originator-only, the SAME
-/// check `peer_send_input` uses), write the durable `closed` marker so
-/// `peer_list` / `peer_gather` report it closed and `peer_send_input` refuses
-/// it, ABORT its in-flight turn (#1842), cancel any pending approval/question it
-/// is parked on (#P1-2), and evict the live wire if the peer is open. A close
-/// STOPS the peer rather than letting its turn finish — a peer left running past
-/// its close can park on a prompt `peer_list` hides and `peer_respond` refuses.
-/// Result files stay readable.
+/// Build the `peer_close` callback for ONE turn of the serve/WS path.
 fn build_peer_close_callback(
     peers_root: PathBuf,
     origin_session: String,
@@ -18909,11 +18252,9 @@ fn build_peer_close_callback(
     })
 }
 
-/// Close peer `slug` for good, the caller already authorized as its
-/// originator: the durable `closed` marker first, then the queue, the
-/// in-flight turn, pending prompts, the escalation row, the fleet synthesis
-/// marker, the wire and the build-cache slot, and finally `peer/closed`.
-/// Shared by `peer_close` and `peer/purge` (#2604).
+/// Close peer `slug` for good, the caller already authorized as its originator: the durable `closed`
+/// marker first, then the queue, the in-flight turn, pending prompts, the escalation row, the fleet
+/// synthesis marker, the wire and the build-cache slot, and finally `peer/closed`.
 #[allow(clippy::too_many_arguments)]
 fn close_authorized_peer(
     peers_root: &Path,
@@ -19026,28 +18367,8 @@ fn close_authorized_peer(
 /// rest fold into "+N more".
 const PEER_RESULTS_NOTE_MAX_SLUGS: usize = 4;
 
-/// Mailbox nudge (#1801 v3 fan-in): one compact turn-start line telling the
-/// model that peers IT handed off have NEW results on the blackboard, so it
-/// gathers without being asked. A peer is "ready" when its
-/// `peers/<slug>/originator` matches this session AND `result.md`'s mtime is
-/// newer than the `.notified` stamp (which stores the mtime the last note
-/// covered) — so each result overwrite nudges at most once, and a result
-/// that advances re-nudges. Stamps are written here, at injection time.
-///
-/// Cheap by construction — this runs every turn: `None` without any IO for
-/// peer sessions and when the peers dir doesn't exist; otherwise one dir
-/// listing + stats, with the tiny `originator`/`.notified` reads only for
-/// dirs that have a result file at all. Never reads briefs or results.
-///
-/// Peer sessions are the WORKERS: they can gather on demand (the tool IS
-/// registered there) but are never nudged — the note belongs to the
-/// originating conversation that will synthesize.
-/// The peer notes a turn of `session_id` starts with: finished peer results
-/// and refusals of its `peer_send_input` that arrived after the call had
-/// returned (#2618). Reading them advances their "already told" cursors, so
-/// an EXTERNAL client's turn (UPCR-2026-036, which cannot act on peers and
-/// has no peer tools) neither gets them nor consumes them: the system
-/// agent's own next turn still does.
+/// Mailbox nudge (#1801 v3 fan-in): one compact turn-start line telling the model that peers IT
+/// handed off have NEW results on the blackboard, so it gathers without being asked.
 fn peer_turn_start_notes(
     peers_root: &Path,
     session_id: &SessionKey,
@@ -19159,10 +18480,9 @@ struct OwnedPeer {
     slug: String,
     /// True when this peer has a `result.md` on the blackboard.
     has_result: bool,
-    /// Which round of work this peer has DELIVERED: its count of versioned
-    /// `result-<n>.md` files, floored at 1 whenever a bare `result.md` exists
-    /// (pre-#435 peers wrote no versioned file and would otherwise read as
-    /// round 0 forever, and so never synthesize). `0` means no result yet.
+    /// Which round of work this peer has DELIVERED: its count of versioned `result-<n>.md` files,
+    /// floored at 1 whenever a bare `result.md` exists (pre-#435 peers wrote no versioned file and
+    /// would otherwise read as round 0 forever, and so never synthesize).
     round: u32,
 }
 
@@ -19180,9 +18500,8 @@ struct OwnedPeerState {
     mid_turn: bool,
     /// Which round of work this peer has DELIVERED — see [`OwnedPeer::round`].
     round: u32,
-    /// The highest round of this peer the master has ALREADY summarized, read
-    /// from the per-master stamp (#2024). `0` when this peer has never been
-    /// summarized. A peer whose `round` exceeds this has fresh work.
+    /// The highest round of this peer the master has ALREADY summarized, read from the per-master
+    /// stamp (#2024). `0` when this peer has never been summarized.
     synthesized_round: u32,
 }
 
@@ -19281,9 +18600,7 @@ fn peer_fleet_synthesized_stamp_exists(peers_root: &Path, master: &str) -> bool 
     peer_fleet_synthesized_stamp_path(peers_root, master).exists()
 }
 
-/// First line of a #2024-format stamp. Its presence is what distinguishes the
-/// new per-round record from the pre-#2024 bare-timestamp existence marker, so
-/// it must never change without a version bump.
+/// First line of a #2024-format stamp.
 const PEER_FLEET_MARKS_HEADER: &str = "octos-peer-fleet-marks v1";
 
 /// Refuse to parse an implausibly large stamp rather than read it into memory.
@@ -19296,22 +18613,13 @@ const PEER_FLEET_MARKS_READ_CAP: u64 = 256 * 1024;
 enum FleetSynthesisMarks {
     /// No stamp on disk — nothing has been summarized.
     None,
-    /// A pre-#2024 stamp: a bare unix timestamp with no per-peer rounds. It
-    /// proves the fleet WAS summarized but not at which rounds, so every
-    /// currently-owned peer is read as already covered AT ITS CURRENT ROUND.
-    /// That makes the upgrade silent — an already-summarized fleet does not
-    /// re-fire — while a genuinely new round still re-arms the gate.
+    /// A pre-#2024 stamp: a bare unix timestamp with no per-peer rounds.
     Legacy,
     /// Per-slug highest round already summarized.
     Rounds(HashMap<String, u32>),
 }
 
 /// The highest round of `slug` already summarized, given `marks`.
-///
-/// `current_round` is only consulted for [`FleetSynthesisMarks::Legacy`], where
-/// it IS the answer (see the variant's docs). For `Rounds`, a slug absent from
-/// the record reads as `0` — an unrecorded peer is unsummarized, NOT
-/// covered-at-current — so a peer added after the last synthesis fires.
 fn synthesized_round_for(marks: &FleetSynthesisMarks, slug: &str, current_round: u32) -> u32 {
     match marks {
         FleetSynthesisMarks::None => 0,
@@ -19385,14 +18693,9 @@ fn write_peer_fleet_synthesis_marks(
     .map_err(|err| std::io::Error::other(err.to_string()))
 }
 
-/// octos#2026 review (BH3GEI) — when a peer is REOPENED, record its current
-/// round as already-synthesized for its master, so the fleet gate does NOT
-/// fire a fresh autonomous synthesis over results that were committed BEFORE
-/// the close (closing the last peer resets the stamp). Existing records are
-/// kept and never downgraded; a `Legacy` stamp already covers every peer at
-/// its current round, so it is left alone. Called BEFORE the close marker is
-/// cleared: a failed stamp write fails the reopen fail-closed rather than
-/// letting the old results re-fire.
+/// Octos#2026 review (BH3GEI) — when a peer is REOPENED, record its current round as
+/// already-synthesized for its master, so the fleet gate does NOT fire a fresh autonomous synthesis
+/// over results that were committed BEFORE the close (closing the last peer resets the stamp).
 pub(crate) fn mark_reopened_peer_synthesized_through(
     peers_root: &Path,
     master: &str,
@@ -19480,14 +18783,10 @@ fn reset_peer_fleet_synthesis_if_cleared(peers_root: &Path, master: &str) {
     default_agent_orchestrator().clear_peer_fleet_synthesis_claim(&SessionKey(master.to_owned()));
 }
 
-/// UPCR-2026-034, the parallel person context with shared history: a turn
-/// of a context opened with `share_history` publishes a round on the owning
-/// peer's blackboard (`result-<n>.md`, `result.md`, `turns.txt`), with
-/// `origin:` (person unless the host said app) and `context: <id>` in its
-/// frontmatter, so the system agent sees the person's conversation through
-/// `peer_gather`. Numbered under the peer's publish lock (the peer's own
-/// session publishes concurrently). A person's round alone never fires a
-/// fleet synthesis. No-op for any other session.
+/// A turn of a context opened with `share_history` publishes a round on the owning peer's blackboard
+/// (`result-<n>.md`, `result.md`, `turns.txt`), with `origin:` (person unless the host said app) and
+/// `context: <id>` in its frontmatter, so the system agent sees the person's conversation through
+/// `peer_gather`.
 fn write_sharing_context_round(
     peers_root: &Path,
     session_id: &SessionKey,
@@ -19578,15 +18877,9 @@ fn write_sharing_context_round(
     }
 }
 
-/// The shared peer conversation: a PERSON's turn on a host-owned app peer
-/// delivers a round (`result-<n>.md`) like any peer-session turn, and the
-/// system agent sees it through `peer_gather` (labelled `origin: person`).
-/// It is not work the system agent handed off, so on its own it must not
-/// fire a fleet synthesis (an autonomous system-agent turn after every chat
-/// message). When the peer had nothing unsummarized before this round, the
-/// round is recorded as already covered; when a system-agent or app round is
-/// still owed, the marks are left alone and the owed synthesis (which then
-/// also covers this round) fires as before. Best-effort, like the marks.
+/// The shared peer conversation: a PERSON's turn on a host-owned app peer delivers a round
+/// (`result-<n>.md`) like any peer-session turn, and the system agent sees it through `peer_gather`
+/// (labelled `origin: person`).
 fn absorb_person_round_into_fleet_marks(peers_root: &Path, peer_dir: &Path, slug: &str) {
     let Some(master) =
         peer_io::read_peer_file(peer_dir, "originator", peer_io::PEER_FILE_READ_CAP_SMALL)
@@ -19687,15 +18980,8 @@ fn read_owned_peer_entry(peers_root: &Path, slug: String) -> Option<(String, Own
     ))
 }
 
-/// Every live peer under `peers_root`, grouped by the master that staged it.
-///
-/// The inverse of [`collect_owned_peer_results`], which needs the master up
-/// front. The boot sweep (#2033) has no master to start from — nothing is
-/// terminating, there is no session in hand — so it discovers the fleets from
-/// the directory itself, in ONE scan rather than one scan per candidate master.
-///
-/// Same fail-closed contract: `None` when `peers/` cannot be READ, so a
-/// transient scan error is never mistaken for "no fleets".
+/// Every live peer under `peers_root`, grouped by the master that staged it. The inverse of
+/// [`collect_owned_peer_results`], which needs the master up front.
 fn collect_peer_fleets_by_master(peers_root: &Path) -> Option<HashMap<String, Vec<OwnedPeer>>> {
     let read_dir = std::fs::read_dir(peers_root).ok()?;
     let mut fleets: HashMap<String, Vec<OwnedPeer>> = HashMap::new();
@@ -19770,24 +19056,8 @@ async fn maybe_enqueue_peer_fleet_synthesis(state: &Arc<AppState>, peer_session:
     evaluate_and_enqueue_fleet_synthesis(profile_id, &peers_root, &master, peer_session).await;
 }
 
-/// #2003 — the MASTER-idle edge.
-///
-/// The fleet gate used to be evaluated ONLY when a peer's turn terminated, and
-/// a `Hold` was discarded with nothing rescheduled. So a fleet whose LAST peer
-/// landed while the master happened to be busy (live turn or pending approval)
-/// was never synthesized: every peer was terminal, so no further peer event
-/// could ever fire, and no other trigger recomputed the decision. That is the
-/// "master just stopped" report — five peers all wrote `result.md` and the
-/// master sat idle forever.
-///
-/// Clearing a wedged in-flight marker (#2004/#2014) does NOT fix it, because
-/// clearing the wedge does not re-run the gate. The lost `Fire` has to be
-/// recomputed, and the master finishing a turn is exactly the edge on which the
-/// input that forced `Hold` (`master_idle == false`) becomes true.
-///
-/// Safe to call on every turn terminal: the decision is pure over
-/// `(peers, stamp_exists, master_idle)` and exactly-once via the
-/// `.synthesized-<master>` stamp, so a redundant evaluation is a no-op.
+/// The MASTER-idle edge. The fleet gate used to be evaluated ONLY when a peer's turn terminated, and
+/// a `Hold` was discarded with nothing rescheduled.
 async fn maybe_enqueue_peer_fleet_synthesis_for_master(
     state: &Arc<AppState>,
     master_session: &SessionKey,
@@ -19951,15 +19221,8 @@ async fn evaluate_and_enqueue_fleet_synthesis(
     }
 }
 
-/// True when `master`'s fleet has a peer whose DELIVERED round is past what the
-/// stamp records as summarized — i.e. a synthesis is OWED for this fleet.
-///
-/// Deliberately the freshness half of [`evaluate_peer_fleet_synthesis`] and
-/// nothing else: it is a cheap pre-filter, not a second gate. Idle/settled/done
-/// are re-decided by the real evaluation, which is the only thing allowed to
-/// fire. A [`Legacy`](FleetSynthesisMarks::Legacy) record reads every peer as
-/// covered at its current round, so an unparseable stamp is never owed — the
-/// same fail-closed posture the gate takes.
+/// True when `master`'s fleet has a peer whose DELIVERED round is past what the stamp records as
+/// summarized — i.e. a synthesis is OWED for this fleet.
 fn peer_fleet_synthesis_is_owed(marks: &FleetSynthesisMarks, peers: &[OwnedPeer]) -> bool {
     peers
         .iter()
@@ -19977,42 +19240,8 @@ fn boot_sweep_exclude_session() -> SessionKey {
     SessionKey(String::new())
 }
 
-/// #2033 — BOOT-TIME evaluation of owed peer-fleet synthesis, for one profile.
-/// Returns how many fleets were evaluated (i.e. how many were owed).
-///
-/// The synthesis gate is EDGE-triggered: [`evaluate_and_enqueue_fleet_synthesis`]
-/// is reached from exactly two edges, a PEER turn terminal and a MASTER turn
-/// terminal. That is sound *within* a process — a deduped enqueue deliberately
-/// holds the marks back (#2024) and the in-flight continuation's own terminal is
-/// the guaranteed retry edge. A process restart is what has no edge at all: when
-/// the owed round's retry edge was still in the future at the moment the process
-/// died, the new process has nothing that recomputes the gate.
-///
-/// Observed live (mini5 soak, #2033): a peer's round-2 terminal landed while a
-/// round-1 synthesis was in flight, so the enqueue deduped and the marks stayed
-/// at round 1; the serve was killed before that continuation reached terminal.
-/// After the restart the master session sat for 220s with the round still
-/// unsynthesized, and one trivial master turn advanced it in 3s. The peer's last
-/// round of work is written up only if the user happens to type again — on a
-/// quiet fleet, never.
-///
-/// This is the missing boot edge, and it is the boot-resume precedent already
-/// applied to restart-stranded fleet-kernel fleets
-/// ([`crate::autonomy::fleet_wake::enqueue_fleet_boot_resume_wakes`]) and to
-/// persisted monitors: recompute at startup what only an event would otherwise
-/// recompute.
-///
-/// BOUNDED, not a poll. One `peers/` scan per profile at startup, then the real
-/// evaluation ONLY for fleets whose delivered round is past their recorded mark.
-/// Fleets with nothing new pay a mark read and no more, and the turn-terminal
-/// edges are untouched — no tick, no re-arm-on-dedupe, no per-tick scan.
-///
-/// Enqueue-only: the continuation is drained by the same
-/// `spawn_global_master_continuation_drain` / per-connection tick as any other,
-/// under the same workspace-known gate. So a master session that has not been
-/// opened this process run defers until it is — which is the observed case
-/// (the user opens the master, then waits), and it fires on the next drain tick
-/// instead of never.
+/// BOOT-TIME evaluation of owed peer-fleet synthesis, for one profile. Returns how many fleets were
+/// evaluated (i.e. how many were owed).
 pub(crate) async fn enqueue_boot_owed_peer_fleet_synthesis(
     profile_id: &str,
     peers_root: &Path,
@@ -20283,9 +19512,8 @@ fn resolve_autonomy_profile_id(
         .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned()))
 }
 
-/// #1973 fix B — how the autonomy RPC surface resolves a profile's data dir
-/// (for the `goal_clear` durable-ledger sync). `None` (unit tests, callers
-/// with no profile store) skips the sync — byte-identical legacy behavior.
+/// Fix B — how the autonomy RPC surface resolves a profile's data dir (for the `goal_clear`
+/// durable-ledger sync).
 type ProfileDataDirResolver<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
 
 fn raw_autonomy_rpc_with_ledger(
@@ -21950,11 +21178,8 @@ fn profile_mismatch_error(
     }))
 }
 
-/// Profile-mismatch variant emitted only when the connection IS authenticated
-/// (i.e. carries an `AuthIdentity::User`) and the requested scope falls
-/// outside that user's profile. The `auth_scope_violation` data tag drives
-/// the WS close-code 1008 emit per the SPA bridge contract (Web PR #114) —
-/// see `is_auth_scope_violation` for the consumer side.
+/// Profile-mismatch variant emitted only when the connection IS authenticated (i.e. carries an
+/// `AuthIdentity::User`) and the requested scope falls outside that user's profile.
 fn authenticated_scope_mismatch_error(
     message: &'static str,
     expected_profile_id: &str,
@@ -22312,94 +21537,7 @@ fn ledger_event_matches_topic_scope(
     }
 }
 
-/// #2067 — a durable event that names a profile must reach ONLY connections
-/// resolved to that profile. This filter runs at both delivery boundaries
-/// (the `replay.retain` in `open_session_result` and the live forwarder
-/// pump), so a variant it does not recognise
-/// leaks across tenants on every shared/unprofiled wire session key — which is
-/// exactly what `session/goal/updated` and `session/goal/cleared` did — and
-/// what the `loop/*` and `monitor/*` frames beside them did, since most of them
-/// are appended DURABLY by the same `record_autonomy_rpc_evidence` ->
-/// `send_notification_durable` dispatch and all of them carry tenant text
-/// (goal objective, loop prompt, monitor argv/name).
-///
-/// `MonitorFired`, `MonitorExpired` and `BackgroundActivity` are the
-/// exceptions to "stamped by
-/// `resolve_autonomy_profile_id`": all three are emitted off runtime sites
-/// from a stored record (the continuation drain for a fire, the expiry
-/// transition for an expiry), and that record's profile is the TURN's
-/// `ProfileRuntime` id whenever the monitor or fleet was created by a model
-/// tool. Filtering them is safe only because
-/// [`connection_filterable_profile_scope`] refuses to filter on a scope that
-/// can disagree with the turn's profile.
-///
-/// `profile_id` is the connection's RESOLVED scope and is always a concrete
-/// string — [`WsConnection`] seeds [`MAIN_PROFILE_ID`] and `session/open`
-/// overwrites it with `open_session_result`'s
-/// `active_profile_id.unwrap_or(MAIN_PROFILE_ID)`. `_main` is therefore a real
-/// scope on both sides of the wire, NOT a wildcard: the emitters normalize the
-/// same way (`resolve_autonomy_profile_id` returns `_main` for an unprofiled
-/// deployment), and treating an unscoped connection as "authorized for any
-/// profile" is deployment-dependent — see the KNOWN LIMITATION on the
-/// interactive goal-charge binding.
-///
-/// NOT filtered, deliberately: `AgentUpdated`, `PeerStaged` and `PeerClosed`.
-/// All three are durable and all three leak, but they are stamped from the
-/// TURN's `ProfileRuntime` rather than from `validate_session_scope`, and those
-/// two resolutions diverge when an unscoped connection carries a routed profile
-/// (`connection_profile_id.or(routed_profile_id)` — `validate_session_scope`
-/// never consults the routed id). Filtering them before that divergence is
-/// closed would starve exactly the reconnect-replay path they exist for. See
-/// issue #2081.
-///
-/// Every arm below prefers the event's top-level stamp and falls back to the
-/// profile on the record it carries. The fallback is not cosmetic: the
-/// `loop/pause`, `loop/resume` and `loop/delete` results omit the top-level
-/// `profile_id` entirely (see `AgentOrchestrator::control_loop`) and only the
-/// nested `loop` record names the owner. A fallback can only ever NARROW an
-/// event's audience, never widen it.
-/// #2067 — the profile scope a connection may be FILTERED against, or `None`
-/// when it has none and every delivery must pass.
-///
-/// Filtering is sound only when the scope a forwarder captured at
-/// `session/open` provably equals the profile that session's TURNS run under,
-/// for the whole life of the forwarder. That matters because a turn's
-/// `ProfileRuntime` hard-binds its profile onto every record the model's tools
-/// create (`runtime/profile.rs` registers `MonitorCreateTool::new(profile.id)`,
-/// and the tool persists that id), and the durable frames those records emit
-/// carry it. Filter against a scope the turn does not share and the connection
-/// is starved of its OWN data — fatally so for `background/activity`, whose
-/// sink appends over a detached connection and therefore has no delivery path
-/// except replay and live fan-out.
-///
-/// The turn resolves
-/// `session.profile_id().or(connection.or(routed.or(session_open)))`, and both
-/// `routed` and `session_open` are per-CONNECTION mutable state: `session_open`
-/// is a single cell that every successful open overwrites, so opening a second
-/// bare session under another profile retargets the turns of the FIRST one.
-/// A per-session captured scope can never track that.
-///
-/// The one binding that cannot drift is an authenticated connection profile:
-/// it is frozen at WS upgrade, and `validate_authenticated_session_scope`
-/// forces every session opened on that connection to it or rejects the open
-/// outright. So the whole connection has exactly one profile, every forwarder
-/// captures it, and `connection.or(..)` short-circuits onto it for every turn.
-/// That is the only case this filter may act on, and it is exactly the case
-/// #2067 reports: a tenant is an authenticated user.
-///
-/// A routed profile cannot break this even when it names a DIFFERENT profile —
-/// which it legitimately can, since an admin-role user is authorized for every
-/// profile and a parent user for its owned subaccounts, and both still present
-/// an authenticated `connection_profile_id`. `connection.or(routed)` never
-/// reaches `routed` while the connection profile is set, and a session key
-/// belonging to another profile is rejected before any turn starts.
-///
-/// Callers pass `None` for a transport whose binding is NOT frozen — stdio
-/// rebinds `connection_profile_id_owned` after every successful open, so it
-/// drifts exactly as `session_open` does and must not be filtered. Declining to
-/// filter costs no tenant isolation: an unscoped WS connection is an
-/// admin/operator authorized for every profile (or auth is disabled and every
-/// route is deliberately open), and stdio is a single local user.
+/// A durable event that names a profile must reach ONLY connections resolved to that profile.
 fn ledger_event_matches_profile_scope(
     event: &UiProtocolLedgerEvent,
     profile_id: Option<&str>,
@@ -22502,22 +21640,9 @@ fn ledger_event_matches_profile_scope(
     }
 }
 
-/// #2067 — compare an OPTIONAL wire profile id against a connection's resolved
-/// scope.
-///
-/// `event_profile_id` is the result of the caller's top-level-then-nested
-/// fallback, so a `None` here means the frame names no profile ANYWHERE. That
-/// is a LEGACY row: the field is `skip_serializing_if = "Option::is_none"`, and
-/// every current producer stamps a concrete id somewhere on the frame
-/// (`resolve_autonomy_profile_id` never returns an empty or absent id, and the
-/// stored `AutonomyGoalRecord` / `AutonomyLoopRecord` / `AutonomyMonitorRecord`
-/// hold a non-optional `profile_id`), so a fully unstamped frame can only have
-/// been persisted by a backend that predates the stamp. Only an
-/// unprofiled/single-tenant deployment could have produced one, and every
-/// connection there resolves to `_main` — so normalizing `None` to `_main` is
-/// lossless exactly where such rows exist, while still refusing to hand a
-/// legacy row to a real tenant. An empty/whitespace id normalizes the same way
-/// rather than becoming an accidental wildcard.
+/// Compare an OPTIONAL wire profile id against a connection's resolved scope. `event_profile_id` is
+/// the result of the caller's top-level-then-nested fallback, so a `None` here means the frame names
+/// no profile ANYWHERE.
 fn optional_profile_scope_matches(event_profile_id: Option<&str>, profile_id: &str) -> bool {
     event_profile_id
         .map(str::trim)
@@ -22537,26 +21662,12 @@ fn stdio_session_open_candidate_profile(
         .or_else(|| current_profile_id.map(ToOwned::to_owned))
 }
 
-/// Deliver one live broadcast ledger event to `ws` through the forwarder's
-/// full filter pipeline: baseline cursor (events `<= baseline_seq` were
-/// already shipped via replay), self-connection dedupe (Codex MUST-FIX-2 —
-/// the originating handler already direct-sent the wire frame on this
-/// connection; other connections still receive it via fan-out), topic
-/// scope, profile scope, v2 projection (before the capability gate so a v2
-/// connection evaluates `EnvelopeV2` while legacy/v1 connections keep the
-/// original event byte-for-byte), and the per-connection capability filter.
-///
-/// The per-event body of `spawn_live_forwarder`'s pump loop. `Ok(())`
-/// covers "sent", "filtered", AND backpressure
-/// (`send_ledger_event_durable` already opportunistically emits
-/// `replay_lossy`; the caller keeps pumping so a recovered consumer gets
-/// caught up). `Err` is only the #924 BLOCK 2 writer-fatal pair — a closed
-/// writer OR a latched failure both mean further pumps produce FatalClosed
-/// forever, so the caller must stop spinning.
-/// UPCR-2026-035: after `peer/prepare` / `peer/context/open` bound a topic,
-/// drop any session runtime cached for it before the binding (under any base
-/// key). The cache also re-checks the binding on every lookup; this makes the
-/// rebuild immediate.
+/// Deliver one live broadcast ledger event to `ws` through the forwarder's full filter pipeline:
+/// baseline cursor (events `<= baseline_seq` were already shipped via replay), self-connection
+/// dedupe (Codex MUST-FIX-2 — the originating handler already direct-sent the wire frame on this
+/// connection; other connections still receive it via fan-out), topic scope, profile scope, v2
+/// projection (before the capability gate so a v2 connection evaluates `EnvelopeV2` while legacy/v1
+/// connections keep the original event byte-for-byte), and the per-connection capability filter.
 async fn invalidate_bound_topics<'a>(state: &AppState, entries: impl Iterator<Item = &'a Value>) {
     let topics: Vec<String> = entries
         .filter_map(|entry| entry["topic"].as_str().map(ToOwned::to_owned))
@@ -22619,10 +21730,7 @@ fn pending_question_visible_to_connection(
             .is_none_or(|owner| owner == Some(connection))
 }
 
-/// Whether `connection` may see this ledger event. Only approval and question
-/// events are restricted: those of an external client's turn to that client
-/// (UPCR-2026-036), approvals of host-routed calls to the peer's host
-/// connection (UPCR-2026-035). Every other event is visible.
+/// Whether `connection` may see this ledger event.
 fn ledger_event_visible_to_connection(
     event: &UiProtocolLedgerEvent,
     connection: ConnectionId,
@@ -22650,13 +21758,9 @@ fn ledger_event_visible_to_connection(
     approval_id_visible_to_connection(&approval_id.0.to_string(), connection.0)
 }
 
-/// [`ledger_event_visible_to_connection`] for a ledgered (live, replayed or
-/// recovered) event, also honouring the durable external-prompt marker
-/// (UPCR-2026-036, #2625): a marked event is shown only to the live
-/// connection the transport recorded as the prompt's owner. Once that record
-/// is gone (a restart, or the bounded owner table evicted it) it is shown to
-/// nobody, so the replay of an old external prompt never fails open to the
-/// host. Unmarked (older) records behave as before.
+/// [`ledger_event_visible_to_connection`] for a ledgered (live, replayed or recovered) event, also
+/// honouring the durable external-prompt marker (UPCR-2026-036, #2625): a marked event is shown only
+/// to the live connection the transport recorded as the prompt's owner.
 fn ledgered_event_visible_to_connection(
     event: &LedgeredUiProtocolEvent,
     connection: ConnectionId,
@@ -22764,19 +21868,9 @@ fn log_live_forwarder_lag(session_id: &SessionKey, skipped: u64, features: Conne
     );
 }
 
-/// Pump live ledger events for `session_id` into the connection's WS write
-/// channel. Filters out events with `cursor.seq <= baseline_seq` (which
-/// were already shipped via replay) and applies the same capability
-/// gating as the live-emit path. The task ends when the WS write channel
-/// closes (peer gone), the broadcast sender is dropped (rare), or the
-/// connection cleanup aborts the handle.
-///
-/// #2065 — every await point here (recv, the offloaded send's capacity
-/// park) is cancellable and every enqueue is an atomic `try_send`, so
-/// abort+join retires the lane with no detached in-flight work: an
-/// uncancellable `spawn_blocking(SyncSender::send)` used to be able to
-/// outlive the abort and enqueue a stale frame onto the replacement lane.
-/// See `send_durable_offloaded`.
+/// Pump live ledger events for `session_id` into the connection's WS write channel. Filters out
+/// events with `cursor.seq <= baseline_seq` (which were already shipped via replay) and applies the
+/// same capability gating as the live-emit path.
 // Each parameter is an independent piece of the forwarder's runtime state
 // (connection, ledger, replay baseline, negotiated features, broadcast
 // receiver); grouping them would only obscure the per-connection wiring.
@@ -22851,17 +21945,8 @@ async fn spawn_live_forwarder(
     forwarders.lock().await.insert(session_id, task);
 }
 
-/// Project one durable ledger event onto the canonical v2 wire envelope.
-///
-/// Assistant/reasoning/tool content is already stored as native
-/// [`UiNotification::EnvelopeV2`] and passes through unchanged. The server's
-/// internal turn-lifecycle notifications — `TurnCompleted`, `TurnError`,
-/// `FileAttached`, `TurnSpawnComplete` — are kept in the ledger for turn-state
-/// and replay, and are projected here into their canonical v2 shape
-/// (`TurnTerminal`, `FileAttached`, `BackgroundChildCompleted`) so the client
-/// only ever sees the single v2 wire contract. This is a *wire projection*,
-/// not a second ledger append: the returned notification carries the source
-/// event's cursor, so it never shifts the durable sequence.
+/// Project one durable ledger event onto the canonical v2 wire envelope. Assistant/reasoning/tool
+/// content is already stored as native [`UiNotification::EnvelopeV2`] and passes through unchanged.
 fn project_lifecycle_event_to_v2_wire(
     ledger: &UiProtocolLedger,
     event: &UiProtocolLedgerEvent,
@@ -23173,20 +22258,15 @@ struct SessionOpenOutcome {
     result: SessionOpenResult,
     replay: Vec<LedgeredUiProtocolEvent>,
     pending_approvals: Vec<ApprovalRequestedEvent>,
-    /// UPCR-2026-023: still-pending structured user-questions to replay on
-    /// reconnect, mirroring [`pending_approvals`](Self::pending_approvals).
-    /// Gated by the `user_question.v1` capability at the send site.
+    /// Still-pending structured user-questions to replay on reconnect, mirroring
+    /// [`pending_approvals`](Self::pending_approvals).
     pending_questions: Vec<UserQuestionRequestedEvent>,
     opened_event: LedgeredUiProtocolEvent,
-    /// Head seq observed atomically with the replay snapshot. The live
-    /// forwarder uses this — NOT `opened_event.cursor.seq` — as its
-    /// drop-everything-≤-this baseline. Closes the replay/open race
-    /// where an event landing between replay and the session/open append
-    /// would otherwise be filtered out (codex PR #761 MUST-FIX-1).
+    /// Head seq observed atomically with the replay snapshot. The live forwarder uses this — NOT
+    /// `opened_event.cursor.seq` — as its drop-everything-≤-this baseline.
     replay_baseline_seq: u64,
-    /// #2067 R3 — the profile scope this connection may be FILTERED against,
-    /// or `None` when its scope is not a tenant boundary and filtering it
-    /// would starve it. See `connection_filterable_profile_scope`.
+    /// R3 — the profile scope this connection may be FILTERED against, or `None` when its scope is
+    /// not a tenant boundary and filtering it would starve it.
     profile_scope: Option<String>,
 }
 
@@ -23991,19 +23071,9 @@ fn validate_session_workspace_path_safety(workspace_root: &Path) -> Result<(), R
     Ok(())
 }
 
-/// #1057: shared root-escape detector for `onboarding/workspace_probe`.
-///
-/// Mirrors `validate_session_workspace_path_safety` but returns the banned
-/// system-root component (if any) instead of an `RpcError`. The probe
-/// surfaces `root_escape: true` plus the banned component so the TUI can
-/// render a typed recovery hint without first eating an `invalid_params`
-/// error on `session/open`.
-///
-/// "Root escape" here means "the resolved canonical workspace would land
-/// the agent under a banned OS path (`/etc`, `/usr`, `/proc`, ...)", i.e.
-/// the same safety gate `session/open` enforces. We don't add the
-/// `bin`/`sbin`/`var` set used by some validators because the probe is the
-/// onboarding gate and we want the same answer the runtime would give.
+/// Shared root-escape detector for `onboarding/workspace_probe`. Mirrors
+/// `validate_session_workspace_path_safety` but returns the banned system-root component (if any)
+/// instead of an `RpcError`.
 fn workspace_root_escape_under_system_path(path: &Path) -> Option<&'static str> {
     let mut components = path.components();
     let _root = components.next();
@@ -24109,10 +23179,8 @@ fn onboarding_workspace_probe_result(state: &AppState, path: &str) -> Result<Val
     }))
 }
 
-/// WEB-WORKSPACE-BROWSER-CONTRACT-5000 §1: `onboarding/workspace_list`
-/// returns at most this many directory entries; `truncated` reports that
-/// more existed. The cap also bounds the per-entry writability probes,
-/// which touch the filesystem once per returned entry.
+/// WEB-WORKSPACE-BROWSER-CONTRACT-5000 §1: `onboarding/workspace_list` returns at most this many
+/// directory entries; `truncated` reports that more existed.
 const ONBOARDING_WORKSPACE_LIST_MAX_ENTRIES: usize = 500;
 
 /// WEB-WORKSPACE-BROWSER-CONTRACT-5000 §2: a new folder `name` is one path
@@ -24453,15 +23521,8 @@ fn validate_onboarding_workspace_folder_name(name: &str) -> Result<(), RpcError>
     Ok(())
 }
 
-/// WEB-WORKSPACE-BROWSER-CONTRACT-5000 §2 — create one folder under an
-/// existing parent, so the operator can make a workspace directory from
-/// the browser instead of shelling into the server.
-///
-/// Result (exactly these fields): `{ "canonical_path": …, "created": bool }`.
-/// `created` is false when a directory of that name already existed — an
-/// idempotent success, not an error.
-///
-/// Local-solo only, refused exactly like `onboarding/workspace_probe`.
+/// WEB-WORKSPACE-BROWSER-CONTRACT-5000 §2 — create one folder under an existing parent, so the
+/// operator can make a workspace directory from the browser instead of shelling into the server.
 fn onboarding_workspace_create_result(
     state: &AppState,
     parent: &str,
@@ -24582,12 +23643,10 @@ fn onboarding_workspace_create_result(
     }))
 }
 
-/// #1057: probe writability by attempting to create + delete a temp file in
-/// the resolved workspace root. We do NOT fall back to filesystem-permission
-/// bit inspection because on macOS / Linux the effective writability
-/// depends on ACLs, mount-time `ro` flags, and capability sets that
-/// `Permissions.mode()` cannot answer. The probe must reflect the answer
-/// the agent would get when it next tries to write.
+/// Probe writability by attempting to create + delete a temp file in the resolved workspace root. We
+/// do NOT fall back to filesystem-permission bit inspection because on macOS / Linux the effective
+/// writability depends on ACLs, mount-time `ro` flags, and capability sets that `Permissions.mode()`
+/// cannot answer.
 fn directory_is_writable(path: &Path) -> bool {
     // Use a unique per-call probe filename so a stale file from a killed prior probe (or a
     // user-created `.octos-workspace-probe`) doesn't cause `create_new` to fail with
@@ -24615,10 +23674,8 @@ fn directory_is_writable(path: &Path) -> bool {
     }
 }
 
-/// #1057: report `workspace_policy.toml` presence + parse status. We do not
-/// load the policy into the runtime here — that responsibility lives with
-/// `SessionRuntime::bootstrap`. The probe only answers "would a future
-/// session/open against this directory hit a policy parse failure?".
+/// Report `workspace_policy.toml` presence + parse status. We do not load the policy into the
+/// runtime here — that responsibility lives with `SessionRuntime::bootstrap`.
 fn workspace_policy_probe(root: Option<&Path>) -> Value {
     let Some(root) = root else {
         return json!({
@@ -24664,15 +23721,9 @@ fn workspace_policy_probe(root: Option<&Path>) -> Value {
     }
 }
 
-/// Resolve the active `ProfileRuntime` for the routed session. Dynamically
-/// bootstrapped or reloaded runtimes override the immutable startup map, so
-/// execution, peer resources and snapshot state follow the same profile.
-///
-/// `active_profile_id` is the profile id `validate_session_scope`
-/// produced for this session/open. It may be `None` when the legacy
-/// no-profile flow is in use (single-agent serve, no connection-level
-/// profile identity). Falls back to `MAIN_PROFILE_ID` so the
-/// canonical "_main" profile in standalone deployments still resolves.
+/// Resolve the active `ProfileRuntime` for the routed session. Dynamically bootstrapped or reloaded
+/// runtimes override the immutable startup map, so execution, peer resources and snapshot state
+/// follow the same profile.
 pub(crate) fn resolve_session_profile_runtime(
     state: &AppState,
     active_profile_id: Option<&str>,
@@ -24761,10 +23812,9 @@ fn profile_bootstrap_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     lock
 }
 
-/// Generation guard for the dynamic ProfileRuntime cache (#2164): the
-/// post-commit Profile LLM transition bumps the generation BEFORE dropping
-/// the cached runtime, so an in-flight bootstrap that read the PRE-commit
-/// profile file is refused at insert time and cannot repopulate the cache
+/// Generation guard for the dynamic ProfileRuntime cache (#2164): the post-commit Profile LLM
+/// transition bumps the generation BEFORE dropping the cached runtime, so an in-flight bootstrap
+/// that read the PRE-commit profile file is refused at insert time and cannot repopulate the cache
 /// with a stale provider chain (mirrors `SessionRuntimeCache::generations`).
 fn profile_runtime_generations() -> &'static std::sync::RwLock<HashMap<String, u64>> {
     static GENERATIONS: OnceLock<std::sync::RwLock<HashMap<String, u64>>> = OnceLock::new();
@@ -24807,16 +23857,9 @@ fn insert_profile_runtime_if_current(
     true
 }
 
-/// T-0718: an EXTERNAL installer (`octos skills` runs in its own process)
-/// cannot raise the in-process skill-mutation event, so before handing out
-/// a cached runtime, compare its skill fingerprint against a fresh scan
-/// and rebuild when it drifted. The web install/remove path already
-/// rebuilds eagerly; both paths converge on the same runtime state. On a
-/// rebuild error the stale runtime keeps serving (logged) — a half-written
-/// skill tree must not take chat down.
-/// alan0x r4 (P2): the recursive fingerprint scan walks and stats every
-/// file under every plugin root — it runs on a blocking thread, and
-/// concurrent requests for the same profile coalesce onto one scan.
+/// An EXTERNAL installer (`octos skills` runs in its own process) cannot raise the in-process
+/// skill-mutation event, so before handing out a cached runtime, compare its skill fingerprint
+/// against a fresh scan and rebuild when it drifted.
 fn skill_scan_inflight() -> &'static tokio::sync::Mutex<
     std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<u64>>>,
 > {
@@ -26200,14 +25243,6 @@ async fn handle_voice_commit_admission(
 }
 
 /// `handle_turn_start` body with a caller-chosen accept payload.
-///
-/// The lifecycle (admission → registry insert → accept reply → `start_tx`)
-/// is shared verbatim between `turn/start` (accept = `{"accepted": true}`)
-/// and the `turn/steer` no-active-turn fallback (accept =
-/// `{"turn_id": ..., "steered": false}`) — codex parity: `Op::UserInput`
-/// falls back from `steer_input` to `spawn_task(RegularTask)` through the
-/// SAME submission path (`handlers.rs:220-266`); only the RPC result shape
-/// differs on the app-server surface.
 #[allow(clippy::too_many_arguments)]
 async fn handle_turn_start_with_accept(
     ws: &WsConnection,
@@ -26279,10 +25314,9 @@ fn check_peer_input_turn(
         .map_err(|err| host_peer_error(err.kind, err.message))
 }
 
-/// A `turn/start` on a host-owned peer's own session with a turn id the
-/// kernel handed out in `peer/input` answers that input (UPCR-2026-035) once
-/// it is ADMITTED; if the host refused the input (`peer/input/reject`), the
-/// turn id is released and the start is refused.
+/// A `turn/start` on a host-owned peer's own session with a turn id the kernel handed out in
+/// `peer/input` answers that input (UPCR-2026-035) once it is ADMITTED; if the host refused the
+/// input (`peer/input/reject`), the turn id is released and the start is refused.
 fn claim_peer_input_turn(
     state: &Arc<AppState>,
     session_id: &SessionKey,
@@ -26295,14 +25329,9 @@ fn claim_peer_input_turn(
         .map_err(|err| host_peer_error(err.kind, err.message))
 }
 
-/// Turn starts currently being admitted in this process (`turn/start`,
-/// `review/start`, goal continuations), keyed `(session_id, turn_id)` — for a
-/// topic turn under both the raw and the folded session id. Between request
-/// receipt and the active-turn registry insert a turn is in no registry and no
-/// ledger; this set keeps `turn/state/get` (UPCR-2026-031) from calling such a
-/// turn "certainly not running". The certainty is per process: a restarted
-/// process starts with this set and the registry empty, which is exactly why
-/// it may say a turn lost across the restart is not running.
+/// Turn starts currently being admitted in this process (`turn/start`, `review/start`, goal
+/// continuations), keyed `(session_id, turn_id)` — for a topic turn under both the raw and the
+/// folded session id.
 static TURN_ADMISSIONS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<(String, String), usize>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -26375,9 +25404,8 @@ enum TurnSteerDecision {
     /// (task-turn-interrupt-steer-correlation-logs) — such input is likely
     /// to be returned as `turn/steer_dropped` rather than drained.
     Steered { turn_id: TurnId, interrupting: bool },
-    /// `expected_turn_id` was present and does not name the active turn
-    /// (codex `ExpectedTurnMismatch`). Carries the actual active id for the
-    /// error message.
+    /// `expected_turn_id` was present and does not name the active turn (codex
+    /// `ExpectedTurnMismatch`). Carries the actual active id for the error message.
     Mismatch(TurnId),
     /// A live turn exists but registered no steer buffer (code review / M9
     /// fixture turns) — codex `ActiveTurnNotSteerable`.
@@ -26392,14 +25420,6 @@ enum TurnSteerDecision {
 
 /// `turn/steer` — mid-turn prompt injection into the active turn (see the
 /// [`APPUI_METHOD_TURN_STEER`] doc for the full contract).
-///
-/// The steer-vs-fallback decision and the buffer push happen atomically
-/// under the active-turns registry lock, closing the turn-end race the
-/// codex report calls out (§5): natural completion flips the per-turn
-/// state to `Terminal` before the registry entry is considered dead, and a
-/// non-terminal entry's buffer is still drained by the live loop (an
-/// EndTurn with a pending steer runs another round instead of returning).
-/// Steering never touches the interrupt channel.
 #[allow(clippy::too_many_arguments)]
 async fn handle_turn_steer(
     ws: &WsConnection,
@@ -27013,16 +26033,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
     true
 }
 
-/// #436 P1 #2 — decide whether THIS connection's per-connection continuation
-/// drain may run a due target. A peer session's turn streams live deltas
-/// EPHEMERALLY to the running connection's socket, so a non-owning same-profile
-/// connection (e.g. the master) draining a peer continuation would render the
-/// peer's turn on the WRONG client. Restrict a peer target to the connection
-/// that has the peer session open; a peer whose client is elsewhere or
-/// disconnected is left for its OWN connection or the connection-independent
-/// global drain (detached socket → delivered via the peer's durable session
-/// forwarder). Non-peer targets (goal/loop/child) are unchanged — any
-/// same-profile connection may drain them, as before.
+/// Decide whether THIS connection's per-connection continuation drain may run a due target.
 fn peer_target_deliverable_on_connection(
     wire_key: &SessionKey,
     open_sessions: &std::collections::HashSet<SessionKey>,
@@ -27033,12 +26044,8 @@ fn peer_target_deliverable_on_connection(
     !is_peer || open_sessions.contains(wire_key)
 }
 
-/// #436 P1 #3 — a peer continuation is only run by the connection-independent
-/// global drain when its target session is the slug's CURRENT registered wire.
-/// A closed peer (evicted from the registry) or an obsolete wire (superseded by
-/// a reopen the global drain raced) is skipped, so the injection is never run
-/// under a dead/obsolete session — it is re-homed and delivered when the peer
-/// reopens. Non-peer targets always pass.
+/// A peer continuation is only run by the connection-independent global drain when its target
+/// session is the slug's CURRENT registered wire.
 fn peer_target_is_current_wire(wire_key: &SessionKey) -> bool {
     let Some((profile_id, slug)) = peer_slug_and_profile(wire_key) else {
         return true;
@@ -27049,13 +26056,9 @@ fn peer_target_is_current_wire(wire_key: &SessionKey) -> bool {
         == Some(wire_key)
 }
 
-/// #436 — a peer retired via `peer_close` must never be dispatched, even for an
-/// injection queued just before the close and re-homed onto the reopened wire:
-/// `peer_target_is_current_wire` sees only the registry (a reopened peer IS
-/// current), not the durable `closed` marker. This checks the marker so a
-/// closed peer's continuation is RETIRED by the drain gates (FIX 5 — popped +
-/// tombstoned, never reinserted), so it cannot strand. Non-peer (goal/loop)
-/// targets and unresolvable profiles are never "closed".
+/// A peer retired via `peer_close` must never be dispatched, even for an injection queued just
+/// before the close and re-homed onto the reopened wire: `peer_target_is_current_wire` sees only the
+/// registry (a reopened peer IS current), not the durable `closed` marker.
 fn peer_target_is_closed(state: &Arc<AppState>, wire_key: &SessionKey) -> bool {
     let Some((profile_id, slug)) = peer_slug_and_profile(wire_key) else {
         return false;
@@ -27064,11 +26067,9 @@ fn peer_target_is_closed(state: &Arc<AppState>, wire_key: &SessionKey) -> bool {
         .is_some_and(|runtime| peer_is_closed(&runtime.data_dir.join("peers"), slug))
 }
 
-/// #436 P1 #2 — decide whether a drained continuation may be marked completed.
-/// A `peer_send_input` injection that did NOT dispatch the agent (its turn
-/// aborted before processing — e.g. a failed `TurnStarted` delivery) must stay
-/// durable for retry/replay, so it is NOT completed. Every other continuation
-/// (and a peer injection that DID dispatch) completes normally.
+/// Decide whether a drained continuation may be marked completed. A `peer_send_input` injection that
+/// did NOT dispatch the agent (its turn aborted before processing — e.g. a failed `TurnStarted`
+/// delivery) must stay durable for retry/replay, so it is NOT completed.
 fn continuation_may_complete(is_peer_injection: bool, agent_dispatched: bool) -> bool {
     !is_peer_injection || agent_dispatched
 }
@@ -27139,22 +26140,9 @@ async fn drain_appui_due_master_continuations(
     }
 }
 
-/// The `turn/start` collision refusal, typed.
-///
-/// Two UI Protocol clients (the TUI and the browser client) can attach to one
-/// `octos serve` and open the SAME session; the process-global active-turn
-/// registry admits only one turn per session and the loser lands here. The
-/// human message is FROZEN — existing clients and tests match on it verbatim
-/// — so the machine-readable half rides in `data`, reusing the same
-/// `kind: "turn_in_progress"` discriminator the `session/rollback` guard
-/// already emits rather than inventing a second vocabulary word for the same
-/// condition. `turn_id` names the turn that actually holds the session, so a
-/// client can address it (`turn/interrupt`, or just "the other window is busy
-/// on turn X") instead of guessing.
-///
-/// `octos serve --host-managed` (UPCR-2026-036): an external connection gets
-/// the refusal without `turn_id`. The session it collided with may be the
-/// host's, and a host turn's id is not the external client's to address.
+/// The `turn/start` collision refusal, typed. Two UI Protocol clients (the TUI and the browser
+/// client) can attach to one `octos serve` and open the SAME session; the process-global active-turn
+/// registry admits only one turn per session and the loser lands here.
 fn turn_in_progress_refusal(running_turn_id: Option<&TurnId>) -> RpcError {
     let data = match running_turn_id {
         Some(turn_id) => json!({ "kind": "turn_in_progress", "turn_id": turn_id }),
@@ -27163,9 +26151,8 @@ fn turn_in_progress_refusal(running_turn_id: Option<&TurnId>) -> RpcError {
     RpcError::invalid_request("a turn is already running for this session").with_data(data)
 }
 
-/// `data.kind` of a `turn/start` refused because its client-chosen `turn_id`
-/// names a turn still running in another session (`octos serve
-/// --host-managed`, UPCR-2026-036).
+/// `data.kind` of a `turn/start` refused because its client-chosen `turn_id` names a turn still
+/// running in another session (`octos serve --host-managed`, UPCR-2026-036).
 pub(crate) const TURN_ID_IN_USE: &str = "turn_id_in_use";
 
 /// Why a turn admission (`turn/start`, `review/start`) was refused.
@@ -27345,10 +26332,8 @@ async fn emit_session_orchestration_updates(
     *last = current;
 }
 
-/// #2019 — bound on the human-sink queue. Producers (`try_send`) never block:
-/// a full queue drops the event, bumps a metric, and logs. Generous enough
-/// that only a genuinely pathological burst reaches it, and the per-origin cap
-/// in `autonomy::human_events` already emits a VISIBLE marker long before.
+/// Bound on the human-sink queue. Producers (`try_send`) never block: a full queue drops the event,
+/// bumps a metric, and logs.
 const BACKGROUND_ACTIVITY_QUEUE_CAPACITY: usize = 512;
 
 /// #2019 — install the process-global HUMAN sink for background events that
@@ -27436,17 +26421,7 @@ pub(crate) fn spawn_background_activity_sink(state: Arc<AppState>) {
     });
 }
 
-/// #2080 — install the process-global `monitor/expired` sink and spawn its
-/// drain task. The producers (the reconcile sweep's expiry pass and the
-/// watcher's own deadline report, both in
-/// [`crate::autonomy::agent_orchestrator`]) run connection-independently, so
-/// — exactly like the `background/activity` human sink above — the sink is a
-/// bounded-channel `try_send` and the drain appends each event to the durable
-/// per-session ledger via [`send_notification_durable`] over a DETACHED
-/// connection. Connected clients receive the frame on their session's live
-/// forwarder; disconnected clients replay it by cursor on reconnect. Both
-/// boundaries apply the receiver's own `coding.monitor_runtime.v1` capability
-/// gate and profile-scope filter.
+/// Install the process-global `monitor/expired` sink and spawn its drain task.
 pub(crate) fn spawn_monitor_expired_sink(state: Arc<AppState>) {
     let (tx, mut rx) = mpsc::channel::<octos_core::ui_protocol::MonitorExpiredEvent>(
         BACKGROUND_ACTIVITY_QUEUE_CAPACITY,
@@ -27486,27 +26461,8 @@ pub(crate) fn spawn_monitor_expired_sink(state: Arc<AppState>) {
 /// queued continuations when NO client is connected.
 const GLOBAL_MASTER_CONTINUATION_DRAIN_INTERVAL_SECS: u64 = 5;
 
-/// Spawn a server-level background task that drains due master continuations
-/// regardless of whether any ws/stdio client is connected.
-///
-/// The AppUI re-entry path (`appui_continuation_tick` ->
-/// `drain_appui_due_master_continuations`) runs ONLY inside a live connection's
-/// handler loop. So when a sub-agent finishes while the user's TUI is
-/// disconnected — or after a serve restart re-loads the persisted queue — the
-/// `ChildCompleted` / `ScatterJoinComplete` / `GoalContinue` / `LoopFire`
-/// continuation sits in the scheduler with nothing to drain it until a client
-/// reconnects. This loop closes that gap (mini5 soak gap #1).
-///
-/// It reuses the exact same drain primitive as the per-connection tick and
-/// shares the process-global `active_turns_registry()`, so the scheduler's
-/// atomic pop + the per-session active-turn guard prevent any double-run when a
-/// client IS connected: whoever pops the continuation first wins, the other
-/// side finds it gone / the session occupied. Turn events persist to the
-/// durable ledger, so connected clients receive them live via their session's
-/// live forwarder and disconnected clients replay them on reconnect.
-///
-/// `profile_filter = None` so it sweeps every profile (each per-connection tick
-/// scopes to its own profile; the safety net must cover all of them).
+/// Spawn a server-level background task that drains due master continuations regardless of whether
+/// any ws/stdio client is connected.
 pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
     tokio::spawn(async move {
         // Detached connection: there is no live peer. Outbound frames are
@@ -27813,15 +26769,9 @@ async fn decide_interrupt_as(
     capture_turn_interrupt(state_arc, interrupt_tx_arc, InterruptOrigin::Client).await
 }
 
-/// #1842(a) — interrupt WHATEVER turn is currently in flight for `session_id`,
-/// with no `turn_id` to match against. The cross-session seam `peer_close` uses:
-/// the master retiring a peer knows the peer's trusted wire session but not the
-/// id of the turn it happens to be running.
-///
-/// Deliberately the SAME [`capture_turn_interrupt`] routine `turn/interrupt`
-/// runs — one state-lock dance, not a second divergent copy — so a peer-close
-/// abort and a client interrupt are indistinguishable to the turn task and the
-/// exactly-one-terminal-event invariant holds for both.
+/// Interrupt WHATEVER turn is currently in flight for `session_id`, with no `turn_id` to match
+/// against. The cross-session seam `peer_close` uses: the master retiring a peer knows the peer's
+/// trusted wire session but not the id of the turn it happens to be running.
 async fn interrupt_active_turn_for_session(
     active_turns: &SharedActiveTurns,
     session_id: &SessionKey,
@@ -27837,20 +26787,8 @@ async fn interrupt_active_turn_for_session(
     capture_turn_interrupt(state_arc, interrupt_tx_arc, origin).await
 }
 
-/// The interrupt CAPTURE routine shared by `turn/interrupt` and the #1842(a)
-/// peer-close abort.
-///
-/// The lock boundary: hold the per-turn state mutex across the read and the
-/// write. This is what closes the original TOCTOU window — natural completion
-/// inside `run_standalone_turn` is gated on this same mutex via
-/// `try_emit_terminal`, so the two paths can't both transition `Active` → a
-/// terminal state.
-/// The origin captured when this turn was interrupted.
-///
-/// Read BEFORE `try_emit_terminal`, which takes the same state lock. Defaults
-/// to `Client` for any non-`Interrupting` state: the only callers are on the
-/// interrupt path, so a race that already moved the state is reported as the
-/// common case rather than mislabelled `PeerClose`.
+/// The interrupt CAPTURE routine shared by `turn/interrupt` and the #1842(a) peer-close abort. The
+/// lock boundary: hold the per-turn state mutex across the read and the write.
 async fn captured_interrupt_origin(state: &Arc<TokioMutex<TurnState>>) -> InterruptOrigin {
     match &*state.lock().await {
         TurnState::Interrupting { origin, .. } => *origin,
@@ -27893,12 +26831,7 @@ fn unknown_turn_error(turn_id: &TurnId) -> RpcError {
         .with_data(json!({ "turn_id": turn_id_str, "kind": "unknown_turn" }))
 }
 
-/// Publish the canonical `approval/decided` durable notification + decision
-/// trace. SHARED by the `approval/respond` RPC handler and `peer_respond` (#P1-5)
-/// so a master-driven decision is recorded on the wire identically to a
-/// client-driven one. Sync (no await) so the RPC path can call it BEFORE the
-/// data_dir lock — the decided event must append to the ledger before the woken
-/// turn can publish `turn/completed`.
+/// Publish the canonical `approval/decided` durable notification + decision trace.
 fn emit_approval_decided(
     caller: &impl TurnCaller,
     ledger: &UiProtocolLedger,
@@ -27931,10 +26864,7 @@ fn deliver_approval_decided(
     }
 }
 
-/// Append the approval decision to the durable audit log. SHARED by the
-/// `approval/respond` RPC handler and `peer_respond` (#P1-5). Sync given a
-/// pre-resolved `data_dir` (the RPC path resolves it via the sessions lock; the
-/// peer path captures it at wiring time).
+/// Append the approval decision to the durable audit log.
 fn audit_approval_decided(
     contracts: &UiProtocolContractStores,
     data_dir: &Path,
@@ -27952,9 +26882,7 @@ fn audit_approval_decided(
     }
 }
 
-/// FIX-06: record the remembered scope the person picked, if any. A once-only
-/// approval (UPCR-2026-035) records none: it answered exactly one call.
-/// Returns whether a scope was recorded.
+/// FIX-06: record the remembered scope the person picked, if any.
 fn record_approval_scope(
     contracts: &UiProtocolContractStores,
     session_id: &SessionKey,
@@ -28038,12 +26966,9 @@ const HOST_PEER_SESSION_WRITE_METHODS: &[&str] = &[
     "session/delete",
 ];
 
-/// UPCR-2026-035 (#2571): refuse a call that starts, steers, stops or
-/// rewrites the turns of a registered host peer's session (`peer-<slug>` or
-/// `peerctx-<slug>.<id>` with a tool set on disk) from any connection but the
-/// peer's host connection. Such a write would put text in front of a turn
-/// that has the app's act tools. Decided from the persisted tool set, so it
-/// holds from the first call after a restart.
+/// Refuse a call that starts, steers, stops or rewrites the turns of a registered host peer's
+/// session (`peer-<slug>` or `peerctx-<slug>.<id>` with a tool set on disk) from any connection but
+/// the peer's host connection.
 fn refuse_foreign_host_peer_session_call(
     state: &AppState,
     ws: &WsConnection,
@@ -28299,10 +27224,9 @@ async fn handle_approval_respond(
     }
 }
 
-/// UPCR-2026-023 `user_question/respond` handler. Mirrors
-/// [`handle_approval_respond`]: validate session scope, resolve the pending
-/// question's oneshot (typed `user_question_unknown` / `user_question_stale`
-/// on miss), and return the ack result.
+/// `user_question/respond` handler. Mirrors [`handle_approval_respond`]: validate session scope,
+/// resolve the pending question's oneshot (typed `user_question_unknown` / `user_question_stale` on
+/// miss), and return the ack result.
 async fn handle_user_question_respond(
     ws: &WsConnection,
     state: &Arc<AppState>,
@@ -28430,11 +27354,8 @@ async fn handle_approval_scopes_list(
     }
 }
 
-/// `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0): remove one remembered
-/// scope entry for the caller's session. Same ownership validation as the
-/// list; a malformed `(scope, scope_match)` pair is invalid params, an
-/// absent entry is an honest `revoked: false` receipt, and a revoked
-/// `tool`/`session` entry makes the next matching request ask again.
+/// `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0): remove one remembered scope entry for the
+/// caller's session.
 async fn handle_approval_scopes_revoke(
     ws: &WsConnection,
     scopes: &ScopePolicy,
@@ -29097,12 +28018,10 @@ async fn handle_task_restart_from_node(
 
 // ----- UPCR-2026-009 / -010 / -011 handlers -----
 
-/// The tool name of each transcript row, by index (UPCR-2026-039): for a
-/// tool-result row, the name in the nearest earlier `tool_calls` entry with
-/// the row's `tool_call_id` (a provider can reuse an id in a later turn);
-/// `None` for every other row and for a result whose call the transcript no
-/// longer holds. One pass over the whole transcript, so a hydrate `after`
-/// cursor that skips the call row still names its result.
+/// The tool name of each transcript row, by index (UPCR-2026-039): for a tool-result row, the name
+/// in the nearest earlier `tool_calls` entry with the row's `tool_call_id` (a provider can reuse an
+/// id in a later turn); `None` for every other row and for a result whose call the transcript no
+/// longer holds.
 fn hydrated_tool_names(messages: &[Message]) -> impl Iterator<Item = Option<&str>> {
     let mut names: HashMap<&str, &str> = HashMap::new();
     messages.iter().map(move |msg| {
@@ -29128,16 +28047,9 @@ fn hydrated_tool_calls(msg: &Message) -> Vec<octos_core::ui_protocol::HydratedTo
         .collect()
 }
 
-/// Recover the identity of a committed row after the legacy flat/per-user
-/// merge changes its display index. The ledger's persisted timestamp and
-/// typed owner are provenance; content/media only verify that provenance and
-/// are never used to search for an equal-looking message. Both directions of
-/// the mapping must be unique. Missing or conflicting evidence stays unmapped.
-///
-/// An exact existing ID remains compatible with historical producers whose
-/// background row uses the explicitly recorded response-to client message as
-/// its thread. Even a matching position-derived ID cannot override a typed
-/// owner contradiction; rebinding requires the exact persisted parent/thread.
+/// Recover the identity of a committed row after the legacy flat/per-user merge changes its display
+/// index. The ledger's persisted timestamp and typed owner are provenance; content/media only verify
+/// that provenance and are never used to search for an equal-looking message.
 fn hydrated_canonical_message_identities(
     session_id: &SessionKey,
     messages: &[Message],
@@ -29549,17 +28461,7 @@ async fn handle_session_rollback(
     send_serialized_rpc_result(ws, id, method, result);
 }
 
-/// Process-global in-flight fork child-key reservations. Two forks
-/// from DIFFERENT parents resolve different per-session
-/// `SessionManager`s, so a manager-local existence check cannot see
-/// the other fork mid-write — the later rewrite would silently
-/// overwrite the earlier child (codex #1613 P2). Keyed by
-/// `(sessions_dir, child key)`: the sessions DIR is the on-disk
-/// collision domain — same-profile managers share it and must
-/// mutually exclude, while different profiles' identical child keys
-/// name different files and must NOT reject each other (codex #1613
-/// r2). One serve process owns a profile's sessions dir, so a
-/// process-global set suffices.
+/// Process-global in-flight fork child-key reservations.
 fn fork_reservations() -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>> {
     static RESERVATIONS: OnceLock<std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>> =
         OnceLock::new();
@@ -29595,14 +28497,9 @@ impl Drop for ForkReservation {
     }
 }
 
-/// `session/fork` — branch a NEW session off an existing one, copying
-/// the tail of its history (web parity P3: the book's documented fork
-/// affordance had no wire surface for the SPA; `SessionManager::fork`
-/// existed but had no production caller). MUTATING: writes the child
-/// session (parent tracked via `parent_key`).
-/// Whether `session` is a session of a host-owned app peer (`peer-<slug>` of
-/// a host-bound peer) or any request-context (`peerctx-…`) session. Fails
-/// closed: an unresolvable profile counts as bound for a `peer-` topic.
+/// `session/fork` — branch a NEW session off an existing one, copying the tail of its history (web
+/// parity P3: the book's documented fork affordance had no wire surface for the SPA;
+/// `SessionManager::fork` existed but had no production caller).
 fn session_is_app_peer_bound(
     state: &Arc<AppState>,
     session: &SessionKey,
@@ -29896,15 +28793,9 @@ async fn handle_session_fork(
     send_serialized_rpc_result(ws, id, method, result);
 }
 
-/// UPCR-2026-042 `session/append_message` — record-only history write.
-///
-/// Appends one row through the canonical persist path
-/// (`add_message_once_with_seq`) without starting a turn, calling a model,
-/// or running a tool. Validation is typed: role/content/source/media rules
-/// and the thread-binding matrix (assistant rows bind to an explicit or
-/// most-recent-user thread and are REFUSED, not silently minted, when the
-/// session has no user row; user rows root their own thread; system rows are
-/// not thread-scoped).
+/// `session/append_message` — record-only history write. Appends one row through the canonical
+/// persist path (`add_message_once_with_seq`) without starting a turn, calling a model, or running a
+/// tool.
 async fn handle_session_append_message(
     ws: &WsConnection,
     state: &Arc<AppState>,
@@ -30296,12 +29187,8 @@ async fn handle_thread_graph_get(
     );
 }
 
-/// Per UPCR-2026-011: turn lifecycle introspection backed by the in-memory
-/// active-turn registry AND a durable projection from the ledger
-/// (`turn/started` + terminal `turn/completed` / `turn/error`). Codex's
-/// review asked for the durable backing so a turn the registry has already
-/// evicted (e.g. daemon restart, idle eviction) can still surface a
-/// non-`unknown` state.
+/// Per UPCR-2026-011: turn lifecycle introspection backed by the in-memory active-turn registry AND
+/// a durable projection from the ledger (`turn/started` + terminal `turn/completed` / `turn/error`).
 // The handler consults the ledger AND the active-turn registry under the
 // caller's profile scope and negotiated features — a flat per-request
 // dependency list, not a missing struct.
@@ -30679,16 +29566,8 @@ fn btw_activity_line(notification: &UiNotification) -> Option<String> {
     }
 }
 
-/// `session/btw` — answer a quick aside question out-of-band while the
-/// session's live turn (if any) keeps running. ONE restricted LLM call: no
-/// tools, capped output, hard timeout. The exchange is ephemeral — nothing
-/// is appended to the session history and no notification is emitted, so
-/// the live turn never sees it; the answer rides only on this RPC result.
-///
-/// The provider call runs DETACHED (codex round-1 P1): this fn returns as
-/// soon as the aside is validated and snapshotted, so the connection's read
-/// loop keeps serving interrupts/approvals — and the busy gate actually
-/// gates — while the answer (up to 30s) is produced.
+/// `session/btw` — answer a quick aside question out-of-band while the session's live turn (if any)
+/// keeps running.
 // Connection, ledger, turn registry, and the caller's profile scope arrive
 // as separate per-request pieces — a flat dependency list.
 #[allow(clippy::too_many_arguments)]
@@ -31902,32 +30781,8 @@ async fn handle_content_bulk_delete(
     }
 }
 
-/// Per-field JSON-ESCAPED byte budgets for the memory RPC results
-/// (codex #1621 r1 P1, tightened r2 P1). The REST panel intentionally
-/// serves files up to `memory_panel::MAX_PANEL_FILE_BYTES` (2 MiB), but
-/// an RPC result must fit ONE ~1 MiB WS text frame
-/// (`MAX_TEXT_FRAME_BYTES`) — without a handler-level bound the
-/// outbound framing guard (`preview_oversized_frame`) would splice a
-/// head+tail preview into the largest string while the envelope still
-/// reports success: silent corruption for a document viewer.
-///
-/// Budgets are measured in ESCAPED bytes (r2 P1: a flat raw-byte cap
-/// under-counts — `serde_json` emits SIX bytes (`\u0001`) for a C0
-/// control byte, so a control-heavy file capped by raw length would
-/// still serialize past the frame and re-reach the silent preview).
-/// `cap_index_by_escaped_len` walks the field with serde_json's actual
-/// escaping table, so plain markdown keeps ~the full budget while
-/// pathological content is cut exactly where its wire cost hits it.
-/// Worst-case wire size is therefore the PLAIN SUM of the budgets:
-///   96 (long_term) + 48 (today) + 7×24 (recent) + ~543 (entities —
-///   bounded upstream at ≤ MAX_PANEL_ENTITIES=256 rows: summaries
-///   ≤ 100 raw bytes (`octos_memory::extract_abstract`) → ≤ 600
-///   escaped, names ≤ 255 raw → ≤ 1530 escaped (Unix filenames may
-///   carry C0 controls at 6 wire bytes each), + per-row JSON
-///   overhead) ≈ 855 KiB, under the frame cap with ~169 KiB margin.
-/// Truncation is EXPLICIT: `<field>_truncated` + `<field>_total_bytes`
-/// ride beside every capped field; the content itself is a clean UTF-8
-/// prefix with NO in-band marker.
+/// Per-field JSON-ESCAPED byte budgets for the memory RPC results (codex #1621 r1 P1, tightened r2
+/// P1).
 const MEMORY_RPC_LONG_TERM_BUDGET: usize = 96 * 1024;
 const MEMORY_RPC_TODAY_BUDGET: usize = 48 * 1024;
 const MEMORY_RPC_RECENT_NOTE_BUDGET: usize = 24 * 1024;
@@ -33517,11 +32372,8 @@ fn task_cancel_rpc_error(task_id: &TaskId, error: octos_agent::TaskCancelError) 
     }
 }
 
-/// Wave4-A: resolve the per-session `AdaptiveRouter` (if any) by routing
-/// through the same `resolve_session_profile_runtime` path used by
-/// `session/open` and `turn/start`. Returns `None` for sessions whose
-/// profile has no router attached — single-provider config or
-/// `adaptive_routing.enabled = false`.
+/// Resolve the per-session `AdaptiveRouter` (if any) by routing through the same
+/// `resolve_session_profile_runtime` path used by `session/open` and `turn/start`.
 fn resolve_router_for_session(
     state: &Arc<AppState>,
     session_id: &SessionKey,
@@ -33586,13 +32438,8 @@ fn authorize_router_session_scope(
     ))
 }
 
-/// Wave4-A handler for `router/set_mode`. Parses `params.mode` into the
-/// `AdaptiveMode` enum (lowercase string), dispatches to
-/// `AdaptiveRouter::set_mode`, and returns a typed ack.
-///
-/// Returns `INVALID_PARAMS` for unknown modes and a typed
-/// `runtime_unavailable` data tag when the session has no router (so
-/// the client can disable its mode-switcher UI).
+/// Handler for `router/set_mode`. Parses `params.mode` into the `AdaptiveMode` enum (lowercase
+/// string), dispatches to `AdaptiveRouter::set_mode`, and returns a typed ack.
 async fn handle_router_set_mode(
     ws: &WsConnection,
     state: &Arc<AppState>,
@@ -33658,9 +32505,8 @@ async fn handle_router_set_mode(
     let _ = send_rpc_result(ws, id, value);
 }
 
-/// Wave4-A handler for `router/get_metrics`. Returns the same payload
-/// shape as the `router/status` notification (lane scores, breaker
-/// states, mode, current provider).
+/// Handler for `router/get_metrics`. Returns the same payload shape as the `router/status`
+/// notification (lane scores, breaker states, mode, current provider).
 async fn handle_router_get_metrics(
     ws: &WsConnection,
     state: &Arc<AppState>,
@@ -35106,46 +33952,19 @@ fn fallback_join_review_summary(target: &str, results: &[NativeCodeReviewResult]
     )
 }
 
-/// #1133 — context required to fold a finished AppUI goal turn back
-/// into the goal runtime. Carries the profile id so `record_goal_turn`
-/// and `maybe_complete_goal_from_model` can be invoked once the agent
-/// task returns AND the assistant reply has been persisted into the
-/// per-session `SessionRuntime.sessions` manager.
-///
-/// Mirrors the `loop_id_for_self_paced` plumbing added by #1128 — the
-/// caller (`maybe_spawn_appui_master_continuation_runner`) sets this
-/// to `Some(...)` only when `continuation.reason == GoalContinue`.
-/// Regular turn starts (`turn/start`) pass `None`.
-///
-/// Token accounting is captured from the `done` event the agent task
-/// emits over `progress_rx`, NOT re-read from the session — the agent
-/// reply already carries `tokens_in`/`tokens_out` so we avoid a second
-/// pass through the session history.
+/// Context required to fold a finished AppUI goal turn back into the goal runtime.
 #[derive(Debug, Clone)]
 struct GoalContinuationContext {
     profile_id: String,
-    /// #1666 residue — the cwd-scoped goal STORE identity this continuation was
-    /// enqueued under (`<wire>\u{0}~cwd-<scope>`, or the plain wire id for an
-    /// unscoped/gateway session). The turn itself runs keyed by the plain wire
-    /// id (`params.session_id`) so the ledger/runtime/workspace all resolve
-    /// correctly, but the post-turn accountant (`record_goal_turn`,
-    /// `record_goal_dispatch_timestamp_only`, `maybe_complete_goal_from_model`)
-    /// must address the goal record under THIS scoped key — otherwise a folder
-    /// A goal turn would charge nothing (the wire key finds no scoped goal) and
-    /// recur forever without ever hitting its budget.
+    /// Residue — the cwd-scoped goal STORE identity this continuation was enqueued under
+    /// (`<wire>\u{0}~cwd-<scope>`, or the plain wire id for an unscoped/gateway session).
     goal_session_key: SessionKey,
-    /// #2066 round 2 (codex R1c/R2) — the goal identity this continuation was
-    /// enqueued under (`QueuedMasterContinuation::goal_id`). Used twice: the
-    /// post-claim dispatch recheck refuses to launch when the live goal is no
-    /// longer this incarnation, and the post-turn accountant charges
-    /// goal-id-bound so a mid-turn clear(+recreate) settles the cleared
-    /// goal's tombstone instead of the replacement. `None` for legacy
-    /// persisted continuations without a stamped goal id.
+    /// Round 2 (codex R1c/R2) — the goal identity this continuation was enqueued under
+    /// (`QueuedMasterContinuation::goal_id`).
     bound_goal_id: Option<String>,
-    /// #2066 round 5 (codex fix 1) — the marker incarnation the atomic
-    /// drain-and-claim took for THIS turn. The in-flight heartbeat refreshes
-    /// generation-matched so a stale predecessor turn resuming production
-    /// can never keep a replacement turn's marker alive.
+    /// Round 5 (codex fix 1) — the marker incarnation the atomic drain-and-claim took for THIS turn.
+    /// The in-flight heartbeat refreshes generation-matched so a stale predecessor turn resuming
+    /// production can never keep a replacement turn's marker alive.
     claim_generation: Option<u64>,
 }
 
@@ -35177,14 +33996,9 @@ fn prepare_voice_directives(
     }
 }
 
-/// #1134 — pick the LAST non-empty assistant row after `pre` from a
-/// pre-fetched session history slice.
-///
-/// Walks from the back and skips empty-content rows (assistant
-/// tool-call stubs persisted before the model's final text reply).
-/// Pulled out as a free function so the acceptance test can simulate
-/// the spawn_only / send_file ordering directly without standing up
-/// `run_standalone_turn`.
+/// Pick the LAST non-empty assistant row after `pre` from a pre-fetched session history slice. Walks
+/// from the back and skips empty-content rows (assistant tool-call stubs persisted before the
+/// model's final text reply).
 fn appui_history_last_non_empty_assistant_after(history: &[Message], pre: usize) -> Option<String> {
     history
         .iter()
@@ -35196,24 +34010,9 @@ fn appui_history_last_non_empty_assistant_after(history: &[Message], pre: usize)
         .map(|(_, message)| message.content.clone())
 }
 
-/// #1134 — pick the assistant text that should be fed to
-/// `apply_self_paced_response`.
-///
-/// Prefers `captured_response_content` (the agent_task's EndTurn
-/// payload — the source of truth for `<<loop-next-in: ...>>`). Empty
-/// content is treated as "no reply" so a blank EndTurn does not
-/// stamp a default-delay reschedule and matches the non-empty filter
-/// the session-history fallback applies.
-///
-/// Falls back to `history_fallback` (typically
-/// [`appui_history_last_non_empty_assistant_after`]) only when the
-/// captured content is `None` — i.e. the oneshot didn't fire
-/// (interrupt / agent error / panic). The pre-#1134 shape used
-/// `history_fallback` unconditionally, which is wrong when a
-/// spawn_only / send_file path persists a background assistant row
-/// AFTER the model's final reply: `.last()` selects the background
-/// row and the LLM's reschedule hint never reaches the loop
-/// scheduler.
+/// Pick the assistant text that should be fed to `apply_self_paced_response`. Prefers
+/// `captured_response_content` (the agent_task's EndTurn payload — the source of truth for
+/// `<<loop-next-in: ...>>`).
 fn appui_loop_assistant_reply_for_self_paced(
     captured_response_content: Option<&str>,
     history_fallback: Option<String>,
@@ -35271,10 +34070,9 @@ fn reasoning_effort_from_wire(
 /// child's work (mini4 re-review forensic, 2026-07-17).
 const SPAWN_REPORT_INLINE_CAP_CHARS: usize = 4000;
 
-/// Format a completed background task's REPORT result for injection into the
-/// parent conversation: full text when small, else a bounded preview plus an
-/// actionable pointer at `read_task_output` (which serves the
-/// supervisor-recorded full text — see `TaskSupervisor::record_final_output`).
+/// Format a completed background task's REPORT result for injection into the parent conversation:
+/// full text when small, else a bounded preview plus an actionable pointer at `read_task_output`
+/// (which serves the supervisor-recorded full text — see `TaskSupervisor::record_final_output`).
 fn format_spawn_report_announcement(
     task_label: &str,
     raw_content: &str,
@@ -35318,13 +34116,7 @@ fn normalize_tool_context(value: Option<&str>) -> Option<String> {
     Some(value.to_string())
 }
 
-/// Child-stream coalescing window (#1799 follow-up). A fast child can fire
-/// the spawn `ChildStreamCallback` 100+ times/sec; every fire used to clone
-/// one `agent/output/delta` notification and try-enqueue it onto the bounded
-/// WS writer channel (lossy drop-on-full), so bursts bought
-/// `BackpressureDrop`s. Merging consecutive fragments for up to ~16ms
-/// (≈ one 60fps frame — indistinguishable for a live tail) cuts the enqueue
-/// rate by an order of magnitude.
+/// Child-stream coalescing window (#1799 follow-up).
 const CHILD_STREAM_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 
 /// Flush a merged child-stream frame as soon as it reaches this many bytes,
@@ -35452,14 +34244,7 @@ struct InteractiveSentinelOutcome {
     failure: Option<(&'static str, String)>,
 }
 
-/// evo-goal-verifier M1: the verifier-failure notification the AUTONOMOUS
-/// station emits. Its `session_id` argument is the turn's plain WIRE
-/// session id (`params.session_id`) — the goal record is addressed
-/// separately through the scoped `goal_ctx.goal_session_key` (see the
-/// accountant block) — so no scope stripping is needed here. The
-/// INTERACTIVE station uses `goal_verifier_failure_warning`, which DOES
-/// strip the cwd-scope suffix because its caller holds the turn-pinned
-/// scoped goal key.
+/// Evo-goal-verifier M1: the verifier-failure notification the AUTONOMOUS station emits.
 fn goal_verifier_warning_event(
     session_id: &SessionKey,
     outcome: &crate::autonomy::goal_loop_runtime::GoalVerifierOutcome,
@@ -35586,11 +34371,9 @@ async fn run_interactive_sentinel_completion(
     }
 }
 
-/// #2811 — the live tracker's accumulated input+output spend: the fallback
-/// usage source for a turn whose terminal usage payload never reached the
-/// drain loop (interrupted, or the terminal event was shed past the send
-/// budget). Mirrors input/output tokens only (no cache) — same accounting
-/// surface `interrupted_goal_charge` has always used.
+/// The live tracker's accumulated input+output spend: the fallback usage source for a turn whose
+/// terminal usage payload never reached the drain loop (interrupted, or the terminal event was shed
+/// past the send budget).
 fn tracker_live_spend(tracker: &octos_agent::TokenTracker) -> u64 {
     u64::from(
         tracker
@@ -35603,13 +34386,9 @@ fn tracker_live_spend(tracker: &octos_agent::TokenTracker) -> u64 {
     )
 }
 
-/// #1969 — resolve the token charge for a turn that may have been INTERRUPTED.
-/// The AppUI drain loop breaks on interrupt before the done/error arm folds the
-/// turn's usage into `folded`, so an interrupted goal/peer turn would charge 0.
-/// When interrupted with nothing folded, fall back to the live `tracker` (which
-/// accumulated usage as the turn ran) so the partial spend still charges. A
-/// non-interrupted turn — or one that already folded a nonzero total — is
-/// unchanged.
+/// Resolve the token charge for a turn that may have been INTERRUPTED. The AppUI drain loop breaks
+/// on interrupt before the done/error arm folds the turn's usage into `folded`, so an interrupted
+/// goal/peer turn would charge 0.
 fn interrupted_goal_charge(
     interrupt_observed: bool,
     folded: u64,
@@ -35637,11 +34416,9 @@ pub(crate) fn peer_send_input_occurrence_id(
     format!("{calling_session}/{}/{tool_occurrence_id}", turn_id.0)
 }
 
-/// The read-only block of the other lane's recent turns for a turn on
-/// `session_id` (UPCR-2026-034, the parallel person context with shared
-/// history), or `None` when the session is not a lane of a sharing peer or
-/// the other lane has nothing to show. Each transcript is read under its
-/// persist lock, from where the runtime persists it.
+/// The read-only block of the other lane's recent turns for a turn on `session_id` (UPCR-2026-034,
+/// the parallel person context with shared history), or `None` when the session is not a lane of a
+/// sharing peer or the other lane has nothing to show.
 async fn shared_history_block_for_turn(
     state: &AppState,
     profile: &Arc<crate::runtime::ProfileRuntime>,
@@ -35665,11 +34442,9 @@ async fn shared_history_block_for_turn(
     crate::peers::shared_history::render_block(lane, &rows, max_bytes)
 }
 
-/// UPCR-2026-034: how a running lane turn is doing, for the other lane's
-/// shared-history block: the tail of the text it streamed
-/// ([`btw_live_draft_tail`]) and the approvals (tool names only) or question
-/// it is parked on in `contracts`, the stores its own requesters use. Plain,
-/// short, non-async reads: it never waits on the turn.
+/// How a running lane turn is doing, for the other lane's shared-history block: the tail of the text
+/// it streamed ([`btw_live_draft_tail`]) and the approvals (tool names only) or question it is
+/// parked on in `contracts`, the stores its own requesters use.
 fn running_turn_probe(
     contracts: &Arc<UiProtocolContractStores>,
     session_id: &SessionKey,
@@ -35721,10 +34496,9 @@ fn redact_memory_context_messages(history: &mut [Message]) {
     }
 }
 
-/// UPCR-2026-035: the whole system prompt of a turn on an app peer's session
-/// that is not driven by the peer's host connection. It carries none of the
-/// app's context and none of the profile's (no memory, persona, skills,
-/// instructions or workspace).
+/// The whole system prompt of a turn on an app peer's session that is not driven by the peer's host
+/// connection. It carries none of the app's context and none of the profile's (no memory, persona,
+/// skills, instructions or workspace).
 const WITHHELD_APP_CONTEXT_PROMPT: &str = "You are an assistant. This session belongs \
     to an app, and this connection is not the app's host, so no app context, memory or \
     tools are available here.";
@@ -40769,30 +39543,9 @@ fn build_turn_session_result_from_done(event: &Value) -> Option<TurnSessionResul
     })
 }
 
-/// Cancel every still-running `spawn_only` background task this session
-/// registered, on `turn/interrupt`.
-///
-/// Root cause this closes: a `spawn_only` tool (`run_pipeline` /
-/// `deep_research`) detaches into its OWN `tokio::spawn` whose `JoinHandle` is
-/// dropped, not awaited. The interrupt path's `agent_task.abort()` only stops
-/// the foreground agent loop, so a hung pipeline kept running for minutes
-/// after the user pressed Esc / `/stop`. `supervisor.cancel` fires each task's
-/// cancel token, which the spawn_only worker now races against
-/// (`octos-agent/src/agent/execution.rs`) and drops the in-flight pipeline /
-/// LLM / web_search future at its next poll.
-///
-/// Turns are serialized per session, so the live background tasks belong to
-/// the turn being interrupted. Already-terminal tasks are skipped
-/// (`cancel` would return `AlreadyTerminal`); the call is idempotent.
-///
-/// The current turn's supervisor may be a restored projection of a task whose
-/// producer belongs to an earlier turn. When the session store is available,
-/// route through its execution-owner bridge exactly like explicit `task/cancel`;
-/// cancelling the projection directly while that owner is reachable would fire
-/// only its fresh token while the real producer continued to `Completed`. If
-/// the owner is gone or out of process, the store keeps the same fallback
-/// semantics as explicit `task/cancel`. Without a store the supervisor is the
-/// only available authority, preserving the legacy fallback.
+/// Cancel every still-running `spawn_only` background task this session registered, on
+/// `turn/interrupt`. Root cause this closes: a `spawn_only` tool (`run_pipeline` / `deep_research`)
+/// detaches into its OWN `tokio::spawn` whose `JoinHandle` is dropped, not awaited.
 fn cancel_session_spawn_only_tasks(
     store: Option<&crate::session_actor::SessionTaskQueryStore>,
     supervisor: &octos_agent::TaskSupervisor,
@@ -40885,10 +39638,8 @@ fn classify_runtime_error_message(error: &eyre::Report) -> String {
     outer
 }
 
-/// UPCR-2026-014 follow-up (issue #1332): optional token + session_result
-/// payload threaded from the agent-task `done` event into the lifecycle
-/// terminal emit. Missing on paths with no LLM token data (M9 fixture,
-/// slash-command shortcut, review/start).
+/// Optional token + session_result payload threaded from the agent-task `done` event into the
+/// lifecycle terminal emit.
 #[derive(Debug, Default, Clone)]
 struct TurnCompletionDetails {
     cursor: Option<UiCursor>,
@@ -40901,17 +39652,8 @@ struct TurnCompletionDetails {
     partial_result: Option<TurnErrorPartialResult>,
 }
 
-/// Atomically transition state and emit exactly one terminal event. No-op if
-/// the state is already `Terminal(_)`. See `transition_to_terminal` for the
-/// state-machine details.
-///
-/// `completion_details` is consulted only when `expected_reason` is
-/// `Completed`, except `token_usage`, which also accompanies an error.
-/// Populated on the standalone-turn path
-/// from `done` (input/output tokens + structured token usage + cursor +
-/// per-row identity); left as
-/// `None` for paths that do not run the LLM (slash command, review/start
-/// scatter-join, M9 fixture replays).
+/// Atomically transition state and emit exactly one terminal event. No-op if the state is already
+/// `Terminal(_)`.
 #[allow(clippy::too_many_arguments)]
 /// #48b — the Errored-terminal observability decision: returns the
 /// `malformed_exhausted` event DETAIL (the marker's payload — from just
@@ -41143,16 +39885,8 @@ fn progress_assistant_iteration(event: &Value) -> Option<u32> {
         .and_then(|value| u32::try_from(value).ok())
 }
 
-/// Both ordinary and marker-filtered voice deltas use the producer identity.
-/// Emit one live progress notification as its native canonical v2 envelope.
-///
-/// This is the single lane: assistant/reasoning/tool content is written to the
-/// ledger directly as [`PayloadV2`], never as a legacy `Payload` row projected
-/// later. Assistant deltas keep the producer's iteration identity when one is
-/// present (the canonical persisted row adopts the same id, so streamed deltas
-/// and the persisted finalizer stitch into ONE segment); a delta without an
-/// iteration (e.g. a synthesized subagent line) falls back to the durable
-/// segment ordinal, matching what the persisted-row path would compute.
+/// Both ordinary and marker-filtered voice deltas use the producer identity. Emit one live progress
+/// notification as its native canonical v2 envelope.
 fn envelope_tool_write_path(arguments: &Value) -> Option<String> {
     let path = arguments.get("path")?.as_str()?.trim();
     if path.is_empty() {
@@ -41270,21 +40004,10 @@ fn emit_progress_envelope(
 }
 
 /// Dispatch a single non-terminal progress JSON value out to the WS / ledger.
-///
-/// Extracted from `run_standalone_turn` so the spawn_only post-terminal drain
-/// task (issue #961) can reuse the same fan-out as the main `select!` loop.
-/// The function only handles `_ =>` (non-`done`/`error`) events; callers must
-/// route `"done"` and `"error"` through their own terminal paths.
-///
-/// `saw_delta` is updated to `true` if a `MessageDelta` notification was
-/// produced (callers in the main loop use it to backfill the final assistant
-/// content on the terminal). The drain task passes a discard reference since
-/// it runs strictly after the terminal has already been emitted.
 #[allow(clippy::too_many_arguments)]
-/// #2807 — async so every durable forward parks COOPERATIVELY on the stdio
-/// lane (via the offloaded senders) instead of a blocking `SyncSender::send`
-/// that would pin an executor worker — and park this drain loop before it
-/// can ever reach the terminal gate — while a stdio host reads slowly.
+/// Async so every durable forward parks COOPERATIVELY on the stdio lane (via the offloaded senders)
+/// instead of a blocking `SyncSender::send` that would pin an executor worker — and park this drain
+/// loop before it can ever reach the terminal gate — while a stdio host reads slowly.
 async fn forward_progress_event(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
@@ -41695,42 +40418,15 @@ fn final_assistant_message_for_response(
 }
 
 /// Trimmed-equality predicate shared between the synth-skip helper
-/// (`final_assistant_content_already_persisted`) and the persist-loop
-/// carrier flip (`is_final_assistant_carrier_under_trimmed_equality`).
-///
-/// Both call sites MUST use this same predicate, otherwise a row
-/// that the synth-skip helper recognises as a duplicate carrier
-/// would not flip `final_assistant_persisted` in the persist loop,
-/// causing the `final_send` oneshot to resolve to `None` for
-/// self-paced loops (codex round-1 P2 on PR #1231).
-///
-/// Tool rows return `false` because tool outputs render as chips,
-/// not chat bubbles, so they cannot be the source of (or target of
-/// dedupe against) a duplicate bubble.
-///
-/// Caller is responsible for trimming `trimmed_content` BEFORE the
-/// call. Passing the un-trimmed value is a silent bug: a final
-/// content of `"X "` would not match an iter-N carrier of `"X"`.
+/// (`final_assistant_content_already_persisted`) and the persist-loop carrier flip
+/// (`is_final_assistant_carrier_under_trimmed_equality`).
 fn is_assistant_row_trimmed_equal(message: &Message, trimmed_content: &str) -> bool {
     message.role == MessageRole::Assistant && message.content.trim() == trimmed_content
 }
 
-/// NEW-10 codex round-1 P2 carrier-flip companion: returns true
-/// when the iter-N `message` from `response.messages` is the
-/// trimmed-equal carrier of `response_content` and the synth-skip
-/// helper (`final_assistant_content_already_persisted`) would
-/// recognise it as such.
-///
-/// The persist loop in `handle_chat_turn` calls this to decide
-/// whether to flip `final_assistant_persisted=true` after the
-/// `add_message_with_seq` Ok branch. The pre-#1231 byte-exact
-/// `message.content == response.content` check is a strict subset
-/// of this; this helper extends it to the trimmed case so callers
-/// cover the same set of rows the synth-skip helper deduplicates.
-///
-/// `response_content` is the raw (un-trimmed) value; the helper
-/// trims internally to keep both call sites in lockstep without
-/// the caller having to remember to pre-trim.
+/// NEW-10 codex round-1 P2 carrier-flip companion: returns true when the iter-N `message` from
+/// `response.messages` is the trimmed-equal carrier of `response_content` and the synth-skip helper
+/// (`final_assistant_content_already_persisted`) would recognise it as such.
 fn is_final_assistant_carrier_under_trimmed_equality(
     message: &Message,
     response_content: &str,
@@ -42233,20 +40929,9 @@ fn collect_truncatable_strings(
     }
 }
 
-/// Drop elements from the LARGEST JSON array in `value` to shrink the frame,
-/// keeping the result valid JSON. Returns `true` if it removed at least one
-/// element (so the caller should re-measure and keep iterating); `false` if
-/// there is no array with > 1 element left to shrink.
-///
-/// We remove from the MIDDLE outward (keeping the head and tail of the list, so
-/// a history/timeline still shows its start and end). T-0281: the dropped
-/// middle is replaced by ONE omission-marker element carrying the cumulative
-/// count (`__octos_preview_omitted__{count,head_kept,tail_kept}`), so the client
-/// can render "N rows omitted" instead of mistaking the bounded preview for the
-/// complete history. Preview consumers are generic JSON renderers that display
-/// array elements by shape; the marker is one extra object row, which they
-/// render harmlessly (no element-schema break — a preview is a display
-/// projection, not a typed record stream).
+/// Drop elements from the LARGEST JSON array in `value` to shrink the frame, keeping the result
+/// valid JSON. Returns `true` if it removed at least one element (so the caller should re-measure
+/// and keep iterating); `false` if there is no array with > 1 element left to shrink.
 fn shrink_largest_array(value: &mut Value) -> bool {
     // Locate the path of the largest (by element count) array with > 1 element.
     let mut best: Option<(Vec<PathSeg>, usize)> = None;
@@ -42566,10 +41251,7 @@ fn set_field_at_path(value: &mut Value, path: &[PathSeg], new_value: Value) -> b
     false
 }
 
-/// M15-F5 (#44): build the production server→client notification(s) implied by
-/// a goal/loop autonomy RPC result. Pure, env-free, ledger-free — used both by
-/// the evidence writer and (Codex P2) by the production dispatch so clients
-/// receive the protocol frames even when no soak evidence dir is set.
+/// Build the production server→client notification(s) implied by a goal/loop autonomy RPC result.
 fn autonomy_rpc_notifications(method: &str, result: &Value) -> Vec<UiNotification> {
     use octos_core::ui_protocol::methods;
     use octos_core::ui_protocol::{
@@ -42619,20 +41301,9 @@ fn record_autonomy_rpc_evidence(method: &str, result: &Value) -> Vec<UiNotificat
     autonomy_rpc_notifications(method, result)
 }
 
-/// M15-F5 (#44), Codex P2: emit the server→client `loop/fired` (or
-/// `session/goal/updated`) notification for a SCHEDULED autonomy fire — a
-/// self-paced / fixed-interval / maintenance loop that fires through the
-/// due-loop scheduler, OR a goal continuation. The manual `loop/fire_now` RPC
-/// is handled by `record_autonomy_rpc_evidence`; scheduled fires never pass
-/// through that RPC path, so without this they produced no `loop/fired`
-/// transcript row or loop-ledger entry. Returns the notification(s) to
-/// dispatch and (when an evidence dir is set) appends the matching
-/// loop/goal-ledger line.
-/// #1977 blocker 8 — build the `monitor/fired` notification for a draining
-/// monitor wake continuation (reason `External("monitor_fired")`), reading the
-/// monitor id / name / event count from the continuation metadata the enqueue
-/// stuffed there. `None` for any other continuation. The capability filter
-/// gates the result to connections that negotiated `coding.monitor_runtime.v1`.
+/// Emit the server→client `loop/fired` (or `session/goal/updated`) notification for a SCHEDULED
+/// autonomy fire — a self-paced / fixed-interval / maintenance loop that fires through the due-loop
+/// scheduler, OR a goal continuation.
 fn monitor_fired_notification(
     session_id: &SessionKey,
     profile_id: &str,
@@ -42688,10 +41359,8 @@ fn scheduled_continuation_notifications(
     )
 }
 
-/// M15-F5 (#44), Codex P2: directory-parameterised core of
-/// `scheduled_continuation_notifications`. `dir` is `Some` only when an
-/// evidence dir is active (soak); the ledger write is skipped otherwise. Pure
-/// and env-free so it is unit-testable.
+/// Directory-parameterised core of `scheduled_continuation_notifications`. `dir` is `Some` only when
+/// an evidence dir is active (soak); the ledger write is skipped otherwise.
 fn scheduled_continuation_to_dir(
     dir: Option<&Path>,
     session_id: &SessionKey,
@@ -42739,22 +41408,7 @@ fn scheduled_continuation_to_dir(
     notifications
 }
 
-/// CONTRACT: this helper bypasses the typed `UiNotification` ledger
-/// path and the envelope dual-emit. It exists ONLY for AppUI
-/// supervisor-event methods that are NOT in the M9-γ envelope-superseded
-/// set (e.g. `agent/updated`, `agent/output_delta`,
-/// `agent/artifact_updated`, and the other `WsSupervisorEventSink`
-/// surfaces).
-///
-/// Codex #1336 round-3 BLOCKER 1 (defense in depth): the helper now
-/// REFUSES to dispatch a `method` that is envelope-superseded under the
-/// M9-γ cutover gate — even on legacy connections — to make the
-/// envelope-only contract enforceable by construction. Future callers
-/// who reach for a legacy `message/delta` / `tool/started` / `…` send
-/// via the raw helper fail closed with a debug log instead of leaking
-/// a frame past `direct_send_passes_capability_filter`. Use
-/// [`send_notification_ephemeral`] (typed `UiNotification`) +
-/// [`emit_envelope_for_legacy_notification`] for those methods.
+/// CONTRACT: this helper bypasses the typed `UiNotification` ledger path and the envelope dual-emit.
 fn send_raw_notification_ephemeral(
     ws: &dyn TurnConnection,
     method: &'static str,
@@ -42897,8 +41551,7 @@ async fn transition_to_terminal_settling_steers(
     Some(transition)
 }
 
-/// #2807 — the turn drain loop's terminal forward: same event shape the
-/// sync `send_turn_error` family used to deliver, now through the offloaded
+/// Same event shape the sync `send_turn_error` family used to deliver, now through the offloaded
 /// lifecycle lane so a stalled stdio host reader pins no executor worker.
 async fn send_turn_error_offloaded(
     ws: &dyn TurnConnection,
@@ -42940,9 +41593,8 @@ async fn send_turn_error_with_details_offloaded(
     .await
 }
 
-/// Wave4-A: build a `RouterStatusEvent` from an `AdaptiveRouter` snapshot.
-/// `router` is `None` for sessions without an adaptive router attached;
-/// callers MUST skip emission in that case.
+/// Build a `RouterStatusEvent` from an `AdaptiveRouter` snapshot. `router` is `None` for sessions
+/// without an adaptive router attached; callers MUST skip emission in that case.
 pub(crate) fn build_router_status_event(
     session_id: &SessionKey,
     router: &Arc<octos_llm::AdaptiveRouter>,
@@ -42958,21 +41610,7 @@ pub(crate) fn build_router_status_event(
     }
 }
 
-/// Wave4-A: emit a `RouterStatus` notification on the durable path.
-///
-/// Codex P1: this MUST NOT use lifecycle delivery — `send_lifecycle`
-/// latches the connection as `failed` on backpressure / closed, which
-/// the read loop interprets as "tear down everything". A status pill
-/// frame missing under backpressure is not worth killing the turn.
-/// Durable delivery still ledgers the frame for reconnect-replay but
-/// degrades gracefully under push pressure.
-///
-/// #2811 — the enqueue goes through the offloaded durable lane: both
-/// call sites run on the turn task (pre-turn and post-loop), so a full
-/// stdio queue parks this task cooperatively instead of pinning an
-/// executor worker on a blocking `SyncSender::send`.
-///
-/// No-op when `router` is `None`.
+/// Emit a `RouterStatus` notification on the durable path.
 async fn emit_router_status_durable(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
@@ -43085,12 +41723,8 @@ fn spawn_router_failover_forwarder(
     Some(join)
 }
 
-/// Wave4-A (Codex P1): abort + await the failover forwarder so the
-/// detached task cannot outlive the connection or forward a frame to a
-/// half-torn-down writer. `abort()` is best-effort; the subsequent
-/// `await` is what guarantees the task has actually stopped before
-/// turn cleanup returns. Awaiting an aborted JoinHandle returns a
-/// `JoinError` we ignore.
+/// Abort + await the failover forwarder so the detached task cannot outlive the connection or
+/// forward a frame to a half-torn-down writer.
 async fn stop_failover_forwarder(handle: Option<tokio::task::JoinHandle<()>>) {
     if let Some(handle) = handle {
         handle.abort();
@@ -43104,23 +41738,8 @@ async fn stop_failover_forwarder(handle: Option<tokio::task::JoinHandle<()>>) {
 /// the client to fail the awaiting request id cleanly.
 const RPC_RESPONSE_TOO_LARGE_MESSAGE: &str = "response payload too large to deliver";
 
-/// Build a MINIMAL JSON-RPC error response frame for `id` carrying only a short
-/// static `message` (code `INTERNAL_ERROR` / -32603, NO `data`). It is tiny by
-/// construction, so it fits under [`MAX_TEXT_FRAME_BYTES`] for every realistic
-/// `id`. Returns `None` ONLY if even this minimal envelope is over cap — which
-/// can happen only when the request `id` itself is pathologically huge (inbound
-/// parsing caps the whole request frame at 1 MiB but NOT the id alone, so a
-/// near-cap string id is acceptable). Callers treat that residual `None` as the
-/// absolute last resort (latch the connection failed / close).
-///
-/// CRITICAL (codex DO-NOT-SHIP): this MUST serialize and size-check the envelope
-/// DIRECTLY — it must NOT route through [`frame_for`]/[`preview_oversized_frame`].
-/// The preview pass truncates the largest string field; for a near-cap `id` that
-/// is the `id` itself, which would emit a valid under-cap error under a MODIFIED
-/// id the client never awaited, leaving the original request stranded. The `id`
-/// must be preserved EXACTLY: either the exact-id envelope already fits and we
-/// send it, or it does not and we return `None` (caller fail-closes) — never a
-/// wrong-id reply.
+/// Build a MINIMAL JSON-RPC error response frame for `id` carrying only a short static `message`
+/// (code `INTERNAL_ERROR` / -32603, NO `data`).
 fn minimal_rpc_error_frame(id: Option<String>, message: &'static str) -> Option<WsMessage> {
     let error = RpcError::new(
         octos_core::ui_protocol::rpc_error_codes::INTERNAL_ERROR,
@@ -43231,17 +41850,8 @@ fn send_minimal_rpc_error_fallback(ws: &WsConnection, id: Option<String>) -> Res
     }
 }
 
-/// Push a WebSocket close frame with an explicit status code and reason. The
-/// `writer_loop` forwards the close to the peer and then drains; callers
-/// should `return` immediately after this call.
-///
-/// Used to signal durable auth failure (code 1008 / "auth_expired"). The SPA
-/// bridge (Web PR #114, `auth-context.tsx`) subscribes to close-code 1008 to
-/// invoke `crew:auth_expired`, which clears the cached token and routes to
-/// /login. Callers MUST enqueue this close frame BEFORE any accompanying
-/// `RpcError` envelope: under writer-channel backpressure (capacity-1 with one
-/// slot used), only the first try_send survives, and the close is the
-/// load-bearing signal the SPA listens for (codex BLOCK 2026-05-13).
+/// Push a WebSocket close frame with an explicit status code and reason. The `writer_loop` forwards
+/// the close to the peer and then drains; callers should `return` immediately after this call.
 fn close_ws_with_code(ws: &WsConnection, code: u16, reason: &str) -> Result<(), SendError> {
     let frame = WsMessage::Close(Some(axum::extract::ws::CloseFrame {
         code,
@@ -43250,13 +41860,10 @@ fn close_ws_with_code(ws: &WsConnection, code: u16, reason: &str) -> Result<(), 
     ws.send_lifecycle(frame)
 }
 
-/// Send a scope-validation error back to the caller and, when the error came
-/// from `validate_authenticated_session_scope` (i.e. the connection IS
-/// authenticated and the requested scope doesn't match), accompany it with a
-/// close-code 1008 frame so the SPA `crew:auth_expired` listener fires.
-/// Non-auth scope errors (malformed input, etc.) leave the socket open, and
-/// stdio connections never get the close: they carry no auth identity, and a
-/// Close frame would end the stdio writer loop (#2040).
+/// Send a scope-validation error back to the caller and, when the error came from
+/// `validate_authenticated_session_scope` (i.e. the connection IS authenticated and the requested
+/// scope doesn't match), accompany it with a close-code 1008 frame so the SPA `crew:auth_expired`
+/// listener fires.
 fn send_scope_error(ws: &WsConnection, id: String, error: RpcError) {
     let auth_violation = is_auth_scope_violation(&error);
     // Codex BLOCK (2026-05-13): when the writer channel has just one free slot, the close-code is
@@ -43267,17 +41874,8 @@ fn send_scope_error(ws: &WsConnection, id: String, error: RpcError) {
     let _ = send_rpc_error(ws, Some(id), error);
 }
 
-/// Codex #1336 round-2 BLOCKER 1: per-connection capability filter
-/// applied at the DIRECT-SEND boundary. Mirrors what
-/// [`live_event_passes_capability_filter`] does for the broadcast
-/// forwarder so the per-connection mutual exclusion contract holds
-/// for the originating connection too — not just for other
-/// connections receiving the same event via fan-out.
-///
-/// Returns `true` when the wire frame should be sent on this
-/// connection; `false` when the connection's negotiated feature set
-/// filters it out (e.g. a `projection.envelope.v1` client that must
-/// not receive a legacy `MessageDelta` direct-send).
+/// Codex #1336 round-2 BLOCKER 1: per-connection capability filter applied at the DIRECT-SEND
+/// boundary.
 fn direct_send_passes_capability_filter(
     ws: &dyn TurnConnection,
     event: &UiProtocolLedgerEvent,
@@ -43334,12 +41932,10 @@ fn send_notification_lifecycle(
     finish_lifecycle_send(ws, meta, sent)
 }
 
-/// #2807 — async twin of [`send_notification_lifecycle`] for the turn drain
-/// loop's terminal forwards: identical prep, bookkeeping, and error
-/// semantics (keep the two in lockstep), but the enqueue goes through
-/// [`WsConnection::send_lifecycle_offloaded`], whose stdio lane parks this
-/// task cooperatively instead of pinning an executor worker on a blocking
-/// `SyncSender::send`.
+/// Async twin of [`send_notification_lifecycle`] for the turn drain loop's terminal forwards:
+/// identical prep, bookkeeping, and error semantics (keep the two in lockstep), but the enqueue goes
+/// through [`WsConnection::send_lifecycle_offloaded`], whose stdio lane parks this task
+/// cooperatively instead of pinning an executor worker on a blocking `SyncSender::send`.
 async fn send_notification_lifecycle_offloaded(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
@@ -43352,36 +41948,17 @@ async fn send_notification_lifecycle_offloaded(
     finish_lifecycle_send(ws, meta, sent)
 }
 
-/// #1959 process-global watermark map: SCOPED goal identity → highest
-/// goal-frame generation an admitted `SessionGoalUpdated` /
+/// SCOPED goal identity → highest goal-frame generation an admitted `SessionGoalUpdated` /
 /// `SessionGoalCleared` has recorded.
-///
-/// #2065 — the key is the SCOPED goal-store key resolved via
-/// [`goal_event_watermark_identity`], NOT the plain wire session id the
-/// frames carry. Two cwd scopes can share one wire session id
-/// (`appui.sessions_in_cwd`), and the guard is strictly monotonic per key:
-/// wire-keyed, one scope's later-ALLOCATED clear advanced the watermark
-/// past a sibling scope's earlier-built repaint, so that repaint was
-/// dropped at the guard and the sibling's live goal chip silently stopped
-/// updating. Per-scope identities keep the two streams independent, which
-/// is what the guard's monotonicity assumption requires.
 static GOAL_EVENT_GENERATION_GUARD: OnceLock<StdMutex<HashMap<String, u64>>> = OnceLock::new();
 
 fn goal_event_guard_map() -> &'static StdMutex<HashMap<String, u64>> {
     GOAL_EVENT_GENERATION_GUARD.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-/// #2065 — the #1959 watermark identity for a goal frame: the SCOPED
-/// goal-store key its generation was allocated under (registered
-/// atomically with the allocation by `next_goal_event_generation` — the
-/// producer's BUILD-TIME key, never a later re-resolution of the
-/// last-writer-wins cwd map, which a concurrent open flips). Falls back to
-/// the plain wire session id for unstamped/unregistered generations
-/// (legacy events, hand-built test frames, FIFO-evicted entries) — exactly
-/// the pre-fix behavior for exactly the events that predate the registry.
-///
-/// Takes the orchestrator STATE lock briefly; callers must resolve this
-/// BEFORE taking the guard-map lock (the two never nest).
+/// The SCOPED goal-store key its generation was allocated under (registered atomically with the
+/// allocation by `next_goal_event_generation` — the producer's BUILD-TIME key, never a later
+/// re-resolution of the last-writer-wins cwd map, which a concurrent open flips).
 fn goal_event_watermark_identity(wire_session: &str, generation: u64) -> String {
     default_agent_orchestrator()
         .goal_event_watermark_key(generation)
@@ -43389,17 +41966,7 @@ fn goal_event_watermark_identity(wire_session: &str, generation: u64) -> String 
         .unwrap_or_else(|| wire_session.to_owned())
 }
 
-/// #1959 — per-scope monotonic guard for goal chip events. Returns `false`
-/// (DROP) when a `SessionGoalUpdated` / `SessionGoalCleared` carries a
-/// `generation` that is not greater than the last goal event already emitted
-/// for the same SCOPED goal identity (S3; wire-session fallback for
-/// unregistered generations) — so a stale update that races behind a clear
-/// can never be delivered after it (the client would otherwise resurrect the
-/// cleared chip). Non-goal notifications and legacy `generation == 0` events
-/// (older backend, or events built before #1959) always pass. Both direct-send
-/// boundaries (`send_notification_durable` for the RPC-derived clear,
-/// `send_notification_ephemeral` for the interactive update) funnel through
-/// here, so ordering holds regardless of which path an event takes.
+/// Per-scope monotonic guard for goal chip events.
 fn goal_event_passes_generation_guard(notification: &UiNotification) -> bool {
     let (session, generation) = match notification {
         UiNotification::SessionGoalUpdated(e) => (e.session_id.0.as_str(), e.generation),
@@ -43480,13 +42047,11 @@ fn send_notification_durable(
     finish_durable_send(ws, ledger, meta, sent)
 }
 
-/// #2807 — async twin of [`send_notification_durable`] for the turn drain
-/// loop's durable forwards (the steer settlement inside the terminal gate):
-/// identical prep, metrics, and replay_lossy semantics — keep the two in
-/// lockstep — but the enqueue goes through
-/// [`WsConnection::send_durable_offloaded`], whose stdio lane parks THIS
-/// task cooperatively instead of pinning an executor worker on a blocking
-/// `SyncSender::send`.
+/// Async twin of [`send_notification_durable`] for the turn drain loop's durable forwards (the steer
+/// settlement inside the terminal gate): identical prep, metrics, and replay_lossy semantics — keep
+/// the two in lockstep — but the enqueue goes through [`WsConnection::send_durable_offloaded`],
+/// whose stdio lane parks THIS task cooperatively instead of pinning an executor worker on a
+/// blocking `SyncSender::send`.
 async fn send_notification_durable_offloaded(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
@@ -43499,16 +42064,8 @@ async fn send_notification_durable_offloaded(
     finish_durable_send(ws, ledger, meta, sent)
 }
 
-/// #2815 — budgeted twin of [`send_notification_durable_offloaded`] for the
-/// agent task's own approval/question prompt sends. The caller parks the
-/// agent task — the one task that holds the turn's completion sender — so a
-/// full stdio queue must not hold it past [`PROMPT_SEND_BUDGET`]: past the
-/// budget the send sheds as [`SendError::BackpressureDrop`], the same shape
-/// a full WS queue produces instantly, and the callers' existing
-/// fail-closed arms (cancel + deny / fallback) run. The shed flows through
-/// `finish_durable_send`'s backpressure accounting, so the lossy frame is
-/// disclosed immediately. Dropping the inner future is safe: the offloaded
-/// lane is cancellable at every await with an atomic enqueue (#2065).
+/// Budgeted twin of [`send_notification_durable_offloaded`] for the agent task's own
+/// approval/question prompt sends.
 async fn send_notification_durable_offloaded_budgeted(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
@@ -43639,13 +42196,11 @@ fn send_ledger_event_durable(
     }
 }
 
-/// Async twin of [`send_ledger_event_durable`] for the live-forwarder task
-/// (#2065): identical prep, metrics, and
-/// `replay_lossy` semantics — keep the two in lockstep — but the enqueue
-/// goes through [`WsConnection::send_durable_offloaded`], whose stdio lane
-/// parks THIS task cooperatively (non-blocking probe + async sleep) instead
-/// of a blocking `SyncSender::send` — never an executor-worker stall, and
-/// cancellable with an atomic enqueue so abort+join leaves nothing
+/// Async twin of [`send_ledger_event_durable`] for the live-forwarder task (#2065): identical prep,
+/// metrics, and `replay_lossy` semantics — keep the two in lockstep — but the enqueue goes through
+/// [`WsConnection::send_durable_offloaded`], whose stdio lane parks THIS task cooperatively
+/// (non-blocking probe + async sleep) instead of a blocking `SyncSender::send` — never an
+/// executor-worker stall, and cancellable with an atomic enqueue so abort+join leaves nothing
 /// detached in flight.
 async fn send_ledger_event_durable_offloaded(
     ws: &dyn TurnConnection,
@@ -43843,11 +42398,8 @@ fn emit_replay_lossy_opportunistic(
     }
 }
 
-/// #2807 — deliver the agent task's terminal event into the shared progress
-/// channel under [`TERMINAL_SEND_BUDGET`]. On a stalled consumer the send is
-/// shed and counted into the turn's drop counter (surfaced as
-/// `replay_lossy` at the turn boundary); the drain loop's completion-signal
-/// arm then terminates the turn with `terminal_lost` instead of parking.
+/// Deliver the agent task's terminal event into the shared progress channel under
+/// [`TERMINAL_SEND_BUDGET`].
 async fn deliver_terminal_progress_event(
     tx: &tokio::sync::mpsc::Sender<String>,
     progress_dropped: &AtomicU64,

@@ -11,11 +11,8 @@ pub(super) fn warn_ledger_failure(context: &'static str, error: &LedgerError) {
     );
 }
 
-/// Shared prep of the sync/async lifecycle delivery twins (#2807): ledger
-/// append, v2 projection, capability filter, frame assembly. Returns the
-/// wire frame to enqueue plus its [`SendMeta`]. `Ok(None)` =
-/// fully handled without touching the wire (the v2 forwarder lane, or a
-/// capability-filtered event), so there is nothing to enqueue.
+/// Shared prep of the sync/async lifecycle delivery twins (#2807): ledger append, v2 projection,
+/// capability filter, frame assembly.
 pub(super) fn prepare_lifecycle_send(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
@@ -60,14 +57,8 @@ pub(super) fn prepare_lifecycle_send(
         .try_append_notification_from(notification, ws.connection_id())
         .map_err(|error| SendError::LifecycleFailure(error.to_string()))?;
     let cursor = event.cursor.clone();
-    // Codex #1336 round-2 BLOCKER 1: apply the per-connection
-    // capability filter at the direct-send boundary. Without this, a
-    // connection that negotiated `projection.envelope.v1` would still
-    // receive direct-sent legacy `TurnCompleted` lifecycle frames,
-    // violating the γ cutover gate's mutual exclusion contract. The
-    // ledger append above still happens so the canonical envelope
-    // emit (via `ledger.emit_envelope` on the same handler path)
-    // delivers via the broadcast forwarder.
+    // Codex #1336 round-2 BLOCKER 1: apply the per-connection capability filter at the direct-send
+    // boundary.
     let projected = project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor);
     let event_for_wire = context_event_for_features(projected.unwrap_or(event.event), features);
     let delivery_metric = ui_protocol_delivery_metric(&event_for_wire);
@@ -87,11 +78,8 @@ pub(super) fn prepare_lifecycle_send(
     )))
 }
 
-/// Shared prep of the sync/async durable delivery twins (#2807): goal guard,
-/// evidence recording, forwarder-lane routing, ledger append, v2 projection,
-/// capability filter, frame assembly. Returns the wire frame to enqueue plus
-/// its [`SendMeta`]. `Ok(None)` = fully handled without touching the wire,
-/// so there is nothing to enqueue.
+/// Shared prep of the sync/async durable delivery twins (#2807): goal guard, evidence recording,
+/// forwarder-lane routing, ledger append, v2 projection, capability filter, frame assembly.
 pub(super) fn prepare_durable_send(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
@@ -135,16 +123,8 @@ pub(super) fn prepare_durable_send(
     {
         return Ok(None);
     }
-    // Codex #1336 round-2 BLOCKER 1: apply the per-connection
-    // capability filter at the direct-send boundary. A connection
-    // that negotiated `projection.envelope.v1` must not receive
-    // direct-sent legacy notifications (for example,
-    // `ToolStarted` / `ToolProgress` / `ToolCompleted`,
-    // `FileAttached`, etc.) — the canonical envelopes emitted by
-    // `ledger.emit_envelope` reach the same connection via the live
-    // forwarder. Ledger append still occurs above so OTHER
-    // connections (without the feature) receive the legacy shape via
-    // their own forwarders.
+    // Codex #1336 round-2 BLOCKER 1: apply the per-connection capability filter at the direct-send
+    // boundary.
     let features = ws.snapshot_live_features();
     let projected = project_lifecycle_event_to_v2_wire(ledger, &event.event, &event.cursor);
     let event_for_wire = context_event_for_features(projected.unwrap_or(event.event), features);

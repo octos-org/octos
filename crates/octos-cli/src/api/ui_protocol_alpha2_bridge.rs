@@ -22,15 +22,9 @@ use octos_core::ui_protocol::{ToolProgressEvent, TurnId, UiNotification};
 
 use super::ui_protocol_ledger::UiProtocolLedger;
 
-/// Decorator that delegates every event to its `inner` reporter (the SSE
-/// channel reporter, in α-2's coexistence wiring) AND mirrors
-/// `ProgressEvent::ToolProgress` onto the M9 ledger as a
-/// `tool/progress.v1` notification so connected WebSocket subscribers
-/// observe the same event.
-///
-/// Construction is cheap — `Arc<UiProtocolLedger>` is already
-/// process-singleton (see `ui_protocol_transport::event_ledger`), so wrapping costs
-/// one pointer copy per turn.
+/// Decorator that delegates every event to its `inner` reporter (the SSE channel reporter, in α-2's
+/// coexistence wiring) AND mirrors `ProgressEvent::ToolProgress` onto the M9 ledger as a
+/// `tool/progress.v1` notification so connected WebSocket subscribers observe the same event.
 pub(super) struct LedgerToolProgressReporter {
     inner: Arc<dyn ProgressReporter>,
     ledger: Arc<UiProtocolLedger>,
