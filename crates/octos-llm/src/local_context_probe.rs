@@ -742,6 +742,18 @@ impl LlmProvider for LocalContextProbe {
         self.inner.provider_metadata_for_index(provider_index)
     }
 
+    fn provider_lane_count(&self) -> usize {
+        self.inner.provider_lane_count()
+    }
+
+    fn supports_semantic_checkpoint_hints(&self) -> bool {
+        self.inner.supports_semantic_checkpoint_hints()
+    }
+
+    fn api_style(&self) -> Option<crate::provider::ApiStyle> {
+        self.inner.api_style()
+    }
+
     fn export_metrics(&self) -> Option<serde_json::Value> {
         self.inner.export_metrics()
     }

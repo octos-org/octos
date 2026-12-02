@@ -92,11 +92,13 @@ fn credential_endpoint(
                 octos_llm::registry::anthropic_api_type_default_root(entry)
                     .unwrap_or("https://api.anthropic.com"),
             ),
-            Some("responses") => Some("https://api.openai.com/v1"),
+            Some("responses" | "responses_ws") => {
+                entry.default_base_url.or(Some("https://api.openai.com/v1"))
+            }
             _ => entry.default_base_url,
         }
     })?;
-    let migrated = if matches!(api_type, Some("anthropic" | "responses")) {
+    let migrated = if matches!(api_type, Some("anthropic" | "responses" | "responses_ws")) {
         None
     } else {
         entry.and_then(|entry| octos_llm::registry::migrated_lane_base_url(entry, root))

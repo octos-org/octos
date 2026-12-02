@@ -43,7 +43,8 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     // (no custom base_url set, which would indicate a compatible provider).
     let is_openai_direct = p.base_url.is_none();
     if is_openai_direct && is_responses_capable(&model) {
-        let mut provider = OpenAIResponsesProvider::new(&key, &model);
+        let mut provider =
+            OpenAIResponsesProvider::new(&key, &model).with_response_continuation(true);
         if let Some((t, c)) = http_timeout {
             provider = provider.with_http_timeout(t, c);
         }
