@@ -44175,11 +44175,11 @@ async fn run_standalone_turn(
                         octos_agent::progress::TurnWriteSink::invalidate(capture.as_ref());
                     }
                     let capture = capture.clone();
-                    if let Err(err) = tokio::task::spawn_blocking(move || capture.seal())
+                    if let Err(err) = tokio::task::spawn_blocking(move || capture.save_images())
                         .await
                         .unwrap_or_else(|join| Err(std::io::Error::other(join)))
                     {
-                        tracing::warn!(%err, "could not persist turn write evidence");
+                        tracing::warn!(%err, "could not save turn file images");
                     }
                 }
                 // Keep continuation admission out of the terminal→receipt gap.

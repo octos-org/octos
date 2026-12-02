@@ -1,12 +1,8 @@
-//! Server-owned evidence for a completed Code turn. The native tools see a
-//! synchronous recorder; agent output and client-supplied paths never enter it.
+//! File images recorded by native tools during a writable Code turn.
 use super::*;
 use octos_agent::progress::{FileImage, TurnWriteSink};
 use octos_core::ui_protocol::{TurnCommitApplyParams, TurnCommitPrepareParams};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
 use std::path::Component;
 
 type Images = BTreeMap<PathBuf, (FileImage, FileImage)>;
@@ -24,58 +20,30 @@ struct Recording {
     invalid: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Evidence {
-    workspace: PathBuf,
-    checkout: Checkout,
-    images: Images,
-    complete: bool,
-}
-
-/// Keep a renamed, replaced or newly initialized checkout from inheriting a
-/// turn's proof even if its canonical spelling and file bytes happen to match.
-#[derive(Serialize, Deserialize, PartialEq, Eq, Copy, Clone)]
-struct Checkout {
-    workspace: (u64, u64),
-    git: Option<(u64, u64)>,
-}
-
-fn checkout(root: &Path) -> std::io::Result<Checkout> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = root.symlink_metadata()?;
-        let git = match root.join(".git").symlink_metadata() {
-            Ok(meta) => Some((meta.dev(), meta.ino())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        Ok(Checkout {
-            workspace: (meta.dev(), meta.ino()),
-            git,
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-}
-
 pub(super) struct Capture {
     workspace: PathBuf,
-    checkout: Checkout,
     directory: PathBuf,
-    // Taking this Option freezes the completed tool run. Unsealed captures
-    // vanish on abort or restart and never authorize a review.
     recording: std::sync::Mutex<Option<Recording>>,
 }
 
-fn directory(data: &Path, profile: &str, session: &SessionKey, turn: &TurnId) -> PathBuf {
-    let key = serde_json::to_vec(&(profile, session)).expect("string session key");
-    data.join(".turn-commits")
-        .join(format!("{:x}", Sha256::digest(key)))
-        .join(turn.0.to_string())
+// A session can be reopened at another workspace. Its previous turn's relative
+// file names only apply to the workspace in which the tools recorded them.
+fn directory(
+    data: &Path,
+    profile: &str,
+    session: &SessionKey,
+    workspace: &Path,
+    turn: &TurnId,
+) -> Option<PathBuf> {
+    use octos_bus::SessionManager;
+    let component = |s: &str| SessionManager::bounded_session_file_name(&SessionKey(s.to_owned()));
+    Some(
+        data.join(".turn-commits")
+            .join(component(profile))
+            .join(SessionManager::bounded_session_file_name(session))
+            .join(component(workspace.to_str()?))
+            .join(turn.0.to_string()),
+    )
 }
 
 fn image_bytes(image: &FileImage) -> usize {
@@ -93,76 +61,63 @@ impl Capture {
         turn: &TurnId,
         workspace: &Path,
     ) -> Option<Arc<Self>> {
+        if !cfg!(unix) {
+            return None;
+        }
         let workspace = workspace.canonicalize().ok()?;
         let data = data.canonicalize().ok()?;
-        let directory = directory(&data, profile, session, turn);
+        let directory = directory(&data, profile, session, &workspace, turn)?;
         if directory.starts_with(&workspace) || workspace.starts_with(data.join(".turn-commits")) {
             return None;
         }
-        let checkout = checkout(&workspace).ok()?;
-        if !reserve_directory(&directory).ok()? {
-            return None;
+        let mut dirs = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
+        }
+        dirs.recursive(true).create(directory.parent()?).ok()?;
+        match dirs.recursive(false).create(&directory) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Two tool runs with the same client-supplied turn ID cannot be attributed.
+                discard_images(&directory);
+                return None;
+            }
+            Err(_) => return None,
         }
         Some(Arc::new(Self {
             workspace,
-            checkout,
             directory,
             recording: std::sync::Mutex::new(Some(Recording::default())),
         }))
     }
 
-    pub(super) fn seal(&self) -> std::io::Result<()> {
-        let Some(recording) = self
-            .recording
-            .lock()
-            .map_err(|_| std::io::Error::other("incomplete turn evidence"))?
-            .take()
-        else {
+    pub(super) fn save_images(&self) -> std::io::Result<()> {
+        let mut state = self.recording.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(recording) = state.take() else {
             return Ok(());
         };
-        let complete = !recording.invalid && recording.pending.is_empty();
-        let images = if complete {
-            recording.images
-        } else {
-            BTreeMap::new()
-        };
-        let evidence = Evidence {
-            workspace: self.workspace.clone(),
-            checkout: self.checkout,
-            images,
-            complete,
-        };
+        if recording.invalid || !recording.pending.is_empty() || recording.images.is_empty() {
+            return Ok(());
+        }
+        // Keep this lock until the rename so a late invalidation can remove the saved file.
         let mut tmp = tempfile::NamedTempFile::new_in(&self.directory)?;
-        serde_json::to_writer(&mut tmp, &evidence)?;
+        serde_json::to_writer(&mut tmp, &recording.images)?;
         tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(self.directory.join("writes.json"))?;
+        tmp.persist(self.directory.join("images.json"))?;
         #[cfg(unix)]
         std::fs::File::open(&self.directory)?.sync_all()?;
         Ok(())
     }
 }
 
-fn reserve_directory(directory: &Path) -> std::io::Result<bool> {
-    let parent = directory.parent().expect("turn directory");
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+fn discard_images(dir: &Path) {
+    if let Err(err) = std::fs::remove_file(dir.join("images.json"))
+        && err.kind() != std::io::ErrorKind::NotFound
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        tracing::warn!(%err, "could not discard turn file images");
     }
-    builder.create(parent)?;
-    // Client-chosen turn IDs can recur. A second lifecycle under an old ID
-    // must invalidate both reviews instead of inheriting previously sealed proof.
-    match builder.recursive(false).create(directory) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::File::create(directory.join("ambiguous"))?.sync_all()?;
-            return Ok(false);
-        }
-        Err(e) => return Err(e),
-    }
-    Ok(true)
 }
 
 impl TurnWriteSink for Capture {
@@ -227,10 +182,8 @@ impl TurnWriteSink for Capture {
             .as_mut()
         {
             rec.invalid = true;
-        } else if let Err(err) =
-            std::fs::File::create(self.directory.join("ambiguous")).and_then(|file| file.sync_all())
-        {
-            tracing::warn!(%err, "could not invalidate closed turn evidence");
+        } else {
+            discard_images(&self.directory);
         }
     }
 }
@@ -276,7 +229,7 @@ pub(super) async fn respond(
     let result = if transport != "ws" || ws.is_external() {
         Err(error(DENIED))
     } else {
-        execute(state, authenticated, routed, transport, op).await
+        execute(state, authenticated, routed, op).await
     };
     match result {
         Ok(value) => {
@@ -292,7 +245,6 @@ async fn execute(
     state: &Arc<AppState>,
     authenticated: Option<&str>,
     routed: Option<&str>,
-    transport: &str,
     op: Operation,
 ) -> Result<Value, RpcError> {
     let (session, turn) = match &op {
@@ -362,15 +314,15 @@ async fn execute(
     }
     let private =
         crate::runtime::chat_workspace::pinned_server_root().map_err(|_| error(UNAVAILABLE))?;
-    let dir = directory(&private, &profile_id, &session, &turn);
     let workspace = runtime.workspace_root.clone();
-    let owner =
-        serde_json::to_vec(&(transport, authenticated, &profile_id)).expect("string principal");
     tokio::task::spawn_blocking(move || {
         // Keep both authorization and turn admission through publication even
         // if the requesting transport goes away before the worker completes.
         let _guards = (authorization, reservation);
-        let result = publish(&dir, &workspace, &owner, &op).map_err(error)?;
+        let workspace = workspace.canonicalize().map_err(|_| error(UNAVAILABLE))?;
+        let dir = directory(&private, &profile_id, &session, &workspace, &turn)
+            .ok_or_else(|| error(UNAVAILABLE))?;
+        let result = publish(&dir, &workspace, &op).map_err(error)?;
         let Value::Object(mut obj) = result else {
             return Err(error(UNAVAILABLE));
         };
@@ -382,56 +334,15 @@ async fn execute(
     .map_err(|_| error(UNAVAILABLE))?
 }
 
-fn publish(
-    dir: &Path,
-    workspace: &Path,
-    owner: &[u8],
-    op: &Operation,
-) -> Result<Value, &'static str> {
-    let workspace = workspace.canonicalize().map_err(|_| UNAVAILABLE)?;
-    let dir = dir.canonicalize().map_err(|_| UNAVAILABLE)?;
-    if dir.starts_with(&workspace)
-        || dir
-            .join("ambiguous")
-            .try_exists()
-            .map_err(|_| UNAVAILABLE)?
-    {
-        return Err(UNAVAILABLE);
-    }
-    let file = std::fs::File::open(dir.join("writes.json")).map_err(|_| UNAVAILABLE)?;
-    let evidence: Evidence = serde_json::from_reader(file).map_err(|_| UNAVAILABLE)?;
-    if !evidence.complete || evidence.workspace != workspace {
-        return Err(UNAVAILABLE);
-    }
-    if checkout(&workspace).map_err(|_| UNAVAILABLE)? != evidence.checkout {
-        return Err("turn_commit_stale");
-    }
-    let owner_path = dir.join("principal");
-    if !owner_path.try_exists().map_err(|_| UNAVAILABLE)? {
-        if matches!(op, Operation::Apply(_)) {
-            return Err("turn_commit_stale");
-        }
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|_| UNAVAILABLE)?;
-        tmp.write_all(owner)
-            .and_then(|_| tmp.as_file().sync_all())
-            .map_err(|_| UNAVAILABLE)?;
-        if let Err(err) = tmp.persist_noclobber(&owner_path)
-            && err.error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(UNAVAILABLE);
-        }
-    }
-    if std::fs::read(owner_path).map_err(|_| UNAVAILABLE)? != owner {
-        return Err(DENIED);
-    }
+fn publish(dir: &Path, workspace: &Path, op: &Operation) -> Result<Value, &'static str> {
+    let file = std::fs::File::open(dir.join("images.json")).map_err(|_| UNAVAILABLE)?;
+    let images: Images = serde_json::from_reader(file).map_err(|_| UNAVAILABLE)?;
     match op {
-        Operation::Prepare(_) => {
-            octos_agent::turn_commit::prepare(&workspace, &dir, &evidence.images)
-        }
+        Operation::Prepare(_) => octos_agent::turn_commit::prepare(workspace, dir, &images),
         Operation::Apply(p) => octos_agent::turn_commit::apply(
-            &workspace,
-            &dir,
-            &evidence.images,
+            workspace,
+            dir,
+            &images,
             &p.review_id,
             &p.message,
             p.new_branch.as_deref(),
@@ -512,10 +423,16 @@ mod tests {
         let begin = || Capture::new(data.path(), "alice", &session, &turn, repo.path());
         if cfg!(unix) {
             let first = begin().unwrap();
-            first.seal().unwrap();
-            assert!(first.directory.join("writes.json").is_file());
+            let token = first.begin(&repo.path().join("note.txt")).unwrap();
+            let after = FileImage::File {
+                content: "changed".to_owned(),
+                executable: false,
+            };
+            first.finish(&token, FileImage::Absent, after);
+            first.save_images().unwrap();
+            assert!(first.directory.join("images.json").is_file());
             assert!(begin().is_none());
-            assert!(first.directory.join("ambiguous").is_file());
+            assert!(!first.directory.join("images.json").exists());
         } else {
             assert!(begin().is_none());
             assert!(!data.path().join(".turn-commits").exists());
