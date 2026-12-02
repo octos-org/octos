@@ -78,6 +78,7 @@ enum CachedPermission {
     Read(PermissionResult),
     FailedWrite {
         error: SessionPermissionError,
+        #[cfg(feature = "api")]
         path: PathBuf,
     },
 }
@@ -195,6 +196,7 @@ impl SessionPermissionProfileStore {
         };
     }
 
+    #[cfg(feature = "api")]
     pub(crate) async fn reread_failed_write(
         &self,
         data_dir: &Path,
@@ -846,6 +848,7 @@ pub fn persist_session_permission(
             let failure = if !replaced && error.kind == "session_permission_io" {
                 CachedPermission::FailedWrite {
                     error: error.clone(),
+                    #[cfg(feature = "api")]
                     path,
                 }
             } else {
