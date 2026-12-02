@@ -1,6 +1,5 @@
-//! Pure wire helpers for the agent orchestrator (A-03).
-//! Error constructors, parsers, and string/key formatting with no
-//! orchestrator state access.
+//! Pure wire helpers for the agent orchestrator: error constructors, parsers,
+//! and key formatting with no orchestrator state access.
 
 use super::*;
 
@@ -23,9 +22,7 @@ pub(crate) fn now_ms_u64() -> u64 {
     now_ms().try_into().unwrap_or(0)
 }
 
-/// Sanitize a `goal_id` for use as a ledger filename. Goal ids are uuids in
-/// practice, but we strip anything that isn't alphanumeric / `-` / `_` so a
-/// hostile or legacy id cannot escape the ledger dir.
+/// Restrict a `goal_id` to `[A-Za-z0-9_-]` so it cannot escape the ledger dir.
 pub(crate) fn sanitize_filename_for_ledger(goal_id: &str) -> String {
     goal_id
         .chars()
@@ -39,11 +36,8 @@ pub(crate) fn sanitize_filename_for_ledger(goal_id: &str) -> String {
         .collect()
 }
 
-/// #1967 — the resolution text a timed-out escalation records: `[timeout]
-/// <default_action>` when the producer declared what the peer would do,
-/// `[timeout] expired` otherwise — so an audit can tell an answered row
-/// (`[answer]`/`[approval]`), an abandoned one (`[closed]`) and an expired
-/// one apart at a glance.
+/// `[timeout] <default_action>` when the producer declared one, else
+/// `[timeout] expired`.
 pub(crate) fn escalation_timeout_resolution(default_action: Option<&str>) -> String {
     format!("[timeout] {}", default_action.unwrap_or("expired"))
 }
@@ -95,9 +89,7 @@ pub(crate) fn autonomy_error(
     RpcError::new(autonomy_error_code(kind), message).with_data(Value::Object(data))
 }
 
-/// #1977 blocker 6 — the typed `monitor_invalid_spec` RPC error for the raw
-/// dispatch layer (e.g. an unknown `mode`), matching the shape `create_monitor`
-/// produces when [`crate::autonomy::monitor_runtime::MonitorSpec::validate`] fails.
+/// Typed `monitor_invalid_spec` error, same shape `create_monitor` returns.
 pub(crate) fn monitor_invalid_spec_error(
     session_id: &SessionKey,
     profile_id: &str,
@@ -161,11 +153,8 @@ pub(crate) fn is_agent_terminal_status(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "interrupted" | "closed")
 }
 
-/// Gap-1 step 3: explicit `ChildCompleted` dedupe key, symmetric to the
-/// failure key `external/<kind>/<session>/<task_id>`. Keyed on stable
-/// identity only (group + session + agent_id) so metadata drift
-/// (status/summary/nickname/role) never splits the dedupe across the
-/// strangler double-delivery or repeated terminal marks.
+/// `ChildCompleted` dedupe key on stable identity only (group + session +
+/// agent_id), so metadata drift never splits repeated terminal marks.
 pub(crate) fn child_completed_dedupe_key(
     group_id: &str,
     session_id: &str,
@@ -174,10 +163,8 @@ pub(crate) fn child_completed_dedupe_key(
     format!("child/{group_id}/{session_id}/{agent_id}")
 }
 
-/// Build the `ChildCompleted` request for one terminal agent. Shared by the
-/// first-delivery and status-correction arms of
-/// `enqueue_agent_terminal_continuations` so both enqueue byte-identical
-/// request shapes (#1707 round 3).
+/// `ChildCompleted` request for one terminal agent (first delivery and
+/// status correction share it).
 pub(crate) fn build_child_terminal_request(
     agent: &AutonomyAgentRecord,
     group_id: &str,
@@ -191,23 +178,12 @@ pub(crate) fn build_child_terminal_request(
         SystemTime::now(),
     )
     .with_child_agent_id(agent.agent_id.clone())
-    // Gap-1 step 3: explicit success dedupe key, symmetric to the failure
-    // key `external/<kind>/<session>/<task_id>`. Keyed ONLY on stable
-    // identity (group + session + agent_id) so repeated terminal marks of
-    // the same agent (live + cascade + orphan-sweep, AND the strangler's
-    // legacy on_change + unified on_terminal double-delivery) collapse to
-    // one ChildCompleted continuation via `pending_by_key` — independent of
-    // metadata drift (status/summary/nickname/role), which the auto-derived
-    // `stable_dedupe_key` would otherwise fold into the key and split into
-    // distinct entries.
     .with_dedupe_key(child_key.to_owned())
     .with_metadata("status", agent.status.clone())
     .with_metadata("nickname", agent.nickname.clone())
     .with_metadata("role", agent.role.clone());
-    // #1707: stamp the child's workspace so a future drain-site guard can drop
-    // a continuation replayed under a wire session key that has since been
-    // rebound to a DIFFERENT project (sessions_in_cwd reuse). Self-describing;
-    // no behavior change on its own.
+    // Stamp the child's workspace so the drain can drop a replay whose wire key
+    // was rebound to a different project.
     if let Some(scope) = agent.workspace_scope.as_ref() {
         child = child.with_metadata("workspace_scope", scope.key().to_owned());
     }
@@ -220,21 +196,8 @@ pub(crate) fn build_child_terminal_request(
     child
 }
 
-/// Explicit `LoopFire` dedupe key shared by BOTH enqueue paths — the
-/// manual `control_loop(FireNow)` arm and the scheduled
-/// `enqueue_due_loop_continuations` tick. Keyed ONLY on stable identity
-/// (group + profile + loop_id): the auto-derived `stable_dedupe_key`
-/// folds every metadata pair into the key, and the two paths' metadata
-/// deliberately differs (`scheduled_for_ms` exists only on the tick;
-/// maintenance loops resolve prompt / prompt_source at fire time vs the
-/// legacy "record" label), so a fire_now racing the tick used to MISS
-/// `pending_by_key` and enqueue a SECOND LoopFire — two turns for one
-/// due moment. The identity key makes whichever path lands second
-/// collapse as a Duplicate while a fire is pending-and-unclaimed.
-/// Distinct due moments are unaffected: LoopFire is not `External`, so
-/// a CLAIMED (drained) key leaves `pending_by_key` immediately and the
-/// next due moment re-enqueues freely (see the recently-claimed guard
-/// scoping in `master_continuation_scheduler.rs`).
+/// `LoopFire` dedupe key on stable identity (group + profile + loop_id), shared
+/// by `fire_now` and the scheduled tick so a race between them collapses.
 pub(crate) fn loop_fire_dedupe_key(group_id: &str, profile_id: &str, loop_id: &str) -> String {
     format!("loop_fire/{group_id}/{profile_id}/{loop_id}")
 }
@@ -293,7 +256,6 @@ pub(crate) fn supervisor_metadata_bool(metadata: &SupervisorMetadata, key: &str)
 
 pub(crate) fn supervisor_metadata_for_agent(agent: &AutonomyAgentRecord) -> SupervisorMetadata {
     let mut metadata = SupervisorMetadata::new();
-    // Explicit null also replaces an older scoped snapshot on a checked update.
     metadata.insert(
         "workspace_scope".into(),
         json!(agent.workspace_scope.as_ref().map(WorkspaceScope::key)),
