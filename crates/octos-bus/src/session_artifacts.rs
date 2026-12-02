@@ -902,47 +902,101 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
-    fn read_present(data_dir: &Path, reference: &str, policy: ArtifactRetentionPolicy) -> Vec<u8> {
-        use std::io::Read;
-        let opened = open_delivered_download(data_dir, &key(), reference, policy).unwrap();
-        let DeliveredDownloadOpen::Present { mut file, .. } = opened else {
-            panic!("expected present delivered download");
+    fn stored_fixture() -> (tempfile::TempDir, tempfile::TempDir, String) {
+        let tenant = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reference = external_reference(project.path(), "a.txt", b"a");
+        store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&reference));
+        (tenant, project, reference)
+    }
+
+    fn store_one(root: &Path, reference: &str, max_bytes: u64) {
+        let policy = ArtifactRetentionPolicy {
+            max_bytes,
+            max_entries: None,
         };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).unwrap();
-        bytes
+        store_delivered_copies_with_policy(root, &key(), &[reference.to_owned()], policy);
+    }
+
+    fn open_download(root: &Path, reference: &str) -> std::io::Result<DeliveredDownloadOpen> {
+        open_delivered_download(root, &key(), reference, ArtifactRetentionPolicy::default())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rolled_back_redelivery_keeps_the_original_editable_across_retries() -> eyre::Result<()>
+    {
+        use crate::session::delivery::{DeliveryEditRequest, DeliveryWorkspace};
+        use octos_core::{Message, ThreadId, gateway::DeliveryFileStamp};
+        let tenant = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let root = project.path().canonicalize()?;
+        let reference = external_reference(&root, "notes.md", b"# draft");
+        let stamp =
+            DeliveryFileStamp::from_metadata(&root.metadata()?, &std::fs::metadata(&reference)?);
+        let mut sessions = crate::SessionManager::open(tenant.path())?;
+        let session = key();
+        let workspace = DeliveryWorkspace::open(&root)?.try_edit()?;
+        let mut revisions = Vec::new();
+        for id in ["first", "second"] {
+            let id = octos_core::ClientMessageId::new(id);
+            let mut reply = Message::assistant_with_thread("draft", ThreadId::rooted_at(&id));
+            reply.media.push(reference.clone());
+            let prompt = Message::user_rooting_thread("send notes", id);
+            sessions.add_message_with_seq(&session, prompt).await?;
+            sessions
+                .add_workspace_delivery(&session, reply, root.clone(), stamp)
+                .await?;
+            let origin = sessions
+                .committed_delivery(&session, workspace.workspace(), &reference)
+                .await?
+                .unwrap();
+            revisions.push(
+                origin
+                    .snapshot(workspace.workspace(), &session, &reference)?
+                    .revision,
+            );
+        }
+        assert_ne!(revisions[0], revisions[1]);
+        assert_eq!(sessions.rollback_last_n_user_turns(&session, 1).await?, 1);
+        let mut sessions = crate::SessionManager::open(tenant.path())?;
+        let edit = DeliveryEditRequest {
+            reference: reference.clone(),
+            expected_revision: revisions[0].clone(),
+            operation_id: uuid::Uuid::now_v7(),
+            bytes: b"# ready".to_vec(),
+        };
+        for _ in 0..2 {
+            let receipt = sessions
+                .save_delivered_text(&workspace, &session, Some(&edit), true, |_, _, _, _| Ok(()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.message_seq, 2);
+        }
+        assert_eq!(std::fs::read(reference)?, b"# ready");
+        let history = sessions.load_full(&session).await.unwrap();
+        assert_eq!(history.messages.len(), 3);
+        assert_eq!(history.messages[2].role, octos_core::MessageRole::User);
+        Ok(())
     }
 
     #[test]
     fn should_never_delete_files_when_manifest_is_corrupt() {
-        let tenant = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let a = external_reference(project.path(), "a.txt", b"a");
+        let (tenant, project, a) = stored_fixture();
         let b = external_reference(project.path(), "b.txt", b"b");
-        store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&a));
         let old_copy = delivered_copy_path(tenant.path(), &key(), &a);
         std::fs::write(manifest_path(tenant.path()), b"not-json").unwrap();
 
         store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&b));
         assert!(old_copy.is_file());
         assert!(!delivered_copy_path(tenant.path(), &key(), &b).exists());
-        assert!(
-            open_delivered_download(
-                tenant.path(),
-                &key(),
-                &a,
-                ArtifactRetentionPolicy::default()
-            )
-            .is_err()
-        );
+        assert!(open_download(tenant.path(), &a).is_err());
     }
 
     #[test]
     fn should_reject_non_delivered_manifest_keys_without_deleting() {
-        let tenant = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let reference = external_reference(project.path(), "a.txt", b"a");
-        store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&reference));
+        let (tenant, _project, reference) = stored_fixture();
         let sensitive = tenant.path().join("users/x/workspace/keep.txt");
         std::fs::create_dir_all(sensitive.parent().unwrap()).unwrap();
         std::fs::write(&sensitive, b"keep").unwrap();
@@ -960,68 +1014,36 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            open_delivered_download(
-                tenant.path(),
-                &key(),
-                &reference,
-                ArtifactRetentionPolicy::default()
-            )
-            .is_err()
-        );
+        assert!(open_download(tenant.path(), &reference).is_err());
         assert_eq!(std::fs::read(sensitive).unwrap(), b"keep");
     }
 
+    #[cfg(unix)]
     #[test]
     fn should_not_read_through_a_symlinked_delivered_ancestor() {
-        #[cfg(unix)]
-        {
-            let tenant = tempfile::tempdir().unwrap();
-            let project = tempfile::tempdir().unwrap();
-            let external = tempfile::tempdir().unwrap();
-            let reference = external_reference(project.path(), "a.txt", b"a");
-            store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&reference));
-            let copy = delivered_copy_path(tenant.path(), &key(), &reference);
-            let bucket = copy.parent().unwrap();
-            let backup = tenant.path().join("bucket-backup");
-            std::fs::rename(bucket, &backup).unwrap();
-            std::fs::write(external.path().join("a.txt"), b"secret").unwrap();
-            std::os::unix::fs::symlink(external.path(), bucket).unwrap();
+        let (tenant, _project, reference) = stored_fixture();
+        let external = tempfile::tempdir().unwrap();
+        let copy = delivered_copy_path(tenant.path(), &key(), &reference);
+        let bucket = copy.parent().unwrap();
+        let backup = tenant.path().join("bucket-backup");
+        std::fs::rename(bucket, &backup).unwrap();
+        std::fs::write(external.path().join("a.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(external.path(), bucket).unwrap();
 
-            assert!(
-                open_delivered_download(
-                    tenant.path(),
-                    &key(),
-                    &reference,
-                    ArtifactRetentionPolicy::default()
-                )
-                .is_err()
-            );
-            assert_eq!(
-                std::fs::read(external.path().join("a.txt")).unwrap(),
-                b"secret"
-            );
-        }
+        assert!(open_download(tenant.path(), &reference).is_err());
+        assert_eq!(
+            std::fs::read(external.path().join("a.txt")).unwrap(),
+            b"secret"
+        );
     }
 
     #[test]
     fn should_fail_closed_when_initialized_manifest_is_missing() {
-        let tenant = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let reference = external_reference(project.path(), "a.txt", b"a");
-        store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&reference));
+        let (tenant, _project, reference) = stored_fixture();
         let copy = delivered_copy_path(tenant.path(), &key(), &reference);
         std::fs::remove_file(manifest_path(tenant.path())).unwrap();
 
-        assert!(
-            open_delivered_download(
-                tenant.path(),
-                &key(),
-                &reference,
-                ArtifactRetentionPolicy::default()
-            )
-            .is_err()
-        );
+        assert!(open_download(tenant.path(), &reference).is_err());
         assert!(copy.is_file());
     }
 
@@ -1035,40 +1057,28 @@ mod tests {
         };
         let old = external_reference(project.path(), "old.txt", b"old!");
         let new = external_reference(project.path(), "new.txt", b"new!");
-        store_delivered_copies_with_policy(
-            tenant.path(),
-            &key(),
-            std::slice::from_ref(&old),
-            policy,
-        );
+        let store = |reference: &str| store_one(tenant.path(), reference, policy.max_bytes);
+        store(&old);
 
         CRASH_AFTER_RENAME_FOR_TEST.with(|flag| flag.set(true));
-        store_delivered_copies_with_policy(
-            tenant.path(),
-            &key(),
-            std::slice::from_ref(&new),
-            policy,
-        );
+        store(&new);
         CRASH_AFTER_RENAME_FOR_TEST.with(|flag| flag.set(false));
 
         // The rename committed but the new entry was not saved. Recovery must
         // adopt and account for this key instead of leaving an unbounded orphan.
-        assert_eq!(
-            std::fs::read(delivered_copy_path(tenant.path(), &key(), &new)).unwrap(),
-            b"new!"
-        );
-        assert_eq!(read_present(tenant.path(), &new, policy), b"new!");
+        let copy = delivered_copy_path(tenant.path(), &key(), &new);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"new!");
+        let opened = open_delivered_download(tenant.path(), &key(), &new, policy).unwrap();
+        let DeliveredDownloadOpen::Present { file, .. } = opened else {
+            panic!("expected present delivered download");
+        };
+        assert_eq!(std::io::read_to_string(file).unwrap(), "new!");
         assert!(matches!(
             open_delivered_download(tenant.path(), &key(), &old, policy).unwrap(),
             DeliveredDownloadOpen::Evicted
         ));
-        let manifest: DeliveredManifest =
-            serde_json::from_slice(&std::fs::read(manifest_path(tenant.path())).unwrap()).unwrap();
-        let new_key = manifest_key(
-            tenant.path(),
-            &delivered_copy_path(tenant.path(), &key(), &new),
-        )
-        .unwrap();
+        let manifest = load_manifest(tenant.path()).unwrap();
+        let new_key = manifest_key(tenant.path(), &copy).unwrap();
         let entry = &manifest.entries[&new_key];
         assert_eq!(entry.state, DeliveredState::Present);
         assert_eq!(entry.size_bytes, 4);
@@ -1079,15 +1089,7 @@ mod tests {
         let tenant = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let reference = external_reference(project.path(), "a.txt", b"aa");
-        store_delivered_copies_with_policy(
-            tenant.path(),
-            &key(),
-            std::slice::from_ref(&reference),
-            ArtifactRetentionPolicy {
-                max_bytes: 0,
-                max_entries: None,
-            },
-        );
+        store_one(tenant.path(), &reference, 0);
         let copy = delivered_copy_path(tenant.path(), &key(), &reference);
         assert!(!copy.exists());
 
@@ -1097,13 +1099,7 @@ mod tests {
         assert!(copy.is_file());
 
         assert!(matches!(
-            open_delivered_download(
-                tenant.path(),
-                &key(),
-                &reference,
-                ArtifactRetentionPolicy::default()
-            )
-            .unwrap(),
+            open_download(tenant.path(), &reference).unwrap(),
             DeliveredDownloadOpen::Evicted
         ));
         assert!(!copy.exists());

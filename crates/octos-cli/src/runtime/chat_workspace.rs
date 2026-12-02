@@ -883,6 +883,13 @@ pub(crate) fn create(
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&record)?;
         file.sync_all()?;
+        // Link the private record before publishing it. An arbitrary child process
+        // can outlive a hook, so its first launch permanently withdraws this
+        // incarnation's proof. Old chats and unsupported filesystems lack proof.
+        #[cfg(unix)]
+        if let Err(error) = std::fs::hard_link(&tmp, path.with_extension("edit-scope")) {
+            tracing::debug!(%error, "chat has no coordinated edit scope");
+        }
         std::fs::rename(&tmp, &path)
     })();
     if written.is_err() {
@@ -890,6 +897,54 @@ pub(crate) fn create(
     }
     written?;
     lookup(data_dir, session_id)?.ok_or_else(|| std::io::Error::other("chat folder vanished"))
+}
+
+#[cfg(all(unix, feature = "api"))]
+pub(crate) fn has_coordinated_writers(root: &Path) -> std::io::Result<bool> {
+    let record = std::fs::symlink_metadata(root.with_extension("json"))?;
+    match std::fs::symlink_metadata(root.with_extension("edit-scope")) {
+        Ok(scope) => Ok(scope.is_file() && same_entry(&record, &scope)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(unix, feature = "api"))]
+pub(super) fn before_hook_launch(
+    data_dir: &Path,
+    payload: &octos_agent::hooks::HookPayload,
+) -> std::io::Result<()> {
+    let cwd = payload.cwd.as_deref().map(Path::new);
+    let chat = match &payload.session_id {
+        Some(id) => lookup(data_dir, &SessionKey(id.clone()))?,
+        None => None,
+    };
+    if let Some(cwd) = cwd
+        && is_in_chat_folder(data_dir, cwd)
+        && !chat
+            .as_ref()
+            .is_some_and(|c| canonical_dir(cwd).starts_with(&c.root))
+    {
+        return Err(unusable("hook workspace has no matching chat binding"));
+    }
+    let Some(chat) = chat else { return Ok(()) };
+    let workspace = octos_bus::session::delivery::DeliveryWorkspace::open(&chat.root)?;
+    workspace.try_writer_lease()?;
+    if octos_bus::SessionManager::pending_delivery_edit(data_dir, &chat.session_id)? {
+        return Err(std::io::Error::other(
+            "chat edit requires reconciliation before hook launch",
+        ));
+    }
+    match std::fs::remove_file(chat.root.with_extension("edit-scope")) {
+        Ok(()) => std::fs::File::open(
+            chat.root
+                .parent()
+                .ok_or_else(|| unusable("missing chat parent"))?,
+        )?
+        .sync_all(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Give a chat whose folder is missing, or has a symlink in its place, a
@@ -1198,6 +1253,11 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
         return Err(unusable("its record exists in multiple chat roots"));
     }
     for (_root, path) in candidates {
+        #[cfg(unix)]
+        match std::fs::remove_file(path.with_extension("edit-scope")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
         match std::fs::remove_file(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             result => result?,
@@ -1209,6 +1269,8 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
 /// Cut a registry down to the compiled-in [`CHAT_TOOLS`]: a plugin or MCP tool
 /// that takes one of their names is dropped too.
 pub(crate) fn confine_chat_tools(tools: &mut octos_agent::ToolRegistry) {
+    #[cfg(unix)]
+    tools.coordinate_chat_writes();
     let writable = tools.origin("write_file") == Some(octos_agent::ToolOrigin::Builtin);
     tools.retain_builtin(|name| {
         CHAT_TOOLS.contains(&name) && (name != "create_office_file" || writable)

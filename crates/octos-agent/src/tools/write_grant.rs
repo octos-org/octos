@@ -578,7 +578,7 @@ pub async fn confined_write(
     content: Vec<u8>,
     create_only: bool,
 ) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || {
+    super::spawn_file_write(move || {
         use std::io::Write;
         let leaf_mode = if create_only {
             ConfinedLeaf::CreateNew
@@ -609,7 +609,7 @@ pub(crate) async fn confined_write_checked(
     content: Vec<u8>,
     expected: crate::tools::read_window::ViewEpoch,
 ) -> std::io::Result<crate::tools::CheckedWrite> {
-    tokio::task::spawn_blocking(move || {
+    super::spawn_file_write(move || {
         use std::io::Write;
         let mut file = open_confined(&workspace_root, &rel, ConfinedLeaf::OpenExistingRw)?;
         // fstat the walked descriptor and bind to the authorizing epoch before
@@ -656,7 +656,7 @@ pub async fn confined_rewrite(
     mut file: std::fs::File,
     new_content: Vec<u8>,
 ) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || {
+    super::spawn_file_write(move || {
         use std::io::{Seek, SeekFrom, Write};
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;

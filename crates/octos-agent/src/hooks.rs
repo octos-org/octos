@@ -771,9 +771,12 @@ impl SessionHookState {
     }
 }
 
+type HookLaunchGuard = dyn Fn(&HookPayload) -> std::io::Result<()> + Send + Sync;
+
 /// Executes hooks with circuit breaker protection.
 pub struct HookExecutor {
     hooks: Vec<HookConfig>,
+    launch_guard: Option<Box<HookLaunchGuard>>,
     /// Precompiled path-filter glob patterns per hook, parallel to `hooks`.
     /// Each inner Vec is the parsed `glob::Pattern` list for the hook's
     /// `path_filter` field. Invalid patterns are dropped at construction
@@ -809,12 +812,22 @@ impl HookExecutor {
             .collect();
         Self {
             hooks,
+            launch_guard: None,
             path_filters,
             session_state: Mutex::new(HashMap::new()),
             failure_threshold,
             after_event_debounce: Duration::ZERO,
             enricher: None,
         }
+    }
+
+    /// Run a host workspace check immediately before a selected subprocess starts.
+    pub fn with_launch_guard(
+        mut self,
+        guard: impl Fn(&HookPayload) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.launch_guard = Some(Box::new(guard));
+        self
     }
 
     /// Enable after-event hook debouncing (#2153 finding 2): an advisory
@@ -1120,7 +1133,9 @@ impl HookExecutor {
             if hook_cwd.is_none() && hook.requires_bin.is_some() {
                 continue;
             }
-            let hook_result = self.execute_hook(hook, &payload_json, hook_cwd).await;
+            let hook_result = self
+                .execute_hook(hook, &payload_json, hook_cwd, payload)
+                .await;
             // #2153: stamp the debounce window at COMPLETION (any outcome) so a
             // subsequent edit within the window is coalesced. After-events only.
             if matches!(event, HookEvent::AfterToolCall) {
@@ -1256,6 +1271,7 @@ impl HookExecutor {
         hook: &HookConfig,
         payload_json: &str,
         cwd: Option<&std::path::Path>,
+        payload: &HookPayload,
     ) -> eyre::Result<(i32, String, String)> {
         let (program, args) = hook
             .command
@@ -1281,6 +1297,9 @@ impl HookExecutor {
             cmd.env_remove(var);
         }
 
+        if let Some(guard) = &self.launch_guard {
+            guard(payload)?;
+        }
         let mut child = cmd.spawn()?;
 
         // Write payload to stdin inline (payload is small JSON, no need to spawn)
