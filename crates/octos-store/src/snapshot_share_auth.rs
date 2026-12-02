@@ -23,8 +23,10 @@ pub struct Limits {
     pub per_owner: usize,
     pub snapshot_bytes: usize,
     pub total_bytes: usize,
-    /// Bounds retained operation IDs and metadata even after revocation.
+    /// Bounds active grants and retained operation IDs.
     pub max_records: usize,
+    /// Retain operation IDs for this window after expiry or revocation.
+    pub retired_operation_retention: TimeDelta,
 }
 
 pub struct Store {
@@ -38,7 +40,7 @@ pub struct Created {
     pub token: Option<String>,
 }
 
-const ROW: &str = "id, kind, label, created, expiry, revoked";
+const ROW: &str = "id, kind, label, created, expiry, revoked_at";
 
 fn share(row: &Row<'_>, now: i64) -> rusqlite::Result<Share> {
     fn date(row: &Row<'_>, i: usize) -> rusqlite::Result<DateTime<Utc>> {
@@ -47,7 +49,7 @@ fn share(row: &Row<'_>, now: i64) -> rusqlite::Result<Share> {
             .ok_or(rusqlite::Error::IntegralValueOutOfRange(i, time))
     }
     let expires_at = date(row, 4)?;
-    let state = if row.get::<_, bool>(5)? {
+    let state = if row.get::<_, Option<i64>>(5)?.is_some() {
         "revoked"
     } else if expires_at.timestamp_millis() <= now {
         "expired"
@@ -74,7 +76,8 @@ impl Store {
                 && limits.per_owner > 0
                 && limits.snapshot_bytes > 0
                 && limits.total_bytes >= limits.snapshot_bytes
-                && limits.max_records >= limits.per_owner,
+                && limits.max_records >= limits.per_owner
+                && limits.retired_operation_retention.num_milliseconds() > 0,
             "invalid share limits"
         );
         let path = private_dir.join("snapshots.sqlite");
@@ -115,7 +118,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS shares (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, operation TEXT NOT NULL, fingerprint BLOB NOT NULL,
                 session TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, created INTEGER NOT NULL,
-                expiry INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, digest BLOB UNIQUE, body BLOB,
+                expiry INTEGER NOT NULL, revoked_at INTEGER, digest BLOB UNIQUE, body BLOB,
                 UNIQUE(owner, operation));
             CREATE INDEX IF NOT EXISTS shares_owner_page ON shares(owner,created DESC,id DESC);
             CREATE INDEX IF NOT EXISTS shares_session ON shares(owner,session);")?;
@@ -151,6 +154,12 @@ impl Store {
             let stamp = now.timestamp_millis();
             let enabled: bool = tx.query_row("SELECT enabled FROM share_settings WHERE id=1", [], |r| r.get(0))?;
             ensure!(enabled, "snapshot sharing disabled");
+            let retention_cutoff = now.checked_sub_signed(self.limits.retired_operation_retention)
+                .ok_or_else(|| eyre!("invalid retired operation retention"))?;
+            tx.execute(
+                "DELETE FROM shares WHERE COALESCE(revoked_at, expiry) <= ?",
+                [retention_cutoff.timestamp_millis()],
+            )?;
             let existing = tx.query_row(
                 &format!("SELECT {ROW}, fingerprint FROM shares WHERE owner=? AND operation=?"),
                 params![owner, operation],
@@ -199,7 +208,7 @@ impl Store {
     }
 
     /// A cursor is the last returned ID. Look up its immutable ordering pair
-    /// under this owner; an unknown or foreign cursor never advances the page.
+    /// under this owner. A purged or foreign cursor never advances the page.
     pub fn list(&self, owner: &str, cursor: Option<&str>) -> Result<(Vec<Share>, Option<String>)> {
         const PAGE: usize = 50;
         self.transaction(|tx| {
@@ -235,8 +244,9 @@ impl Store {
     pub fn revoke(&self, owner: &str, id: &str) -> Result<bool> {
         self.transaction(|tx| {
             Ok(tx.execute(
-                "UPDATE shares SET revoked=1, digest=NULL, body=NULL WHERE owner=? AND id=?",
-                params![owner, id],
+                "UPDATE shares SET revoked_at=COALESCE(revoked_at, MIN(expiry, ?)), digest=NULL, body=NULL
+                 WHERE owner=? AND id=?",
+                params![Utc::now().timestamp_millis(), owner, id],
             )? == 1)
         })
     }
@@ -250,8 +260,9 @@ impl Store {
                 return Ok(());
             }
             tx.execute(
-                "UPDATE shares SET revoked=1,digest=NULL,body=NULL WHERE revoked=0",
-                [],
+                "UPDATE shares SET revoked_at=MIN(expiry, ?), digest=NULL, body=NULL
+                 WHERE revoked_at IS NULL",
+                [Utc::now().timestamp_millis()],
             )?;
             Ok(())
         })
@@ -277,7 +288,7 @@ impl Store {
         self.transaction(|tx| {
             let Some((id, owner, session)) = tx
                 .query_row(
-                    "SELECT id,owner,session FROM shares WHERE digest=? AND revoked=0 AND expiry>?",
+                    "SELECT id,owner,session FROM shares WHERE digest=? AND revoked_at IS NULL AND expiry>?",
                     params![&digest[..], Utc::now().timestamp_millis()],
                     |r| {
                         Ok((
@@ -306,8 +317,11 @@ impl Store {
 
     pub fn retire_source(&self, owner: &str, session: Option<&str>) -> Result<()> {
         self.transaction(|tx| {
-            tx.execute("UPDATE shares SET revoked=1, digest=NULL, body=NULL WHERE owner=? AND (? IS NULL OR session=?)",
-                params![owner,session,session])?;
+            tx.execute(
+                "UPDATE shares SET revoked_at=MIN(expiry, ?), digest=NULL, body=NULL
+                 WHERE revoked_at IS NULL AND owner=? AND (? IS NULL OR session=?)",
+                params![Utc::now().timestamp_millis(), owner, session, session],
+            )?;
             Ok(())
         })
     }
