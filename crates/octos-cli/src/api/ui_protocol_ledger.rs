@@ -575,6 +575,7 @@ impl SessionLedger {
 // ---------- Ledger ----------
 
 pub(crate) struct UiProtocolLedger {
+    pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
     config: LedgerConfig,
     inner: Mutex<LedgerInner>,
     /// Per-project (`appui.sessions_in_cwd`) storage scopes, keyed by the
@@ -927,6 +928,7 @@ impl UiProtocolLedger {
         }
         Self {
             config,
+            notifications: Default::default(),
             inner: Mutex::new(LedgerInner::new()),
             scopes: Mutex::new(HashMap::new()),
             index: Mutex::new(HashMap::new()),
@@ -2824,6 +2826,9 @@ impl UiProtocolLedger {
     /// fine — the event is durably persisted and any future reconnect
     /// will see it via cursor replay.
     fn publish_live(&self, session_id: &SessionKey, event: &LedgeredUiProtocolEvent) {
+        if let Err(error) = self.notifications.observe(event) {
+            tracing::error!(%error, "could not record a runtime notification");
+        }
         // Clone the sender, then release the lock before `send` so a slow
         // broadcast subscriber (which is bounded but still does work in
         // `send`) can never block the next `append`.

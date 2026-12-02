@@ -1400,6 +1400,9 @@ pub mod methods {
     /// Replaces `GET /api/status` — agent/server status (distinct from
     /// `/api/auth/status` which stays REST).
     pub const SYSTEM_STATUS_GET: &str = "system/status.get";
+    pub const NOTIFICATION_GET: &str = "notification/get";
+    pub const NOTIFICATION_SET: &str = "notification/set";
+    pub const NOTIFICATION_RESOLVE: &str = "notification/resolve";
     /// UPCR-2026-R0181A057: authenticated, redacted, read-only IM status.
     pub const IM_STATUS_GET: &str = "im/status/get";
     /// Replaces `GET /api/my/content` — content gallery listing.
@@ -2517,6 +2520,9 @@ pub struct ApprovalRespondParams {
     pub approval_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_note: Option<String>,
+    /// An approval opened through a notification retains that notification's deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_event_id: Option<Uuid>,
 }
 
 impl ApprovalRespondParams {
@@ -2531,6 +2537,7 @@ impl ApprovalRespondParams {
             decision,
             approval_scope: None,
             client_note: None,
+            notification_event_id: None,
         }
     }
 }

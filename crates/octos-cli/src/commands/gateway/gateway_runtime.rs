@@ -1503,11 +1503,11 @@ impl GatewayRuntime {
         let mut channel_mgr = ChannelManager::new();
         // T-0654: the bots this gateway's channels consume stay locked to it
         // until it exits.
-        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let mut bot_owners = Vec::new();
-        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let bot_owner_dir = crate::bot_owner::default_dir();
-        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let bot_holder = format!(
             "octos gateway, profile {}",
             profile_id.as_deref().unwrap_or("(none)")
@@ -1575,7 +1575,7 @@ impl GatewayRuntime {
                 })),
                 #[cfg(feature = "matrix")]
                 matrix_channel: &mut matrix_channel,
-                #[cfg(any(feature = "telegram", feature = "feishu"))]
+                #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
                 bot_owners: adapters::BotOwners {
                     dir: bot_owner_dir.as_deref(),
                     holder: &bot_holder,
