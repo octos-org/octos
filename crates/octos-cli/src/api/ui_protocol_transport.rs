@@ -35443,6 +35443,24 @@ fn send_goal_updated_event(
     }
 }
 
+/// Stamp a terminal progress event (`done` / `error`) with the turn's token counts. `tokens_cache`
+/// (#1650) carries cache reads + writes, which are disjoint from `tokens_in` but still count against
+/// a goal budget.
+fn with_token_usage(mut event: Value, usage: &octos_core::TokenUsage) -> Value {
+    event["tokens_in"] = json!(usage.input_tokens);
+    event["tokens_out"] = json!(usage.output_tokens);
+    event["tokens_cache"] =
+        json!(u64::from(usage.cache_read_tokens) + u64::from(usage.cache_write_tokens));
+    event["token_usage"] = json!(EnvelopeTokenUsage {
+        input_tokens: u64::from(usage.input_tokens),
+        output_tokens: u64::from(usage.output_tokens),
+        reasoning_tokens: u64::from(usage.reasoning_tokens),
+        cache_read_tokens: u64::from(usage.cache_read_tokens),
+        cache_write_tokens: u64::from(usage.cache_write_tokens),
+    });
+    event
+}
+
 /// Add a progress event's `tokens_in` + `tokens_out` + `tokens_cache` (each 0 when absent) to
 /// `total`, returning `(tokens_in, tokens_out)`.
 fn add_event_tokens(event: &Value, total: &mut u64) -> (u64, u64) {
@@ -39220,21 +39238,10 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                     let message = format!(
                         "OUP transcript persistence failed; streamed text is partial/degraded and the turn is not durably complete: {error:#}"
                     );
-                    let error = json!({
+                    let error = with_token_usage(json!({
                         "type": "error", "code": "persistence_failed", "message": message,
                         "partial_result": TurnErrorPartialResult { session_result: None },
-                        "tokens_in": response.token_usage.input_tokens,
-                        "tokens_out": response.token_usage.output_tokens,
-                        "tokens_cache": u64::from(response.token_usage.cache_read_tokens)
-                            + u64::from(response.token_usage.cache_write_tokens),
-                        "token_usage": EnvelopeTokenUsage {
-                            input_tokens: u64::from(response.token_usage.input_tokens),
-                            output_tokens: u64::from(response.token_usage.output_tokens),
-                            reasoning_tokens: u64::from(response.token_usage.reasoning_tokens),
-                            cache_read_tokens: u64::from(response.token_usage.cache_read_tokens),
-                            cache_write_tokens: u64::from(response.token_usage.cache_write_tokens),
-                        },
-                    });
+                    }), &response.token_usage);
                     deliver_terminal_progress_event(
                         &progress_tx_for_result,
                         &progress_dropped_for_agent,
@@ -39251,21 +39258,10 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                                 message_id, committed_seq, client_message_id: None,
                             }),
                     };
-                    let error = json!({
+                    let error = with_token_usage(json!({
                         "type": "error", "code": terminal_error_code, "message": message,
                         "partial_result": partial_result,
-                        "tokens_in": response.token_usage.input_tokens,
-                        "tokens_out": response.token_usage.output_tokens,
-                        "tokens_cache": u64::from(response.token_usage.cache_read_tokens)
-                            + u64::from(response.token_usage.cache_write_tokens),
-                        "token_usage": EnvelopeTokenUsage {
-                            input_tokens: u64::from(response.token_usage.input_tokens),
-                            output_tokens: u64::from(response.token_usage.output_tokens),
-                            reasoning_tokens: u64::from(response.token_usage.reasoning_tokens),
-                            cache_read_tokens: u64::from(response.token_usage.cache_read_tokens),
-                            cache_write_tokens: u64::from(response.token_usage.cache_write_tokens),
-                        },
-                    });
+                    }), &response.token_usage);
                     deliver_terminal_progress_event(
                         &progress_tx_for_result,
                         &progress_dropped_for_agent,
@@ -39274,31 +39270,14 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                     .await;
                     return;
                 }
-                let done = json!({
+                let done = with_token_usage(json!({
                     "type": "done",
                     "content": response.content,
-                    "tokens_in": response.token_usage.input_tokens,
-                    "tokens_out": response.token_usage.output_tokens,
-                    // #1650 — cache reads/writes are DISJOINT from
-                    // `input_tokens` (anthropic: prompt = input + cache_read
-                    // + cache_creation). They are still real tokens the goal
-                    // budget must count, so carry them for the goal
-                    // accountant. `tokens_in`/`tokens_out` keep their prior
-                    // meaning for every other consumer of this event.
-                    "tokens_cache": (response.token_usage.cache_read_tokens as u64)
-                        + (response.token_usage.cache_write_tokens as u64),
-                    "token_usage": EnvelopeTokenUsage {
-                        input_tokens: u64::from(response.token_usage.input_tokens),
-                        output_tokens: u64::from(response.token_usage.output_tokens),
-                        reasoning_tokens: u64::from(response.token_usage.reasoning_tokens),
-                        cache_read_tokens: u64::from(response.token_usage.cache_read_tokens),
-                        cache_write_tokens: u64::from(response.token_usage.cache_write_tokens),
-                    },
                     "cursor": cursor,
                     "message_id": final_assistant_message_id,
                     "final_assistant_committed_seq": final_assistant_committed_seq,
                     "thread_id": turn_thread_id_for_done,
-                });
+                }), &response.token_usage);
                 deliver_terminal_progress_event(
                     &progress_tx_for_result,
                     &progress_dropped_for_agent,
@@ -40573,49 +40552,22 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                     std::time::Duration::from_secs(180);
                 let produce = async {
                     let rels: Vec<String> = match directive.kind {
-                        VisualKind::Html => {
-                            let ctx = octos_agent::rich_output::RichHtmlContext {
-                                transcript: r_transcript,
-                                spoken_reply: r_spoken,
-                                brief: directive.brief,
-                                illustration: false,
-                            };
-                            match octos_agent::rich_output::author_html(r_provider.as_ref(), &ctx)
+                        VisualKind::Html | VisualKind::Illustrated => {
+                            let png_bytes = if matches!(directive.kind, VisualKind::Illustrated) {
+                                match crate::api::voice_turn::run_illustration_image(
+                                    &r_registry,
+                                    &directive.brief,
+                                    &r_dir,
+                                    &r_ref_images,
+                                )
                                 .await
-                            {
-                                Ok(html) => {
-                                    let name = format!("visual-{}.html", uuid::Uuid::now_v7());
-                                    match tokio::fs::write(r_dir.join(&name), html).await {
-                                        Ok(()) => vec![name],
-                                        Err(e) => {
-                                            tracing::warn!(error = %e, "voice rich: html write failed");
-                                            Vec::new()
-                                        }
-                                    }
+                                {
+                                    Some(p) => tokio::fs::read(&p).await.ok(),
+                                    None => None,
                                 }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "voice rich: author_html failed");
-                                    Vec::new()
-                                }
-                            }
-                        }
-                        VisualKind::Illustrated => {
-                            // Stage 1: generate a realistic illustration PNG.
-                            let png_bytes = match crate::api::voice_turn::run_illustration_image(
-                                &r_registry,
-                                &directive.brief,
-                                &r_dir,
-                                &r_ref_images,
-                            )
-                            .await
-                            {
-                                Some(p) => tokio::fs::read(&p).await.ok(),
-                                None => None,
+                            } else {
+                                None
                             };
-                            // Stage 2: author HTML that embeds it (model uses the
-                            // placeholder src), then inline the PNG as a data URI so
-                            // the artifact is a single self-contained file. If image
-                            // gen failed, fall back to a no-illustration document.
                             let ctx = octos_agent::rich_output::RichHtmlContext {
                                 transcript: r_transcript,
                                 spoken_reply: r_spoken,
@@ -40644,7 +40596,7 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                                     }
                                 }
                                 Err(e) => {
-                                    tracing::warn!(error = %e, "voice rich: author_html (illustrated) failed");
+                                    tracing::warn!(error = %e, kind = r_kind, "voice rich: author_html failed");
                                     Vec::new()
                                 }
                             }
