@@ -9,6 +9,12 @@
 
 /// Negotiated local WebSocket extension for server-bound editable deliveries.
 pub mod delivered_text;
+mod git;
+pub use git::{
+    TurnCommitApplyParams, TurnCommitApplyResult, TurnCommitFile, TurnCommitPrepareParams,
+    TurnCommitPrepareResult, TurnCommitReview, UiGitHistoryItem, UiGitPaneSnapshot,
+    UiGitStatusItem,
+};
 
 use crate::{SessionKey, TaskId, ThreadId};
 use chrono::{DateTime, Utc};
@@ -191,6 +197,9 @@ pub const UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1: &str = "auxiliary.rest_to
 
 /// Optional session-bound profile selection for all seven memory RPCs.
 pub const UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1: &str = "memory.session_scope.v1";
+
+/// Review and publish one completed Code turn as a local Git commit.
+pub const UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1: &str = "session.turn_commit.v1";
 
 /// Feature flag for reading session file contents through `session/files/read`.
 pub const UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1: &str = "session.files.read.v1";
@@ -396,6 +405,7 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
     UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
     UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
+    UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
     UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
     UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
     UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
@@ -451,6 +461,8 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         methods::THREAD_GRAPH_GET => Some(UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1),
         methods::TURN_STATE_GET => Some(UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1),
         methods::LAUNCH_RESOLVE => Some(UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1),
+        methods::SESSION_TURN_COMMIT_PREPARE => Some(UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1),
+        methods::SESSION_TURN_COMMIT_APPLY => Some(UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1),
         methods::SESSION_FILES_READ => Some(UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1),
         methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
             Some(UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1)
@@ -1408,6 +1420,10 @@ pub mod methods {
     pub const SESSION_DELIVERED_TEXT_OPEN: &str = "session/delivered_text/open";
     pub const SESSION_DELIVERED_TEXT_SAVE: &str = "session/delivered_text/save";
     pub const SESSION_FILES_READ: &str = "session/files/read";
+    /// Review one turn's local Git changes.
+    pub const SESSION_TURN_COMMIT_PREPARE: &str = "session/turn_commit/prepare";
+    /// Publish the reviewed local Git commit.
+    pub const SESSION_TURN_COMMIT_APPLY: &str = "session/turn_commit/apply";
     /// Replaces `GET /api/sessions/{id}/tasks` — background tasks panel.
     pub const SESSION_TASKS_LIST: &str = "session/tasks.list";
     /// Replaces `GET /api/sessions/{id}/workspace-contract` — workspace
@@ -1658,6 +1674,8 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::SESSION_MESSAGES_PAGE,
     methods::SESSION_STATUS_GET,
     methods::SESSION_FILES_LIST,
+    methods::SESSION_TURN_COMMIT_PREPARE,
+    methods::SESSION_TURN_COMMIT_APPLY,
     methods::SESSION_FILES_READ,
     methods::SESSION_EXECUTION_ENVIRONMENT_READ,
     methods::SESSION_TASKS_LIST,
@@ -1816,6 +1834,8 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::SESSION_MESSAGES_PAGE,
     methods::SESSION_STATUS_GET,
     methods::SESSION_FILES_LIST,
+    methods::SESSION_TURN_COMMIT_PREPARE,
+    methods::SESSION_TURN_COMMIT_APPLY,
     methods::SESSION_FILES_READ,
     methods::SESSION_EXECUTION_ENVIRONMENT_READ,
     methods::SESSION_TASKS_LIST,
@@ -1924,6 +1944,7 @@ impl UiProtocolCapabilities {
             UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
             UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
             UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
+            UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
             UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
             UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
@@ -2241,6 +2262,8 @@ pub enum UiResultKind {
     ThreadGraphGet,
     TurnStateGet,
     SessionBtw,
+    TurnCommitPrepare,
+    TurnCommitApply,
     SessionFilesRead,
     SessionExecutionEnvironmentRead,
     SessionAppendMessage,
@@ -2271,6 +2294,8 @@ pub(crate) fn first_server_result_kind_for_method(method: &str) -> Option<UiResu
         methods::THREAD_GRAPH_GET => Some(UiResultKind::ThreadGraphGet),
         methods::TURN_STATE_GET => Some(UiResultKind::TurnStateGet),
         methods::SESSION_BTW => Some(UiResultKind::SessionBtw),
+        methods::SESSION_TURN_COMMIT_PREPARE => Some(UiResultKind::TurnCommitPrepare),
+        methods::SESSION_TURN_COMMIT_APPLY => Some(UiResultKind::TurnCommitApply),
         methods::SESSION_FILES_READ => Some(UiResultKind::SessionFilesRead),
         methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
             Some(UiResultKind::SessionExecutionEnvironmentRead)
@@ -5369,6 +5394,8 @@ pub enum UiCommand {
     SessionMessagesPage(SessionMessagesPageParams),
     SessionStatusGet(SessionStatusGetParams),
     SessionFilesList(SessionFilesListParams),
+    TurnCommitPrepare(TurnCommitPrepareParams),
+    TurnCommitApply(TurnCommitApplyParams),
     SessionFilesRead(SessionFilesReadParams),
     SessionExecutionEnvironmentRead(SessionExecutionEnvironmentReadParams),
     SessionTasksList(SessionTasksListParams),
@@ -5448,6 +5475,8 @@ impl UiCommand {
             Self::SessionMessagesPage(_) => methods::SESSION_MESSAGES_PAGE,
             Self::SessionStatusGet(_) => methods::SESSION_STATUS_GET,
             Self::SessionFilesList(_) => methods::SESSION_FILES_LIST,
+            Self::TurnCommitPrepare(_) => methods::SESSION_TURN_COMMIT_PREPARE,
+            Self::TurnCommitApply(_) => methods::SESSION_TURN_COMMIT_APPLY,
             Self::SessionFilesRead(_) => methods::SESSION_FILES_READ,
             Self::SessionExecutionEnvironmentRead(_) => methods::SESSION_EXECUTION_ENVIRONMENT_READ,
             Self::SessionTasksList(_) => methods::SESSION_TASKS_LIST,
@@ -5528,6 +5557,8 @@ impl UiCommand {
             Self::SessionMessagesPage(params) => serde_json::to_value(params),
             Self::SessionStatusGet(params) => serde_json::to_value(params),
             Self::SessionFilesList(params) => serde_json::to_value(params),
+            Self::TurnCommitPrepare(params) => serde_json::to_value(params),
+            Self::TurnCommitApply(params) => serde_json::to_value(params),
             Self::SessionFilesRead(params) => serde_json::to_value(params),
             Self::SessionExecutionEnvironmentRead(params) => serde_json::to_value(params),
             Self::SessionTasksList(params) => serde_json::to_value(params),
@@ -5652,6 +5683,12 @@ impl UiCommand {
             }
             methods::SESSION_FILES_LIST => {
                 Ok(Self::SessionFilesList(decode_params(method, params)?))
+            }
+            methods::SESSION_TURN_COMMIT_PREPARE => {
+                Ok(Self::TurnCommitPrepare(decode_params(method, params)?))
+            }
+            methods::SESSION_TURN_COMMIT_APPLY => {
+                Ok(Self::TurnCommitApply(decode_params(method, params)?))
             }
             methods::SESSION_FILES_READ => {
                 Ok(Self::SessionFilesRead(decode_params(method, params)?))
@@ -5816,36 +5853,6 @@ pub struct UiArtifactPaneItem {
     pub size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiGitPaneSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-    pub clean: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub status: Vec<UiGitStatusItem>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub history: Vec<UiGitHistoryItem>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub limitations: Vec<UiPaneSnapshotLimitation>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiGitStatusItem {
-    pub code: String,
-    pub path: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiGitHistoryItem {
-    pub commit: String,
-    pub summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6065,6 +6072,8 @@ pub enum UiRpcResult {
     ThreadGraphGet(ThreadGraphGetResult),
     TurnStateGet(TurnStateGetResult),
     SessionBtw(SessionBtwResult),
+    TurnCommitPrepare(TurnCommitPrepareResult),
+    TurnCommitApply(TurnCommitApplyResult),
     SessionFilesRead(SessionFilesReadResult),
     SessionExecutionEnvironmentRead(SessionExecutionEnvironmentReadResult),
     UnsupportedCapability(UnsupportedCapabilityResult),
@@ -6095,6 +6104,8 @@ impl UiRpcResult {
             Self::ThreadGraphGet(_) => UiResultKind::ThreadGraphGet,
             Self::TurnStateGet(_) => UiResultKind::TurnStateGet,
             Self::SessionBtw(_) => UiResultKind::SessionBtw,
+            Self::TurnCommitPrepare(_) => UiResultKind::TurnCommitPrepare,
+            Self::TurnCommitApply(_) => UiResultKind::TurnCommitApply,
             Self::SessionFilesRead(_) => UiResultKind::SessionFilesRead,
             Self::SessionExecutionEnvironmentRead(_) => {
                 UiResultKind::SessionExecutionEnvironmentRead
@@ -6127,6 +6138,8 @@ impl UiRpcResult {
             Self::ThreadGraphGet(_) => Some(methods::THREAD_GRAPH_GET),
             Self::TurnStateGet(_) => Some(methods::TURN_STATE_GET),
             Self::SessionBtw(_) => Some(methods::SESSION_BTW),
+            Self::TurnCommitPrepare(_) => Some(methods::SESSION_TURN_COMMIT_PREPARE),
+            Self::TurnCommitApply(_) => Some(methods::SESSION_TURN_COMMIT_APPLY),
             Self::SessionFilesRead(_) => Some(methods::SESSION_FILES_READ),
             Self::SessionExecutionEnvironmentRead(_) => {
                 Some(methods::SESSION_EXECUTION_ENVIRONMENT_READ)
@@ -6159,6 +6172,8 @@ impl UiRpcResult {
             Self::ThreadGraphGet(result) => serde_json::to_value(result),
             Self::TurnStateGet(result) => serde_json::to_value(result),
             Self::SessionBtw(result) => serde_json::to_value(result),
+            Self::TurnCommitPrepare(result) => serde_json::to_value(result),
+            Self::TurnCommitApply(result) => serde_json::to_value(result),
             Self::SessionFilesRead(result) => serde_json::to_value(result),
             Self::SessionExecutionEnvironmentRead(result) => serde_json::to_value(result),
             Self::UnsupportedCapability(result) => serde_json::to_value(result),
@@ -6222,6 +6237,12 @@ impl UiRpcResult {
             methods::THREAD_GRAPH_GET => Ok(Self::ThreadGraphGet(decode_result(method, result)?)),
             methods::TURN_STATE_GET => Ok(Self::TurnStateGet(decode_result(method, result)?)),
             methods::SESSION_BTW => Ok(Self::SessionBtw(decode_result(method, result)?)),
+            methods::SESSION_TURN_COMMIT_PREPARE => {
+                Ok(Self::TurnCommitPrepare(decode_result(method, result)?))
+            }
+            methods::SESSION_TURN_COMMIT_APPLY => {
+                Ok(Self::TurnCommitApply(decode_result(method, result)?))
+            }
             methods::SESSION_FILES_READ => {
                 Ok(Self::SessionFilesRead(decode_result(method, result)?))
             }

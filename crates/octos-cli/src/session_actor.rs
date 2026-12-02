@@ -84,7 +84,6 @@ impl octos_agent::tools::ToolOutputLedger for SessionToolOutputLedger {
     }
 }
 use crate::usage_ledger::{PersistentUsageLedger, UsageCostSource, UsageEvent};
-use crate::workflow_runtime::{WorkflowInstance, WorkflowKind};
 
 /// Parameters for dispatching an inbound message to a session actor.
 pub struct DispatchParams<'a> {
@@ -1244,45 +1243,6 @@ fn runtime_inbound(
         message_id: None,
         origin: octos_core::MessageOrigin::Synthetic,
     }
-}
-
-/// Decide whether forced-workflow keyword detection may run on this turn.
-///
-/// #1455: detection must only see EXTERNAL user traffic. Synthetic
-/// self-messages (child-completion notices, master continuations, recovery
-/// turns) embed workflow labels in their text — a deep-research completion
-/// notice always contains "Deep research" — so running detection on them
-/// respawns the workflow they report on: an unbounded feedback loop that is
-/// independent of child success/failure.
-///
-/// The `_completion_review` metadata check predates `MessageOrigin` and
-/// stays as defense in depth; `origin` is the load-bearing gate because it
-/// covers every synthetic producer by construction instead of requiring
-/// each one to opt out by flag.
-fn forced_workflow_detection_allowed(
-    inbound: &InboundMessage,
-    actor_channel: &str,
-    image_media: &[String],
-    attachment_media: &[String],
-) -> bool {
-    if !image_media.is_empty() || !attachment_media.is_empty() {
-        return false;
-    }
-    if actor_channel == "system" {
-        return false;
-    }
-    if !inbound.is_external_user() {
-        return false;
-    }
-    if inbound
-        .metadata
-        .get("_completion_review")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    true
 }
 
 fn site_preview_url_for_session(session_key: &SessionKey, user_workspace: &Path) -> Option<String> {
@@ -7499,163 +7459,6 @@ impl SessionActor {
         }
     }
 
-    fn forced_background_workflow_for_turn(
-        &self,
-        inbound: &InboundMessage,
-        image_media: &[String],
-        attachment_media: &[String],
-    ) -> Option<WorkflowInstance> {
-        if !forced_workflow_detection_allowed(inbound, &self.channel, image_media, attachment_media)
-        {
-            return None;
-        }
-        WorkflowKind::detect_forced_background(&inbound.content).map(WorkflowKind::build)
-    }
-
-    async fn maybe_start_forced_background_workflow(
-        &self,
-        inbound: &InboundMessage,
-        image_media: &[String],
-        attachment_media: &[String],
-        attachment_prompt: Option<&str>,
-        persisted_user_content: &str,
-        reply_to: Option<String>,
-    ) -> bool {
-        let Some(workflow) =
-            self.forced_background_workflow_for_turn(inbound, image_media, attachment_media)
-        else {
-            return false;
-        };
-
-        let mut task = inbound.content.clone();
-        if let Some(prompt) = attachment_prompt.filter(|value| !value.trim().is_empty()) {
-            task.push_str("\n\nAttachment context:\n");
-            task.push_str(prompt);
-        }
-
-        let workflow_label = workflow.label.clone();
-        let workflow_ack = workflow.ack_message.clone();
-        let args = serde_json::json!({
-            "task": task,
-            "label": workflow_label,
-            "mode": "background",
-            "allowed_tools": workflow.allowed_tools.clone(),
-            "additional_instructions": workflow.additional_instructions.clone(),
-            "workflow": workflow.clone(),
-        });
-
-        let tool_registry = self.agent.tool_registry();
-        let spawn_result = match tool_registry.execute("spawn", &args).await {
-            Ok(result) if result.success => result,
-            Ok(result) => {
-                warn!(
-                    session = %self.session_key,
-                    workflow = %workflow.label,
-                    error = %result.output,
-                    "forced background spawn returned failure"
-                );
-                return false;
-            }
-            Err(error) => {
-                warn!(
-                    session = %self.session_key,
-                    workflow = %workflow.label,
-                    error = %error,
-                    "forced background spawn failed"
-                );
-                return false;
-            }
-        };
-
-        let client_message_id = inbound_client_message_id(inbound);
-        let (user_seq, user_msg_timestamp) = persist_user_row(
-            &self.session_handle,
-            &self.context_manager,
-            &self.session_key,
-            &self.data_dir,
-            persisted_user_content.to_string(),
-            Vec::new(),
-            client_message_id.as_deref(),
-            Some(persisted_user_content),
-        )
-        .await;
-
-        // Restore the forced-background user-message session_result emission
-        // dropped by 14ac3f3a. Same reasoning as the overflow path: the web
-        // client needs a routing signal so the workflow's spawn_only progress
-        // events bind to this user message's bubble, not a stale primary.
-        // See #616.
-        if let Some(seq) = user_seq {
-            let metadata = user_session_result_metadata(
-                &self.session_key,
-                seq,
-                persisted_user_content,
-                user_msg_timestamp,
-                client_message_id.as_deref(),
-            );
-            let _ = send_outbound_with_timeout(
-                &self.session_key,
-                &self.out_tx,
-                text_outbound(&self.channel, &self.chat_id, String::new(), None, metadata),
-                "user_message_session_result_forced_background",
-            )
-            .await;
-        }
-        let ack_content = workflow_ack;
-        let persisted = persist_assistant_message(
-            &self.session_handle,
-            Some(&self.context_manager),
-            &self.session_key,
-            &self.data_dir,
-            ack_content.clone(),
-            vec![],
-            // #649 follow-up (rapid-fire): forward THIS turn's
-            // cmid so the forwarder stamps every `send_with_id` /
-            // `edit_message` outbound with it. Concurrent overflow
-            // turns each get their OWN forwarder + their OWN
-            // cmid — under rapid-fire 5 turns that prevents the
-            // shared sticky map from collapsing them onto one
-            // bubble.
-            client_message_id.clone(),
-        )
-        .await;
-
-        // M8.10 PR #2: tag the forced-background ack and the trailing
-        // _completion with the user's cmid so the SSE events the API
-        // channel emits carry thread_id back to the web client. Same
-        // events as the speculative path — just a different thread.
-        let mut ack_metadata = serde_json::json!({
-            "_history_persisted": persisted,
-            "spawn_output": spawn_result.output,
-        });
-        set_thread_id(&mut ack_metadata, client_message_id.as_deref());
-        self.send_outbound(ack_content, reply_to, ack_metadata)
-            .await;
-
-        if self.channel == "api" {
-            let bg_tasks = tool_registry
-                .supervisor()
-                .get_tasks_for_session(&self.session_key.to_string())
-                .into_iter()
-                .filter(|task| task.status.is_active())
-                .map(|task| sanitize_task_for_response(&self.data_dir, &task))
-                .collect::<Vec<_>>();
-
-            let mut completion_metadata = serde_json::json!({
-                "_completion": true,
-                "has_bg_tasks": !bg_tasks.is_empty(),
-                "bg_tasks": bg_tasks,
-            });
-            set_thread_id(&mut completion_metadata, client_message_id.as_deref());
-            self.send_outbound(String::new(), None, completion_metadata)
-                .await;
-        }
-
-        self.emit_turn_end_hook(persisted_user_content).await;
-
-        true
-    }
-
     /// #2605 (UPCR-2026-035 "Durable host session tool list"): narrow the
     /// actor's shared registry to the host's durable, exact kernel tool list
     /// for this session, re-read at every turn start so a change applies from
@@ -8139,16 +7942,12 @@ impl SessionActor {
         }
     }
 
-    /// Take a turn permit and admit the inbound; `None` when the turn ends here (closed actor,
-    /// stale incarnation, or a forced background workflow took it over). `check_worktree`
+    /// Take a turn permit and admit the inbound; `None` when the turn ends here (closed actor
+    /// or stale incarnation). `check_worktree`
     /// clears the transcript and recreates the workspace if it vanished since spawn.
     async fn admit_turn(
         &mut self,
         inbound: &InboundMessage,
-        image_media: &[String],
-        attachment_media: &[String],
-        attachment_prompt: Option<&str>,
-        persisted_user_content: &str,
         check_worktree: bool,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let permit = self.semaphore.clone().acquire_owned().await.ok()?;
@@ -8188,20 +7987,6 @@ impl SessionActor {
                     "per-turn worktree check: failed to recreate workspace: {e}"
                 );
             }
-        }
-        if self
-            .maybe_start_forced_background_workflow(
-                inbound,
-                image_media,
-                attachment_media,
-                attachment_prompt,
-                persisted_user_content,
-                inbound.message_id.clone(),
-            )
-            .await
-        {
-            self.cancelled.store(false, Ordering::Release);
-            return None;
         }
         Some(permit)
     }
@@ -8247,17 +8032,7 @@ impl SessionActor {
 
         // ── Setup (needs &mut self briefly for permit + reporter) ────────
 
-        let Some(_permit) = self
-            .admit_turn(
-                &inbound,
-                &image_media,
-                &attachment_media,
-                attachment_prompt.as_deref(),
-                &persisted_user_content,
-                false,
-            )
-            .await
-        else {
+        let Some(_permit) = self.admit_turn(&inbound, false).await else {
             return;
         };
 
@@ -9395,17 +9170,7 @@ impl SessionActor {
 
         let persisted_user_content =
             Self::persisted_user_content(&inbound, &image_media, &attachment_media);
-        let Some(_permit) = self
-            .admit_turn(
-                &inbound,
-                &image_media,
-                &attachment_media,
-                attachment_prompt.as_deref(),
-                &persisted_user_content,
-                true,
-            )
-            .await
-        else {
+        let Some(_permit) = self.admit_turn(&inbound, true).await else {
             return;
         };
 

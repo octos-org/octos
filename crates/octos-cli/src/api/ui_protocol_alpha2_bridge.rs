@@ -36,6 +36,7 @@ pub(super) struct LedgerToolProgressReporter {
     ledger: Arc<UiProtocolLedger>,
     session_id: SessionKey,
     turn_id: TurnId,
+    write_sink: Option<Arc<dyn octos_agent::progress::TurnWriteSink>>,
 }
 
 impl LedgerToolProgressReporter {
@@ -54,11 +55,26 @@ impl LedgerToolProgressReporter {
             ledger,
             session_id,
             turn_id,
+            write_sink: None,
         }
     }
 }
 
+impl LedgerToolProgressReporter {
+    pub(super) fn with_write_sink(
+        mut self,
+        sink: Option<Arc<dyn octos_agent::progress::TurnWriteSink>>,
+    ) -> Self {
+        self.write_sink = sink;
+        self
+    }
+}
+
 impl ProgressReporter for LedgerToolProgressReporter {
+    fn turn_write_sink(&self) -> Option<&dyn octos_agent::progress::TurnWriteSink> {
+        self.write_sink.as_deref()
+    }
+
     fn report(&self, event: ProgressEvent) {
         // Mirror to the ledger BEFORE delegating to the inner reporter.
         // Order matters: if the inner reporter blocks on a backpressured

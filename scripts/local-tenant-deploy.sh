@@ -5,7 +5,7 @@
 # Options:
 #   --minimal          CLI + chat only (no channels, no dashboard)
 #   --full             All channels + dashboard + app-skills
-#   --channels LIST    Comma-separated channels (telegram,discord,dingtalk,slack,whatsapp,feishu,email,twilio,wecom)
+#   --channels LIST    Comma-separated channels (telegram,discord,whatsapp,feishu,email,wecom)
 #   --no-skills        Skip building app-skills
 #   --no-service       Skip launchd/systemd service setup
 #   --uninstall        Remove binaries and service files
@@ -332,7 +332,7 @@ case "$MODE" in
         echo "    Mode: minimal (CLI + chat only)"
         ;;
     full)
-        CLI_FEATURES="api,telegram,discord,dingtalk,slack,whatsapp,feishu,email,twilio,wecom,audio_mp3"
+        CLI_FEATURES="api,telegram,discord,whatsapp,feishu,email,wecom,audio_mp3"
         echo "    Mode: full (all channels + dashboard + skills)"
         ;;
 esac

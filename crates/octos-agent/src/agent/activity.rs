@@ -72,6 +72,10 @@ impl ProgressReporter for ActivityTrackingReporter {
         self.delegate.report(event);
     }
 
+    fn turn_write_sink(&self) -> Option<&dyn crate::progress::TurnWriteSink> {
+        self.delegate.turn_write_sink()
+    }
+
     /// Issue #960 fix: forward the inner reporter's bound `thread_id`
     /// (typically the per-turn `TurnId` / `client_message_id`) so the
     /// spawn_only intercept in `agent/execution.rs` can capture it as
