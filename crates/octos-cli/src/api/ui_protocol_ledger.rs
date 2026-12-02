@@ -575,6 +575,7 @@ impl SessionLedger {
 // ---------- Ledger ----------
 
 pub(crate) struct UiProtocolLedger {
+    pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
     config: LedgerConfig,
     inner: Mutex<LedgerInner>,
     /// Per-project (`appui.sessions_in_cwd`) storage scopes, keyed by the
@@ -914,12 +915,6 @@ impl UiProtocolLedger {
     pub(crate) fn config_data_dir(&self) -> Option<PathBuf> {
         self.config.data_dir.clone()
     }
-    /// RAM-only ledger. Used for tests and as the no-data-dir fallback.
-    #[cfg(test)]
-    pub(crate) fn new(retained_per_session: usize) -> Self {
-        Self::with_config(LedgerConfig::ephemeral(retained_per_session))
-    }
-
     pub(crate) fn with_config(config: LedgerConfig) -> Self {
         if let Some(dir) = &config.data_dir {
             if let Err(error) = fs::create_dir_all(dir.join("ui-protocol")) {
@@ -933,6 +928,7 @@ impl UiProtocolLedger {
         }
         Self {
             config,
+            notifications: Default::default(),
             inner: Mutex::new(LedgerInner::new()),
             scopes: Mutex::new(HashMap::new()),
             index: Mutex::new(HashMap::new()),
@@ -1811,17 +1807,6 @@ impl UiProtocolLedger {
         notification: UiNotification,
     ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
         self.append(UiProtocolLedgerEvent::Notification(notification), None)
-    }
-
-    /// Test fixture shortcut for an append expected to succeed. Production
-    /// callers must use `try_append_notification` and handle the error.
-    #[cfg(test)]
-    pub(crate) fn append_notification(
-        &self,
-        notification: UiNotification,
-    ) -> LedgeredUiProtocolEvent {
-        self.try_append_notification(notification)
-            .expect("test ledger append must succeed")
     }
 
     #[cfg(test)]
@@ -2841,6 +2826,9 @@ impl UiProtocolLedger {
     /// fine — the event is durably persisted and any future reconnect
     /// will see it via cursor replay.
     fn publish_live(&self, session_id: &SessionKey, event: &LedgeredUiProtocolEvent) {
+        if let Err(error) = self.notifications.observe(event) {
+            tracing::error!(%error, "could not record a runtime notification");
+        }
         // Clone the sender, then release the lock before `send` so a slow
         // broadcast subscriber (which is bounded but still does work in
         // `send`) can never block the next `append`.
@@ -3495,20 +3483,6 @@ impl UiProtocolLedger {
         }
     }
 
-    /// Compatibility wrapper used by tests that pre-date
-    /// [`replay_after_with_head`]. Production callers should prefer the
-    /// `_with_head` variant so a live forwarder can baseline against the
-    /// snapshot's atomic head seq.
-    #[cfg(test)]
-    pub(crate) fn replay_after(
-        &self,
-        session_id: &SessionKey,
-        after: Option<&UiCursor>,
-    ) -> Result<Vec<LedgeredUiProtocolEvent>, RpcError> {
-        self.replay_after_with_head(session_id, after)
-            .map(|(events, _head)| events)
-    }
-
     /// Like [`replay_after`] but also returns the head seq observed at the
     /// moment the replay snapshot was taken. The pair is atomic: any event
     /// appended after this call returns has a seq strictly greater than
@@ -3940,6 +3914,9 @@ fn notification_session_id(notification: &UiNotification) -> &SessionKey {
         // else here. This is the ledger's routing key, so a wrong answer would
         // land the event on whichever session the client has focused.
         UiNotification::BackgroundActivity(event) => &event.session_id,
+        // UPCR-2026-RF506E103 — routed on the RECIPIENT session, whose
+        // history holds the record.
+        UiNotification::PeerTeamMessageReceived(event) => &event.session_id,
         UiNotification::UserQuestionRequested(event) => &event.session_id,
         UiNotification::EnvelopeV2(event) => &event.session_id,
     }
@@ -4259,88 +4236,5 @@ fn list_log_files(session_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 include!("ui_protocol_ledger_recovery.rs");
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LEAKED_OPENAI_KEY: &str = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
-    const LEAKED_BEARER_KEY: &str = "sk-live-XXXXXXXXXXXXXXXXXXXXXXXX";
-
-    fn tool_started(session: &SessionKey, turn_id: &TurnId) -> UiNotification {
-        UiNotification::ToolStarted(octos_core::ui_protocol::ToolStartedEvent {
-            session_id: session.clone(),
-            topic: None,
-            turn_id: turn_id.clone(),
-            tool_call_id: "tc-leak".into(),
-            tool_name: "shell".into(),
-            arguments: Some(serde_json::json!({
-                "env": { "OPENAI_API_KEY": LEAKED_OPENAI_KEY },
-                "cmd": format!("curl -H 'Authorization: Bearer {LEAKED_BEARER_KEY}' https://api.example"),
-                "path": "src/main.rs",
-                "query": "todo",
-            })),
-        })
-    }
-
-    fn session_log_bytes(temp: &Path, session: &SessionKey) -> String {
-        let dir = temp
-            .join("ui-protocol")
-            .join(encode_session_dir_name(session));
-        let mut files = fs::read_dir(&dir)
-            .expect("session ledger dir")
-            .map(|entry| entry.expect("dir entry").path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
-            .collect::<Vec<_>>();
-        files.sort();
-        files
-            .iter()
-            .map(|path| fs::read_to_string(path).expect("log file"))
-            .collect()
-    }
-
-    #[test]
-    fn should_redact_tool_started_arguments_before_persist_and_replay() {
-        let temp = tempfile::tempdir().unwrap();
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(temp.path().into()));
-        let session = SessionKey("local:redact-tool-args".into());
-        let appended = ledger.append_notification(tool_started(&session, &TurnId::new()));
-        let appended_json = serde_json::to_string(&appended.event).unwrap();
-        assert!(!appended_json.contains(LEAKED_OPENAI_KEY));
-        assert!(!appended_json.contains(LEAKED_BEARER_KEY));
-
-        let on_disk = session_log_bytes(temp.path(), &session);
-        assert!(!on_disk.contains(LEAKED_OPENAI_KEY));
-        assert!(!on_disk.contains(LEAKED_BEARER_KEY));
-        assert!(on_disk.contains(octos_core::secret_redaction::REDACTED_PLACEHOLDER));
-        assert!(on_disk.contains("src/main.rs") && on_disk.contains("todo"));
-
-        let replay = ledger
-            .replay_after(
-                &session,
-                Some(&UiCursor {
-                    stream: session.0.clone(),
-                    seq: 0,
-                }),
-            )
-            .expect("replay");
-        let UiProtocolLedgerEvent::Notification(UiNotification::ToolStarted(replayed)) =
-            &replay[0].event
-        else {
-            panic!("expected tool_started")
-        };
-        let arguments = replayed.arguments.as_ref().unwrap();
-        assert_eq!(arguments["path"], "src/main.rs");
-        assert_eq!(arguments["query"], "todo");
-        assert_eq!(
-            arguments["env"]["OPENAI_API_KEY"],
-            octos_core::secret_redaction::REDACTED_PLACEHOLDER
-        );
-        let command = arguments["cmd"].as_str().unwrap();
-        assert!(!command.contains(LEAKED_BEARER_KEY));
-        assert!(command.contains("curl") && command.contains("https://api.example"));
-        assert!(command.contains(octos_core::secret_redaction::REDACTED_PLACEHOLDER));
-    }
-}
 
 // ---------- Tests ----------

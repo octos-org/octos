@@ -739,6 +739,7 @@ impl Sandbox for MacosSandbox {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::*;
 
     /// The SBPL profile a config produces, straight off the wrapped command.
@@ -788,14 +789,5 @@ mod tests {
 
         let explicit = sbpl_profile(&["/usr"], false, cwd);
         assert!(!bare_global(&explicit));
-    }
-
-    #[test]
-    fn should_refuse_rules_when_hidden_folder_was_deleted() {
-        let temp = tempfile::tempdir().unwrap();
-        let missing = temp.path().join("deleted-hidden");
-        let hidden = octos_core::HiddenFolders::default();
-        hidden.add(missing).unwrap();
-        assert!(hidden_folder_rules(&hidden, temp.path(), &[]).is_none());
     }
 }

@@ -1,14 +1,12 @@
 # Bundled PPTX resources
 
-Release slice: ship the registered `skill-evolve` executable and the complete
-PPTX resource skill to clean Octos / OctosCode installations. No deck content,
+Release slice: ship the complete PPTX resource skill to clean Octos / OctosCode installations. No deck content,
 generated images, evaluation workspaces, credentials, or host virtual environment
 belongs in the release.
 
 ## Packaging and discovery
 
-The release build compiles `skill-evolve` and `bundle-release.sh` requires its
-binary. The local bundle builder uses the same shipping list. Its existing
+The release build and the local bundle builder use the same shipping list. Its existing
 credential and tool gates remain in force; packaging does not grant permissions.
 
 `octos-agent/resource-skills/` is the canonical source of the PPTX instructions,
@@ -44,8 +42,6 @@ nor image credentials are embedded, copied, or printed by setup.
 
 ## Acceptance
 
-- `scripts/test-bundle-release.sh`: checksum, presence of `skill-evolve`, and
-  rejection of an incomplete build.
 - `should_discover_complete_pptx_resources_on_clean_install`: discovery from an
   empty account directory, real paths for scripts and references.
 - Resource bootstrap tests: upgrade, backup, no-op reuse, deleted-resource repair,

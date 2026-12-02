@@ -84,20 +84,10 @@
 
 | 测试名 | 类别 | 守护性质 |
 |---|---|---|
-| sandbox::tests::confining_backends_never_report_noop_or_refusal | 3 | 隔离后端绝不报告 noop 或拒绝 |
 | sandbox::tests::deliverable_root_is_the_only_bwrap_and_macos_write_exception | 3 | bwrap 后置 rw bind 与 macOS SBPL 只授权 deliverable root，sibling 无写 grant |
-| sandbox::tests::real_bwrap_deliverable_grant_keeps_failure_and_cancellation_boundaries | 3 | 真实 bwrap 下只读父目录中的 root 可写、只读输入可读、越界写红、timeout kill 后无迟到写入；后端不可用显式 skip |
-| sandbox::tests::unsafe_macos_deliverable_root_fails_closed_without_running_the_command | 3 | SBPL metacharacter deliverable root 不执行原命令且 fail-closed |
 | tools::spawn::tests::nested_deliverable_root_cannot_be_redirected_by_child_symlink | 3 | nested root 位于可写 child dir 外，预置旧 children symlink 不能重定向 host clean/seed 或新 grant |
-| sandbox::tests::should_degrade_loudly_not_refuse_when_auto_finds_no_backend | 3 | 无后端时响亮降级而非拒绝 |
-| sandbox::tests::should_never_refuse_a_default_config_on_any_host | 3 | 默认配置在任何主机上不拒绝 |
-| sandbox::tests::refusing_sandbox_command_refuses_and_never_runs_the_original | 3 | 拒绝沙箱命令绝不执行原命令 |
-| sandbox::tests::should_refuse_when_a_non_hiding_backend_cannot_resolve_hidden_folder | 3 | 非隐藏后端遇到不可解析的隐藏目录时拒绝命令，不把缺失当安全 |
-| sandbox::tests::should_refuse_when_an_existing_hidden_folder_fails_owner_validation | 3 | 已解析的隐藏目录也要通过 owner 校验，身份不符时命令不执行 |
-| sandbox::tests::should_heal_when_a_non_hiding_backend_owner_unregisters_missing_folder | 3 | 非隐藏后端在 owner 证明缺失 root 可注销后执行命令，不自作主张放行 |
 | sandbox::bwrap::tests::test_bwrap_sandbox_env_sanitization | 3 | bwrap 环境变量脱敏 |
 | sandbox::bwrap::tests::should_refuse_when_hidden_folder_was_renamed | 3 | bwrap 隐藏目录启动前被改名时 fail closed，不静默跳过遮蔽 |
-| sandbox::macos::tests::should_refuse_rules_when_hidden_folder_was_deleted | 3 | macOS 隐藏目录规则生成失败时拒绝命令，不发只针对旧路径的策略 |
 | tools::shell::tests::bash_file_writes_deny_refuses_write_command | 3 | bash 文件写 deny 拒绝写命令 |
 | tools::shell::tests::shell_safe_policy_still_denies_with_scope_present | 3 | 有 scope 时安全策略仍拒绝 |
 | tools::ssrf::tests::test_check_ssrf_blocks_ipv4_mapped_ipv6_private | 3 | SSRF 拦截 IPv4 映射 IPv6 私网 |

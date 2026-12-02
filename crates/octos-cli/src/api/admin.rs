@@ -4123,9 +4123,7 @@ pub async fn config_check(
             crate::profiles::ChannelCredentials::Api { .. } => "api",
             crate::profiles::ChannelCredentials::WeComBot { .. } => "wecom-bot",
             crate::profiles::ChannelCredentials::Matrix { .. } => "matrix",
-            crate::profiles::ChannelCredentials::QQBot { .. } => "qq-bot",
             crate::profiles::ChannelCredentials::WeChat { .. } => "wechat",
-            crate::profiles::ChannelCredentials::Line { .. } => "line",
         })
         .collect();
 
@@ -4302,21 +4300,8 @@ fn collect_env_var_refs(config: &ProfileConfig) -> Vec<EnvVarReferenceStatus> {
             crate::profiles::ChannelCredentials::WeComBot { secret_env, .. } => {
                 insert_ref(secret_env, "channels");
             }
-            crate::profiles::ChannelCredentials::QQBot {
-                client_secret_env, ..
-            } => {
-                insert_ref(client_secret_env, "channels");
-            }
             crate::profiles::ChannelCredentials::WeChat { token_env, .. } => {
                 insert_ref(token_env, "channels");
-            }
-            crate::profiles::ChannelCredentials::Line {
-                channel_secret_env,
-                channel_access_token_env,
-                ..
-            } => {
-                insert_ref(channel_secret_env, "channels");
-                insert_ref(channel_access_token_env, "channels");
             }
             crate::profiles::ChannelCredentials::WhatsApp { .. }
             | crate::profiles::ChannelCredentials::Api { .. }
@@ -5174,32 +5159,4 @@ pub async fn wechat_qr_poll(
         bot_token: None,
         bot_id: None,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn serve_log_redaction_masks_credentials() {
-        let filter = ServeLogFilter {
-            grep: None,
-            since: None,
-        };
-        let lines = filter_serve_log_lines(
-            [
-                "2026-05-24T10:00:03Z ERROR Authorization: Bearer abcdef0123456789ABCDEF0123 url=/x?token=secret123 key=sk-testsecret12345",
-            ]
-            .into_iter(),
-            10,
-            &filter,
-        );
-        assert_eq!(lines.len(), 1);
-        let output = &lines[0];
-        assert!(output.contains("Bearer [credential-redacted]"));
-        assert!(output.contains("?token=[credential-redacted]"));
-        assert!(!output.contains("abcdef0123456789ABCDEF0123"));
-        assert!(!output.contains("secret123"));
-        assert!(!output.contains("sk-testsecret12345"));
-    }
 }

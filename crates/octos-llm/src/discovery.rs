@@ -55,13 +55,14 @@ pub enum ModelDiscovery {
 }
 
 /// Shorthand for registry entries: Anthropic Messages discovery.
-pub const ANTHROPIC_MODELS: ModelDiscovery =
+pub(crate) const ANTHROPIC_MODELS: ModelDiscovery =
     ModelDiscovery::Supported(DiscoveryProtocol::AnthropicMessages);
 /// Shorthand for registry entries: OpenAI-compatible discovery.
-pub const OPENAI_MODELS: ModelDiscovery =
+pub(crate) const OPENAI_MODELS: ModelDiscovery =
     ModelDiscovery::Supported(DiscoveryProtocol::OpenAICompatible);
 /// Shorthand for registry entries: Gemini listing discovery.
-pub const GEMINI_MODELS: ModelDiscovery = ModelDiscovery::Supported(DiscoveryProtocol::GeminiList);
+pub(crate) const GEMINI_MODELS: ModelDiscovery =
+    ModelDiscovery::Supported(DiscoveryProtocol::GeminiList);
 
 /// Per-model discovery resolver stored on
 /// [`crate::registry::ProviderEntry::model_discovery_for_model`], for families
@@ -70,7 +71,7 @@ pub const GEMINI_MODELS: ModelDiscovery = ModelDiscovery::Supported(DiscoveryPro
 /// URL (`None` = the family default root), returns the listing strategy and,
 /// when that strategy speaks against a DIFFERENT root than the configured
 /// one, that root — mirroring the rewrite the family's `create` applies.
-pub type ModelDiscoveryForModel =
+pub(crate) type ModelDiscoveryForModel =
     fn(model: &str, base_url: Option<&str>) -> (ModelDiscovery, Option<String>);
 
 /// The resolved discovery route: which listing strategy to speak AND, for
@@ -254,7 +255,7 @@ pub fn resolve_model_discovery(
 /// `https://api.z.ai/api/paas/v4`); the strategy appends only its declared
 /// path. No version segments are stripped or re-added heuristically, so a
 /// `/v4` root can never turn into `/v4/v1/models`.
-pub fn models_url(root: &str, protocol: DiscoveryProtocol) -> String {
+pub(crate) fn models_url(root: &str, protocol: DiscoveryProtocol) -> String {
     let root = root.trim().trim_end_matches('/');
     match protocol {
         DiscoveryProtocol::AnthropicMessages => format!("{root}/v1/models"),

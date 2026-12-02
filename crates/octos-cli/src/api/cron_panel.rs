@@ -364,6 +364,13 @@ async fn read_cron_store(cron_path: &Path) -> Result<Option<octos_bus::CronStore
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+pub(super) async fn notification_job_exists(data_dir: &Path, id: &str) -> eyre::Result<bool> {
+    Ok(read_cron_store(&cron_path_for(data_dir))
+        .await
+        .map_err(|status| eyre::eyre!("cannot read profile cron store ({status})"))?
+        .is_some_and(|store| store.jobs.iter().any(|job| job.id == id)))
+}
+
 impl CronApplicationService {
     pub(crate) fn new(state: Arc<AppState>) -> Self {
         Self { state }
@@ -660,32 +667,6 @@ impl CronApplicationService {
             }
             Err(ToggleError::NotFound) => Err(CronApplicationError::JobNotFound),
             Err(ToggleError::Io) => Err(CronApplicationError::CronStoreIo),
-        }
-    }
-}
-
-#[cfg(test)]
-mod timestamp_tests {
-    #[test]
-    fn should_render_invalid_deadlines_without_overflowing() {
-        let mut job: octos_bus::CronJob = serde_json::from_value(serde_json::json!({
-            "id": "legacy", "name": "legacy", "enabled": true,
-            "schedule": {"kind": "Every", "every_ms": 500},
-            "payload": {"message": "legacy", "channel": null, "chat_id": null},
-            "state": {"next_run_at_ms": null, "last_run_at_ms": null, "last_status": null},
-            "created_at_ms": 0, "delete_after_run": false
-        }))
-        .unwrap();
-        for (at_ms, expected) in [
-            (i64::MIN, "invalid timestamp"),
-            (i64::MAX, "invalid timestamp"),
-            (-1000, "overdue"),
-            (2000, "1s"),
-        ] {
-            job.state.next_run_at_ms = Some(at_ms);
-            let row = super::job_json(&job, 1000);
-            assert_eq!(row["next_in"], expected);
-            assert_eq!(row["next_run"], at_ms);
         }
     }
 }

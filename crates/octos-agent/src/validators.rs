@@ -41,7 +41,7 @@ use crate::workspace_policy::{
 };
 
 /// Current schema version for [`ValidatorOutcome`] persistence.
-pub const VALIDATOR_RESULT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const VALIDATOR_RESULT_SCHEMA_VERSION: u32 = 1;
 
 const EVIDENCE_SUBDIR: &str = ".octos/validator-evidence";
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
@@ -203,28 +203,6 @@ impl ValidatorInvocation {
             spawn_only_files: Vec::new(),
         }
     }
-
-    /// Attach spawn task input args for `${args.<key>}` template
-    /// interpolation by domain validators.
-    pub fn with_input_args(mut self, args: serde_json::Value) -> Self {
-        self.input_args = Some(args);
-        self
-    }
-
-    /// Attach spawn task tool output (the `named_outputs` map) for
-    /// `${output.<key>}` template interpolation by domain validators.
-    pub fn with_tool_output(mut self, output: serde_json::Value) -> Self {
-        self.tool_output = Some(output);
-        self
-    }
-
-    /// Attach the plugin-reported `files_to_send` list so file-list-driven
-    /// validators with `source = "spawn_only_files"` (issue octos #1034)
-    /// can consume the authoritative path set the spawn_only tool emitted.
-    pub fn with_spawn_only_files(mut self, files: Vec<PathBuf>) -> Self {
-        self.spawn_only_files = files;
-        self
-    }
 }
 
 /// Typed durable outcome of a single validator run.
@@ -269,13 +247,6 @@ impl ValidatorOutcome {
             return true;
         }
         matches!(self.status, ValidatorStatus::Pass)
-    }
-
-    /// True iff this outcome's gate strength is the soft tier (added in
-    /// Wave-3a so partial-artifact contracts can warn-and-continue without
-    /// demoting the spawn task).
-    pub fn is_soft_warning(&self) -> bool {
-        self.required_tier == "soft" && !matches!(self.status, ValidatorStatus::Pass)
     }
 
     /// Backfill `required_tier` on records emitted before Wave-3a.
@@ -364,7 +335,7 @@ impl ValidatorLedger {
 /// so test harnesses and short-lived call sites can provide a lightweight
 /// implementation without cloning the registry.
 #[async_trait::async_trait]
-pub trait ValidatorToolDispatcher: Send + Sync {
+pub(crate) trait ValidatorToolDispatcher: Send + Sync {
     async fn dispatch(&self, tool: &str, args: &serde_json::Value) -> Result<ToolResult>;
 }
 
@@ -379,7 +350,7 @@ impl ValidatorToolDispatcher for ToolRegistry {
 ///
 /// Suitable for short-lived call sites that only hold a `&ToolRegistry`
 /// reference but need a `ValidatorRunner` without cloning the full registry.
-pub struct MapToolDispatcher {
+pub(crate) struct MapToolDispatcher {
     tools: std::collections::HashMap<String, std::sync::Arc<dyn crate::tools::Tool>>,
 }
 
@@ -398,7 +369,7 @@ impl MapToolDispatcher {
         self.tools.insert(name.into(), tool);
     }
 
-    pub fn from_registry(registry: &ToolRegistry) -> Self {
+    pub(crate) fn from_registry(registry: &ToolRegistry) -> Self {
         let mut me = Self::new();
         for name in registry.tool_names() {
             // #1607 (P2): only snapshot tools the active provider policy would
@@ -469,7 +440,7 @@ impl ValidatorRunner {
     }
 
     /// Create a runner that dispatches tool validators through `dispatcher`.
-    pub fn with_dispatcher(
+    pub(crate) fn with_dispatcher(
         dispatcher: Arc<dyn ValidatorToolDispatcher>,
         workspace_root: impl Into<PathBuf>,
     ) -> Self {
@@ -481,12 +452,6 @@ impl ValidatorRunner {
             ledger: None,
             sandbox: None,
         }
-    }
-
-    /// Override the directory where evidence files are written.
-    pub fn with_evidence_root(mut self, path: impl Into<PathBuf>) -> Self {
-        self.evidence_root = path.into();
-        self
     }
 
     /// Run **command** validators under `sandbox` (wraps each via
@@ -523,7 +488,7 @@ impl ValidatorRunner {
     /// validator child. Intended for tests that prove
     /// [`BLOCKED_ENV_VARS`] sanitization strips vars even if they were set
     /// explicitly on the `Command`. Not wired into production code paths.
-    pub async fn run_all_with_seeded_env(
+    pub(crate) async fn run_all_with_seeded_env(
         &self,
         invocation: &ValidatorInvocation,
         validators: &[Validator],
