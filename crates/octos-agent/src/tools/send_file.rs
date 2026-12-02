@@ -593,7 +593,10 @@ impl Tool for SendFileTool {
                 "\nFor a text table, read the saved file with read_file before reporting counts or \
                  totals unless you already checked this final version. If you cannot verify a figure, \
                  refer to the attachment. For a brief, a delivery acknowledgment is enough unless \
-                 the user asked for a recap. In a recap, reuse the sources' descriptions of the figures. \
+                 the user asked for a recap. Even in a one-sentence recap, quote each number together \
+                 with what it counts and all limits on geography, dates or eligibility. A source title \
+                 alone does not carry those limits. If you cannot preserve them, point to the attachment \
+                 without repeating the figure. \
                  If they give no reason for a discrepancy, report the arithmetic difference and say \
                  the cause is unknown. Do not introduce an owner, a wider scope or a likely cause.",
             );

@@ -41,7 +41,8 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
          If the sources do not explain a discrepancy, use the same three points in the brief and \
          the reply: each source and its exact counting phrase, the arithmetic difference, and why \
-         the cause remains unknown. Keep each source's qualifiers with its figure throughout. \
+         the cause remains unknown. Even in a one-sentence recap, keep the complete counted group \
+         next to its number, including any place, time or eligibility limits in the source. \
          Different wording is evidence only of how the counts were described. A claim that the \
          counts use different rules, dates or populations needs the definitions from both sources. \
          If either definition is missing, say whether the actual rules, dates or coverage differ \
