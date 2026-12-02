@@ -3902,16 +3902,7 @@ impl InProcessAgentOrchestrator {
             .get(&key)
             .filter(|goal| goal.profile_id == profile_id)
         {
-            Some(goal) => json!({
-                "status": goal.status,
-                "goal_id": goal.goal_id,
-                "objective": goal.objective,
-                "tokens_used": goal.tokens_used,
-                "token_budget": goal.token_budget,
-                "tokens_remaining": goal.token_budget.saturating_sub(goal.tokens_used),
-                "time_used_seconds": goal.time_used_seconds,
-                "continuations_used": goal.continuations_used,
-            }),
+            Some(goal) => model_goal_json(goal),
             None => json!({ "status": "none" }),
         }
     }
@@ -3929,23 +3920,17 @@ impl InProcessAgentOrchestrator {
         let originator_scoped = self.scoped_goal_key(&SessionKey(originator_session.to_owned()));
         let state = self.state();
         let found = state.goals.iter().find(|(key, goal)| {
-            goal.goal_id == goal_id
-                && goal.profile_id == profile_id
-                && (**key == originator_scoped
-                    || key.to_string() == originator_session
-                    || key.base_key() == originator_session)
+            goal_owned_by(
+                key,
+                goal,
+                goal_id,
+                profile_id,
+                &originator_scoped,
+                originator_session,
+            )
         });
         match found {
-            Some((_key, goal)) => json!({
-                "status": goal.status,
-                "goal_id": goal.goal_id,
-                "objective": goal.objective,
-                "tokens_used": goal.tokens_used,
-                "token_budget": goal.token_budget,
-                "tokens_remaining": goal.token_budget.saturating_sub(goal.tokens_used),
-                "time_used_seconds": goal.time_used_seconds,
-                "continuations_used": goal.continuations_used,
-            }),
+            Some((_key, goal)) => model_goal_json(goal),
             None => json!({ "status": "none" }),
         }
     }
@@ -4576,12 +4561,11 @@ impl InProcessAgentOrchestrator {
             let removed = match state.goals.get(&key) {
                 Some(goal) if goal.profile_id == request.profile_id => state.goals.remove(&key),
                 Some(_) => {
-                    return Err(autonomy_error(
+                    return Err(scoped_error(
                         kinds::GOAL_UNAVAILABLE,
                         "goal is outside the requested profile scope",
-                        Some(&request.session_id),
-                        Some(&request.profile_id),
-                        None,
+                        &request.session_id,
+                        &request.profile_id,
                     ));
                 }
                 None => None,
@@ -4691,11 +4675,14 @@ impl InProcessAgentOrchestrator {
                 .goals
                 .iter_mut()
                 .find(|(key, goal)| {
-                    goal.goal_id == goal_id
-                        && goal.profile_id == profile_id
-                        && (**key == originator_scoped
-                            || key.to_string() == originator_session
-                            || key.base_key() == originator_session)
+                    goal_owned_by(
+                        key,
+                        goal,
+                        goal_id,
+                        profile_id,
+                        &originator_scoped,
+                        originator_session,
+                    )
                 })
                 .map(|(key, goal)| {
                     goal.tokens_used = goal.tokens_used.saturating_add(cost_tokens);
@@ -4758,16 +4745,13 @@ impl InProcessAgentOrchestrator {
         // A task-scoped finding needs a task parent even if registration is
         // pending. Preserve any existing terminal row.
         if let Some(task_id_str) = task_id {
-            let task_stub = octos_fleet::Task {
-                task_id: task_id_str.to_owned(),
-                goal_id: goal_id.to_owned(),
-                title: String::new(), // unknown at this layer
-                detail: String::new(),
-                status: "running".to_owned(),
-                assigned_peer: Some(peer_slug.to_owned()),
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            };
+            let task_stub = running_task_row(
+                task_id_str.to_owned(),
+                goal_id.to_owned(),
+                String::new(),
+                Some(peer_slug.to_owned()),
+                now_ms,
+            );
             let _ = ledger.create_task_if_absent(&task_stub);
         }
         let finding_id = format!("peer-{}-{}", peer_slug, uuid::Uuid::now_v7());
@@ -4863,16 +4847,13 @@ impl InProcessAgentOrchestrator {
         // Create both foreign-key parents before appending the denial.
         let _ = ledger.upsert_goal_counter_base(&goal_row);
         let now_ms = current_epoch_ms();
-        let task_stub = octos_fleet::Task {
-            task_id: task_id.clone(),
-            goal_id: goal_id.clone(),
-            title: String::new(),
-            detail: String::new(),
-            status: "running".to_owned(),
-            assigned_peer: None,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-        };
+        let task_stub = running_task_row(
+            task_id.clone(),
+            goal_id.clone(),
+            String::new(),
+            None,
+            now_ms,
+        );
         let _ = ledger.create_task_if_absent(&task_stub);
         let finding = octos_fleet::Finding {
             rowid: None,
@@ -4920,11 +4901,14 @@ impl InProcessAgentOrchestrator {
                 .goals
                 .iter()
                 .find(|(key, goal)| {
-                    goal.goal_id == goal_id
-                        && goal.profile_id == profile_id
-                        && (**key == originator_scoped
-                            || key.to_string() == originator_session
-                            || key.base_key() == originator_session)
+                    goal_owned_by(
+                        key,
+                        goal,
+                        goal_id,
+                        profile_id,
+                        &originator_scoped,
+                        originator_session,
+                    )
                 })
                 .map(|(_, goal)| goal_ledger_row(goal))
         };
@@ -4950,16 +4934,13 @@ impl InProcessAgentOrchestrator {
         // Create only a missing task parent. A late escalation must preserve
         // the task's settled status.
         if let Some(task_id_str) = task_id {
-            let task_stub = octos_fleet::Task {
-                task_id: task_id_str.to_owned(),
-                goal_id: goal_id.to_owned(),
-                title: String::new(),
-                detail: String::new(),
-                status: "running".to_owned(),
-                assigned_peer: Some(peer_slug.to_owned()),
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            };
+            let task_stub = running_task_row(
+                task_id_str.to_owned(),
+                goal_id.to_owned(),
+                String::new(),
+                Some(peer_slug.to_owned()),
+                now_ms,
+            );
             let _ = ledger.create_task_if_absent(&task_stub);
         }
         let escalation_id = format!("esc-{}-{}", peer_slug, uuid::Uuid::now_v7());
@@ -5260,16 +5241,13 @@ impl InProcessAgentOrchestrator {
             return;
         }
         let now = now_ms_u64();
-        let row = octos_fleet::Task {
-            task_id: task_id.to_owned(),
-            goal_id: binding.goal_row.goal_id.clone(),
-            title: binding.title.clone(),
-            detail: String::new(),
-            status: "running".to_owned(),
-            assigned_peer: binding.assigned_peer.clone(),
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
+        let row = running_task_row(
+            task_id.to_owned(),
+            binding.goal_row.goal_id.clone(),
+            binding.title.clone(),
+            binding.assigned_peer.clone(),
+            now,
+        );
         let written = octos_fleet::GoalLedger::open_with_busy_retry(binding.ledger_path())
             .and_then(|ledger| {
                 ledger.create_goal_if_absent(&binding.goal_row)?;
@@ -5497,16 +5475,13 @@ impl InProcessAgentOrchestrator {
         }
         let ledger_dir = Self::goal_ledger_dir(&binding.profile_data_dir);
         let now = now_ms_u64();
-        let seed_row = octos_fleet::Task {
-            task_id: task_id.to_owned(),
-            goal_id: binding.goal_row.goal_id.clone(),
-            title: binding.title.clone(),
-            detail: String::new(),
-            status: "running".to_owned(),
-            assigned_peer: binding.assigned_peer.clone(),
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
+        let seed_row = running_task_row(
+            task_id.to_owned(),
+            binding.goal_row.goal_id.clone(),
+            binding.title.clone(),
+            binding.assigned_peer.clone(),
+            now,
+        );
         let written = std::fs::create_dir_all(&ledger_dir)
             .map_err(|error| eyre::eyre!("ledger dir unavailable: {error}"))
             .and_then(|()| octos_fleet::GoalLedger::open_with_busy_retry(binding.ledger_path()))
@@ -5765,6 +5740,31 @@ impl InProcessAgentOrchestrator {
 
     /// A fleet's controller key also routes child completion wakes back
     /// to the owning workspace.
+    fn keeper_fleet_id(
+        &self,
+        key: &SessionKey,
+        profile_id: &str,
+        pool: Option<&Arc<FleetWorkerPool>>,
+        what: &str,
+        no_fleet: &str,
+    ) -> Result<String, String> {
+        let state = self.state();
+        let goal = keeper_goal(&state, key, profile_id, pool, what)?;
+        goal.fleet_id.clone().ok_or_else(|| no_fleet.to_owned())
+    }
+
+    async fn owned_fleet(
+        &self,
+        fleet_id: &str,
+        key: &SessionKey,
+        profile_id: &str,
+    ) -> Result<Fleet, String> {
+        let Some(store) = self.fleet_store() else {
+            return Err("fleet kernel store is not available".to_owned());
+        };
+        Self::resolve_owned_fleet(Arc::new(store), fleet_id, key, profile_id).await
+    }
+
     pub(crate) async fn model_create_fleet_plan(
         &self,
         session_id: &SessionKey,
@@ -5789,22 +5789,7 @@ impl InProcessAgentOrchestrator {
             goal_revision,
         ) = {
             let state = self.state();
-            let Some(goal) = state.goals.get(&key) else {
-                return Err("no goal is set for this session".to_owned());
-            };
-            if goal.profile_id != profile_id {
-                return Err("goal is outside this profile's scope".to_owned());
-            }
-            if let Some(pool) = &pool {
-                if goal.profile_id != pool.keeper_profile_id() {
-                    return Err(format!(
-                        "fleet dispatch is only available for the keeper profile `{}` in v1 \
-                         (this goal is on profile `{}`)",
-                        pool.keeper_profile_id(),
-                        goal.profile_id,
-                    ));
-                }
-            }
+            let goal = keeper_goal(&state, &key, profile_id, pool.as_ref(), "fleet dispatch is")?;
             (
                 goal.fleet_id.clone(),
                 goal.controller_workspace_root.clone(),
@@ -5933,39 +5918,21 @@ impl InProcessAgentOrchestrator {
         // Keep the pool lookup outside the state lock and use the same
         // handle for the ownership check and dispatch.
         let pool = self.fleet_pool();
-        let fleet_id = {
-            let state = self.state();
-            let Some(goal) = state.goals.get(&key) else {
-                return Err("no goal is set for this session".to_owned());
-            };
-            if goal.profile_id != profile_id {
-                return Err("goal is outside this profile's scope".to_owned());
-            }
-            if let Some(pool) = &pool {
-                if goal.profile_id != pool.keeper_profile_id() {
-                    return Err(format!(
-                        "fleet dispatch is only available for the keeper profile `{}` in v1 \
-                         (this goal is on profile `{}`)",
-                        pool.keeper_profile_id(),
-                        goal.profile_id,
-                    ));
-                }
-            }
-            goal.fleet_id.clone().ok_or_else(|| {
-                "this goal has no fleet plan yet — call goal_plan first".to_owned()
-            })?
-        };
+        let fleet_id = self.keeper_fleet_id(
+            &key,
+            profile_id,
+            pool.as_ref(),
+            "fleet dispatch is",
+            "this goal has no fleet plan yet — call goal_plan first",
+        )?;
         let Some(pool) = pool else {
             return Err(
                 "fleet worker pool is not available (serve boot did not build it)".to_owned(),
             );
         };
-        let Some(store) = self.fleet_store() else {
-            return Err("fleet kernel store is not available".to_owned());
-        };
         // Completion wakes target the fleet's stored controller, so a stale
         // binding could wake an unrelated session.
-        let fleet = Self::resolve_owned_fleet(Arc::new(store), &fleet_id, &key, profile_id).await?;
+        let fleet = self.owned_fleet(&fleet_id, &key, profile_id).await?;
         let ready = fleet
             .ready_tasks(now_ms)
             .await
@@ -6031,32 +5998,14 @@ impl InProcessAgentOrchestrator {
     ) -> Result<Value, String> {
         let key = self.scoped_goal_key(session_id);
         let pool = self.fleet_pool();
-        let fleet_id = {
-            let state = self.state();
-            let Some(goal) = state.goals.get(&key) else {
-                return Err("no goal is set for this session".to_owned());
-            };
-            if goal.profile_id != profile_id {
-                return Err("goal is outside this profile's scope".to_owned());
-            }
-            if let Some(pool) = &pool {
-                if goal.profile_id != pool.keeper_profile_id() {
-                    return Err(format!(
-                        "fleet grants are only available for the keeper profile `{}` in v1 \
-                         (this goal is on profile `{}`)",
-                        pool.keeper_profile_id(),
-                        goal.profile_id,
-                    ));
-                }
-            }
-            goal.fleet_id
-                .clone()
-                .ok_or_else(|| "this goal has no fleet plan yet — nothing to grant".to_owned())?
-        };
-        let Some(store) = self.fleet_store() else {
-            return Err("fleet kernel store is not available".to_owned());
-        };
-        let fleet = Self::resolve_owned_fleet(Arc::new(store), &fleet_id, &key, profile_id).await?;
+        let fleet_id = self.keeper_fleet_id(
+            &key,
+            profile_id,
+            pool.as_ref(),
+            "fleet grants are",
+            "this goal has no fleet plan yet — nothing to grant",
+        )?;
+        let fleet = self.owned_fleet(&fleet_id, &key, profile_id).await?;
 
         let view = fleet
             .view()
@@ -6139,32 +6088,14 @@ impl InProcessAgentOrchestrator {
     ) -> Result<Value, String> {
         let key = self.scoped_goal_key(session_id);
         let pool = self.fleet_pool();
-        let fleet_id = {
-            let state = self.state();
-            let Some(goal) = state.goals.get(&key) else {
-                return Err("no goal is set for this session".to_owned());
-            };
-            if goal.profile_id != profile_id {
-                return Err("goal is outside this profile's scope".to_owned());
-            }
-            if let Some(pool) = &pool {
-                if goal.profile_id != pool.keeper_profile_id() {
-                    return Err(format!(
-                        "fleet denials are only available for the keeper profile `{}` in v1 \
-                         (this goal is on profile `{}`)",
-                        pool.keeper_profile_id(),
-                        goal.profile_id,
-                    ));
-                }
-            }
-            goal.fleet_id
-                .clone()
-                .ok_or_else(|| "this goal has no fleet plan yet — nothing to deny".to_owned())?
-        };
-        let Some(store) = self.fleet_store() else {
-            return Err("fleet kernel store is not available".to_owned());
-        };
-        let fleet = Self::resolve_owned_fleet(Arc::new(store), &fleet_id, &key, profile_id).await?;
+        let fleet_id = self.keeper_fleet_id(
+            &key,
+            profile_id,
+            pool.as_ref(),
+            "fleet denials are",
+            "this goal has no fleet plan yet — nothing to deny",
+        )?;
+        let fleet = self.owned_fleet(&fleet_id, &key, profile_id).await?;
         match fleet
             .store()
             .deny_escalation(&fleet_id, task_id, reason, now_ms)
@@ -6223,33 +6154,30 @@ impl InProcessAgentOrchestrator {
         expected_fleet_id: Option<&str>,
     ) -> bool {
         let un_completable = !complete && !failed_tasks.is_empty();
-        if complete {
-            let _ = self
-                .model_transition_goal_at_key(
-                    key,
-                    profile_id,
-                    "complete",
-                    "all fleet tasks accepted",
-                    ledger_data_dir,
-                    expected_fleet_id,
-                    // Kernel acceptance already verifies this work, so no model
-                    // completion verdict is needed.
-                    None,
-                )
-                .await;
-        // A failed prerequisite can leave dependent tasks planned forever.
-        // Waiting for every child to finish would strand the goal.
+        // Kernel acceptance already verifies completed work, so no model
+        // verdict is needed. A failed prerequisite can leave dependents
+        // planned forever, so it blocks the goal instead of waiting.
+        let transition = if complete {
+            Some(("complete", "all fleet tasks accepted".to_owned()))
         } else if un_completable {
+            Some((
+                "blocked",
+                format!(
+                    "fleet cannot complete — task(s) failed and will not re-run without a \
+                     replan: {}",
+                    failed_tasks.join(", ")
+                ),
+            ))
+        } else {
+            None
+        };
+        if let Some((status, reason)) = transition {
             let _ = self
                 .model_transition_goal_at_key(
                     key,
                     profile_id,
-                    "blocked",
-                    &format!(
-                        "fleet cannot complete — task(s) failed and will not re-run without a \
-                         replan: {}",
-                        failed_tasks.join(", ")
-                    ),
+                    status,
+                    &reason,
                     ledger_data_dir,
                     expected_fleet_id,
                     None,
@@ -6872,12 +6800,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
     fn set_goal(&self, request: GoalSetRequest) -> Result<Value, RpcError> {
         let objective = request.objective.trim();
         if objective.is_empty() || objective.len() > MAX_OBJECTIVE_BYTES {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::GOAL_INVALID_STATE,
                 "goal objective is empty or exceeds backend policy limit",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         let requested_status = request.status.as_deref();
@@ -6888,45 +6815,41 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                 "active" | "paused" | "budget_limited" | "complete" | "blocked"
             )
         }) {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::GOAL_INVALID_STATE,
                 "unsupported goal status",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         let transition_actor = request.transition_actor.as_deref().unwrap_or("user");
         if !matches!(transition_actor, "user" | "backend" | "model") {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::GOAL_INVALID_STATE,
                 "unsupported goal transition actor",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         if request
             .token_budget
             .is_some_and(|token_budget| token_budget > GOAL_MAX_TOKEN_BUDGET)
         {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::AUTONOMY_QUOTA_EXCEEDED,
                 "goal token budget exceeds backend policy limit",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         // A zero budget is immediately exhausted and cannot support an
         // active goal.
         if request.token_budget == Some(0) {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::GOAL_INVALID_STATE,
                 "goal token budget must be greater than zero",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         let now = now_ms();
@@ -6946,24 +6869,22 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
         }
         let goal = if let Some(goal) = state.goals.get_mut(&key) {
             if goal.profile_id != request.profile_id {
-                return Err(autonomy_error(
+                return Err(scoped_error(
                     kinds::GOAL_UNAVAILABLE,
                     "goal is outside the requested profile scope",
-                    Some(&request.session_id),
-                    Some(&request.profile_id),
-                    None,
+                    &request.session_id,
+                    &request.profile_id,
                 ));
             }
             // Recheck model creation under the write lock. Another creator can
             // insert an unfinished goal after the caller's precheck.
             if transition_actor == "model" && goal.status != "complete" {
-                return Err(autonomy_error(
+                return Err(scoped_error(
                     kinds::GOAL_INVALID_STATE,
                     "cannot create a new goal because this session has an unfinished goal; \
                      complete or clear the existing goal first",
-                    Some(&request.session_id),
-                    Some(&request.profile_id),
-                    None,
+                    &request.session_id,
+                    &request.profile_id,
                 ));
             }
             let prior_status = goal.status.clone();
@@ -6972,13 +6893,12 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             let effective_budget = request.token_budget.unwrap_or(goal.token_budget);
             let reactivating = requested_status == Some("active") && prior_status != "active";
             if reactivating && effective_budget > 0 && goal.tokens_used >= effective_budget {
-                return Err(autonomy_error(
+                return Err(scoped_error(
                     kinds::AUTONOMY_QUOTA_EXCEEDED,
                     "cannot re-activate a goal that has exhausted its token budget; \
                      resume by raising the token budget above the tokens already used",
-                    Some(&request.session_id),
-                    Some(&request.profile_id),
-                    None,
+                    &request.session_id,
+                    &request.profile_id,
                 ));
             }
             // Even an edit that restores identical text must invalidate a
@@ -7142,12 +7062,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             })
             .count();
         if active_count >= MAX_LOOPS_PER_SESSION {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::AUTONOMY_QUOTA_EXCEEDED,
                 "session has reached the backend loop limit",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         state.next_loop_seq += 1;
@@ -7280,31 +7199,21 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                     "loop": autonomy_loop_json(loop_record)
                 }))
             }
-            LoopControlKind::Pause => {
-                loop_record.status = "paused".into();
-                loop_record.updated_at_ms = now;
-                persist_loop_state_with_store(supervisor_store.as_ref(), loop_record);
-                Ok(json!({
-                    "session_id": loop_record.session_id,
-                    "loop_id": loop_record.loop_id,
-                    "loop": autonomy_loop_json(loop_record),
-                    "ok": true,
-                    "status": loop_record.status
-                }))
-            }
-            LoopControlKind::Resume => {
-                loop_record.status = "active".into();
-                // Pause can fall between a fire and its reschedule. The due scan
-                // needs a deadline to resume a self-paced loop.
-                if loop_record.next_run_at_ms.is_none() {
-                    loop_record.next_run_at_ms = Some(
-                        loop_record
-                            .interval_seconds
-                            .and_then(|seconds| i64::try_from(seconds).ok())
-                            .and_then(|seconds| seconds.checked_mul(1_000))
-                            .and_then(|delay_ms| now.checked_add(delay_ms))
-                            .unwrap_or(now),
-                    );
+            LoopControlKind::Pause | LoopControlKind::Resume => {
+                if matches!(request.kind, LoopControlKind::Pause) {
+                    loop_record.status = "paused".into();
+                } else {
+                    loop_record.status = "active".into();
+                    // Pause can fall between a fire and its reschedule. The due
+                    // scan needs a deadline to resume a self-paced loop.
+                    if loop_record.next_run_at_ms.is_none() {
+                        loop_record.next_run_at_ms = Some(
+                            loop_record
+                                .interval_seconds
+                                .and_then(|seconds| next_loop_run_at(now, seconds))
+                                .unwrap_or(now),
+                        );
+                    }
                 }
                 loop_record.updated_at_ms = now;
                 persist_loop_state_with_store(supervisor_store.as_ref(), loop_record);
@@ -7352,12 +7261,8 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
                 let loop_id = loop_record.loop_id.clone();
                 let interval_seconds = loop_record.interval_seconds;
                 loop_record.last_run_at_ms = Some(now);
-                loop_record.next_run_at_ms = interval_seconds.and_then(|seconds| {
-                    i64::try_from(seconds)
-                        .ok()
-                        .and_then(|seconds| seconds.checked_mul(1_000))
-                        .and_then(|delay_ms| now.checked_add(delay_ms))
-                });
+                loop_record.next_run_at_ms =
+                    interval_seconds.and_then(|seconds| next_loop_run_at(now, seconds));
                 loop_record.updated_at_ms = now;
                 // Record the attempted fire's timestamps even if its continuation
                 // merges with a pending fire.
@@ -7416,12 +7321,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
     /// also works without an executor.
     fn create_monitor(&self, request: MonitorCreateRequest) -> Result<Value, RpcError> {
         if let Err(err) = request.spec.validate() {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::MONITOR_INVALID_SPEC,
                 err.to_string(),
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         let now = now_ms();
@@ -7436,12 +7340,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             })
             .count();
         if active_count >= MAX_MONITORS_PER_SESSION {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::AUTONOMY_QUOTA_EXCEEDED,
                 "session has reached the backend monitor limit",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         state.next_monitor_seq += 1;
@@ -9386,6 +9289,92 @@ fn ensure_entity_scope(
         Some(profile_id),
         Some(entity),
     ))
+}
+
+fn model_goal_json(goal: &AutonomyGoalRecord) -> Value {
+    json!({
+        "status": goal.status,
+        "goal_id": goal.goal_id,
+        "objective": goal.objective,
+        "tokens_used": goal.tokens_used,
+        "token_budget": goal.token_budget,
+        "tokens_remaining": goal.token_budget.saturating_sub(goal.tokens_used),
+        "time_used_seconds": goal.time_used_seconds,
+        "continuations_used": goal.continuations_used,
+    })
+}
+
+/// The goal for a fleet tool call: it must exist, belong to this profile and,
+/// when a pool is installed, to the pool's keeper profile.
+fn keeper_goal<'a>(
+    state: &'a AutonomyRuntimeState,
+    key: &SessionKey,
+    profile_id: &str,
+    pool: Option<&Arc<FleetWorkerPool>>,
+    what: &str,
+) -> Result<&'a AutonomyGoalRecord, String> {
+    let Some(goal) = state.goals.get(key) else {
+        return Err("no goal is set for this session".to_owned());
+    };
+    if goal.profile_id != profile_id {
+        return Err("goal is outside this profile's scope".to_owned());
+    }
+    if let Some(pool) = pool
+        && goal.profile_id != pool.keeper_profile_id()
+    {
+        return Err(format!(
+            "{what} only available for the keeper profile `{}` in v1 \
+             (this goal is on profile `{}`)",
+            pool.keeper_profile_id(),
+            goal.profile_id,
+        ));
+    }
+    Ok(goal)
+}
+
+fn running_task_row(
+    task_id: String,
+    goal_id: String,
+    title: String,
+    assigned_peer: Option<String>,
+    now_ms: u64,
+) -> octos_fleet::Task {
+    octos_fleet::Task {
+        task_id,
+        goal_id,
+        title,
+        detail: String::new(),
+        status: "running".to_owned(),
+        assigned_peer,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    }
+}
+
+/// A peer may name its master by the scoped goal key, the wire id, or the
+/// key's base session.
+fn goal_owned_by(
+    key: &SessionKey,
+    goal: &AutonomyGoalRecord,
+    goal_id: &str,
+    profile_id: &str,
+    originator_scoped: &SessionKey,
+    originator_session: &str,
+) -> bool {
+    goal.goal_id == goal_id
+        && goal.profile_id == profile_id
+        && (key == originator_scoped
+            || key.to_string() == originator_session
+            || key.base_key() == originator_session)
+}
+
+fn scoped_error(
+    kind: &'static str,
+    message: impl Into<String>,
+    session_id: &SessionKey,
+    profile_id: &str,
+) -> RpcError {
+    autonomy_error(kind, message, Some(session_id), Some(profile_id), None)
 }
 
 fn scoped_agent_mut<'a>(
@@ -12955,12 +12944,11 @@ fn parse_loop_command_text(
         None
     };
     if leading_interval.is_some() && trailing_interval.is_some() {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::LOOP_INVALID_INTERVAL,
             "loop command may not contain both leading and trailing intervals",
-            Some(session_id),
-            Some(profile_id),
-            None,
+            session_id,
+            profile_id,
         ));
     }
     let start = usize::from(leading_interval.is_some());
@@ -12987,23 +12975,21 @@ fn parse_loop_create(request: &LoopCreateRequest) -> Result<ParsedLoopCreate, Rp
         && command_parse.1.is_some()
         && request.interval_seconds != command_parse.1
     {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::LOOP_INVALID_INTERVAL,
             "loop interval was specified more than once",
-            Some(&request.session_id),
-            Some(&request.profile_id),
-            None,
+            &request.session_id,
+            &request.profile_id,
         ));
     }
     let interval_seconds = request.interval_seconds.or(command_parse.1);
     if let Some(interval_seconds) = interval_seconds {
         if !(LOOP_MIN_INTERVAL_SECONDS..=LOOP_MAX_INTERVAL_SECONDS).contains(&interval_seconds) {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::LOOP_INVALID_INTERVAL,
                 "loop interval is outside backend policy bounds",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
     }
@@ -13014,12 +13000,11 @@ fn parse_loop_create(request: &LoopCreateRequest) -> Result<ParsedLoopCreate, Rp
     let mode = match nonempty(request.mode.clone()).as_deref() {
         Some("fixed_interval") => {
             if interval_seconds.is_none() {
-                return Err(autonomy_error(
+                return Err(scoped_error(
                     kinds::LOOP_INVALID_INTERVAL,
                     "fixed interval loop requires interval_seconds",
-                    Some(&request.session_id),
-                    Some(&request.profile_id),
-                    None,
+                    &request.session_id,
+                    &request.profile_id,
                 ));
             }
             "fixed_interval"
@@ -13027,12 +13012,11 @@ fn parse_loop_create(request: &LoopCreateRequest) -> Result<ParsedLoopCreate, Rp
         Some("self_paced") => "self_paced",
         Some("maintenance") => "maintenance",
         Some(_) => {
-            return Err(autonomy_error(
+            return Err(scoped_error(
                 kinds::LOOP_POLICY_DENIED,
                 "unsupported loop mode",
-                Some(&request.session_id),
-                Some(&request.profile_id),
-                None,
+                &request.session_id,
+                &request.profile_id,
             ));
         }
         None if interval_seconds.is_some() => "fixed_interval",
@@ -13042,33 +13026,30 @@ fn parse_loop_create(request: &LoopCreateRequest) -> Result<ParsedLoopCreate, Rp
     .to_owned();
 
     if mode == "fixed_interval" && prompt.is_empty() {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::LOOP_PROMPT_EMPTY,
             "fixed interval loop requires a prompt",
-            Some(&request.session_id),
-            Some(&request.profile_id),
-            None,
+            &request.session_id,
+            &request.profile_id,
         ));
     }
     if mode == "self_paced" && prompt.is_empty() {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::LOOP_PROMPT_EMPTY,
             "self-paced loop requires a prompt",
-            Some(&request.session_id),
-            Some(&request.profile_id),
-            None,
+            &request.session_id,
+            &request.profile_id,
         ));
     }
     if mode == "maintenance" && prompt.is_empty() {
         prompt = "run maintenance checks".to_owned();
     }
     if prompt.len() > MAX_LOOP_PROMPT_BYTES {
-        return Err(autonomy_error(
+        return Err(scoped_error(
             kinds::AUTONOMY_QUOTA_EXCEEDED,
             "loop prompt exceeds backend policy limit",
-            Some(&request.session_id),
-            Some(&request.profile_id),
-            None,
+            &request.session_id,
+            &request.profile_id,
         ));
     }
 
