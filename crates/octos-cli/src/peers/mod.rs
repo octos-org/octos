@@ -3539,6 +3539,7 @@ pub(crate) fn peer_respond_resolve(
                 approval_id,
                 decision: ApprovalDecision::from(decision.to_owned()),
                 approval_scope: None,
+                notification_event_id: None,
                 client_note: Some(format!(
                     "answered by master via peer_respond ({origin_session})"
                 )),
