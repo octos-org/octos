@@ -145,8 +145,6 @@ pub(crate) struct ActorParts {
     actor: Option<SessionActor>,
     forwarder: Option<ForwarderParams>,
     start: Option<oneshot::Sender<()>>,
-    #[cfg(test)]
-    test_events: Option<Arc<StdMutex<Vec<String>>>>,
 }
 
 impl ActorParts {
@@ -162,14 +160,8 @@ impl ActorParts {
             actor: None,
             forwarder: None,
             start: None,
-            #[cfg(test)]
-            test_events: None,
         }
     }
-}
-
-pub(crate) trait ActorSpawnFactory: Send + Sync + 'static {
-    fn spawn(&self, params: SpawnParams<'_>) -> ActorParts;
 }
 
 /// Default actor inbox capacity.
@@ -2443,23 +2435,6 @@ fn merge_attachment_prompt_summaries(
     }
 }
 
-fn merge_optional_text(existing: Option<String>, incoming: Option<String>) -> Option<String> {
-    match (existing, incoming) {
-        (Some(mut existing), Some(incoming)) => {
-            if !incoming.is_empty() {
-                if !existing.is_empty() {
-                    existing.push_str("\n\n");
-                }
-                existing.push_str(&incoming);
-            }
-            Some(existing)
-        }
-        (Some(existing), None) => Some(existing),
-        (None, Some(incoming)) => Some(incoming),
-        (None, None) => None,
-    }
-}
-
 fn topic_requires_serial_delivery(topic: Option<&str>) -> bool {
     topic.is_some_and(|value| value.starts_with("slides"))
         || topic.is_some_and(|value| value == "site" || value.starts_with("site "))
@@ -2544,7 +2519,7 @@ async fn snapshot_workspace_turn_for_path(
                 Some(format!("Workspace contract validation failed:\n{failures}"))
             };
 
-            merge_optional_text(enforcement_notice, validation_notice)
+            merge_attachment_prompt_summaries(enforcement_notice, validation_notice)
         }
         Ok(Err(error)) => {
             warn!(
@@ -2756,7 +2731,7 @@ pub(crate) struct ConstructionDone {
 }
 
 struct ConstructionRequest {
-    factory: Arc<dyn ActorSpawnFactory>,
+    factory: Arc<ActorFactory>,
     session_key: SessionKey,
     admission: Option<octos_bus::channel::InboundDispatchGuard>,
     reply_channel: String,
@@ -2775,8 +2750,8 @@ struct ConstructionRequest {
 /// the dispatcher loop; background factories only produce `ActorParts`.
 pub struct ActorRegistry {
     actors: HashMap<String, ActorSlot>,
-    factory: Arc<dyn ActorSpawnFactory>,
-    profile_factories: HashMap<String, Arc<dyn ActorSpawnFactory>>,
+    factory: Arc<ActorFactory>,
+    profile_factories: HashMap<String, Arc<ActorFactory>>,
     semaphore: Arc<Semaphore>,
     factory_semaphore: Arc<Semaphore>,
     out_tx: mpsc::Sender<OutboundMessage>,
@@ -2796,18 +2771,6 @@ impl ActorRegistry {
         out_tx: mpsc::Sender<OutboundMessage>,
         pending_messages: PendingMessages,
     ) -> Self {
-        Self::new_with_factory(factory, semaphore, out_tx, pending_messages)
-    }
-
-    pub(crate) fn new_with_factory<F>(
-        factory: F,
-        semaphore: Arc<Semaphore>,
-        out_tx: mpsc::Sender<OutboundMessage>,
-        pending_messages: PendingMessages,
-    ) -> Self
-    where
-        F: ActorSpawnFactory,
-    {
         let (construction_tx, construction_rx) = mpsc::channel(128);
         Self {
             actors: HashMap::new(),
@@ -2831,16 +2794,6 @@ impl ActorRegistry {
         profile_id: impl Into<String>,
         factory: ActorFactory,
     ) {
-        self.register_profile_factory_with(profile_id, factory);
-    }
-
-    pub(crate) fn register_profile_factory_with<F>(
-        &mut self,
-        profile_id: impl Into<String>,
-        factory: F,
-    ) where
-        F: ActorSpawnFactory,
-    {
         self.profile_factories
             .insert(profile_id.into(), Arc::new(factory));
     }
@@ -2857,10 +2810,7 @@ impl ActorRegistry {
         }
     }
 
-    fn resolve_factory(
-        &self,
-        profile_id: Option<&str>,
-    ) -> (Arc<dyn ActorSpawnFactory>, Option<String>) {
+    fn resolve_factory(&self, profile_id: Option<&str>) -> (Arc<ActorFactory>, Option<String>) {
         if let Some(profile_id) = profile_id {
             if let Some(factory) = self.profile_factories.get(profile_id) {
                 return (factory.clone(), Some(profile_id.to_string()));
@@ -3321,21 +3271,13 @@ impl ActorRegistry {
             return;
         }
         debug!(%key, generation, elapsed = ?starting.started_at.elapsed(), "session actor construction finished");
-        #[cfg(test)]
-        let test_events = parts.test_events.clone();
         let ActorParts {
             tx,
             rejection: _,
             actor,
             forwarder,
             start,
-            #[cfg(test)]
-                test_events: _,
         } = parts;
-        #[cfg(test)]
-        if let Some(events) = &test_events {
-            events.lock().unwrap().push("actor_start".into());
-        }
         let startup_complete = actor
             .as_ref()
             .map(|actor| actor.startup_complete.clone())
@@ -3360,10 +3302,6 @@ impl ActorRegistry {
             loop {
                 match tx.try_send(message) {
                     Ok(()) => {
-                        #[cfg(test)]
-                        if let Some(events) = &test_events {
-                            events.lock().unwrap().push("queued".into());
-                        }
                         break;
                     }
                     Err(mpsc::error::TrySendError::Full(returned)) => {
@@ -3413,10 +3351,6 @@ impl ActorRegistry {
             }
         }
         if let Some(gate) = start.take() {
-            #[cfg(test)]
-            if let Some(events) = &test_events {
-                events.lock().unwrap().push("gate_open".into());
-            }
             let _ = gate.send(());
         }
         if let Some(topic) = starting.session_key.topic() {
@@ -3427,10 +3361,6 @@ impl ActorRegistry {
                     slug,
                 );
                 registry.lock().unwrap().insert(peer_key, tx.clone());
-                #[cfg(test)]
-                if let Some(events) = &test_events {
-                    events.lock().unwrap().push("peer_registered".into());
-                }
             }
         }
         self.actors.insert(
@@ -3447,12 +3377,6 @@ impl ActorRegistry {
                 factory_profile_id: starting.factory_profile_id,
             }),
         );
-    }
-
-    /// Returns the dispatch keys of all active actors (for testing).
-    #[cfg(test)]
-    pub fn actor_keys(&self) -> Vec<String> {
-        self.actors.keys().cloned().collect()
     }
 
     /// Remove actors whose tasks have completed.
@@ -3668,7 +3592,7 @@ pub struct ActorFactory {
     pub out_tx: mpsc::Sender<OutboundMessage>,
     pub spawn_inbound_tx: mpsc::Sender<InboundMessage>,
     pub cron_service: Option<Arc<octos_bus::CronService>>,
-    pub tool_registry_factory: Arc<dyn ToolRegistryFactory + Send + Sync>,
+    pub tool_registry_factory: Arc<SnapshotToolRegistryFactory>,
     pub pipeline_factory: Option<Arc<dyn PipelineToolFactory + Send + Sync>>,
     pub max_history: Arc<std::sync::atomic::AtomicUsize>,
     pub idle_timeout: Duration,
@@ -3748,43 +3672,6 @@ pub struct ActorFactory {
     pub subagent_output_router: Arc<octos_agent::SubAgentOutputRouter>,
 }
 
-/// Trait for creating per-session ToolRegistry instances.
-///
-/// This abstracts the complex tool registration logic (builtins, plugins, MCP,
-/// policies, etc.) so the actor module doesn't depend on all those details.
-pub trait ToolRegistryFactory: Send + Sync {
-    /// Create a base ToolRegistry with all non-session-specific tools registered.
-    /// The caller will add session-specific tools (MessageTool, SendFileTool, etc.)
-    fn create_base_registry(&self) -> ToolRegistry;
-
-    /// Create a base ToolRegistry with cwd-bound tools re-bound to a per-user
-    /// workspace directory. Non-cwd tools (web, MCP, plugins) are preserved.
-    /// The sandbox is created fresh for the per-user workspace path.
-    fn create_registry_for_workspace(
-        &self,
-        workspace: &std::path::Path,
-        sandbox: Box<dyn octos_agent::Sandbox>,
-    ) -> ToolRegistry;
-
-    /// Keep custom workspace tool envelopes when applying a saved session policy.
-    fn create_session_registry(
-        &self,
-        workspace: &std::path::Path,
-        sandbox: &octos_agent::SandboxConfig,
-        permissions: EffectivePermissions,
-    ) -> ToolRegistry {
-        let base =
-            self.create_registry_for_workspace(workspace, octos_agent::create_sandbox(sandbox));
-        let mut tools = base.rebind_cwd_with_permissions(
-            workspace,
-            octos_agent::create_sandbox(sandbox),
-            permissions,
-        );
-        tools.retain(|name| base.get(name).is_some());
-        tools
-    }
-}
-
 /// Trait for creating per-session pipeline tool instances.
 ///
 /// #1607 (codex round 4): `create` takes the SESSION-effective sandbox so the
@@ -3809,7 +3696,7 @@ pub trait PipelineToolFactory: Send + Sync {
     }
 }
 
-/// ToolRegistryFactory backed by snapshot_excluding() — clones shared tools cheaply.
+/// Per-session tool registries cloned (cheap Arc bumps) from one shared base.
 pub struct SnapshotToolRegistryFactory {
     base: ToolRegistry,
 }
@@ -3818,14 +3705,9 @@ impl SnapshotToolRegistryFactory {
     pub fn new(base: ToolRegistry) -> Self {
         Self { base }
     }
-}
 
-impl ToolRegistryFactory for SnapshotToolRegistryFactory {
-    fn create_base_registry(&self) -> ToolRegistry {
-        // Clone all tools (Arc refcount bumps, cheap)
-        self.base.snapshot_excluding(&[])
-    }
-
+    /// Re-bind cwd-bound tools to a per-user workspace; non-cwd tools (web,
+    /// MCP, plugins) are shared.
     fn create_registry_for_workspace(
         &self,
         workspace: &std::path::Path,
@@ -5078,15 +4960,7 @@ impl ActorFactory {
             actor: Some(actor),
             forwarder: Some(forwarder),
             start: Some(start_tx),
-            #[cfg(test)]
-            test_events: None,
         }
-    }
-}
-
-impl ActorSpawnFactory for ActorFactory {
-    fn spawn(&self, params: SpawnParams<'_>) -> ActorParts {
-        ActorFactory::spawn(self, params)
     }
 }
 
@@ -7083,11 +6957,9 @@ impl SessionActor {
                                     kind,
                                     media,
                                     originating_thread_id,
+                                    ack,
                                 )
                                 .await;
-                            if let Some(ack) = ack {
-                                let _ = ack.send(persisted);
-                            }
                             // Event-driven completion review (prototype, gated by
                             // OCTOS_AUTO_REVIEW_BACKGROUND): the actor is idle and a
                             // background task's result just landed — exactly the case
@@ -7842,169 +7714,88 @@ impl SessionActor {
         attachment_media: Vec<String>,
         attachment_prompt: Option<String>,
     ) -> (InboundMessage, Vec<String>, Vec<String>, Option<String>) {
-        match self.queue_mode {
+        let collect = match self.queue_mode {
             QueueMode::Followup | QueueMode::Speculative => {
-                (message, image_media, attachment_media, attachment_prompt)
+                return (message, image_media, attachment_media, attachment_prompt);
             }
-            QueueMode::Collect => {
-                let mut combined_content = message.content.clone();
-                let mut combined_media = image_media;
-                let mut combined_attachment_media = attachment_media;
-                let mut combined_attachment_prompt = attachment_prompt;
-                let mut count = 0u32;
-
-                // Non-blocking drain of queued inbound messages
-                loop {
-                    match self.inbox.try_recv() {
-                        Ok(ActorMessage::Inbound {
-                            message: queued,
-                            image_media: queued_media,
-                            attachment_media: queued_attachment_media,
-                            attachment_prompt: queued_attachment_prompt,
-                        }) => {
-                            if octos_core::is_abort_trigger(&queued.content) {
-                                debug!(session = %self.session_key, "abort in queue, cancelling batch");
-                                self.cancelled.store(true, Ordering::Release);
-                                break;
-                            }
-                            count += 1;
-                            combined_content
-                                .push_str(&format!("\n---\nQueued #{count}: {}", queued.content));
-                            combined_media.extend(queued_media);
-                            combined_attachment_media.extend(queued_attachment_media);
-                            combined_attachment_prompt = merge_attachment_prompt_summaries(
-                                combined_attachment_prompt,
-                                queued_attachment_prompt,
-                            );
-                        }
-                        Ok(ActorMessage::BackgroundResult {
-                            task_label,
-                            content,
-                            kind,
-                            media,
-                            originating_thread_id,
-                            // C1 step 3: new attribution fields are bound but
-                            // not yet consumed here — the explicit terminal
-                            // status is available for the completion-review
-                            // gate to read instead of the "✗" heuristic.
-                            task_id: _,
-                            tool_call_id: _,
-                            terminal_status: _,
-                            ack,
-                        }) => {
-                            let persisted = self
-                                .handle_background_result(
-                                    &task_label,
-                                    &content,
-                                    kind,
-                                    media,
-                                    originating_thread_id,
-                                )
-                                .await;
-                            if let Some(ack) = ack {
-                                let _ = ack.send(persisted);
-                            }
-                        }
-                        Ok(ActorMessage::ApprovalExpired { request_id }) => {
-                            self.handle_approval_expired(&request_id).await;
-                        }
-                        Ok(ActorMessage::TaskStatusChanged { .. }) => {
-                            // Ignore in drain — status is pushed via the main loop
-                        }
-                        Ok(ActorMessage::Cancel) => {
-                            self.cancelled.store(true, Ordering::Release);
-                            break;
-                        }
-                        Err(_) => break, // inbox empty
+            QueueMode::Collect => true,
+            QueueMode::Latest | QueueMode::Interrupt => false,
+        };
+        if !collect {
+            // Coalescing delay: give rapid follow-up messages time to arrive.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let (mut message, mut media, mut attachment_media, mut attachment_prompt) =
+            (message, image_media, attachment_media, attachment_prompt);
+        let mut combined_content = message.content.clone();
+        let mut count = 0u32;
+        // Non-blocking drain of queued inbound messages.
+        loop {
+            match self.inbox.try_recv() {
+                Ok(ActorMessage::Inbound {
+                    message: queued,
+                    image_media: queued_media,
+                    attachment_media: queued_attachment_media,
+                    attachment_prompt: queued_attachment_prompt,
+                }) => {
+                    if octos_core::is_abort_trigger(&queued.content) {
+                        debug!(session = %self.session_key, "abort in queue, cancelling");
+                        self.cancelled.store(true, Ordering::Release);
+                        break;
+                    }
+                    if collect {
+                        count += 1;
+                        combined_content
+                            .push_str(&format!("\n---\nQueued #{count}: {}", queued.content));
+                        media.extend(queued_media);
+                        attachment_media.extend(queued_attachment_media);
+                        attachment_prompt = merge_attachment_prompt_summaries(
+                            attachment_prompt,
+                            queued_attachment_prompt,
+                        );
+                    } else {
+                        debug!(session = %self.session_key, "steer: replacing with newer message");
+                        message = queued;
+                        media = queued_media;
+                        attachment_media = queued_attachment_media;
+                        attachment_prompt = queued_attachment_prompt;
                     }
                 }
-                let mut msg = message;
-                msg.content = combined_content;
-                (
-                    msg,
-                    combined_media,
-                    combined_attachment_media,
-                    combined_attachment_prompt,
-                )
-            }
-            QueueMode::Latest | QueueMode::Interrupt => {
-                // Coalescing delay: give rapid follow-up messages time to arrive
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-                let mut latest_message = message;
-                let mut latest_media = image_media;
-                let mut latest_attachment_media = attachment_media;
-                let mut latest_attachment_prompt = attachment_prompt;
-
-                // Non-blocking drain: keep only the newest inbound message
-                loop {
-                    match self.inbox.try_recv() {
-                        Ok(ActorMessage::Inbound {
-                            message: queued,
-                            image_media: queued_media,
-                            attachment_media: queued_attachment_media,
-                            attachment_prompt: queued_attachment_prompt,
-                        }) => {
-                            if octos_core::is_abort_trigger(&queued.content) {
-                                debug!(session = %self.session_key, "abort in queue, cancelling");
-                                self.cancelled.store(true, Ordering::Release);
-                                break;
-                            }
-                            debug!(session = %self.session_key, "steer: replacing with newer message");
-                            latest_message = queued;
-                            latest_media = queued_media;
-                            latest_attachment_media = queued_attachment_media;
-                            latest_attachment_prompt = queued_attachment_prompt;
-                        }
-                        Ok(ActorMessage::BackgroundResult {
-                            task_label,
-                            content,
-                            kind,
-                            media,
-                            originating_thread_id,
-                            // C1 step 3: new attribution fields are bound but
-                            // not yet consumed here — the explicit terminal
-                            // status is available for the completion-review
-                            // gate to read instead of the "✗" heuristic.
-                            task_id: _,
-                            tool_call_id: _,
-                            terminal_status: _,
-                            ack,
-                        }) => {
-                            let persisted = self
-                                .handle_background_result(
-                                    &task_label,
-                                    &content,
-                                    kind,
-                                    media,
-                                    originating_thread_id,
-                                )
-                                .await;
-                            if let Some(ack) = ack {
-                                let _ = ack.send(persisted);
-                            }
-                        }
-                        Ok(ActorMessage::ApprovalExpired { request_id }) => {
-                            self.handle_approval_expired(&request_id).await;
-                        }
-                        Ok(ActorMessage::TaskStatusChanged { .. }) => {
-                            // Ignore in drain — status is pushed via the main loop
-                        }
-                        Ok(ActorMessage::Cancel) => {
-                            self.cancelled.store(true, Ordering::Release);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
+                Ok(ActorMessage::BackgroundResult {
+                    task_label,
+                    content,
+                    kind,
+                    media,
+                    originating_thread_id,
+                    ack,
+                    ..
+                }) => {
+                    self.handle_background_result(
+                        &task_label,
+                        &content,
+                        kind,
+                        media,
+                        originating_thread_id,
+                        ack,
+                    )
+                    .await;
                 }
-                (
-                    latest_message,
-                    latest_media,
-                    latest_attachment_media,
-                    latest_attachment_prompt,
-                )
+                Ok(ActorMessage::ApprovalExpired { request_id }) => {
+                    self.handle_approval_expired(&request_id).await;
+                }
+                // Task status is pushed via the main loop.
+                Ok(ActorMessage::TaskStatusChanged { .. }) => {}
+                Ok(ActorMessage::Cancel) => {
+                    self.cancelled.store(true, Ordering::Release);
+                    break;
+                }
+                Err(_) => break,
             }
         }
+        if collect {
+            message.content = combined_content;
+        }
+        (message, media, attachment_media, attachment_prompt)
     }
 
     /// Persist an assistant-visible background result and emit the matching
@@ -8115,8 +7906,9 @@ impl SessionActor {
         kind: BackgroundResultKind,
         media: Vec<String>,
         originating_thread_id: Option<String>,
+        ack: Option<oneshot::Sender<bool>>,
     ) -> bool {
-        if kind == BackgroundResultKind::Notification {
+        let persisted = if kind == BackgroundResultKind::Notification {
             self.deliver_background_notification(content.to_string(), media, originating_thread_id)
                 .await
         } else {
@@ -8125,7 +7917,11 @@ impl SessionActor {
                 .await;
             self.deliver_background_notification(report_message, Vec::new(), originating_thread_id)
                 .await
+        };
+        if let Some(ack) = ack {
+            let _ = ack.send(persisted);
         }
+        persisted
     }
 
     async fn prepare_background_report_result(&self, task_label: &str, content: &str) -> String {
@@ -8863,6 +8659,29 @@ impl SessionActor {
             .await;
     }
 
+    /// Persist and fan out the reply for a failed (`Some(error)`) or
+    /// timed-out (`None`) turn.
+    async fn reply_turn_failure(
+        &self,
+        error: Option<String>,
+        inbound: &InboundMessage,
+        client_message_id: Option<&str>,
+    ) {
+        let content = match error {
+            Some(e) => {
+                tracing::error!(session = %self.session_key, error = %e, "agent processing failed");
+                format!("Error: {e}")
+            }
+            None => {
+                record_timeout("session_turn");
+                tracing::error!(session = %self.session_key, "session processing timed out");
+                "Processing timed out. Please try again.".to_string()
+            }
+        };
+        self.fanout_terminal_reply(inbound.message_id.clone(), content, client_message_id)
+            .await;
+    }
+
     async fn fanout_terminal_reply(
         &self,
         reply_to: Option<String>,
@@ -9250,27 +9069,11 @@ impl SessionActor {
                             kind,
                             media,
                             originating_thread_id,
-                            // C1 step 3: new attribution fields are bound but
-                            // not yet consumed here — the explicit terminal
-                            // status is available for the completion-review
-                            // gate to read instead of the "✗" heuristic.
-                            task_id: _,
-                            tool_call_id: _,
-                            terminal_status: _,
                             ack,
+                            ..
                         }) => {
-                            let persisted = self
-                                .handle_background_result(
-                                    &task_label,
-                                    &content,
-                                    kind,
-                                    media,
-                                    originating_thread_id,
-                                )
+                            self.handle_background_result(&task_label, &content, kind, media, originating_thread_id, ack)
                                 .await;
-                            if let Some(ack) = ack {
-                                let _ = ack.send(persisted);
-                            }
                         }
                         Some(ActorMessage::ApprovalExpired { request_id }) => {
                             expired_approval_requests.push(request_id);
@@ -9590,25 +9393,16 @@ impl SessionActor {
                 .await;
             }
             Ok(ConversationOutcome::Failed(e)) => {
-                tracing::error!(session = %self.session_key, error = %e, "agent processing failed");
-                let content = format!("Error: {e}");
-                self.fanout_terminal_reply(
-                    inbound_message_id.clone(),
-                    content,
+                self.reply_turn_failure(
+                    Some(e.to_string()),
+                    &inbound,
                     client_message_id.as_deref(),
                 )
                 .await;
             }
             Err(_) => {
-                record_timeout("session_turn");
-                tracing::error!(session = %self.session_key, "session processing timed out");
-                let content = "Processing timed out. Please try again.".to_string();
-                self.fanout_terminal_reply(
-                    inbound_message_id.clone(),
-                    content,
-                    client_message_id.as_deref(),
-                )
-                .await;
+                self.reply_turn_failure(None, &inbound, client_message_id.as_deref())
+                    .await;
             }
         }
 
@@ -10672,25 +10466,16 @@ impl SessionActor {
                 .await;
             }
             Ok(ConversationOutcome::Failed(e)) => {
-                tracing::error!(session = %self.session_key, error = %e, "agent processing failed");
-                let content = format!("Error: {e}");
-                self.fanout_terminal_reply(
-                    inbound_message_id.clone(),
-                    content,
+                self.reply_turn_failure(
+                    Some(e.to_string()),
+                    &inbound,
                     client_message_id.as_deref(),
                 )
                 .await;
             }
             Err(_) => {
-                record_timeout("session_turn");
-                tracing::error!(session = %self.session_key, "session processing timed out");
-                let content = "Processing timed out. Please try again.".to_string();
-                self.fanout_terminal_reply(
-                    inbound_message_id.clone(),
-                    content,
-                    client_message_id.as_deref(),
-                )
-                .await;
+                self.reply_turn_failure(None, &inbound, client_message_id.as_deref())
+                    .await;
             }
         }
 

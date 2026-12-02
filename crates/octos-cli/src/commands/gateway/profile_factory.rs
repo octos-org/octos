@@ -26,7 +26,7 @@ use crate::commands::chat::{create_embedder_async, resolve_provider_policy};
 use crate::config::{Config, detect_provider};
 use crate::session_actor::{
     ActorFactory, PendingMessages, PipelineToolFactory, SessionTaskQueryStore,
-    SnapshotToolRegistryFactory, ToolRegistryFactory,
+    SnapshotToolRegistryFactory,
 };
 
 const FIRST_PARTY_SKILL_ENV_VARS: &[&str] = &[
@@ -667,7 +667,7 @@ pub(super) struct ProfileActorFactoryBuilder {
     pub(super) out_tx: mpsc::Sender<OutboundMessage>,
     pub(super) spawn_inbound_tx: mpsc::Sender<octos_core::InboundMessage>,
     pub(super) cron_service: Arc<CronService>,
-    pub(super) tool_registry_factory: Arc<dyn ToolRegistryFactory + Send + Sync>,
+    pub(super) tool_registry_factory: Arc<SnapshotToolRegistryFactory>,
     pub(super) pipeline_factory: Option<Arc<dyn PipelineToolFactory + Send + Sync>>,
     pub(super) max_history: Arc<AtomicUsize>,
     pub(super) session_timeout_secs: u64,
@@ -799,7 +799,7 @@ impl ProfileActorFactoryBuilder {
         // Child bots with admin_mode=true reuse the parent's tool registry snapshot
         // (which already has full tools + admin API). Child bots with admin_mode=false
         // build their own fresh registry (full tools, no admin API).
-        let tool_registry_factory: Arc<dyn ToolRegistryFactory + Send + Sync> = if effective_profile
+        let tool_registry_factory: Arc<SnapshotToolRegistryFactory> = if effective_profile
             .config
             .admin_mode
         {
