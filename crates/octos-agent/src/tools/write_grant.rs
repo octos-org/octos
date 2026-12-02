@@ -334,12 +334,18 @@ fn workspace_relative(workspace_root: &Path, resolved: &Path) -> Option<PathBuf>
 pub(crate) enum ConfinedLeaf {
     /// Open an existing file read-only through the same ancestor fence.
     OpenExistingRead,
+    /// Read-only plus nonblocking mode for callers that reject non-regular
+    /// files via descriptor metadata before reading (inert for regular files).
+    OpenExistingReadNonblocking,
     /// `O_CREAT|O_EXCL` — create, refuse if it already exists (`create_only`).
     CreateNew,
     /// `O_CREAT|O_TRUNC` — create or overwrite (fenced write, not create_only).
     CreateOrTruncate,
     /// `O_RDWR`, no create — the leaf must already exist (fenced edit).
     OpenExistingRw,
+    /// Read-write plus nonblocking mode for cargo's descriptor-revalidated
+    /// recovery of a known empty partial artifact.
+    OpenExistingRwNonblocking,
 }
 
 /// #1976 security round — open `workspace_root`/`rel` for writing via a
@@ -418,9 +424,13 @@ pub(crate) fn open_confined(
         | OFlags::CLOEXEC
         | match leaf_mode {
             ConfinedLeaf::OpenExistingRead => OFlags::RDONLY,
+            // Inert for regular files; prevents a swapped FIFO/device from
+            // trapping callers before descriptor metadata can reject it.
+            ConfinedLeaf::OpenExistingReadNonblocking => OFlags::RDONLY | OFlags::NONBLOCK,
             ConfinedLeaf::CreateNew => OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
             ConfinedLeaf::CreateOrTruncate => OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
             ConfinedLeaf::OpenExistingRw => OFlags::RDWR,
+            ConfinedLeaf::OpenExistingRwNonblocking => OFlags::RDWR | OFlags::NONBLOCK,
         };
     let leaf_fd = openat(
         &dir,
@@ -483,7 +493,7 @@ pub(crate) fn open_confined(
     }
     let mut opts = std::fs::OpenOptions::new();
     match leaf_mode {
-        ConfinedLeaf::OpenExistingRead => {
+        ConfinedLeaf::OpenExistingRead | ConfinedLeaf::OpenExistingReadNonblocking => {
             opts.read(true);
         }
         // `create_new` == O_CREAT|O_EXCL: atomically refuses an existing file
@@ -495,7 +505,7 @@ pub(crate) fn open_confined(
         ConfinedLeaf::CreateOrTruncate => {
             opts.write(true).create(true).truncate(true);
         }
-        ConfinedLeaf::OpenExistingRw => {
+        ConfinedLeaf::OpenExistingRw | ConfinedLeaf::OpenExistingRwNonblocking => {
             opts.read(true).write(true);
         }
     }

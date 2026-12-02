@@ -920,6 +920,7 @@ pub mod write_grant;
 
 pub mod admin;
 pub mod browser;
+pub mod cargo_fetch;
 pub mod check;
 pub mod check_background_tasks;
 pub mod check_workspace_contract;
@@ -997,6 +998,7 @@ pub use write_file::WriteFileTool;
 pub use write_grant::{WriteGrantViolation, WriteGrantViolationSink, WritePathGrant};
 
 pub use browser::BrowserTool;
+pub use cargo_fetch::CargoFetchTool;
 pub use check::CheckTool;
 pub use check_background_tasks::CheckBackgroundTasksTool;
 pub use check_workspace_contract::CheckWorkspaceContractTool;
