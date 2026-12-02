@@ -39,6 +39,7 @@ pub(crate) mod skill_action_jobs;
 mod slide_edits;
 mod smart_home_bridge;
 mod smart_home_panel;
+pub(crate) mod snapshot_sharing;
 pub(crate) mod solo_auth;
 pub(crate) mod static_files;
 pub mod storage_accounting;
@@ -289,6 +290,7 @@ pub struct UiProtocolRuntimeResources {
     ledger: std::sync::OnceLock<Arc<ui_protocol_ledger::UiProtocolLedger>>,
     commit_observer: std::sync::OnceLock<octos_bus::MessageCommitObserver>,
     pub(crate) permission_profile_set_tasks: PermissionProfileSetTasks,
+    pub(crate) snapshot_sharing: std::sync::OnceLock<Arc<snapshot_sharing::Sharing>>,
 }
 
 /// Shared application state for API handlers.
