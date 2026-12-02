@@ -227,7 +227,7 @@ pub fn cache_rates(provider: &str, model: &str) -> CacheRates {
 /// a relabeled Anthropic proxy (r9s/custom+anthropic) correctly. The
 /// label-guessing [`cache_rates`] remains only for the legacy string-only
 /// reprice fallbacks that carry no metadata.
-pub fn cache_rates_for_lane(lane: crate::types::CacheLane) -> CacheRates {
+pub(crate) fn cache_rates_for_lane(lane: crate::types::CacheLane) -> CacheRates {
     use crate::types::CacheLane;
     match lane {
         CacheLane::Anthropic => CacheRates {

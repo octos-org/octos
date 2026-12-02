@@ -110,10 +110,8 @@ cargo build --release -p octos-ffi
 ```
 
 集成到其他 workspace 时，将相关 Octos crates 固定在同一个 Git revision。
-其他宿主语言可以使用 [C ABI](crates/octos-ffi/README.md)、
-[原生 Python 绑定](crates/octos-pyo3/README.md)或
-[Swift/Kotlin 绑定](crates/octos-uniffi/README.md)。C ABI 同时提供动态库和静态库。
-这些绑定提供任务执行接口；下文的 OUP 提供会话、轮次、监督与回放接口。
+其他宿主语言可以使用 [C ABI](crates/octos-ffi/README.md)，它同时提供动态库和静态库。
+C ABI 提供任务执行接口；下文的 OUP 提供会话、轮次、监督与回放接口。
 
 ### 操作系统与处理器架构
 
@@ -125,8 +123,7 @@ features 和原生依赖，具体支持取决于这一组合。
 其他操作系统上的应用可以通过 OUP 接入，也可以移植内核的平台集成部分，包括
 进程执行、文件系统访问与沙箱；应用和内核之间继续使用同一套协议边界。
 
-浏览器应用可以使用 [WASM crate](crates/octos-wasm/README.md)中的协议与工具类型。
-完整 Agent 内核运行在原生环境中，浏览器通过 OUP 与之通信。
+浏览器应用中，完整 Agent 内核运行在原生环境，浏览器通过 OUP 与之通信。
 
 ## 通过 OUP 控制内核
 

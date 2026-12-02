@@ -287,11 +287,6 @@ impl StatusComposer {
         }
     }
 
-    /// Get a shared handle to the status words.
-    pub fn status_words_handle(&self) -> Arc<RwLock<Vec<String>>> {
-        Arc::clone(&self.status_words)
-    }
-
     /// Start the status composer for a chat session.
     ///
     /// Creates all layers based on `user_config`, starts the compose loop,
@@ -470,14 +465,6 @@ pub struct ComposerHandle {
 }
 
 impl ComposerHandle {
-    /// Update the operation layer (thinking status word).
-    pub fn set_operation(&self, text: &str) {
-        if let Some(layer) = find_layer(&self.layers, layer_id::OPERATION) {
-            layer.set(Some(format!("✦ {text}...")));
-            self.notify.notify_one();
-        }
-    }
-
     /// Return a cheaply-cloneable callback that updates the operation layer.
     /// Used by the stream forwarder to show tool names during execution.
     pub fn operation_updater(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
@@ -495,38 +482,6 @@ impl ComposerHandle {
     pub fn set_provider(&self, provider: &str, model: &str) {
         if let Some(layer) = find_layer(&self.layers, layer_id::PROVIDER) {
             layer.set(Some(format!("via {provider} ({model})")));
-            self.notify.notify_one();
-        }
-    }
-
-    /// Update the retry/failover layer.
-    pub fn set_retry(&self, message: &str) {
-        if let Some(layer) = find_layer(&self.layers, layer_id::RETRY) {
-            layer.set(Some(format!("⟳ {message}")));
-            self.notify.notify_one();
-        }
-    }
-
-    /// Clear the retry layer (e.g. when retry succeeds).
-    pub fn clear_retry(&self) {
-        if let Some(layer) = find_layer(&self.layers, layer_id::RETRY) {
-            layer.set(None);
-            self.notify.notify_one();
-        }
-    }
-
-    /// Set feedback message (e.g. "📨 Got it" for queued messages).
-    pub fn set_feedback(&self, text: &str) {
-        if let Some(layer) = find_layer(&self.layers, layer_id::FEEDBACK) {
-            layer.set(Some(text.to_string()));
-            self.notify.notify_one();
-        }
-    }
-
-    /// Update a custom layer by ID.
-    pub fn set_layer(&self, id: &str, content: Option<String>) {
-        if let Some(layer) = find_layer(&self.layers, id) {
-            layer.set(content);
             self.notify.notify_one();
         }
     }

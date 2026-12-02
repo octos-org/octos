@@ -36,7 +36,7 @@
 //! per-contract, or global — whichever is most restrictive wins.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -61,15 +61,15 @@ const SESSION_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("s
 /// counter. Labeled with `model` and `outcome` so the operator
 /// aggregation in `crates/octos-cli/src/api/metrics.rs` can produce a
 /// per-model cost breakdown without re-reading the ledger.
-pub const COST_ATTRIBUTION_COUNTER: &str = "octos_cost_attribution_total";
+pub(crate) const COST_ATTRIBUTION_COUNTER: &str = "octos_cost_attribution_total";
 
 /// Histogram capturing the USD projection of every committed
 /// attribution. Bucket widths are chosen by the Prometheus recorder.
-pub const COST_USD_HISTOGRAM: &str = "octos_cost_usd";
+pub(crate) const COST_USD_HISTOGRAM: &str = "octos_cost_usd";
 
 /// Durable filename inside the data directory. Exposed so callers can
 /// stitch the path together if they want to use a custom data dir.
-pub const COST_LEDGER_FILE: &str = "cost_ledger.redb";
+pub(crate) const COST_LEDGER_FILE: &str = "cost_ledger.redb";
 
 /// Typed cost / provenance record. Persisted verbatim to redb and also
 /// surfaced as the payload of a typed
@@ -164,7 +164,7 @@ impl CostAttributionEvent {
 
     /// Attach optional workflow metadata without forcing callers into
     /// the full constructor.
-    pub fn with_workflow(mut self, workflow: Option<String>, phase: Option<String>) -> Self {
+    pub(crate) fn with_workflow(mut self, workflow: Option<String>, phase: Option<String>) -> Self {
         self.workflow = workflow;
         self.phase = phase;
         self
@@ -261,13 +261,6 @@ fn parse_stored_json<T: serde::de::DeserializeOwned>(
 }
 
 impl PersistentCostLedger {
-    /// Default storage path under the user's home directory. Matches
-    /// the `~/.octos/` convention used by the auth store and episode
-    /// database.
-    pub fn home_default_path() -> Option<PathBuf> {
-        dirs::home_dir().map(|h| h.join(".octos").join(COST_LEDGER_FILE))
-    }
-
     /// Open or create a ledger at `data_dir`. The redb file is created
     /// inside `data_dir` with the stable [`COST_LEDGER_FILE`] name.
     pub async fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
@@ -292,18 +285,6 @@ impl PersistentCostLedger {
         })
         .await??;
         Ok(Self { db: Arc::new(db) })
-    }
-
-    /// Open the default `~/.octos/cost_ledger.redb` ledger. Fails
-    /// cleanly if the home directory cannot be resolved.
-    pub async fn open_default() -> Result<Self> {
-        let path = Self::home_default_path()
-            .ok_or_else(|| eyre::eyre!("could not determine home directory for cost ledger"))?;
-        let data_dir = path
-            .parent()
-            .ok_or_else(|| eyre::eyre!("cost ledger path has no parent directory"))?
-            .to_path_buf();
-        Self::open(&data_dir).await
     }
 
     fn append_index(
@@ -547,23 +528,8 @@ impl std::fmt::Display for BudgetRejectionReason {
 }
 
 impl CostBudgetPolicy {
-    pub fn with_per_dispatch_usd(mut self, ceiling: f64) -> Self {
-        self.per_dispatch_usd = Some(ceiling);
-        self
-    }
-
-    pub fn with_per_contract_usd(mut self, ceiling: f64) -> Self {
-        self.per_contract_usd = Some(ceiling);
-        self
-    }
-
-    pub fn with_global_usd(mut self, ceiling: f64) -> Self {
-        self.global_usd = Some(ceiling);
-        self
-    }
-
     /// True when at least one axis is populated.
-    pub fn is_enforced(&self) -> bool {
+    pub(crate) fn is_enforced(&self) -> bool {
         self.per_dispatch_usd.is_some()
             || self.per_contract_usd.is_some()
             || self.global_usd.is_some()
@@ -773,38 +739,6 @@ impl CostAccountant {
             }
         }
     }
-
-    /// Look up historical spend for a contract and evaluate the
-    /// policy without inserting a reservation. Retained for tests and
-    /// callers that only need an in-memory projection; new production
-    /// call sites should prefer [`CostAccountant::reserve`], which also
-    /// closes the TOCTOU race documented in F-003.
-    pub async fn project_dispatch(
-        &self,
-        contract_id: &str,
-        projected_usd: f64,
-    ) -> Result<BudgetProjection> {
-        let Some(policy) = self.policy.as_ref() else {
-            return Ok(BudgetProjection::Allowed { projected_usd });
-        };
-        // Fold outstanding reservations into the projection so the
-        // pure-projection path agrees with [`Self::reserve`].
-        let guard = self.reservations.lock().await;
-        let contract_spend = if policy.per_contract_usd.is_some() {
-            sum_cost(&self.ledger.list_for_contract(contract_id).await?)
-                + guard.get(contract_id).copied().unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let global_spend = if policy.global_usd.is_some() {
-            sum_cost_rollups(&self.ledger.aggregate_per_contract().await?)
-                + guard.values().copied().sum::<f64>()
-        } else {
-            0.0
-        };
-        drop(guard);
-        Ok(policy.project(projected_usd, contract_spend, global_spend))
-    }
 }
 
 /// Budget breach returned by [`CostAccountant::reserve`] when the
@@ -879,11 +813,6 @@ impl ReservationHandle {
     /// tests.
     pub fn contract_id(&self) -> &str {
         &self.contract_id
-    }
-
-    /// Reserved projection (in USD). Exposed for logs and tests.
-    pub fn reserved_amount_usd(&self) -> f64 {
-        self.amount_usd
     }
 
     /// Commit the actual post-dispatch attribution to the ledger and

@@ -444,12 +444,12 @@ pub struct SessionScope {
 /// The second argument is the command's workspace/read roots. Return `true`
 /// after restoring the path, or `false` after proving it is safe to skip it
 /// for this command. An error keeps the command fail-closed.
-pub type MissingHiddenFolderHandler =
+pub(crate) type MissingHiddenFolderHandler =
     std::sync::Arc<dyn Fn(&Path, &[PathBuf]) -> Result<bool, String> + Send + Sync>;
 
 /// Owner callback for a registered hidden folder that resolves. The second
 /// argument is the canonical path. An error keeps the command fail-closed.
-pub type ExistingHiddenFolderHandler =
+pub(crate) type ExistingHiddenFolderHandler =
     std::sync::Arc<dyn Fn(&Path, &Path) -> Result<(), String> + Send + Sync>;
 
 /// Folders a scope keeps out of every zone. Clones share one list, so a

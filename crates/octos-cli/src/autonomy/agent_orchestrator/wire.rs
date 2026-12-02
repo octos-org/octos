@@ -39,12 +39,6 @@ pub(crate) fn sanitize_filename_for_ledger(goal_id: &str) -> String {
         .collect()
 }
 
-/// `[timeout] <default_action>` when the producer declared one, else
-/// `[timeout] expired`.
-pub(crate) fn escalation_timeout_resolution(default_action: Option<&str>) -> String {
-    format!("[timeout] {}", default_action.unwrap_or("expired"))
-}
-
 pub(crate) fn autonomy_error_code(kind: &str) -> i64 {
     match kind {
         kinds::AGENT_CONTROL_FORBIDDEN
