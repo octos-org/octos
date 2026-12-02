@@ -5343,75 +5343,56 @@ impl SessionActor {
                     "approval request approved"
                 );
                 let tool_name = pending.request.tool_name.clone();
-                match self.agent.execute_approved_tool(&pending).await {
+                let title = &pending.request.title;
+                let approver = &inbound.sender_id;
+                let (notice, outcome, result) = match self
+                    .agent
+                    .execute_approved_tool(&pending)
+                    .await
+                {
                     Ok(result) if result.success => {
                         let output = if result.output.trim().is_empty() {
-                            format!("Approved and executed: {}", pending.request.title)
+                            format!("Approved and executed: {title}")
                         } else {
                             result.output.clone()
                         };
-                        self.emit_approval_notice(output.clone()).await;
-                        self.persist_approval_outcome(format!(
-                            "[approval] {} ({tool_name}) was APPROVED by {} and executed. \
-                             Result:\n{output}",
-                            pending.request.title, inbound.sender_id
-                        ))
-                        .await;
-                        let synthetic = build_approval_continuation_inbound(
-                            &self.channel,
-                            &self.chat_id,
-                            &pending,
-                            &inbound.sender_id,
-                            &result,
+                        let outcome = format!(
+                            "[approval] {title} ({tool_name}) was APPROVED by {approver} and \
+                             executed. Result:\n{output}"
                         );
-                        self.process_inbound(synthetic, Vec::new(), Vec::new(), None)
-                            .await;
+                        (output, outcome, result)
                     }
-                    Ok(result) => {
-                        self.emit_approval_notice(format!(
-                            "Approved but execution failed: {}",
+                    Ok(result) => (
+                        format!("Approved but execution failed: {}", result.output),
+                        format!(
+                            "[approval] {title} ({tool_name}) was approved but execution FAILED: {}",
                             result.output
-                        ))
-                        .await;
-                        self.persist_approval_outcome(format!(
-                            "[approval] {} ({tool_name}) was approved but execution FAILED: {}",
-                            pending.request.title, result.output
-                        ))
-                        .await;
-                        let synthetic = build_approval_continuation_inbound(
-                            &self.channel,
-                            &self.chat_id,
-                            &pending,
-                            &inbound.sender_id,
-                            &result,
-                        );
-                        self.process_inbound(synthetic, Vec::new(), Vec::new(), None)
-                            .await;
-                    }
-                    Err(err) => {
-                        self.emit_approval_notice(format!("Approved but execution errored: {err}"))
-                            .await;
-                        self.persist_approval_outcome(format!(
-                            "[approval] {} ({tool_name}) was approved but execution ERRORED: {err}",
-                            pending.request.title
-                        ))
-                        .await;
-                        let result = octos_agent::tools::ToolResult {
+                        ),
+                        result,
+                    ),
+                    Err(err) => (
+                        format!("Approved but execution errored: {err}"),
+                        format!(
+                            "[approval] {title} ({tool_name}) was approved but execution ERRORED: {err}"
+                        ),
+                        octos_agent::tools::ToolResult {
                             output: format!("Execution errored: {err}"),
                             success: false,
                             ..Default::default()
-                        };
-                        let synthetic = build_approval_continuation_inbound(
-                            &self.channel,
-                            &self.chat_id,
-                            &pending,
-                            &inbound.sender_id,
-                            &result,
-                        );
-                        self.process_inbound(synthetic, Vec::new(), Vec::new(), None)
-                            .await;
-                    }
-                }
+                        },
+                    ),
+                };
+                self.emit_approval_notice(notice).await;
+                self.persist_approval_outcome(outcome).await;
+                let synthetic = build_approval_continuation_inbound(
+                    &self.channel,
+                    &self.chat_id,
+                    &pending,
+                    approver,
+                    &result,
+                );
+                self.process_inbound(synthetic, Vec::new(), Vec::new(), None)
+                    .await;
             }
         }
 
