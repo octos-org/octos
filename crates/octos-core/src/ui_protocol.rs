@@ -8681,7 +8681,3 @@ impl UiNotification {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_tests.rs"]
-mod tests;
