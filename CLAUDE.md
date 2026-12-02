@@ -23,8 +23,7 @@ cargo fmt --all -- --check       # Check formatting
 cargo install --path crates/octos-cli \
     --features "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
                                           # Install CLI locally with the
-                                          # canonical feature default
-                                          # (matches scripts/milestone-ci.sh).
+                                          # canonical feature default.
                                           # Default features include
                                           # `embed-llama` (the bundled
                                           # llama.cpp embedder): building
