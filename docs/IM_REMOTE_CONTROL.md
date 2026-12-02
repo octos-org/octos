@@ -284,14 +284,14 @@ serve:
 
 用 `octos serve --web-url https://web.example/` 配置接收者打开通知的网页。Telegram 或飞书的现有 `serve.im` 私聊绑定可增加 `notification_owner`。取值 `"local_admin"` 指没有关联用户的本地管理员档案，`{ "user": "alice" }` 指拥有该档案的指定用户。用户在网页上按会话或定时任务选择通知去向，初始订阅关闭。通知只包含固定事件摘要和需要登录的链接。审批到期后须重新查看会话里的当前审批。
 
-企微机器人也可作为出站去向。例如，先创建本地档案及机器人要绑定的 Octos Chat，再为这个绑定设置以下配置。服务器从指定环境变量读取机器人密钥。
+企微机器人也可作为出站去向。例如，先创建本地档案及机器人要绑定的 Octos Chat，再为这个绑定设置以下配置。机器人 ID 使用 ASCII 字母和数字，服务器从指定环境变量读取密钥。
 
 ```json
 {
   "serve": {
     "im": [{
       "type": "wecom",
-      "bot_id": "example-bot",
+      "bot_id": "ExampleBot01",
       "secret_env": "WECOM_BOT_SECRET",
       "allowed_senders": ["example-user"],
       "ttl_secs": 600,

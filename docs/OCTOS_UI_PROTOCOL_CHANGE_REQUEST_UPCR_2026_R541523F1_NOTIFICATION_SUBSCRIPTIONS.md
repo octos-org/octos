@@ -28,7 +28,7 @@ when the turn was admitted. Skip events whose owner is ambiguous. A profile may 
 eligible private destinations. Each destination must be explicitly bound to
 the same operator identity within that profile. A shared/group chat or a
 binding whose ownership cannot be established is ineligible. A client
-supplies only an opaque destination id returned by this read.
+supplies only an opaque destination id returned by this read. Core persists a random id for each owner's private binding. A TTL change preserves the subscription and applies to new approval events.
 
 * `notification/get` takes `{profile_id,source}` and returns the current
   setting, eligible destinations, and up to 20 most recent deliveries in

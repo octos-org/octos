@@ -40,6 +40,25 @@ struct SessionFile {
     sessions: Vec<SessionRefRecord>,
 }
 
+pub(super) fn preflight_session_record(
+    data_dir: &Path,
+    session_id: &SessionKey,
+) -> Result<(), RpcError> {
+    match octos_bus::SessionManager::session_was_deleted_in_data_dir(data_dir, session_id) {
+        Ok(true) => return Err(RpcError::unknown_session(session_id.0.clone())),
+        Ok(false) => {}
+        Err(_) => {
+            return Err(super::ui_protocol_transport::runtime_unavailable_error(
+                "Session storage is unavailable; please retry",
+            ));
+        }
+    }
+    if !octos_bus::SessionManager::session_known_in_data_dir(data_dir, session_id) {
+        return Err(RpcError::unknown_session(session_id.0.clone()));
+    }
+    Ok(())
+}
+
 fn workspace_path(data_dir: &Path) -> PathBuf {
     data_dir.join("workspaces.json")
 }
@@ -649,7 +668,7 @@ pub(super) fn notification_session(
         .map(|path| crate::runtime::session::project_sessions_root(path, profile))
         .unwrap_or_else(|| data_dir.to_owned());
     let storage = crate::runtime::session_ownership::raw_storage_identity(&session);
-    if super::ui_protocol_transport::preflight_session_record(&record_root, &storage).is_err() {
+    if preflight_session_record(&record_root, &storage).is_err() {
         return None;
     }
     Some((session, cwd))

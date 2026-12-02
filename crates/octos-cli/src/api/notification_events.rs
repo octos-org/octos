@@ -267,7 +267,6 @@ pub(crate) struct DestinationBinding {
     pub recipient: Arc<dyn PrivateRecipient>,
     pub profile: String,
     pub owner_key: String,
-    pub ttl_secs: u32,
     pub outbox: Arc<NotificationOutbox>,
 }
 

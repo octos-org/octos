@@ -7,11 +7,41 @@ use octos_core::notifications as wire;
 use octos_core::ui_protocol::rpc_error_codes;
 use octos_store::notification_outbox::{Delivery, NotificationOutbox, SendResult, SetResult};
 
-pub(super) const METHODS: [&str; 3] = [
-    APPUI_METHOD_NOTIFICATION_GET,
-    APPUI_METHOD_NOTIFICATION_SET,
-    APPUI_METHOD_NOTIFICATION_RESOLVE,
-];
+pub(super) const GET: &str = "notification/get";
+pub(super) const SET: &str = "notification/set";
+pub(super) const RESOLVE: &str = "notification/resolve";
+pub(super) const METHODS: [&str; 3] = [GET, SET, RESOLVE];
+
+pub(super) fn watch_continuation(
+    ws: &WsConnection,
+    state: &AppState,
+    ledger: &UiProtocolLedger,
+    contracts: &Arc<UiProtocolContractStores>,
+    params: &TurnStartParams,
+    continuation: &QueuedMasterContinuation,
+) -> Option<crate::api::notification_events::AdmittedWatch> {
+    if state.host_managed.is_none()
+        && !ws.is_external()
+        && !ws.session_ingress
+        && params.session_id.topic().is_none()
+    {
+        match ledger.notifications.prepare_continuation(
+            state,
+            contracts,
+            &params.session_id,
+            &params.turn_id,
+            continuation,
+        ) {
+            Ok(prepared) => prepared.map(|watch| ledger.notifications.activate(watch)),
+            Err(error) => {
+                tracing::warn!(%error,"cannot identify continuation notification source");
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
 
 fn not_found() -> RpcError {
     issue(
@@ -153,6 +183,25 @@ fn settings(
     }))
 }
 
+pub(super) async fn dispatch(
+    ws: &WsConnection,
+    state: &Arc<AppState>,
+    ledger: &UiProtocolLedger,
+    features: ConnectionUiFeatures,
+    identity: Option<&AuthIdentity>,
+    profile: Option<&str>,
+    request: &RpcRequest<Value>,
+) -> Result<Value, RpcError> {
+    if !features.notification_access
+        || ws.is_external()
+        || ws.session_ingress
+        || state.host_managed.is_some()
+    {
+        return Err(RpcError::method_not_supported(request.method.as_str()));
+    }
+    rpc(state, ledger, identity, profile, request).await
+}
+
 pub(super) async fn rpc(
     state: &Arc<AppState>,
     ledger: &UiProtocolLedger,
@@ -162,14 +211,14 @@ pub(super) async fn rpc(
 ) -> Result<Value, RpcError> {
     let identity = identity.ok_or_else(not_found)?;
     let events = &ledger.notifications;
-    if request.method == "notification/resolve" {
+    if request.method == RESOLVE {
         let p: wire::ResolveParams = serde_json::from_value(request.params.clone())
             .map_err(|_| RpcError::invalid_params("Expected an event ID"))?;
         return resolve(state, events, identity, connection_profile, p.event_id)
             .await
             .map(|(r, _)| json!(r));
     }
-    let (p, change) = if request.method == "notification/set" {
+    let (p, change) = if request.method == SET {
         let p: wire::SetParams = serde_json::from_value(request.params.clone())
             .map_err(|_| RpcError::invalid_params("Invalid notification subscription"))?;
         (
@@ -203,32 +252,27 @@ pub(super) async fn rpc(
         let revision = revision
             .parse::<u64>()
             .map_err(|_| RpcError::invalid_params("Invalid notification revision"))?;
-        let ttl = if let Some(s) = &sub {
+        if let Some(s) = &sub {
             if s.events.is_empty() || !s.events.iter().all(|k| p.source.permits(*k)) {
                 return Err(RpcError::invalid_params("Invalid events for this source"));
             }
-            let dest = targets
+            let available = targets
                 .iter()
-                .find(|d| d.info.id == s.destination_id && d.recipient.available());
-            let dest = dest
-                .filter(|_| events.link(uuid::Uuid::nil()).is_some())
-                .ok_or_else(|| {
-                    issue(
-                        rpc_error_codes::INVALID_PARAMS,
-                        "notification_destination_unavailable",
-                        "Notification destination unavailable",
-                    )
-                })?;
-            Some(dest.ttl_secs)
-        } else {
-            None
-        };
+                .any(|d| d.info.id == s.destination_id && d.recipient.available());
+            if !available || events.link(uuid::Uuid::nil()).is_none() {
+                return Err(issue(
+                    rpc_error_codes::INVALID_PARAMS,
+                    "notification_destination_unavailable",
+                    "Notification destination unavailable",
+                ));
+            }
+        }
         if sub.is_some() && store.is_none() {
             store = events.store(&resource.data_dir, true).map_err(storage)?;
         }
         if let Some(s) = &store
             && matches!(
-                s.set_with_ttl(&resource.key, revision, sub, Utc::now(), ttl)
+                s.set(&resource.key, revision, sub, Utc::now())
                     .map_err(storage)?,
                 SetResult::Conflict
             )

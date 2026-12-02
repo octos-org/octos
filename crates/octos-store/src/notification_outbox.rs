@@ -11,6 +11,9 @@ use std::path::Path;
 use uuid::Uuid;
 
 const SETTINGS: TableDefinition<&str, &str> = TableDefinition::new("notification_settings");
+const DESTINATIONS: TableDefinition<&str, &str> = TableDefinition::new("notification_destinations");
+const APPROVAL_TTLS: TableDefinition<&str, u32> =
+    TableDefinition::new("notification_approval_ttls");
 const EVENTS: TableDefinition<&str, &str> = TableDefinition::new("notification_events");
 const OCCURRENCES: TableDefinition<&str, &str> = TableDefinition::new("notification_occurrences");
 const RECENT: TableDefinition<(&str, i64, u128), &str> =
@@ -22,8 +25,6 @@ pub struct Setting {
     pub revision: u64,
     pub subscription: Option<Subscription>,
     since: Option<DateTime<Utc>>,
-    #[serde(default)]
-    approval_ttl_secs: Option<u32>,
 }
 
 /// Only stable reason codes cross the boundary to a delivery consumer.
@@ -76,6 +77,7 @@ impl NotificationOutbox {
         let db = Database::create(path)?;
         let tx = db.begin_write()?;
         tx.open_table(SETTINGS)?;
+        tx.open_table(APPROVAL_TTLS)?;
         tx.open_table(EVENTS)?;
         tx.open_table(OCCURRENCES)?;
         tx.open_table(QUEUED)?;
@@ -86,6 +88,27 @@ impl NotificationOutbox {
 
     pub fn open_existing(path: &Path) -> Result<Self> {
         Ok(Self(Database::open(path)?))
+    }
+
+    /// The binding key stays in its owner's profile. Only the random id is
+    /// exposed to clients. Re-registering the same binding updates its TTL.
+    pub fn register_destination(&self, binding: &str, ttl_secs: u32) -> Result<String> {
+        let tx = self.0.begin_write()?;
+        let mut bindings = tx.open_table(DESTINATIONS)?;
+        let existing = bindings.get(binding)?.map(|value| value.value().to_owned());
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let id = format!("dest_{}", Uuid::new_v4());
+                bindings.insert(binding, id.as_str())?;
+                id
+            }
+        };
+        tx.open_table(APPROVAL_TTLS)?
+            .insert(id.as_str(), ttl_secs)?;
+        drop(bindings);
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn setting(&self, source: &str) -> Result<Setting> {
@@ -105,17 +128,6 @@ impl NotificationOutbox {
         subscription: Option<Subscription>,
         now: DateTime<Utc>,
     ) -> Result<SetResult> {
-        self.set_with_ttl(source, revision, subscription, now, None)
-    }
-
-    pub fn set_with_ttl(
-        &self,
-        source: &str,
-        revision: u64,
-        subscription: Option<Subscription>,
-        now: DateTime<Utc>,
-        approval_ttl_secs: Option<u32>,
-    ) -> Result<SetResult> {
         let tx = self.0.begin_write()?;
         let mut settings = tx.open_table(SETTINGS)?;
         let mut row: Setting = settings
@@ -123,7 +135,7 @@ impl NotificationOutbox {
             .map(|v| serde_json::from_str(v.value()))
             .transpose()?
             .unwrap_or_default();
-        if row.subscription == subscription && row.approval_ttl_secs == approval_ttl_secs {
+        if row.subscription == subscription {
             return Ok(SetResult::Applied(row));
         }
         if row.revision != revision {
@@ -135,7 +147,6 @@ impl NotificationOutbox {
             .ok_or_else(|| eyre::eyre!("notification revision exhausted"))?;
         row.since = Some(now);
         row.subscription = subscription;
-        row.approval_ttl_secs = approval_ttl_secs;
         settings.insert(source, serde_json::to_string(&row)?.as_str())?;
         drop(settings);
         tx.commit()?;
@@ -162,8 +173,9 @@ impl NotificationOutbox {
             return Ok(None);
         };
         if event.kind == EventKind::ApprovalRequested {
-            if let Some(ttl) = setting.approval_ttl_secs {
-                let bound = event.occurred_at + chrono::TimeDelta::seconds(i64::from(ttl));
+            let ttls = tx.open_table(APPROVAL_TTLS)?;
+            if let Some(ttl) = ttls.get(subscription.destination_id.as_str())? {
+                let bound = event.occurred_at + chrono::TimeDelta::seconds(i64::from(ttl.value()));
                 event.expires_at = Some(
                     event
                         .expires_at

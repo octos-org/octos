@@ -721,15 +721,6 @@ pub struct FeishuChannel {
     verification_token: Option<String>,
 }
 
-#[derive(Debug)]
-pub struct MessageRefused;
-impl std::fmt::Display for MessageRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Feishu refused the notification")
-    }
-}
-impl std::error::Error for MessageRefused {}
-
 impl FeishuChannel {
     pub fn new(
         app_id: &str,
@@ -777,19 +768,17 @@ impl FeishuChannel {
         channel
     }
 
-    /// Send proactive plain text to a bound chat and require a platform receipt.
-    pub async fn send_text_to_chat(&self, chat_id: &str, text: &str) -> Result<()> {
+    /// A confirmed message has an id. An explicit refusal returns false and
+    /// an ambiguous response or lost connection returns an error.
+    pub async fn send_text_to_chat(&self, chat_id: &str, text: &str) -> Result<bool> {
         let content = serde_json::json!({ "text": text }).to_string();
         let response = self.post_message(chat_id, "text", &content).await?;
+        let received = response["data"]["message_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty());
         match response["code"].as_i64() {
-            Some(0)
-                if response["data"]["message_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty()) =>
-            {
-                Ok(())
-            }
-            Some(code) if code != 0 => Err(MessageRefused.into()),
+            Some(0) if received => Ok(true),
+            Some(code) if code != 0 => Ok(false),
             _ => eyre::bail!("Feishu did not confirm the message"),
         }
     }

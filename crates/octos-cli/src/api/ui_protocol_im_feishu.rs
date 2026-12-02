@@ -39,10 +39,8 @@ impl ImChannel<String> for FeishuBot {
             return SendResult::Disconnected;
         }
         match self.api.send_text_to_chat(&chat, text).await {
-            Ok(()) => SendResult::Confirmed,
-            Err(error) if error.is::<octos_bus::feishu_channel::MessageRefused>() => {
-                SendResult::ProviderRefused
-            }
+            Ok(true) => SendResult::Confirmed,
+            Ok(false) => SendResult::ProviderRefused,
             Err(_) => SendResult::Unconfirmed,
         }
     }

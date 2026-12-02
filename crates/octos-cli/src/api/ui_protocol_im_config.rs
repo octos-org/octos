@@ -398,7 +398,6 @@ fn register_notification<I: PlatformId>(
 ) -> Result<(), String> {
     use crate::api::notification_events::{DestinationBinding, owner_key};
     use crate::config::ServeNotificationOwner;
-    use sha2::{Digest, Sha256};
     let owner = binding
         .notification_owner
         .as_ref()
@@ -418,25 +417,26 @@ fn register_notification<I: PlatformId>(
         return Err("notification owner does not own the bound profile".into());
     }
     let owner_key = owner_key(state, &binding.profile).map_err(|e| e.to_string())?;
-    let fingerprint = serde_json::to_vec(&(
+    let binding_key = serde_json::to_string(&(
         &owner_key,
         &bound.channel.platform,
         bound.channel.bot.to_string(),
         binding.chat.to_string(),
         binding.sender.to_string(),
         &binding.session,
-        ttl,
     ))
     .map_err(|e| e.to_string())?;
-    let hash = Sha256::digest(fingerprint);
-    let id = format!("dest_{hash:x}");
-    let platform = bound.channel.platform.clone();
-    let label = format!("{platform} …{}", &id[id.len() - 6..]);
     let outbox = ledger
         .notifications
         .store(bound.target.profile().data_dir(), true)
         .map_err(|e| e.to_string())?
         .ok_or("notification store unavailable")?;
+    let ttl = u32::try_from(ttl).map_err(|_| "invalid binding TTL")?;
+    let id = outbox
+        .register_destination(&binding_key, ttl)
+        .map_err(|e| e.to_string())?;
+    let platform = bound.channel.platform.clone();
+    let label = format!("{platform} …{}", &id[id.len() - 6..]);
     targets.push(DestinationBinding {
         info: octos_core::notifications::Destination {
             id,
@@ -446,7 +446,6 @@ fn register_notification<I: PlatformId>(
         recipient,
         profile: binding.profile.clone(),
         owner_key,
-        ttl_secs: u32::try_from(ttl).map_err(|_| "invalid binding TTL")?,
         outbox,
     });
     Ok(())

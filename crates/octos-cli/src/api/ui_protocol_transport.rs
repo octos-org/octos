@@ -635,9 +635,6 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// does not see it keeps the typed-path form and hides every browsing
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
-const APPUI_METHOD_NOTIFICATION_GET: &str = "notification/get";
-const APPUI_METHOD_NOTIFICATION_SET: &str = "notification/set";
-const APPUI_METHOD_NOTIFICATION_RESOLVE: &str = "notification/resolve";
 use octos_core::ui_protocol::delivered_text::FEATURE as EDIT_FEATURE;
 const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
 const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
@@ -645,9 +642,9 @@ const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT
 const APPUI_EXTRA_METHODS: &[&str] = &[
     EDIT_OPEN,
     EDIT_SAVE,
-    APPUI_METHOD_NOTIFICATION_GET,
-    APPUI_METHOD_NOTIFICATION_SET,
-    APPUI_METHOD_NOTIFICATION_RESOLVE,
+    notification_rpc::GET,
+    notification_rpc::SET,
+    notification_rpc::RESOLVE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
@@ -12247,25 +12244,6 @@ struct AuthorizedExistingSession {
     _sessions_guard: tokio::sync::OwnedMutexGuard<octos_bus::SessionManager>,
 }
 
-pub(super) fn preflight_session_record(
-    data_dir: &Path,
-    session_id: &SessionKey,
-) -> Result<(), RpcError> {
-    match octos_bus::SessionManager::session_was_deleted_in_data_dir(data_dir, session_id) {
-        Ok(true) => return Err(RpcError::unknown_session(session_id.0.clone())),
-        Ok(false) => {}
-        Err(_) => {
-            return Err(runtime_unavailable_error(
-                "Session storage is unavailable; please retry",
-            ));
-        }
-    }
-    if !octos_bus::SessionManager::session_known_in_data_dir(data_dir, session_id) {
-        return Err(RpcError::unknown_session(session_id.0.clone()));
-    }
-    Ok(())
-}
-
 async fn authorize_with_session_manager(
     sessions: Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
     session_id: &SessionKey,
@@ -12342,7 +12320,7 @@ async fn authorize_existing_session_scope(
                 }
                 _ => data_dir,
             };
-            preflight_session_record(&root, session_id)?;
+            super::workspace_registry::preflight_session_record(&root, session_id)?;
             profile_runtime = ensure_session_profile_runtime(state, Some(profile_id)).await?;
         }
     }
@@ -12368,7 +12346,7 @@ async fn authorize_existing_session_scope(
         let root = state
             .session_cache
             .sessions_root_for_hint(&profile_runtime, hint.as_deref());
-        preflight_session_record(&root, session_id)?;
+        super::workspace_registry::preflight_session_record(&root, session_id)?;
         let permissions_epoch = state.session_cache.session_generation(session_id);
         let permissions =
             effective_permissions_for_session(state, session_id, active_profile_id.as_deref())
@@ -22099,22 +22077,16 @@ async fn handle_raw_appui_rpc_with_identity(
 
     let result = match request.method.as_str() {
         method if notification_rpc::METHODS.contains(&method) => {
-            if !features.notification_access
-                || ws.is_external()
-                || ws.session_ingress
-                || state.host_managed.is_some()
-            {
-                Err(RpcError::method_not_supported(method))
-            } else {
-                notification_rpc::rpc(
-                    state,
-                    ledger,
-                    connection_identity,
-                    connection_profile_id,
-                    request,
-                )
-                .await
-            }
+            notification_rpc::dispatch(
+                ws,
+                state,
+                ledger,
+                features,
+                connection_identity,
+                connection_profile_id,
+                request,
+            )
+            .await
         }
         method if is_autonomy_method(method) => {
             // #1973 fix B — profile data-dir resolver for the `goal_clear`
@@ -28543,27 +28515,14 @@ async fn maybe_spawn_appui_master_continuation_runner(
         if start_rx.await.is_err() {
             return;
         }
-        let _notification_watch = if state_for_turn.host_managed.is_none()
-            && !ws_for_turn.is_external()
-            && !ws_for_turn.session_ingress
-            && params.session_id.topic().is_none()
-        {
-            match ledger_for_turn.notifications.prepare_continuation(
-                &state_for_turn,
-                &contracts_for_turn,
-                &params.session_id,
-                &params.turn_id,
-                &continuation,
-            ) {
-                Ok(prepared) => prepared.map(|watch| ledger_for_turn.notifications.activate(watch)),
-                Err(error) => {
-                    tracing::warn!(%error,"cannot identify continuation notification source");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let _notification_watch = notification_rpc::watch_continuation(
+            &ws_for_turn,
+            &state_for_turn,
+            &ledger_for_turn,
+            &contracts_for_turn,
+            &params,
+            &continuation,
+        );
         info!(
             session = %params.session_id,
             continuation_id = continuation.id.as_u64(),
@@ -46501,7 +46460,7 @@ fn string_field(value: &Value, keys: &[&str]) -> Option<String> {
     })
 }
 
-fn runtime_unavailable_error(message: impl Into<String>) -> RpcError {
+pub(super) fn runtime_unavailable_error(message: impl Into<String>) -> RpcError {
     RpcError::internal_error(message).with_data(json!({
         "kind": "runtime_unavailable",
     }))
