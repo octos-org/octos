@@ -181,6 +181,16 @@ impl CronService {
         info!("cron service shutdown signalled");
     }
 
+    /// Add a new cron job.
+    pub fn add_job(
+        self: &std::sync::Arc<Self>,
+        name: String,
+        schedule: CronSchedule,
+        payload: CronPayload,
+    ) -> Result<CronJob> {
+        self.add_job_with_tz(name, schedule, payload, None)
+    }
+
     /// Add a new cron job with an optional IANA timezone.
     pub fn add_job_with_tz(
         self: &std::sync::Arc<Self>,

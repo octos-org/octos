@@ -1205,6 +1205,38 @@ impl EpisodeStore {
         Ok(found)
     }
 
+    /// Delete multiple episodes by their IDs.
+    ///
+    /// Returns the number of episodes that were actually deleted.
+    pub async fn delete_many(&self, episode_ids: &[String]) -> Result<usize> {
+        let mut deleted = 0;
+        for id in episode_ids {
+            if self.delete_by_id(id).await? {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Hybrid search across all episodes (not cwd-scoped).
+    ///
+    /// Backward-compatible wrapper around [`Self::find_relevant_hybrid_scored`]
+    /// that drops the similarity score. Callers that need to gate episode
+    /// injection on a minimum similarity (e.g. the agent loop's "Relevant
+    /// Past Experiences" system message) should call the `_scored` variant
+    /// directly so cross-session contamination is filtered out (NEW-06).
+    pub async fn find_relevant_hybrid(
+        &self,
+        query: &str,
+        query_embedding: Option<Vec<f32>>,
+        limit: usize,
+    ) -> Result<Vec<Episode>> {
+        let scored = self
+            .find_relevant_hybrid_scored(query, query_embedding, limit)
+            .await?;
+        Ok(scored.into_iter().map(|(ep, _)| ep).collect())
+    }
+
     /// Hybrid search across all episodes (not cwd-scoped), returning each
     /// episode alongside a per-modality [`HybridScore`] breakdown.
     ///

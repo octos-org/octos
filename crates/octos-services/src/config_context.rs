@@ -380,3 +380,11 @@ pub fn run_migrations(ctx: &ConfigContext) {
         }
     }
 }
+
+/// Process-wide lock for tests that mutate the global `HOME` / `OCTOS_HOME` /
+/// `OCTOS_CONFIG_DIR` environment variables. These vars are process-global, so
+/// EVERY env-pivoting test in the crate (here and in `config.rs`) must
+/// serialize against this single mutex — separate per-module locks would let
+/// tests in different modules race each other and flake.
+#[cfg(any(test, feature = "test-util"))]
+pub static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

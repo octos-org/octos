@@ -792,6 +792,19 @@ impl RecallStore {
         Ok(removed.len())
     }
 
+    /// Delete every record of a source (e.g. an account that was removed).
+    pub fn delete_source(&self, source: &str) -> Result<usize> {
+        let ids: Vec<String> = self
+            .meta
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, m)| m.source == source)
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.delete(&ids)
+    }
+
     /// Count a load: visits + 1, last_visit = now, and make the vector
     /// resident again if it had aged out of the graph.
     pub fn touch(&self, id: &str) -> Result<bool> {

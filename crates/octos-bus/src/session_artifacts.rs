@@ -684,6 +684,15 @@ pub fn open_delivered_download(
     })
 }
 
+/// Store a downloadable copy of each delivered file that the tenant cannot
+/// already download (anything outside `data_dir`). A re-delivery of the same
+/// path replaces the copy, so the download is the latest delivered bytes. A
+/// file that cannot be read or copied is logged and skipped: the delivery is
+/// still recorded, it just has no browser download.
+pub fn store_delivered_copies(data_dir: &Path, key: &SessionKey, media: &[String]) {
+    store_delivered_copies_with_policy(data_dir, key, media, ArtifactRetentionPolicy::default());
+}
+
 pub fn store_delivered_copies_with_policy(
     data_dir: &Path,
     key: &SessionKey,

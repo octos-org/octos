@@ -66,6 +66,11 @@ pub struct VectorCoverage {
 }
 
 impl VectorCoverage {
+    /// Documents searchable by BM25 only.
+    pub fn bm25_only(&self) -> usize {
+        self.total.saturating_sub(self.vectorized)
+    }
+
     /// Fraction of documents reachable by vector search, `0.0..=1.0`.
     /// An empty index reports `1.0` — nothing is missing.
     pub fn ratio(&self) -> f64 {
@@ -249,6 +254,13 @@ impl HybridIndex {
 
     pub fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    /// Set custom hybrid scoring weights. Weights should sum to 1.0.
+    pub fn with_weights(mut self, vector_weight: f32, bm25_weight: f32) -> Self {
+        self.vector_weight = vector_weight;
+        self.bm25_weight = bm25_weight;
+        self
     }
 
     /// Insert a document with optional embedding.
