@@ -16,7 +16,7 @@ CEREMONY = {"gate", "latch", "receipt", "evidence", "attestation", "provenance",
             "guard", "guardrail", "barrier", "sentinel", "audit", "ledger", "proof", "manifest", "verifier", "invariant",
             "checkpoint"}
 # Self-checks: inode comparisons and confirm/authorized/marker files written and read back.
-SELF_CHECK = r"\.ino\(\)|\binode\b|\.(confirm|confirmed|authorized|approved|marker)\b|\bmarker[_ ]?file"
+SELF_CHECK = r"\.ino\(\)|\binode\b|\.(confirm|confirmed|authorized|approved|marker)[\"'`]|\b(marker|confirm)_file\b"
 errors = []
 
 

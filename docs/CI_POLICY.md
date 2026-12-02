@@ -71,7 +71,7 @@ JSON, images and `crates/octos-cli/static/`.
    release code (`crypto-ok` label only for real external cryptography).
    The same paths are the only ones that may add inode checks (`.ino()`,
    `inode`) or confirm/authorized/marker files (`*.confirm`, `*.authorized`,
-   `*.approved`, `*.marker`, marker files).
+   `*.approved`, `*.marker` names, `marker_file`).
 9. No new file, struct, enum, trait or mod named with Gate, Guard, Guardrail,
    Barrier, Sentinel, Audit, Ledger, Proof, Manifest, Verifier, Invariant,
    Checkpoint, Latch, Receipt, Evidence, Attestation, Provenance, Contract,
