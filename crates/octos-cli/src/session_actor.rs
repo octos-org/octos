@@ -7079,6 +7079,66 @@ impl SessionActor {
         }
     }
 
+    /// Take a turn permit and admit the inbound; `None` when the turn ends here (closed actor,
+    /// stale incarnation, or a forced background workflow took it over). `check_worktree`
+    /// clears the transcript and recreates the workspace if it vanished since spawn.
+    async fn admit_turn(
+        &mut self,
+        inbound: &InboundMessage,
+        image_media: &[String],
+        attachment_media: &[String],
+        attachment_prompt: Option<&str>,
+        persisted_user_content: &str,
+        check_worktree: bool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self.semaphore.clone().acquire_owned().await.ok()?;
+        if !self.admit_turn_incarnation(inbound).await {
+            return None;
+        }
+        if check_worktree && !self.user_workspace.exists() {
+            warn!(
+                session = %self.session_key,
+                path = %self.user_workspace.display(),
+                "per-turn worktree check: workspace missing on disk — \
+                 clearing in-memory transcript before next LLM call"
+            );
+            {
+                let mut handle = self.session_handle.lock().await;
+                handle.clear_messages_for_unsafe_resume();
+                let messages = handle.session().messages.clone();
+                drop(handle);
+                reset_context_manager_from_history(
+                    &self.context_manager,
+                    &self.session_key,
+                    &self.data_dir,
+                    &messages,
+                );
+            }
+            if let Err(e) = std::fs::create_dir_all(&self.user_workspace) {
+                warn!(
+                    session = %self.session_key,
+                    path = %self.user_workspace.display(),
+                    "per-turn worktree check: failed to recreate workspace: {e}"
+                );
+            }
+        }
+        if self
+            .maybe_start_forced_background_workflow(
+                inbound,
+                image_media,
+                attachment_media,
+                attachment_prompt,
+                persisted_user_content,
+                inbound.message_id.clone(),
+            )
+            .await
+        {
+            self.cancelled.store(false, Ordering::Release);
+            return None;
+        }
+        Some(permit)
+    }
+
     /// Run the LLM call while polling the inbox, serving follow-ups as concurrent overflow turns.
     async fn process_inbound_speculative(
         &mut self,
@@ -7119,28 +7179,19 @@ impl SessionActor {
 
         // ── Setup (needs &mut self briefly for permit + reporter) ────────
 
-        let _permit = match self.semaphore.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        if !self.admit_turn_incarnation(&inbound).await {
-            return;
-        }
-
-        if self
-            .maybe_start_forced_background_workflow(
+        let Some(_permit) = self
+            .admit_turn(
                 &inbound,
                 &image_media,
                 &attachment_media,
                 attachment_prompt.as_deref(),
                 &persisted_user_content,
-                inbound_message_id.clone(),
+                false,
             )
             .await
-        {
-            self.cancelled.store(false, Ordering::Release);
+        else {
             return;
-        }
+        };
 
         // Resolve the probed context window first so a resumed session doesn't compact by a stale
         // value.
@@ -8095,27 +8146,14 @@ impl SessionActor {
                             .await;
                     }
                 }
-                Ok(ConversationOutcome::Failed(e)) => {
-                    tracing::error!(session = %session_key, error = %e, "overflow agent task failed");
-                    let content = format!("Error: {e}");
-                    let _ = persist_terminal_reply_and_fanout(
-                        &session_handle,
-                        Some(&context_manager),
-                        &session_key,
-                        &data_dir,
-                        &out_tx,
-                        &channel,
-                        &chat_id,
-                        overflow_reply_to.clone(),
-                        content,
-                        vec![],
-                        overflow_client_message_id.as_deref(),
-                    )
-                    .await;
-                }
-                Err(_) => {
-                    record_timeout("overflow_turn");
-                    let content = "Processing timed out.".to_string();
+                failed => {
+                    let content = if let Ok(ConversationOutcome::Failed(e)) = failed {
+                        tracing::error!(session = %session_key, error = %e, "overflow agent task failed");
+                        format!("Error: {e}")
+                    } else {
+                        record_timeout("overflow_turn");
+                        "Processing timed out.".to_string()
+                    };
                     let _ = persist_terminal_reply_and_fanout(
                         &session_handle,
                         Some(&context_manager),
@@ -8189,61 +8227,21 @@ impl SessionActor {
         };
         let is_runtime_internal_inbound = runtime_internal_inbound(&inbound);
 
-        // Acquire concurrency permit
-        let _permit = match self.semaphore.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return, // semaphore closed
-        };
-        if !self.admit_turn_incarnation(&inbound).await {
-            return;
-        }
-
-        // Workspace vanished since spawn: clear the stale transcript and recreate it.
-        if !self.user_workspace.exists() {
-            warn!(
-                session = %self.session_key,
-                path = %self.user_workspace.display(),
-                "per-turn worktree check: workspace missing on disk — \
-                 clearing in-memory transcript before next LLM call"
-            );
-            {
-                let mut handle = self.session_handle.lock().await;
-                handle.clear_messages_for_unsafe_resume();
-                let messages = handle.session().messages.clone();
-                drop(handle);
-                reset_context_manager_from_history(
-                    &self.context_manager,
-                    &self.session_key,
-                    &self.data_dir,
-                    &messages,
-                );
-            }
-            if let Err(e) = std::fs::create_dir_all(&self.user_workspace) {
-                warn!(
-                    session = %self.session_key,
-                    path = %self.user_workspace.display(),
-                    "per-turn worktree check: failed to recreate workspace: {e}"
-                );
-            }
-        }
-
         let persisted_user_content =
             Self::persisted_user_content(&inbound, &image_media, &attachment_media);
-
-        if self
-            .maybe_start_forced_background_workflow(
+        let Some(_permit) = self
+            .admit_turn(
                 &inbound,
                 &image_media,
                 &attachment_media,
                 attachment_prompt.as_deref(),
                 &persisted_user_content,
-                inbound_message_id.clone(),
+                true,
             )
             .await
-        {
-            self.cancelled.store(false, Ordering::Release);
+        else {
             return;
-        }
+        };
 
         // Resolve the provider first: the compaction threshold depends on context_window().
         self.agent.llm_provider().ensure_ready().await;
