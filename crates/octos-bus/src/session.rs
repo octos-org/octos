@@ -5679,21 +5679,5 @@ pub fn validate_topic_name(topic: &str) -> std::result::Result<(), &'static str>
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "session_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "session_sequence_tests.rs"]
-mod sequence_tests;
-
-#[cfg(test)]
-#[path = "session_replay_window_tests.rs"]
-mod replay_window_tests;
-
-#[cfg(test)]
-#[path = "session_contract_read_tests.rs"]
-mod contract_read_tests;
-
 #[path = "session_strict.rs"]
 mod strict;

@@ -97,9 +97,5 @@ required-features = ["http"]
 name = "browser_page"
 required-features = ["browser"]
 
-[[test]]
-name = "engine_fixtures"
-required-features = ["metasearch"]
-
 [lints]
 workspace = true

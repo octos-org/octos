@@ -914,12 +914,6 @@ impl UiProtocolLedger {
     pub(crate) fn config_data_dir(&self) -> Option<PathBuf> {
         self.config.data_dir.clone()
     }
-    /// RAM-only ledger. Used for tests and as the no-data-dir fallback.
-    #[cfg(test)]
-    pub(crate) fn new(retained_per_session: usize) -> Self {
-        Self::with_config(LedgerConfig::ephemeral(retained_per_session))
-    }
-
     pub(crate) fn with_config(config: LedgerConfig) -> Self {
         if let Some(dir) = &config.data_dir {
             if let Err(error) = fs::create_dir_all(dir.join("ui-protocol")) {
@@ -1811,17 +1805,6 @@ impl UiProtocolLedger {
         notification: UiNotification,
     ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
         self.append(UiProtocolLedgerEvent::Notification(notification), None)
-    }
-
-    /// Test fixture shortcut for an append expected to succeed. Production
-    /// callers must use `try_append_notification` and handle the error.
-    #[cfg(test)]
-    pub(crate) fn append_notification(
-        &self,
-        notification: UiNotification,
-    ) -> LedgeredUiProtocolEvent {
-        self.try_append_notification(notification)
-            .expect("test ledger append must succeed")
     }
 
     #[cfg(test)]
@@ -3493,20 +3476,6 @@ impl UiProtocolLedger {
                 )))
             }
         }
-    }
-
-    /// Compatibility wrapper used by tests that pre-date
-    /// [`replay_after_with_head`]. Production callers should prefer the
-    /// `_with_head` variant so a live forwarder can baseline against the
-    /// snapshot's atomic head seq.
-    #[cfg(test)]
-    pub(crate) fn replay_after(
-        &self,
-        session_id: &SessionKey,
-        after: Option<&UiCursor>,
-    ) -> Result<Vec<LedgeredUiProtocolEvent>, RpcError> {
-        self.replay_after_with_head(session_id, after)
-            .map(|(events, _head)| events)
     }
 
     /// Like [`replay_after`] but also returns the head seq observed at the

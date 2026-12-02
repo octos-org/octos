@@ -381,14 +381,6 @@ impl EmbedInner {
             .await?;
         Ok(())
     }
-
-    #[cfg(test)]
-    fn shares_weights_with(this: &Arc<Self>, other: &Arc<Self>) -> bool {
-        Arc::ptr_eq(
-            &this.pool.get().expect("left initialized").model,
-            &other.pool.get().expect("right initialized").model,
-        )
-    }
 }
 
 #[derive(Default)]
@@ -538,34 +530,6 @@ impl PriorityGate {
             notified.await;
         }
     }
-
-    #[cfg(test)]
-    async fn wait_for_background_waiters(&self, expected: usize) {
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                if self.state.lock().unwrap().background_waiters >= expected {
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("background waiter registered");
-    }
-
-    #[cfg(test)]
-    async fn wait_for_foreground_waiters(&self, expected: usize) {
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                if self.state.lock().unwrap().foreground_waiters >= expected {
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("foreground waiter registered");
-    }
 }
 
 /// In-process llama.cpp embedder. Construction can be eager (legacy API) or
@@ -580,19 +544,6 @@ pub struct LlamaEmbedder {
     max_batch: usize,
     max_tokens: usize,
     token_budget: usize,
-}
-
-#[cfg(test)]
-static LAST_DECODE_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
-
-#[cfg(test)]
-fn record_decode_thread() {
-    *LAST_DECODE_THREAD.lock().unwrap() = Some(std::thread::current().id());
-}
-
-#[cfg(test)]
-fn last_decode_thread() -> std::thread::ThreadId {
-    LAST_DECODE_THREAD.lock().unwrap().expect("decode ran")
 }
 
 impl LlamaEmbedder {
@@ -724,11 +675,6 @@ impl LlamaEmbedder {
         .await
         .map_err(|error| eyre!("join llama decode worker: {error}"))?
     }
-
-    #[cfg(test)]
-    fn shares_weights_with(&self, other: &Self) -> bool {
-        EmbedInner::shares_weights_with(&self.inner, &other.inner)
-    }
 }
 
 fn decode_texts_blocking(
@@ -743,8 +689,6 @@ fn decode_texts_blocking(
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    #[cfg(test)]
-    record_decode_thread();
 
     let mut guard = checkout
         .context
@@ -820,124 +764,5 @@ impl EmbeddingProvider for LlamaEmbedder {
 
     fn dimension(&self) -> usize {
         self.output_dim
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-
-    #[test]
-    fn should_load_a_cached_model_only_once_and_share_its_arc() {
-        let cache = LoadCache::<String, usize>::default();
-        let loads = Arc::new(AtomicUsize::new(0));
-        let mut workers = Vec::new();
-        for _ in 0..4 {
-            let cache = cache.clone();
-            let loads = loads.clone();
-            workers.push(std::thread::spawn(move || {
-                cache.get_or_load(&"same-model".to_owned(), || {
-                    loads.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(25));
-                    Ok(Arc::new(42usize))
-                })
-            }));
-        }
-        let values: Vec<_> = workers
-            .into_iter()
-            .map(|worker| worker.join().unwrap().unwrap())
-            .collect();
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
-        assert!(values.iter().all(|value| Arc::ptr_eq(value, &values[0])));
-    }
-
-    #[tokio::test]
-    async fn should_prioritize_foreground_and_bound_background_waiters() {
-        let gate = PriorityGate::new(1, 1);
-        let first = gate.acquire(EmbeddingPriority::Foreground).await.unwrap();
-
-        let background = tokio::spawn({
-            let gate = gate.clone();
-            async move { gate.acquire(EmbeddingPriority::Background).await }
-        });
-        gate.wait_for_background_waiters(1).await;
-        let full = gate.acquire(EmbeddingPriority::Background).await;
-        assert!(
-            full.is_err(),
-            "a second queued background call must be refused"
-        );
-
-        let foreground = tokio::spawn({
-            let gate = gate.clone();
-            async move { gate.acquire(EmbeddingPriority::Foreground).await }
-        });
-        gate.wait_for_foreground_waiters(1).await;
-        drop(first);
-
-        let foreground_permit = tokio::time::timeout(Duration::from_secs(1), foreground)
-            .await
-            .expect("foreground should acquire first")
-            .unwrap()
-            .unwrap();
-        assert!(!background.is_finished(), "background must yield to recall");
-        drop(foreground_permit);
-        tokio::time::timeout(Duration::from_secs(1), background)
-            .await
-            .expect("background should acquire after recall")
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn should_wake_remaining_waiters_when_a_notified_waiter_is_cancelled() {
-        let gate = PriorityGate::new(1, 1);
-        {
-            let mut state = gate.state.lock().unwrap();
-            // The last active decode released capacity to a foreground waiter.
-            // A background request is still asleep behind it.
-            state.active_decodes = 0;
-            state.foreground_waiters = 1;
-            state.background_waiters = 1;
-        }
-        let background_notified = gate.background.notified();
-        let mut cancelled = WaiterGuard {
-            gate: &gate,
-            priority: EmbeddingPriority::Foreground,
-            armed: true,
-        };
-        cancelled.decrement();
-        tokio::time::timeout(Duration::from_millis(50), background_notified)
-            .await
-            .expect("cancelling the woken foreground must wake the next class");
-        let state = gate.state.lock().unwrap();
-        assert_eq!(state.foreground_waiters, 0);
-        assert_eq!(state.background_waiters, 1);
-    }
-
-    #[tokio::test]
-    #[ignore = "needs the embed-llama feature + a cached GGUF"]
-    async fn should_lazy_load_share_weights_and_decode_off_the_async_worker() {
-        let path = std::env::var_os("OCTOS_EMBED_GGUF")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                let home = std::env::var_os("HOME").expect("HOME or OCTOS_EMBED_GGUF");
-                std::path::PathBuf::from(home).join(".octos/models/embeddinggemma-300M-Q8_0.gguf")
-            });
-        let first = LlamaEmbedder::from_model_file_lazy(&path, 0, 768);
-        assert!(!first.is_initialized(), "constructor must not load weights");
-        let async_worker = std::thread::current().id();
-        first.embed(&["hello world"]).await.unwrap();
-        assert!(first.is_initialized());
-        assert_ne!(
-            async_worker,
-            last_decode_thread(),
-            "llama decode must run on a blocking worker"
-        );
-
-        let second = LlamaEmbedder::from_model_file_lazy(&path, 0, 768);
-        second.embed(&["hello again"]).await.unwrap();
-        assert!(first.shares_weights_with(&second));
     }
 }

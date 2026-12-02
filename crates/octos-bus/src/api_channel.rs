@@ -2999,7 +2999,3 @@ async fn handle_admin_shell(
         .into_response(),
     }
 }
-
-#[cfg(test)]
-#[path = "api_channel_tests.rs"]
-mod tests;

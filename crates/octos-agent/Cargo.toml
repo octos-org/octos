@@ -92,7 +92,6 @@ portable-pty = "0.9"
 chromiumoxide = { workspace = true }
 pdf-extract = { workspace = true }
 tempfile = { workspace = true }
-lettre = { workspace = true }
 redb = { workspace = true }
 hound = { workspace = true }
 symphonia = { workspace = true, optional = true }

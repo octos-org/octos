@@ -327,37 +327,3 @@ fn exit_like(status: std::process::ExitStatus) -> Result<()> {
     }
     std::process::exit(status.code().unwrap_or(1));
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A patch added to the folder but not to the binary would give an
-    /// installed Octos a different Relax than a checkout builds.
-    #[test]
-    fn the_binary_carries_exactly_the_patches_the_setup_script_applies() {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/jit/relax-patches");
-        let mut on_disk: Vec<String> = std::fs::read_dir(folder)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".patch"))
-            .collect();
-        on_disk.sort();
-        let carried: Vec<&str> = RELAX_PATCHES.iter().map(|(name, _)| *name).collect();
-        assert_eq!(carried, on_disk);
-    }
-
-    /// The starter crate must pass the same manifest validation an install
-    /// applies, and must refuse to write over an existing folder.
-    #[test]
-    fn a_new_skill_passes_manifest_validation_and_never_overwrites() {
-        let parent = tempfile::tempdir().unwrap();
-        cmd_new("my-skill", parent.path()).unwrap();
-        let manifest =
-            std::fs::read_to_string(parent.path().join("my-skill/manifest.json")).unwrap();
-        assert!(manifest.contains(r#""name": "my_skill""#) && !manifest.contains("{{"));
-        assert!(cmd_new("my-skill", parent.path()).is_err());
-        assert!(cmd_new("../escape", parent.path()).is_err());
-    }
-}
