@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Octos smoke suite: 8 user flows against a real `octos` binary and a deterministic
+// Octos smoke suite: 15 user flows against a real `octos` binary and a deterministic
 // local OpenAI-compatible mock model. No real model calls. Target: < 3 minutes.
 //
 // Flows: 1 first start (init/doctor/status) · 2 web/app turn over WebSocket with tools ·
@@ -9,6 +9,7 @@
 // 9 scheduled task fires · 10 local skill installed and called · 11 MCP both directions ·
 // 12 web fetch (private address refused) · 13 sub-agent spawn (sync, background) ·
 // 14 messaging gateway (cli channel).
+// 15 messaging gateway, speculative queue: overflow answered while a long turn runs (drives SessionActor speculative path).
 //
 // usage: node e2e/smoke/smoke.mjs --bin target/debug/octos [--only 1,2] [--keep]
 // needs the `ws` package (npm install --no-save ws@8). exit 0 = all selected flows passed.
@@ -516,25 +517,52 @@ rl.on('line', (l) => { let m; try { m = JSON.parse(l); } catch { return; } if (m
     } finally { await s.stop(); }
   }],
   14: ['messaging gateway: a message in, a reply out (cli channel), with a tool', async () => {
-    const h = freshHome('f14');
-    await run(h, ['init', '--custom-base-url', `http://127.0.0.1:${MOCK}/v1`, '--custom-model', 'mock-model', '--custom-api-type', 'openai', '--custom-api-key-env', 'MOCK_KEY']);
-    const child = spawn(BIN, ['gateway', '--cwd', join(h, 'ws')], { env: envFor(h), cwd: join(h, 'ws'), stdio: ['pipe', 'pipe', 'pipe'] });
-    children.push(child);
-    let out = ''; let err = '';
-    child.stdout.on('data', (d) => (out += d)); child.stderr.on('data', (d) => (err += d));
-    const waitOut = async (re, ms, what) => { const end = Date.now() + ms; while (Date.now() < end) { if (re.test(out)) return; await new Promise((z) => setTimeout(z, 200)); } throw new Error('timeout waiting for ' + what + '; stdout tail: ' + out.slice(-300) + ' stderr tail: ' + err.slice(-300)); };
+    const { h, child, waitOut } = await startGateway('f14');
     try {
-      await waitOut(/Provider/, 30000, 'gateway start');
-      await new Promise((z) => setTimeout(z, 1500));
       child.stdin.write('hello gateway ECHO=[GW-7781]\n');
       await waitOut(/echo=GW-7781/, 60000, 'reply to the message');
       child.stdin.write('make a file TOOLS: write_file\n');
       await waitOut(/smoke answer done=1/, 60000, 'reply after a tool call');
       const found = spawnFind(h, 'smoke.txt'); assert(found, 'the tool call in the gateway turn wrote its file');
       child.stdin.write('/exit\n');
-    } finally { child.kill('SIGTERM'); }
+    } finally { await stopGateway(child); }
+  }],
+  15: ['messaging gateway, speculative queue: a quick message is answered while a long turn is still running', async () => {
+    const { child, waitOut } = await startGateway('f15');
+    try {
+      child.stdin.write('/queue spec\n');
+      await waitOut(/Queue mode set to: Speculative/, 30000, 'queue mode switch');
+      child.stdin.write('first spec turn ECHO=[GW-SP1]\n');
+      await waitOut(/echo=GW-SP1/, 60000, 'reply in speculative mode');
+      child.stdin.write('a long one SLOW\n');
+      await new Promise((z) => setTimeout(z, 2000));
+      const t0 = Date.now();
+      child.stdin.write('quick question ECHO=[GW-OVF2]\n');
+      await waitOut(/echo=GW-OVF2/, 25000, 'overflow reply while the long turn runs');
+      assert(Date.now() - t0 < 25000, 'the overflow reply did not wait for the 30 s turn');
+      child.stdin.write('/exit\n');
+    } finally { await stopGateway(child); }
   }],
 };
+
+async function startGateway(name) {
+  const h = freshHome(name);
+  await run(h, ['init', '--custom-base-url', `http://127.0.0.1:${MOCK}/v1`, '--custom-model', 'mock-model', '--custom-api-type', 'openai', '--custom-api-key-env', 'MOCK_KEY']);
+  const child = spawn(BIN, ['gateway', '--cwd', join(h, 'ws')], { env: envFor(h), cwd: join(h, 'ws'), stdio: ['pipe', 'pipe', 'pipe'] });
+  children.push(child);
+  let out = ''; let err = '';
+  child.stdout.on('data', (d) => (out += d)); child.stderr.on('data', (d) => (err += d));
+  const waitOut = async (re, ms, what) => { const end = Date.now() + ms; while (Date.now() < end) { if (re.test(out)) return; await new Promise((z) => setTimeout(z, 200)); } throw new Error('timeout waiting for ' + what + '; stdout tail: ' + out.slice(-300) + ' stderr tail: ' + err.slice(-300)); };
+  await waitOut(/Provider/, 30000, 'gateway start');
+  await new Promise((z) => setTimeout(z, 1500));
+  return { h, child, waitOut };
+}
+
+// Let the gateway exit on its own first (coverage profiles are only written on a clean exit), then SIGINT, then SIGTERM.
+async function stopGateway(child) {
+  const exited = (ms) => new Promise((z) => { if (child.exitCode !== null || child.signalCode) return z(true); const t = setTimeout(() => z(false), ms); child.once('exit', () => { clearTimeout(t); z(true); }); });
+  if (!(await exited(5000))) { child.kill('SIGINT'); if (!(await exited(5000))) child.kill('SIGTERM'); }
+}
 
 // ---------- main ----------
 const t0 = Date.now();
