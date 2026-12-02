@@ -925,7 +925,6 @@ impl GatewayRuntime {
                             // is `false` (backward compatible — unsigned plugins
                             // still load with a warning).
                             require_signed: config.plugins.require_signed,
-                            verified_cache_dir: None,
                         },
                         skill_filter.as_ref(),
                     ) {
