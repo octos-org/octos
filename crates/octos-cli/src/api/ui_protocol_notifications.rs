@@ -57,12 +57,12 @@ fn storage(error: eyre::Report) -> RpcError {
     RpcError::internal_error("Notification storage unavailable")
 }
 
-fn check_owner(
+pub(super) fn check_owner(
     state: &AppState,
     identity: &AuthIdentity,
     connection_profile: Option<&str>,
     profile: &str,
-) -> Result<(), RpcError> {
+) -> Result<Option<chrono::DateTime<Utc>>, RpcError> {
     if profile.is_empty() || connection_profile.is_some_and(|scope| scope != profile) {
         return Err(not_found());
     }
@@ -74,8 +74,8 @@ fn check_owner(
         .map_err(storage)?
         .flatten();
     match (identity, user) {
-        (AuthIdentity::Admin, None) => Ok(()),
-        (AuthIdentity::User { id, .. }, Some(user)) if *id == user.id => Ok(()),
+        (AuthIdentity::Admin, None) => Ok(None),
+        (AuthIdentity::User { id, .. }, Some(user)) if *id == user.id => Ok(Some(user.created_at)),
         _ => Err(not_found()),
     }
 }

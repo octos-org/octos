@@ -34,6 +34,8 @@ mod memory_profile;
 #[path = "ui_protocol_memory_records.rs"]
 mod memory_records;
 use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
+#[path = "ui_protocol_group_bindings.rs"]
+mod group_bindings;
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
 #[path = "ui_protocol_notifications.rs"]
@@ -641,9 +643,6 @@ const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT
 const APPUI_EXTRA_METHODS: &[&str] = &[
     EDIT_OPEN,
     EDIT_SAVE,
-    octos_core::ui_protocol::methods::NOTIFICATION_GET,
-    octos_core::ui_protocol::methods::NOTIFICATION_SET,
-    octos_core::ui_protocol::methods::NOTIFICATION_RESOLVE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
@@ -2750,10 +2749,12 @@ impl ConnectionUiFeatures {
         if self.snapshot_sharing {
             super::snapshot_sharing::advertise(&mut capabilities);
         }
+        if self.notification_access {
+            let methods = &mut capabilities.supported_methods;
+            methods.extend(notification_rpc::METHODS.map(str::to_owned));
+            methods.extend(octos_core::im_group_bindings::METHODS.map(str::to_owned));
+        }
         for method in APPUI_EXTRA_METHODS {
-            if notification_rpc::METHODS.contains(method) && !self.notification_access {
-                continue;
-            }
             if matches!(*method, EDIT_OPEN | EDIT_SAVE)
                 && !(cfg!(unix) && self.delivered_text_edit && !self.stdio_transport)
             {
@@ -21966,6 +21967,9 @@ async fn handle_raw_appui_rpc_with_identity(
         method if super::snapshot_sharing::METHODS.contains(&method) => {
             super::snapshot_sharing::rpc(state, ws.snapshot_owner.as_deref(), request).await
         }
+        method if octos_core::im_group_bindings::METHODS.contains(&method) => {
+            group_bindings::dispatch(ws, state, ledger, connection_profile_id, request).await
+        }
         method if notification_rpc::METHODS.contains(&method) => {
             notification_rpc::dispatch(
                 ws,
@@ -22817,6 +22821,7 @@ fn string_session_with_optional_topic(session_id: &str, topic: Option<&str>) -> 
 fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
     if notification_rpc::METHODS.contains(&method)
         || super::snapshot_sharing::METHODS.contains(&method)
+        || octos_core::im_group_bindings::METHODS.contains(&method)
     {
         return !stdio_transport;
     }
@@ -23155,6 +23160,8 @@ fn validate_session_ingress_command_scope(
 pub(crate) fn ui_protocol_server_supported_methods() -> Vec<&'static str> {
     let mut methods = octos_core::ui_protocol::UI_PROTOCOL_FIRST_SERVER_METHODS.to_vec();
     methods.extend(APPUI_EXTRA_METHODS.iter().copied());
+    methods.extend(notification_rpc::METHODS);
+    methods.extend(octos_core::im_group_bindings::METHODS);
     methods
 }
 

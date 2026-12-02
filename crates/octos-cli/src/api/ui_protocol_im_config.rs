@@ -145,8 +145,9 @@ pub(crate) async fn start(
     let bots = bots.into_inner().unwrap_or_else(|p| p.into_inner());
     let polled = im.bridges.iter().cloned().zip(bots);
     let status = state.im_status.clone();
+    let ledger = event_ledger(state).await;
     let mut pollers: Vec<tokio::task::JoinHandle<()>> = polled
-        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot, status.clone())))
+        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot, status.clone(), ledger.clone())))
         .collect();
     // Projected approvals outlive their buttons: sweep them past the TTL so
     // the original message is marked expired even without a press.
@@ -328,14 +329,14 @@ pub(crate) async fn assemble(
                 };
                 let configured = bindings;
                 let bindings = bound_chats(state, &id, bindings).await.map_err(refuse)?;
-                let bot = FeishuBot {
+                let bot = Arc::new(FeishuBot {
                     id: id.clone(),
                     shutdown: im.shutdown.clone(),
                     api: octos_bus::FeishuChannel::serve_bot(app_id, &app_secret, feishu_api),
-                };
+                });
                 let bridge = ServeImBridge::new(
                     turns,
-                    Arc::new(bot),
+                    bot.clone(),
                     allowed_senders.clone(),
                     bindings,
                     Duration::from_secs(*ttl_secs),
@@ -357,7 +358,7 @@ pub(crate) async fn assemble(
                         .map_err(|e| refuse(format!("Feishu callback port {webhook_port}: {e}")))?;
                 im.callbacks.push((
                     listener,
-                    im_feishu::router(app_id.clone(), key, token, bridge, im.shutdown.clone()),
+                    im_feishu::router(bot, key, token, bridge, ledger.clone(), im.shutdown.clone()),
                     id,
                 ));
             }
