@@ -466,110 +466,8 @@ fn heal_missing_folder(folder: &Path, command_roots: &[PathBuf]) -> Result<bool,
     ))
 }
 
-#[cfg(all(test, feature = "api"))]
-mod fixture_lock {
-    use std::{sync::Condvar, thread::ThreadId};
-
-    /// One process-wide lock for every test that touches the process-global
-    /// hidden-folder registration (`reserved_folders` and the chat layout).
-    /// Reentrant on the holding thread so a test that serializes its whole
-    /// body can still create nested fixture guards; distinct tests serialize
-    /// (T-0677: the separate std and tokio locks let a ui test wrap a command
-    /// while a server-root test had replaced its own root, so the wrap
-    /// validated a changed foreign root and refused).
-    ///
-    /// These tests run on `#[tokio::test]`'s current-thread runtime, so all
-    /// acquisitions of one test happen on one OS thread; a multi-thread test
-    /// flavor would move a task between threads and must not be used here.
-    pub struct FixtureLock {
-        state: std::sync::Mutex<(Option<ThreadId>, usize)>,
-        released: Condvar,
-    }
-
-    pub struct FixtureGuard(&'static FixtureLock);
-
-    impl FixtureLock {
-        pub const fn new() -> Self {
-            Self {
-                state: std::sync::Mutex::new((None, 0)),
-                released: Condvar::new(),
-            }
-        }
-
-        pub fn acquire(&'static self) -> FixtureGuard {
-            let current = std::thread::current().id();
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            loop {
-                match *state {
-                    (None, _) => {
-                        *state = (Some(current), 1);
-                        return FixtureGuard(self);
-                    }
-                    (Some(owner), depth) if owner == current => {
-                        *state = (Some(owner), depth + 1);
-                        return FixtureGuard(self);
-                    }
-                    _ => {
-                        state = self
-                            .released
-                            .wait(state)
-                            .unwrap_or_else(|error| error.into_inner());
-                    }
-                }
-            }
-        }
-
-        fn release(&self) {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let (Some(owner), depth) = *state else {
-                return;
-            };
-            if depth > 1 {
-                *state = (Some(owner), depth - 1);
-            } else {
-                *state = (None, 0);
-                self.released.notify_one();
-            }
-        }
-    }
-
-    impl Drop for FixtureGuard {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
-}
-
-#[cfg(all(test, feature = "api"))]
-static HIDDEN_FIXTURE_LOCK: fixture_lock::FixtureLock = fixture_lock::FixtureLock::new();
-
-/// Serialize a whole test against every other fixture that touches the
-/// process-global hidden-folder registration.
-#[cfg(all(test, feature = "api"))]
-pub(crate) fn hidden_fixture_lock() -> fixture_lock::FixtureGuard {
-    HIDDEN_FIXTURE_LOCK.acquire()
-}
-
-#[cfg(all(test, feature = "api"))]
-pub(crate) struct HiddenFixtureGuard {
-    root: PathBuf,
-    // Layout, reserved folders and root identities are process-global. One
-    // fixture at a time prevents another async test from populating or moving
-    // this fixture's root between wrapping and execution.
-    _lock: fixture_lock::FixtureGuard,
-}
-
-#[cfg(all(test, feature = "api"))]
-pub(crate) fn hidden_fixture_guard(root: &Path) -> HiddenFixtureGuard {
-    HiddenFixtureGuard {
-        root: canonical_dir(root),
-        _lock: hidden_fixture_lock(),
-    }
-}
-
 /// T-0700: a lock-free cleanup handle for fixture-built profile runtimes.
-/// [`HiddenFixtureGuard`] serializes the whole test through the global
-/// fixture lock; a test that only bootstraps a profile runtime writes no
+/// A test that only bootstraps a profile runtime writes no
 /// shared singletons — its registrations are keyed per profile — so it needs
 /// only the drop-time cleanup. Holding this until after the tempdir would
 /// drop closes the leak: another test's backend never meets a registered
@@ -625,20 +523,6 @@ fn cleanup_registered_under(root: &Path) {
         if canonical_dir(&folder).starts_with(root) {
             reserved.remove(&folder);
         }
-    }
-}
-
-#[cfg(all(test, feature = "api"))]
-pub(crate) fn tempdir_with_hidden_guard() -> (tempfile::TempDir, HiddenFixtureGuard) {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let guard = hidden_fixture_guard(temp.path());
-    (temp, guard)
-}
-
-#[cfg(all(test, feature = "api"))]
-impl Drop for HiddenFixtureGuard {
-    fn drop(&mut self) {
-        cleanup_registered_under(&self.root);
     }
 }
 
