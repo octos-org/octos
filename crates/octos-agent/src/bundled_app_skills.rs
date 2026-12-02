@@ -7,12 +7,6 @@
 /// (dir_name, binary_name, skill_md, manifest_json)
 pub const BUNDLED_APP_SKILLS: &[(&str, &str, &str, &str)] = &[
     (
-        "news",
-        "news_fetch",
-        include_str!("../../app-skills/news/SKILL.md"),
-        include_str!("../../app-skills/news/manifest.json"),
-    ),
-    (
         "deep-search",
         "deep-search",
         include_str!("../../app-skills/deep-search/SKILL.md"),

@@ -179,29 +179,6 @@ Octos 在编译时内置了 3 个系统技能：
 
 八个应用技能以编译后的二进制文件形式随 Octos 分发。它们在网关启动时自动部署到 `.octos/skills/`——无需手动安装。
 
-### 新闻获取
-
-**工具：** `news_fetch` | **常驻：** 是
-
-从 Google News RSS、Hacker News API、Yahoo News、Substack 和 Medium 抓取头条和全文内容。智能体会将原始数据整理为格式化的新闻摘要。
-
-**参数：**
-
-| 参数 | 类型 | 默认值 | 说明 |
-|-----------|------|---------|-------------|
-| `categories` | array | 全部 | 要获取的新闻分类 |
-| `language` | `"zh"` / `"en"` | `"zh"` | 输出语言 |
-
-分类：`politics`、`world`、`business`、`technology`、`science`、`entertainment`、`health`、`sports`
-
-**配置：**
-
-```
-/config set news_digest.language en
-/config set news_digest.hn_top_stories 50
-/config set news_digest.max_deep_fetch_total 30
-```
-
 ### 深度搜索
 
 **工具：** `deep_search` | **超时时间：** 600 秒

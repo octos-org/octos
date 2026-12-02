@@ -163,9 +163,9 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
 
 /// Default per-tool output limits (max chars). Tools not listed use the global default.
 ///
-/// High-volume aggregation tools (`news_fetch`, `search` / `deep_search`)
-/// intentionally exceed the 50K default: their JSON payloads bundle dozens of
-/// headlines or hits in a single call. When their output is middle-elided the
+/// High-volume aggregation tools (`search` / `deep_search`) intentionally
+/// exceed the 50K default: their JSON payloads bundle dozens of hits in a
+/// single call. When their output is middle-elided the
 /// LLM mistakes the elision marker for "incomplete results" and retries with
 /// drifting arguments — see the `web-1779494658716-mxrxe8` diagnostic and PR
 /// `fix/news-fetch-loop-and-detect-recovery`.
@@ -190,7 +190,6 @@ pub fn tool_output_limit(tool_name: &str) -> usize {
         "search" => 200_000,
         "deep_search" => 200_000,
         "deep_research" => 50_000,
-        "news_fetch" => 200_000,
         "spawn" => 50_000,
         _ => 50_000, // global default
     }
