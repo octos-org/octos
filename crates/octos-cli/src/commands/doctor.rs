@@ -240,7 +240,7 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
     report.push(shadow_check(&located, &method, &spec));
 
     // --- Embedded web UI bundles --------------------------------------------
-    // What this binary can actually serve at /app, /admin, and /swarm. The
+    // What this binary can actually serve at /admin and /swarm. The
     // SPAs are embedded from gitignored static/ trees, so a source-clone
     // build without the scripts/build-*.sh step 503s at every UI route
     // (#2384) — surface that before the first serve.
