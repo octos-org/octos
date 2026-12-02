@@ -4421,86 +4421,109 @@ struct SessionActor {
     goal_verifier_llm: Option<Arc<dyn LlmProvider>>,
 }
 
-impl SessionActor {
-    async fn record_usage_event(
-        &self,
-        response: &ConversationResponse,
-        run_id: Option<&str>,
-        attribution: Option<&str>,
-    ) {
-        let provider_metadata = response.provider_metadata.clone();
-        let provider = provider_metadata
-            .as_ref()
-            .map(|meta| meta.provider.clone())
-            .or_else(|| {
-                let provider = self.agent.provider_name();
-                (!provider.is_empty()).then(|| provider.to_string())
-            });
-        let model = provider_metadata
-            .as_ref()
-            .map(|meta| meta.model.clone())
-            .or_else(|| {
-                let model = self.agent.model_id();
-                (!model.is_empty()).then(|| model.to_string())
-            });
-        // Use the loop's per-response spend; repricing at the final model mis-prices cross-model
-        // turns.
-        let estimated_cost_usd = response.estimated_spend_usd.or_else(|| {
-            model.as_deref().and_then(model_pricing).map(|pricing| {
-                pricing.cost_with_cache_for_provider(
-                    provider.as_deref().unwrap_or(""),
-                    model.as_deref().unwrap_or(""),
-                    response.token_usage.input_tokens,
-                    response.token_usage.output_tokens,
-                    response.token_usage.cache_read_tokens,
-                    response.token_usage.cache_write_tokens,
-                )
-            })
-        });
-        // Same numbers as the ledger, so a ledger re-seed reproduces the live figure.
-        self.session_usage.fold_run(
-            u64::from(response.token_usage.input_tokens),
-            u64::from(response.token_usage.output_tokens),
-            estimated_cost_usd,
+/// Fold a completed run into the session usage and record it in the ledger (same numbers, so a
+/// ledger re-seed reproduces the live figure). Primary turns pass `agent` so provider/model fall
+/// back to its configuration; detached overflow runs price from the provider metadata alone.
+#[allow(clippy::too_many_arguments)]
+async fn record_run_usage(
+    session_usage: &octos_agent::SharedSessionUsage,
+    usage_ledger: Option<&Arc<PersistentUsageLedger>>,
+    profile_id: &str,
+    session_key: &SessionKey,
+    channel: &str,
+    response: &ConversationResponse,
+    agent: Option<&Agent>,
+    run_id: Option<&str>,
+    attribution: Option<&str>,
+) {
+    let meta = response.provider_metadata.as_ref();
+    let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    let provider = meta
+        .map(|meta| meta.provider.clone())
+        .or_else(|| agent.and_then(|agent| non_empty(agent.provider_name())));
+    let model = meta
+        .map(|meta| meta.model.clone())
+        .or_else(|| agent.and_then(|agent| non_empty(agent.model_id())));
+    let usage = &response.token_usage;
+    // Use the loop's per-response spend; repricing at the final model mis-prices cross-model
+    // turns.
+    let estimated_cost_usd = response.estimated_spend_usd.or_else(|| {
+        let pricing = model.as_deref().and_then(model_pricing)?;
+        let (input, output) = (usage.input_tokens, usage.output_tokens);
+        let (cache_read, cache_write) = (usage.cache_read_tokens, usage.cache_write_tokens);
+        Some(match (agent, meta) {
+            // Overflow prefers the authoritative cache lane over the label guess.
+            (None, Some(meta)) => {
+                pricing.cost_with_cache_for_metadata(meta, input, output, cache_read, cache_write)
+            }
+            _ => pricing.cost_with_cache_for_provider(
+                provider.as_deref().unwrap_or(""),
+                model.as_deref().unwrap_or(""),
+                input,
+                output,
+                cache_read,
+                cache_write,
+            ),
+        })
+    });
+    session_usage.fold_run(
+        u64::from(usage.input_tokens),
+        u64::from(usage.output_tokens),
+        estimated_cost_usd,
+    );
+    let Some(usage_ledger) = usage_ledger else {
+        return;
+    };
+    let cost_source = if estimated_cost_usd.is_some() {
+        UsageCostSource::CatalogEstimate
+    } else {
+        UsageCostSource::Unavailable
+    };
+    let run_id = run_id
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+    let event = UsageEvent::completed_run(
+        profile_id.to_string(),
+        session_key.to_string(),
+        run_id.clone(),
+        provider,
+        model,
+        meta.and_then(|meta| meta.endpoint.clone()),
+        u64::from(usage.input_tokens),
+        u64::from(usage.output_tokens),
+        estimated_cost_usd,
+        cost_source,
+        channel.to_string(),
+        attribution.map(ToOwned::to_owned),
+    )
+    .with_cache_read_tokens(u64::from(usage.cache_read_tokens))
+    .with_cache_write_tokens(u64::from(usage.cache_write_tokens));
+    if let Err(error) = usage_ledger.record(event).await {
+        warn!(
+            session = %session_key,
+            run = %run_id,
+            attribution = attribution.unwrap_or("turn"),
+            error = %error,
+            "failed to record gateway usage event"
         );
-        let Some(usage_ledger) = self.usage_ledger.as_ref() else {
-            return;
-        };
-        let cost_source = if estimated_cost_usd.is_some() {
-            UsageCostSource::CatalogEstimate
-        } else {
-            UsageCostSource::Unavailable
-        };
-        let run_id = run_id
-            .filter(|id| !id.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
-        let event = UsageEvent::completed_run(
-            self.usage_profile_id.clone(),
-            self.session_key.to_string(),
-            run_id.clone(),
-            provider,
-            model,
-            provider_metadata
-                .as_ref()
-                .and_then(|meta| meta.endpoint.clone()),
-            u64::from(response.token_usage.input_tokens),
-            u64::from(response.token_usage.output_tokens),
-            estimated_cost_usd,
-            cost_source,
-            self.channel.clone(),
-            attribution.map(ToOwned::to_owned),
+    }
+}
+
+impl SessionActor {
+    async fn record_usage_event(&self, response: &ConversationResponse, run_id: Option<&str>) {
+        record_run_usage(
+            &self.session_usage,
+            self.usage_ledger.as_ref(),
+            &self.usage_profile_id,
+            &self.session_key,
+            &self.channel,
+            response,
+            Some(&self.agent),
+            run_id,
+            None,
         )
-        .with_cache_read_tokens(u64::from(response.token_usage.cache_read_tokens))
-        .with_cache_write_tokens(u64::from(response.token_usage.cache_write_tokens));
-        if let Err(error) = usage_ledger.record(event).await {
-            warn!(
-                session = %self.session_key,
-                run = %run_id,
-                error = %error,
-                "failed to record gateway usage event"
-            );
-        }
+        .await;
     }
 
     async fn emit_hook_payload(&self, payload: HookPayload) {
@@ -7403,7 +7426,7 @@ impl SessionActor {
                             Some(model.to_string())
                         }
                     });
-                self.record_usage_event(cr, client_message_id.as_deref(), None)
+                self.record_usage_event(cr, client_message_id.as_deref())
                     .await;
                 // Read after the fold so it includes this run.
                 let session_cost = {
@@ -7784,77 +7807,18 @@ impl SessionActor {
             if let Some(conv_response) =
                 result.as_ref().ok().and_then(ConversationOutcome::response)
             {
-                let overflow_model = conv_response
-                    .provider_metadata
-                    .as_ref()
-                    .map(|meta| meta.model.clone());
-                let overflow_cost = conv_response.estimated_spend_usd.or_else(|| {
-                    overflow_model
-                        .as_deref()
-                        .and_then(model_pricing)
-                        .map(|pricing| {
-                            // Prefer the authoritative cache lane over the label guess.
-                            match conv_response.provider_metadata.as_ref() {
-                                Some(meta) => pricing.cost_with_cache_for_metadata(
-                                    meta,
-                                    conv_response.token_usage.input_tokens,
-                                    conv_response.token_usage.output_tokens,
-                                    conv_response.token_usage.cache_read_tokens,
-                                    conv_response.token_usage.cache_write_tokens,
-                                ),
-                                None => pricing.cost_with_cache_for_provider(
-                                    "",
-                                    overflow_model.as_deref().unwrap_or(""),
-                                    conv_response.token_usage.input_tokens,
-                                    conv_response.token_usage.output_tokens,
-                                    conv_response.token_usage.cache_read_tokens,
-                                    conv_response.token_usage.cache_write_tokens,
-                                ),
-                            }
-                        })
-                });
-                overflow_session_usage.fold_run(
-                    u64::from(conv_response.token_usage.input_tokens),
-                    u64::from(conv_response.token_usage.output_tokens),
-                    overflow_cost,
-                );
-                if let Some(ledger) = overflow_usage_ledger.as_ref() {
-                    let event = UsageEvent::completed_run(
-                        overflow_usage_profile_id.clone(),
-                        session_key.to_string(),
-                        uuid::Uuid::now_v7().to_string(),
-                        conv_response
-                            .provider_metadata
-                            .as_ref()
-                            .map(|meta| meta.provider.clone()),
-                        overflow_model,
-                        conv_response
-                            .provider_metadata
-                            .as_ref()
-                            .and_then(|meta| meta.endpoint.clone()),
-                        u64::from(conv_response.token_usage.input_tokens),
-                        u64::from(conv_response.token_usage.output_tokens),
-                        overflow_cost,
-                        if overflow_cost.is_some() {
-                            UsageCostSource::CatalogEstimate
-                        } else {
-                            UsageCostSource::Unavailable
-                        },
-                        channel.clone(),
-                        Some("speculative_overflow".to_string()),
-                    )
-                    .with_cache_read_tokens(u64::from(conv_response.token_usage.cache_read_tokens))
-                    .with_cache_write_tokens(u64::from(
-                        conv_response.token_usage.cache_write_tokens,
-                    ));
-                    if let Err(error) = ledger.record(event).await {
-                        warn!(
-                            session = %session_key,
-                            error = %error,
-                            "failed to record overflow usage event"
-                        );
-                    }
-                }
+                record_run_usage(
+                    &overflow_session_usage,
+                    overflow_usage_ledger.as_ref(),
+                    &overflow_usage_profile_id,
+                    &session_key,
+                    &channel,
+                    conv_response,
+                    None,
+                    None,
+                    Some("speculative_overflow"),
+                )
+                .await;
             }
 
             if overflow_cancelled.load(Ordering::Acquire) {
@@ -8040,12 +8004,7 @@ impl SessionActor {
                         };
                         // Its done event is the primary's, so it may render before the primary
                         // completes.
-                        if let Some(ref tid) = overflow_client_message_id {
-                            metadata.as_object_mut().expect("metadata object").insert(
-                                "thread_id".to_string(),
-                                serde_json::Value::String(tid.clone()),
-                            );
-                        }
+                        set_thread_id(&mut metadata, overflow_client_message_id.as_deref());
                         let _ = out_tx
                             .send(OutboundMessage {
                                 channel: channel.clone(),
@@ -8260,7 +8219,7 @@ impl SessionActor {
                 )
             });
         if let Some(cr) = result.as_ref().ok().and_then(ConversationOutcome::response) {
-            self.record_usage_event(cr, client_message_id.as_deref(), None)
+            self.record_usage_event(cr, client_message_id.as_deref())
                 .await;
             // Include cache reads/writes so budgets charge true cost.
             self.last_turn_total_tokens = u64::from(cr.token_usage.input_tokens)
