@@ -319,6 +319,8 @@ async fn setup_actor_with_mode(
         channel: "cli".to_string(),
         chat_id: "test".to_string(),
         tenant_id: None,
+        gateway_permissions: None,
+        permission_binding_stale: false,
         inbox: inbox_rx,
         self_tx: inbox_tx.clone(),
         pending_approvals: HumanPendingApprovalStore::default(),
@@ -1625,7 +1627,7 @@ impl ActorSpawnFactory for FakeFactory {
             .push(rx);
         ActorParts {
             tx,
-            cancelled: false,
+            rejection: None,
             actor: None,
             forwarder: None,
             start: Some(start_tx),

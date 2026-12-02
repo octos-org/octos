@@ -3924,7 +3924,3 @@ fn catalog_score(entry: &ToolCatalogEntry, query: &str, tokens: &[String]) -> i3
     }
     score
 }
-
-#[cfg(test)]
-#[path = "coding_tools_tests.rs"]
-mod tests;

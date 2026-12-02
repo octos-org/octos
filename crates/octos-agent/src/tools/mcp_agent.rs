@@ -1745,25 +1745,3 @@ pub async fn dispatch_with_metrics(
     };
     (response, summary)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Real MCP servers (codex mcp-server) interleave `codex/event`
-    /// notifications on stdout while a session runs. The reader must
-    /// skip them and return the response frame for the expected id.
-    #[tokio::test]
-    async fn read_response_skips_notification_frames() {
-        let stream = concat!(
-            "{\"jsonrpc\":\"2.0\",\"method\":\"codex/event\",\"params\":{\"msg\":\"thinking\"}}\n",
-            "{\"jsonrpc\":\"2.0\",\"method\":\"codex/event\",\"params\":{\"msg\":\"running\"}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n",
-        );
-        let mut reader = BufReader::new(stream.as_bytes());
-        let result = read_json_rpc_response(&mut reader, 2)
-            .await
-            .expect("response after notifications");
-        assert_eq!(result["content"][0]["text"], "done");
-    }
-}

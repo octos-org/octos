@@ -6094,7 +6094,6 @@ dependencies = [
  "chrono",
  "dirs",
  "dunce",
- "ed25519-dalek",
  "eyre",
  "flate2",
  "fs2",
@@ -6111,7 +6110,6 @@ dependencies = [
  "markup5ever_rcdom",
  "metrics",
  "oauth2",
- "octos-bus",
  "octos-core",
  "octos-llm",
  "octos-memory",
@@ -6135,7 +6133,6 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "tokio",
- "tokio-test",
  "tokio-util",
  "toml 0.8.23",
  "tracing",
@@ -6147,7 +6144,6 @@ dependencies = [
  "url",
  "webbrowser",
  "which 7.0.3",
- "wiremock",
 ]
 
 [[package]]
@@ -6221,6 +6217,7 @@ dependencies = [
  "fs2",
  "futures",
  "getrandom 0.2.17",
+ "hyper-util",
  "iana-time-zone",
  "image",
  "lettre",
@@ -6413,10 +6410,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-test",
  "tracing",
- "tracing-subscriber",
- "wiremock",
 ]
 
 [[package]]

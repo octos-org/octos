@@ -50,8 +50,6 @@ pub(crate) const CODING_SUBAGENT_ALIASES_CAPABILITY_V1: &str = "coding.subagent_
 // corresponding capability is not negotiated.
 pub(crate) const CODING_IMAGE_VIEW_CAPABILITY_V1: &str = "coding.image_view.v1";
 pub(crate) const CODING_DYNAMIC_TOOL_SEARCH_CAPABILITY_V1: &str = "coding.dynamic_tool_search.v1";
-#[allow(dead_code)]
-pub(crate) const CODING_IMAGE_GENERATION_CAPABILITY_V1: &str = "coding.image_generation.v1";
 // #1172 — Codex naming-parity aliases. The underlying capability already
 // rides on `shell` / `exec_command`, `spawn_agent` + `wait_agent`, and the
 // (compile-time) browser tool, so these flags exist to advertise the
@@ -59,16 +57,6 @@ pub(crate) const CODING_IMAGE_GENERATION_CAPABILITY_V1: &str = "coding.image_gen
 pub(crate) const CODING_BASH_CAPABILITY_V1: &str = "coding.bash.v1";
 pub(crate) const CODING_DELEGATE_CAPABILITY_V1: &str = "coding.delegate.v1";
 pub(crate) const CODING_BROWSER_CAPABILITY_V1: &str = "coding.browser.v1";
-
-/// #1149 — typed error kind returned by `image_generation` when the tool
-/// is registered but no native or skill backend is bound for the active
-/// profile. Distinguishes "the contract advertises this name, but no
-/// implementation is available right now" from `coding_tool_missing`
-/// (path/resource not found) and `coding_tool_denied` (policy refusal),
-/// so AppUI clients can surface the right next step (install a skill,
-/// switch provider) instead of generic "tool error".
-#[allow(dead_code)]
-pub(crate) const ERROR_KIND_CODING_TOOL_UNSUPPORTED: &str = "coding_tool_unsupported";
 
 pub(crate) const CODING_P0_REQUIRED_TOOL_NAMES: &[&str] = &[
     "apply_patch",
