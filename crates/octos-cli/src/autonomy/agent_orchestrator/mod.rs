@@ -5327,8 +5327,8 @@ impl InProcessAgentOrchestrator {
     ///
     /// Runs through [`offload_goal_ledger_io`] so the accountants (which fire
     /// on tokio worker threads) never do ledger I/O inline. Best-effort like
-    /// every ledger sync: failures warn, never propagate; one busy-retry
-    /// open/settle before dropping (the transient-contention case).
+    /// every ledger sync: failures warn, never propagate; the open uses the
+    /// busy-retry profile for transient contention.
     fn offload_goal_charge_delta(
         base_snapshot: octos_fleet::Goal,
         ledger_data_dir: std::path::PathBuf,
@@ -5342,34 +5342,13 @@ impl InProcessAgentOrchestrator {
                 return;
             }
             let ledger_path = ledger_dir.join(ledger_file_name(&goal_id));
-            // #2084 — retry the open once with busy-retry before dropping:
-            // a transient lock/contention must not silently discard the charge.
-            let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
-                Ok(ledger) => ledger,
-                Err(first_error) => {
-                    match octos_fleet::GoalLedger::open_with_busy_retry(&ledger_path) {
-                        Ok(ledger) => ledger,
-                        Err(error) => {
-                            tracing::warn!(%error, %first_error, ledger = %ledger_path.display(),
-                                "goal charge delta: goal-ledger open failed after busy retry (best-effort; charge dropped)");
-                            return;
-                        }
-                    }
-                }
-            };
-            match ledger.charge_goal_counters(&base_snapshot, tokens_delta, time_delta) {
-                Ok(true) | Ok(false) => {}
-                Err(first_error) => {
-                    if let Err(error) =
-                        ledger.charge_goal_counters(&base_snapshot, tokens_delta, time_delta)
-                    {
-                        tracing::warn!(%error, %first_error,
-                            goal_id = %goal_id,
-                            tokens_delta,
-                            time_delta,
-                            "goal charge delta: write failed after retry (best-effort; charge dropped)");
-                    }
-                }
+            let written =
+                octos_fleet::GoalLedger::open_with_busy_retry(&ledger_path).and_then(|ledger| {
+                    ledger.charge_goal_counters(&base_snapshot, tokens_delta, time_delta)
+                });
+            if let Err(error) = written {
+                tracing::warn!(%error, goal_id = %goal_id, tokens_delta, time_delta,
+                    "goal charge delta: ledger write failed (best-effort; charge dropped)");
             }
         });
     }
@@ -7104,7 +7083,7 @@ impl InProcessAgentOrchestrator {
             hard: false,
         };
         let task_count = tasks.len();
-        let reattached = match Fleet::create_with_workspace_provenance(
+        Fleet::create_with_workspace_provenance(
             store.clone(),
             fleet_id.clone(),
             // The SCOPED controller session key — the wake round-trip target.
@@ -7118,22 +7097,7 @@ impl InProcessAgentOrchestrator {
             now_ms,
         )
         .await
-        {
-            Ok(_) => false,
-            // Defense-in-depth (unreachable under unique ids, but the create+bind
-            // window is still not one transaction): if a create ever reports a
-            // duplicate, VALIDATE the existing fleet is genuinely this goal's
-            // before binding it — a mismatch means an unrelated fleet, so refuse.
-            Err(e) if e.to_string().contains("already exists") => {
-                Self::fleet_belongs_to_goal(&store, &fleet_id, &key, profile_id).await?;
-                tracing::warn!(
-                    fleet_id = %fleet_id,
-                    "goal_plan: fleet already exists AND validated as this goal's; re-attaching",
-                );
-                true
-            }
-            Err(e) => return Err(format!("failed to create fleet plan: {e}")),
-        };
+        .map_err(|e| format!("failed to create fleet plan: {e}"))?;
         // Stash the binding on the goal record (single-lock RMW; persist).
         // #1935 codex round 5/6 — guarded: the goal snapshotted BEFORE the
         // `Fleet::create` await must still occupy the key AND still carry the
@@ -7152,11 +7116,10 @@ impl InProcessAgentOrchestrator {
             session = %session_id,
             fleet_id = %fleet_id,
             tasks = task_count,
-            reattached,
             "goal keeper created a fleet plan via goal_plan tool"
         );
         let mut result = json!({
-            "status": if reattached { "reattached" } else { "planned" },
+            "status": "planned",
             "fleet_id": fleet_id,
             "tasks": task_count,
         });
@@ -10676,47 +10639,15 @@ impl InProcessAgentOrchestrator {
             return 0;
         }
         if let Some(store) = state.supervisor_store.as_ref() {
-            // #15 SF3 — mirror the fold path's exactly-once retry
-            // (`coalesce_terminal_continuations`). The tombstone batch's
-            // event ids are STABLE (`continuation_completed:{group}:{id}:
-            // {completed_at_ms}` — the SAME `now` stamped above is reused on
-            // the retry), so replay's `applied_event_ids` dedup makes
-            // rewriting an already-persisted entry a no-op: a retry after a
-            // partial first batch never double-applies. Note on the codex
-            // "store 内逐条 open/write/flush" concern: `record_continuations_
-            // coalesced` appends every entry under ONE append lock
-            // (single fsync cadence); the per-entry `append_row_locked`
-            // calls are intentionally NOT restructured — the lock, not the
-            // call count, is the serialization point. The forced-failure
-            // flag itself was read (and self-disarmed) before this borrow;
-            // see above.
-            let first_attempt_failed = match store.record_continuations_coalesced(&entries) {
-                Ok(()) => false,
-                Err(err) => {
-                    // Checked, not swallowed: a restart replays the
-                    // purged items from their still-Queued durable
-                    // records (duplicate notification — the safe
-                    // direction). The in-memory purge and delivered
-                    // marks above still hold for THIS process.
-                    tracing::warn!(
-                        ?err,
-                        session_key = %session_id.0,
-                        count = entries.len(),
-                        reason,
-                        "/stop purge tombstone batch failed; retrying the batch once \
-                         (already-persisted entries dedup on replay)"
-                    );
-                    true
-                }
-            };
-            if first_attempt_failed && let Err(err) = store.record_continuations_coalesced(&entries)
-            {
+            // A failed batch is safe: a restart replays the purged items from
+            // their still-Queued durable records (duplicate, not loss).
+            if let Err(err) = store.record_continuations_coalesced(&entries) {
                 tracing::warn!(
                     ?err,
                     session_key = %session_id.0,
                     count = entries.len(),
                     reason,
-                    "/stop purge tombstone batch retry also failed; the purged continuations may \
+                    "/stop purge tombstone batch failed; the purged continuations may \
                      re-appear after a restart (safe direction — duplicate, not loss)"
                 );
             }
