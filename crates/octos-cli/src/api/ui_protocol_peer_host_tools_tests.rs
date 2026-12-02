@@ -1693,22 +1693,6 @@ impl octos_llm::LlmProvider for LaneLlm {
     }
 }
 
-/// Wait (bounded) until `session` has a pending approval in `contracts`.
-async fn wait_for_pending_approval(
-    contracts: &UiProtocolContractStores,
-    session: &SessionKey,
-) -> Vec<ApprovalRequestedEvent> {
-    let deadline = std::time::Instant::now() + TURN_ARRIVAL_BUDGET;
-    while std::time::Instant::now() < deadline {
-        let pending = contracts.approvals.pending_for_session(session);
-        if !pending.is_empty() {
-            return pending;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("the turn never asked for an approval");
-}
-
 /// Wait (bounded) until the turn's live draft holds `needle`.
 ///
 /// The draft is appended by the turn-loop task as it consumes the turn's
@@ -1768,7 +1752,7 @@ async fn should_show_the_person_lane_a_system_agent_turn_waiting_for_approval() 
         )
         .await
     );
-    let pending = wait_for_pending_approval(&contracts, &peer).await;
+    let pending = wait_for_pending(&contracts, &peer).await;
     // The approval being pending does not imply the streamed text has been
     // folded into the live draft (different tasks, see `wait_for_live_draft`).
     wait_for_live_draft(&peer, &input_turn, "Sending the mail now.").await;
