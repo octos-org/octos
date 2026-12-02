@@ -104,6 +104,7 @@ struct StorageCleanupPreviewParams {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StorageCleanupApplyParams {
     plan_id: String,
 }
