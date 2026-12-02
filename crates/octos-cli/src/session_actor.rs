@@ -857,32 +857,12 @@ async fn persist_assistant_message(
     thread_id: Option<String>,
 ) -> Option<PersistedSessionMessage> {
     // Pre-stamp `thread_id`: deriving from the latest user is wrong for late background results.
-    let resolved_thread_id = match thread_id {
-        Some(tid) if !tid.is_empty() => Some(tid),
-        _ => {
-            let handle = session_handle.lock().await;
-            handle
-                .session()
-                .messages
-                .iter()
-                .rev()
-                .find(|m| matches!(m.role, MessageRole::User))
-                .and_then(|user| {
-                    user.thread_id
-                        .clone()
-                        .or_else(|| user.client_message_id.clone())
-                })
-        }
+    let thread_id = match thread_id {
+        Some(tid) if !tid.is_empty() => tid,
+        _ => fallback_thread_id_for_assistant(&session_handle.lock().await.session().messages),
     };
-    let mut assistant_msg = match resolved_thread_id {
-        Some(tid) if !tid.is_empty() => {
-            Message::assistant_with_thread(content, octos_core::ThreadId::new(tid))
-        }
-        _ => {
-            let synth = uuid::Uuid::now_v7().to_string();
-            Message::assistant_with_thread(content, octos_core::ThreadId::new(synth))
-        }
-    };
+    let mut assistant_msg =
+        Message::assistant_with_thread(content, octos_core::ThreadId::new(thread_id));
     assistant_msg.media = media;
     let timestamp = assistant_msg.timestamp;
 
@@ -6086,25 +6066,12 @@ impl SessionActor {
         });
 
         // Stamp explicitly; the sticky map gives late results a later turn's id. Skip `Some("")`.
-        if let Some(tid) = originating_thread_id
+        let tid = originating_thread_id
             .as_deref()
-            .filter(|tid| !tid.is_empty())
-        {
-            if let Some(obj) = metadata.as_object_mut() {
-                obj.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(tid.to_string()),
-                );
-                if let Some(sr) = obj
-                    .get_mut("_session_result")
-                    .and_then(|v| v.as_object_mut())
-                {
-                    sr.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(tid.to_string()),
-                    );
-                }
-            }
+            .filter(|tid| !tid.is_empty());
+        set_thread_id(&mut metadata, tid);
+        if let Some(session_result) = metadata.get_mut("_session_result") {
+            set_thread_id(session_result, tid);
         }
 
         let _ = send_outbound_with_timeout(
