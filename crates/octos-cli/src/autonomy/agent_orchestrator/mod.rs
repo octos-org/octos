@@ -3726,60 +3726,12 @@ impl InProcessAgentOrchestrator {
         )
     }
 
-    // ── evo-goal-verifier: bounded verification wrapper (spec v4 Decision 1) ──
-
-    /// The single shared recovery entry for goal-completion verification.
-    ///
-    /// v4 layering: the FREE function
-    /// ([`run_goal_completion_verifier_with_usage`]) performs exactly ONE
-    /// provider call and classifies it; this wrapper owns everything that
-    /// needs orchestrator state — the persistent same-evidence gate, the
-    /// per-attempt charge, the budget gate, the ≤2-attempt retry loop and
-    /// the ledger append. All four call sites (goal_update tool, the two
-    /// ui-protocol sentinels, the session-actor sentinel) route through
-    /// here so the gate/charge/append logic exists exactly once.
-    ///
-    /// Order of operations (gate precedence is deliberate — read failure
-    /// fail-closes BEFORE any cooldown logic, because an unreadable ledger
-    /// cannot be trusted to gate anything):
-    /// 1. compute `evidence_digest` (domain-labelled, length-bounded) and
-    ///    the full `VerifierScope` (data_dir storage identity + cwd-scoped
-    ///    session + profile + goal_id — VG-SCOPE: the persistent path and
-    ///    every record are bound to the whole tuple, so another session /
-    ///    profile can never replay this scope's durable Done);
-    /// 2. read the ledger — IO error / truncated tail / unknown version /
-    ///    foreign scope or goal_id → fail-closed diagnostic (no new chat,
-    ///    no Done, goal stays open);
-    /// 3. no matching (scope, digest) record → proceed; the persistent
-    ///    path also consults the in-process overlay (a previous append
-    ///    failure on this scope+digest replays inside the infra cooldown
-    ///    instead of re-spending against the same bad storage);
-    /// 4. semantic outcomes (done / insufficient_evidence /
-    ///    invalid_response) → replay permanently (idempotent verdicts);
-    /// 5. infra outcomes (call_failed / empty_response) → replay only
-    ///    within the 10-minute cooldown; after it a new call is allowed
-    ///    (a recovered provider must not stay wedged by a stale transient
-    ///    record);
-    /// 6. per-scope in-flight reservation (single-flight) — two concurrent
-    ///    gate misses share one provider call (NOT an append mutex, and no
-    ///    orchestrator state lock is held across the await);
-    /// 7. VG-PREFLIGHT: with a data_dir, prove the ledger is appendable
-    ///    (create dirs, open create+append, sync) BEFORE any provider
-    ///    chat — unusable storage fail-closes with 0 chats / 0 attempts /
-    ///    0 charge, no matter how often it is called;
-    /// 8. attempt 1 → charge its usage immediately → budget gate
-    ///    (`goal.status == active`, snapshot-bound goal_id) → retry once
-    ///    only for retryable CallFailed / EmptyResponse;
-    /// 9. append the outcome; write failure fail-closes (a Done that
-    ///    cannot be persisted is reported as a diagnostic failure, the
-    ///    goal stays open — the attempt's usage is already charged, which
-    ///    is the honest cost of the real call that happened) and is
-    ///    mirrored into the overlay so the SAME bad storage is not
-    ///    re-spent on every call.
-    ///
-    /// A truncated-tail ledger does NOT self-heal: fail-closed here is an
-    /// intentional one-time manual intervention point (repair or remove the
-    /// jsonl). The diagnostic names the path so operators can act on it.
+    /// Goal-completion verification shared by the goal_update tool and the
+    /// three sentinel call sites: at most `VERIFIER_MAX_ATTEMPTS` calls of
+    /// [`run_goal_completion_verifier_with_usage`], each charged to the goal
+    /// as soon as it returns. A retry happens only for a retryable call
+    /// failure or an empty response, and only while the snapshotted goal is
+    /// still active.
     pub(crate) async fn verify_goal_completion_bounded(
         &self,
         session_id: &SessionKey,
@@ -3789,84 +3741,8 @@ impl InProcessAgentOrchestrator {
         evidence: &str,
         data_dir: Option<&std::path::Path>,
     ) -> crate::autonomy::goal_loop_runtime::GoalVerifierOutcome {
-        use crate::autonomy::goal_loop_runtime::{
-            GoalCompletionVerdict, GoalVerifierFailureKind, GoalVerifierOutcome,
-        };
-
-        let digest = verifier_evidence_digest(&snapshot.objective, evidence, snapshot.revision);
-        let scope = self.verifier_scope(data_dir, session_id, profile_id, &snapshot.goal_id);
-
-        // ── single-flight — outer defect ①/④: a REAL per-scope async mutex.
-        // The registry's std map lock is held ONLY for the get-or-insert
-        // clone (never across an await); the returned owned guard IS held
-        // across the whole gate-read → preflight → attempts → append
-        // section. A second caller for the SAME scope parks on
-        // `lock_owned().await`, then re-reads the gate INSIDE the lock — it
-        // sees the first caller's freshly appended record and replays it
-        // instead of issuing a second provider chat. Different scopes
-        // (session / profile / goal_id / data_dir) never wait on each
-        // other. No raw pointers, no no-op RAII counter guard.
-        let _scope_guard = verifier_scope_guard(&scope.fingerprint).await;
-
-        // Read gate INSIDE the async lock (outer defect ④: the old code
-        // read the gate before reserving, so two concurrent callers could
-        // both see Miss and both chat).
-        match self.verifier_gate_lookup(data_dir, &scope, &digest).await {
-            VerifierGateLookup::FailClosed(diagnostic) => {
-                return GoalVerifierOutcome {
-                    verdict: GoalCompletionVerdict::NotDone {
-                        reason: diagnostic.clone(),
-                    },
-                    kind: Some(GoalVerifierFailureKind::CallFailed),
-                    attempts: 0,
-                    replayed: false,
-                    replayed_of_ts_ms: None,
-                    diagnostic: Some(diagnostic),
-                };
-            }
-            VerifierGateLookup::Replay(record) => {
-                // Replay: no new call, no charge, usage=0/attempts=0, the
-                // historical source ts is surfaced for the caller.
-                return GoalVerifierOutcome {
-                    verdict: record.verdict,
-                    kind: record.kind,
-                    attempts: 0,
-                    replayed: true,
-                    replayed_of_ts_ms: Some(record.ts_ms),
-                    diagnostic: None,
-                };
-            }
-            VerifierGateLookup::Miss => {}
-        }
-
-        // ── VG-PREFLIGHT: with a data_dir, prove the ledger is appendable
-        // BEFORE any provider chat (still inside the single-flight guard).
-        // Unusable storage fail-closes here with zero spend — previously
-        // the IO checks only ran at append time, AFTER the chat, so a
-        // read-only ledger dir was paid one provider call per invocation
-        // forever.
-        if let Some(data_dir) = data_dir {
-            let ledger_path = verifier_ledger_path(data_dir, &scope.fingerprint);
-            if let Err(diagnostic) = verifier_ledger_preflight(data_dir, &ledger_path).await {
-                return GoalVerifierOutcome {
-                    verdict: GoalCompletionVerdict::NotDone {
-                        reason: diagnostic.clone(),
-                    },
-                    kind: Some(GoalVerifierFailureKind::CallFailed),
-                    attempts: 0,
-                    replayed: false,
-                    replayed_of_ts_ms: None,
-                    diagnostic: Some(diagnostic),
-                };
-            }
-        }
-
-        // ── bounded loop: at most TWO single calls. Retry only for
-        // retryable CallFailed or EmptyResponse, and only while the goal is
-        // still active after the previous per-attempt charge.
+        use crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind;
         let mut attempts: u32 = 0;
-        let mut usage = octos_llm::TokenUsage::default();
-        let (verdict, outcome_kind, missing_evidence, call_error, record_reason);
         loop {
             attempts += 1;
             let call = run_goal_completion_verifier_with_usage(
@@ -3875,8 +3751,6 @@ impl InProcessAgentOrchestrator {
                 evidence,
             )
             .await;
-            // Per-attempt charge BEFORE the budget decision (spec v4):
-            // the attempt's tokens are real spend the moment it returns.
             let _ = self.charge_goal_verifier_usage(
                 session_id,
                 profile_id,
@@ -3884,138 +3758,22 @@ impl InProcessAgentOrchestrator {
                 &call.usage,
                 data_dir,
             );
-            usage = sum_token_usage(&usage, &call.usage);
-            let retry = matches!(
-                call.kind,
-                Some(GoalVerifierFailureKind::CallFailed)
-                    | Some(GoalVerifierFailureKind::EmptyResponse)
-            ) && (call.kind != Some(GoalVerifierFailureKind::CallFailed)
-                || call.call_error_retryable)
+            let retryable = match call.kind {
+                Some(GoalVerifierFailureKind::CallFailed) => call.call_error_retryable,
+                Some(GoalVerifierFailureKind::EmptyResponse) => true,
+                _ => false,
+            };
+            if retryable
                 && attempts < VERIFIER_MAX_ATTEMPTS
-                && self.goal_status_is_active(session_id, profile_id, snapshot);
-            if retry {
+                && self.goal_status_is_active(session_id, profile_id, snapshot)
+            {
                 continue;
             }
-            // PR-2273 P2-③: an InvalidResponse verdict carries its bounded
-            // raw-quote reason ONLY in `NotDone.reason`. Persist it into
-            // the NEW `reason` column (ROOT #1: NOT `missing_evidence` —
-            // that field keeps its parser semantics and stuffing a
-            // protocol error there would disguise it as missing evidence).
-            // The reader prefers `reason`, then falls back to the v3
-            // legacy columns (missing_evidence → error → outcome).
-            record_reason = match (&call.verdict, call.kind) {
-                (
-                    GoalCompletionVerdict::NotDone { reason },
-                    Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::InvalidResponse),
-                ) => Some(reason.clone()),
-                _ => None,
-            };
-            call_error = call.call_error;
-            verdict = call.verdict;
-            outcome_kind = call.kind;
-            missing_evidence = call.missing_evidence;
-            break;
-        }
-
-        // ── append the outcome (fail-closed on write error).
-        let ts_ms = current_epoch_ms();
-        if let Err(diagnostic) = self
-            .verifier_ledger_append(
-                data_dir,
-                &scope,
-                VerifierLedgerRecord {
-                    version: VERIFIER_LEDGER_VERSION,
-                    scope: scope.fingerprint.clone(),
-                    goal_id: snapshot.goal_id.clone(),
-                    ts_ms,
-                    outcome: match (&verdict, outcome_kind) {
-                        (GoalCompletionVerdict::Done, _) => {
-                            crate::autonomy::goal_loop_runtime::GOAL_VERIFIER_OUTCOME_DONE
-                                .to_owned()
-                        }
-                        (_, Some(kind)) => kind.as_str().to_owned(),
-                        (_, None) => "invalid_response".to_owned(),
-                    },
-                    attempts,
-                    usage: usage.clone(),
-                    missing_evidence: missing_evidence.clone(),
-                    reason: record_reason.clone(),
-                    error: call_error.clone(),
-                    evidence_digest: digest.clone(),
-                    replayed: false,
-                },
-                CachedVerdict {
-                    verdict: verdict.clone(),
-                    kind: outcome_kind,
-                    ts_ms,
-                },
-            )
-            .await
-        {
-            // Composite outcome (k3 round-3 suggestion B): a Done verdict
-            // that could not be persisted is NOT reported as success — the
-            // gate would then replay a Done the ledger never stored. The
-            // failure is mirrored into the in-process overlay (infra class,
-            // 10-minute cooldown) so the SAME bad storage is not paid a
-            // fresh provider call on every invocation (VG-PREFLIGHT covers
-            // the common open-failure case before any chat; this covers
-            // write/flush/sync failures the preflight cannot detect).
-            if data_dir.is_some() {
-                verifier_memory_cache_insert(
-                    &scope.fingerprint,
-                    &digest,
-                    CachedVerdict {
-                        verdict: GoalCompletionVerdict::NotDone {
-                            reason: diagnostic.clone(),
-                        },
-                        kind: Some(GoalVerifierFailureKind::CallFailed),
-                        ts_ms,
-                    },
-                );
-            }
-            tracing::error!(goal_id = %snapshot.goal_id, %diagnostic, "verifier ledger write failed (fail-closed)");
-            return GoalVerifierOutcome {
-                verdict: GoalCompletionVerdict::NotDone {
-                    reason: diagnostic.clone(),
-                },
-                kind: Some(GoalVerifierFailureKind::CallFailed),
+            return crate::autonomy::goal_loop_runtime::GoalVerifierOutcome {
+                verdict: call.verdict,
+                kind: call.kind,
                 attempts,
-                replayed: false,
-                replayed_of_ts_ms: None,
-                diagnostic: Some(diagnostic),
             };
-        }
-
-        GoalVerifierOutcome {
-            verdict,
-            kind: outcome_kind,
-            attempts,
-            replayed: false,
-            replayed_of_ts_ms: None,
-            diagnostic: None,
-        }
-    }
-
-    /// The full real scope of one verification (VG-SCOPE): data_dir storage
-    /// identity + cwd-scoped session + profile + goal_id, fingerprinted
-    /// once. Used for the ledger path, the record's `scope` field, the
-    /// single-flight registry key and the memory-cache key.
-    fn verifier_scope(
-        &self,
-        data_dir: Option<&std::path::Path>,
-        session_id: &SessionKey,
-        profile_id: &str,
-        goal_id: &str,
-    ) -> VerifierScope {
-        let storage_identity = data_dir
-            .map(verifier_storage_identity)
-            .unwrap_or_else(|| "<memory>".to_owned());
-        let session_scope = self.scoped_goal_key(session_id).0;
-        let fingerprint =
-            verifier_scope_fingerprint(&storage_identity, &session_scope, profile_id, goal_id);
-        VerifierScope {
-            goal_id: goal_id.to_owned(),
-            fingerprint,
         }
     }
 
@@ -4052,255 +3810,6 @@ impl InProcessAgentOrchestrator {
                     && g.status == "active"
             })
             .unwrap_or(false)
-    }
-
-    /// Read-side gate: look up the last record for (scope, digest) — must
-    /// be called while holding the scope's single-flight guard, so a
-    /// concurrent same-scope caller re-reads AFTER the first one's append.
-    async fn verifier_gate_lookup(
-        &self,
-        data_dir: Option<&std::path::Path>,
-        scope: &VerifierScope,
-        digest: &str,
-    ) -> VerifierGateLookup {
-        let Some(data_dir) = data_dir else {
-            // No data_dir — legacy ephemeral session: a REAL in-memory
-            // cache keyed by (full scope fingerprint, digest) (outer
-            // defect ②). The second call with identical evidence replays
-            // attempts=0/usage=0 instead of re-chattering. Explicitly NOT
-            // restart-durable — annotated as such, never claimed
-            // persistent. Same infra cooldown semantics as the JSONL path
-            // (outer fix ②).
-            return verifier_memory_cache_lookup(&scope.fingerprint, digest);
-        };
-        let path = verifier_ledger_path(data_dir, &scope.fingerprint);
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return VerifierGateLookup::Miss;
-            }
-            Err(err) => {
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger unreadable ({}): {err} — refusing to verify without the gate; repair or remove the file",
-                    path.display()
-                ));
-            }
-        };
-        // Parse strictly (outer defect ③ + VG-SCOPE): an unparseable tail
-        // line, an unknown `version`, a record whose `scope` fingerprint or
-        // `goal_id` does not belong in this file, or an unknown `outcome`
-        // string is a fail-closed condition (never fall back to an old
-        // Done; never accept a foreign scope's/goal's Done; never map
-        // unknown outcomes onto InsufficientEvidence).
-        let mut last_for_digest: Option<VerifierLedgerRecord> = None;
-        for (idx, line) in bytes.split(|b| *b == b'\n').enumerate() {
-            if line.is_empty() {
-                continue;
-            }
-            let value: serde_json::Value = match serde_json::from_slice(line) {
-                Ok(value) => value,
-                Err(err) => {
-                    return VerifierGateLookup::FailClosed(format!(
-                        "verifier ledger line {} corrupt ({}): {err} — refusing to verify without the gate; repair or remove the file",
-                        idx + 1,
-                        path.display()
-                    ));
-                }
-            };
-            let version = value.get("version").and_then(|v| v.as_u64());
-            if version != Some(u64::from(VERIFIER_LEDGER_VERSION)) {
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger line {} has unknown version {version:?} (expected {VERIFIER_LEDGER_VERSION}, {}): refusing to verify without the gate; repair or remove the file",
-                    idx + 1,
-                    path.display()
-                ));
-            }
-            let record: VerifierLedgerRecord = match serde_json::from_value(value) {
-                Ok(record) => record,
-                Err(err) => {
-                    return VerifierGateLookup::FailClosed(format!(
-                        "verifier ledger line {} invalid ({}): {err} — refusing to verify without the gate; repair or remove the file",
-                        idx + 1,
-                        path.display()
-                    ));
-                }
-            };
-            if record.scope != scope.fingerprint {
-                // Every line in `<scope-fingerprint>.jsonl` must belong to
-                // that exact scope (data_dir identity + cwd-scoped session
-                // + profile + goal_id). A foreign scope means the file was
-                // merged, moved, hard-linked or tampered with — fail closed
-                // rather than accept another session's/profile's Done.
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger line {} carries a scope foreign to this ledger ({}): refusing to verify; repair or remove the file",
-                    idx + 1,
-                    path.display()
-                ));
-            }
-            if record.goal_id != scope.goal_id {
-                // Belt-and-braces under the scope check: the goal_id text
-                // must also match. A foreign goal_id means the file was
-                // merged, moved or tampered with — fail closed rather than
-                // accept another goal's Done.
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger line {} carries goal_id {:?} foreign to this ledger ({}, {}): refusing to verify; repair or remove the file",
-                    idx + 1,
-                    record.goal_id,
-                    scope.goal_id,
-                    path.display()
-                ));
-            }
-            if !matches!(
-                record.outcome.as_str(),
-                "done"
-                    | "call_failed"
-                    | "empty_response"
-                    | "invalid_response"
-                    | "insufficient_evidence"
-            ) {
-                return VerifierGateLookup::FailClosed(format!(
-                    "verifier ledger line {} has unknown outcome {:?} ({}): refusing to verify without the gate; repair or remove the file",
-                    idx + 1,
-                    record.outcome,
-                    path.display()
-                ));
-            }
-            if record.evidence_digest != digest {
-                continue;
-            }
-            // Infra outcomes replay only within the cooldown window;
-            // semantic outcomes replay permanently.
-            if record.outcome == "call_failed" || record.outcome == "empty_response" {
-                let age_ms = current_epoch_ms().saturating_sub(record.ts_ms);
-                if age_ms > VERIFIER_INFRA_COOLDOWN_MS {
-                    continue;
-                }
-            }
-            last_for_digest = Some(record);
-        }
-        match last_for_digest {
-            None => {
-                // No replayable ledger record: consult the in-process
-                // overlay — a previous append FAILURE on this scope+digest
-                // is remembered there (infra class, 10-minute cooldown) so
-                // storage that cannot persist is not paid a fresh provider
-                // call on every invocation.
-                verifier_memory_cache_lookup(&scope.fingerprint, digest)
-            }
-            Some(record) => {
-                let kind = match record.outcome.as_str() {
-                    crate::autonomy::goal_loop_runtime::GOAL_VERIFIER_OUTCOME_DONE => None,
-                    "call_failed" => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::CallFailed),
-                    "empty_response" => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::EmptyResponse),
-                    "invalid_response" => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::InvalidResponse),
-                    // The outcome string was validated against the five
-                    // known values above, so this arm is exactly
-                    // "insufficient_evidence" — never a silent fallback for
-                    // unknown outcomes (outer defect ③).
-                    _ => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::InsufficientEvidence),
-                };
-                let verdict = if kind.is_none() {
-                    GoalCompletionVerdict::Done
-                } else {
-                    // PR-2273 P2-③ reader: prefer the persisted bounded
-                    // `reason` (new rows), then the v3 legacy fallbacks —
-                    // missing_evidence (insufficient_evidence rows),
-                    // error (call_failed rows), bare outcome (old
-                    // invalid_response rows carry no detail).
-                    GoalCompletionVerdict::NotDone {
-                        reason: record
-                            .reason
-                            .clone()
-                            .or_else(|| record.missing_evidence.clone())
-                            .or_else(|| record.error.clone())
-                            .unwrap_or_else(|| record.outcome.clone()),
-                    }
-                };
-                VerifierGateLookup::Replay(ReplayedVerdict {
-                    verdict,
-                    kind,
-                    ts_ms: record.ts_ms,
-                })
-            }
-        }
-    }
-
-    /// Append one record to the per-scope verifier ledger JSONL (fail-closed
-    /// on any IO error — the caller surfaces the diagnostic and keeps the
-    /// goal open).
-    async fn verifier_ledger_append(
-        &self,
-        data_dir: Option<&std::path::Path>,
-        scope: &VerifierScope,
-        record: VerifierLedgerRecord,
-        cached: CachedVerdict,
-    ) -> Result<(), String> {
-        let Some(data_dir) = data_dir else {
-            // No data_dir — legacy ephemeral session: remember the verdict
-            // in the REAL in-memory cache (outer defect ②) keyed by
-            // (full scope fingerprint, digest). Non-durable by construction
-            // (process-local); never claimed persistent.
-            verifier_memory_cache_insert(&scope.fingerprint, &record.evidence_digest, cached);
-            return Ok(());
-        };
-        let path = verifier_ledger_path(data_dir, &scope.fingerprint);
-        // Append-time IO recheck (brief ⑤). The wrapper already ran
-        // `verifier_ledger_preflight` BEFORE any provider chat; this is the
-        // same check re-run at append time so a data_dir that broke between
-        // preflight and append is still fail-closed. Creation/recording
-        // failure is fail-closed (the caller turns the Err into a NotDone
-        // diagnostic, preserving usage, never reporting Done).
-        if let Err(err) = tokio::fs::create_dir_all(data_dir).await {
-            return Err(format!(
-                "verifier data dir create failed ({}): {err}",
-                data_dir.display()
-            ));
-        }
-        let dir_meta = tokio::fs::metadata(data_dir).await.map_err(|err| {
-            format!(
-                "verifier data dir unreadable ({}): {err}",
-                data_dir.display()
-            )
-        })?;
-        if !dir_meta.is_dir() {
-            return Err(format!(
-                "verifier data dir is not a directory ({})",
-                data_dir.display()
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            if let Err(err) = tokio::fs::create_dir_all(parent).await {
-                return Err(format!(
-                    "verifier ledger dir create failed ({}): {err}",
-                    parent.display()
-                ));
-            }
-        }
-        let mut line = serde_json::to_vec(&record)
-            .map_err(|err| format!("verifier ledger serialize failed: {err}"))?;
-        line.push(b'\n');
-        use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await
-            .map_err(|err| format!("verifier ledger open failed ({}): {err}", path.display()))?;
-        file.write_all(&line)
-            .await
-            .map_err(|err| format!("verifier ledger write failed ({}): {err}", path.display()))?;
-        // Durable completion point (brief ⑤): the append is not 'recorded'
-        // until the bytes are flushed AND synced to the storage device. A
-        // crash between write_all and sync could otherwise lose a Done
-        // verdict while the caller already reported it. Sync failure is
-        // fail-closed like every other IO failure here.
-        file.flush()
-            .await
-            .map_err(|err| format!("verifier ledger flush failed ({}): {err}", path.display()))?;
-        file.sync_all()
-            .await
-            .map_err(|err| format!("verifier ledger sync failed ({}): {err}", path.display()))?;
-        Ok(())
     }
 
     /// #979 / M15-C2 — after a goal-driven turn finishes, re-queue
@@ -13136,11 +12645,9 @@ fn detect_goal_complete_sentinel(content: &str) -> bool {
 pub(crate) struct SingleVerifierCall {
     pub verdict: GoalCompletionVerdict,
     pub kind: Option<crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind>,
-    pub missing_evidence: Option<String>,
     /// Only classified transient provider failures qualify for a retry.
     /// Authentication and quota failures end the attempt sequence.
     pub call_error_retryable: bool,
-    pub call_error: Option<String>,
     pub usage: octos_llm::TokenUsage,
 }
 
@@ -13204,9 +12711,7 @@ objective is fully met, or `NOT_DONE: <short reason>` otherwise."
             SingleVerifierCall {
                 verdict: parsed.verdict,
                 kind: parsed.kind,
-                missing_evidence: parsed.missing_evidence,
                 call_error_retryable: false,
-                call_error: None,
                 usage: response.usage,
             }
         }
@@ -13236,35 +12741,12 @@ objective is fully met, or `NOT_DONE: <short reason>` otherwise."
                     reason: format!("verifier call failed: {text}"),
                 },
                 kind: Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::CallFailed),
-                missing_evidence: None,
                 call_error_retryable: retryable,
-                call_error: Some(text),
                 usage: octos_llm::TokenUsage::default(),
             }
         }
     }
 }
-
-/// The checkpoint is a report from the later call. Only numeric usage
-/// accumulates.
-pub(crate) fn sum_token_usage(
-    a: &octos_llm::TokenUsage,
-    b: &octos_llm::TokenUsage,
-) -> octos_llm::TokenUsage {
-    octos_llm::TokenUsage {
-        input_tokens: a.input_tokens.saturating_add(b.input_tokens),
-        output_tokens: a.output_tokens.saturating_add(b.output_tokens),
-        reasoning_tokens: a.reasoning_tokens.saturating_add(b.reasoning_tokens),
-        cache_read_tokens: a.cache_read_tokens.saturating_add(b.cache_read_tokens),
-        cache_write_tokens: a.cache_write_tokens.saturating_add(b.cache_write_tokens),
-        semantic_checkpoint: b.semantic_checkpoint.clone(),
-    }
-}
-
-/// Transient failures expire so a recovered provider can retry.
-/// Semantic verdicts remain valid for identical evidence.
-pub(crate) const VERIFIER_INFRA_COOLDOWN_MS: u64 = 10 * 60 * 1000;
-
 const VERIFIER_DIGEST_DOMAIN: &str = "octos-goal-verifier-evidence-v1";
 
 /// Length prefixes separate fields. The revision distinguishes goal replacements
@@ -13279,254 +12761,6 @@ pub(crate) fn verifier_evidence_digest(objective: &str, evidence: &str, revision
     hasher.update(evidence.as_bytes());
     hasher.update(format!("\0rev:{revision}\0").as_bytes());
     format!("{:x}", hasher.finalize())
-}
-
-/// Each ledger line preserves a verdict for replay in one scope.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct VerifierLedgerRecord {
-    /// An unknown or missing version must fail closed because its verdict
-    /// semantics may differ.
-    pub version: u32,
-    /// The record must match the scope that names its file. A copied record
-    /// could otherwise replay a verdict for a different goal.
-    pub scope: String,
-    pub goal_id: String,
-    pub ts_ms: u64,
-    pub outcome: String,
-    pub attempts: u32,
-    /// Usage is an audit copy. The goal row already accounts for these
-    /// tokens per attempt.
-    pub usage: octos_llm::TokenUsage,
-    #[serde(default)]
-    pub missing_evidence: Option<String>,
-    /// Preserve the diagnostic across replay, including invalid-response
-    /// details that the outcome alone cannot express.
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-    pub evidence_digest: String,
-    #[serde(default)]
-    pub replayed: bool,
-}
-
-pub(crate) enum VerifierGateLookup {
-    Miss,
-    Replay(ReplayedVerdict),
-    /// An unreadable ledger cannot establish whether a provider call is
-    /// safe to repeat.
-    FailClosed(String),
-}
-
-pub(crate) struct ReplayedVerdict {
-    verdict: GoalCompletionVerdict,
-    kind: Option<crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind>,
-    ts_ms: u64,
-}
-
-pub(crate) const VERIFIER_LEDGER_VERSION: u32 = 3;
-
-const VERIFIER_SCOPE_DOMAIN: &str = "octos-goal-verifier-scope-v1";
-
-/// The ledger, mutex and verdict cache share one identity across the
-/// storage root, workspace-scoped session, profile and goal.
-struct VerifierScope {
-    goal_id: String,
-    fingerprint: String,
-}
-
-fn verifier_scope_fingerprint(
-    storage_identity: &str,
-    session_scope: &str,
-    profile_id: &str,
-    goal_id: &str,
-) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(VERIFIER_SCOPE_DOMAIN.as_bytes());
-    for field in [storage_identity, session_scope, profile_id, goal_id] {
-        hasher.update(format!("\0f:{}\0", field.len()).as_bytes());
-        hasher.update(field.as_bytes());
-    }
-    format!("{:x}", hasher.finalize())
-}
-
-/// Resolve the existing ancestor and replay the missing suffix so
-/// creating the ledger directory cannot change its scope.
-fn verifier_storage_identity(data_dir: &std::path::Path) -> String {
-    let anchored = if data_dir.is_absolute() {
-        data_dir.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(data_dir),
-            Err(_) => data_dir.to_path_buf(),
-        }
-    };
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = anchored.clone();
-    let mut canon: std::path::PathBuf = loop {
-        if let Ok(c) = cursor.canonicalize() {
-            break c;
-        }
-        let Some(back) = cursor.components().next_back() else {
-            return anchored.to_string_lossy().into_owned();
-        };
-        use std::path::Component;
-        match back {
-            Component::Normal(name) => tail.push(name.to_os_string()),
-            Component::CurDir => tail.push(".".to_owned().into()),
-            Component::ParentDir => tail.push("..".to_owned().into()),
-            _ => break cursor.clone(),
-        }
-        if !cursor.pop() {
-            return anchored.to_string_lossy().into_owned();
-        }
-    };
-    for part in tail.iter().rev() {
-        if part == "." {
-            continue;
-        }
-        if part == ".." {
-            canon.pop();
-            continue;
-        }
-        canon.push(part);
-        // A parent component can lead back into existing directories. Resume
-        // filesystem resolution there to honor symlinks.
-        if let Ok(resolved) = canon.canonicalize() {
-            canon = resolved;
-        }
-    }
-    canon.to_string_lossy().into_owned()
-}
-
-/// Release the registry lock before awaiting the scope mutex.
-/// Hold the scope guard through lookup, provider calls and append so a waiter can replay the verdict.
-async fn verifier_scope_guard(scope: &str) -> tokio::sync::OwnedMutexGuard<()> {
-    let mutex = {
-        static REGISTRY: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-            OnceLock::new();
-        let registry = REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()));
-        let mut map = registry.lock().expect("verifier scope registry poisoned");
-        map.entry(scope.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    };
-    mutex.lock_owned().await
-}
-
-/// Sessions without a data directory keep verdicts for the lifetime of
-/// this process.
-fn verifier_memory_cache() -> &'static StdMutex<HashMap<String, HashMap<String, CachedVerdict>>> {
-    static CACHE: OnceLock<StdMutex<HashMap<String, HashMap<String, CachedVerdict>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-#[derive(Debug, Clone)]
-struct CachedVerdict {
-    verdict: GoalCompletionVerdict,
-    kind: Option<crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind>,
-    /// Replays retain the original verdict time so repeated reads cannot
-    /// extend a transient failure's cooldown.
-    ts_ms: u64,
-}
-
-/// The memory cache also covers failed durable appends, avoiding
-/// repeated calls while storage is unavailable.
-fn verifier_memory_cache_lookup(scope_key: &str, digest: &str) -> VerifierGateLookup {
-    let cache = verifier_memory_cache();
-    let cache = cache.lock().expect("verifier memory cache poisoned");
-    match cache.get(scope_key).and_then(|m| m.get(digest)) {
-        None => VerifierGateLookup::Miss,
-        Some(record) => {
-            let is_infra = matches!(
-                record.kind,
-                Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::CallFailed)
-                    | Some(
-                        crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::EmptyResponse
-                    )
-            );
-            if is_infra
-                && current_epoch_ms().saturating_sub(record.ts_ms) > VERIFIER_INFRA_COOLDOWN_MS
-            {
-                VerifierGateLookup::Miss
-            } else {
-                VerifierGateLookup::Replay(ReplayedVerdict {
-                    verdict: record.verdict.clone(),
-                    kind: record.kind,
-                    ts_ms: record.ts_ms,
-                })
-            }
-        }
-    }
-}
-
-fn verifier_memory_cache_insert(scope_key: &str, digest: &str, cached: CachedVerdict) {
-    let cache = verifier_memory_cache();
-    let mut cache = cache.lock().expect("verifier memory cache poisoned");
-    cache
-        .entry(scope_key.to_owned())
-        .or_default()
-        .insert(digest.to_owned(), cached);
-}
-
-fn verifier_ledger_path(data_dir: &std::path::Path, scope_fingerprint: &str) -> std::path::PathBuf {
-    data_dir
-        .join("goal-verifier-ledgers")
-        .join(format!("{scope_fingerprint}.jsonl"))
-}
-
-/// Test append access and sync while holding the scope guard.
-/// Unusable storage must close the gate before a provider call spends tokens.
-async fn verifier_ledger_preflight(
-    data_dir: &std::path::Path,
-    ledger_path: &std::path::Path,
-) -> Result<(), String> {
-    tokio::fs::create_dir_all(data_dir).await.map_err(|err| {
-        format!(
-            "verifier data dir create failed ({}): {err}",
-            data_dir.display()
-        )
-    })?;
-    let dir_meta = tokio::fs::metadata(data_dir).await.map_err(|err| {
-        format!(
-            "verifier data dir unreadable ({}): {err}",
-            data_dir.display()
-        )
-    })?;
-    if !dir_meta.is_dir() {
-        return Err(format!(
-            "verifier data dir is not a directory ({})",
-            data_dir.display()
-        ));
-    }
-    if let Some(parent) = ledger_path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|err| {
-            format!(
-                "verifier ledger dir create failed ({}): {err}",
-                parent.display()
-            )
-        })?;
-    }
-    let file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(ledger_path)
-        .await
-        .map_err(|err| {
-            format!(
-                "verifier ledger not appendable before any provider call ({}): {err} — refusing to spend",
-                ledger_path.display()
-            )
-        })?;
-    file.sync_all().await.map_err(|err| {
-        format!(
-            "verifier ledger sync failed before any provider call ({}): {err} — refusing to spend",
-            ledger_path.display()
-        )
-    })?;
-    Ok(())
 }
 
 fn current_epoch_ms() -> u64 {
