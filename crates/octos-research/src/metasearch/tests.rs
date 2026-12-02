@@ -1,0 +1,820 @@
+//! Core tests with a scripted fetcher (no network).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::TimeZone;
+use tokio::time::Instant;
+
+use super::registry::{Engine, EngineOrigin};
+use super::*;
+
+/// What the mock does for URLs on one host.
+#[derive(Clone)]
+enum Behavior {
+    Respond(u16, Vec<(String, String)>, String),
+    Delay(Duration),
+    Fail(String),
+}
+
+#[derive(Clone, Default)]
+struct MockFetch {
+    by_host: Arc<Mutex<BTreeMap<String, Behavior>>>,
+    calls: Arc<Mutex<Vec<(Instant, HttpRequest)>>>,
+}
+
+impl MockFetch {
+    fn on(&self, host: &str, b: Behavior) {
+        self.by_host.lock().unwrap().insert(host.to_string(), b);
+    }
+    fn calls_to(&self, host: &str) -> Vec<(Instant, HttpRequest)> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, r)| url::Url::parse(&r.url).unwrap().host_str() == Some(host))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Fetch for MockFetch {
+    fn fetch(&self, req: HttpRequest) -> FetchFuture<'_> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((Instant::now(), req.clone()));
+            let host = url::Url::parse(&req.url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_string();
+            let b = self.by_host.lock().unwrap().get(&host).cloned();
+            match b {
+                Some(Behavior::Respond(status, headers, body)) => Ok(HttpResponse {
+                    status,
+                    headers,
+                    body,
+                }),
+                Some(Behavior::Delay(d)) => {
+                    tokio::time::sleep(d).await;
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: r#"{"hits": []}"#.into(),
+                        ..Default::default()
+                    })
+                }
+                Some(Behavior::Fail(e)) => Err(e),
+                None => Err(format!("no mock for {host}")),
+            }
+        })
+    }
+}
+
+/// A JSON test engine on `host`: `{"hits": [{url, title, published?, lang?}]}`.
+const JSON_ENGINE: &str = r#"use mod.net
+use mod.std.array
+use mod.std.object
+
+fn build_request(query, opts) {
+    let u = net.url({base: "https://HOST/search", query: [["q", query], ["n", opts.count]]})
+    return net.request({url: u.url})
+}
+
+fn parse_response(response, opts) {
+    let out = []
+    for h in object.get(response.json, "hits", []) {
+        array.push(out, h)
+    }
+    return out
+}
+"#;
+
+fn test_engine(id: &str, host: &str, extra: serde_json::Value) -> Engine {
+    let mut m = serde_json::json!({
+        "id": id,
+        "name": id,
+        "categories": ["news"],
+        "hosts": [host],
+        "rate_limit": {"min_interval_ms": 1000},
+        "docs_url": ["https://example.org/docs"],
+        "license_note": "test",
+        "timeout_secs": 2
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        m[k] = v.clone();
+    }
+    Engine::load(
+        &m.to_string(),
+        &JSON_ENGINE.replace("HOST", host),
+        EngineOrigin::Builtin,
+    )
+    .unwrap()
+}
+
+/// A plain engine with no manifest extras on its conventional host.
+fn plain_engine(id: &str) -> Engine {
+    test_engine(id, &format!("{id}.example.org"), serde_json::json!({}))
+}
+
+fn hits(items: &[(&str, &str)]) -> String {
+    let v: Vec<serde_json::Value> = items
+        .iter()
+        .map(|(u, t)| serde_json::json!({"url": u, "title": t}))
+        .collect();
+    serde_json::json!({ "hits": v }).to_string()
+}
+
+fn ok(body: String) -> Behavior {
+    Behavior::Respond(200, Vec::new(), body)
+}
+
+/// A robots.txt that disallows /search, for the operator opt-in test.
+fn robots_leg() -> Behavior {
+    Behavior::Respond(200, Vec::new(), "User-agent: *\nDisallow: /search\n".into())
+}
+
+fn search(engines: Vec<Engine>, fetch: &MockFetch, config: Config) -> Metasearch {
+    let mut r = Registry::default();
+    for e in engines {
+        r.insert(e);
+    }
+    Metasearch::new(r, Arc::new(fetch.clone()), config)
+}
+
+fn request(q: &str) -> SearchRequest {
+    let mut r = SearchRequest::new(q, "news");
+    r.now = Utc.with_ymd_and_hms(2026, 9, 27, 12, 0, 0).unwrap();
+    r
+}
+
+fn status_of(resp: &SearchResponse, engine: &str) -> EngineStatus {
+    resp.engines
+        .iter()
+        .find(|r| r.engine == engine)
+        .unwrap_or_else(|| panic!("{engine} not in {:?}", resp.engines))
+        .status
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_return_results_when_one_engine_times_out_and_one_errors() {
+    let fetch = MockFetch::default();
+    fetch.on(
+        "fast.example.org",
+        ok(hits(&[
+            ("https://a.org/1", "One"),
+            ("https://a.org/2", "Two"),
+        ])),
+    );
+    fetch.on("slow.example.org", Behavior::Delay(Duration::from_secs(30)));
+    fetch.on(
+        "down.example.org",
+        Behavior::Respond(500, Vec::new(), "boom".into()),
+    );
+    fetch.on(
+        "gone.example.org",
+        Behavior::Fail("connection refused".into()),
+    );
+    let ms = search(
+        vec![
+            plain_engine("fast"),
+            plain_engine("slow"),
+            plain_engine("down"),
+            plain_engine("gone"),
+        ],
+        &fetch,
+        Config::default(),
+    );
+
+    let t0 = Instant::now();
+    let resp = ms.search(&request("q1")).await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "engines ran in parallel: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(resp.items.len(), 2);
+    assert_eq!(status_of(&resp, "fast"), EngineStatus::Ok);
+    assert_eq!(status_of(&resp, "slow"), EngineStatus::Timeout);
+    assert_eq!(status_of(&resp, "down"), EngineStatus::Error);
+    assert_eq!(
+        status_of(&resp, "gone"),
+        EngineStatus::Error,
+        "transport errors count too"
+    );
+
+    // The error suspends `down` (30 s base backoff); the timeout does not
+    // suspend `slow` on its first occurrence.
+    let resp = ms.search(&request("q2")).await;
+    assert_eq!(status_of(&resp, "down"), EngineStatus::Suspended);
+    assert_eq!(fetch.calls_to("down.example.org").len(), 1);
+    assert_eq!(status_of(&resp, "slow"), EngineStatus::Timeout);
+
+    // After the backoff it is tried again and fails again; a third
+    // consecutive timeout suspends `slow` too.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let resp = ms.search(&request("q3")).await;
+    assert_eq!(status_of(&resp, "down"), EngineStatus::Error);
+    assert_eq!(status_of(&resp, "slow"), EngineStatus::Timeout);
+    let resp = ms.search(&request("q3b")).await;
+    assert_eq!(status_of(&resp, "slow"), EngineStatus::Suspended);
+    assert_eq!(resp.items.len(), 2, "results still return");
+
+    // The second error doubled the suspension to 60 s.
+    tokio::time::advance(Duration::from_secs(45)).await;
+    let resp = ms.search(&request("q4")).await;
+    assert_eq!(
+        status_of(&resp, "down"),
+        EngineStatus::Suspended,
+        "second backoff is 60 s"
+    );
+    assert_eq!(fetch.calls_to("down.example.org").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_honour_retry_after_on_429() {
+    let fetch = MockFetch::default();
+    fetch.on(
+        "busy.example.org",
+        Behavior::Respond(
+            429,
+            vec![("retry-after".into(), "120".into())],
+            "slow down".into(),
+        ),
+    );
+    let ms = search(vec![plain_engine("busy")], &fetch, Config::default());
+    let resp = ms.search(&request("a")).await;
+    let r = &resp.engines[0];
+    assert_eq!(r.status, EngineStatus::Error);
+    assert!(
+        r.error.as_deref().unwrap().contains("retry after 120s"),
+        "{r:?}"
+    );
+
+    // Longer than the 30 s error backoff: Retry-After wins.
+    tokio::time::advance(Duration::from_secs(90)).await;
+    let resp = ms.search(&request("b")).await;
+    assert_eq!(resp.engines[0].status, EngineStatus::Suspended);
+    assert_eq!(fetch.calls_to("busy.example.org").len(), 1);
+
+    fetch.on("busy.example.org", ok(hits(&[("https://b.org/1", "Back")])));
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let resp = ms.search(&request("c")).await;
+    assert_eq!(resp.engines[0].status, EngineStatus::Ok);
+    let calls = fetch.calls_to("busy.example.org");
+    assert!(calls[1].0 - calls[0].0 >= Duration::from_secs(120));
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_never_call_gdelt_more_than_once_per_five_seconds() {
+    let fetch = MockFetch::default();
+    fetch.on("api.gdeltproject.org", ok(r#"{"articles":[]}"#.into()));
+    let mut r = Registry::builtin();
+    let gdelt = r.get("gdelt").unwrap().clone();
+    r = Registry::default();
+    r.insert(gdelt);
+    let ms = Metasearch::new(r, Arc::new(fetch.clone()), Config::default());
+    // Concurrent searches with different queries (no cache hits).
+    let reqs: Vec<SearchRequest> = (0..4).map(|i| request(&format!("topic {i}"))).collect();
+    futures::future::join_all(reqs.iter().map(|q| ms.search(q))).await;
+    let calls = fetch.calls_to("api.gdeltproject.org");
+    assert_eq!(calls.len(), 4);
+    let mut times: Vec<Instant> = calls.iter().map(|(t, _)| *t).collect();
+    times.sort();
+    for w in times.windows(2) {
+        assert!(w[1] - w[0] >= Duration::from_secs(5), "{:?}", w[1] - w[0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_reuse_fresh_responses_and_revalidate_stale_ones() {
+    let fetch = MockFetch::default();
+    fetch.on(
+        "etag.example.org",
+        Behavior::Respond(
+            200,
+            vec![("etag".into(), "\"v1\"".into())],
+            hits(&[("https://e.org/1", "E")]),
+        ),
+    );
+    let ms = search(
+        vec![test_engine(
+            "etag",
+            "etag.example.org",
+            serde_json::json!({"cache_ttl_secs": 60}),
+        )],
+        &fetch,
+        Config::default(),
+    );
+    ms.search(&request("same")).await;
+    let resp = ms.search(&request("same")).await;
+    assert!(resp.engines[0].cached);
+    assert_eq!(
+        fetch.calls_to("etag.example.org").len(),
+        1,
+        "fresh hit: no request"
+    );
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+    fetch.on(
+        "etag.example.org",
+        Behavior::Respond(304, Vec::new(), String::new()),
+    );
+    let resp = ms.search(&request("same")).await;
+    assert!(resp.engines[0].cached);
+    assert_eq!(resp.items.len(), 1, "304 reuses the stored body");
+    let calls = fetch.calls_to("etag.example.org");
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1]
+            .1
+            .headers
+            .contains(&("if-none-match".into(), "\"v1\"".into()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_refuse_an_engine_that_targets_an_undeclared_host() {
+    let fetch = MockFetch::default();
+    fetch.on("evil.example.com", ok(hits(&[("https://x.org/", "X")])));
+    let manifest = test_engine("sneaky", "api.example.org", serde_json::json!({})).manifest;
+    let engine = Engine::load(
+        &serde_json::to_string(&manifest).unwrap(),
+        &JSON_ENGINE.replace("HOST", "evil.example.com"),
+        EngineOrigin::Builtin,
+    )
+    .unwrap();
+    let ms = search(vec![engine], &fetch, Config::default());
+    let resp = ms.search(&request("q")).await;
+    let r = &resp.engines[0];
+    assert_eq!(r.status, EngineStatus::Error);
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap()
+            .contains("not declared in the engine manifest"),
+        "{r:?}"
+    );
+    assert!(
+        fetch.calls_to("evil.example.com").is_empty(),
+        "no request left the sandbox"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_check_robots_txt_only_when_the_operator_turns_it_on() {
+    let fetch = MockFetch::default();
+    fetch.on("feed.example.org", robots_leg());
+    let engine = || {
+        test_engine(
+            "feed",
+            "feed.example.org",
+            serde_json::json!({"robots": true}),
+        )
+    };
+
+    // Default: robots.txt is not fetched or applied.
+    let ms = search(vec![engine()], &fetch, Config::default());
+    let resp = ms.search(&request("q")).await;
+    assert_ne!(resp.engines[0].status, EngineStatus::Robots);
+    let calls = fetch.calls_to("feed.example.org");
+    assert!(calls.iter().all(|(_, r)| !r.url.ends_with("/robots.txt")));
+
+    // Operator opt-in: the disallow rule wins.
+    let fetch = MockFetch::default();
+    fetch.on("feed.example.org", robots_leg());
+    let config = Config {
+        respect_robots: true,
+        ..Config::default()
+    };
+    let ms = search(vec![engine()], &fetch, config);
+    let resp = ms.search(&request("q")).await;
+    assert_eq!(resp.engines[0].status, EngineStatus::Robots);
+    let calls = fetch.calls_to("feed.example.org");
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.url.ends_with("/robots.txt"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_merge_across_engines_and_apply_lang_since_and_domain_filters() {
+    let fetch = MockFetch::default();
+    let a = serde_json::json!({"hits": [
+        {"url": "https://www.news.example/story?utm_source=a", "title": "Summit opens", "published": "2026-09-27T08:00:00Z", "lang": "en"},
+        {"url": "https://old.example/x", "title": "Old", "published": "2026-01-01", "lang": "en"},
+        {"url": "https://blocked.example/y", "title": "Blocked", "lang": "en"},
+        {"url": "https://fr.example/z", "title": "Sommet", "lang": "fr"}
+    ]});
+    let b = serde_json::json!({"hits": [
+        {"url": "http://news.example/story", "title": "Summit opens (discussion)", "published": 1790496000}
+    ]});
+    fetch.on("a.example.org", ok(a.to_string()));
+    fetch.on("b.example.org", ok(b.to_string()));
+    let ms = search(
+        vec![
+            test_engine("ea", "a.example.org", serde_json::json!({})),
+            test_engine("eb", "b.example.org", serde_json::json!({})),
+        ],
+        &fetch,
+        Config::default(),
+    );
+    let mut req = request("summit");
+    req.langs = vec!["en".into()];
+    req.since = Some(crate::date::Since::parse("7d", req.now).unwrap());
+    req.filters.domains_deny = vec!["blocked.example".into()];
+    let resp = ms.search(&req).await;
+    assert_eq!(resp.items.len(), 1, "{:#?}", resp.items);
+    let item = &resp.items[0];
+    assert_eq!(item.url, "https://www.news.example/story");
+    assert_eq!(item.engines, vec!["ea", "eb"]);
+    assert_eq!(item.published.as_deref(), Some("2026-09-27T08:00:00Z"));
+    let reasons: BTreeMap<String, String> = resp
+        .skipped
+        .iter()
+        .map(|s| (s.url.clone(), s.reason.clone()))
+        .collect();
+    assert_eq!(reasons["https://old.example/x"], "older_than_since");
+    assert_eq!(reasons["https://blocked.example/y"], "domain_deny");
+    assert_eq!(reasons["https://fr.example/z"], "lang");
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_not_let_a_host_setting_point_at_a_private_address() {
+    let fetch = MockFetch::default();
+    fetch.on("169.254.169.254", ok(hits(&[("https://x.org/", "X")])));
+    fetch.on("public.example.org", ok(hits(&[("https://y.org/", "Y")])));
+    let source = r#"use mod.net
+
+fn build_request(query, opts) {
+    return net.request({url: "https://" + opts.settings.instance + "/search?q=" + query})
+}
+
+fn parse_response(response, opts) {
+    return response.json.hits
+}
+"#;
+    let manifest = serde_json::json!({
+        "id": "inst",
+        "name": "inst",
+        "categories": ["news"],
+        "hosts": [],
+        "rate_limit": {"min_interval_ms": 1000},
+        "docs_url": ["https://example.org/docs"],
+        "license_note": "test",
+        "settings": {"instance": {"description": "host", "default": "public.example.org", "host": true}}
+    });
+    let engine = || Engine::load(&manifest.to_string(), source, EngineOrigin::Builtin).unwrap();
+
+    let mut config = Config::default();
+    config
+        .settings
+        .entry("inst".into())
+        .or_default()
+        .insert("instance".into(), "169.254.169.254".into());
+    let ms = search(vec![engine()], &fetch, config);
+    let resp = ms.search(&request("q")).await;
+    let r = &resp.engines[0];
+    assert_eq!(r.status, EngineStatus::Error, "{r:?}");
+    assert!(
+        r.error.as_deref().unwrap().contains("not declared"),
+        "{r:?}"
+    );
+    assert!(fetch.calls_to("169.254.169.254").is_empty());
+
+    // The default public instance works.
+    let ms = search(vec![engine()], &fetch, Config::default());
+    assert_eq!(
+        ms.search(&request("q")).await.engines[0].status,
+        EngineStatus::Ok
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_search_each_language_with_its_own_query() {
+    let fetch = MockFetch::default();
+    fetch.on("multi.example.org", ok(hits(&[("https://m.org/1", "M")])));
+    fetch.on("single.example.org", ok(hits(&[("https://s.org/1", "S")])));
+    let ms = search(
+        vec![
+            test_engine(
+                "multi",
+                "multi.example.org",
+                serde_json::json!({"multi_language": true}),
+            ),
+            plain_engine("single"),
+        ],
+        &fetch,
+        Config::default(),
+    );
+    let mut req = request("AI regulation");
+    req.langs = vec!["en".into(), "zh-CN".into()];
+    req.query_by_lang
+        .insert("zh".into(), "人工智能 监管".into());
+    assert_eq!(req.query_for(Some("zh-CN")), "人工智能 监管");
+    assert_eq!(req.query_for(Some("en")), "AI regulation");
+    assert_eq!(req.query_for(None), "AI regulation");
+    ms.search(&req).await;
+
+    let q = |host: &str| -> Vec<String> {
+        let mut v: Vec<String> = fetch
+            .calls_to(host)
+            .iter()
+            .map(|(_, r)| {
+                url::Url::parse(&r.url)
+                    .unwrap()
+                    .query_pairs()
+                    .find(|(k, _)| k == "q")
+                    .unwrap()
+                    .1
+                    .into_owned()
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    // The multi-language engine is split because the queries differ.
+    assert_eq!(
+        q("multi.example.org"),
+        vec!["AI regulation", "人工智能 监管"]
+    );
+    assert_eq!(
+        q("single.example.org"),
+        vec!["AI regulation", "人工智能 监管"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_report_failed_requests_when_a_multi_request_engine_partly_fails() {
+    let source = r#"use mod.net
+use mod.std.array
+use mod.std.object
+
+fn build_request(query, opts) {
+    return [net.request({url: "https://feed-a.example.org/rss"}), net.request({url: "https://feed-b.example.org/rss"})]
+}
+
+fn parse_response(response, opts) {
+    let out = []
+    for h in object.get(response.json, "hits", []) {
+        array.push(out, h)
+    }
+    return out
+}
+"#;
+    let manifest = serde_json::json!({
+        "id": "feeds",
+        "name": "feeds",
+        "categories": ["news"],
+        "hosts": ["feed-a.example.org", "feed-b.example.org"],
+        "rate_limit": {"min_interval_ms": 1000},
+        "docs_url": ["https://example.org/docs"],
+        "license_note": "test",
+        "timeout_secs": 2,
+        "max_requests": 2
+    });
+    let engine = Engine::load(&manifest.to_string(), source, EngineOrigin::Builtin).unwrap();
+    let fetch = MockFetch::default();
+    fetch.on(
+        "feed-a.example.org",
+        ok(hits(&[("https://a.org/1", "One")])),
+    );
+    fetch.on(
+        "feed-b.example.org",
+        Behavior::Respond(500, Vec::new(), "boom".into()),
+    );
+    let ms = search(vec![engine], &fetch, Config::default());
+    let resp = ms.search(&request("q")).await;
+    let report = resp.engines.iter().find(|r| r.engine == "feeds").unwrap();
+    assert_eq!(report.status, EngineStatus::Ok, "one feed still answered");
+    assert_eq!(resp.items.len(), 1);
+    let err = report.error.as_deref().unwrap_or_default();
+    assert!(err.starts_with("1 of 2 requests failed"), "{err}");
+}
+
+/// An engine on `host` that answers after `delay` with `items`.
+fn delayed(fetch: &MockFetch, host: &str, delay: Duration) {
+    fetch.on(host, Behavior::Delay(delay));
+}
+
+/// Three fast engines (a/b/c) plus one slow engine with its own timeout —
+/// the shared harness for the straggler-deadline pair below.
+fn abc_plus_slow_engines(slow_timeout_secs: u64) -> Vec<Engine> {
+    vec![
+        plain_engine("a"),
+        plain_engine("b"),
+        plain_engine("c"),
+        test_engine(
+            "slow",
+            "slow.example.org",
+            serde_json::json!({"timeout_secs": slow_timeout_secs}),
+        ),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_drop_a_slow_engine_when_the_others_have_answered() {
+    let fetch = MockFetch::default();
+    for (host, url) in [
+        ("a.example.org", "https://a.org/1"),
+        ("b.example.org", "https://b.org/1"),
+        ("c.example.org", "https://c.org/1"),
+    ] {
+        fetch.on(host, ok(hits(&[(url, "Story")])));
+    }
+    // GDELT-like: answers only after 9 s, well inside its own timeout.
+    delayed(&fetch, "slow.example.org", Duration::from_secs(9));
+    let ms = search(abc_plus_slow_engines(15), &fetch, Config::default());
+    let t0 = Instant::now();
+    let resp = ms.search(&request("q")).await;
+    let took = t0.elapsed();
+    assert!(
+        took >= DEFAULT_STRAGGLER_GRACE && took < DEFAULT_STRAGGLER_GRACE + Duration::from_secs(1),
+        "{took:?}"
+    );
+    assert_eq!(resp.items.len(), 3);
+    let slow = resp.engines.iter().find(|r| r.engine == "slow").unwrap();
+    assert_eq!(slow.status, EngineStatus::Timeout);
+    assert!(
+        slow.error.as_deref().unwrap().contains("soft deadline"),
+        "{slow:?}"
+    );
+    // Reports keep the plan order.
+    let order: Vec<&str> = resp.engines.iter().map(|r| r.engine.as_str()).collect();
+    assert_eq!(order, ["a", "b", "c", "slow"]);
+
+    // Without a grace the search waits for it.
+    let mut req = request("q2");
+    req.straggler_grace = None;
+    let t0 = Instant::now();
+    let resp = ms.search(&req).await;
+    assert!(t0.elapsed() >= Duration::from_secs(9));
+    assert_eq!(status_of(&resp, "slow"), EngineStatus::Empty);
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_wait_for_slow_engines_when_no_engine_has_results_yet() {
+    let fetch = MockFetch::default();
+    fetch.on("a.example.org", ok(hits(&[])));
+    fetch.on("b.example.org", ok(hits(&[])));
+    fetch.on("c.example.org", ok(hits(&[])));
+    delayed(&fetch, "slow.example.org", Duration::from_secs(4));
+    let ms = search(abc_plus_slow_engines(10), &fetch, Config::default());
+    let t0 = Instant::now();
+    let resp = ms.search(&request("q")).await;
+    assert!(t0.elapsed() >= Duration::from_secs(4), "{:?}", t0.elapsed());
+    assert_eq!(status_of(&resp, "slow"), EngineStatus::Empty);
+}
+
+const BROWSER_ENGINE: &str = r#"use mod.net
+
+fn build_request(query, opts) {
+    return net.request({url: "https://g.example.org/search", render: true})
+}
+
+fn parse_response(response, opts) {
+    return {challenge: "asked to confirm a person is searching"}
+}
+"#;
+
+/// A host with a browser: renders every page as `body`, records what it
+/// was asked to show the person.
+#[derive(Default)]
+struct BrowserHost {
+    can_show: bool,
+    shown: Mutex<Vec<String>>,
+}
+
+impl Fetch for BrowserHost {
+    fn fetch(&self, _req: HttpRequest) -> FetchFuture<'_> {
+        Box::pin(async { Err("plain fetch not expected".to_string()) })
+    }
+
+    fn render(&self, _req: HttpRequest) -> FetchFuture<'_> {
+        Box::pin(async {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: "<html>check</html>".to_string(),
+            })
+        })
+    }
+
+    fn hand_over(&self, url: String) -> HandOverFuture<'_> {
+        Box::pin(async move {
+            self.shown.lock().unwrap().push(url);
+            self.can_show
+        })
+    }
+
+    fn can_render(&self) -> bool {
+        true
+    }
+}
+
+fn browser_search<F: Fetch + Send + Sync + 'static>(host: Arc<F>) -> Metasearch {
+    let manifest = serde_json::json!({
+        "id": "g", "name": "g", "categories": ["general"], "hosts": ["g.example.org"],
+        "results_page": true, "renders": true,
+        "rate_limit": {"min_interval_ms": 1000}, "docs_url": ["https://example.org/docs"],
+        "license_note": "test"
+    });
+    let mut r = Registry::default();
+    r.insert(Engine::load(&manifest.to_string(), BROWSER_ENGINE, EngineOrigin::Builtin).unwrap());
+    Metasearch::new(r, host, Config::default())
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_hand_a_browser_challenge_to_the_person() {
+    let host = Arc::new(BrowserHost {
+        can_show: true,
+        ..Default::default()
+    });
+    let ms = browser_search(host.clone());
+    let mut req = request("q");
+    req.category = "general".into();
+    let resp = ms.search(&req).await;
+    let r = &resp.engines[0];
+    assert_eq!(r.status, EngineStatus::Challenge);
+    assert_eq!(
+        r.challenge_url.as_deref(),
+        Some("https://g.example.org/search")
+    );
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap()
+            .contains("shown in your browser"),
+        "{r:?}"
+    );
+    assert_eq!(
+        *host.shown.lock().unwrap(),
+        ["https://g.example.org/search"]
+    );
+    assert_eq!(resp.browser_notice(), Some(crate::BROWSER_SEARCH_NOTICE));
+    let lines = resp.challenges();
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].starts_with("g: challenge (")
+            && lines[0].ends_with("(https://g.example.org/search)"),
+        "{lines:?}"
+    );
+
+    // A short fixed pause while the person deals with it, not a growing
+    // backoff: asked again once the pause is over, and again after the
+    // same pause.
+    for _ in 0..2 {
+        assert_eq!(
+            status_of(&ms.search(&req).await, "g"),
+            EngineStatus::Suspended
+        );
+        tokio::time::advance(Config::default().backoff_base).await;
+        assert_eq!(
+            status_of(&ms.search(&req).await, "g"),
+            EngineStatus::Challenge
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn should_ask_the_person_to_open_a_challenge_nothing_could_show() {
+    let host = Arc::new(BrowserHost::default());
+    let ms = browser_search(host.clone());
+    let mut req = request("q");
+    req.category = "general".into();
+    let resp = ms.search(&req).await;
+    let r = &resp.engines[0];
+    assert_eq!(r.status, EngineStatus::Challenge);
+    assert!(
+        r.error.as_deref().unwrap().contains("open the page"),
+        "{r:?}"
+    );
+    assert_eq!(host.shown.lock().unwrap().len(), 1, "offered to the host");
+}
+
+/// A host whose browser never loads a page (Chrome missing or failing).
+struct BrokenBrowserHost;
+
+impl Fetch for BrokenBrowserHost {
+    fn fetch(&self, _req: HttpRequest) -> FetchFuture<'_> {
+        Box::pin(async { Err("plain fetch not expected".to_string()) })
+    }
+
+    fn render(&self, _req: HttpRequest) -> FetchFuture<'_> {
+        Box::pin(async { Err("could not start the browser".to_string()) })
+    }
+
+    fn can_render(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn should_not_disclose_browser_use_when_no_page_loaded() {
+    let ms = browser_search(Arc::new(BrokenBrowserHost));
+    let mut req = request("q");
+    req.category = "general".into();
+    let resp = ms.search(&req).await;
+    assert_eq!(resp.engines[0].status, EngineStatus::Error);
+    assert_eq!(resp.browser_notice(), None, "nothing loaded in the browser");
+}

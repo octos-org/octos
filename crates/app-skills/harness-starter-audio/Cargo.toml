@@ -18,6 +18,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 eyre = { workspace = true }
 
+[dev-dependencies]
+octos-agent = { workspace = true }
+octos-plugin = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+
 [package.metadata.release]
 release = false
 

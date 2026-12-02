@@ -588,9 +588,25 @@ impl LlamaEmbedder {
         self.inner.is_initialized()
     }
 
+    /// Make [`EmbeddingProvider::embed`] treat inputs as queries (default: docs).
+    pub fn with_query_default(mut self, query: bool) -> Self {
+        self.default_query = query;
+        self
+    }
+
     /// Matryoshka (MRL) output dim. Clamped to `[1, native_dim]`.
     pub fn with_output_dim(mut self, dim: usize) -> Self {
         self.output_dim = dim.clamp(1, self.native_dim);
+        self
+    }
+
+    /// Override sequences per forward pass.
+    ///
+    /// Clamped to `[1, DEFAULT_MAX_BATCH]`: the context was created with
+    /// `n_seq_max = DEFAULT_MAX_BATCH`, and asking for more would produce
+    /// sequence ids llama.cpp rejects at decode time.
+    pub fn with_max_batch(mut self, max_batch: usize) -> Self {
+        self.max_batch = max_batch.clamp(1, DEFAULT_MAX_BATCH);
         self
     }
 

@@ -9,6 +9,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4131,8 +4132,12 @@ name = "harness-starter-audio"
 version = "1.0.0"
 dependencies = [
  "eyre",
+ "octos-agent",
+ "octos-plugin",
  "serde",
  "serde_json",
+ "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -4140,8 +4145,12 @@ name = "harness-starter-coding"
 version = "1.0.0"
 dependencies = [
  "eyre",
+ "octos-agent",
+ "octos-plugin",
  "serde",
  "serde_json",
+ "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -4149,8 +4158,12 @@ name = "harness-starter-generic"
 version = "1.0.0"
 dependencies = [
  "eyre",
+ "octos-agent",
+ "octos-plugin",
  "serde",
  "serde_json",
+ "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -4159,8 +4172,12 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "eyre",
+ "octos-agent",
+ "octos-plugin",
  "serde",
  "serde_json",
+ "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -6685,6 +6702,7 @@ dependencies = [
  "quick-xml 0.37.5",
  "serde",
  "serde_json",
+ "tempfile",
  "zip",
 ]
 
@@ -8981,6 +8999,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -9049,6 +9068,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

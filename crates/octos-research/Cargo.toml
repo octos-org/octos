@@ -82,6 +82,9 @@ browser = ["http", "dep:chromiumoxide"]
 # fetched with it (see `metasearch::impersonate`). No effect on Windows.
 impersonate = ["http", "dep:wreq", "dep:wreq-util"]
 
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
+
 [[example]]
 name = "record_engine_fixtures"
 required-features = ["http"]
@@ -96,6 +99,3 @@ required-features = ["browser"]
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }

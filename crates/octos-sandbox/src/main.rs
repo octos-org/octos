@@ -22,8 +22,203 @@ use std::process::ExitCode;
 // They are gated to Linux + test builds so the macOS/other passthrough build
 // (which never sandboxes) does not warn about unused items.
 
+/// System directories that a sandboxed process may write to for scratch/temp
+/// use. Landlock and other backends grant write access beneath these. NOTE:
+/// Landlock rules are ADDITIVE — you cannot subtract a subtree — so when the
+/// workspace itself lives under one of these (e.g. cwd = `/tmp/work`), granting
+/// broad write to `/tmp` would re-permit writes to the read-only workspace.
+/// `plan_system_write_paths` handles that case (codex P1).
+#[cfg(target_os = "linux")]
+const SYSTEM_WRITE_PATHS: &[&str] = &["/tmp", "/var/tmp", "/dev/null"];
+
+/// Candidate roots for a dedicated read-only scratch dir, tried in order. The
+/// first one that does NOT contain the workspace cwd is used.
+#[cfg(target_os = "linux")]
+const SCRATCH_ROOTS: &[&str] = &["/tmp", "/var/tmp"];
+
+/// Plan which system write paths to grant, and whether a dedicated scratch dir
+/// is needed, given the (canonicalized) workspace `cwd` and whether the cwd is
+/// writable.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WriteGrantPlan {
+    /// System paths (subset of `SYSTEM_WRITE_PATHS`) to grant write access to.
+    /// A path that CONTAINS a read-only cwd is excluded so it cannot re-permit
+    /// workspace writes.
+    system_write_paths: Vec<PathBuf>,
+    /// A dedicated scratch dir, guaranteed OUTSIDE the workspace, to grant write
+    /// to when the workspace is read-only and a broad temp path was dropped.
+    /// `None` when the cwd is writable (the workspace itself absorbs tmp writes)
+    /// or when no broad temp path had to be dropped.
+    scratch_dir: Option<PathBuf>,
+}
+
+/// Returns true when `dir` is an ancestor of (or equal to) `cwd` — i.e.
+/// granting broad write to `dir` would cover the workspace.
+#[cfg(target_os = "linux")]
+fn path_contains(dir: &Path, cwd: &Path) -> bool {
+    cwd.starts_with(dir)
+}
+
+/// Canonicalize `path` for the overlap decision (Linux). Canonicalizes the
+/// nearest existing ancestor and re-attaches any non-existent tail so
+/// not-yet-created scratch candidates resolve too. If NOTHING on the path
+/// resolves (e.g. no existing ancestor at all) it falls back to the path as-is
+/// (lexical). System write roots like `/tmp` normally exist, so this returns
+/// their symlink-resolved real path — the space the overlap check must use so a
+/// `/var/tmp` → `/tmp` symlink cannot smuggle a workspace-covering grant past a
+/// literal comparison (codex P1, round 5).
+#[cfg(target_os = "linux")]
+fn canonicalize_for_overlap(path: &Path) -> PathBuf {
+    let mut ancestor = path;
+    let mut peeled: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(mut real) = std::fs::canonicalize(ancestor) {
+            for name in peeled.iter().rev() {
+                real.push(name);
+            }
+            return real;
+        }
+        match ancestor.parent() {
+            Some(parent) if parent != ancestor => {
+                if let Some(name) = ancestor.file_name() {
+                    peeled.push(name);
+                }
+                ancestor = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Compute the write-grant plan (codex P1). When `cwd_write` is false and the
+/// workspace lives under a broad system temp path (`/tmp`, `/var/tmp`), that
+/// path's write grant is dropped (it would otherwise re-permit `touch
+/// $cwd/newfile`) and a dedicated scratch dir OUTSIDE the workspace is chosen
+/// instead so legitimate temp writes still succeed. `/dev/null` (a file) is
+/// always kept. When `cwd_write` is true, behaviour is unchanged: all system
+/// write paths are granted and no scratch dir is needed.
+///
+/// This is a thin wrapper over [`plan_system_write_paths_with`] using real
+/// filesystem canonicalization for the overlap decision.
+#[cfg(target_os = "linux")]
+fn plan_system_write_paths(cwd: &Path, cwd_write: bool) -> WriteGrantPlan {
+    plan_system_write_paths_with(cwd, cwd_write, canonicalize_for_overlap)
+}
+
+/// Core of the write-grant planner with an INJECTED canonicalizer so the
+/// symlink-overlap logic is unit-testable without real symlinks.
+///
+/// Both sides of every containment check are placed in the SAME canonical space
+/// (codex P1, round 5): `cwd` (already canonicalized by the caller) is
+/// canonicalized again (idempotent) and every DIRECTORY system-write root is
+/// canonicalized via `canonicalize` before the overlap test. A root whose
+/// CANONICAL form contains cwd is dropped — even if its literal form does not
+/// (the `/var/tmp` → `/tmp` symlink case). This is fail-closed: if
+/// `canonicalize` cannot prove a root is outside cwd, the root is dropped. The
+/// surviving directory roots and the scratch dir are returned in their LITERAL
+/// form (Landlock resolves symlinks itself, so the literal grant covers the
+/// same real tree; keeping literals preserves stable, readable rules).
+///
+/// `/dev/null` is a file whose literal form can never contain a directory cwd,
+/// so it is always kept via a literal check and never canonicalized.
+#[cfg(target_os = "linux")]
+fn plan_system_write_paths_with(
+    cwd: &Path,
+    cwd_write: bool,
+    canonicalize: impl Fn(&Path) -> PathBuf,
+) -> WriteGrantPlan {
+    if cwd_write {
+        return WriteGrantPlan {
+            system_write_paths: SYSTEM_WRITE_PATHS.iter().map(PathBuf::from).collect(),
+            scratch_dir: None,
+        };
+    }
+
+    // Put cwd in canonical space too, so both sides of every check match. The
+    // caller passes an already-canonicalized cwd, so this is normally a no-op,
+    // but re-canonicalizing keeps the comparison self-consistent when a test (or
+    // future caller) hands in a non-canonical cwd.
+    let cwd_canon = canonicalize(cwd);
+
+    let mut dropped_any = false;
+    let mut system_write_paths = Vec::new();
+    for &p in SYSTEM_WRITE_PATHS {
+        let path = Path::new(p);
+        // `/dev/null` is a FILE: its literal path can never be an ancestor of a
+        // directory cwd, so keep it without canonicalizing (a canonicalizer that
+        // mapped it onto cwd must not evict it).
+        if path == Path::new("/dev/null") {
+            system_write_paths.push(PathBuf::from(p));
+            continue;
+        }
+        // Directory root: decide overlap in CANONICAL space so a symlinked root
+        // (e.g. /var/tmp -> /tmp) that resolves over cwd is dropped even though
+        // its literal form does not contain cwd (codex P1, round 5).
+        let path_canon = canonicalize(path);
+        if path_contains(&path_canon, &cwd_canon) {
+            dropped_any = true;
+        } else {
+            // Keep the LITERAL root — Landlock resolves it to the same real
+            // tree, and existing rules/tests expect the literal form.
+            system_write_paths.push(PathBuf::from(p));
+        }
+    }
+
+    // If we dropped a broad temp grant, provide a dedicated scratch dir outside
+    // the workspace so tools needing tmp space still work. The candidate must be
+    // outside cwd in CANONICAL space (a `/var/tmp/...` scratch that resolves back
+    // under cwd must be rejected — same symlink hazard).
+    let scratch_dir = if dropped_any {
+        let unique = format!("octos-sandbox-ro.{}", std::process::id());
+        SCRATCH_ROOTS
+            .iter()
+            .map(|root| Path::new(root).join(&unique))
+            // Keep a candidate only if it is DISJOINT from cwd in canonical
+            // space — reject overlap in BOTH directions:
+            //   * candidate UNDER cwd (`cwd == /tmp`, candidate `/tmp/scratch`)
+            //     → scratch inside the read-only workspace (codex round-5 P1);
+            //   * candidate an ANCESTOR of cwd (`cwd == /tmp/scratch/work`)
+            //     → write-granting the ancestor re-permits writes to cwd
+            //     (codex round-6 P1).
+            // `path_contains(dir, sub)` is `sub.starts_with(dir)`.
+            .find(|candidate| {
+                let cand = canonicalize(candidate);
+                !path_contains(&cwd_canon, &cand) && !path_contains(&cand, &cwd_canon)
+            })
+    } else {
+        None
+    };
+
+    WriteGrantPlan {
+        system_write_paths,
+        scratch_dir,
+    }
+}
+
 // Available under `test` too so the command-preparation helper
 // (`prepare_linux_command`) can be exercised on non-Linux dev hosts.
+#[cfg(target_os = "linux")]
+const BLOCKED_ENV_VARS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_VERSIONED_LIBRARY_PATH",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PERL5OPT",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+];
 
 #[derive(Parser, Debug)]
 #[command(name = "octos-sandbox", about = "platform sandbox helper")]
@@ -131,6 +326,41 @@ fn probe_linux() -> eyre::Result<()> {
     apply_linux_landlock(&std::env::current_dir()?, &[], true)?;
     apply_linux_seccomp(false)?;
     Ok(())
+}
+
+/// Build the child `Command`: set cwd, strip dangerous env vars, and — when a
+/// replacement scratch dir was created for a read-only workspace under a system
+/// temp root — point `TMPDIR`/`TMP`/`TEMP` at it (codex P2, round 5).
+///
+/// Without this the child never learns about the granted scratch: after the
+/// broad `/tmp` write rule is dropped (because cwd lives under it), tools that
+/// default to `/tmp` would get `EPERM` instead of using the scratch dir Landlock
+/// actually granted. Setting the temp env vars only when `scratch` is `Some`
+/// leaves the normal writable-workspace path (no scratch) completely undisturbed.
+///
+/// Extracted from `run_linux_sandboxed` so the env plumbing is unit-testable
+/// without reaching the terminal `exec()`.
+#[cfg(target_os = "linux")]
+fn prepare_linux_command(
+    prog: &str,
+    cmd_args: &[String],
+    cwd: &Path,
+    scratch: Option<&Path>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(prog);
+    command.args(cmd_args).current_dir(cwd);
+    for var in BLOCKED_ENV_VARS {
+        command.env_remove(var);
+    }
+    // Only perturb the temp env when a replacement scratch dir was actually
+    // created (read-only cwd overlapping a system temp root). In the normal
+    // writable case `scratch` is `None` and TMPDIR/TMP/TEMP are left untouched.
+    if let Some(scratch) = scratch {
+        command.env("TMPDIR", scratch);
+        command.env("TMP", scratch);
+        command.env("TEMP", scratch);
+    }
+    command
 }
 
 #[cfg(target_os = "linux")]
