@@ -179,10 +179,6 @@ test_a2.md
 !crates/octos-plugin/docs/*.md
 # Crate test fixtures (sample reports, fake API payloads)
 !crates/app-skills/**/tests/fixtures/*.md
-# Harness M4.4 compat-gate fixture (SKILL.md + manifest.json must be tracked)
-!e2e/fixtures/compat-test-skill/SKILL.md
-!e2e/fixtures/compat-test-skill/manifest.json
-!e2e/fixtures/compat-test-skill/main
 tsconfig.tsbuildinfo
 .superpowers/
 .claude/scheduled_tasks.lock
