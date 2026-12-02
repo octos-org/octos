@@ -23,7 +23,7 @@ Closes #
 
 - [ ] Branch name follows `.github/BRANCH_LIFECYCLE.md`
 - [ ] `cargo fmt --all -- --check` passes
-- [ ] Every platform compiles (CI `check`, `check-windows`, `check-darwin`, `frontend`)
+- [ ] Linux compiles and the frontend builds (CI `check`, `frontend`); Windows and macOS compile on `main` after merge
 - [ ] No new `unwrap()` / `panic!()` in production paths (tests may use them)
 - [ ] New source files are under 3000 lines; large existing files were not grown
 - [ ] No new dependency, or the PR description justifies it
