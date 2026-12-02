@@ -1429,139 +1429,86 @@ async fn persist_child_session_lifecycle(
     let parent_key = SessionKey(payload.parent_session_key.clone());
     let child_key = SessionKey(payload.child_session_key.clone());
     let parent_exists = SessionHandle::try_session_exists(data_dir, &parent_key)?;
-
-    match payload.kind {
-        ChildSessionLifecycleKind::Spawned => {
-            SessionHandle::fork_from_parent_if_missing(
-                data_dir,
-                &parent_key,
-                &child_key,
-                CHILD_SESSION_HISTORY_COPY,
-            )
-            .await?;
-
-            let note = child_session_spawn_note(payload);
-            let mut child = SessionHandle::try_open(data_dir, &child_key)?;
-            let exists = child
-                .session()
-                .messages
-                .iter()
-                .any(|message| message.role == MessageRole::System && message.content == note);
-            if !exists {
-                child.add_message(Message::system(note)).await?;
-            }
-
-            let contract = ChildSessionContract {
-                task_id: payload.task_id.clone(),
-                task_label: payload.task_label.clone(),
-                parent_session_key: payload.parent_session_key.clone(),
-                child_session_key: payload.child_session_key.clone(),
-                workflow_kind: payload.workflow_kind.clone(),
-                current_phase: payload.current_phase.clone(),
-                terminal_state: None,
-                join_state: None,
-                joined_at: None,
-                failure_action: None,
-                error: None,
-                output_files: Vec::new(),
-            };
-            // Must use the locked path: concurrent child terminations would otherwise erase each
-            // other's
-            // contract writes.
-            let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
-                data_dir,
-                &child_key,
-                contract.clone(),
-            )
-            .await?;
-            if parent_exists {
-                let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
-                    data_dir,
-                    &parent_key,
-                    contract,
-                )
-                .await?;
-            }
-            record_child_session_lifecycle(ChildSessionLifecycleKind::Spawned, "persisted");
-            Ok(parent_exists)
-        }
-        ChildSessionLifecycleKind::Completed
-        | ChildSessionLifecycleKind::RetryableFailed
-        | ChildSessionLifecycleKind::TerminalFailed => {
-            if parent_exists {
-                SessionHandle::fork_from_parent_if_missing(
-                    data_dir,
-                    &parent_key,
-                    &child_key,
-                    CHILD_SESSION_HISTORY_COPY,
-                )
-                .await?;
-            }
-            let terminal_state = child_session_terminal_state(payload.kind)
-                .expect("terminal child lifecycle should have a state");
-            let join_state = if parent_exists {
-                ChildSessionJoinState::Joined
-            } else {
-                ChildSessionJoinState::Orphaned
-            };
-            let note = child_session_terminal_note(payload, join_state.clone());
-            let mut child = SessionHandle::try_open(data_dir, &child_key)?;
-            let exists =
-                child.session().messages.iter().any(|message| {
-                    message.role == MessageRole::Assistant && message.content == note
-                });
-            if !exists {
-                let tid = fallback_thread_id_for_assistant(&child.session().messages);
-                let note_msg = Message::assistant_with_thread(note, octos_core::ThreadId::new(tid));
-                child.add_message(note_msg).await?;
-            }
-            let contract = ChildSessionContract {
-                task_id: payload.task_id.clone(),
-                task_label: payload.task_label.clone(),
-                parent_session_key: payload.parent_session_key.clone(),
-                child_session_key: payload.child_session_key.clone(),
-                workflow_kind: payload.workflow_kind.clone(),
-                current_phase: payload.current_phase.clone(),
-                terminal_state: Some(terminal_state),
-                join_state: Some(join_state.clone()),
-                joined_at: if matches!(join_state, ChildSessionJoinState::Joined) {
-                    Some(chrono::Utc::now())
-                } else {
-                    None
-                },
-                failure_action: payload
-                    .failure_action
-                    .map(persisted_child_session_failure_action),
-                error: payload.error.clone(),
-                output_files: payload.output_files.clone(),
-            };
-            // Locked path: two children finishing together otherwise revert each other's terminal
-            // contract.
-            let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
-                data_dir,
-                &child_key,
-                contract.clone(),
-            )
-            .await?;
-            if parent_exists {
-                let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
-                    data_dir,
-                    &parent_key,
-                    contract,
-                )
-                .await?;
-            }
-            record_child_session_lifecycle(
-                payload.kind,
-                if matches!(join_state, ChildSessionJoinState::Joined) {
-                    "joined"
-                } else {
-                    "orphaned"
-                },
-            );
-            Ok(matches!(join_state, ChildSessionJoinState::Joined))
-        }
+    let spawned = matches!(payload.kind, ChildSessionLifecycleKind::Spawned);
+    if spawned || parent_exists {
+        SessionHandle::fork_from_parent_if_missing(
+            data_dir,
+            &parent_key,
+            &child_key,
+            CHILD_SESSION_HISTORY_COPY,
+        )
+        .await?;
     }
+    let mut child = SessionHandle::try_open(data_dir, &child_key)?;
+    let mut contract = ChildSessionContract {
+        task_id: payload.task_id.clone(),
+        task_label: payload.task_label.clone(),
+        parent_session_key: payload.parent_session_key.clone(),
+        child_session_key: payload.child_session_key.clone(),
+        workflow_kind: payload.workflow_kind.clone(),
+        current_phase: payload.current_phase.clone(),
+        terminal_state: None,
+        join_state: None,
+        joined_at: None,
+        failure_action: None,
+        error: None,
+        output_files: Vec::new(),
+    };
+    let has_note = |child: &SessionHandle, role: MessageRole, note: &str| {
+        child
+            .session()
+            .messages
+            .iter()
+            .any(|message| message.role == role && message.content == note)
+    };
+    let outcome = if spawned {
+        let note = child_session_spawn_note(payload);
+        if !has_note(&child, MessageRole::System, &note) {
+            child.add_message(Message::system(note)).await?;
+        }
+        "persisted"
+    } else {
+        let join_state = if parent_exists {
+            ChildSessionJoinState::Joined
+        } else {
+            ChildSessionJoinState::Orphaned
+        };
+        let note = child_session_terminal_note(payload, join_state.clone());
+        if !has_note(&child, MessageRole::Assistant, &note) {
+            let tid = fallback_thread_id_for_assistant(&child.session().messages);
+            let note_msg = Message::assistant_with_thread(note, octos_core::ThreadId::new(tid));
+            child.add_message(note_msg).await?;
+        }
+        contract.terminal_state = Some(
+            child_session_terminal_state(payload.kind)
+                .expect("terminal child lifecycle should have a state"),
+        );
+        contract.join_state = Some(join_state);
+        contract.joined_at = parent_exists.then(chrono::Utc::now);
+        contract.failure_action = payload
+            .failure_action
+            .map(persisted_child_session_failure_action);
+        contract.error = payload.error.clone();
+        contract.output_files = payload.output_files.clone();
+        if parent_exists { "joined" } else { "orphaned" }
+    };
+    // Locked path: concurrent child terminations would otherwise revert each other's contract.
+    let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
+        data_dir,
+        &child_key,
+        contract.clone(),
+    )
+    .await?;
+    if parent_exists {
+        let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
+            data_dir,
+            &parent_key,
+            contract,
+        )
+        .await?;
+    }
+    record_child_session_lifecycle(payload.kind, outcome);
+    Ok(parent_exists)
 }
 
 fn resolve_builtin_slides_styles_dir(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
