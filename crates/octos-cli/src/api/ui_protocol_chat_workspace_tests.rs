@@ -3,8 +3,7 @@ use super::test_support::CHAT_PROFILE as PROFILE;
 use super::*;
 use crate::runtime::chat_workspace;
 use octos_core::ui_protocol::{
-    PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileSetParams, methods,
-    rpc_error_codes,
+    PermissionNetworkPolicy, PermissionProfileMode, methods, rpc_error_codes,
 };
 
 /// T-0700: the profile fixture's cleanup handle unregisters the chats root
@@ -149,23 +148,10 @@ async fn chat_workspace_is_created_once_bound_to_its_chat_and_deleted_with_it() 
         let state = state.clone();
         let b = b.clone();
         async move {
-            permission_profile_set_result(
-                &state,
-                PermissionProfileSetParams {
-                    session_id: b,
-                    update: octos_core::ui_protocol::PermissionProfileUpdate {
-                        mode,
-                        network,
-                        approval_policy: None,
-                    },
-                    runtime_mode: None,
-                },
-                None,
-                None,
-            )
-            .await
-            .map(|set| set.current.mode)
-            .map_err(error_kind)
+            super::test_support::set_session_permission(&state, &b, None, mode, network)
+                .await
+                .map(|set| set.current.mode)
+                .map_err(error_kind)
         }
     };
     let bound = Err(json!("chat_permission_bound"));

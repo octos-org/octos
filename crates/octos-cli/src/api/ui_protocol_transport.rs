@@ -49379,7 +49379,7 @@ mod peer_purge;
 
 #[cfg(test)]
 #[path = "ui_protocol_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "ui_protocol_peer_host_tools_tests.rs"]

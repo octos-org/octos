@@ -520,8 +520,7 @@ async fn next_frame_within(rx: &mut mpsc::Receiver<WsMessage>, ms: u64) -> Optio
 /// `unwrap_or(_main)`-ed from, which is exactly how this filter normalizes.
 #[tokio::test]
 async fn should_drop_cross_profile_session_opened_frames_when_connection_scopes_another_profile() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = local_profile_state_with_sessions(temp.path());
+    let (_temp, state) = temp_local_profile_state();
     create_test_profile(&state, "Alpha Owner", "alpha", "alpha@example.com");
     create_test_profile(&state, "Beta Owner", "beta", "beta@example.com");
 
@@ -615,8 +614,7 @@ async fn should_drop_cross_profile_session_opened_frames_when_connection_scopes_
 #[tokio::test]
 async fn should_drop_cross_profile_background_activity_frames_when_connection_scopes_another_profile()
  {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = local_profile_state_with_sessions(temp.path());
+    let (_temp, state) = temp_local_profile_state();
     create_test_profile(&state, "Alpha Owner", "alpha", "alpha@example.com");
     create_test_profile(&state, "Beta Owner", "beta", "beta@example.com");
 
@@ -726,8 +724,7 @@ async fn should_drop_cross_profile_background_activity_frames_when_connection_sc
 /// live forwarder.
 #[tokio::test]
 async fn should_drop_cross_profile_agent_and_peer_frames_when_connection_scopes_another_profile() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = local_profile_state_with_sessions(temp.path());
+    let (_temp, state) = temp_local_profile_state();
     create_test_profile(&state, "Alpha Owner", "alpha", "alpha@example.com");
     create_test_profile(&state, "Beta Owner", "beta", "beta@example.com");
 
@@ -868,8 +865,7 @@ async fn should_drop_cross_profile_agent_and_peer_frames_when_connection_scopes_
 /// profile on an admin connection) from starving its own producer.
 #[tokio::test]
 async fn should_deliver_agent_and_peer_frames_to_an_unscoped_connection() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = local_profile_state_with_sessions(temp.path());
+    let (_temp, state) = temp_local_profile_state();
     create_test_profile(&state, "Beta Owner", "beta", "beta@example.com");
 
     let (ws, mut rx) = ws_connection_for_test(64);
@@ -972,8 +968,7 @@ async fn open_session_fresh(
 
 #[tokio::test]
 async fn session_open_replays_pending_approval_after_reconnect_without_cursor() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = state_with_sessions(temp.path());
+    let (temp, state) = temp_session_state();
     let ledger = UiProtocolLedger::new(16);
     let approvals = PendingApprovalStore::default();
     let session_id = SessionKey("local:test".into());
@@ -1122,14 +1117,9 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
         PermissionNetworkPolicy as Net, PermissionProfileMode as Mode, PermissionProfileSelection,
     };
 
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = state_with_sessions(temp.path());
+    let (temp, state) = temp_session_state();
     let sessions = state.sessions.as_ref().unwrap().clone();
     let data_dir = temp.path().to_path_buf();
-    let stored = |mode, network| StoredSessionPermissionProfile {
-        selection: PermissionProfileSelection { mode, network },
-        approval_policy: None,
-    };
     let cases = [
         (
             "ro",
@@ -1169,17 +1159,15 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
             .await
             .unwrap();
         if let Some((mode, network)) = selection {
-            let stored = stored(mode, network);
-            crate::runtime::session_permissions::persist_session_permission(
-                &data_dir, None, &parent, stored,
-            )
-            .unwrap();
-            session_permission_profiles().set(parent.clone(), None, stored.selection, None);
             // alan0x r3: the ro row simulates a restart — cold cache, the
             // selection survives only on disk and must still be inherited.
-            if name == "ro" {
-                session_permission_profiles().remove(&parent, None);
-            }
+            plant_parent_selection(
+                &data_dir,
+                &parent,
+                PermissionProfileSelection { mode, network },
+                name == "ro",
+            )
+            .unwrap();
         }
         // alan0x r5: the plain case plants an ORPHAN record at the child
         // key — first a DIRECTORY so the clear fails and the fork is refused
@@ -1192,13 +1180,13 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
         if selection.is_none() {
             let orphan = parent.fork_child(&format!("{name}-child"));
             plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, true).unwrap();
-            let (ws, mut rx) = ws_connection_for_test(8);
-            handle_session_fork(&ws, &state, None, None, "f0".into(), params("child")).await;
-            let refused = recv_rpc_json(&mut rx).await;
-            assert_eq!(
-                refused["error"]["data"]["kind"],
-                "fork_permission_inherit_failed"
-            );
+            assert_fork_refused_kind(
+                &state,
+                &parent,
+                &format!("{name}-child"),
+                "fork_permission_inherit_failed",
+            )
+            .await;
             plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, false).unwrap();
         }
         let (ws, _rx) = ws_connection_for_test(8);
@@ -1209,13 +1197,7 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
         // alan0x P1: the child's record is DURABLE by the time fork returns
         // (persisted before the transcript was published).
         if selection.is_some() {
-            let disk = crate::runtime::session_permissions::load_session_permission(
-                &data_dir, None, &child,
-            );
-            assert!(
-                matches!(disk, Ok(Some(_))),
-                "{name}: no durable record for the child"
-            );
+            assert_child_permission_durable(&data_dir, &child);
         }
         // The execution gate rejects danger_full_access in Local (non-solo)
         // runtime mode by design — the inherited selection is what matters
@@ -1223,15 +1205,7 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
         if expect_mode == Mode::DangerFullAccess {
             continue;
         }
-        let perms = effective_permissions_for_session(&state, &child, None)
-            .await
-            .unwrap();
-        assert_eq!(perms.file_access, expect_access, "{name}: file access");
-        assert_eq!(
-            perms.network == octos_agent::NetworkPolicy::Allowed,
-            expect_net,
-            "{name}: network"
-        );
+        assert_effective_permissions(&state, &child, expect_access, expect_net).await;
     }
 
     // Execution-level deny regression (T-0746's write proof): the forked
@@ -1263,8 +1237,7 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
 async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
     use octos_core::{Message, ThreadId};
 
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = state_with_sessions(temp.path());
+    let (temp, state) = temp_session_state();
     let session_id = SessionKey("local:h".into());
     let call = |id: &str, name: &str| stub_tool_call(id, name, serde_json::json!({}));
     let new_turn = || octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
@@ -1381,8 +1354,7 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
 #[tokio::test]
 async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     use octos_core::ui_protocol::{MessageMeta, PayloadV2};
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = state_with_sessions(temp.path());
+    let (temp, state) = temp_session_state();
     let session_id = SessionKey("local:rew".into());
     let mutated = temp.path().join("third-turn-output.txt");
     std::fs::write(&mutated, "third turn wrote this").unwrap();
@@ -1613,8 +1585,7 @@ fn drain_pending_approvals_for_interrupt(
 
 #[tokio::test]
 async fn cancelled_approval_replays_on_reconnect() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = state_with_sessions(temp.path());
+    let (temp, state) = temp_session_state();
     let ledger = UiProtocolLedger::new(16);
     let approvals = PendingApprovalStore::default();
     let session_id = SessionKey("local:test".into());
@@ -1702,8 +1673,7 @@ async fn reconnect_after_decision_replays_decided_event() {
     use chrono::Utc;
     use octos_core::ui_protocol::{ApprovalDecidedEvent, ApprovalRequestedEvent};
 
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = state_with_sessions(temp.path());
+    let (temp, state) = temp_session_state();
     let ledger = UiProtocolLedger::new(64);
     let approvals = PendingApprovalStore::default();
     let session_id = SessionKey("local:reconnect".into());
@@ -3106,17 +3076,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     sessions.ensure_session_record(&base).await.unwrap();
 
     let generation = |key: &SessionKey| state.session_cache.session_generation(key);
-    let before = state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            alias.clone(),
-            None,
-            octos_agent::EffectivePermissions::default(),
-            generation(&alias),
-        )
-        .await
-        .unwrap();
+    let before = warm_default_runtime(&state, &profile, &alias).await;
     assert_eq!(
         before.permissions.permission_profile,
         octos_agent::PermissionProfile::WorkspaceWrite
@@ -3125,19 +3085,12 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     let base_epoch = generation(&base);
     let alias_epoch = generation(&alias);
     let work_epoch = generation(&other);
-    permission_profile_set_result(
+    set_session_permission(
         &state,
-        octos_core::ui_protocol::PermissionProfileSetParams {
-            session_id: base.clone(),
-            update: octos_core::ui_protocol::PermissionProfileUpdate {
-                mode: Some(octos_core::ui_protocol::PermissionProfileMode::ReadOnly),
-                network: Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
-                approval_policy: None,
-            },
-            runtime_mode: None,
-        },
+        &base,
         Some("alpha"),
-        None,
+        Some(octos_core::ui_protocol::PermissionProfileMode::ReadOnly),
+        Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
     )
     .await
     .unwrap();
@@ -3221,30 +3174,13 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
         assert_eq!(result.output.contains("bound executor"), accepts);
     }
 
-    let base_before_reverse = state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            base.clone(),
-            None,
-            octos_agent::EffectivePermissions::default(),
-            generation(&base),
-        )
-        .await
-        .unwrap();
-    permission_profile_set_result(
+    let base_before_reverse = warm_default_runtime(&state, &profile, &base).await;
+    set_session_permission(
         &state,
-        octos_core::ui_protocol::PermissionProfileSetParams {
-            session_id: alias.clone(),
-            update: octos_core::ui_protocol::PermissionProfileUpdate {
-                mode: Some(octos_core::ui_protocol::PermissionProfileMode::WorkspaceWrite),
-                network: Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
-                approval_policy: None,
-            },
-            runtime_mode: None,
-        },
+        &alias,
         Some("alpha"),
-        None,
+        Some(octos_core::ui_protocol::PermissionProfileMode::WorkspaceWrite),
+        Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
     )
     .await
     .unwrap();
@@ -3272,36 +3208,19 @@ async fn permission_set_cancellation_still_invalidates_writable_runtime() {
     let base = SessionKey::with_profile("alpha", "api", "cancel-set");
     let mut sessions = octos_bus::SessionManager::open(&profile.data_dir).unwrap();
     sessions.ensure_session_record(&base).await.unwrap();
-    let before = state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            base.clone(),
-            None,
-            octos_agent::EffectivePermissions::default(),
-            state.session_cache.session_generation(&base),
-        )
-        .await
-        .unwrap();
+    let before = warm_default_runtime(&state, &profile, &base).await;
     assert!(before.sandbox.workspace_write);
 
     let persistence = octos_bus::session::lock_session_persistence(&base).await;
     let caller_state = state.clone();
     let caller_session = base.clone();
     let caller = tokio::spawn(async move {
-        permission_profile_set_result(
+        set_session_permission(
             &caller_state,
-            octos_core::ui_protocol::PermissionProfileSetParams {
-                session_id: caller_session,
-                update: octos_core::ui_protocol::PermissionProfileUpdate {
-                    mode: Some(octos_core::ui_protocol::PermissionProfileMode::ReadOnly),
-                    network: Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
-                    approval_policy: None,
-                },
-                runtime_mode: None,
-            },
+            &caller_session,
             Some("alpha"),
-            None,
+            Some(octos_core::ui_protocol::PermissionProfileMode::ReadOnly),
+            Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
         )
         .await
     });
@@ -4002,8 +3921,7 @@ async fn approval_scopes_revoke_removes_exactly_one_entry() {
     use crate::contracts::scope::{ApprovalScopeKind, MatchKey};
     use octos_core::ui_protocol::{ApprovalDecision, ApprovalScopesRevokeParams};
 
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state = state_with_sessions(temp.path());
+    let (temp, state) = temp_session_state();
     let stores = UiProtocolContractStores::default();
     let session = SessionKey("local:scope-revoke".into());
     let other = SessionKey("local:scope-other".into());

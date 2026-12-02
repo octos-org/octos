@@ -1840,3 +1840,181 @@ pub(crate) fn plant_permission_record(
     crate::runtime::session_permissions::persist_session_permission(data_dir, None, key, stored)
         .map_err(|e| format!("{e:?}"))
 }
+
+/// T-0751 offset (O1): plant a profile-scoped ReadOnly/Deny + approval-Never
+/// permission record — the session-mutation vector.
+pub(crate) fn plant_scoped_permission(
+    data_dir: &std::path::Path,
+    profile: Option<&str>,
+    key: &octos_core::SessionKey,
+) -> Result<(), String> {
+    let stored = crate::runtime::session_permissions::StoredSessionPermissionProfile {
+        selection: octos_core::ui_protocol::PermissionProfileSelection {
+            mode: octos_core::ui_protocol::PermissionProfileMode::ReadOnly,
+            network: octos_core::ui_protocol::PermissionNetworkPolicy::Deny,
+        },
+        approval_policy: Some(octos_agent::ApprovalPolicy::Never),
+    };
+    crate::runtime::session_permissions::persist_session_permission(data_dir, profile, key, stored)
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// T-0751 offset (O1): the record must be gone from BOTH the path and the
+/// loader (a deleted file that still loads is not cleared).
+pub(crate) fn assert_permission_cleared(
+    data_dir: &std::path::Path,
+    profile: Option<&str>,
+    key: &octos_core::SessionKey,
+) {
+    let path = crate::runtime::session_permissions::permission_record_path(data_dir, profile, key);
+    assert!(
+        !path.exists(),
+        "permission record must be removed: {}",
+        path.display()
+    );
+    assert!(
+        crate::runtime::session_permissions::load_session_permission(data_dir, profile, key)
+            .expect("load permission")
+            .is_none(),
+        "permission record must not load"
+    );
+}
+
+/// T-0751 offset (O2): one permission-set call with no approval-policy or
+/// runtime-mode change. The result is returned so cancellation callers can
+/// propagate instead of unwrapping.
+pub(crate) async fn set_session_permission(
+    state: &Arc<AppState>,
+    session: &octos_core::SessionKey,
+    profile: Option<&str>,
+    mode: Option<octos_core::ui_protocol::PermissionProfileMode>,
+    network: Option<octos_core::ui_protocol::PermissionNetworkPolicy>,
+) -> Result<octos_core::ui_protocol::PermissionProfileSetResult, RpcError> {
+    permission_profile_set_result(
+        state,
+        octos_core::ui_protocol::PermissionProfileSetParams {
+            session_id: session.clone(),
+            update: octos_core::ui_protocol::PermissionProfileUpdate {
+                mode,
+                network,
+                approval_policy: None,
+            },
+            runtime_mode: None,
+        },
+        profile,
+        None,
+    )
+    .await
+}
+
+/// T-0751 offset (O3): warm the default-permission runtime for `key`.
+pub(crate) async fn warm_default_runtime(
+    state: &Arc<AppState>,
+    profile: &Arc<crate::runtime::ProfileRuntime>,
+    key: &octos_core::SessionKey,
+) -> Arc<crate::runtime::SessionRuntime> {
+    state
+        .session_cache
+        .get_or_init_with_permissions(
+            profile,
+            key.clone(),
+            None,
+            octos_agent::EffectivePermissions::default(),
+            state.session_cache.session_generation(key),
+        )
+        .await
+        .expect("warm default runtime")
+}
+
+/// T-0751 offset (O4): persist + cache the parent's explicit permission
+/// selection; `cold_cache` drops the in-memory row afterwards (restart
+/// simulation — the selection survives only on disk).
+pub(crate) fn plant_parent_selection(
+    data_dir: &std::path::Path,
+    parent: &octos_core::SessionKey,
+    selection: octos_core::ui_protocol::PermissionProfileSelection,
+    cold_cache: bool,
+) -> Result<(), String> {
+    let stored = crate::runtime::session_permissions::StoredSessionPermissionProfile {
+        selection,
+        approval_policy: None,
+    };
+    crate::runtime::session_permissions::persist_session_permission(data_dir, None, parent, stored)
+        .map_err(|error| format!("{error:?}"))?;
+    session_permission_profiles().set(parent.clone(), None, stored.selection, None);
+    if cold_cache {
+        session_permission_profiles().remove(parent, None);
+    }
+    Ok(())
+}
+
+/// T-0751 offset (O4): a fork must be refused with this error kind.
+pub(crate) async fn assert_fork_refused_kind(
+    state: &Arc<AppState>,
+    parent: &octos_core::SessionKey,
+    new_chat_id: &str,
+    kind: &str,
+) {
+    let (ws, mut rx) = ws_connection_for_test(8);
+    handle_session_fork(
+        &ws,
+        state,
+        None,
+        None,
+        "f0".into(),
+        octos_core::ui_protocol::SessionForkParams {
+            session_id: parent.clone(),
+            new_chat_id: new_chat_id.to_string(),
+            copy_messages: None,
+        },
+    )
+    .await;
+    let refused = recv_rpc_json(&mut rx).await;
+    assert_eq!(refused["error"]["data"]["kind"], kind);
+}
+
+/// T-0751 offset (O4): the fork child's inherited selection must be
+/// DURABLE by the time fork returns (persisted before the transcript was
+/// published — alan0x P1).
+pub(crate) fn assert_child_permission_durable(
+    data_dir: &std::path::Path,
+    child: &octos_core::SessionKey,
+) {
+    let disk = crate::runtime::session_permissions::load_session_permission(data_dir, None, child);
+    assert!(
+        matches!(disk, Ok(Some(_))),
+        "no durable permission record for the fork child"
+    );
+}
+
+/// T-0751 offset (O4): the session's effective file/network permissions.
+pub(crate) async fn assert_effective_permissions(
+    state: &Arc<AppState>,
+    key: &octos_core::SessionKey,
+    expect_access: octos_agent::FileAccessMode,
+    expect_network_allowed: bool,
+) {
+    let perms = effective_permissions_for_session(state, key, None)
+        .await
+        .expect("effective permissions");
+    assert_eq!(perms.file_access, expect_access, "file access");
+    assert_eq!(
+        perms.network == octos_agent::NetworkPolicy::Allowed,
+        expect_network_allowed,
+        "network"
+    );
+}
+
+/// T-0751 offset (O5): tempdir + session-backed state in one call.
+pub(crate) fn temp_session_state() -> (tempfile::TempDir, Arc<AppState>) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = state_with_sessions(temp.path());
+    (temp, state)
+}
+
+/// T-0751 offset (O5 variant): tempdir + local-profile session state.
+pub(crate) fn temp_local_profile_state() -> (tempfile::TempDir, Arc<AppState>) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = local_profile_state_with_sessions(temp.path());
+    (temp, state)
+}
