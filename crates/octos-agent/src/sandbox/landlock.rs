@@ -10,7 +10,7 @@ use super::{BLOCKED_ENV_VARS, Sandbox, find_sandbox_helper_path};
 ///
 /// Delegates enforcement to the `octos-sandbox` helper so Landlock and
 /// seccomp setup happens in the helper process before it `exec`s the shell.
-pub(crate) struct LinuxContainerSandbox {
+pub struct LinuxContainerSandbox {
     /// Allow network access inside the sandbox.
     pub allow_network: bool,
     /// Additional paths to grant read access to.
