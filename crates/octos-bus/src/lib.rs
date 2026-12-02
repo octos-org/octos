@@ -12,6 +12,7 @@ pub mod dedup;
 pub mod file_handle;
 pub mod heartbeat;
 pub(crate) mod http_client;
+pub mod im_group_message;
 pub mod markdown_html;
 pub mod media;
 pub mod profile_map;
