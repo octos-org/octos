@@ -1529,7 +1529,7 @@ pub struct Session {
 
 impl Session {
     /// Whether older history exists on disk that is not in `messages`.
-    pub(crate) fn is_partial(&self) -> bool {
+    pub fn is_partial(&self) -> bool {
         self.base_seq > 0
     }
 
@@ -3193,7 +3193,7 @@ impl SessionManager {
 
     /// Load the WHOLE history, ignoring the load budget. For callers that
     /// must see every message (rollback across segments, transcript export).
-    pub(crate) async fn load_full(&self, key: &SessionKey) -> Option<Session> {
+    pub async fn load_full(&self, key: &SessionKey) -> Option<Session> {
         self.load_from_disk_with_budget(key, u64::MAX).await
     }
 
