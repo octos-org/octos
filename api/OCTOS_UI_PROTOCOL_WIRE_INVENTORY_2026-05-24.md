@@ -35,6 +35,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/open` | shipped base method; optional `client_commands` param UPCR-2026-037; `accepted_client_commands` result field UPCR-2026-038; optional opaque `session_ref` resume path UPCR-2026-060; optional `work_mode` param and result field UPCR-2026-R6982BEFC; a chat opens only in its own folder, UPCR-2026-R1EFC56A3 |
 | `session/create` | capability-gated create in a registered Workspace, UPCR-2026-060 |
 | `session/chat/create` | capability-gated create of a chat with its own server-made folder, UPCR-2026-R1EFC56A3 |
+| `im/status/get` | capability-gated authenticated redacted read-only IM status snapshot, UPCR-2026-R0181A057 |
 | `workspace/list` | capability-gated durable Workspace catalog, UPCR-2026-060 |
 | `workspace/register` | capability-gated Workspace registration with approved-root checks, UPCR-2026-060 |
 | `workspace/get` | capability-gated Workspace summary lookup, UPCR-2026-060 |
@@ -46,6 +47,8 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/messages_page` | shipped REST-to-WS method |
 | `session/status.get` | shipped REST-to-WS method |
 | `session/files.list` | shipped REST-to-WS method |
+| `session/delivered_text/open` | negotiated local AppUI extension to read an editable original, UPCR-2026-R36BA863C |
+| `session/delivered_text/save` | negotiated local AppUI extension to commit one versioned user edit, UPCR-2026-R36BA863C |
 | `session/files/read` | capability-gated read-only session workspace file chunks, UPCR-2026-057 |
 | `session/execution_environment/read` | capability-gated read-only actual backend/image/tool probe, UPCR-2026-067 |
 | `session/tasks.list` | shipped REST-to-WS method |

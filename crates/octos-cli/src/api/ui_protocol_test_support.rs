@@ -1738,3 +1738,105 @@ pub(crate) fn seed_outcome_completions(
         ledger.append_notification(tool_completed(session, &turn, id, name, success));
     }
 }
+
+/// Write a minimal session meta file (per-user layout) with an optional
+/// parent — the nested-fork fixture plumbing.
+pub(crate) fn write_session_meta(
+    data_dir: &std::path::Path,
+    session_key: &octos_core::SessionKey,
+    parent_key: &octos_core::SessionKey,
+) -> std::io::Result<()> {
+    let dir = data_dir
+        .join("users")
+        .join(octos_bus::session::encode_path_component(&session_key.0))
+        .join("sessions");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("default.jsonl"),
+        serde_json::json!({
+            "schema_version": 1,
+            "session_key": session_key.0,
+            "parent_key": parent_key.0,
+            "created_at": "2026-11-29T00:00:00Z",
+            "updated_at": "2026-11-29T00:00:00Z",
+        })
+        .to_string()
+            + "\n",
+    )
+}
+
+/// Write a forked child's per-user session file: meta with the bound
+/// inherited-media grants, then the inherited rows.
+pub(crate) fn write_fork_child_session(
+    data_dir: &std::path::Path,
+    child: &octos_core::SessionKey,
+    parent: &octos_core::SessionKey,
+    grants: &[&str],
+    inherited_media: &[&str],
+    post_fork_media: Option<&str>,
+) -> std::io::Result<()> {
+    let dir = data_dir
+        .join("users")
+        .join(octos_bus::session::encode_path_component(&child.0))
+        .join("sessions");
+    std::fs::create_dir_all(&dir)?;
+    let grants: Vec<_> = grants
+        .iter()
+        .map(|path| serde_json::json!({"source_session": parent.0, "path": path}))
+        .collect();
+    let meta = serde_json::json!({
+        "schema_version": 1,
+        "session_key": child.0,
+        "parent_key": parent.0,
+        "created_at": "2026-11-29T00:00:00Z",
+        "updated_at": "2026-11-29T00:00:00Z",
+        "fork_inherited_media": grants,
+    });
+    let row = serde_json::json!({
+        "role": "user",
+        "content": "here is the alpha output",
+        "media": inherited_media,
+        "timestamp": "2026-11-29T00:00:01Z",
+    });
+    std::fs::write(dir.join("default.jsonl"), {
+        let mut content = format!("{meta}\n{row}\n");
+        if let Some(media) = post_fork_media {
+            let late = serde_json::json!({
+                "role": "user",
+                "content": "new row after the fork",
+                "media": [media],
+                "timestamp": "2026-11-29T00:00:02Z",
+            });
+            content.push_str(&format!("{late}\n"));
+        }
+        content
+    })
+}
+
+/// record path so the clear must fail (fork fail-closed case).
+pub(crate) fn plant_permission_record(
+    data_dir: &std::path::Path,
+    key: &octos_core::SessionKey,
+    mode: octos_core::ui_protocol::PermissionProfileMode,
+    network: octos_core::ui_protocol::PermissionNetworkPolicy,
+    as_dir: bool,
+) -> Result<(), String> {
+    let stored = crate::runtime::session_permissions::StoredSessionPermissionProfile {
+        selection: octos_core::ui_protocol::PermissionProfileSelection { mode, network },
+        approval_policy: None,
+    };
+    let path = crate::runtime::session_permissions::permission_record_path(data_dir, None, key);
+    let io = |e: std::io::Error| e.to_string();
+    if path.is_dir() {
+        std::fs::remove_dir(&path).map_err(io)?;
+    }
+    if as_dir {
+        // A directory at the record path: every clear attempt must fail.
+        let parent = path.parent().ok_or_else(|| "no parent".to_string())?;
+        std::fs::create_dir_all(parent).map_err(io)?;
+        std::fs::create_dir(&path).map_err(io)?;
+        return Ok(());
+    }
+    crate::runtime::session_permissions::persist_session_permission(data_dir, None, key, stored)
+        .map_err(|e| format!("{e:?}"))
+}

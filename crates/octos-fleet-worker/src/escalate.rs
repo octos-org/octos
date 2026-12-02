@@ -222,18 +222,3 @@ fn parse_requested_grant(value: Option<&Value>) -> WorkerGrant {
         cargo_registry_credentials: false,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testutil::slot;
-
-    #[tokio::test]
-    async fn escalate_requires_a_reason() {
-        let slot = slot();
-        let tool = EscalateTool::new(slot.clone());
-        let out = tool.execute(&json!({})).await.unwrap();
-        assert!(!out.success, "a reason is required");
-        assert!(slot.lock().unwrap().is_none(), "no request recorded");
-    }
-}

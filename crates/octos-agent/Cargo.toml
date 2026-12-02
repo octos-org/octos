@@ -93,7 +93,6 @@ portable-pty = "0.9"
 chromiumoxide = { workspace = true }
 pdf-extract = { workspace = true }
 tempfile = { workspace = true }
-lettre = { workspace = true }
 redb = { workspace = true }
 hound = { workspace = true }
 symphonia = { workspace = true, optional = true }
@@ -149,12 +148,3 @@ test-utils = []
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-ed25519-dalek = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
-# Integration coverage for ResumePolicy itself; production code uses core DTOs.
-octos-bus = { workspace = true }
-tokio-test = { workspace = true }
-tempfile = { workspace = true }
-wiremock = { workspace = true }

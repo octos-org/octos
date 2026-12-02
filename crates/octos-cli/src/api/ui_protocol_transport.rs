@@ -2,6 +2,9 @@
 
 use octos_core::ui_protocol::user_question_cancelled_reasons;
 
+#[cfg(unix)]
+#[path = "ui_protocol_delivered_text.rs"]
+mod delivered_text;
 #[path = "ui_protocol_transport/dto.rs"]
 mod dto;
 #[path = "ui_protocol_durable_delivery.rs"]
@@ -14,6 +17,8 @@ mod im_bridge;
 mod im_config;
 #[path = "ui_protocol_im_feishu.rs"]
 mod im_feishu;
+#[path = "ui_protocol_transport/im_status.rs"]
+pub(crate) mod im_status;
 #[path = "ui_protocol_im_telegram.rs"]
 mod im_telegram;
 #[path = "ui_protocol_memory_entries.rs"]
@@ -204,9 +209,9 @@ use crate::autonomy::specialist_runner::{
 use crate::context_manager::{
     CompactContextPolicy, ContextCompactionBudgetOutcome, ContextCompactionRecord,
     ContextCompactionStatus, ContextEventKind, ContextManager, ForkPolicy, PromptBuildPolicy,
-    PromptFrame, context_ledger_path, covered_prompt_message_indices,
-    load_context_manager_snapshot, load_or_rebuild_context_manager,
-    persist_context_manager_snapshot, prompt_message_matches,
+    PromptFrame, context_ledger_path, load_context_manager_snapshot,
+    load_or_rebuild_context_manager, persist_context_manager_snapshot, prompt_message_matches,
+    record_prompt_messages_not_covered_by_context,
 };
 use crate::peers::*;
 use crate::usage_ledger::{
@@ -626,7 +631,13 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// does not see it keeps the typed-path form and hides every browsing
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
+use octos_core::ui_protocol::delivered_text::FEATURE as EDIT_FEATURE;
+const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
+const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
+
 const APPUI_EXTRA_METHODS: &[&str] = &[
+    EDIT_OPEN,
+    EDIT_SAVE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
@@ -2177,6 +2188,7 @@ pub(crate) struct ConnectionUiFeatures {
     session_chat_workspace_v1: bool,
     /// UPCR-2026-057: bounded read-only chunks from a session workspace.
     session_files_read_v1: bool,
+    delivered_text_edit: bool,
     /// UPCR-2026-067: actual backend/image/tool facts from one session runtime.
     session_execution_environment_v1: bool,
     /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
@@ -2336,6 +2348,7 @@ impl ConnectionUiFeatures {
                 query,
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
+            delivered_text_edit: has_ui_feature(headers, query, EDIT_FEATURE),
             session_files_read_v1: has_ui_feature(
                 headers,
                 query,
@@ -2416,6 +2429,7 @@ impl ConnectionUiFeatures {
             // Adds `work_mode` to replies; a stdio client must ask for it.
             session_work_mode_v1: false,
             session_chat_workspace_v1: false,
+            delivered_text_edit: false,
             session_files_read_v1: true,
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
@@ -2486,6 +2500,7 @@ impl ConnectionUiFeatures {
             session_chat_workspace_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
+            delivered_text_edit: has(EDIT_FEATURE),
             session_files_read_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             ),
@@ -2710,6 +2725,9 @@ impl ConnectionUiFeatures {
 
     fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
+        if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
+            push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
+        }
         if crate::runtime::host_scope::active() {
             push_capability_feature(
                 &mut capabilities.supported_features,
@@ -2747,6 +2765,11 @@ impl ConnectionUiFeatures {
             APPUI_FEATURE_PEER_PREPARE_INPUTS,
         );
         for method in APPUI_EXTRA_METHODS {
+            if matches!(*method, EDIT_OPEN | EDIT_SAVE)
+                && !(cfg!(unix) && self.delivered_text_edit && !self.stdio_transport)
+            {
+                continue;
+            }
             if *method == APPUI_METHOD_PROFILE_LOCAL_CREATE
                 && !supports_local_solo_profile_create(state)
             {
@@ -4809,35 +4832,6 @@ async fn handle_session_compact(
     Ok(result)
 }
 
-fn record_prompt_messages_not_covered_by_context(
-    manager: &mut ContextManager,
-    policy: &PromptBuildPolicy,
-    messages: &[Message],
-) {
-    let known_messages = manager.for_prompt(policy).messages;
-    let covered = covered_prompt_message_indices(messages, &known_messages);
-    for (index, message) in messages.iter().enumerate() {
-        if covered[index] {
-            continue;
-        }
-        // Skip System messages: the agent freshly composes its runtime
-        // System prompt on every turn via `compose_system_prompt()` and
-        // prepends it to `messages[0]`. Recording that as a
-        // `SystemInstruction` item makes the manager accumulate one
-        // duplicate per turn — `for_prompt` then re-emits all of them
-        // into every LLM call, which `normalize_system_messages` later
-        // concatenates into a single 4×-bloated `messages[0]`. The
-        // runtime System is re-applied at the end of `prepare_prompt`,
-        // so dropping it here does not lose it. (Regression introduced
-        // by commit 28552bb9d which added the AppUI/gateway bridges
-        // without exempting the per-turn runtime System.)
-        if message.role == MessageRole::System {
-            continue;
-        }
-        manager.record_message(message);
-    }
-}
-
 #[derive(Clone)]
 struct AppUiLoopPromptScratch {
     manager: ContextManager,
@@ -5569,96 +5563,6 @@ mod postturn_context_batch;
 /// (UPCR-2026-042). Load-bearing for the mid-turn deferral policy — the
 /// adoption filter and copy-back fold key on it — so it lives in one place.
 const EXTERNAL_RECORD_EVENT_KIND: &str = "external_record";
-
-fn merge_appui_out_of_band_row(
-    manager: &mut ContextManager,
-    session_id: &SessionKey,
-    message: &Message,
-    seq: usize,
-    source_event_kind: &str,
-) {
-    // An external record is not a turn boundary: unlike background rows it
-    // must never close the receiving ledger's open tool interactions.
-    let ids = if source_event_kind == EXTERNAL_RECORD_EVENT_KIND {
-        manager.record_external_message_merging_prompt_equivalent(message, seq)
-    } else {
-        manager.record_persisted_message_merging_prompt_equivalent(message, seq)
-    };
-    manager.mark_source_event_kind(&ids, source_event_kind);
-    debug!(
-        session = %session_id.0,
-        seq,
-        generated_items = ids.len(),
-        "appui context manager recorded background row"
-    );
-}
-
-/// Record an out-of-band `session/append_message` row (UPCR-2026-042) into
-/// the session's AppUI context view, tagged `external_record`. Mirrors the
-/// background-row recording path (live manager first, durable snapshot
-/// otherwise) minus the per-turn fallback: a session with neither a live
-/// manager nor a snapshot has nothing to keep in sync — its next bootstrap
-/// reads the durable transcript, which already contains the row.
-fn record_appui_context_manager_external_record(
-    data_dir: &Path,
-    session_id: &SessionKey,
-    message: &Message,
-    seq: usize,
-) {
-    if let Some(live) = live_appui_session_context_manager(session_id) {
-        let mut manager = live.lock().unwrap_or_else(|error| error.into_inner());
-        merge_appui_out_of_band_row(
-            &mut manager,
-            session_id,
-            message,
-            seq,
-            EXTERNAL_RECORD_EVENT_KIND,
-        );
-        publish_appui_context_status(session_id, &manager);
-        if let Err(error) = persist_appui_context_snapshot(data_dir, session_id, &manager) {
-            warn!(
-                session = %session_id.0,
-                error = %error,
-                "failed to persist appui external-record context boundary"
-            );
-        }
-        return;
-    }
-
-    let persist_lock = appui_context_persist_lock(session_id);
-    let _persist_guard = persist_lock
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    match load_context_manager_snapshot(data_dir, &session_id.to_string()) {
-        Ok(Some(mut manager)) => {
-            merge_appui_out_of_band_row(
-                &mut manager,
-                session_id,
-                message,
-                seq,
-                EXTERNAL_RECORD_EVENT_KIND,
-            );
-            publish_appui_context_status(session_id, &manager);
-            if let Err(error) =
-                persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
-            {
-                warn!(
-                    session = %session_id.0,
-                    error = %error,
-                    "failed to persist appui external-record context snapshot"
-                );
-            }
-        }
-        Ok(None) => {}
-        Err(error) => {
-            warn!(
-                session = %session_id.0,
-                error = %error,
-                "context ledger snapshot unreadable; external record stays transcript-only"
-            );
-        }
-    }
-}
 
 fn replace_voice_user_message_content(messages: &mut [Message], transcript: Option<&str>) {
     let Some(transcript) = transcript.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -8764,6 +8668,10 @@ async fn ui_protocol_connection(
             UiCommand::SystemStatusGet(params) => {
                 handle_system_status_get(&ws, &state, id, params).await;
             }
+            UiCommand::ImStatusGet(params) => {
+                im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
+                    .await;
+            }
             UiCommand::ContentList(params) => {
                 handle_content_list(
                     &ws,
@@ -9950,6 +9858,10 @@ where
                 }
                 UiCommand::SystemStatusGet(params) => {
                     handle_system_status_get(&ws, &state, id, params).await;
+                }
+                UiCommand::ImStatusGet(params) => {
+                    im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
+                        .await;
                 }
                 UiCommand::ContentList(params) => {
                     handle_content_list(&ws, &state, &connection_headers, None, false, id, params)
@@ -14299,6 +14211,7 @@ fn enqueue_background_skill_action_jobs(
 async fn run_background_skill_action_job(
     registry: Arc<octos_agent::ToolRegistry>,
     queued: QueuedSkillActionJob,
+    permissions: &tokio::sync::watch::Receiver<u64>,
 ) {
     let supervisor = registry.supervisor();
     let task = match supervisor.get_task(&queued.task_id) {
@@ -14314,6 +14227,14 @@ async fn run_background_skill_action_job(
     };
     let cancel_token = supervisor.cancel_token(&queued.task_id);
     if cancel_token.is_cancelled() {
+        return;
+    }
+    // Admission is per job, after the exclusive slot and any preceding job.
+    if permissions.has_changed().unwrap_or(true) {
+        // A concurrent user cancellation or task removal is already terminal.
+        if let Err(error) = supervisor.cancel(&queued.task_id) {
+            debug!(task_id = %queued.task_id, %error, "queued skill action already retired");
+        }
         return;
     }
     supervisor.mark_running(&queued.task_id);
@@ -14397,6 +14318,7 @@ fn reserve_skill_action_batch() -> Result<tokio::sync::OwnedSemaphorePermit, Rpc
 async fn run_background_skill_action_batch(
     registry: Arc<octos_agent::ToolRegistry>,
     queued_jobs: Vec<QueuedSkillActionJob>,
+    permissions: tokio::sync::watch::Receiver<u64>,
     concurrency_class: octos_agent::ConcurrencyClass,
     _batch_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
@@ -14412,7 +14334,7 @@ async fn run_background_skill_action_batch(
     };
 
     for queued_job in queued_jobs {
-        run_background_skill_action_job(Arc::clone(&registry), queued_job).await;
+        run_background_skill_action_job(Arc::clone(&registry), queued_job, &permissions).await;
     }
 }
 
@@ -14548,6 +14470,9 @@ async fn raw_skill_action_invoke(
         params.profile_id.as_deref(),
         connection_profile_id,
     )?;
+    let permissions = state
+        .session_cache
+        .watch_session_generation(&params.session_id);
     let session_runtime = session_runtime_with_effective_permissions(
         state,
         &params.session_id,
@@ -14687,6 +14612,7 @@ async fn raw_skill_action_invoke(
             tokio::spawn(run_background_skill_action_batch(
                 registry,
                 queued_jobs,
+                permissions,
                 concurrency_class,
                 batch_permit,
             ));
@@ -22168,6 +22094,14 @@ async fn handle_raw_appui_rpc_with_identity(
             }
             Ok(json!({ "capabilities": capabilities }))
         }
+        #[cfg(unix)]
+        EDIT_OPEN | EDIT_SAVE => {
+            if !features.delivered_text_edit || features.stdio_transport {
+                Err(RpcError::method_not_supported(&request.method))
+            } else {
+                delivered_text::rpc(ws, state, request, connection_profile_id).await
+            }
+        }
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
             workspace_team_rpc::rpc(ws, state, request, connection_profile_id).await
         }
@@ -22923,6 +22857,9 @@ fn string_session_with_optional_topic(session_id: &str, topic: Option<&str>) -> 
 /// adding it here without a matching arm panics the `unreachable!`. Both point
 /// back to this one function.
 fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
+    if cfg!(unix) && matches!(method, EDIT_OPEN | EDIT_SAVE) {
+        return !stdio_transport;
+    }
     if method == APPUI_METHOD_REVIEW_START
         || method == APPUI_METHOD_TURN_STEER
         || is_autonomy_method(method)
@@ -23032,6 +22969,7 @@ fn session_ingress_callable_method(method: &str) -> bool {
             | APPUI_METHOD_SERVER_SHUTDOWN
             | octos_core::ui_protocol::methods::SESSION_LIST
             | octos_core::ui_protocol::methods::SYSTEM_STATUS_GET
+            | octos_core::ui_protocol::methods::IM_STATUS_GET
             | octos_core::ui_protocol::methods::CONTENT_LIST
             | octos_core::ui_protocol::methods::CONTENT_DELETE
             | octos_core::ui_protocol::methods::CONTENT_BULK_DELETE
@@ -23125,6 +23063,7 @@ fn validate_session_ingress_command_scope(
         | UiCommand::LaunchResolve(_)
         | UiCommand::SessionList(_)
         | UiCommand::SystemStatusGet(_)
+        | UiCommand::ImStatusGet(_)
         | UiCommand::ContentList(_)
         | UiCommand::ContentDelete(_)
         | UiCommand::ContentBulkDelete(_)
@@ -31521,7 +31460,17 @@ async fn handle_session_fork(
         return;
     };
 
-    let (new_key, copied) = {
+    let resolved_profile_id = params
+        .session_id
+        .profile_id()
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            connection_profile_id
+                .or(routed_profile_id)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| session_open_profiles().lookup(&params.session_id));
+    let (new_key, copied, inherit, fork_profile) = {
         let mut sessions_guard = sessions.lock().await;
         // Reserve the child key across the whole check-then-write: the
         // durable `session_known` check below cannot see a concurrent
@@ -31575,6 +31524,117 @@ async fn handle_session_fork(
             .copy_messages
             .map(|n| n as usize)
             .unwrap_or(usize::MAX);
+        // T-0751 (P1, N13/T-0746): the child inherits the parent's EXPLICIT
+        // permission selection — without a record the fresh key falls
+        // through to the Code defaults (workspace_write/allow), silently
+        // widening a read_only/deny parent. The child's record is persisted
+        // BEFORE fork publishes the transcript (a process interruption can
+        // never leave a durable child without its record), and the data dir
+        // comes from the held guard or the resolved runtime — never a
+        // contended fallback to the process cwd. A poisoned parent record
+        // refuses the fork; an orphan record after a failed fork is inert
+        // (it keys a session that does not exist).
+        let expected_child = params.session_id.fork_child(&params.new_chat_id);
+        let fork_profile = expected_child
+            .profile_id()
+            .map(ToOwned::to_owned)
+            .or_else(|| resolved_profile_id.clone());
+        // alan0x r3: after a restart the in-memory store is cold — a parent
+        // whose explicit selection lives only on disk must still be
+        // inherited. Load the durable record on a warm-cache miss; a poisoned
+        // record fails closed either way.
+        let inherit_data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+            .map(|runtime| runtime.data_dir.clone())
+            .unwrap_or_else(|| sessions_guard.data_dir());
+        let parent_state = session_permission_profiles()
+            .get_state_explicit(&params.session_id, fork_profile.as_deref())
+            .map(Some)
+            .unwrap_or_else(|| {
+                crate::runtime::session_permissions::load_session_permission(
+                    &inherit_data_dir,
+                    fork_profile.as_deref(),
+                    &params.session_id,
+                )
+                .transpose()
+            });
+        let inherit = match parent_state {
+            Some(parent_state) => {
+                let stored = match parent_state {
+                    Ok(stored) => stored,
+                    Err(error) => {
+                        drop(sessions_guard);
+                        let _ = send_rpc_error(
+                            ws,
+                            Some(id),
+                            RpcError::internal_error(format!(
+                                "{method}: failed to read the parent's permission profile: {}",
+                                error.detail
+                            ))
+                            .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                        );
+                        return;
+                    }
+                };
+                let data_dir = resolve_session_profile_runtime(state, fork_profile.as_deref())
+                    .map(|runtime| runtime.data_dir.clone())
+                    .unwrap_or_else(|| sessions_guard.data_dir());
+                let key = expected_child.clone();
+                let profile = fork_profile.clone();
+                let persisted = tokio::task::spawn_blocking(move || {
+                    crate::runtime::session_permissions::persist_session_permission(
+                        &data_dir,
+                        profile.as_deref(),
+                        &key,
+                        stored,
+                    )
+                })
+                .await;
+                if !matches!(persisted, Ok(Ok(()))) {
+                    drop(sessions_guard);
+                    let _ = send_rpc_error(
+                        ws,
+                        Some(id),
+                        RpcError::internal_error(format!(
+                            "{method}: failed to inherit the parent's permission profile"
+                        ))
+                        .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                    );
+                    return;
+                }
+                Some(stored)
+            }
+            None => None,
+        };
+        // alan0x r5 (P1): with no parent selection to inherit, clear any
+        // ORPHAN record a crashed earlier fork left for this child key
+        // BEFORE the transcript is published — a crash between publish and
+        // a post-hoc clear would leave a live child stuck on a stale
+        // profile, and a clear failure is refused rather than logged.
+        if inherit.is_none() {
+            let orphan_key = candidate_key.clone();
+            let orphan_profile = fork_profile.clone();
+            let data_dir = inherit_data_dir.clone();
+            let cleared = tokio::task::spawn_blocking(move || {
+                crate::runtime::session_permissions::clear_session_permission(
+                    &data_dir,
+                    orphan_profile.as_deref(),
+                    &orphan_key,
+                )
+            })
+            .await;
+            if !matches!(cleared, Ok(Ok(()))) {
+                drop(sessions_guard);
+                let _ = send_rpc_error(
+                    ws,
+                    Some(id),
+                    RpcError::internal_error(format!(
+                        "{method}: failed to clear a stale permission record for the child"
+                    ))
+                    .with_data(json!({ "kind": "fork_permission_inherit_failed" })),
+                );
+                return;
+            }
+        }
         let copied_upper = {
             let parent = sessions_guard.get_or_create(&params.session_id).await;
             parent.messages.len().min(copy)
@@ -31583,7 +31643,7 @@ async fn handle_session_fork(
             .fork(&params.session_id, &params.new_chat_id, copy)
             .await
         {
-            Ok(new_key) => (new_key, copied_upper as u32),
+            Ok(new_key) => (new_key, copied_upper as u32, inherit, fork_profile),
             Err(error) => {
                 drop(sessions_guard);
                 let _ = send_rpc_error(
@@ -31602,22 +31662,21 @@ async fn handle_session_fork(
     // as `session/open`'s record (a canonical child carries its own
     // profile; an unmaterialized runtime leaves parent and lookups on the
     // shared process-wide manager).
-    let resolved_profile_id = params
-        .session_id
-        .profile_id()
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            connection_profile_id
-                .or(routed_profile_id)
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| session_open_profiles().lookup(&params.session_id));
     if new_key.profile_id().is_none() {
         if let Some(profile_id) = resolved_profile_id.as_deref() {
             if resolve_session_profile_runtime(state, Some(profile_id)).is_some() {
                 session_open_profiles().record(new_key.clone(), profile_id);
             }
         }
+    }
+
+    if let Some(stored) = inherit {
+        session_permission_profiles().set(
+            new_key.clone(),
+            fork_profile.as_deref(),
+            stored.selection,
+            stored.approval_policy,
+        );
     }
 
     let result = octos_core::ui_protocol::SessionForkResult {
@@ -31922,7 +31981,14 @@ async fn handle_session_append_message(
         ..
     } = &outcome
     {
-        record_appui_context_manager_external_record(data_dir, &params.session_id, message, *seq);
+        if let Err(error) = record_appui_context_manager_external_record(
+            data_dir,
+            &params.session_id,
+            message,
+            *seq,
+        ) {
+            warn!(session = %params.session_id.0, %error, "failed to persist external-record context snapshot");
+        }
     }
 
     let (seq, thread_id) = match outcome {
@@ -37051,6 +37117,41 @@ fn expected_review_agent_count_for_profile(
         + usize::from(state.swarm_state.is_some())
 }
 
+fn native_review_tools(
+    runtime: &crate::runtime::SessionRuntime,
+) -> (
+    Arc<octos_agent::ToolRegistry>,
+    Arc<octos_agent::tools::mcp_agent::SessionDispatchPermissions>,
+) {
+    let mut tools = runtime.tools.snapshot_excluding(&[]);
+    crate::peers::session_tool_list::retain_session_tool_list(
+        &mut tools,
+        &runtime.profile.data_dir,
+        &runtime.session_key,
+    );
+    // Even with host filesystem access, review delegates get exactly the
+    // model-visible roster after profile and durable host tool filtering.
+    let external_permissions =
+        Arc::new(octos_agent::tools::mcp_agent::SessionDispatchPermissions {
+            effective: runtime.permissions,
+            sandbox: runtime.sandbox.clone(),
+            active_sandbox: runtime.tools.sandbox(),
+            scope: runtime.agent.session_scope().cloned(),
+            workspace: runtime.workspace_root.clone(),
+            tools: Default::default(),
+            allowed_tools: Some(
+                tools
+                    .specs_shared()
+                    .as_slice()
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect(),
+            ),
+            disallowed_tools: Vec::new(),
+        });
+    (Arc::new(tools), external_permissions)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_native_code_review_turn(
     ws: WsConnection,
@@ -37231,17 +37332,7 @@ async fn run_native_code_review_turn(
         &profile_id,
         &session_runtime.profile.data_dir,
     );
-    let tools = {
-        let mut tools = session_runtime.tools.snapshot_excluding(&[]);
-        // #2605: the host session's durable kernel tool list binds review
-        // specialists too.
-        crate::peers::session_tool_list::retain_session_tool_list(
-            &mut tools,
-            &session_runtime.profile.data_dir,
-            &session_id,
-        );
-        Arc::new(tools)
-    };
+    let (tools, external_permissions) = native_review_tools(&session_runtime);
     let agent_config = session_runtime.agent.agent_config();
     // UPCR follow-up to #1561: refresh named prompt segments (memory) on
     // the cached session agent BEFORE snapshotting — WS turns build a
@@ -37378,7 +37469,7 @@ async fn run_native_code_review_turn(
         &ledger,
         &session_id,
         &profile_id,
-        &workspace_root,
+        Arc::clone(&external_permissions),
         &objective,
         &target,
         &turn_id,
@@ -37391,7 +37482,7 @@ async fn run_native_code_review_turn(
         &ledger,
         &session_id,
         &profile_id,
-        &workspace_root,
+        external_permissions,
         &objective,
         &target,
         &turn_id,
@@ -37686,7 +37777,7 @@ fn maybe_spawn_cli_review_specialist(
     ledger: &Arc<UiProtocolLedger>,
     session_id: &SessionKey,
     profile_id: &str,
-    workspace_root: &Path,
+    permissions: Arc<octos_agent::tools::mcp_agent::SessionDispatchPermissions>,
     objective: &str,
     target: &str,
     turn_id: &TurnId,
@@ -37698,6 +37789,7 @@ fn maybe_spawn_cli_review_specialist(
     let Some((program, args)) = argv.split_first() else {
         return;
     };
+    let workspace_root = &permissions.workspace;
     let agent_id = format!("reviewer-cli-{}", short_turn_suffix(turn_id));
     let artifact_path = workspace_root.join(format!(".octos-review-{agent_id}.md"));
     let spec = SupervisedSpecialistSpec {
@@ -37739,9 +37831,13 @@ fn maybe_spawn_cli_review_specialist(
         match run_supervised_cli_specialist(
             default_agent_orchestrator(),
             &sink,
-            SupervisedCliSpecialist::new(spec, command)
-                .with_dispatch_policy(dispatch_policy)
-                .heartbeat_interval(std::time::Duration::from_secs(2)),
+            SupervisedCliSpecialist::new(
+                spec,
+                command,
+                crate::autonomy::specialist_runner::CliSpecialistAuthority::Session(permissions),
+            )
+            .with_dispatch_policy(dispatch_policy)
+            .heartbeat_interval(std::time::Duration::from_secs(2)),
         )
         .await
         {
@@ -37771,7 +37867,7 @@ fn maybe_spawn_mcp_review_specialist(
     ledger: &Arc<UiProtocolLedger>,
     session_id: &SessionKey,
     profile_id: &str,
-    workspace_root: &Path,
+    permissions: Arc<octos_agent::tools::mcp_agent::SessionDispatchPermissions>,
     objective: &str,
     target: &str,
     turn_id: &TurnId,
@@ -37779,6 +37875,7 @@ fn maybe_spawn_mcp_review_specialist(
     let Some(swarm_state) = state.swarm_state.as_ref() else {
         return;
     };
+    let workspace_root = &permissions.workspace;
     let agent_id = format!("reviewer-mcp-{}", short_turn_suffix(turn_id));
     let artifact_path = workspace_root.join(format!(".octos-review-{agent_id}.md"));
     let spec = SupervisedSpecialistSpec {
@@ -37820,7 +37917,7 @@ fn maybe_spawn_mcp_review_specialist(
         match run_supervised_mcp_specialist(
             default_agent_orchestrator(),
             &sink,
-            SupervisedMcpSpecialist::new(spec, backend, tool_name, task)
+            SupervisedMcpSpecialist::new(spec, backend, permissions, tool_name, task)
                 .with_dispatch_policy(dispatch_policy)
                 .timeout(timeout)
                 .heartbeat_interval(std::time::Duration::from_secs(2)),
@@ -38495,6 +38592,7 @@ print(f"{agent_id}: {finding}")
                 .cwd(workdir)
                 .timeout(std::time::Duration::from_secs(10))
                 .declared_artifact(&artifact_path),
+            crate::autonomy::specialist_runner::CliSpecialistAuthority::ProtocolFixture,
         )
         .heartbeat_interval(std::time::Duration::from_millis(150)),
     )
@@ -39606,6 +39704,38 @@ async fn run_standalone_turn(
             contracts.scopes.evict_turn(&session_id, &turn_id);
             return;
         }
+    };
+    #[cfg(unix)]
+    let _chat_writer = if let Some(root) = session_runtime.chat_root.as_deref() {
+        match delivered_text::admit_chat_writer(&state, &session_runtime, root).await {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                let kind = error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("runtime_unavailable");
+                try_emit_terminal(
+                    &turn_state,
+                    TerminalReason::Errored,
+                    &ws,
+                    &ledger,
+                    &session_id,
+                    &turn_id,
+                    Some((kind, &error.message)),
+                    None,
+                    steer_buffer.as_ref(),
+                    None,
+                )
+                .await
+                .unwrap_or_else(report_terminal_delivery_error);
+                contracts.scopes.evict_turn(&session_id, &turn_id);
+                return;
+            }
+        }
+    } else {
+        None
     };
     // #2244 — `on_turn_end` fires at this turn's terminal below (completed,
     // errored, or interrupted). On the done/error arms it fires BEFORE the

@@ -125,7 +125,10 @@ fn turn_send_file_tool(
     chat_records_dir: &Path,
     session: &str,
 ) -> octos_agent::SendFileTool {
-    let mut tool = octos_agent::SendFileTool::new(out_tx).with_base_dir(base);
+    let tool = octos_agent::SendFileTool::new(out_tx).with_base_dir(base);
+    #[cfg(unix)]
+    let tool = if chat.is_some() { tool.with_workspace_delivery_stamp() } else { tool };
+    let mut tool = tool;
     match chat {
         // Pinned to the admitted folder, not to where the path resolves now,
         // so a folder replaced since is refused.

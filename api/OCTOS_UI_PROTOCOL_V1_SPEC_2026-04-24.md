@@ -614,11 +614,18 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
 - `session/list`, `session/snapshot`, `session/messages_page`,
   `session/status.get`, `session/files.list`, `session/tasks.list`,
   `session/workspace.get`, `session/title.set`, `session/delete`
+- `session/delivered_text/open` and `session/delivered_text/save` (gate
+  `session.delivered_text.edit.v1`, UPCR-2026-R36BA863C). On a local Unix
+  WebSocket, a confirmed writable Chat can edit a delivered Markdown or CSV
+  original when Core can coordinate its writers. An identical save returns
+  its durable receipt across reconnects and permission changes. See the
+  [edit contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT.md).
 - `session/files/read` (gate `session.files.read.v1`, accepted `UPCR-2026-057`)
 - `workspace/list`, `workspace/register`, `workspace/get`, `session/create` (gate `workspace.session_refs.v1`, accepted `UPCR-2026-060`)
 - `catalog/bootstrap` (gate `catalog.bootstrap.v1`, UPCR-2026-R9631FCFB)
 - `session/chat/create` (gate `session.chat_workspace.v1`, UPCR-2026-R1EFC56A3)
 - `system/status.get`
+- `im/status/get` (UPCR-2026-R0181A057)
 - `content/list`, `content/delete`, `content/bulk_delete`
 - `memory/overview`, `memory/entity`, `cron/create`, `cron/delete`, `cron/list`, `cron/toggle`
 - `memory/search`, `memory/load`, `memory/ingest`, `memory/request`,
@@ -1495,6 +1502,12 @@ Purpose:
 
 - start the server-owned product code-review workflow for a session
 - let the backend choose and supervise native/CLI/MCP specialist agents
+- the server binds external review workers to the session permissions and tool
+  list before dispatch. An adapter that cannot enforce these limits produces a
+  failed specialist record before execution. Every review has a tool list, even
+  for an unscoped full-access session. Raw CLI and built-in HTTP/stdio MCP
+  reviewers cannot bind it. Native reviewers and permission-aware adapters can
+  still participate.
 - expose progress through the existing `turn/*`, `task/*`, and `agent/*`
   notification surfaces
 
@@ -2201,6 +2214,9 @@ Clients must use that method list to enable or disable slash commands.
   is `{ action_id, ok, batch_id, jobs }`; each `job_id` equals its supervised
   `task_id`, and `skill/action/job/updated` is derived from that task's state
   transitions
+- each queued job checks the session permission generation before it starts. A
+  change since admission cancels the job, including remaining items in a batch.
+  The cancellation appears in job reads, lists, and update notifications.
 - background actions require `skill.action_jobs.v1`; direct invocation without
   that negotiated capability fails with `method_not_supported`
 
@@ -2703,6 +2719,30 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   (`handlers.rs:2592`).
 - Errors: `internal_error` on JSON serialization failure (no addressable
   resource).
+
+#### `im/status/get`
+
+- Gate: none (WS-native; advertised through `supported_methods` so an older
+  server simply lacks it — UPCR-2026-R0181A057).
+- Params type: `ImStatusGetParams` — `{ scope?: "global" }`; empty means the
+  caller's own scope.
+- Result type: `ImStatusGetResult` — `{ observed_at, config_display_path,
+  bots: ImBotStatus[] }`. A point-in-time, redacted, read-only snapshot:
+  the query never triggers a poll, probe send, redelivery, config reload
+  or write. Unknowns are `null`; an unconfigured serve answers `bots: []`.
+  Per-bot `state` is `connecting | ok | error | unreachable` (unreachable:
+  no successful Telegram poll for three poll cycles). For Feishu webhooks,
+  `ok` describes the local callback listener and `unreachable` means it
+  stopped with `callback_stopped`. Idle time has no bearing on listener state.
+  `last_error` is a stable code
+  (`auth_failed`, `poll_unreachable`, `rate_limited`, `callback_stopped`,
+  `delivery_unconfirmed`, `internal`), never raw API text.
+- Authorization: an admin connection gets the global view; a profile-scoped
+  connection gets only bots with bindings targeting its profile, filtered
+  server-side. `scope: "global"` from a profile-scoped connection fails
+  with `im_status_scope_forbidden` — never disguised as an empty snapshot.
+- Privacy: no tokens, env names/values, allowed-sender lists, raw
+  sender/chat ids, message bodies or approval payloads leave the server.
 
 #### `content/list`
 

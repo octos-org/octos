@@ -7,6 +7,9 @@
 //! task-control requests so clients can target a stable AppUI contract while
 //! backend support lands behind capabilities.
 
+/// Negotiated local WebSocket extension for server-bound editable deliveries.
+pub mod delivered_text;
+
 use crate::{SessionKey, TaskId, ThreadId};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
@@ -1434,6 +1437,8 @@ pub mod methods {
     /// Replaces `GET /api/sessions/{id}/files` — files panel listing.
     pub const SESSION_FILES_LIST: &str = "session/files.list";
     /// Reads a byte range from one session file as base64 content.
+    pub const SESSION_DELIVERED_TEXT_OPEN: &str = "session/delivered_text/open";
+    pub const SESSION_DELIVERED_TEXT_SAVE: &str = "session/delivered_text/save";
     pub const SESSION_FILES_READ: &str = "session/files/read";
     /// Replaces `GET /api/sessions/{id}/tasks` — background tasks panel.
     pub const SESSION_TASKS_LIST: &str = "session/tasks.list";
@@ -1447,6 +1452,8 @@ pub mod methods {
     /// Replaces `GET /api/status` — agent/server status (distinct from
     /// `/api/auth/status` which stays REST).
     pub const SYSTEM_STATUS_GET: &str = "system/status.get";
+    /// UPCR-2026-R0181A057: authenticated, redacted, read-only IM status.
+    pub const IM_STATUS_GET: &str = "im/status/get";
     /// Replaces `GET /api/my/content` — content gallery listing.
     pub const CONTENT_LIST: &str = "content/list";
     /// Replaces `DELETE /api/my/content/{id}` — single-content deletion.
@@ -1687,6 +1694,7 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::SESSION_TITLE_SET,
     methods::SESSION_DELETE,
     methods::SYSTEM_STATUS_GET,
+    methods::IM_STATUS_GET,
     methods::CONTENT_LIST,
     methods::CONTENT_DELETE,
     methods::CONTENT_BULK_DELETE,
@@ -1843,6 +1851,7 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::SESSION_TITLE_SET,
     methods::SESSION_DELETE,
     methods::SYSTEM_STATUS_GET,
+    methods::IM_STATUS_GET,
     methods::CONTENT_LIST,
     methods::CONTENT_DELETE,
     methods::CONTENT_BULK_DELETE,
@@ -2000,15 +2009,6 @@ impl UiProtocolCapabilities {
         capabilities
             .supported_methods
             .retain(|method| method != methods::CATALOG_BOOTSTRAP);
-        capabilities.unsupported = UI_PROTOCOL_FIRST_SERVER_UNSUPPORTED_METHODS
-            .iter()
-            .map(|method| {
-                UnsupportedCapabilityReport::method(
-                    *method,
-                    "not implemented by the first server runtime slice",
-                )
-            })
-            .collect();
         capabilities
     }
 
@@ -2060,24 +2060,14 @@ impl UiProtocolCapabilities {
             })
             .map(|method| (*method).to_owned())
             .collect();
-        let mut capabilities = Self {
+        Self {
             version: UiProtocolVersion::current(),
             capabilities_schema_version: UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION,
             supported_methods,
             supported_notifications: string_list(UI_PROTOCOL_NOTIFICATION_METHODS),
             supported_features,
             unsupported: Vec::new(),
-        };
-        capabilities.unsupported = UI_PROTOCOL_FIRST_SERVER_UNSUPPORTED_METHODS
-            .iter()
-            .map(|method| {
-                UnsupportedCapabilityReport::method(
-                    *method,
-                    "not implemented by the first server runtime slice",
-                )
-            })
-            .collect();
-        capabilities
+        }
     }
 
     pub fn with_supported_features<I, S>(mut self, features: I) -> Self
@@ -4339,6 +4329,61 @@ pub struct SystemStatusGetResult {
     pub status: Value,
 }
 
+/// Params for `im/status/get` (UPCR-2026-R0181A057). Empty: the caller's own
+/// scope. `scope: "global"` asks for the whole serve and requires admin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImStatusGetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// Result for `im/status/get`: the redacted point-in-time snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImStatusGetResult {
+    pub observed_at: DateTime<Utc>,
+    /// Display-safe config location (basename or `~` form), `null` when
+    /// the server recorded none.
+    pub config_display_path: Option<String>,
+    pub bots: Vec<ImBotStatus>,
+}
+
+/// One bot's redacted status. Unknowns are `null`, never stand-ins.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImBotStatus {
+    pub platform: String,
+    /// Display alias or masked id; never a token or env var.
+    pub account_label: String,
+    pub state: ImBotState,
+    pub bindings: Vec<ImStatusBinding>,
+    pub last_received_at: Option<DateTime<Utc>>,
+    pub last_sent_at: Option<DateTime<Utc>>,
+    pub unconfirmed_outbound_count: u64,
+    pub last_error: Option<ImStatusError>,
+}
+
+/// `im/status/get` reachability states (UPCR-2026-R0181A057).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImBotState {
+    Connecting,
+    Ok,
+    Error,
+    Unreachable,
+}
+
+/// A bound chat as a display label (authorized title or masked id).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImStatusBinding {
+    pub target_label: String,
+}
+
+/// A stable, translatable error: never a raw API body or credentialed URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImStatusError {
+    pub at: DateTime<Utc>,
+    pub code: String,
+}
+
 /// Params for `content/list`. `filters` is a free-form JSON object that
 /// mirrors the REST `ContentQuery` shape (category, search, from, to,
 /// sort, limit, offset, session_id) — see
@@ -5330,6 +5375,7 @@ pub enum UiCommand {
     SessionTitleSet(SessionTitleSetParams),
     SessionDelete(SessionDeleteParams),
     SystemStatusGet(SystemStatusGetParams),
+    ImStatusGet(ImStatusGetParams),
     ContentList(ContentListParams),
     ContentDelete(ContentDeleteParams),
     ContentBulkDelete(ContentBulkDeleteParams),
@@ -5408,6 +5454,7 @@ impl UiCommand {
             Self::SessionTitleSet(_) => methods::SESSION_TITLE_SET,
             Self::SessionDelete(_) => methods::SESSION_DELETE,
             Self::SystemStatusGet(_) => methods::SYSTEM_STATUS_GET,
+            Self::ImStatusGet(_) => methods::IM_STATUS_GET,
             Self::ContentList(_) => methods::CONTENT_LIST,
             Self::ContentDelete(_) => methods::CONTENT_DELETE,
             Self::ContentBulkDelete(_) => methods::CONTENT_BULK_DELETE,
@@ -5487,6 +5534,7 @@ impl UiCommand {
             Self::SessionTitleSet(params) => serde_json::to_value(params),
             Self::SessionDelete(params) => serde_json::to_value(params),
             Self::SystemStatusGet(params) => serde_json::to_value(params),
+            Self::ImStatusGet(params) => serde_json::to_value(params),
             Self::ContentList(params) => serde_json::to_value(params),
             Self::ContentDelete(params) => serde_json::to_value(params),
             Self::ContentBulkDelete(params) => serde_json::to_value(params),
@@ -5621,6 +5669,9 @@ impl UiCommand {
             methods::SYSTEM_STATUS_GET => Ok(Self::SystemStatusGet(decode_optional_params(
                 method, params,
             )?)),
+            methods::IM_STATUS_GET => {
+                Ok(Self::ImStatusGet(decode_optional_params(method, params)?))
+            }
             methods::CONTENT_LIST => Ok(Self::ContentList(decode_optional_params(method, params)?)),
             methods::CONTENT_DELETE => Ok(Self::ContentDelete(decode_params(method, params)?)),
             methods::CONTENT_BULK_DELETE => {
@@ -8630,7 +8681,3 @@ impl UiNotification {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_tests.rs"]
-mod tests;

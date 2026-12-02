@@ -1676,6 +1676,23 @@ async fn read_with_meta(path: &Path, root: Option<&Path>) -> std::io::Result<(St
     .unwrap_or_else(|e| Err(std::io::Error::other(e)))
 }
 
+#[cfg(unix)]
+tokio::task_local! { static CHAT_WRITER: std::sync::Arc<std::fs::File>; }
+
+/// A blocking filesystem mutation may outlive its cancelled Tokio caller.
+/// Keep the current Chat writer lease on the worker until the syscall returns.
+pub fn spawn_file_write<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    #[cfg(unix)]
+    let lease = CHAT_WRITER.try_with(std::sync::Arc::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let _lease = lease;
+        work()
+    })
+}
+
 /// Write content to a file, atomically rejecting symlinks via O_NOFOLLOW on Unix.
 ///
 /// Eliminates the TOCTOU race between `reject_symlink` and `tokio::fs::write`.
@@ -1688,7 +1705,7 @@ pub async fn write_no_follow(path: &Path, content: &[u8]) -> std::io::Result<()>
     }
     let path = path.to_owned();
     let content = content.to_owned();
-    tokio::task::spawn_blocking(move || {
+    spawn_file_write(move || {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -1753,7 +1770,7 @@ pub(crate) async fn write_no_follow_checked(
     }
     let path = path.to_owned();
     let content = content.to_owned();
-    tokio::task::spawn_blocking(move || {
+    spawn_file_write(move || {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         // No create, no truncate — we must inspect the descriptor before
