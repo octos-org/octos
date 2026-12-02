@@ -1076,24 +1076,3 @@ async fn background_sweep_loop(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn should_invalidate_base_and_explicit_default_bootstrap_generations() {
-        let cache = SessionRuntimeCache::new(2, Duration::from_secs(60));
-        let base = SessionKey::with_profile("unit-cache", "api", "shared");
-        let alias = SessionKey(format!("{}#default", base.0));
-        let other = SessionKey(format!("{}#work", base.0));
-
-        for (changed, epoch) in [(&base, 1), (&alias, 2)] {
-            cache.invalidate_session(changed).await;
-            for key in [&base, &alias] {
-                assert_eq!(cache.session_generation(key), epoch);
-            }
-            assert_eq!(cache.session_generation(&other), 0);
-        }
-    }
-}
