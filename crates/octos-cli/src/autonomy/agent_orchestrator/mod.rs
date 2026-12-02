@@ -191,21 +191,6 @@ fn goal_task_settle_backoff(attempt: u32) -> std::time::Duration {
     capped.min(std::time::Duration::from_secs(2))
 }
 
-/// #2055 review round 7 (W2) — the single source of binding generations: a
-/// process-wide monotonic counter, so a generation value can never repeat
-/// for any entry, ever — including a remove-then-re-stash of the SAME task
-/// id, which per-entry arithmetic restarted at zero (the ABA that let an old
-/// hold's release steal the new incarnation's live flight). Production task
-/// ids are fresh UUIDv7s today, but the monotonic counter also pre-covers
-/// the same-id restoration path #2056 tracks.
-///
-/// u64 wrap is a non-concern by arithmetic: at a million stashes per second
-/// the counter takes about 5.8 × 10^5 years (~585 millennia) to wrap.
-fn next_goal_task_binding_generation() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 /// #2055/#2054 — everything the ledger I/O for one task's row needs, captured
 /// at registration-stash time so BOTH the offloaded row creation and any
 /// later settle can run without re-entering orchestrator state: the FK-parent
@@ -225,53 +210,9 @@ struct GoalTaskLedgerBinding {
     /// state, so a legitimately long-running task can never be purged
     /// mid-flight, and a redelivery no-op never refreshes the clock.
     retained_since: Option<std::time::Instant>,
-    /// #2055 review round 4 — chain-staleness fence. A settle chain captures
-    /// the generation it was started under and re-checks presence AND
-    /// generation immediately before EVERY write attempt; a re-registration
-    /// re-stashes with a fresh generation, and removal (success or purge)
-    /// deletes the entry, so a stale chain dies at its next check instead of
-    /// writing after its sleep.
-    ///
-    /// Round 7 (W2) — generations come from ONE process-wide monotonic
-    /// counter ([`next_goal_task_binding_generation`]), never from per-entry
-    /// arithmetic: a remove-then-re-stash of the same task id used to
-    /// restart at zero, so an old generation-0 hold could match the new
-    /// incarnation (ABA) and its release could steal a live flight.
-    generation: u64,
-    /// #2055 review round 5 — settle flights currently holding this entry:
-    /// incremented under the map lock at the moment settle work is enqueued,
-    /// decremented (generation-matched) when the chain ends in success or
-    /// budget exhaustion. The purge NEVER drops an entry with a flight in
-    /// progress, however expired — the staleness fence would otherwise kill
-    /// a queued/backing-off correction whose window expired mid-flight
-    /// (`TaskTerminalGuard` clears liveness BEFORE the final transition, so
-    /// liveness alone cannot protect it).
-    in_flight: u32,
 }
 
 impl GoalTaskLedgerBinding {
-    /// Build a binding that has NOT been stashed yet: `generation` and
-    /// `in_flight` carry placeholder values here (round 8 — the one place
-    /// they appear) because the single stash point,
-    /// [`InProcessAgentOrchestrator::stash_goal_task_binding`], assigns
-    /// both authoritatively when the binding enters the map.
-    fn new_unstashed(
-        goal_row: octos_fleet::Goal,
-        title: String,
-        assigned_peer: Option<String>,
-        profile_data_dir: PathBuf,
-    ) -> Self {
-        Self {
-            goal_row,
-            title,
-            assigned_peer,
-            profile_data_dir,
-            retained_since: None,
-            generation: 0,
-            in_flight: 0,
-        }
-    }
-
     /// #2056 — the binding a supervisor task maps to, derived identically at
     /// registration and at boot reconciliation so a reconciled row cannot
     /// carry a different title or peer identity than the live path would have
@@ -285,42 +226,17 @@ impl GoalTaskLedgerBinding {
     ) -> Self {
         let assigned_peer = (task.tool_name == "native_agent" && !task.tool_call_id.is_empty())
             .then(|| task.tool_call_id.clone());
-        Self::new_unstashed(
+        Self {
             goal_row,
-            task.tool_name.clone(),
+            title: task.tool_name.clone(),
             assigned_peer,
             profile_data_dir,
-        )
+            retained_since: None,
+        }
     }
 
     fn ledger_path(&self) -> PathBuf {
         InProcessAgentOrchestrator::goal_ledger_path(&self.profile_data_dir, &self.goal_row.goal_id)
-    }
-}
-
-/// #2055 review round 6 (V2b), ownership reworked in round 7 — THE one
-/// release point for a settle-attempt flight hold. Constructed by whoever
-/// SCHEDULES the attempt (the enqueue for attempt 0, the previous attempt's
-/// re-arm for every retry) and HANDED THROUGH the timer future and the
-/// blocking closure into the core, it releases the hold on EVERY fate of
-/// the attempt via `Drop` — success, budget exhaustion, fence-kill,
-/// panic-unwind, and a future dropped before it ever ran — so no exit can
-/// skip the release and no exit can release twice. The release is
-/// generation-matched inside
-/// [`InProcessAgentOrchestrator::release_goal_task_settle_flight`], so a
-/// hold whose entry was removed or re-stashed (the fence-kill cases) is a
-/// harmless no-op: the hold physically died with the old entry, and the new
-/// incarnation's accounting is never touched.
-struct GoalTaskSettleFlightGuard {
-    orchestrator: InProcessAgentOrchestrator,
-    task_id: String,
-    generation: u64,
-}
-
-impl Drop for GoalTaskSettleFlightGuard {
-    fn drop(&mut self) {
-        self.orchestrator
-            .release_goal_task_settle_flight(&self.task_id, self.generation);
     }
 }
 
@@ -6585,16 +6501,12 @@ impl InProcessAgentOrchestrator {
             );
             return;
         };
-        let mut binding =
+        let binding =
             GoalTaskLedgerBinding::for_task(goal_row, task, profile_data_dir.to_path_buf());
         // Stash BEFORE the offload so a terminal racing in can already
         // resolve the binding; the settle write sequence converges with the
-        // creation in either order. A re-stash (same task id) carries a
-        // FRESH generation from the process-wide counter, so any settle
-        // chain started under a previous incarnation dies at its next
-        // pre-write check — and no removed incarnation's generation can
-        // ever be reused (round 7, W2).
-        binding.generation = self.stash_goal_task_binding(&task.id, binding.clone());
+        // creation in either order.
+        self.stash_goal_task_binding(&task.id, binding.clone(), true);
         let task_id = task.id.clone();
         offload_goal_ledger_io(move || {
             Self::record_goal_task_row_blocking(&binding, &task_id);
@@ -6626,53 +6538,21 @@ impl InProcessAgentOrchestrator {
             .map(goal_ledger_row)
     }
 
-    /// #2055 review round 7 (W2) — THE one stash point: assigns the entry's
-    /// generation from the process-wide monotonic counter and inserts it
-    /// (replacing any previous incarnation, whose flight accounting dies
-    /// with it). Returns the assigned generation. Shared by production
-    /// registration and the ABA test, so the assignment rule cannot drift.
-    fn stash_goal_task_binding(&self, task_id: &str, binding: GoalTaskLedgerBinding) -> u64 {
-        self.stash_goal_task_binding_inner(task_id, binding, true)
-            .expect("a replacing stash always installs an entry")
-    }
-
-    /// #2056 — stash ONLY when `task_id` has no entry, returning the assigned
-    /// generation (or `None` when one is already present). Used by the boot
-    /// reconciliation sweep: an existing entry means a LIVE incarnation owns
-    /// this task's settle chain, and replacing it would bump the generation
-    /// and kill that chain at its next staleness-fence check. At a genuine
-    /// process boot the map is empty, so the sweep always installs; on a
-    /// mid-process restore (the WS turn path re-restores a shared session
-    /// ledger every turn) this is what keeps the sweep off live chains.
-    fn stash_goal_task_binding_if_absent(
+    /// Stash `binding` for `task_id`. With `replace_existing = false` an
+    /// existing entry is left alone and `false` is returned (#2056: the boot
+    /// reconciliation sweep must not replace a live incarnation's binding).
+    fn stash_goal_task_binding(
         &self,
         task_id: &str,
         binding: GoalTaskLedgerBinding,
-    ) -> Option<u64> {
-        self.stash_goal_task_binding_inner(task_id, binding, false)
-    }
-
-    /// The single generation-assignment point behind both stash entry points
-    /// (round 7's W2 invariant: generations come from ONE process-wide
-    /// monotonic counter, assigned at ONE place, so a removed incarnation's
-    /// generation can never be reused). `replace_existing = false` leaves an
-    /// existing entry — and its in-flight accounting — completely untouched,
-    /// consuming no generation.
-    fn stash_goal_task_binding_inner(
-        &self,
-        task_id: &str,
-        mut binding: GoalTaskLedgerBinding,
         replace_existing: bool,
-    ) -> Option<u64> {
+    ) -> bool {
         let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
         if !replace_existing && bindings.contains_key(task_id) {
-            return None;
+            return false;
         }
-        let generation = next_goal_task_binding_generation();
-        binding.generation = generation;
-        binding.in_flight = 0;
         bindings.insert(task_id.to_owned(), binding);
-        Some(generation)
+        true
     }
 
     /// #2055 — the blocking half of [`Self::record_goal_task_registration`]:
@@ -6904,12 +6784,8 @@ impl InProcessAgentOrchestrator {
                 task,
                 profile_data_dir.to_owned(),
             );
-            if self
-                .stash_goal_task_binding_if_absent(&row.task_id, binding)
-                .is_none()
-            {
-                // A live incarnation already owns this task's settle chain;
-                // re-stashing would bump the generation and kill it.
+            if !self.stash_goal_task_binding(&row.task_id, binding, false) {
+                // A live incarnation already owns this task's binding.
                 continue;
             }
             // Re-drive the ONE settle path with the restored task snapshot.
@@ -6957,13 +6833,6 @@ impl InProcessAgentOrchestrator {
     /// Fidelity note: cancellation settles as `"failed"` — the ledger keeps
     /// the #2054 status vocabulary; the two are distinguishable only through
     /// the persisted authority rank.
-    ///
-    /// Round 5 ordering note: the flight mark is taken ATOMICALLY with the
-    /// binding fetch, BEFORE the retention purge runs — an expired
-    /// correction whose settle is being enqueued right now must not be
-    /// purged out from under its own chain (`TaskTerminalGuard` clears
-    /// liveness before the final transition, so the liveness consult alone
-    /// cannot protect it).
     pub(crate) fn settle_goal_task_row_from_change(&self, task: &octos_agent::BackgroundTask) {
         let Some((authority, remove_on_success)) = terminal_settle_authority(task) else {
             return;
@@ -6972,83 +6841,18 @@ impl InProcessAgentOrchestrator {
         // is taken as an OWNING guard (round 7): it rides the offload
         // closure into the blocking core, so even a closure that never runs
         // (pool/runtime shutdown) releases it on drop.
-        let fetched = {
-            let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-            match bindings.get_mut(&task.id) {
-                Some(entry) => {
-                    entry.in_flight += 1;
-                    let flight = GoalTaskSettleFlightGuard {
-                        orchestrator: self.clone(),
-                        task_id: task.id.clone(),
-                        generation: entry.generation,
-                    };
-                    Some((entry.clone(), flight))
-                }
-                None => None,
-            }
-        };
-        // Opportunistic retention purge AFTER the flight mark (see doc note).
-        self.purge_expired_goal_task_bindings();
-        let Some((binding, flight)) = fetched else {
+        let Some(binding) = lock_unpoisoned(&self.shared.goal_task_ledger_bindings)
+            .get(&task.id)
+            .cloned()
+        else {
             return;
         };
+        self.purge_expired_goal_task_bindings();
         let this = self.clone();
         let task_id = task.id.clone();
         offload_goal_ledger_io(move || {
-            this.settle_goal_task_row_blocking(
-                &binding,
-                &task_id,
-                authority,
-                remove_on_success,
-                0,
-                flight,
-            );
+            this.settle_goal_task_row_blocking(&binding, &task_id, authority, remove_on_success);
         });
-    }
-
-    /// #2055 review round 5 — release one settle flight on `task_id`,
-    /// generation-matched: a re-stashed entry (bumped generation) starts its
-    /// own flight accounting, and a stale chain's release must not touch it.
-    fn release_goal_task_settle_flight(&self, task_id: &str, generation: u64) {
-        let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-        if let Some(entry) = bindings.get_mut(task_id)
-            && entry.generation == generation
-        {
-            entry.in_flight = entry.in_flight.saturating_sub(1);
-        }
-    }
-
-    /// #2055 review round 6 (V2a) — take one settle-flight hold on
-    /// `task_id`, generation-matched. Used at enqueue for attempt 0 and by
-    /// the retry re-arm to take the NEXT attempt's hold BEFORE the current
-    /// attempt's guard releases its own, so `in_flight` never touches zero
-    /// across the backoff gap and the purge cannot kill a chain between
-    /// attempts.
-    ///
-    /// Round 7 — returns the OWNING [`GoalTaskSettleFlightGuard`] rather
-    /// than a bare flag: the guard travels through the timer future and the
-    /// `spawn_blocking` closure into the blocking core, so the hold is
-    /// released on EVERY fate of the scheduled attempt — including a future
-    /// dropped before it ever runs (runtime shutdown) — closing the orphan
-    /// window between acquisition and core entry. `None` means the entry is
-    /// gone or re-stashed: the chain is already dead.
-    fn acquire_goal_task_settle_flight(
-        &self,
-        task_id: &str,
-        generation: u64,
-    ) -> Option<GoalTaskSettleFlightGuard> {
-        let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-        match bindings.get_mut(task_id) {
-            Some(entry) if entry.generation == generation => {
-                entry.in_flight += 1;
-                Some(GoalTaskSettleFlightGuard {
-                    orchestrator: self.clone(),
-                    task_id: task_id.to_owned(),
-                    generation,
-                })
-            }
-            _ => None,
-        }
     }
 
     /// #2054 — the blocking half of the change-feed settle. SELF-SUFFICIENT:
@@ -7060,182 +6864,68 @@ impl InProcessAgentOrchestrator {
     /// (see [`octos_fleet::TaskSettleAuthority`]). An `Ok(false)` from the
     /// ranked write is a normal no-op (redelivery or an outranked write).
     ///
-    /// Staleness fence (round 4): before EVERY write attempt — the first and
-    /// each retry re-entry — the chain re-checks that the binding is still
-    /// present under the generation it captured; otherwise it dies. This
-    /// stops redundant work and duplicate chains (removal or a
-    /// re-registration bump kills survivors at their next check), not
-    /// corruption: the ranked write itself is order-safe, and a
-    /// completion-correction arriving after a purge would be a semantically
-    /// legitimate late correction that simply no longer has a binding to
-    /// route it.
-    ///
-    /// Bounded retry (round 3): `open_with_busy_retry` covers only the OPEN,
-    /// a write can still exhaust the busy handler, and cancellation emits
-    /// exactly ONE change event — so a transiently-failed settle would
-    /// otherwise leave the row `running` forever. On failure the SAME settle
-    /// re-arms through an async `tokio::time::sleep` backoff and a fresh
-    /// `spawn_blocking`. The retry chain itself parks no sleeps on the
-    /// blocking pool (the backoff rides the executor timer; without a
-    /// runtime the bounded chain runs inline on the caller's non-executor
-    /// thread) — `open_with_busy_retry`'s own 50ms inter-attempt sleeps DO
-    /// run on the blocking pool, by design: that is where sleeping is
-    /// allowed. At most [`GOAL_TASK_SETTLE_ATTEMPTS`] attempts.
+    /// Bounded retry: `open_with_busy_retry` covers only the OPEN, a write can
+    /// still exhaust the busy handler, and cancellation emits exactly ONE
+    /// change event — so a failed settle is retried up to
+    /// [`GOAL_TASK_SETTLE_ATTEMPTS`] times with [`goal_task_settle_backoff`].
     fn settle_goal_task_row_blocking(
         &self,
         binding: &GoalTaskLedgerBinding,
         task_id: &str,
         authority: octos_fleet::TaskSettleAuthority,
         remove_on_success: bool,
-        attempt: u32,
-        flight: GoalTaskSettleFlightGuard,
     ) {
-        // Round 6 (V2b) / round 7 — this attempt's flight hold is released
-        // on EVERY exit path (success, exhaustion, fence-kill,
-        // panic-unwind) by the RECEIVED guard's Drop, and nowhere else: one
-        // release point, exactly once per attempt. The guard was
-        // constructed by whoever SCHEDULED the attempt — the enqueue for
-        // attempt 0, the previous attempt's re-arm for a retry — and rode
-        // the timer future / closure here, so an attempt that never runs
-        // (dropped future, pool shutdown) still releases on drop.
-        let _flight_guard = flight;
-        // Staleness fence — see the doc comment.
-        {
-            let bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-            if bindings.get(task_id).map(|entry| entry.generation) != Some(binding.generation) {
-                tracing::debug!(
-                    task_id,
-                    goal_id = %binding.goal_row.goal_id,
-                    attempt,
-                    "goal task-row settle chain is stale (binding removed or re-stashed); dying"
-                );
-                return;
-            }
-        }
         let ledger_dir = Self::goal_ledger_dir(&binding.profile_data_dir);
-        let now = now_ms_u64();
-        let seed_row = running_task_row(
-            task_id.to_owned(),
-            binding.goal_row.goal_id.clone(),
-            binding.title.clone(),
-            binding.assigned_peer.clone(),
-            now,
-        );
-        let written = std::fs::create_dir_all(&ledger_dir)
-            .map_err(|error| eyre::eyre!("ledger dir unavailable: {error}"))
-            .and_then(|()| octos_fleet::GoalLedger::open_with_busy_retry(binding.ledger_path()))
-            .and_then(|ledger| {
-                ledger.create_goal_if_absent(&binding.goal_row)?;
-                ledger.create_task_if_absent(&seed_row)?;
-                ledger.settle_task_status(task_id, authority, now)
-            });
-        match written {
-            Ok(moved) => {
-                let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
-                // Every map mutation below is generation-gated (round 5): a
-                // re-stash between this chain's fence and its success means
-                // the entry — and its flight accounting — belongs to the new
-                // incarnation, which this chain must not touch.
-                match bindings.get_mut(task_id) {
-                    Some(entry) if entry.generation == binding.generation => {
-                        if remove_on_success {
-                            bindings.remove(task_id);
-                        } else {
-                            // Provisional failure settled: the binding stays
-                            // purely as the correction window. Stamp the
-                            // purge clock ONCE — a redelivery no-op must not
-                            // extend retention. The flight hold is released
-                            // by `_flight_guard`, like every other exit.
-                            entry
-                                .retained_since
-                                .get_or_insert_with(std::time::Instant::now);
-                        }
+        for attempt in 0..GOAL_TASK_SETTLE_ATTEMPTS {
+            let now = now_ms_u64();
+            let seed_row = running_task_row(
+                task_id.to_owned(),
+                binding.goal_row.goal_id.clone(),
+                binding.title.clone(),
+                binding.assigned_peer.clone(),
+                now,
+            );
+            let written = std::fs::create_dir_all(&ledger_dir)
+                .map_err(|error| eyre::eyre!("ledger dir unavailable: {error}"))
+                .and_then(|()| octos_fleet::GoalLedger::open_with_busy_retry(binding.ledger_path()))
+                .and_then(|ledger| {
+                    ledger.create_goal_if_absent(&binding.goal_row)?;
+                    ledger.create_task_if_absent(&seed_row)?;
+                    ledger.settle_task_status(task_id, authority, now)
+                });
+            match written {
+                Ok(moved) => {
+                    let mut bindings = lock_unpoisoned(&self.shared.goal_task_ledger_bindings);
+                    if remove_on_success {
+                        bindings.remove(task_id);
+                    } else if let Some(entry) = bindings.get_mut(task_id) {
+                        entry
+                            .retained_since
+                            .get_or_insert_with(std::time::Instant::now);
                     }
-                    _ => {}
+                    drop(bindings);
+                    tracing::debug!(
+                        task_id,
+                        goal_id = %binding.goal_row.goal_id,
+                        authority = ?authority,
+                        moved,
+                        remove_on_success,
+                        attempt,
+                        "goal task-row terminal settle"
+                    );
+                    return;
                 }
-                drop(bindings);
-                tracing::debug!(
-                    task_id,
-                    goal_id = %binding.goal_row.goal_id,
-                    authority = ?authority,
-                    moved,
-                    remove_on_success,
-                    attempt,
-                    "goal task-row terminal settle"
-                );
-            }
-            Err(error) => {
-                let next_attempt = attempt + 1;
-                if next_attempt >= GOAL_TASK_SETTLE_ATTEMPTS {
-                    // Chain end; `_flight_guard` releases the hold.
+                Err(error) => {
                     tracing::debug!(
                         task_id,
                         goal_id = %binding.goal_row.goal_id,
                         authority = ?authority,
                         attempt,
                         %error,
-                        "goal task-row terminal settle failed; retry budget exhausted"
+                        "goal task-row terminal settle failed"
                     );
-                    return;
-                }
-                // Round 6 (V2a) — take the NEXT attempt's hold BEFORE the
-                // timer is queued and before this attempt's guard releases
-                // its own, so `in_flight` stays above zero across the whole
-                // backoff gap and the purge cannot kill the chain between
-                // attempts. A failed take means the entry is gone or
-                // re-stashed — the chain is already dead, so don't re-arm.
-                let Some(next_flight) =
-                    self.acquire_goal_task_settle_flight(task_id, binding.generation)
-                else {
-                    tracing::debug!(
-                        task_id,
-                        goal_id = %binding.goal_row.goal_id,
-                        attempt,
-                        "goal task-row settle chain lost its binding at re-arm; dying"
-                    );
-                    return;
-                };
-                tracing::debug!(
-                    task_id,
-                    goal_id = %binding.goal_row.goal_id,
-                    authority = ?authority,
-                    attempt,
-                    %error,
-                    "goal task-row terminal settle failed; re-scheduling"
-                );
-                let this = self.clone();
-                let binding = binding.clone();
-                let task_id = task_id.to_owned();
-                let backoff = goal_task_settle_backoff(attempt);
-                match tokio::runtime::Handle::try_current() {
-                    Ok(handle) => {
-                        let blocking_handle = handle.clone();
-                        handle.spawn(async move {
-                            tokio::time::sleep(backoff).await;
-                            blocking_handle.spawn_blocking(move || {
-                                this.settle_goal_task_row_blocking(
-                                    &binding,
-                                    &task_id,
-                                    authority,
-                                    remove_on_success,
-                                    next_attempt,
-                                    next_flight,
-                                );
-                            });
-                        });
-                    }
-                    Err(_) => {
-                        // Inline mode: the caller's plain (non-executor)
-                        // thread; the bounded chain may sleep here.
-                        std::thread::sleep(backoff);
-                        this.settle_goal_task_row_blocking(
-                            &binding,
-                            &task_id,
-                            authority,
-                            remove_on_success,
-                            next_attempt,
-                            next_flight,
-                        );
+                    if attempt + 1 < GOAL_TASK_SETTLE_ATTEMPTS {
+                        std::thread::sleep(goal_task_settle_backoff(attempt));
                     }
                 }
             }
@@ -7254,13 +6944,6 @@ impl InProcessAgentOrchestrator {
     /// background sweeper.
     fn purge_expired_goal_task_bindings(&self) {
         lock_unpoisoned(&self.shared.goal_task_ledger_bindings).retain(|task_id, binding| {
-            // Round 5 — an entry with a settle flight in progress is
-            // NEVER purged, however expired: dropping it would make the
-            // chain's staleness fence kill a queued/backing-off
-            // correction (right fence, wrong victim).
-            if binding.in_flight > 0 {
-                return true;
-            }
             match binding.retained_since {
                 Some(retained_since) => {
                     retained_since.elapsed() < PROVISIONAL_CORRECTION_RETENTION
