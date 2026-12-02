@@ -5,20 +5,82 @@ Owner: repo maintainers. See also
 
 ## What CI runs
 
-`.github/workflows/ci.yml` runs on every PR, in the merge queue and on `main`:
+`.github/workflows/ci.yml` runs on every PR, in the merge queue, on `main` and nightly:
 
 | job | what it checks |
 | --- | --- |
 | `check` | `cargo fmt --all -- --check`; the workspace and the octos-cli release feature set compile on Linux (`cargo check --all-targets --locked`) |
-| `check-windows` | the same compile on Windows |
-| `check-darwin` | the same compile on macOS |
+| `check-windows` | the same compile on Windows; on `main` after merge and nightly only |
+| `check-darwin` | the same compile on macOS; on `main` after merge and nightly only |
 | `frontend` | dashboard, swarm-app and octos-web typecheck; dashboard and swarm-app production builds; the embedded swarm-app assets match their build |
 | `kept-tests` | the kept Rust tests, run by exact name. Each group must pass exactly its listed count, so a deleted or renamed kept test fails the job |
-| `smoke (user flows)` | builds `octos` and runs the user flows in `e2e/smoke/smoke.mjs` against a local mock model |
-| `CI required` | succeeds only when every job above succeeded |
+| `CI required` | succeeds only when `check`, `frontend` and `kept-tests` succeeded; also runs `scripts/ci-budget-check.py` |
+
+A PR waits on Linux only. A red `check-windows` or `check-darwin` on `main`
+is fixed at once, or the commit that broke it is reverted.
 
 There are no other test jobs and no ratchet or lint gates. Beyond these
 checks, behaviour is guarded by the compiler and by a daily real-model run.
+
+### Duration budget
+
+A PR and its merge-queue run must finish within 10 minutes. `CI required`
+runs `scripts/ci-budget-check.py`, which fails when:
+
+- a job other than `check`, `frontend` and `kept-tests` runs for
+  PRs or the merge queue, or `CI required` needs a different set;
+- any job that runs for PRs (in any workflow) has no `timeout-minutes` or one
+  above 10;
+- `kept-tests` lists more than 30 tests.
+
+`ci.yml` itself caps the jobs (`check` and `kept-tests` 10 minutes,
+`frontend` 5) and the kept tests' own run time at 180 seconds.
+
+A PR that changes `.github/workflows/` or the budget check must be authored by @BH3GEI or carry an APPROVED review
+from @BH3GEI; after the approval, re-run the failed `CI required` job. This
+check lives in CI rather than in a code-owner rule so that ordinary PRs
+still merge with no review.
+
+### PR rules
+
+`scripts/ci-budget-check.py` also reads the PR itself (on `pull_request` and
+in the merge queue). "Source" means every file except lockfiles, Markdown,
+JSON, images and `crates/octos-cli/static/`.
+
+1. Tests do not grow: net added test lines (test files, `*_tests.rs`, lines
+   after a `#[cfg(test)]`) above 0 fail. Remove as many as you add; only
+   @BH3GEI adds the `keep-test` label for a test that must stay.
+2. Size: net source growth above 600 lines or more than 20 changed files
+   fails, unless the PR is a net source deletion or has `large-pr-ok`.
+3. Body: a "What and why" (or an opening paragraph), a "How it was verified"
+   section, and "How to Revert / Restore" when the PR deletes anything (see
+   `.github/pull_request_template.md`).
+4. New crates and new dependencies are not restricted.
+5. More than 100 net added Markdown lines fail. Added `todo!()`,
+   `unimplemented!()`, `#[allow(dead_code)]`, `#[allow(unused…)]` or
+   `#[allow(clippy::…)]` fail, unless @BH3GEI adds `allow-lint-ok`.
+6. A source file that already has more than 1,500 lines may grow by at most
+   30 lines; a new source file has at most 800 lines.
+7. A PR that grows the source and is not authored by @BH3GEI, @anantheparty
+   or @ymote needs an APPROVED review on its current head from @BH3GEI,
+   @anantheparty, @ymote or @alan0x. Their own PRs and net-deletion PRs
+   merge with no review.
+
+8. Added lines in source files must not mention sha256, fingerprint,
+   checksum or digest outside auth, crypto, signature, updater, download or
+   release code (`crypto-ok` label for a real cryptography need).
+9. No new file, struct, enum, trait or mod named with Gate, Latch, Receipt,
+   Evidence, Attestation, Provenance, Contract, Enforcer, Preflight or Ratchet.
+10. Only @BH3GEI, @anantheparty, @ymote and @alan0x add new files under
+    `scripts/` or `.github/`.
+11. No smoke tests (Yao 12-01): no new file, CI job, test or function named
+    smoke or smoketest. Behaviour is verified by real use with a real model.
+
+Rules 8–10 skip net-deletion PRs. See also the hard rules at the top of
+`AGENTS.md`.
+
+After editing the body, labels or reviews, re-run the failed `CI required`
+job.
 
 ### Changing the kept tests
 

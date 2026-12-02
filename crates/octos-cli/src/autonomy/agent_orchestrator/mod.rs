@@ -47,6 +47,13 @@ use octos_memory::EpisodeStore;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+/// Insert `key => value` pairs into a metadata map, each value via `json!`.
+macro_rules! meta {
+    ($map:expr, $($key:expr => $value:expr),+ $(,)?) => {
+        $( $map.insert($key.into(), json!($value)); )+
+    };
+}
+
 mod contract;
 // The contract split must not ripple: every historical
 // `crate::autonomy::agent_orchestrator::…` path (≈150 fan-in sites) keeps
@@ -161,28 +168,6 @@ fn goal_task_settle_backoff(attempt: u32) -> std::time::Duration {
     let base = std::time::Duration::from_millis(100);
     let capped = base.saturating_mul(1u32 << attempt.min(4));
     capped.min(std::time::Duration::from_secs(2))
-}
-
-/// #2055 review round 5 — settle blocking-core entries, keyed PER TASK so a
-/// contention test's release gate observes exactly ITS chain's attempts:
-/// the earlier process-global counter could be satisfied by parallel tests'
-/// attempts before this task's retry ever entered (a false pass).
-#[cfg(test)]
-fn goal_task_settle_attempt_counts() -> &'static StdMutex<HashMap<String, u64>> {
-    static COUNTS: OnceLock<StdMutex<HashMap<String, u64>>> = OnceLock::new();
-    COUNTS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-/// #2091 — parks the REAL settle attempt after its flight hold and generation
-/// fence, before SQLite I/O. The test must receive the hook's acknowledgement;
-/// a timeout is a failed setup, never evidence that the chain was in flight.
-#[cfg(test)]
-type GoalTaskSettleAttemptHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
-
-#[cfg(test)]
-fn goal_task_settle_attempt_hook() -> &'static StdMutex<Option<GoalTaskSettleAttemptHook>> {
-    static HOOK: OnceLock<StdMutex<Option<GoalTaskSettleAttemptHook>>> = OnceLock::new();
-    HOOK.get_or_init(|| StdMutex::new(None))
 }
 
 /// #2055 review round 7 (W2) — the single source of binding generations: a
@@ -2051,18 +2036,6 @@ impl InProcessAgentOrchestrator {
                 cwd_hash,
                 epoch: join.join_epoch.saturating_add(1),
             });
-        // The full child and optional epoch are one checked ledger event. A
-        // write failure cannot leave a valid epoch-only admission behind.
-        // Keep the append under the state lock so two admissions cannot pick
-        // the same next epoch. No-store runtimes explicitly admit in memory.
-        #[cfg(test)]
-        if state.force_admission_persist_failure {
-            state.force_admission_persist_failure = false;
-            return Err(agent_persist_error(
-                &agent,
-                std::io::Error::other("forced admission persist failure"),
-            ));
-        }
         persist_agent_admission(&state, &agent, cohort.clone())
             .map_err(|error| agent_persist_error(&agent, error))?;
         if let Some(cohort) = cohort {
@@ -2695,14 +2668,6 @@ impl InProcessAgentOrchestrator {
         Ok(autonomy_agent_json(&agent))
     }
 
-    /// #2066 round 3 (codex fix 2) — TEST ONLY: the non-atomic pop lost its
-    /// last production caller when the AppUI runner moved to
-    /// [`Self::drain_and_claim_ready_continuation_for_session`]. Popping
-    /// without claiming is exactly the pop-before-claim hazard fix 2 removed
-    /// (a dispatcher that pops and then loses the claim race completes the
-    /// popped one-shot unexecuted), so no production path may use this; the
-    /// AppUI source guard additionally forbids it at the runner site. Tests
-    /// keep it as a convenient queue-inspection harness.
     #[cfg(test)]
     pub(crate) fn drain_ready_continuations_for_session(
         &self,
@@ -2739,7 +2704,6 @@ impl InProcessAgentOrchestrator {
     /// no other subsystem can re-enqueue for the session until the guard drops
     /// at the end of the turn. A session already in-flight drains nothing (its
     /// enqueue is suppressed) → the caller defers.
-    #[cfg_attr(test, track_caller)]
     pub(crate) fn drain_and_claim_ready_continuation_for_session(
         &'static self,
         session_id: &SessionKey,
@@ -2750,15 +2714,6 @@ impl InProcessAgentOrchestrator {
         Vec<QueuedMasterContinuation>,
         Option<GoalDispatchInFlightGuard>,
     ) {
-        #[cfg(test)]
-        if session_id.0.starts_with("session-actor-tests:")
-            && !std::panic::Location::caller()
-                .file()
-                .ends_with("session_actor.rs")
-        {
-            // These tests drive their own SessionActor; other drains must not steal its turns.
-            return (Vec::new(), None);
-        }
         let mut state = self.state();
         // Defer ENTIRELY if a turn is already in flight for this session —
         // before draining anything. The enqueue suppression only covers
@@ -7932,14 +7887,6 @@ impl InProcessAgentOrchestrator {
         attempt: u32,
         flight: GoalTaskSettleFlightGuard,
     ) {
-        #[cfg(test)]
-        {
-            *goal_task_settle_attempt_counts()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(task_id.to_owned())
-                .or_insert(0) += 1;
-        }
         // Round 6 (V2b) / round 7 — this attempt's flight hold is released
         // on EVERY exit path (success, exhaustion, fence-kill,
         // panic-unwind) by the RECEIVED guard's Drop, and nowhere else: one
@@ -7964,18 +7911,6 @@ impl InProcessAgentOrchestrator {
                     "goal task-row settle chain is stale (binding removed or re-stashed); dying"
                 );
                 return;
-            }
-        }
-        #[cfg(test)]
-        {
-            let hook = goal_task_settle_attempt_hook()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            // Drop the slot lock BEFORE the hook: the test clears the global
-            // hook before releasing its parked attempt.
-            if let Some(hook) = hook {
-                hook(task_id);
             }
         }
         let ledger_dir = Self::goal_ledger_dir(&binding.profile_data_dir);
@@ -11397,16 +11332,6 @@ impl InProcessAgentOrchestrator {
         let queued = {
             let mut state = self.state();
             let store = state.supervisor_store.clone();
-            // Round-3 lost-update-race test hook: simulate a `monitor/resume`
-            // landing in the unlocked gap by resetting the window here, right
-            // before the accounting recompute reads the CURRENT record.
-            #[cfg(test)]
-            if state.reset_window_before_accounting {
-                if let Some(record) = state.monitors.get_mut(monitor_id) {
-                    record.rate_window_start_ms = now;
-                    record.rate_window_count = 0;
-                }
-            }
             let enqueue_outcome = state.continuations.enqueue(request);
             let durable = match &enqueue_outcome {
                 // A Duplicate collapsed onto an ALREADY-persisted wake (this
@@ -11798,28 +11723,6 @@ fn monitor_expired_budget_slot() -> &'static StdMutex<HashMap<String, OriginBudg
     BUDGETS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-#[cfg(not(test))]
-fn monitor_expired_now() -> Instant {
-    Instant::now()
-}
-
-// Budget-window tests must not depend on the host's wall time: on a heavily
-// loaded CI machine (72 cores running 8 runner slots × 16-way cargo builds)
-// the emission loop can be descheduled long enough to straddle the 60s
-// window, which is a scheduling artifact, not a budget-semantics change.
-#[cfg(test)]
-thread_local! {
-    static MONITOR_EXPIRED_NOW_FOR_TEST: std::cell::Cell<Option<Instant>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-fn monitor_expired_now() -> Instant {
-    MONITOR_EXPIRED_NOW_FOR_TEST
-        .with(|slot| slot.get())
-        .unwrap_or_else(Instant::now)
-}
-
 /// Hand a `monitor/expired` event to the installed sink. Best-effort: no
 /// sink (or a poisoned slot) drops the event with a trace line — the durable
 /// status transition has already happened, so nothing is lost for the model.
@@ -11855,7 +11758,7 @@ fn emit_monitor_expired(event: MonitorExpiredEvent) {
         cap_admit(
             &mut budgets,
             &key,
-            monitor_expired_now(),
+            Instant::now(),
             MONITOR_EXPIRED_WINDOW,
             MONITOR_EXPIRED_MAX_PER_WINDOW,
         )
@@ -11883,8 +11786,7 @@ fn emit_monitor_expired(event: MonitorExpiredEvent) {
     }
 }
 
-#[derive(Debug)]
-#[allow(clippy::derivable_impls)] // see the manual-Default comment below (#7 round 3)
+#[derive(Debug, Default)]
 struct AutonomyRuntimeState {
     agents: HashMap<String, AutonomyAgentRecord>,
     /// Refs #2102 (Gap 3) — per-COHORT scatter-join bookkeeping. `join_epoch`
@@ -12083,107 +11985,6 @@ struct AutonomyRuntimeState {
     /// died without charging — is inert: the charge paths consult it only
     /// when the key has no live goal, profile-checked and goal-id-bound).
     cleared_goal_tombstones: std::collections::HashMap<SessionKey, ClearedGoalTombstone>,
-    /// #1977 codex round 2 — test-only switch that makes the next monitor wake
-    /// persist be treated as FAILED, simulating a crash exactly at the durable
-    /// wake write. Per-instance (fresh `InProcessAgentOrchestrator::default()`
-    /// per test), so it never leaks across parallel tests.
-    #[cfg(test)]
-    force_wake_persist_failure: bool,
-    /// #1707 round 2 (codex Blocker 1, fix 3) — test-only switch that makes
-    /// `persist_continuation_coalesced_checked` fail BEFORE touching the store,
-    /// exercising the fold-ABORT path (no tombstones, extras requeued, batch
-    /// delivered as-is). Per-instance, like `force_wake_persist_failure`.
-    #[cfg(test)]
-    force_coalesce_persist_failure: bool,
-    /// #1707 round 4 (codex Should-fix 3) — test-only switch: the FIRST folded
-    /// -extra tombstone batch attempt fails (the hook, not the store, returns
-    /// the failure), so the checked warn + exactly-once retry path is
-    /// exercised end-to-end. Self-disarming (reset on use), per-instance.
-    #[cfg(test)]
-    force_tombstone_failure_once: bool,
-    /// #1977 codex round 3 — test-only switch that resets the firing monitor's
-    /// rate window right before phase-2 accounting, simulating a concurrent
-    /// `monitor/resume` landing in the unlocked gap (defect 2). Per-instance.
-    #[cfg(test)]
-    reset_window_before_accounting: bool,
-    /// #1707 round 7 (board item #12, codex round-2 B4 residue) — test-only
-    /// switch that makes the SCATTER persist (`persist_scatter_queued_checked`)
-    /// fail BEFORE touching the store, so the crash window "child record
-    /// persisted, scatter persist failed, restart" is exercised end-to-end
-    /// (marks NOT advanced; restore rebuild re-emits the join). Self-disarms
-    /// after one use; per-instance, like `force_coalesce_persist_failure`.
-    #[cfg(test)]
-    force_scatter_persist_failure: bool,
-    /// #20 (round-4 B2) — test-only switch that makes the CHECKED cohort-
-    /// admission write (`record_agent_admitted`) fail BEFORE touching the
-    /// store, so the admission path's genuine `Err` handling (no in-memory
-    /// bump, no child insert, no half-state) is exercised end-to-end.
-    /// Self-disarms after one use; per-instance, like the other force hooks.
-    #[cfg(test)]
-    force_admission_persist_failure: bool,
-    /// One-shot durable carrier read failure during a terminal correction.
-    #[cfg(test)]
-    force_correction_carrier_read_failure: bool,
-    /// #27 (round-4, #18 SF3) — test-only switch: after the armed scatter
-    /// persist fails and the key is recorded in `pending_unpersisted_scatters`,
-    /// the FIRST checked retry ALSO fails, so the retry loop itself (not just
-    /// the initial failure) is exercised. Self-disarms after one use.
-    #[cfg(test)]
-    force_scatter_retry_failure_once: bool,
-}
-
-// Manual `Default` (NOT derived): the `#[cfg(test)]`-gated fields below
-// cannot coexist with `#[derive(Default)]`, so the cold path is spelled out —
-// every collection/flag defaults empty/zero. (#7 round 3 removed the last
-// non-zero init, `boot_instant_ms`; clippy's derive suggestion is a false
-// positive under cfg-gating.)
-#[allow(clippy::derivable_impls)]
-impl Default for AutonomyRuntimeState {
-    fn default() -> Self {
-        Self {
-            agents: HashMap::new(),
-            scatter_join_state: HashMap::new(),
-            delivered_child_marks: HashMap::new(),
-            continuation_revisions: HashMap::new(),
-            workspace_message_occurrences: HashSet::new(),
-            delivered_scatter_marks: HashMap::new(),
-            pending_unpersisted_scatters: std::collections::HashMap::new(),
-            goals: HashMap::new(),
-            loops: HashMap::new(),
-            monitors: HashMap::new(),
-            continuations: MasterContinuationScheduler::default(),
-            supervisor_store: None,
-            fleet_store: None,
-            cron_service: None,
-            fleet_pool: None,
-            fleet_ledger_data_dir: None,
-            next_goal_seq: 0,
-            next_loop_seq: 0,
-            next_monitor_seq: 0,
-            goal_event_generation: 0,
-            goal_event_scope_index: HashMap::new(),
-            goal_event_scope_fifo: std::collections::VecDeque::new(),
-            cancellations: HashMap::new(),
-            in_flight_goal_sessions: std::collections::HashMap::new(),
-            cleared_goal_tombstones: std::collections::HashMap::new(),
-            #[cfg(test)]
-            force_wake_persist_failure: false,
-            #[cfg(test)]
-            force_coalesce_persist_failure: false,
-            #[cfg(test)]
-            force_tombstone_failure_once: false,
-            #[cfg(test)]
-            reset_window_before_accounting: false,
-            #[cfg(test)]
-            force_scatter_persist_failure: false,
-            #[cfg(test)]
-            force_admission_persist_failure: false,
-            #[cfg(test)]
-            force_correction_carrier_read_failure: false,
-            #[cfg(test)]
-            force_scatter_retry_failure_once: false,
-        }
-    }
 }
 
 impl InProcessAgentOrchestrator {
@@ -12509,21 +12310,6 @@ impl InProcessAgentOrchestrator {
         if entries.is_empty() {
             return 0;
         }
-        // Test hook: "fail" the FIRST batch attempt without touching the
-        // store (self-disarming flag read + cleared BEFORE borrowing the
-        // store) so the warn + exactly-once retry path is exercised
-        // end-to-end. The hook is shared with the fold path; whichever path
-        // runs first consumes it.
-        #[cfg(test)]
-        let force_first_attempt_failure = {
-            let armed = state.force_tombstone_failure_once;
-            if armed {
-                state.force_tombstone_failure_once = false;
-            }
-            armed
-        };
-        #[cfg(not(test))]
-        let force_first_attempt_failure = false;
         if let Some(store) = state.supervisor_store.as_ref() {
             // #15 SF3 — mirror the fold path's exactly-once retry
             // (`coalesce_terminal_continuations`). The tombstone batch's
@@ -12539,34 +12325,23 @@ impl InProcessAgentOrchestrator {
             // call count, is the serialization point. The forced-failure
             // flag itself was read (and self-disarmed) before this borrow;
             // see above.
-            let first_attempt_failed = if force_first_attempt_failure {
-                tracing::warn!(
-                    session_key = %session_id.0,
-                    count = entries.len(),
-                    reason,
-                    "/stop purge tombstone batch failed (forced, test hook); \
-                     retrying the batch once"
-                );
-                true
-            } else {
-                match store.record_continuations_coalesced(&entries) {
-                    Ok(()) => false,
-                    Err(err) => {
-                        // Checked, not swallowed: a restart replays the
-                        // purged items from their still-Queued durable
-                        // records (duplicate notification — the safe
-                        // direction). The in-memory purge and delivered
-                        // marks above still hold for THIS process.
-                        tracing::warn!(
-                            ?err,
-                            session_key = %session_id.0,
-                            count = entries.len(),
-                            reason,
-                            "/stop purge tombstone batch failed; retrying the batch once \
-                             (already-persisted entries dedup on replay)"
-                        );
-                        true
-                    }
+            let first_attempt_failed = match store.record_continuations_coalesced(&entries) {
+                Ok(()) => false,
+                Err(err) => {
+                    // Checked, not swallowed: a restart replays the
+                    // purged items from their still-Queued durable
+                    // records (duplicate notification — the safe
+                    // direction). The in-memory purge and delivered
+                    // marks above still hold for THIS process.
+                    tracing::warn!(
+                        ?err,
+                        session_key = %session_id.0,
+                        count = entries.len(),
+                        reason,
+                        "/stop purge tombstone batch failed; retrying the batch once \
+                         (already-persisted entries dedup on replay)"
+                    );
+                    true
                 }
             };
             if first_attempt_failed && let Err(err) = store.record_continuations_coalesced(&entries)
@@ -12595,18 +12370,14 @@ impl InProcessAgentOrchestrator {
     }
 }
 
-/// Refs #2102 (Gap 3): join bookkeeping for one scatter-join group.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct ScatterJoinState {
     join_epoch: u64,
     last_joined_key: Option<String>,
 }
 
-/// #19 (round-4 B1) — hash an agent cwd into the SAME `cwd_hash` the join
-/// key embeds (`scatter_join/{group}/{session}/{profile}/{cwd_hash}/{epoch}`),
-/// so the scatter-join STATE keys and the persisted join keys derive from one
-/// normalization. `None` and `Some(_)` hash through the identical hasher; the
-/// value is a stable process-internal u64 (never parsed back into a path).
+/// Persisted join keys and in-memory cohort keys must hash the same
+/// optional workspace spelling.
 fn scatter_cwd_hash(cwd: &Option<String>) -> u64 {
     let mut cwd_hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(cwd, &mut cwd_hasher);
@@ -12617,8 +12388,8 @@ fn scatter_scope_hash(scope: Option<&WorkspaceScope>) -> u64 {
     scatter_cwd_hash(&scope.map(|scope| scope.key().to_owned()))
 }
 
-// Runtime proof keys use canonical scope hashes; durable IDs/revisions never
-// change. Keep parsing from the right because group/session IDs contain '/'.
+// Only the hash in the runtime proof key changes. Parse from the right
+// because group and session IDs may contain slashes.
 fn scatter_proof_key(key: &str, hash: u64) -> String {
     let Some((prefix, epoch)) = key.rsplit_once('/') else {
         return key.to_owned();
@@ -12629,10 +12400,8 @@ fn scatter_proof_key(key: &str, hash: u64) -> String {
     format!("{prefix}/{hash}/{epoch}")
 }
 
-/// Boot-only aliases: old peer records hashed their wire spelling as cwd.
-/// Evidence comes from durable child provenance, never a global hex heuristic.
-/// Conflicting historical spellings fail restore closed instead of selecting
-/// another workspace. IDs, attempts and the store itself remain untouched.
+/// Restore-time aliases connect durable workspace hashes to canonical
+/// scopes. Conflicting evidence makes restoration ambiguous.
 #[derive(Default)]
 struct WorkspaceCompat {
     children: HashMap<String, Option<WorkspaceScope>>,
@@ -12640,9 +12409,8 @@ struct WorkspaceCompat {
     peers: std::collections::HashSet<String>,
 }
 
-// Before #2265, peer registration with a master session derived a child_session_key,
-// so mirrors persisted backend "spawn_child_session". Its
-// server-generated tool nickname and role retain the legacy peer provenance.
+// A peer can carry a child-session backend stamp. Its server-assigned
+// role and tool label identify the peer.
 fn legacy_peer_workspace_provenance(child: &ChildAgentRecord) -> bool {
     match supervisor_metadata_str(&child.metadata, "backend_kind") {
         Some("task_supervisor:peer_handoff") => true,
@@ -12698,10 +12466,8 @@ impl WorkspaceCompat {
             }
             compat.children.insert(key.clone(), scope);
         }
-        // A checked same-ID child update may replace the last child or
-        // ChildCompleted snapshot from an older workspace. The atomic store
-        // event retains only actually observed old scope/provenance values;
-        // use those to keep old scatter IDs attached to their original scope.
+        // A child ID can move between workspaces. Its recorded observations
+        // keep earlier joins attached to the workspace that produced them.
         for child in snapshot.children.values() {
             for observation in child
                 .metadata
@@ -12746,9 +12512,8 @@ impl WorkspaceCompat {
             }
             let hash = cwd_hash_from_join_key(&record.continuation_id);
             let explicit = supervisor_metadata_str(&record.metadata, "payload:workspace_scope");
-            // No path/source evidence means this hash cannot be decoded.
-            // Preserve its old cohort; guessing None could suppress an
-            // unrelated unscoped roster's join.
+            // Preserve an unidentified cohort. Treating it as unscoped could
+            // suppress a different roster's join.
             if explicit.is_none()
                 && supervisor_metadata_str(&record.metadata, "payload:workspace")
                     .is_none_or(str::is_empty)
@@ -12764,8 +12529,8 @@ impl WorkspaceCompat {
                     Some(scope) => scope.clone(),
                     None => {
                         let raw = supervisor_metadata_str(&record.metadata, "payload:workspace");
-                        // A legacy scatter itself proves the old spelling when
-                        // its payload/hash and a peer child's exact bytes agree.
+                        // A peer's wire spelling is also a valid native path. Both the child
+                        // provenance and the persisted hash must agree.
                         let peer_scope = snapshot.children.iter().find_map(|(key, child)| {
                             let scope = compat.children.get(key)?.as_ref()?;
                             (child.group_id == record.group_id
@@ -12780,8 +12545,8 @@ impl WorkspaceCompat {
             };
             compat.add(record.group_id.as_str(), hash, scope)?;
         }
-        // An admission's child binding is evidence even if that child's
-        // latest snapshot has already acquired explicit canonical metadata.
+        // An admission still binds the hash to a child after that child
+        // acquires a canonical scope.
         for group in snapshot.groups.values() {
             for (key, value) in &group.metadata {
                 let Some(hash) = key
@@ -12805,10 +12570,8 @@ impl WorkspaceCompat {
                 }
             }
         }
-        // A bare historic epoch marker has no child binding. Recover an
-        // otherwise unknown hash only when a proven peer's bytes match it;
-        // never override an actual canonical/native cohort with a guessed
-        // legacy encoding (notably native relative hex-looking roots).
+        // Bare epoch markers have no child binding. Infer an alias from a
+        // proven peer only if the hash has no established scope.
         for group in snapshot.groups.values() {
             for key in group.metadata.keys() {
                 let Some(hash) = key
@@ -12895,27 +12658,13 @@ impl WorkspaceCompat {
     }
 }
 
-/// #19 (round-4 B1) — the COHORT key for scatter-join state. Before this fix
-/// `scatter_join_state`, the seeded max-epoch map, the `GroupEpochBumped`
-/// marker, and `last_joined_key` were keyed by the GROUP STRING ONLY, so two
-/// workspaces sharing one (session, profile, parent) group collided: a
-/// restart restored the single max-epoch cohort and the other workspace's
-/// joins could re-emit forever (HashMap seeds only one). Keying by
-/// `{group}#{cwd_hash}` — the same hashed-cwd normalization the join key
-/// uses — isolates the cohorts while keeping the join-key FORMAT untouched.
+/// Each workspace in a group advances its own join epoch.
 fn scatter_cohort_key(group_id: &str, cwd_hash: u64) -> String {
     format!("{group_id}#{cwd_hash}")
 }
 
-/// #19 (round-4 B1) — parse the `cwd_hash` segment out of a persisted
-/// scatter join key, the inverse of the formatting in the enqueue paths.
-/// #25 round 2 (outer-loop 22:02 item 2): parsed from the RIGHT — the
-/// key is `…/{cwd_hash}/{epoch}` with only its TAIL segments positional
-/// (a group id may itself contain `/`), so the hash is the
-/// second-to-last segment, same direction as the epoch parse below it.
-/// Unparseable/short keys fall back to the NONE-workspace cohort hash
-/// so legacy records still seed SOME cohort (single-workspace stores
-/// behave exactly as before).
+/// Only the final hash and epoch have fixed positions. An unreadable
+/// hash falls back to the unscoped cohort.
 fn cwd_hash_from_join_key(join_key: &str) -> u64 {
     join_key
         .rsplit('/')
@@ -12938,10 +12687,7 @@ fn enqueue_due_loop_continuations(
     let mut due = Vec::new();
     let mut updated_loops = Vec::new();
     for loop_record in state.loops.values_mut() {
-        // #1128 codex P1 follow-up: drop the `mode != "fixed_interval"`
-        // filter so self-paced and maintenance loops are also drained
-        // when their stamped `next_run_at_ms` is past. The runtime
-        // fire decision below still gates on mode-specific policy.
+        // A persisted due time can wake any active loop mode.
         if loop_record.status != "active"
             || loop_record.profile_id != profile_id
             || !session_controls_target(session_id, &loop_record.session_id)
@@ -12955,20 +12701,13 @@ fn enqueue_due_loop_continuations(
         if next_run_at_ms > now {
             continue;
         }
-        // #1128 codex P1 follow-up: `interval_seconds` is only required
-        // for fixed_interval mode (used to recompute `next_run_at_ms`
-        // after firing). Self-paced / maintenance loops compute their
-        // own next delay from the model reply (`<<loop-next-in: ...>>`)
-        // and may legitimately omit `interval_seconds` — don't reject
-        // them here; we conditionally update next_run_at_ms below.
+        // Response-driven modes can omit an interval because the reply
+        // supplies the next delay.
         if loop_record.mode == "fixed_interval" && loop_record.interval_seconds.is_none() {
             continue;
         }
-        // #977 Bullets 1–2: consult `LoopRuntime` on the scheduled-due
-        // path. A scheduled tick is not a fresh user gesture, so slash
-        // commands present the `authorized_at_creation_only` claim —
-        // re-auth-each-fire policy denies them; legacy prompts pass
-        // through. The runtime also enforces budget / pause / idle gates.
+        // A scheduled tick carries only creation-time authorization. Slash
+        // commands may require a new user gesture.
         let runtime = loop_runtime_view(loop_record);
         let fire_context = LoopFireContext::idle()
             .with_slash_authorization(SlashCommandAuthorization::authorized_at_creation_only());
@@ -12978,28 +12717,13 @@ fn enqueue_due_loop_continuations(
             fire_context,
         ) {
             LoopFireDecision::Fire(_plan) => {}
-            // Bullet 1: do NOT enqueue if the runtime denies (paused,
-            // exhausted, slash-without-reauth, busy, …). The scheduler
-            // will reconsider the loop on the next tick — if the deny
-            // reason is transient the loop fires then; if it is sticky
-            // (e.g. pause), control_loop will unstick it.
             LoopFireDecision::Denied(_)
             | LoopFireDecision::Exhausted { .. }
             | LoopFireDecision::WaitUntil(_) => {
                 continue;
             }
         }
-        // #1128 codex P2 follow-up: maintenance loops resolve their
-        // prompt from `.octos/loop.md` / `~/.octos/loop.md` / the
-        // built-in fallback at FIRE time. `fire_now` already does
-        // this; the scheduled-due path now does it too so an operator
-        // edit to `.octos/loop.md` between fires actually takes
-        // effect on the next scheduled tick. fixed_interval and
-        // self_paced keep the persisted prompt.
-        // #1135: capture the resolved `MaintenancePromptSource` here
-        // and forward it through `DueLoopFire` so the queued
-        // continuation metadata reports `project` / `user` /
-        // `built_in` instead of the legacy `"record"` placeholder.
+        // Resolve maintenance prompts at fire time so edits apply on the next tick.
         let (fire_prompt, fire_prompt_source) = if loop_record.mode == "maintenance" {
             let resolution = resolve_maintenance_prompt_at_fire_time();
             (resolution.prompt, Some(resolution.source))
@@ -13015,15 +12739,8 @@ fn enqueue_due_loop_continuations(
             prompt_source: fire_prompt_source,
         });
         loop_record.last_run_at_ms = Some(now);
-        // #1128 codex P1 follow-up: only `fixed_interval` mode
-        // recomputes `next_run_at_ms` here using `interval_seconds`.
-        // Self-paced loops have their next delay parsed from the
-        // model reply (`<<loop-next-in: ...>>`) by
-        // `apply_self_paced_response` after the turn completes, so we
-        // clear the timestamp here to prevent the scheduler from
-        // re-picking-up the same loop in a tight loop before the
-        // response handler has stamped the new delay. Maintenance
-        // loops behave the same way.
+        // Response-driven loops clear their due time until the reply supplies
+        // a delay. Otherwise another tick could enqueue the same fire.
         if loop_record.mode == "fixed_interval" {
             if let Some(interval_seconds) = loop_record.interval_seconds {
                 loop_record.next_run_at_ms = next_loop_run_at(now, interval_seconds);
@@ -13041,9 +12758,6 @@ fn enqueue_due_loop_continuations(
 
     let mut queued = 0;
     for fire in due {
-        // #1135: align the scheduled-due metadata with `fire_now` —
-        // maintenance loops report the resolved provenance, every
-        // other mode falls back to the legacy `"record"` label.
         let prompt_source_label = fire
             .prompt_source
             .map(maintenance_prompt_source_label)
@@ -13056,13 +12770,8 @@ fn enqueue_due_loop_continuations(
             MasterContinuationReason::LoopFire,
             SystemTime::now(),
         )
-        // Identity-only dedupe key SHARED with the manual fire_now
-        // enqueue (`control_loop` FireNow arm) so the two paths racing
-        // over one due moment collapse to ONE pending LoopFire instead
-        // of double-firing. `scheduled_for_ms` stays observability
-        // metadata below — it must NOT split the key, and distinct due
-        // moments still fire because a claimed key leaves
-        // `pending_by_key`.
+        // Manual and scheduled fires share a pending key. Including the
+        // timestamp would let both enqueue for the same due moment.
         .with_dedupe_key(loop_fire_dedupe_key(
             "coding-autonomy",
             &fire.profile_id,
@@ -13073,12 +12782,8 @@ fn enqueue_due_loop_continuations(
         .with_metadata("prompt_source", prompt_source_label)
         .with_metadata("scheduled_for_ms", fire.scheduled_for_ms.to_string());
         let outcome = enqueue_and_persist_continuation(state, continuation);
-        // #1138 codex P2 follow-up to #1130: only count the scheduled
-        // fire toward the persisted `fires_used` budget when a NEW
-        // continuation was actually queued. `Duplicate` outcomes (the
-        // prior continuation is still pending) must not burn the
-        // safety budget, otherwise a sticky pending fire could
-        // exhaust the loop's MAX_FIRES with no real LLM executions.
+        // A duplicate consumes no budget because it leaves the existing fire
+        // pending without scheduling another turn.
         if outcome.queued().is_some() {
             let snapshot = state
                 .loops
@@ -13160,26 +12865,8 @@ fn get_agent<'a>(
     state: &'a AutonomyRuntimeState,
     request: &AgentRequest,
 ) -> Result<&'a AutonomyAgentRecord, RpcError> {
-    // Codex P1 follow-up to #1121: spec-conforming M13 clients call
-    // `task/artifact/*` with `task_id` (the `TaskListEntry.id`), not
-    // `agent_id`. Task-backed records (native specialists, mirrored
-    // background tasks) carry the task id under `task_id` and the
-    // agent id can differ (`native-…` prefixes, sanitisations, etc.).
-    // First try direct agent_id lookup (legacy + agent-only records),
-    // then fall back to scanning by `task_id` so the alias actually
-    // resolves to the right agent record.
-    //
-    // Codex P1 re-review #4 on #1121: this fallback is shared by all
-    // agent-keyed endpoints — `agent/artifact/*`, `agent/status/read`,
-    // `agent/output/read`, and the legacy `agent_id` branch of
-    // `task/artifact/*`. Without the session_id gate, a same-profile
-    // caller could put a known task UUID in `agent_id` (bypassing the
-    // params-layer `task_id`-requires-`session_id` check) and the
-    // fallback would resolve it, with `ensure_agent_control_scope`
-    // collapsing to profile-only when `session_id` is `None`. Require
-    // `session_id` for the task-id fallback path so the session/
-    // parent-child ownership check is always exercised on task-keyed
-    // lookups. Legacy direct `agent_id` lookups remain unaffected.
+    // A task ID can alias an agent ID. Require a session for alias lookup
+    // so the ownership check cannot fall back to profile scope.
     let direct = state.agents.get(&request.agent_id);
     let agent = if let Some(found) = direct {
         found
@@ -13200,17 +12887,12 @@ fn get_agent<'a>(
     Ok(agent)
 }
 
-/// Symlink-safe `staged_peer_dir` for the ledger aggregation path: a peer
-/// dir is usable only if (a) the slug is safe (no path separators / parent
-/// refs), (b) the dir is a REAL non-symlink directory, and (c) it carries
-/// the `brief.md` staging contract. Mirrors the stricter fd-anchored
-/// version in `ui_protocol.rs` — a fuller hardening (O_NOFOLLOW on every
-/// leaf) is deferred.
+/// A regular brief.md distinguishes a staged peer from another
+/// directory under the peer root.
 fn staged_peer_dir_for_ledger(
     peers_root: &std::path::Path,
     slug: &str,
 ) -> Option<std::path::PathBuf> {
-    // Slug safety: refuse anything containing path separators or parent refs.
     if slug.is_empty()
         || slug.contains('/')
         || slug.contains('\\')
@@ -13220,13 +12902,10 @@ fn staged_peer_dir_for_ledger(
         return None;
     }
     let dir = peers_root.join(slug);
-    // `symlink_metadata` does NOT follow the final symlink — refuse a
-    // symlinked peer dir outright.
     let meta = std::fs::symlink_metadata(&dir).ok()?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return None;
     }
-    // The staging contract: a real `brief.md` regular file (non-symlink).
     let brief = dir.join("brief.md");
     let brief_meta = std::fs::symlink_metadata(&brief).ok()?;
     if !brief_meta.is_file() || brief_meta.file_type().is_symlink() {
@@ -13235,11 +12914,8 @@ fn staged_peer_dir_for_ledger(
     Some(dir)
 }
 
-/// Symlink-safe read of a small peer file (e.g. `goal`, `result.md`).
-/// Refuses symlinked leaves; reads with a 64 KiB cap so a maliciously
-/// large `result.md` cannot OOM the goal_get snapshot. Returns `None` on
-/// any error (missing, symlink, oversize, unreadable) — fail-open so a
-/// single bad peer does not break the entire aggregation.
+/// Skip unreadable or oversized peer files so one peer cannot prevent
+/// the ledger snapshot.
 fn read_peer_file_for_ledger(peer_dir: &std::path::Path, leaf: &str) -> Option<String> {
     const CAP: usize = 64 * 1024;
     let path = peer_dir.join(leaf);
@@ -13253,10 +12929,8 @@ fn read_peer_file_for_ledger(peer_dir: &std::path::Path, leaf: &str) -> Option<S
     std::fs::read_to_string(&path).ok()
 }
 
-/// PR B — render a [`WorkerGrant`] to the wire JSON shape the goal tools speak
-/// (`{ network: {mode, hosts}, tools: [...], fs: "workspace"|"host" }`), so a
-/// surfaced escalation's advisory requested grant reads back the same way the
-/// keeper would specify it in `goal_grant`.
+/// Use the goal_grant wire format so a keeper can reuse a surfaced
+/// grant request.
 fn grant_to_json(grant: &WorkerGrant) -> Value {
     use octos_fleet::{FsGrant, NetworkGrant};
     let network = match &grant.network {
@@ -13279,34 +12953,83 @@ fn session_controls_target(requested: &SessionKey, target: &SessionKey) -> bool 
     requested == target || requested.base_key() == target.base_key()
 }
 
+/// Reject access to an entity owned by another profile or by a session the
+/// requester does not control.
+#[allow(clippy::too_many_arguments)]
+fn ensure_entity_scope(
+    kind: &'static str,
+    noun: &str,
+    entity: (&str, &str),
+    owner_profile_id: &str,
+    owner_session_id: &SessionKey,
+    requested_session_id: Option<&SessionKey>,
+    profile_id: &str,
+) -> Result<(), RpcError> {
+    let scope = if owner_profile_id != profile_id {
+        "profile"
+    } else if requested_session_id
+        .is_some_and(|requested| !session_controls_target(requested, owner_session_id))
+    {
+        "session"
+    } else {
+        return Ok(());
+    };
+    Err(autonomy_error(
+        kind,
+        format!("{noun} is outside the requested {scope} scope"),
+        requested_session_id.or(Some(owner_session_id)),
+        Some(profile_id),
+        Some(entity),
+        true,
+    ))
+}
+
 fn ensure_agent_control_scope(
     agent: &AutonomyAgentRecord,
     requested_session_id: Option<&SessionKey>,
     profile_id: &str,
 ) -> Result<(), RpcError> {
-    if agent.profile_id != profile_id {
-        return Err(autonomy_error(
-            kinds::AGENT_CONTROL_FORBIDDEN,
-            "agent is outside the requested profile scope",
-            requested_session_id.or(Some(&agent.session_id)),
-            Some(profile_id),
-            Some(("agent_id", agent.agent_id.as_str())),
-            true,
-        ));
-    }
-    if let Some(requested_session_id) = requested_session_id {
-        if !session_controls_target(requested_session_id, &agent.session_id) {
-            return Err(autonomy_error(
-                kinds::AGENT_CONTROL_FORBIDDEN,
-                "agent is outside the requested session scope",
-                Some(requested_session_id),
-                Some(profile_id),
-                Some(("agent_id", agent.agent_id.as_str())),
-                true,
-            ));
-        }
-    }
-    Ok(())
+    ensure_entity_scope(
+        kinds::AGENT_CONTROL_FORBIDDEN,
+        "agent",
+        ("agent_id", &agent.agent_id),
+        &agent.profile_id,
+        &agent.session_id,
+        requested_session_id,
+        profile_id,
+    )
+}
+
+fn ensure_monitor_scope(
+    record: &AutonomyMonitorRecord,
+    requested_session_id: Option<&SessionKey>,
+    profile_id: &str,
+) -> Result<(), RpcError> {
+    ensure_entity_scope(
+        kinds::MONITOR_POLICY_DENIED,
+        "monitor",
+        ("monitor_id", &record.monitor_id),
+        &record.profile_id,
+        &record.session_id,
+        requested_session_id,
+        profile_id,
+    )
+}
+
+fn ensure_loop_scope(
+    loop_record: &AutonomyLoopRecord,
+    requested_session_id: Option<&SessionKey>,
+    profile_id: &str,
+) -> Result<(), RpcError> {
+    ensure_entity_scope(
+        kinds::LOOP_POLICY_DENIED,
+        "loop",
+        ("loop_id", &loop_record.loop_id),
+        &loop_record.profile_id,
+        &loop_record.session_id,
+        requested_session_id,
+        profile_id,
+    )
 }
 
 fn cron_fire_request(
@@ -13343,30 +13066,14 @@ fn enqueue_and_persist_continuation(
     outcome
 }
 
-/// #1129 codex P1 follow-up to #979 / M15-C2 — scan the session's
-/// active goal (if any) and enqueue a continuation when the policy
-/// gate now allows it. Mirrors `enqueue_due_loop_continuations` for
-/// the goal-recurrence path. Without this scan, the only goal-enqueue
-/// happens inside `maybe_enqueue_goal_after_turn` immediately after
-/// `record_goal_turn` stamped `last_continued_at_ms = now`, which the
-/// 30s min-delay always denies — so active goals only ever fired
-/// their initial continuation and silently stopped.
-/// #1145 codex P1 follow-up — decide whether a pending master
-/// continuation should still be exposed to the AppUI scheduler.
-/// Goal/loop continuations are filtered when their owning record has
-/// been paused/cleared/deleted so the new pending-queue sweep
-/// (#1141) doesn't reanimate stale autonomy work. Continuations
-/// without an owning goal/loop (e.g. `ChildCompleted`, `External`)
-/// pass through — they were the original wrap-up-style use case for
-/// the sweep.
+/// Recheck the owner at drain time because its status can change while
+/// work is queued.
 fn pending_continuation_is_schedulable(
     state: &AutonomyRuntimeState,
     item: &QueuedMasterContinuation,
 ) -> bool {
     match &item.reason {
         MasterContinuationReason::LoopFire => {
-            // Loop is identified by `loop_id` (string). Skip if the
-            // loop record is absent, deleted, or paused.
             let Some(loop_id) = item.loop_id.as_ref() else {
                 return true;
             };
@@ -13376,41 +13083,19 @@ fn pending_continuation_is_schedulable(
             matches!(loop_record.status.as_str(), "active")
         }
         MasterContinuationReason::GoalContinue => {
-            // Goals are session-scoped. Skip if the goal is paused,
-            // cleared, complete, or absent.
             let session_key = SessionKey(item.session_id.as_str().to_owned());
             let Some(goal) = state.goals.get(&session_key) else {
                 return false;
             };
-            // #1145 codex P2 re-review #2: enforce goal-id identity
-            // BEFORE the legacy wrap-up exemption. When the user
-            // cleared the old goal and created a different one for
-            // the same `SessionKey`, the stale legacy wrap-up still
-            // carries the old `goal_id`. Without this check, the
-            // wrap-up exemption below would bypass the identity
-            // guard and wake the session against the new goal,
-            // letting the stale wrap-up render against an
-            // unrelated objective.
+            // Check identity before admitting wrap-ups. A replacement goal can
+            // occupy the same session slot.
             if let Some(item_goal_id) = item.goal_id.as_ref() {
                 if item_goal_id.as_str() != goal.goal_id {
                     return false;
                 }
             }
-            // #1145 codex P2 re-review: pre-#1131 wrap-up turns were
-            // queued as `GoalContinue` + `wrap_up_prompt` metadata,
-            // and the prompt renderer promotes that shape at render
-            // time (see `legacy_goal_continue_with_wrap_up_metadata_promotes_to_wrap_up`).
-            // After budget exhaustion the owning goal is
-            // `budget_limited`, so the active-only gate would
-            // strand legacy persisted wrap-ups indefinitely.
-            // Detect the legacy shape and let it through — the goal
-            // record's id already matched above.
-            //
-            // #1935 codex blocker — the legacy exemption gets the same
-            // status narrowing as the `GoalWrapUp` arm below: a wrap-up
-            // is only schedulable while the goal is still concluding
-            // (`active` | `budget_limited`), never after it went
-            // `complete` / `blocked` / `paused`.
+            // Persisted GoalContinue entries with wrap-up metadata follow the
+            // terminal-turn policy.
             if item.metadata.contains_key("wrap_up_prompt") || item.metadata.contains_key("wrap_up")
             {
                 return matches!(goal.status.as_str(), "active" | "budget_limited");
@@ -13418,10 +13103,6 @@ fn pending_continuation_is_schedulable(
             matches!(goal.status.as_str(), "active")
         }
         MasterContinuationReason::GoalWrapUp => {
-            // Wrap-up is the explicit terminal goal turn — must drain
-            // even when the goal is `budget_limited`. Skip if the goal
-            // has since been cleared (operator nuked it mid-wrap-up) OR
-            // was replaced by a different goal.
             let session_key = SessionKey(item.session_id.as_str().to_owned());
             let Some(goal) = state.goals.get(&session_key) else {
                 return false;
@@ -13431,72 +13112,26 @@ fn pending_continuation_is_schedulable(
                     return false;
                 }
             }
-            // #1935 codex blocker — status gate (narrows a PRE-EXISTING
-            // hole): the unconditional `true` here admitted a wrap-up
-            // for a goal that had since gone `complete`, firing a
-            // post-completion autonomous turn (observed on the live
-            // soak: a verifier charge crosses the budget → wrap-up
-            // enqueued → the Done flip completes the goal → the queued
-            // wrap-up still drained). A wrap-up is schedulable ONLY
-            // while its goal is still concluding: `active` (budget
-            // raised mid-flight) or `budget_limited` (the normal
-            // wrap-up state). `complete` / `blocked` / `paused` refuse;
-            // the drain's stale-drop path handles the queue entry.
+            // Budget exhaustion still permits the final turn. A goal that has
+            // since stopped must stay quiet.
             matches!(goal.status.as_str(), "active" | "budget_limited")
         }
-        // #1977 — a queued monitor wake is schedulable only while its
-        // owning monitor is still ACTIVE (mirrors the LoopFire arm): a
-        // pause/flood/delete/expiry between enqueue and drain must not
-        // wake the master for a monitor the user just silenced.
+        // A monitor can expire or be silenced between enqueue and drain.
         MasterContinuationReason::External(kind) if kind == MONITOR_FIRED_EXTERNAL_KIND => {
             match item.metadata.get(MONITOR_META_ID) {
                 Some(monitor_id) => state
                     .monitors
                     .get(monitor_id)
                     .is_some_and(|record| record.status == "active"),
-                // Legacy/foreign shape without the id — pass through.
                 None => true,
             }
         }
-        // ChildCompleted, ScatterJoinComplete, External — no owning
-        // goal/loop record to inspect, pass through.
         _ => true,
     }
 }
 
-/// #1159 codex P2 follow-up to #1150 — decide whether a drain-time
-/// "stale drop" should write a `ContinuationCompleted` ledger event.
-///
-/// We tombstone ONLY when the owning entity is gone in a way that
-/// guarantees the same dedupe_key cannot recur — goal cleared and
-/// replaced (different goal_id) or loop deleted. Without that
-/// guarantee, tombstoning would defeat a legitimate re-queue: the
-/// supervisor store ranks `Completed > Queued` in `upsert_continuation`,
-/// so a fresh Queued event arriving after a Completed tombstone for
-/// the same `(group, continuation_id)` key is silently ignored.
-///
-/// The "paused" subset of unschedulability (loop status != "active",
-/// goal status != "active" but goal_id still matches) intentionally
-/// returns false here: when the user resumes the entity, the periodic
-/// `enqueue_due_*_continuations` sweep is expected to re-queue with
-/// the same stable dedupe_key, and any Completed tombstone written
-/// during the pause would prevent the new Queued event from sticking
-/// in the ledger.
-///
-/// #1935 codex round 3 — EXCEPTION: goal WRAP-UPs (the dedicated
-/// `GoalWrapUp` reason and the legacy `GoalContinue` + `wrap_up_prompt`
-/// metadata shape) DO tombstone when refused for status
-/// (paused/complete/blocked). Restart restores every non-completed
-/// record, and a later user REACTIVATION (`set_goal` → `active`, which
-/// also clears `wrap_up_emitted`) would make the resurrected STALE
-/// wrap-up schedulable again and fire it. The stale record is never
-/// needed: reactivation resets `wrap_up_emitted`, so if the budget
-/// still binds, normal accounting mints a FRESH wrap-up on the next
-/// charge. (That fresh wrap-up shares the stable dedupe_key, so its
-/// durable upsert is masked by the tombstone — it still fires from the
-/// in-memory queue, and after another restart the same
-/// `wrap_up_emitted` reset re-mints it; only cross-restart durability
-/// of the replacement is traded away, never the fire itself.)
+/// Completed outranks Queued on replay. A tombstone for paused
+/// recurring work would also suppress its next enqueue after resume.
 fn stale_drop_should_tombstone(
     state: &AutonomyRuntimeState,
     item: &QueuedMasterContinuation,
@@ -13506,15 +13141,7 @@ fn stale_drop_should_tombstone(
             let Some(loop_id) = item.loop_id.as_ref() else {
                 return false;
             };
-            // `control_loop` does NOT remove a deleted loop from
-            // `state.loops`; it sets `status = "deleted"`. So a
-            // queued LoopFire whose owning loop has been deleted
-            // still finds a record on lookup. Treat that as
-            // tombstone-worthy: a deleted loop cannot re-queue with
-            // the same dedupe_key (a future loop with the same
-            // user-supplied id would surface as a fresh record on
-            // re-create, but operator deletion is the user's signal
-            // that the stale fire is unwanted).
+            // Deleted loops can retain a record in the loop map.
             match state.loops.get(loop_id.as_str()) {
                 None => true,
                 Some(loop_record) => loop_record.status == "deleted",
@@ -13523,40 +13150,24 @@ fn stale_drop_should_tombstone(
         MasterContinuationReason::GoalContinue | MasterContinuationReason::GoalWrapUp => {
             let session_key = SessionKey(item.session_id.as_str().to_owned());
             let Some(goal) = state.goals.get(&session_key) else {
-                // Goal was cleared. dedupe_key includes goal_id; a
-                // future goal under the same session will have a
-                // distinct goal_id and thus a distinct dedupe_key.
                 return true;
             };
             if let Some(item_goal_id) = item.goal_id.as_ref() {
                 if item_goal_id.as_str() != goal.goal_id {
-                    // Different goal took the session's slot — same
-                    // session_key but new goal_id, so dedupe_key
-                    // can't recur. Safe to tombstone.
                     return true;
                 }
             }
-            // #1935 codex round 3 — a WRAP-UP refused at drain time was
-            // refused for STATUS (its admission gate accepts
-            // active|budget_limited, and status cannot change between the
-            // gate and this decision — both run under the same state lock).
-            // Tombstone it durably so a restart-restore + user reactivation
-            // cannot resurrect and fire the stale wrap-up; see the fn doc
-            // for why the replacement wrap-up is never lost.
+            // Admission and disposal share the state lock. Tombstone the refused
+            // wrap-up so resuming the goal cannot revive it after restart.
             let is_wrap_up = matches!(item.reason, MasterContinuationReason::GoalWrapUp)
                 || item.metadata.contains_key("wrap_up_prompt")
                 || item.metadata.contains_key("wrap_up");
             if is_wrap_up {
                 return !matches!(goal.status.as_str(), "active" | "budget_limited");
             }
-            // Same goal_id is still present (e.g. paused,
-            // budget_limited). Resuming it can re-queue the same
-            // dedupe_key; don't tombstone a plain GoalContinue.
+            // Resuming this goal can reuse the same continuation key.
             false
         }
-        // ChildCompleted, ScatterJoinComplete, External — no entity
-        // identity attached. Leave the ledger entry alone; the
-        // in-memory drop is sufficient.
         _ => false,
     }
 }
@@ -13571,15 +13182,8 @@ fn enqueue_due_goal_continuations(
     if !runtime_state.is_idle_eligible() {
         return 0;
     }
-    // #1140 codex P2 re-review #4: also gate the goal-enqueue path
-    // on `in_flight_goal_sessions`. `due_loop_targets` already skips
-    // in-flight sessions for its goal sweep, but
-    // `drain_ready_continuations_for_session` (which calls this
-    // function) is also invoked when a session is selected by an
-    // active loop target — in that path the goal enqueue would
-    // otherwise queue a stale `GoalContinue` despite the in-flight
-    // turn. The two guards together ensure the in-flight marker is
-    // the authoritative gate on every enqueue path.
+    // A loop tick can also drain goal work for this session. Every enqueue
+    // path must honor the in-flight goal marker.
     if in_flight_marker_is_held(state, session_id) {
         return 0;
     }
@@ -13589,9 +13193,7 @@ fn enqueue_due_goal_continuations(
     if goal.profile_id != profile_id {
         return 0;
     }
-    // Re-use the canonical policy gate. `idle_state` is "idle" here
-    // because the AppUI / session-actor tick path only calls into
-    // this drain when no other turn is active.
+    // The session actor reaches this drain only when no turn is active.
     let idle_state = GoalRuntimeIdleState::idle();
     let now_system = system_time_from_ms(now).unwrap_or_else(SystemTime::now);
     if !goal_policy_allows_fire(&goal, idle_state, now_system, now) {
@@ -13618,13 +13220,8 @@ fn enqueue_goal_continuation(
     )
 }
 
-/// #979 / M15-C2 — gated enqueue path used by every production
-/// `set_goal` and after-turn re-queue. Defers to a transient
-/// [`GoalRuntime`] view so the orchestrator and the standalone runtime
-/// primitives agree on the fire policy: min-delay, total budget,
-/// active/paused state. The hourly rate limit is a thin wrapper on top
-/// of the runtime view since `GoalRuntime` does not natively express a
-/// sliding-window cap. Returns `None` when the policy denies the fire.
+/// All goal enqueue paths share the runtime's idle policy and the
+/// orchestrator's hourly cap.
 fn enqueue_goal_continuation_with_idle(
     state: &mut AutonomyRuntimeState,
     session_id: &SessionKey,
@@ -13650,10 +13247,6 @@ fn enqueue_goal_continuation_with_idle(
     Some(enqueue_and_persist_continuation(state, continuation))
 }
 
-/// #979 / M15-C2 — build a [`GoalRuntime`] view from the orchestrator
-/// record so policy gates (min-delay, total budget, paused) all derive
-/// from one place. The hourly cap is enforced separately by the caller
-/// (see [`goal_policy_allows_fire`]).
 fn goal_runtime_view(goal: &AutonomyGoalRecord) -> GoalRuntime {
     let total_budget = goal_total_continuation_budget(goal);
     let mut runtime = GoalRuntime::new(
@@ -13681,11 +13274,8 @@ fn goal_runtime_view(goal: &AutonomyGoalRecord) -> GoalRuntime {
     runtime
 }
 
-/// #979 / M15-C2 — derived total budget for the goal (in continuation
-/// turn count). Token budget is converted with a conservative
-/// per-turn estimate (4 KB ≈ 1000 tokens) so the runtime view's
-/// `max_continuations` matches what the model can actually spend.
-/// Saturating math keeps this safe for `token_budget = 0`.
+/// Estimate a turn allowance from the token budget for the runtime's
+/// continuation-count limit.
 fn goal_total_continuation_budget(goal: &AutonomyGoalRecord) -> u32 {
     const TOKENS_PER_TURN_ESTIMATE: u64 = 2_500;
     if goal.token_budget == 0 {
@@ -13703,12 +13293,6 @@ fn system_time_from_ms(ms: i64) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms as u64))
 }
 
-/// #979 / M15-C2 — policy gate for goal continuation fires. Combines:
-///   * [`GoalRuntime::decide_when_idle`] — min-delay + total budget +
-///     active/paused/complete state + idle eligibility.
-///   * Sliding-window hourly cap — enforced here because
-///     `GoalRuntime` does not natively express a per-hour cap.
-///   * Token-budget exhaustion — already known by the record.
 fn goal_policy_allows_fire(
     goal: &AutonomyGoalRecord,
     idle_state: GoalRuntimeIdleState,
@@ -13726,8 +13310,6 @@ fn goal_policy_allows_fire(
         GoalPolicyDecision::ContinueNow { .. } => {}
         _ => return false,
     }
-    // Sliding-window hourly cap. A fresh window starts whenever the
-    // recorded window is older than GOAL_RATE_WINDOW_MS.
     let window_age = now_ms_value.saturating_sub(goal.rate_window_start_ms);
     if window_age < GOAL_RATE_WINDOW_MS && goal.rate_window_count >= GOAL_MAX_CONTINUATIONS_PER_HOUR
     {
@@ -13736,19 +13318,6 @@ fn goal_policy_allows_fire(
     true
 }
 
-/// #979 / M15-C2 — record a goal continuation turn fire, advancing the
-/// per-goal counters used by [`goal_policy_allows_fire`]. The caller
-/// passes `tokens_consumed` so the runtime tracks LLM-side token spend
-/// against the goal's `token_budget`. Returns the wrap-up prompt when
-/// this call exhausts the budget so the session actor can enqueue the
-/// final "summarize and stop" turn.
-/// #1131 / #1650 — the budget-exhaustion wrap-up directive shared by the
-/// autonomous ([`record_goal_turn_internal`]) and interactive
-/// ([`InProcessAgentOrchestrator::charge_active_goal_tokens`]) transitions.
-/// Beyond "summarize and stop", it now surfaces an ACTIONABLE resume path to
-/// the user (mini5 symptom: the goal silently stopped and never told the user
-/// how to keep going). The exact token counts are folded in so the user sees
-/// what was spent and what floor a new budget must clear.
 fn goal_budget_wrap_up_prompt(goal_id: &str, tokens_used: u64, token_budget: u64) -> String {
     format!(
         "Goal `{goal_id}` has exhausted its token budget (used {tokens_used} / {token_budget} \
@@ -13759,10 +13328,8 @@ fn goal_budget_wrap_up_prompt(goal_id: &str, tokens_used: u64, token_budget: u64
     )
 }
 
-/// Convert a live goal snapshot to the counter BASE shared by the absolute
-/// snapshot writer and the additive charge writer. The public counters include
-/// every charge; the ledger base excludes exactly those deltas already handed
-/// to `charge_goal_counters`, so the two writers never both own an increment.
+/// Absolute snapshots exclude deltas owned by the additive ledger
+/// writer. Including them here would count the same charge twice.
 fn goal_ledger_row(snapshot: &AutonomyGoalRecord) -> octos_fleet::Goal {
     octos_fleet::Goal {
         goal_id: snapshot.goal_id.clone(),
@@ -13793,26 +13360,15 @@ fn record_goal_turn_internal(
     goal.updated_at_ms = now_ms_value;
     goal.tokens_used = goal.tokens_used.saturating_add(tokens_consumed);
     goal.time_used_seconds = goal.time_used_seconds.saturating_add(elapsed_seconds);
-    // #1693 — error→blocked circuit breaker. A continuation turn that
-    // consumed zero tokens did no model work (turn error or interrupt
-    // before the model ran; any real turn spends thousands of input
-    // tokens). Such turns charge nothing, so the token budget can never
-    // stop a permanently failing goal — the rate limiter bounds the
-    // RATE, this bounds the DURATION. `blocked` is denied by
-    // `goal_policy_allows_fire` (active-only) and by the drain-time
-    // schedulability check; `/goal resume` re-activates and resets the
-    // streak via `set_goal`.
+    // Zero-token failures cannot exhaust a token budget. Bound the streak
+    // to stop a permanently failing goal.
     if tokens_consumed == 0 {
         goal.consecutive_failed_turns = goal.consecutive_failed_turns.saturating_add(1);
         if goal.consecutive_failed_turns >= GOAL_MAX_CONSECUTIVE_FAILED_TURNS
             && goal.status == "active"
         {
-            // #1935 codex round 5 — the breaker's active→blocked flip is a
-            // STATUS change and must invalidate in-flight verifier verdicts
-            // (that is the point of blocking). The no-bump exclusions remain
-            // pure accounting + the automatic `budget_limited` exhaustion
-            // flip below, whose in-flight-completion-survives-its-own-charge
-            // property is unchanged.
+            // Blocking invalidates outstanding verifier verdicts. Ordinary
+            // accounting and budget exhaustion preserve their revision.
             goal.revision = goal.revision.wrapping_add(1);
             goal.status = "blocked".to_owned();
             return None;
@@ -13827,10 +13383,8 @@ fn record_goal_turn_internal(
     } else {
         goal.rate_window_count = goal.rate_window_count.saturating_add(1);
     }
-    // Active-only (#1696): the model can transition the goal to
-    // complete/blocked MID-TURN via `goal_update`; the post-turn accountant
-    // must not overwrite that terminal state with `budget_limited` when the
-    // same turn's spend crosses the budget.
+    // A turn can complete or block the goal before its final charge.
+    // Preserve that decision when the charge crosses the budget.
     let budget_exhausted = goal.status == "active"
         && goal.token_budget > 0
         && goal.tokens_used >= goal.token_budget
@@ -13848,21 +13402,11 @@ fn record_goal_turn_internal(
     }
 }
 
-/// #1131 / #1650 — enqueue the one-shot budget wrap-up continuation
-/// shared by the autonomous (`record_goal_turn`) and interactive
-/// (`charge_active_goal_tokens`) budget-exhaustion transitions. Rides
-/// the dedicated `GoalWrapUp` reason so the prompt renderer emits the
-/// wrap-up directive verbatim, and uses an explicit dedupe key
-/// (`coding-autonomy-goal/wrap_up/<profile>/<goal>`) so the wrap-up
-/// cannot collide with a normal continuation and repeated exhaustion
-/// marks collapse to one entry.
 fn enqueue_goal_wrap_up(
     state: &mut AutonomyRuntimeState,
     session_id: &SessionKey,
-    // The just-flipped goal snapshot: supplies the profile, id, objective,
-    // and — #1935 codex round 4 — the wrap-up GENERATION that rides the
-    // dedupe key, so a durably tombstoned earlier generation (refused while
-    // paused) never masks this remint's Queued event on supervisor replay.
+    // A fresh wrap-up generation needs a distinct key so a tombstone from
+    // a paused generation cannot suppress it on replay.
     goal: &AutonomyGoalRecord,
     wrap_up_prompt: String,
     now_system: SystemTime,
@@ -13886,18 +13430,9 @@ fn enqueue_goal_wrap_up(
     enqueue_and_persist_continuation(state, wrap_up_request);
 }
 
-/// #979 / M15-C2 — detect the model-driven completion sentinels and
-/// flip the goal to `complete`. Returns `true` if any sentinel matched
-/// so the caller can stop re-queueing.
 fn detect_goal_complete_sentinel(content: &str) -> bool {
-    // #1129 codex P2 follow-up: only match when the sentinel appears
-    // at the END of the assistant reply, not anywhere in the body.
-    // The prior `contains` check meant any assistant message that
-    // merely mentioned `goal_complete` / `<goal:complete>` in prose,
-    // code samples, or instructions silently completed the goal and
-    // stopped recurrence. Anchor to the trimmed last line / trailing
-    // token so the sentinel must be a deliberate end-of-reply
-    // declaration, not an incidental mention.
+    // Only the trailing declaration counts because replies can discuss the
+    // sentinel in prose or code.
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return false;
@@ -13914,57 +13449,19 @@ fn detect_goal_complete_sentinel(content: &str) -> bool {
         .any(|sentinel| last_line == *sentinel || last_line.ends_with(sentinel))
 }
 
-/// INDEPENDENT goal-completion verifier — a separate cheap-lane LLM pass that
-/// judges whether the objective is genuinely met by the agent's evidence.
-///
-/// Loop-engineering: the agent's `<goal:complete>` sentinel is only a CLAIM.
-/// This verifier independently checks the objective against the evidence and
-/// returns Done/NotDone. Fail-safe: any provider/parse error returns NotDone
-/// (never spuriously completes).
-///
-/// Mirrors the AgentVerifierConfig pattern: fresh judge prompt, no agent
-/// scratchpad, separate model lane.
-///
-/// #1935 — `provider` is resolved BY THE CALL SITES: the profile's dedicated
-/// `goal_verifier` sub-provider lane when configured
-/// (`crate::runtime::profile::build_goal_verifier_provider`), else the
-/// grading session's own provider (the pre-#1935 back-compat default).
-///
-/// Also returns the verifier LLM call's [`octos_llm::TokenUsage`] so the
-/// caller can fold it into goal-budget accounting (#1958) — the verifier
-/// makes a real provider call, so its tokens must not be silently dropped.
-/// ALL four verifier sites (the three sentinel accountants and the
-/// `goal_update` tool) charge it directly via
-/// `charge_goal_verifier_usage`; since codex round 5 nothing rides
-/// `ToolResult.tokens_used` for this call. On a provider error the usage
-/// is zero.
-/// Result of ONE verifier provider call — the single-attempt seam.
-///
-/// v4 layering: this free function performs EXACTLY ONE `provider.chat`
-/// and returns its structured classification. The bounded retry loop,
-/// per-attempt charge and budget gate live in the orchestrator wrapper
-/// (`InProcessAgentOrchestrator::verify_goal_completion_bounded`) — the
-/// free function has no orchestrator state, so it structurally cannot
-/// charge or gate (and nesting another loop here would double the
-/// wrapper's attempts to 4).
+/// One provider attempt and its usage. The orchestrator owns retries
+/// and charges each attempt against the goal budget.
 pub(crate) struct SingleVerifierCall {
     pub verdict: GoalCompletionVerdict,
     pub kind: Option<crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind>,
     pub missing_evidence: Option<String>,
-    /// `true` only for CallFailed whose underlying error is retryable
-    /// (`LlmError::is_retryable` — rate limit, server error, network,
-    /// timeout, stream error). Authentication/quota/invalid-request
-    /// failures are NOT retryable and must not trigger the second call.
+    /// Only classified transient provider failures qualify for a retry.
+    /// Authentication and quota failures end the attempt sequence.
     pub call_error_retryable: bool,
-    /// Truncated provider error text (CallFailed only), for the ledger and
-    /// call-site rendering. The original error is preserved, never dropped.
     pub call_error: Option<String>,
     pub usage: octos_llm::TokenUsage,
 }
 
-/// Max chars of a provider error kept in the structured result / ledger.
-/// evo-goal-verifier (bounded retry): a transient verifier failure earns at
-/// most ONE retry — two provider chats total, across every call site.
 pub(crate) const VERIFIER_MAX_ATTEMPTS: u32 = 2;
 
 pub(crate) const VERIFIER_CALL_ERROR_CHARS: usize = 400;
@@ -13984,15 +13481,7 @@ asserted, it is NOT done.\n\nAnswer with EXACTLY one line:\n`DONE` if the \
 objective is fully met, or `NOT_DONE: <short reason>` otherwise."
     );
     let config = octos_llm::ChatConfig {
-        // #23 — 200 was enough for a one-line DONE/NOT_DONE on a NON-reasoning
-        // model, but reasoning models (k3, o-series) spend thinking tokens from
-        // the SAME budget: with max_tokens=200 the model burned all 200 on
-        // reasoning and left ZERO for the visible answer, so the verifier
-        // returned Ok with EMPTY content and goal_update surfaced a bare
-        // "verifier returned: " (the #23 empty-return). 2048 gives reasoning
-        // ample headroom while leaving room for the one-line verdict; for a
-        // non-reasoning model 2048 is just an upper bound, not a target, so
-        // this is regression-free.
+        // Reasoning tokens and the visible verdict share this limit.
         max_tokens: Some(2048),
         temperature: Some(0.0),
         tool_choice: Default::default(),
@@ -14001,8 +13490,7 @@ objective is fully met, or `NOT_DONE: <short reason>` otherwise."
         response_format: None,
         context_management: None,
         sampling_params: None,
-        // One-shot: each verdict prompt embeds its own objective + evidence
-        // and is never replayed, so skip prompt-cache writes.
+        // Each prompt contains one goal's evidence and will not be reused.
         cache_retention: octos_llm::CacheRetention::None,
         prompt_cache_context: None,
         media_scope_root: None,
@@ -14041,30 +13529,21 @@ objective is fully met, or `NOT_DONE: <short reason>` otherwise."
             }
         }
         Err(error) => {
-            // #24 — attribute the failing provider + error so an empty verdict
-            // can be traced to a layer. Preserve the error (truncated) and its
-            // retryability instead of dropping it: the wrapper needs
-            // `is_retryable` to decide the ONE bounded retry, and the ledger
-            // needs the error text.
             tracing::warn!(
                 provider = %provider.provider_name(),
                 model = %provider.model_id(),
                 error = %error,
                 "goal completion verifier call failed"
             );
-            // `chat` returns `eyre::Result`; the typed `LlmError` (when
-            // present) carries the retryability policy. Non-typed errors
-            // default to non-retryable (conservative — no second call).
+            // Provider errors without a typed retry policy are terminal for this
+            // verification.
             let retryable = error
                 .chain()
                 .filter_map(|cause| cause.downcast_ref::<octos_llm::LlmError>())
                 .next()
                 .is_some_and(|llm| llm.is_retryable());
-            // PR-2273 P2-②: ONE bounded, Unicode-safe error string feeds
-            // BOTH the NotDone reason and `call_error` — the pre-fix path
-            // pushed the UNTRUNCATED `error.to_string()` into the reason
-            // (only call_error was truncated), leaking an unbounded
-            // multi-byte error into UI/tool/persisted surfaces.
+            // Bound the shared diagnostic by characters so both the ledger and the
+            // caller receive valid UTF-8.
             let text: String = error
                 .to_string()
                 .chars()
@@ -14084,10 +13563,8 @@ objective is fully met, or `NOT_DONE: <short reason>` otherwise."
     }
 }
 
-/// Per-field saturating sum of two token usages (spec Decision 4).
-/// `semantic_checkpoint` is NOT summed — it is
-/// `Option<SemanticCheckpointReport>` (a report, not a counter); the later
-/// writer's value wins.
+/// The checkpoint is a report from the later call. Only numeric usage
+/// accumulates.
 pub(crate) fn sum_token_usage(
     a: &octos_llm::TokenUsage,
     b: &octos_llm::TokenUsage,
@@ -14102,24 +13579,14 @@ pub(crate) fn sum_token_usage(
     }
 }
 
-// ── evo-goal-verifier: ledger, digest, gate types (spec v4 Decision 5) ──
-
-/// Cooldown for replaying infra-class (call_failed / empty_response)
-/// verdicts on the SAME evidence: within the window the gate replays the
-/// stale transient verdict; after it a fresh call is allowed so a recovered
-/// provider cannot stay wedged. Semantic outcomes (done /
-/// insufficient_evidence / invalid_response) replay permanently.
+/// Transient failures expire so a recovered provider can retry.
+/// Semantic verdicts remain valid for identical evidence.
 pub(crate) const VERIFIER_INFRA_COOLDOWN_MS: u64 = 10 * 60 * 1000;
 
-/// Domain separation label for the evidence digest (spec v4: labelled and
-/// length-bounded, never a bare concatenation).
 const VERIFIER_DIGEST_DOMAIN: &str = "octos-goal-verifier-evidence-v1";
 
-/// Stable SHA-256 fingerprint of (objective, evidence, revision). The
-/// revision disambiguates `set_goal`'s same-id replace (#1935 ABA): two
-/// incarnations of one goal_id with identical objective text hash
-/// differently. Length-prefixing the fields prevents `"ab"+"c"` vs
-/// `"a"+"bc"` concatenation ambiguity.
+/// Length prefixes separate fields. The revision distinguishes goal replacements
+/// even when their text and evidence match.
 pub(crate) fn verifier_evidence_digest(objective: &str, evidence: &str, revision: u64) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -14132,47 +13599,28 @@ pub(crate) fn verifier_evidence_digest(objective: &str, evidence: &str, revision
     format!("{:x}", hasher.finalize())
 }
 
-/// One line of the per-scope verifier ledger
-/// (`<data_dir>/goal-verifier-ledgers/<scope-fingerprint>.jsonl`).
-/// Append-only; `outcome` is five-valued (done / call_failed /
-/// empty_response / invalid_response / insufficient_evidence) so a Done
-/// verdict IS representable (replay after restart needs it).
+/// Each ledger line preserves a verdict for replay in one scope.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct VerifierLedgerRecord {
-    /// Ledger schema version. The reader fail-closes on any line whose
-    /// version is not exactly this value (outer defect ③): an unknown
-    /// future format must not be silently interpreted with today's rules,
-    /// and a missing version (pre-versioning line) must not fall back to
-    /// an old Done.
+    /// An unknown or missing version must fail closed because its verdict
+    /// semantics may differ.
     pub version: u32,
-    /// Full-scope fingerprint (VG-SCOPE): sha256 over the domain label and
-    /// the length-prefixed (data_dir storage identity, cwd-scoped session,
-    /// profile, goal_id) tuple — the same fingerprint that names the ledger
-    /// file. The reader fail-closes when it does not match the expected
-    /// scope: a record carried across sessions / profiles / storage roots is
-    /// foreign even when its goal_id text matches (no sanitize / separator /
-    /// path-alias misrecognition, because the identity is a hash of the
-    /// length-prefixed fields, not a concatenation). No `serde(default)`:
-    /// a pre-scope (v2) line fails deserialization and fail-closes.
+    /// The record must match the scope that names its file. A copied record
+    /// could otherwise replay a verdict for a different goal.
     pub scope: String,
     pub goal_id: String,
     pub ts_ms: u64,
     pub outcome: String,
     pub attempts: u32,
-    /// Audit mirror of the summed usage; the AUTHORITATIVE counter is the
-    /// goals row's tokens_used (charged per attempt). Do not aggregate
-    /// this field for accounting.
+    /// Usage is an audit copy. The goal row already accounts for these
+    /// tokens per attempt.
     pub usage: octos_llm::TokenUsage,
     #[serde(default)]
     pub missing_evidence: Option<String>,
-    /// PR-2273 P2-③: bounded NotDone reason (currently written for
-    /// InvalidResponse so a restart replays the raw-quote detail instead
-    /// of the bare enum string). `serde(default)` keeps pre-existing v3
-    /// rows deserializable; the reader prefers this over the legacy
-    /// missing_evidence/error/outcome fallbacks.
+    /// Preserve the diagnostic across replay, including invalid-response
+    /// details that the outcome alone cannot express.
     #[serde(default)]
     pub reason: Option<String>,
-    /// Truncated provider error (call_failed only).
     #[serde(default)]
     pub error: Option<String>,
     pub evidence_digest: String,
@@ -14180,13 +13628,11 @@ pub(crate) struct VerifierLedgerRecord {
     pub replayed: bool,
 }
 
-/// Result of the gate's ledger lookup.
 pub(crate) enum VerifierGateLookup {
-    /// No replayable record — proceed with a live call.
     Miss,
-    /// A replayable verdict exists (within cooldown for infra classes).
     Replay(ReplayedVerdict),
-    /// The ledger is unreadable/corrupt/unknown-version — fail closed.
+    /// An unreadable ledger cannot establish whether a provider call is
+    /// safe to repeat.
     FailClosed(String),
 }
 
@@ -14196,42 +13642,17 @@ pub(crate) struct ReplayedVerdict {
     ts_ms: u64,
 }
 
-/// Verifier ledger schema version (outer defect ③ / VG-SCOPE). Lines
-/// without this field (v1) or with an older/newer version are fail-closed
-/// on read — the gate must not interpret a record whose format it cannot
-/// verify. v3 adds the mandatory `scope` fingerprint; v2 records (no
-/// scope) fail the version check and are never replayed.
 pub(crate) const VERIFIER_LEDGER_VERSION: u32 = 3;
 
-/// Domain separation label for the scope fingerprint (VG-SCOPE): the
-/// persistent ledger path AND the record's `scope` field are this hash, so
-/// a Done minted by one (data_dir, session, profile, goal) scope can never
-/// be mistaken for another scope's — regardless of sanitize collisions,
-/// separator injection or path aliasing.
 const VERIFIER_SCOPE_DOMAIN: &str = "octos-goal-verifier-scope-v1";
 
-/// The full real scope of one verification (VG-SCOPE): the data_dir
-/// storage identity, the cwd-scoped session key, the profile and the
-/// goal_id — every isolation axis the brief requires. Two verifications
-/// share a ledger file / single-flight mutex / memory-cache entry only
-/// when ALL four match; everything else is isolated by construction. The
-/// components are folded into `fingerprint` at construction (the data_dir
-/// identity is canonicalized — symlink aliases like /var ↔ /private/var
-/// resolve, and the identity is stable across the preflight creating a
-/// missing directory; the session identity is `scoped_goal_key`, so the
-/// same wire session under two cwd scopes is two scopes).
+/// The ledger, mutex and verdict cache share one identity across the
+/// storage root, workspace-scoped session, profile and goal.
 struct VerifierScope {
     goal_id: String,
-    /// sha256 hex over VERIFIER_SCOPE_DOMAIN + the length-prefixed
-    /// (storage identity, session scope, profile, goal_id) tuple. Used as
-    /// the ledger filename, the record's `scope` value, the single-flight
-    /// registry key and the memory-cache key.
     fingerprint: String,
 }
 
-/// Length-prefixed, domain-labelled fingerprint of the full scope tuple.
-/// Same discipline as `verifier_evidence_digest`: hashing length-prefixed
-/// fields makes `"ab"+"c"` vs `"a"+"bc"` collisions impossible.
 fn verifier_scope_fingerprint(
     storage_identity: &str,
     session_scope: &str,
@@ -14248,42 +13669,17 @@ fn verifier_scope_fingerprint(
     format!("{:x}", hasher.finalize())
 }
 
-/// Stable storage identity for a data_dir: canonicalize the deepest
-/// existing ancestor and re-append the missing tail, so the identity (a)
-/// resolves path aliases (symlinks) and (b) does not change when the
-/// preflight later creates a not-yet-existing directory. Falls back to the
-/// lossy path text when nothing canonicalizes (e.g. a relative path whose
-/// anchor is unreadable) — fail-safe: two texts that differ simply never
-/// share a ledger.
+/// Resolve the existing ancestor and replay the missing suffix so
+/// creating the ledger directory cannot change its scope.
 fn verifier_storage_identity(data_dir: &std::path::Path) -> String {
-    // Storage identity for the verifier ledger scope: the SAME directory
-    // must yield the SAME identity across every spelling, before AND after
-    // the preflight creates missing components:
-    //   plain `a/b`, `./a/b`, missing-tail `a/new/../b`, tails climbing
-    //   above the missing pieces, and symlinked components (which must
-    // keep OS resolution — a `..` that lands back on an EXISTING dir
-    // resumes canonicalization from there).
-    //
-    // Algorithm: anchor, walk up to the deepest EXISTING ancestor via
-    // `canonicalize`, then replay the collected missing components
-    // outermost-first onto the canonical anchor — pushing each `Normal`
-    // and IMMEDIATELY canonicalizing the candidate (so a component that
-    // already exists — e.g. a symlink created between calls, or a `..`
-    // that returns to existing territory — resolves through the OS),
-    // popping the candidate on `ParentDir`, and skipping `CurDir`.
-    // `PathBuf::pop` on an absolute candidate stops at the root, so a
-    // `..` past the anchor can never climb above it.
     let anchored = if data_dir.is_absolute() {
         data_dir.to_path_buf()
     } else {
         match std::env::current_dir() {
             Ok(cwd) => cwd.join(data_dir),
-            // No cwd (extreme sandbox): identical fallback on every call,
-            // so the identity is still stable.
             Err(_) => data_dir.to_path_buf(),
         }
     };
-    // Collected innermost-first while walking up to the existing anchor.
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = anchored.clone();
     let mut canon: std::path::PathBuf = loop {
@@ -14291,7 +13687,6 @@ fn verifier_storage_identity(data_dir: &std::path::Path) -> String {
             break c;
         }
         let Some(back) = cursor.components().next_back() else {
-            // Nothing left to walk: keep the anchored text (stable).
             return anchored.to_string_lossy().into_owned();
         };
         use std::path::Component;
@@ -14299,14 +13694,12 @@ fn verifier_storage_identity(data_dir: &std::path::Path) -> String {
             Component::Normal(name) => tail.push(name.to_os_string()),
             Component::CurDir => tail.push(".".to_owned().into()),
             Component::ParentDir => tail.push("..".to_owned().into()),
-            // Root/Prefix terminate the walk at the filesystem root.
             _ => break cursor.clone(),
         }
         if !cursor.pop() {
             return anchored.to_string_lossy().into_owned();
         }
     };
-    // Replay outermost-first (tail was collected innermost-first).
     for part in tail.iter().rev() {
         if part == "." {
             continue;
@@ -14316,9 +13709,8 @@ fn verifier_storage_identity(data_dir: &std::path::Path) -> String {
             continue;
         }
         canon.push(part);
-        // A component that exists NOW (symlink or real dir created since
-        // the walk, or a `..` that returned to existing territory) must
-        // resolve through the OS, not stay lexical.
+        // A parent component can lead back into existing directories. Resume
+        // filesystem resolution there to honor symlinks.
         if let Ok(resolved) = canon.canonicalize() {
             canon = resolved;
         }
@@ -14326,16 +13718,8 @@ fn verifier_storage_identity(data_dir: &std::path::Path) -> String {
     canon.to_string_lossy().into_owned()
 }
 
-/// REAL per-scope single-flight (outer defect ①): a process-wide registry
-/// of async mutexes. The std map lock is held ONLY for the get-or-insert
-/// clone (never across an await); the returned OWNED guard is held across
-/// the whole gate-read → attempts → append section. A second concurrent
-/// caller for the same scope parks on `lock_owned().await`, then re-reads
-/// the gate INSIDE the lock and replays the first caller's fresh record
-/// instead of issuing a second provider chat. No raw pointers, no no-op
-/// RAII counter guard. Registry entries are never removed while held;
-/// idle entries are cheap (an unlocked `Arc<Mutex<()>>`) and bounded by
-/// the number of distinct scopes ever verified in-process.
+/// Release the registry lock before awaiting the scope mutex.
+/// Hold the scope guard through lookup, provider calls and append so a waiter can replay the verdict.
 async fn verifier_scope_guard(scope: &str) -> tokio::sync::OwnedMutexGuard<()> {
     let mutex = {
         static REGISTRY: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
@@ -14349,10 +13733,8 @@ async fn verifier_scope_guard(scope: &str) -> tokio::sync::OwnedMutexGuard<()> {
     mutex.lock_owned().await
 }
 
-/// In-memory verdict cache for no-data_dir (legacy ephemeral) sessions —
-/// outer defect ②. Scope → digest → verdict, so different sessions /
-/// profiles / goals never share entries. Process-local by construction:
-/// NOT restart-durable, and never reported as persistent.
+/// Sessions without a data directory keep verdicts for the lifetime of
+/// this process.
 fn verifier_memory_cache() -> &'static StdMutex<HashMap<String, HashMap<String, CachedVerdict>>> {
     static CACHE: OnceLock<StdMutex<HashMap<String, HashMap<String, CachedVerdict>>>> =
         OnceLock::new();
@@ -14363,20 +13745,13 @@ fn verifier_memory_cache() -> &'static StdMutex<HashMap<String, HashMap<String, 
 struct CachedVerdict {
     verdict: GoalCompletionVerdict,
     kind: Option<crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind>,
-    /// Wall-clock ms of the ORIGINAL verdict (the attempt's finish time for a
-    /// live call; the source ts carried over on replay). Drives the infra
-    /// cooldown on the memory-cache path (outer fix ②). Not part of the
-    /// identity — poisoning it with `u64::MAX` must never change a verdict,
-    /// only its replayability.
+    /// Replays retain the original verdict time so repeated reads cannot
+    /// extend a transient failure's cooldown.
     ts_ms: u64,
 }
 
-/// Shared memory-cache read (VG-SCOPE scope key = the full-scope
-/// fingerprint): primary store for data_dir=None sessions, and the
-/// append-failure overlay for the persistent path (a scope whose last
-/// append failed must not re-spend against the same bad storage inside the
-/// infra cooldown). Infra kinds replay only inside
-/// VERIFIER_INFRA_COOLDOWN_MS; semantic verdicts replay permanently.
+/// The memory cache also covers failed durable appends, avoiding
+/// repeated calls while storage is unavailable.
 fn verifier_memory_cache_lookup(scope_key: &str, digest: &str) -> VerifierGateLookup {
     let cache = verifier_memory_cache();
     let cache = cache.lock().expect("verifier memory cache poisoned");
@@ -14405,7 +13780,6 @@ fn verifier_memory_cache_lookup(scope_key: &str, digest: &str) -> VerifierGateLo
     }
 }
 
-/// Insert (or overwrite) a memory-cache verdict for (scope, digest).
 fn verifier_memory_cache_insert(scope_key: &str, digest: &str, cached: CachedVerdict) {
     let cache = verifier_memory_cache();
     let mut cache = cache.lock().expect("verifier memory cache poisoned");
@@ -14415,23 +13789,14 @@ fn verifier_memory_cache_insert(scope_key: &str, digest: &str, cached: CachedVer
         .insert(digest.to_owned(), cached);
 }
 
-/// The persistent gate lives one file per FULL SCOPE (VG-SCOPE): the
-/// filename is the scope fingerprint (hex), so two sessions / profiles /
-/// storage roots with the same goal_id text never share a ledger, and the
-/// goal_id text needs no lossy sanitization at all.
 fn verifier_ledger_path(data_dir: &std::path::Path, scope_fingerprint: &str) -> std::path::PathBuf {
     data_dir
         .join("goal-verifier-ledgers")
         .join(format!("{scope_fingerprint}.jsonl"))
 }
 
-/// VG-PREFLIGHT: prove the persistent ledger is usable BEFORE any provider
-/// chat (called with the scope's single-flight guard held). Creates the
-/// data_dir / ledger dir when missing, rejects a non-directory data_dir,
-/// then opens the ledger with create+append — the exact operation the
-/// post-call append will need — and syncs. Any failure is returned as a
-/// diagnostic; the caller fail-closes with 0 chats / 0 attempts / 0
-/// charge, so unusable storage can never be paid for with provider calls.
+/// Test append access and sync while holding the scope guard.
+/// Unusable storage must close the gate before a provider call spends tokens.
 async fn verifier_ledger_preflight(
     data_dir: &std::path::Path,
     ledger_path: &std::path::Path,
@@ -14489,9 +13854,8 @@ fn current_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// A failed first write leaves no payload for /stop's Completed tombstone.
-/// Recognize its reserved key only against an actual child in the same group;
-/// workspace aliasing still comes exclusively from WorkspaceCompat evidence.
+/// A stop tombstone may lack payload after a failed first write. Match
+/// its reserved key against a child in the same group.
 fn is_bare_completed_scatter(
     record: &PendingContinuationRecord,
     snapshot: &SupervisorState,
@@ -14527,58 +13891,19 @@ fn is_bare_completed_scatter(
     })
 }
 
-/// Seed the delivered terminal marks from every persisted terminal
-/// continuation:
-/// - `ChildCompleted` records (reason `child_completed`, any status: queued
-///   ones are re-enqueued by the caller and collapse through
-///   `pending_by_key`; started/completed ones were already delivered) seed
-///   `delivered_child_marks` — status from `payload:status`, revision from
-///   the record's `attempt` (#1707 round 3: a later status correction must
-///   persist with a strictly higher attempt).
-/// - `ScatterJoinComplete` records (reason `scatter_join_complete`) seed
-///   `delivered_scatter_marks` AND restore `scatter_join_state[group]`'s
-///   `join_epoch` (the codex Blocker-4 crash window: a child mark persisting
-///   without its scatter record must NOT permanently suppress the missing
-///   join — the restored join epoch keeps a re-computed join key equal to
-///   the one already delivered, and a MISSING scatter simply re-enqueues)
-///   plus `last_joined_key` (the dedupe key of the MAX-epoch record). The
-///   `last_joined_key` restore is what keeps post-restart spawn admission
-///   correct: `upsert_agent` gates its epoch bump on
-///   `last_joined_key.is_some()`, and restoring it (a) lets a NEW agent
-///   joining an already-joined group bump the epoch so its join is not
-///   swallowed by the seeded `delivered_scatter_marks`, while (b) restored
-///   roster members (handled by `restore_agents_from_supervisor_state`)
-///   never pass through `upsert_agent`'s new-admission path, so no
-///   spurious bump fires for them.
-/// - #15b — the group's durable `join_epoch` marker (`GroupEpochBumped`
-///   events) then lifts the restored `join_epoch` to the HIGHEST ADMITTED
-///   epoch when it exceeds the scatter-derived max (admission persisted, the
-///   bumped epoch's scatter crashed). `last_joined_key` still names the last
-///   JOINED key, so the reconcile pass re-derives the bumped epoch's
-///   undelivered key and re-emits the lost join.
-///
-/// The persisted `continuation_id` IS the dedupe key in both cases.
+/// Restore child delivery and scatter joins independently. A crash
+/// between their writes can leave an entire join to reconstruct.
 fn seed_delivered_terminal_marks(
     state: &mut AutonomyRuntimeState,
     supervisor_state: &SupervisorState,
     workspace_compat: &WorkspaceCompat,
 ) {
-    // Per COHORT (#19, round-4 B1), track the MAX-epoch scatter record so the
-    // cohort's `last_joined_key` is the key that actually joined last (a
-    // superseded epoch's record may linger in the store). The cohort identity
-    // is parsed from the join key's OWN `cwd_hash` segment — persisted
-    // records carry their workspace identity, so two workspaces at the same
-    // epoch each seed their own entry (previously the group-keyed HashMap let
-    // only one cohort win).
+    // A group's workspaces advance independently. Only the newest joined
+    // epoch in each cohort can be derived again.
     let mut max_epoch_per_cohort: HashMap<String, (u64, String)> = HashMap::new();
     for record in supervisor_state.continuations.values() {
-        // #1707 round 6 (board item #11): seed the UNIFIED revision counter
-        // for EVERY persisted continuation record (any reason, any status) —
-        // MAX attempt per continuation id (the upsert keeps one record per
-        // id, so a single read usually suffices; `.max()` is belt-and-braces
-        // for a hand-built multi-attempt fixture). This is what makes a
-        // post-restart correction or fold allocate strictly above the whole
-        // persisted history, never re-emitting an event id replay dedups.
+        // Seed from every persisted attempt so a correction or fold after
+        // restart receives a distinct replay event ID.
         let revision = state
             .continuation_revisions
             .entry(record.continuation_id.clone())
@@ -14592,16 +13917,8 @@ fn seed_delivered_terminal_marks(
                 let status = supervisor_metadata_str(&record.metadata, "payload:status")
                     .unwrap_or("completed")
                     .to_owned();
-                // #1707 round 7 (board item #12, codex round-2 #7-gate
-                // residue): provenance distinguishes DELIVERED records from
-                // merely PENDING ones. A `Completed` record is durable proof a
-                // PREVIOUS runtime delivered this verdict — the only mark
-                // shape the stale-reforward gate may act on (#7 round 2). A
-                // record still `Queued`/`Started` was persisted but never
-                // delivered: the pending re-enqueue above owns its delivery,
-                // so the mark must NOT gate a same-status terminal re-forward
-                // (which must still be free to refresh output/artifact
-                // mirrors and run the scatter reconciliation).
+                // Only Completed proves delivery. A pending child can still refresh
+                // its artifacts and trigger scatter reconciliation.
                 let delivered = record.status == ContinuationStatus::Completed;
                 state.delivered_child_marks.insert(
                     record.continuation_id.clone(),
@@ -14613,24 +13930,12 @@ fn seed_delivered_terminal_marks(
                 );
             }
             Some("scatter_join_complete") => {
-                // #15 Nit1 — `delivered_scatter_marks` no longer inserts
-                // every historical join key here; ONLY the max-epoch record's
-                // key per group is seeded below (the same record that becomes
-                // `last_joined_key`). A superseded epoch can never be
-                // re-derived (join keys are computed at the CURRENT restored
-                // `join_epoch`, which is the max), so its mark is dead weight.
-                // Restore the join epoch (parsed from the join key's LAST
-                // segment; MAX across records — a superseded epoch's record
-                // may linger).
                 let epoch = record
                     .continuation_id
                     .rsplit('/')
                     .next()
                     .and_then(|segment| segment.parse::<u64>().ok())
                     .unwrap_or(0);
-                // #19 (round-4 B1) — seed per COHORT: the `cwd_hash` is parsed
-                // from the record's own join key, so two workspaces sharing a
-                // group never collapse into one entry.
                 let cohort_key = scatter_cohort_key(
                     record.group_id.as_str(),
                     workspace_compat.hash(
@@ -14660,41 +13965,17 @@ fn seed_delivered_terminal_marks(
             _ => {}
         }
     }
-    // Restore `last_joined_key` from the max-epoch scatter record per group.
-    // This is the key piece that lets post-restart spawn admission work: the
-    // `upsert_agent` epoch bump is gated on `last_joined_key.is_some()`, and
-    // restoring it means a genuinely NEW agent joining the group bumps the
-    // epoch (so its join is NOT swallowed by the seeded delivered marks),
-    // while restored roster members (which go through
-    // `restore_agents_from_supervisor_state`, NOT `upsert_agent`) never
-    // trigger the bump.
+    // A restored join lets the next new child advance the epoch. Restoring
+    // an existing roster member must leave the epoch alone.
     for (cohort, (_epoch, key)) in max_epoch_per_cohort {
         let join_state = state.scatter_join_state.entry(cohort).or_default();
         join_state.last_joined_key = Some(key.clone());
-        // #15 Nit1 — seed the delivered mark for the MAX-epoch record only
-        // (the epoch the group can still re-derive); superseded epochs' keys
-        // are never re-computed, so their marks would be unbounded dead
-        // entries at every restart.
         state
             .delivered_scatter_marks
             .insert(key, "joined".to_owned());
     }
-    // #15b — SECOND mark-seed pass after the durable `join_epoch` markers are
-    // applied: the marker can lift a group's restored `join_epoch` ABOVE the
-    // max persisted scatter epoch (bump persisted, scatter crashed). That
-    // exactly models the live post-join state — `last_joined_key` still names
-    // the LAST JOINED (older-epoch) key while `join_epoch` already names the
-    // bumped one — so `reconcile_missing_scatters_on_restore` derives the
-    // bumped epoch's key, finds it undelivered, and re-emits the lost join.
-    // #20 (round-4 B2) — the atomic `CohortAdmission` event appends
-    // `child_id:new_epoch` to the cohort's `admissions#{cwd_hash}` metadata.
-    // The seed derives the cohort epoch from the ADMISSIONS LIST (max epoch),
-    // but only TRUSTS an admission whose child exists in
-    // `supervisor_state.children` (durable child record). An admission durable
-    // while its child never persisted is exactly the "phantom join" crash
-    // window — gating on child existence closes it: no durable child → that
-    // admission does NOT lift the epoch → no join is re-emitted for a child
-    // the roster never saw.
+    // An admission can outlive an unwritten scatter. Keep the last joined key
+    // when advancing the epoch so reconciliation finds the missing join.
     for group in supervisor_state.groups.values() {
         for (metadata_key, value) in &group.metadata {
             let Some(cwd_hash) = metadata_key
@@ -14715,9 +13996,8 @@ fn seed_delivered_terminal_marks(
                 let Ok(epoch) = epoch_str.parse::<u64>() else {
                     continue;
                 };
-                // Phantom-join guard: only trust the admission when its child
-                // record is durable in the store. The `children` map is keyed
-                // by `{group_id}/{child_id}` (see `SupervisorState::upsert_child`).
+                // An admission whose child never reached storage must not create a
+                // join for a phantom roster member.
                 let child_store_key = format!("{}/{child_id}", group.group_id.as_str());
                 if supervisor_state.children.contains_key(&child_store_key) {
                     max_admitted_epoch = max_admitted_epoch.max(epoch);
@@ -14733,19 +14013,10 @@ fn seed_delivered_terminal_marks(
             }
         }
     }
-    // #15b / legacy compat — the pre-#20 `GroupEpochBumped` marker wrote the
-    // cohort's `join_epoch#{cwd_hash}` metadata directly. Keep reading it so
-    // stores persisted before the atomic-admission event still restore the
-    // highest admitted epoch. (The `CohortAdmission` arm ALSO max-upserts
-    // this same key, but the admissions pass above already covers it with the
-    // child-exists gate; this loop is the legacy fallback.)
+    // Epoch markers also cover stores with no admission list.
     for group in supervisor_state.groups.values() {
         for (metadata_key, value) in &group.metadata {
-            // #19 (round-4 B1) — cohort-scoped marker keys
-            // (`join_epoch#{cwd_hash}`); the legacy bare `join_epoch` key is
-            // folded into the NONE-workspace cohort (pre-#19 stores only ever
-            // recorded that cohort — every fixture upserts `cwd: None` — and
-            // a cwd-Some marker pre-#19 simply never existed).
+            // A bare epoch marker belongs to the unscoped cohort.
             let Some(cwd_hash) = metadata_key
                 .strip_prefix("join_epoch#")
                 .map(|segment| {
@@ -14770,15 +14041,10 @@ fn seed_delivered_terminal_marks(
     }
 }
 
-/// Upper bound on the folded `coalesced_children` metadata rendered into a
-/// single master re-entry prompt.
 const COALESCED_CHILDREN_MAX_CHARS: usize = 6_000;
 const COALESCED_CHILD_SUMMARY_CHARS: usize = 160;
-/// Bounded display and identity cache. `coalesced_count` records observed
-/// child report rows, NOT unique children: repeated reports can be counted
-/// again, and omitted history cannot be deduplicated after truncation.
-/// `listed_child_count + omitted_child_count == coalesced_count`; scatter
-/// and correction control rows contribute to none of these counts.
+/// Listed and omitted counts cover observed child reports, including
+/// repeats. Scatter and correction control rows contribute zero.
 const COALESCED_CHILD_IDS_MAX: usize = 512;
 const COALESCED_CHILDREN_MAX_LINES: usize = 1024;
 const COALESCED_CHILDREN_MAX_BYTES: usize = 256 * 1024;
@@ -14790,8 +14056,8 @@ struct CoalescedRow {
     child: bool,
 }
 
-/// Reuse restart's legacy workspace evidence instead of comparing peer stamps
-/// to canonical keys. Completed rows no longer own undelivered folded reports.
+/// Claimed carriers may still own folded reports. Completed carriers
+/// have already delivered theirs.
 fn durable_correction_carrier_metadata(
     snapshot: &SupervisorState,
     agent: &AutonomyAgentRecord,
@@ -14833,9 +14099,8 @@ fn coalesced_rows(metadata: &std::collections::BTreeMap<String, String>) -> Vec<
         .enumerate()
         .map(|(index, text)| CoalescedRow {
             text: text.to_owned(),
-            // New records carry a bounded type mask so summaries and control
-            // text cannot masquerade as child rows. Pre-#23 records use the
-            // generated reason marker as a backwards-compatible fallback.
+            // The type mask distinguishes reports from lookalike control text.
+            // Without a mask, use the generated reason marker.
             child: kinds.and_then(|kinds| kinds.get(index)).map_or_else(
                 || {
                     text.split_once(" [")
@@ -14852,8 +14117,7 @@ fn coalesced_omitted_children(metadata: &std::collections::BTreeMap<String, Stri
         .get("omitted_child_count")
         .and_then(|value| value.parse().ok())
         .unwrap_or_else(|| {
-            // Old carriers did not store omission counts; count CHILD rows
-            // only when upgrading them, never scatter/correction controls.
+            // Infer missing omission counts from child rows alone.
             let total = metadata
                 .get("coalesced_count")
                 .and_then(|v| v.parse::<usize>().ok())
@@ -14886,9 +14150,8 @@ fn store_coalesced_rows(
     let mut listed = 0usize;
     let mut truncated = false;
     for row in rows {
-        // Keep the row separator unambiguous across persistence/re-fold.
-        // Escape the separator's prefix so overlapping ` | | ` patterns
-        // cannot leave a separator behind; already escaped rows stay stable.
+        // Escape the separator prefix so even overlapping separators survive
+        // another serialization and fold.
         let line = row.text.replace(" |", " \\|");
         let separator_bytes = if kinds.is_empty() { 0 } else { 3 };
         let next_bytes = serialized_bytes + separator_bytes + json_string_body_bytes(&line);
@@ -14919,8 +14182,8 @@ fn store_coalesced_rows(
     if truncated {
         metadata.insert("coalesced_children_truncated".into(), "true".into());
     }
-    // Truncation flags are sticky; neither a re-fold nor a correction can
-    // reconstruct discarded history and clear an earlier flag.
+    // Truncation is permanent because a later fold cannot recover
+    // discarded rows.
 }
 
 fn store_coalesced_ids(
@@ -14954,34 +14217,8 @@ fn is_terminal_kind_continuation(item: &QueuedMasterContinuation) -> bool {
     )
 }
 
-/// Fold the pending `ChildCompleted` / `ScatterJoinComplete` items of ONE
-/// scope — `(session, profile, group, workspace)` (#1707) — into ONE master
-/// re-entry. The drain site hands the master one continuation per turn; a
-/// burst of N terminal marks (peers landing together, or a replayed backlog)
-/// otherwise costs N full LLM turns that each say "a child finished". The
-/// carrier is picked from `kept` FIRST: the first `ScatterJoinComplete` when
-/// one is present (its prompt asks for the joined answer), else the first
-/// terminal item. Only terminal items matching the carrier's group AND
-/// workspace fold into it — terminal items from another group or workspace
-/// stay in `kept` and deliver on later turns (per-scope batching, so a burst
-/// from another group is never tombstoned into a carrier whose prompt only
-/// describes its own group). The folded batch is summarized into
-/// `coalesced_children` / `coalesced_count` metadata and tombstoned in the
-/// supervisor store so a restart does not replay them.
-///
-/// #1707 round 4 (codex Should-fix 1/2/3):
-/// - Should-fix 1 — the carrier inside the batch is the `ScatterJoinComplete`
-///   with the HIGHEST `sequence` (i.e. the LATEST join epoch): batch items
-///   arrive oldest-first (`take_pending_terminal_for_scope` sorts by
-///   sequence; the kept-order partition preserves it), and the first-scatter
-///   pick used to hand the master epoch 0's stale `terminal_children` while
-///   the newer epochs were tombstoned.
-/// - #23 — `coalesced_count` counts observed child report rows. Persist exact
-///   listed/omitted child-row counts and a row-type mask; controls never count.
-///   The bounded text and identity cache retain sticky truncation flags.
-/// - Should-fix 3 — the extras' tombstones go down in ONE batched append
-///   (`SupervisorStore::record_continuations_coalesced`, a single append
-///   lock), with checked errors, a warn, and exactly one retry.
+/// Fold terminal reports into one delivery for the carrier's session,
+/// profile, group and workspace. Other scopes drain separately.
 fn coalesce_terminal_continuations(
     state: &mut AutonomyRuntimeState,
     session_id: &SessionKey,
@@ -14991,9 +14228,6 @@ fn coalesce_terminal_continuations(
     if !kept.iter().any(is_terminal_kind_continuation) {
         return;
     }
-    // Pick the carrier from `kept` FIRST (before any folding decision) so its
-    // (group, workspace) scope bounds the whole batch: terminal items outside
-    // the carrier scope deliver on later turns untouched.
     let carrier_pos = kept
         .iter()
         .position(|item| item.reason == MasterContinuationReason::ScatterJoinComplete)
@@ -15006,9 +14240,8 @@ fn coalesce_terminal_continuations(
             && item.group_id.as_str() == carrier_group.as_str()
             && item_workspace(item) == carrier_workspace.as_deref()
     };
-    // Only fold when MORE THAN ONE child of the carrier scope is reporting.
-    // A single child's natural pair (its ChildCompleted, then the group's
-    // ScatterJoinComplete) keeps the established two-step contract untouched.
+    // Keep a single child's completion and scatter as two deliveries.
+    // Folding starts with multiple child reports.
     let child_reports = kept
         .iter()
         .filter(|item| item.reason == MasterContinuationReason::ChildCompleted && same_scope(item))
@@ -15033,10 +14266,8 @@ fn coalesce_terminal_continuations(
                 .contains_key(item.dedupe_key.as_str())
         },
     );
-    // Restore path for the fold-ABORT below: `extras` were REMOVED from the
-    // scheduler by the take, so an abort must requeue them (crash-safe
-    // restore — no redelivery-attempt increment) or their notifications would
-    // vanish for the rest of this process.
+    // Taking extras removes them from the scheduler. An aborted fold must
+    // restore them without spending a redelivery attempt.
     let requeue_taken = |state: &mut AutonomyRuntimeState, items: Vec<QueuedMasterContinuation>| {
         for item in items {
             state.continuations.requeue_taken(item);
@@ -15058,8 +14289,6 @@ fn coalesce_terminal_continuations(
     batch.extend(extras);
     let slot = primary_slot.unwrap_or(0);
     if batch.len() < 2 {
-        // Nothing to fold after all (the kept side held the whole scope): put
-        // the taken extras back and deliver everything as-is.
         let mut rest = batch;
         if let Some(only) = rest.pop() {
             others.insert(slot, only);
@@ -15068,15 +14297,8 @@ fn coalesce_terminal_continuations(
         *kept = others;
         return;
     }
-    // Should-fix 1 — carrier = the LATEST-sequence `ScatterJoinComplete` in
-    // the batch. The batch is ordered oldest-first (the take sorts by
-    // sequence and the kept partition preserves queue order), so the FIRST
-    // scatter is also the OLDEST join epoch: picking it tombstones the newer
-    // epochs while the master receives epoch-0's stale `terminal_children`.
-    // Max-sequence selection makes the carrier's OWN join metadata (epoch in
-    // the dedupe key, `terminal_children`) the latest by construction, so no
-    // cross-carrier metadata merge is needed. Fallback (no scatter): the
-    // first terminal item, as before.
+    // The latest scatter carries the current terminal roster. An older
+    // carrier would present a superseded epoch to the master.
     let primary_idx = batch
         .iter()
         .enumerate()
@@ -15086,35 +14308,17 @@ fn coalesce_terminal_continuations(
         .unwrap_or(0);
     let mut primary = batch.remove(primary_idx);
     let now = now_ms_u64();
-    // #1707 round 2 (codex Blocker 1 fix 1) — per-carrier coalesce GENERATION.
-    // The durable carrier persist embeds `attempt` in the event id
-    // (`continuation_queued:{group}:{id}:{attempt}`) and replay DEDUPS by that
-    // id, so a SECOND fold of the same carrier at a fixed attempt would emit
-    // the same event id and be silently dropped on replay — the restored
-    // carrier would keep stale metadata while the second fold's extras are
-    // tombstoned (notification loss). Bump `coalesce_generation` on every fold
-    // so the fold's generation bookkeeping and the re-fold APPEND path below
-    // stay correct across restarts (the key lives in `metadata` so the
-    // restore path's `payload:*` round-trip in
-    // `master_continuation_request_from_persisted` carries it). Since round 6
-    // (board item #11) the generation NO LONGER derives the event-id attempt —
-    // `persist_continuation_coalesced_checked` allocates it from the unified
-    // `continuation_revisions` counter shared with the status-correction arm,
-    // so a fold can never collide with a correction's event id; replay
-    // applies each record in ledger order and the rank-equal upsert keeps the
-    // LAST one.
+    // Persist the fold generation with its payload. The event ID uses the
+    // revision shared with status corrections.
     let generation: u64 = primary
         .metadata
         .get("coalesce_generation")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0)
         .saturating_add(1);
-    // Capture the complete prior metadata for failure rollback, including
-    // all #23 counts/type information and sticky truncation flags.
     let original_metadata = primary.metadata.clone();
-    // A full display may omit both the correction control row and its fresh
-    // child status row. Keep the latest carrier's standalone verdict note
-    // before any absorbed carrier is tombstoned.
+    // Preserve the latest correction separately because the bounded
+    // display can omit both its control row and its child report.
     let correction_note = std::iter::once(&primary)
         .chain(batch.iter())
         .filter_map(|item| {
@@ -15134,11 +14338,8 @@ fn coalesce_terminal_continuations(
     let mut counted_children = std::collections::HashSet::new();
     let mut omitted_children = 0usize;
     let mut omitted = 0usize;
-    // Keep #25 carrier inheritance: merge every absorbed carrier BEFORE
-    // tombstoning it. Merge overlapping carriers' retained rows with their
-    // maximum multiplicity: repeated observations within a carrier survive
-    // re-fold. Omitted observations remain counted because their identities
-    // are no longer recoverable.
+    // Merge overlapping carriers by maximum row multiplicity so repeated
+    // observations survive. Omitted rows have no identity left to match.
     let mut ids_truncated = false;
     let mut children_truncated = false;
     for item in std::iter::once(&primary).chain(batch.iter()) {
@@ -15253,20 +14454,8 @@ fn coalesce_terminal_continuations(
     } else {
         primary.metadata.remove("omitted_summary_count");
     }
-    // #1707 (codex Blocker 1) — DURABILITY FIRST. The extras' Completed
-    // tombstones below are the point of no return: once written, a restart
-    // re-enqueues ONLY records still `Queued`. Persist the carrier's UPDATED
-    // record (with `coalesced_count` / `coalesced_children` in its metadata)
-    // BEFORE any tombstone, via a distinct `ContinuationQueued` event whose
-    // attempt comes from the unified `continuation_revisions` allocator
-    // (round 6, board item #11 — the event id embeds the attempt, so each
-    // fold of the same carrier is a DISTINCT replay event that can never
-    // collide with a status correction's attempt, and the Queued==Queued
-    // rank-equal upsert keeps the LAST one — ledger order — wholesale,
-    // metadata included) (`persist_continuation_coalesced_checked`).
-    // On failure, ABORT the fold: nothing was tombstoned yet, so requeue the
-    // taken extras and deliver the whole batch in its original per-item shape
-    // (a warn + N turns, never a lost notification).
+    // Persist the merged carrier before tombstoning extras. If the write fails,
+    // restore the original items while each still has its own durable record.
     if state.supervisor_store.is_some()
         && let Err(err) = persist_continuation_coalesced_checked(state, &primary)
     {
@@ -15289,36 +14478,6 @@ fn coalesce_terminal_continuations(
         retire_scatter_retry(state, item);
     }
     retire_scatter_retry(state, &primary);
-    // Carrier is durable — NOW tombstone the folded extras. A tombstone-write
-    // failure is NOT undone: the extra stays `Queued` and is re-enqueued on
-    // restart, which is the safe direction (a duplicate notification, never a
-    // lost one).
-    //
-    // Should-fix 3 — ONE batched append instead of N per-item appends: the
-    // fold runs under the global `AutonomyRuntimeState` lock, so N
-    // independent `record_continuation_completed` calls serialised N
-    // file-lock waits (and up to N snapshot compactions) while every
-    // orchestrator operation blocked. `record_continuations_coalesced`
-    // acquires the store append lock ONCE for the whole batch. Failures are
-    // checked, warned, and retried exactly once (the codex text's floor:
-    // "至少对失败记录 error/warn 并安排重试"). The retry rewrites the FULL
-    // batch; every entry's event id is stable (`continuation_completed:
-    // {group}:{id}:{completed_at_ms}`), so replay's `applied_event_ids`
-    // dedup makes rewriting an already-persisted entry a no-op — no
-    // double-application from a partial first batch.
-    //
-    // Test hook: "fail" the FIRST batch attempt without touching the store
-    // (self-disarming flag read + cleared BEFORE borrowing the store), so
-    // the checked warn + exactly-once retry path below is exercised
-    // end-to-end.
-    #[cfg(test)]
-    let force_first_attempt_failure = {
-        let armed = state.force_tombstone_failure_once;
-        if armed {
-            state.force_tombstone_failure_once = false;
-        }
-        armed
-    };
     if let Some(store) = state.supervisor_store.as_ref() {
         let result = format!("coalesced into {}", primary.dedupe_key.as_str());
         let entries: Vec<CoalescedTombstoneEntry> = folded_keys
@@ -15328,41 +14487,12 @@ fn coalesce_terminal_continuations(
                 continuation_id: key.clone(),
                 completed_at_ms: now,
                 result: result.clone(),
-                // #26: legacy shape — folded extras tombstone their key
-                // unconditionally (the carrier holds the superseding payload).
+                // Attempt zero retires the folded key across revisions once the
+                // carrier owns its payload.
                 attempt: 0,
             })
             .collect();
-        #[cfg(test)]
-        let needs_first_attempt = {
-            if force_first_attempt_failure {
-                tracing::warn!(
-                    session_key = %session_id.0,
-                    profile_id = %profile_id,
-                    carrier = %primary.dedupe_key.as_str(),
-                    count = entries.len(),
-                    "folded-extra tombstone batch failed (forced, test hook); \
-                     retrying the batch once"
-                );
-                if let Err(err) = store.record_continuations_coalesced(&entries) {
-                    tracing::warn!(
-                        ?err,
-                        session_key = %session_id.0,
-                        profile_id = %profile_id,
-                        carrier = %primary.dedupe_key.as_str(),
-                        count = entries.len(),
-                        "folded-extra tombstone batch retry also failed; the extras may \
-                         re-appear after a restart (safe direction — duplicate, not loss)"
-                    );
-                }
-                false
-            } else {
-                true
-            }
-        };
-        #[cfg(not(test))]
-        let needs_first_attempt = true;
-        if needs_first_attempt && let Err(err) = store.record_continuations_coalesced(&entries) {
+        if let Err(err) = store.record_continuations_coalesced(&entries) {
             tracing::warn!(
                 ?err,
                 session_key = %session_id.0,
@@ -15392,10 +14522,8 @@ fn coalesce_terminal_continuations(
         folded,
         "coalesced terminal child continuations into one master re-entry"
     );
-    // #26 (round-4, #18 B4) — the fold's carrier persist succeeded above;
-    // copy the durable revision onto the POPPED item being delivered so its
-    // eventual Started/Completed resolve the revision the store holds (a
-    // stale-attempt lifecycle event is ignored on the apply side).
+    // The carrier has left the queue. Stamp the delivered copy so its
+    // lifecycle events match the revision now in storage.
     primary.persisted_attempt = primary.persisted_attempt.max(
         u32::try_from(
             state
@@ -15414,16 +14542,11 @@ fn enqueue_agent_terminal_continuations(
     state: &mut AutonomyRuntimeState,
     agent: &AutonomyAgentRecord,
 ) {
-    // #27 (round-4, #18 SF3) — retry site 1: a terminal upsert is exactly the
-    // moment a previously-failed scatter persist for this (or a sibling)
-    // group should be re-attempted, since the in-memory queue already holds
-    // the item and a fresh enqueue would collapse to `Duplicate` without
-    // retrying the durable write.
+    // A pending duplicate cannot recreate a missing durable write. Retry
+    // outstanding writes when another child reports.
     retry_pending_unpersisted_scatters(state);
-    // A supervised peer row spans the peer's entire lifetime. Completed here
-    // means explicit peer_close, not newly available work: per-turn results
-    // already use the peer-fleet round gate. Keep the observation, not another
-    // pair of model turns after the master has gathered/retired the peer.
+    // Closing a peer ends its lifetime. Its per-turn results already
+    // reached the master through the peer round gate.
     let is_peer = agent.backend_kind == PEER_HANDOFF_BACKEND_KIND;
     if is_peer && matches!(agent.status.as_str(), "completed" | "closed") {
         persist_agent_terminal(state, agent);
@@ -15434,15 +14557,8 @@ fn enqueue_agent_terminal_continuations(
     let prior_mark = state.delivered_child_marks.get(&child_key).cloned();
     match &prior_mark {
         Some(mark) if mark.status == agent.status => {
-            // #1707 round 3 (codex Blocker 4): the CHILD was already
-            // delivered at this status — skip ONLY the child enqueue. A
-            // persisted ChildCompleted record does NOT prove the paired
-            // ScatterJoinComplete was persisted too (the process can exit
-            // between the two enqueues), so FALL THROUGH to the scatter
-            // computation below: the join is then re-observed and enqueued,
-            // or skipped only when the scatter's OWN durable mark
-            // (`delivered_scatter_marks` / `last_joined_key`) proves the
-            // join was already delivered.
+            // The child and scatter persist independently. A delivered child
+            // can still trigger recovery of a missing join.
             tracing::debug!(
                 agent_id = %agent.agent_id,
                 status = %agent.status,
@@ -15451,28 +14567,12 @@ fn enqueue_agent_terminal_continuations(
             );
         }
         Some(_mark) => {
-            // #1707 round 3 (codex Blocker 3): a STATUS CORRECTION (same
-            // identity key, different terminal status). The correction must
-            // (a) REPLACE any still-pending older-status payload atomically
-            // and bypass the reclaim window when the older item was just
-            // claimed, and (b) persist with a strictly-higher attempt so the
-            // durable record carries a distinct event id and an
-            // attempt-eligible upsert that can overwrite an older Completed
-            // tombstone. The mark advances ONLY after the enqueue succeeded
-            // AND the persist write returned Ok — on any failure it stays
-            // at the old status so a later terminal re-forward retries.
-            //
-            // Round 6 (board item #11): the attempt comes from the UNIFIED
-            // `continuation_revisions` allocator (shared with the coalesced-
-            // carrier fold), NOT `mark.revision + 1` — the two counters
-            // could collide on one event id, and replay dedup would swallow
-            // one write behind the other.
+            // Corrections and folds share one event-ID namespace. Advance the mark
+            // after enqueue and persistence so a failed correction remains retryable.
             let revision = next_continuation_attempt(state, &child_key);
             let mut child = build_child_terminal_request(agent, &group_id, &child_key);
-            // A correction replaces the carrier payload, including any folded
-            // siblings. Claimed carriers have left pending_items(), so recover
-            // their still-undelivered durable payload when pending has none.
-            // Both sources must match session/profile/group/workspace.
+            // A claimed carrier has left the queue. Recover its undelivered folded
+            // siblings from the durable record for the same scope.
             let carrier_scope = |pending: &QueuedMasterContinuation| {
                 pending.session_id.as_str() == agent.session_id.0.as_str()
                     && pending.profile_id.as_str() == agent.profile_id.as_str()
@@ -15497,15 +14597,6 @@ fn enqueue_agent_terminal_continuations(
             if carried_coalesced.is_none()
                 && let Some(store) = state.supervisor_store.as_ref()
             {
-                #[cfg(test)]
-                let snapshot = if std::mem::take(&mut state.force_correction_carrier_read_failure) {
-                    Err(std::io::Error::other(
-                        "forced correction carrier read failure",
-                    ))
-                } else {
-                    store.load_state()
-                };
-                #[cfg(not(test))]
                 let snapshot = store.load_state();
                 match snapshot.and_then(|snapshot| {
                     durable_correction_carrier_metadata(&snapshot, agent, &group_id, &child_key)
@@ -15548,8 +14639,7 @@ fn enqueue_agent_terminal_continuations(
                     })
                     .collect();
                 store_coalesced_ids(&mut child.metadata, ids);
-                // This separate field retains the latest correction even if
-                // the bounded display has no room for another control row.
+                // A correction must remain visible even when its row does not fit.
                 child = child.with_metadata("coalesced_correction_note", note);
             }
             let outcome = state.continuations.replace_pending_payload(child);
@@ -15595,21 +14685,8 @@ fn enqueue_agent_terminal_continuations(
             persist_agent_terminal(state, agent);
         }
         None => {
-            // First delivery of this child's terminal mark. Mirror the
-            // correction arm: the mark advances ONLY after the enqueue
-            // succeeded AND the persist write returned Ok — a swallowed
-            // persist error would leave an in-memory "delivered" mark with
-            // no durable record, and a restart would replay the item. Round
-            // 6: route the attempt through the same unified allocator (a
-            // fresh key yields 1, matching the pre-round-6 contract; a key
-            // with persisted history ALWAYS has a seeded mark, so the `None`
-            // arm only ever sees fresh keys). Seeding `continuation_revisions`
-            // with the delivered attempt is REQUIRED, not redundant: without
-            // it a later correction would allocate the same attempt in memory
-            // whether or not this record is still durable — and after a
-            // restart whose replay dropped the correction behind a
-            // higher-rank tombstone, the in-memory counter must hold the
-            // TOMBSTONE'S height so the next re-forward allocates above it.
+            // First delivery establishes the revision floor for later corrections.
+            // Publish the mark only once its record is durable.
             let attempt = next_continuation_attempt(state, &child_key);
             let child = build_child_terminal_request(agent, &group_id, &child_key);
             let outcome = state.continuations.enqueue(child);
@@ -15627,9 +14704,7 @@ fn enqueue_agent_terminal_continuations(
                         ),
                     }
                 }
-                MasterContinuationEnqueueOutcome::Duplicate { .. } => {
-                    // Already pending — nothing to do.
-                }
+                MasterContinuationEnqueueOutcome::Duplicate { .. } => {}
             }
             if delivered {
                 state
@@ -15647,20 +14722,14 @@ fn enqueue_agent_terminal_continuations(
             persist_agent_terminal(state, agent);
         }
     }
-    // An abnormal peer lifetime (e.g. an orphan without result.md) still gets
-    // its existing per-child diagnostic. It is never an ordinary spawn join.
+    // Abnormal peer closure can produce a child diagnostic but never
+    // counts toward a spawn join.
     if is_peer {
         return;
     }
 
-    // #1707: siblings for the scatter/gather join MUST share a workspace. Two
-    // agents that merely reuse the same wire `session_id` across different
-    // project cwds (sessions_in_cwd) are NOT siblings — counting a prior
-    // project's terminal children here fired a false `ScatterJoinComplete`
-    // (and an inflated `terminal_children` count) into the reused session.
-    // `cwd == cwd` keeps the legacy behavior byte-identical when the workspace
-    // is unknown (both `None`), and same-workspace restart recovery still joins
-    // (the restored siblings carry the same cwd).
+    // The same wire session can serve different workspaces. Only members
+    // of this roster count toward its join.
     let siblings = state
         .agents
         .values()
@@ -15672,10 +14741,7 @@ fn enqueue_agent_terminal_continuations(
                 && candidate.workspace_scope == agent.workspace_scope
         })
         .collect::<Vec<_>>();
-    // A singleton already receives its per-child notification above. Joining
-    // that same one result creates a second model turn with no new work or
-    // evidence (observed as two background-completion answers in real TUI).
-    // Preserve genuine multi-child joins, including their failure summaries.
+    // A singleton already delivers its result through its child notification.
     if siblings.len() < 2
         || !siblings
             .iter()
@@ -15683,19 +14749,10 @@ fn enqueue_agent_terminal_continuations(
     {
         return;
     }
-    // Refs #2102 (Gap 3): the auto-derived `stable_dedupe_key` folds every
-    // metadata pair into the key — including `terminal_children` — so a
-    // group that re-reaches all-terminal with a different child count
-    // enqueued a NEW join continuation and the master re-emitted the joined
-    // answer (duplicate output). Replaced by an EXPLICIT key
-    // `scatter_join/{group}/{session}/{profile}/{cwd_hash}/{epoch}`:
-    // same epoch joins exactly once (persisted `last_joined_key` equality
-    // check skips re-observation, restart-safe); a genuinely re-expanded
-    // group gets a new epoch at spawn admission and joins again.
+    // Identify a join by its admission epoch. Changes to summary metadata
+    // or the reported count must not trigger another delivery.
     let group_id = agent_continuation_group_id(agent);
     let cwd_hash = scatter_scope_hash(agent.workspace_scope.as_ref());
-    // #19 (round-4 B1) — cohort-scoped join state: two workspaces sharing one
-    // group string track their epochs/marks independently.
     let join_group_key = scatter_cohort_key(group_id.as_str(), cwd_hash);
     let join_epoch = state
         .scatter_join_state
@@ -15710,11 +14767,6 @@ fn enqueue_agent_terminal_continuations(
         cwd_hash = cwd_hash,
         epoch = join_epoch,
     );
-    // This epoch already joined — skip enqueue entirely (also covers the
-    // re-marked-terminal-with-no-new-child case and restart replay). The
-    // durable scatter mark (`delivered_scatter_marks`, seeded from persisted
-    // ScatterJoinComplete records) is the restart-proof half of this check:
-    // `last_joined_key` alone is in-memory only.
     let already_joined = state
         .scatter_join_state
         .get(&join_group_key)
@@ -15723,12 +14775,8 @@ fn enqueue_agent_terminal_continuations(
     if already_joined {
         return;
     }
-    // #1707 round 7 (board item #12, codex round-2 B4 residue): the enqueue +
-    // checked persist + mark advance live in ONE shared helper —
-    // `reconcile_missing_scatter` — reused by the restore rebuild pass so a
-    // scatter whose persist failed before a crash is rebuilt with the EXACT
-    // same request shape and the same failure semantics (marks advance only
-    // on a successful durable write).
+    // Live delivery and restore use the same checked write so both
+    // establish the same durable proof.
     reconcile_missing_scatter(
         state,
         agent,
@@ -15740,26 +14788,8 @@ fn enqueue_agent_terminal_continuations(
     );
 }
 
-/// #1707 round 7 (board item #12) — enqueue the `ScatterJoinComplete` for an
-/// all-terminal group with a CHECKED persist, and advance the join marks
-/// (`last_joined_key` + `delivered_scatter_marks`) ONLY after the durable
-/// write returned `Ok`.
-///
-/// Replaces the fire-and-forget `enqueue_and_persist_continuation` the
-/// terminal path used before round 7: a swallowed persist error left
-/// in-memory join marks with no durable scatter record, and a crash in that
-/// window restarted with only the child marks seeded — the #7 gate then
-/// suppressed every terminal re-forward BEFORE the sibling/scatter
-/// reconciliation ran, so the missing scatter was never re-emitted. Now, on
-/// a persist `Err` the marks stay unset, so a later terminal re-forward of a
-/// sibling retries the join in-process, and a crash leaves the restore
-/// rebuild pass ([`reconcile_missing_scatters_on_restore`]) to re-derive and
-/// re-emit it.
-///
-/// `Duplicate` (the join is already pending in-memory) leaves the marks
-/// as-is: the durable mark for this epoch's key is either already seeded
-/// from the store (nothing to do) or will be set by the pass that first
-/// persists it.
+/// Publish join marks only after the scatter is durable. A failed write
+/// must remain eligible for retry or restart reconciliation.
 fn reconcile_missing_scatter(
     state: &mut AutonomyRuntimeState,
     agent: &AutonomyAgentRecord,
@@ -15785,7 +14815,6 @@ fn reconcile_missing_scatter(
             .unwrap_or_else(|| "master".to_owned()),
     )
     .with_metadata("terminal_children", terminal_children.to_string());
-    // #1707: same workspace stamp as the per-child ChildCompleted above.
     let scatter = match agent.cwd.as_deref().filter(|value| !value.is_empty()) {
         Some(cwd) => scatter.with_metadata("workspace", cwd.to_owned()),
         None => scatter,
@@ -15803,8 +14832,8 @@ fn reconcile_missing_scatter(
         }
     };
     if state.supervisor_store.is_some() {
-        // Restore can reconstruct a key whose first write failed before /stop
-        // tombstoned it. First persistence must honor Completed just like retry.
+        // A stop can tombstone a key after its first write fails. Rebuilding
+        // that key must still honor the tombstone.
         state
             .pending_unpersisted_scatters
             .insert(join_key.clone(), continuation);
@@ -15815,12 +14844,6 @@ fn reconcile_missing_scatter(
     }
 }
 
-/// #27 (round-4, #18 SF3) — advance the scatter join marks after a CHECKED
-/// persist returned `Ok`. Shared by the first-persist path
-/// (`reconcile_missing_scatter`), the `Duplicate`-arm retry, and the
-/// pre-drain retry pass so every successful durable write advances
-/// `continuation_revisions`, the cohort's `last_joined_key` (+ epoch, max),
-/// and the durable `delivered_scatter_marks` IDENTICALLY.
 fn advance_scatter_marks_after_persist(
     state: &mut AutonomyRuntimeState,
     join_group_key: &str,
@@ -15842,52 +14865,27 @@ fn advance_scatter_marks_after_persist(
         .scatter_join_state
         .entry(join_group_key.to_owned())
         .or_default();
-    // Belt-and-braces: the enqueue path already seeded this epoch, but a
-    // hand-built restore fixture may persist first.
+    // An older pending write can finish after the cohort advances. Keep
+    // the newest epoch paired with its own proof key.
     if join_epoch >= join_state.join_epoch {
         join_state.join_epoch = join_epoch;
         join_state.last_joined_key = Some(proof_key.clone());
     }
-    // #1707 round 3 (codex Blocker 4): the scatter has its OWN durable mark —
-    // a future crash window where the child record persisted but this scatter
-    // record did NOT is recovered by the rebuild path, not by assuming the
-    // child record implies the join.
+    // A durable child notification alone cannot establish that its scatter
+    // was written.
     state
         .delivered_scatter_marks
         .insert(proof_key, "joined".to_owned());
 }
 
-/// #1707 round 7 (board item #12) — boot-time rebuild pass: for every
-/// restored group whose roster is ALL-terminal, re-derive the current-epoch
-/// join key and enqueue the missing `ScatterJoinComplete` when neither the
-/// in-memory `last_joined_key` nor a persisted scatter record (seeded into
-/// `delivered_scatter_marks`) proves this epoch already joined. Runs once per
-/// boot inside `configure_supervisor_store`, AFTER the roster restore, the
-/// mark seeding (which restores each group's `join_epoch` from persisted
-/// scatter records), and the pending-record re-enqueue — so a pending
-/// replayed scatter collapses as `Duplicate` here instead of double-queueing.
-///
-/// Scope guards:
-/// - pure in-memory runtimes (no supervisor store) have nothing durable to
-///   rebuild against — skip;
-/// - non-`agent-group:` groups (peer_send_input, goals, loops) have no
-///   scatter-join semantics — skip;
-/// - a group with a NON-terminal member is mid-flight — the live terminal
-///   path will join it when the last child lands.
+/// Reconcile after restoring the roster, delivery marks and pending
+/// queue so replayed joins deduplicate against rebuilt ones.
 fn reconcile_missing_scatters_on_restore(state: &mut AutonomyRuntimeState) {
     if state.supervisor_store.is_none() {
         return;
     }
-    // Snapshot per-group representative agents. `BTreeMap::entry` keeps ONE
-    // agent per (group, session, profile, cwd, parent) cohort — the same
-    // shape the live sibling scan in `enqueue_agent_terminal_continuations`
-    // uses — and only cohorts whose every restored member is terminal are
-    // eligible. Like live delivery, a join requires two non-peer children.
-    // (group, session, profile, cwd, parent) — the cohort identity the live
-    // sibling scan filters on.
-    // #15 R12-3 — `BTreeMap`, not `HashMap`: the rebuilt scatters enqueue in
-    // cohort-sorted order so a boot over the same store re-enqueues
-    // deterministically (aids SF1's deterministic restart order story).
+    // Match the live sibling scope and visit cohorts in sorted order so
+    // repeated boots reproduce delivery order.
     type ScatterCohortKey = (String, String, String, Option<String>, Option<String>);
     let mut cohorts: std::collections::BTreeMap<ScatterCohortKey, Vec<AutonomyAgentRecord>> =
         std::collections::BTreeMap::new();
@@ -15923,9 +14921,7 @@ fn reconcile_missing_scatters_on_restore(state: &mut AutonomyRuntimeState) {
             continue;
         };
         let cwd_hash = scatter_scope_hash(agent.workspace_scope.as_ref());
-        // #19 (round-4 B1) — the cohort key IS the (group, cwd) identity this
-        // loop iterates over, so each workspace cohort re-derives its OWN
-        // epoch's join key.
+        // Each workspace in a shared group must rebuild with its own epoch.
         let join_group_key = scatter_cohort_key(group_id.as_str(), cwd_hash);
         let join_epoch = state
             .scatter_join_state
@@ -15963,7 +14959,8 @@ fn reconcile_missing_scatters_on_restore(state: &mut AutonomyRuntimeState) {
     }
 }
 
-/// Scheduler ownership is authoritative; the map only records a failed write.
+/// The scheduler owns delivery. A failed-write entry applies only to
+/// the same queued item.
 fn retire_scatter_retry(state: &mut AutonomyRuntimeState, item: &QueuedMasterContinuation) {
     if state
         .pending_unpersisted_scatters
@@ -16011,15 +15008,6 @@ fn persist_pending_scatter(state: &mut AutonomyRuntimeState, join_key: &str, _is
     let Some(store) = state.supervisor_store.as_ref() else {
         return;
     };
-    #[cfg(test)]
-    if (_is_retry && state.force_scatter_retry_failure_once) || state.force_scatter_persist_failure
-    {
-        if _is_retry {
-            state.force_scatter_retry_failure_once = false;
-        }
-        state.force_scatter_persist_failure = false;
-        return;
-    }
     let attempt = next_continuation_attempt(state, join_key);
     let outcome = store
         .record_continuation_queued_if_not_completed(queued_continuation_record(&item, attempt));
@@ -16090,15 +15078,15 @@ fn background_task_agent_status(task: &octos_agent::BackgroundTask) -> String {
         octos_agent::TaskStatus::Completed => "completed",
         octos_agent::TaskStatus::Failed => "failed",
         octos_agent::TaskStatus::Cancelled => "interrupted",
-        // #27c — awaiting client re-attach (peer orphan); not a verdict.
+        // A parked task is awaiting reattachment and has no verdict.
         octos_agent::TaskStatus::Parked => "parked",
     }
     .to_owned()
 }
 
 fn background_task_backend_kind(task: &octos_agent::BackgroundTask) -> String {
-    // register() allocates a child_session_key for peers too. The typed tool
-    // identity must win: a peer row tracks its lifetime, not a spawned turn.
+    // Peers also receive child session keys. Their tool identity
+    // distinguishes lifetime records from spawned turns.
     if task.tool_name == "peer_handoff" {
         PEER_HANDOFF_BACKEND_KIND.to_owned()
     } else if task.child_session_key.is_some() {
@@ -16326,12 +15314,8 @@ fn persist_agent_artifacts(state: &AutonomyRuntimeState, agent: &AutonomyAgentRe
     }
 }
 
-/// #1707 round 6 (board item #11) — the unified attempt allocator: the NEXT
-/// attempt for a re-persist of an EXISTING continuation id, derived from the
-/// single `continuation_revisions` counter (never from `coalesce_generation`
-/// or the delivered mark's revision, which used to be two counters over one
-/// event-id namespace). Returns `1 + last persisted attempt` (1 for a fresh
-/// key), saturating at `u32::MAX`.
+/// Folds and status corrections share a continuation's event-ID
+/// namespace and must allocate attempts from one revision counter.
 fn next_continuation_attempt(state: &AutonomyRuntimeState, dedupe_key: &str) -> u32 {
     state
         .continuation_revisions
@@ -16346,32 +15330,11 @@ fn persist_continuation_queued(
     state: &mut AutonomyRuntimeState,
     continuation: &QueuedMasterContinuation,
 ) {
-    // Existing callers keep the fire-and-forget shape; the peer_send_input
-    // path uses the checked variant so a durable-store failure is surfaced
-    // (#436 P1 #3) instead of leaving the tool to ack a false success.
     let _ = persist_continuation_queued_checked(state, continuation);
 }
 
-/// Durably persist a queued continuation, RETURNING the store error instead of
-/// discarding it. `Ok(())` when there is no supervisor store (pure in-memory
-/// serve — delivery still works in-process) or the write succeeds.
-///
-/// First-persist attempt is ALWAYS 1 — NOT the unified allocator: a re-persist
-/// of an item that is ALREADY durable at attempt 1 (a restart replay that
-/// re-enqueued it in-memory) must reproduce the SAME event id, which replay
-/// dedups into a no-op. Bumping the attempt here would rewrite the record to a
-/// higher attempt, and the later `Completed` tombstone for the DELIVERED item
-/// would then be rank-dropped behind it (same-attempt, higher-rank keeps the
-/// queued row) — resurrecting the item on every restart. Only paths that must
-/// supersede a durable record (status corrections, coalesced-carrier folds)
-/// allocate via `continuation_revisions` (#1707 round 6, board item #11).
-///
-/// On success the unified counter is seeded to at least 1 for this key, so a
-/// LATER fold/correction of the same id allocates attempt 2+ instead of
-/// re-emitting the attempt-1 event id (which replay dedup would swallow,
-/// losing the fold's carrier metadata behind the tombstoned extras). The
-/// write is a max, never a regression: a replayed item whose restored
-/// history already sits above 1 keeps its seeded height.
+/// Replay of a first enqueue must reproduce attempt one so its event
+/// deduplicates. Only a superseding payload takes a new attempt.
 fn persist_continuation_queued_checked(
     state: &mut AutonomyRuntimeState,
     continuation: &QueuedMasterContinuation,
@@ -16387,52 +15350,17 @@ fn persist_continuation_queued_checked(
     result
 }
 
-/// #1707 (codex Blocker 1) — durably persist the CARRIER of a terminal fold
-/// with its `coalesced_count` / `coalesced_children` metadata attached, BEFORE
-/// the folded extras are tombstoned. The extras' tombstones are the point of
-/// no return: if the process exits after them but before the carrier's turn
-/// completes, a restart re-enqueues ONLY records still `Queued`. Persisting
-/// the updated carrier record FIRST (a distinct `ContinuationQueued` event)
-/// closes that window: the restored carrier carries `payload:coalesced_*` and
-/// the folded notifications survive the restart.
-///
-/// #1707 round 2 — the event id embeds `attempt`
-/// (`continuation_queued:{group}:{id}:{attempt}`) and replay dedups by that
-/// id, so the attempt must DIFFER per fold of the same carrier or a second
-/// fold's persist is silently dropped on replay.
-///
-/// #1707 round 6 (board item #11): the attempt now comes from the UNIFIED
-/// `continuation_revisions` allocator — the same counter the status-
-/// correction arm draws from — so a fold of a corrected child can never
-/// re-emit the correction's event id (previously `1 + coalesce_generation`
-/// could collide with `mark.revision + 1` and replay dedup would swallow one
-/// of the two writes while the fold's extras were already tombstoned). The
-/// `coalesce_generation` metadata is STILL bumped per fold and persisted: it
-/// gates the fold's own generation bookkeeping and the re-fold append path,
-/// it just no longer drives the event-id attempt. The counter advances ONLY
-/// on a successful write.
+/// Persist the merged carrier before retiring its extras. Each fold
+/// needs a fresh attempt so replay retains the newest payload.
 fn persist_continuation_coalesced_checked(
     state: &mut AutonomyRuntimeState,
     carrier: &QueuedMasterContinuation,
 ) -> std::io::Result<()> {
-    // #1707 round 2 (codex Blocker 1 fix 3) — test hook: fail BEFORE touching
-    // the store so the fold-abort path is exercised end-to-end (no tombstones
-    // written, extras requeued). Analogous to `force_wake_persist_failure`.
-    #[cfg(test)]
-    if state.force_coalesce_persist_failure {
-        return Err(std::io::Error::other(
-            "forced coalesced-carrier persist failure (test hook)",
-        ));
-    }
     let attempt = next_continuation_attempt(state, carrier.dedupe_key.as_str());
     let result = persist_continuation_queued_with_attempt(state, carrier, attempt);
     if result.is_ok() {
-        // #26 (round-4, #18 B4) — the carrier is a POPPED local here (the
-        // fold operates on already-drained items), so the
-        // `stamp_persisted_attempt` inside the persist helper cannot reach
-        // it. The delivered `kept` item must still carry the durable
-        // revision: seed the unified counter here AND leave the stamped
-        // value where the fold's success path can copy it onto `primary`.
+        // The carrier has already left the queue. Its caller needs this
+        // revision to stamp the local copy before delivery.
         state
             .continuation_revisions
             .insert(carrier.dedupe_key.as_str().to_owned(), u64::from(attempt));
@@ -16445,30 +15373,11 @@ fn persist_continuation_queued_with_attempt(
     continuation: &QueuedMasterContinuation,
     attempt: u32,
 ) -> std::io::Result<()> {
-    // codex round 3 — the monitor crash-window test drives THIS real error
-    // path (not a parallel forced branch): when the hook is armed, the durable
-    // persist itself returns an error, so `handle_monitor_batch` exercises its
-    // genuine `Err` handling (roll back + WakeUndelivered). Scoped to the
-    // monitor wake kind so it never perturbs an unrelated continuation persist.
-    #[cfg(test)]
-    if state.force_wake_persist_failure
-        && matches!(&continuation.reason,
-            MasterContinuationReason::External(kind) if kind == MONITOR_FIRED_EXTERNAL_KIND)
-    {
-        return Err(std::io::Error::other(
-            "forced monitor wake persist failure (test hook)",
-        ));
-    }
     let Some(store) = state.supervisor_store.as_ref() else {
         return Ok(());
     };
-    // #26 (round-4, #18 B4) — stamp the durable revision onto the QUEUED
-    // item in the scheduler so a later drain delivers a
-    // `QueuedMasterContinuation` whose `persisted_attempt` matches the
-    // persisted record: the delivery path's Started/Completed carry that
-    // revision and the store ignores lifecycle events for superseded
-    // attempts. When no store exists the write below is skipped, so this
-    // stamp lives INSIDE the store-backed branch only.
+    // Lifecycle events for superseded attempts are ignored. Carry the
+    // store attempt on the queued item through drain.
     if attempt > 0 {
         state
             .continuations
@@ -16484,14 +15393,14 @@ fn queued_continuation_record(
     attempt: u32,
 ) -> PendingContinuationRecord {
     let mut metadata = SupervisorMetadata::new();
-    metadata.insert("session_id".into(), json!(continuation.session_id.as_str()));
-    metadata.insert("profile_id".into(), json!(continuation.profile_id.as_str()));
-    metadata.insert(
-        "reason".into(),
-        json!(master_continuation_reason_wire_name(&continuation.reason)),
+    meta!(
+        metadata,
+        "session_id" => continuation.session_id.as_str(),
+        "profile_id" => continuation.profile_id.as_str(),
+        "reason" => master_continuation_reason_wire_name(&continuation.reason),
+        "dedupe_key" => continuation.dedupe_key.as_str(),
+        "priority" => continuation.priority.rank(),
     );
-    metadata.insert("dedupe_key".into(), json!(continuation.dedupe_key.as_str()));
-    metadata.insert("priority".into(), json!(continuation.priority.rank()));
     if let Some(goal_id) = continuation.goal_id.as_ref() {
         metadata.insert("goal_id".into(), json!(goal_id.as_str()));
     }
@@ -16519,26 +15428,8 @@ fn queued_continuation_record(
     }
 }
 
-/// #436 P1 #1 — retire a re-homed peer injection's OLD record: drop the
-/// in-memory entry and TOMBSTONE the durable record so a restart's `restore`
-/// (which re-enqueues every non-`Completed` record) does not resurrect + re-
-/// deliver it.
-///
-/// A tombstone-write failure is logged, not swallowed silently. In that case
-/// the old record stays `Queued` and IS re-enqueued on the next restart, but it
-/// targets the now-obsolete old wire: the post-restart wire registry is empty,
-/// so `peer_target_is_current_wire` is false, the freshness gate re-inserts it,
-/// and the redelivery cap ([`MAX_REDELIVERY_ATTEMPTS`]) drops it in-memory — it
-/// never dispatches, because only the CURRENT wire passes the gate. So a failed
-/// tombstone causes neither a lost injection nor, in the normal single-reopen
-/// case, a duplicate delivery: the live injection still lands via the current
-/// wire while the stale one is dropped. What it DOES leave is a small durable
-/// LEAK — the un-tombstoned old record lingers and is re-restored-then-dropped
-/// on every restart until the store is cleaned. (A genuine duplicate would need
-/// a convoluted multi-reopen sequence in which two different-session records
-/// each become current in turn; occurrence-id dedup does not span the differing
-/// session keys. Non-blocking — a proper fix would retry the tombstone write or
-/// tombstone superseded records on restore. Confirmed by codex + K3 review.)
+/// Tombstone the old wire's injection when moving it. A failed tombstone
+/// leaves a replayable entry subject to the wire freshness check.
 fn retire_old_peer_injection(
     state: &mut AutonomyRuntimeState,
     old_key: &MasterContinuationDedupeKey,
@@ -16562,11 +15453,8 @@ fn retire_old_peer_injection(
     }
 }
 
-/// #15 SF1 — the primary sort key for the deterministic restart re-enqueue:
-/// the scatter join EPOCH parsed from the dedupe key's LAST segment
-/// (`scatter_join/{group}/{session}/{profile}/{cwd_hash}/{epoch}`), 0 for
-/// non-scatter records and for a trailing segment that does not parse (a
-/// malformed epoch sorts as epoch 0, i.e. oldest — the safe direction).
+/// Order restored scatters by admission epoch. A missing or unreadable
+/// epoch sorts with the oldest records.
 fn restart_reenqueue_join_epoch(continuation: &PendingContinuationRecord) -> u64 {
     if supervisor_metadata_str(&continuation.metadata, "reason") != Some("scatter_join_complete") {
         return 0;
@@ -16590,21 +15478,8 @@ fn master_continuation_request_from_persisted(
     )?)?;
     let dedupe_key = supervisor_metadata_str(&continuation.metadata, "dedupe_key")
         .unwrap_or(&continuation.continuation_id);
-    // #2066 round 4 (codex fix 1a) — the reconstructed item keeps its DURABLE
-    // enqueue time (`queued_at_ms`, stamped by `persist_continuation_queued`
-    // at the original enqueue), NOT `SystemTime::now()`. The bind-at-drain
-    // temporal predicate compares the item's creation time against the live
-    // goal's `created_at_ms`; goals restore with their original timestamps
-    // (the metadata bag), so a now()-stamped item looked NEWER than every
-    // restored goal after ANY restart and an old unbound item ROUTINELY
-    // rebound to a post-clear replacement. `created_at` has no other
-    // behavioral consumer (the scheduler orders by priority/sequence, dedupe
-    // is key-based), so restoring the truthful time needs no second field.
-    // #2066 round 5 (codex fix 2) — CHECKED addition: `+` on SystemTime
-    // panics on overflow, and a parseable extreme `queued_at_ms` overflows
-    // narrower SystemTime representations (Windows). Clamp to UNIX_EPOCH —
-    // conservatively ANCIENT, so the bind-at-drain predicate classifies the
-    // item stale (the safe direction: drop, never misattribute).
+    // Bind goals using the original enqueue time. On overflow, the epoch
+    // keeps an old item from binding to a newer goal.
     let restored_created_at = SystemTime::UNIX_EPOCH
         .checked_add(std::time::Duration::from_millis(continuation.queued_at_ms))
         .unwrap_or_else(|| {
@@ -16666,19 +15541,49 @@ fn restore_autonomy_records_from_supervisor_state(
     }
 }
 
-/// #1977 — rebuild one monitor record from its persisted supervisor group
-/// (the boot re-arm's data half; the process half is the drain's
-/// reconcile pass). Restores the poll change baseline (`last_emit_hash`)
-/// so the re-armed watcher's first observation fires ONLY when the state
-/// actually changed across the restart — at most one catch-up wake.
+/// Restore the change baseline before re-arming the monitor so its
+/// first poll can detect changes across downtime.
+/// Typed reads over a supervisor metadata bag, with the defaults restore uses.
+struct MetaReader<'a>(&'a SupervisorMetadata);
+
+impl<'a> MetaReader<'a> {
+    fn str(&self, key: &str) -> Option<&'a str> {
+        supervisor_metadata_str(self.0, key)
+    }
+    fn string(&self, key: &str) -> Option<String> {
+        self.str(key).map(str::to_owned)
+    }
+    fn string_or(&self, key: &str, default: &str) -> String {
+        self.str(key).unwrap_or(default).to_owned()
+    }
+    fn u64(&self, key: &str) -> Option<u64> {
+        supervisor_metadata_u64(self.0, key)
+    }
+    fn i64(&self, key: &str) -> Option<i64> {
+        supervisor_metadata_i64(self.0, key)
+    }
+    fn bool(&self, key: &str) -> Option<bool> {
+        supervisor_metadata_bool(self.0, key)
+    }
+    fn u32_or(&self, key: &str, default: u32) -> u32 {
+        self.u64(key)
+            .unwrap_or(u64::from(default))
+            .min(u64::from(u32::MAX)) as u32
+    }
+    /// Millisecond timestamp, falling back to a group timestamp.
+    fn ms_or(&self, key: &str, fallback: u64) -> i64 {
+        self.i64(key)
+            .unwrap_or(fallback.try_into().unwrap_or(i64::MAX))
+    }
+}
+
 fn restore_monitor_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedGroupRecord) {
-    let Some(session_id) = supervisor_metadata_str(&group.metadata, "session_id") else {
-        return;
-    };
-    let Some(profile_id) = supervisor_metadata_str(&group.metadata, "profile_id") else {
-        return;
-    };
-    let Some(monitor_id) = supervisor_metadata_str(&group.metadata, "monitor_id") else {
+    let md = MetaReader(&group.metadata);
+    let (Some(session_id), Some(profile_id), Some(monitor_id)) = (
+        md.str("session_id"),
+        md.str("profile_id"),
+        md.str("monitor_id"),
+    ) else {
         return;
     };
     let argv: Vec<String> = group
@@ -16694,56 +15599,36 @@ fn restore_monitor_from_group(state: &mut AutonomyRuntimeState, group: &Supervis
         })
         .unwrap_or_default();
     if argv.is_empty() {
-        // A spec without a probe program cannot re-arm; drop it.
         return;
     }
+    use crate::autonomy::monitor_runtime::{
+        MONITOR_DEFAULT_BATCH_MS, MONITOR_DEFAULT_MAX_EVENTS_PER_HOUR,
+    };
     let record = AutonomyMonitorRecord {
         monitor_id: monitor_id.to_owned(),
         session_id: SessionKey(session_id.to_owned()),
         profile_id: profile_id.to_owned(),
-        name: supervisor_metadata_str(&group.metadata, "name")
-            .unwrap_or(monitor_id)
-            .to_owned(),
+        name: md.string_or("name", monitor_id),
         argv,
-        filter_regex: supervisor_metadata_str(&group.metadata, "filter_regex").map(str::to_owned),
-        mode: supervisor_metadata_str(&group.metadata, "mode")
-            .unwrap_or("poll")
-            .to_owned(),
-        interval_seconds: supervisor_metadata_u64(&group.metadata, "interval_seconds"),
-        batch_ms: supervisor_metadata_u64(&group.metadata, "batch_ms")
-            .unwrap_or(u64::from(
-                crate::autonomy::monitor_runtime::MONITOR_DEFAULT_BATCH_MS,
-            ))
-            .min(u64::from(u32::MAX)) as u32,
-        max_events_per_hour: supervisor_metadata_u64(&group.metadata, "max_events_per_hour")
-            .unwrap_or(u64::from(
-                crate::autonomy::monitor_runtime::MONITOR_DEFAULT_MAX_EVENTS_PER_HOUR,
-            ))
-            .min(u64::from(u32::MAX)) as u32,
-        persistent: supervisor_metadata_bool(&group.metadata, "persistent").unwrap_or(false),
-        status: supervisor_metadata_str(&group.metadata, "status")
-            .unwrap_or("paused")
-            .to_owned(),
-        pause_reason: supervisor_metadata_str(&group.metadata, "pause_reason").map(str::to_owned),
-        goal_id: supervisor_metadata_str(&group.metadata, "goal_id").map(str::to_owned),
-        cwd: supervisor_metadata_str(&group.metadata, "cwd").map(str::to_owned),
-        data_dir: supervisor_metadata_str(&group.metadata, "data_dir").map(str::to_owned),
-        last_emit_hash: supervisor_metadata_str(&group.metadata, "last_emit_hash")
-            .map(str::to_owned),
-        rate_window_start_ms: supervisor_metadata_i64(&group.metadata, "rate_window_start_ms")
-            .unwrap_or(0),
-        rate_window_count: supervisor_metadata_u64(&group.metadata, "rate_window_count")
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32,
-        last_fired_at_ms: supervisor_metadata_i64(&group.metadata, "last_fired_at_ms"),
-        fires_used: supervisor_metadata_u64(&group.metadata, "fires_used")
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32,
-        expires_at_ms: supervisor_metadata_i64(&group.metadata, "expires_at_ms"),
-        created_at_ms: supervisor_metadata_i64(&group.metadata, "created_at_ms")
-            .unwrap_or(group.created_at_ms.try_into().unwrap_or(i64::MAX)),
-        updated_at_ms: supervisor_metadata_i64(&group.metadata, "updated_at_ms")
-            .unwrap_or(group.updated_at_ms.try_into().unwrap_or(i64::MAX)),
+        filter_regex: md.string("filter_regex"),
+        mode: md.string_or("mode", "poll"),
+        interval_seconds: md.u64("interval_seconds"),
+        batch_ms: md.u32_or("batch_ms", MONITOR_DEFAULT_BATCH_MS),
+        max_events_per_hour: md.u32_or("max_events_per_hour", MONITOR_DEFAULT_MAX_EVENTS_PER_HOUR),
+        persistent: md.bool("persistent").unwrap_or(false),
+        status: md.string_or("status", "paused"),
+        pause_reason: md.string("pause_reason"),
+        goal_id: md.string("goal_id"),
+        cwd: md.string("cwd"),
+        data_dir: md.string("data_dir"),
+        last_emit_hash: md.string("last_emit_hash"),
+        rate_window_start_ms: md.i64("rate_window_start_ms").unwrap_or(0),
+        rate_window_count: md.u32_or("rate_window_count", 0),
+        last_fired_at_ms: md.i64("last_fired_at_ms"),
+        fires_used: md.u32_or("fires_used", 0),
+        expires_at_ms: md.i64("expires_at_ms"),
+        created_at_ms: md.ms_or("created_at_ms", group.created_at_ms),
+        updated_at_ms: md.ms_or("updated_at_ms", group.updated_at_ms),
     };
     state.next_monitor_seq = state
         .next_monitor_seq
@@ -16752,36 +15637,27 @@ fn restore_monitor_from_group(state: &mut AutonomyRuntimeState, group: &Supervis
 }
 
 fn restore_goal_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedGroupRecord) {
-    let Some(session_id) = supervisor_metadata_str(&group.metadata, "session_id") else {
+    let md = MetaReader(&group.metadata);
+    let Some(session_id) = md.str("session_id") else {
         return;
     };
     let session_id = SessionKey(session_id.to_owned());
-    if supervisor_metadata_bool(&group.metadata, AUTONOMY_GOAL_CLEARED).unwrap_or(false) {
-        // #2066 round 2 (codex R1d) — fold the CLEARED goal's sequence into
-        // the high-water mark BEFORE returning: the pre-fix early return
-        // rebuilt `next_goal_seq` only from SURVIVING goals, so after
-        // clear + restart a fresh goal could re-mint the cleared goal's
-        // `goal_NN` — colliding with its still-existing per-goal ledger file
-        // and (post-#2064) its settle tombstone. Same reused-sequence hazard
-        // the fleet ids dodged with a uuid suffix (#1857 PR 5a H3).
-        if let Some(goal_id) = supervisor_metadata_str(&group.metadata, "goal_id") {
+    if md.bool(AUTONOMY_GOAL_CLEARED).unwrap_or(false) {
+        // Cleared goals still occupy IDs in durable ledgers. Count them before
+        // the early return to prevent ID reuse.
+        if let Some(goal_id) = md.str("goal_id") {
             state.next_goal_seq = state.next_goal_seq.max(sequence_suffix(goal_id));
         }
         state.goals.remove(&session_id);
         return;
     }
-    let Some(profile_id) = supervisor_metadata_str(&group.metadata, "profile_id") else {
+    let (Some(profile_id), Some(goal_id)) = (md.str("profile_id"), md.str("goal_id")) else {
         return;
     };
-    let Some(goal_id) = supervisor_metadata_str(&group.metadata, "goal_id") else {
-        return;
-    };
-    let restored_tokens = supervisor_metadata_u64(&group.metadata, "tokens_used").unwrap_or(0);
-    let restored_time = supervisor_metadata_u64(&group.metadata, "time_used_seconds").unwrap_or(0);
-    // A same-process rehydrate can replace the record while its detached
-    // ledger writes are still alive. Preserve ownership only for that exact
-    // incarnation, and never let stale metadata lower its monotonic counters.
-    // A cold restore has no live writes and starts from the restored totals.
+    let restored_tokens = md.u64("tokens_used").unwrap_or(0);
+    let restored_time = md.u64("time_used_seconds").unwrap_or(0);
+    // Detached writes can outlive rehydration. Preserve additive ownership
+    // and monotonic totals only for the same goal incarnation.
     let (tokens_used, time_used_seconds, ledger_additive_tokens, ledger_additive_time_seconds) =
         state
             .goals
@@ -16800,105 +15676,54 @@ fn restore_goal_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedG
         profile_id: profile_id.to_owned(),
         goal_id: goal_id.to_owned(),
         no_progress_turns: 0,
-        objective: supervisor_metadata_str(&group.metadata, "objective")
-            .unwrap_or_default()
-            .to_owned(),
-        status: supervisor_metadata_str(&group.metadata, "status")
-            .unwrap_or("paused")
-            .to_owned(),
-        token_budget: supervisor_metadata_u64(&group.metadata, "token_budget")
-            .unwrap_or(GOAL_DEFAULT_TOKEN_BUDGET),
+        objective: md.string_or("objective", ""),
+        status: md.string_or("status", "paused"),
+        token_budget: md.u64("token_budget").unwrap_or(GOAL_DEFAULT_TOKEN_BUDGET),
         tokens_used,
         time_used_seconds,
         ledger_additive_tokens,
         ledger_additive_time_seconds,
-        created_at_ms: supervisor_metadata_i64(&group.metadata, "created_at_ms")
-            .unwrap_or(group.created_at_ms.try_into().unwrap_or(i64::MAX)),
-        updated_at_ms: supervisor_metadata_i64(&group.metadata, "updated_at_ms")
-            .unwrap_or(group.updated_at_ms.try_into().unwrap_or(i64::MAX)),
-        continuations_used: supervisor_metadata_u64(&group.metadata, "continuations_used")
-            .unwrap_or(0)
-            .min(u32::MAX as u64) as u32,
-        last_continued_at_ms: supervisor_metadata_i64(&group.metadata, "last_continued_at_ms")
-            .unwrap_or(0),
-        rate_window_start_ms: supervisor_metadata_i64(&group.metadata, "rate_window_start_ms")
-            .unwrap_or(0),
-        rate_window_count: supervisor_metadata_u64(&group.metadata, "rate_window_count")
-            .unwrap_or(0)
-            .min(u32::MAX as u64) as u32,
-        wrap_up_emitted: supervisor_metadata_bool(&group.metadata, "wrap_up_emitted")
-            .unwrap_or(false),
-        consecutive_failed_turns: supervisor_metadata_u64(
-            &group.metadata,
-            "consecutive_failed_turns",
-        )
-        .unwrap_or(0)
-        .min(u32::MAX as u64) as u32,
-        // PR 5a — read the fleet binding + controller root back out of the
-        // metadata open bag (missing → None, so pre-5a snapshots restore
-        // unchanged).
-        fleet_id: supervisor_metadata_str(&group.metadata, "fleet_id").map(str::to_owned),
-        controller_workspace_root: supervisor_metadata_str(
-            &group.metadata,
-            "controller_workspace_root",
-        )
-        .map(str::to_owned),
-        controller_workspace_has_runtime_hint: supervisor_metadata_bool(
-            &group.metadata,
-            "controller_workspace_has_runtime_hint",
-        ),
-        // #1935 round 4 — `unwrap_or(0)` is the supervisor-bag equivalent of
-        // `#[serde(default)]`: pre-round-4 snapshots restore at revision 0 /
-        // generation 0 and stay internally consistent from there.
-        revision: supervisor_metadata_u64(&group.metadata, "revision").unwrap_or(0),
-        wrap_up_generation: supervisor_metadata_u64(&group.metadata, "wrap_up_generation")
-            .unwrap_or(0)
-            .min(u32::MAX as u64) as u32,
+        created_at_ms: md.ms_or("created_at_ms", group.created_at_ms),
+        updated_at_ms: md.ms_or("updated_at_ms", group.updated_at_ms),
+        continuations_used: md.u32_or("continuations_used", 0),
+        last_continued_at_ms: md.i64("last_continued_at_ms").unwrap_or(0),
+        rate_window_start_ms: md.i64("rate_window_start_ms").unwrap_or(0),
+        rate_window_count: md.u32_or("rate_window_count", 0),
+        wrap_up_emitted: md.bool("wrap_up_emitted").unwrap_or(false),
+        consecutive_failed_turns: md.u32_or("consecutive_failed_turns", 0),
+        fleet_id: md.string("fleet_id"),
+        controller_workspace_root: md.string("controller_workspace_root"),
+        controller_workspace_has_runtime_hint: md.bool("controller_workspace_has_runtime_hint"),
+        revision: md.u64("revision").unwrap_or(0),
+        wrap_up_generation: md.u32_or("wrap_up_generation", 0),
     };
     state.next_goal_seq = state.next_goal_seq.max(sequence_suffix(&goal.goal_id));
     state.goals.insert(session_id, goal);
 }
 
 fn restore_loop_from_group(state: &mut AutonomyRuntimeState, group: &SupervisedGroupRecord) {
-    let Some(session_id) = supervisor_metadata_str(&group.metadata, "session_id") else {
-        return;
-    };
-    let Some(profile_id) = supervisor_metadata_str(&group.metadata, "profile_id") else {
-        return;
-    };
-    let Some(loop_id) = supervisor_metadata_str(&group.metadata, "loop_id") else {
+    let md = MetaReader(&group.metadata);
+    let (Some(session_id), Some(profile_id), Some(loop_id)) = (
+        md.str("session_id"),
+        md.str("profile_id"),
+        md.str("loop_id"),
+    ) else {
         return;
     };
     let loop_record = AutonomyLoopRecord {
         loop_id: loop_id.to_owned(),
         session_id: SessionKey(session_id.to_owned()),
         profile_id: profile_id.to_owned(),
-        prompt: supervisor_metadata_str(&group.metadata, "prompt")
-            .unwrap_or_default()
-            .to_owned(),
-        mode: supervisor_metadata_str(&group.metadata, "mode")
-            .unwrap_or("self_paced")
-            .to_owned(),
-        interval_seconds: supervisor_metadata_u64(&group.metadata, "interval_seconds"),
-        status: supervisor_metadata_str(&group.metadata, "status")
-            .unwrap_or("paused")
-            .to_owned(),
-        next_run_at_ms: supervisor_metadata_i64(&group.metadata, "next_run_at_ms"),
-        last_run_at_ms: supervisor_metadata_i64(&group.metadata, "last_run_at_ms"),
-        expires_at_ms: supervisor_metadata_i64(&group.metadata, "expires_at_ms")
-            .unwrap_or(group.updated_at_ms.try_into().unwrap_or(i64::MAX)),
-        created_at_ms: supervisor_metadata_i64(&group.metadata, "created_at_ms")
-            .unwrap_or(group.created_at_ms.try_into().unwrap_or(i64::MAX)),
-        updated_at_ms: supervisor_metadata_i64(&group.metadata, "updated_at_ms")
-            .unwrap_or(group.updated_at_ms.try_into().unwrap_or(i64::MAX)),
-        // #1130 — replay the persisted `fires_used` counter so the
-        // `LoopRuntime` budget gate sees the real consumed-fires value
-        // (not a fresh zero) after a daemon restart. Legacy snapshots
-        // that pre-date #1130 lack this key — `unwrap_or(0)` keeps them
-        // working without forcing a manual migration.
-        fires_used: supervisor_metadata_u64(&group.metadata, "fires_used")
-            .unwrap_or(0)
-            .min(u32::MAX as u64) as u32,
+        prompt: md.string_or("prompt", ""),
+        mode: md.string_or("mode", "self_paced"),
+        interval_seconds: md.u64("interval_seconds"),
+        status: md.string_or("status", "paused"),
+        next_run_at_ms: md.i64("next_run_at_ms"),
+        last_run_at_ms: md.i64("last_run_at_ms"),
+        expires_at_ms: md.ms_or("expires_at_ms", group.updated_at_ms),
+        created_at_ms: md.ms_or("created_at_ms", group.created_at_ms),
+        updated_at_ms: md.ms_or("updated_at_ms", group.updated_at_ms),
+        fires_used: md.u32_or("fires_used", 0),
     };
     state.next_loop_seq = state
         .next_loop_seq
@@ -16946,10 +15771,8 @@ fn restore_agents_from_supervisor_state(
                 .clone()
                 .or_else(|| supervisor_metadata_str(&child.metadata, "nickname").map(str::to_owned))
                 .unwrap_or_else(|| child.child_id.clone()),
-            // #39: the same narrow provenance that decodes old peer scope
-            // also restores its logical lifetime identity. Historical peers
-            // must not become ordinary scatter members merely because their
-            // old producer preferred child_session_key over the tool name.
+            // Peer provenance preserves lifetime identity even when a child
+            // session key is present, keeping peers out of scatter rosters.
             backend_kind: if legacy_peer_workspace_provenance(child) {
                 PEER_HANDOFF_BACKEND_KIND.to_owned()
             } else {
@@ -16977,12 +15800,8 @@ fn restore_agents_from_supervisor_state(
             context_contract: None,
             restored: true,
         };
-        // Refs #2102 (Gap 3) — restore must NOT bump the join epoch.
-        // Restored roster members are not NEW admissions: they were already
-        // counted in the epoch that produced the persisted ScatterJoinComplete
-        // (whose dedupe key is seeded into `last_joined_key` above). The
-        // epoch bump belongs exclusively to `upsert_agent`'s new-admission
-        // path (which fires only for agents NOT already in the roster).
+        // Restoring a roster member repeats an existing admission. Only a
+        // newly admitted child can advance the join epoch.
         state.agents.insert(agent.agent_id.clone(), agent);
     }
 }
@@ -17012,14 +15831,8 @@ fn restored_agent_status(child: &ChildAgentRecord) -> String {
         .to_owned();
     }
     match &child.status {
-        // Ghost-agent fix: this replay runs at process boot, before this
-        // server has spawned anything. A child persisted as Starting/Running
-        // was live in the PREVIOUS server process and died with it (children
-        // are in-process tasks / child processes of the server) — nothing will
-        // ever move its status again. Restoring it as "running" resurrected
-        // permanently-active ghosts: `list_agents` kept returning them and the
-        // TUI showed the chips as active forever. Restore as terminal
-        // "interrupted" so rehydration tells clients the truth.
+        // In-process children cannot outlive the server. A running snapshot at
+        // boot represents an interrupted task.
         ChildStatus::Starting | ChildStatus::Running => "interrupted",
         ChildStatus::Completed => "completed",
         ChildStatus::Failed => "failed",
@@ -17056,26 +15869,8 @@ fn restored_agent_artifact(artifact: &SupervisorArtifactRecord) -> AgentArtifact
     }
 }
 
-/// #1959 — bump and return the monotonic goal-event generation. EVERY producer
-/// of a `SessionGoalUpdated` / `SessionGoalCleared` event MUST stamp its event
-/// with this (under the state lock) so the per-session send guard can order it.
-/// An unstamped (`0`) event is always admitted by the guard and would reopen
-/// the stale-update-overtakes-clear race (codex #1 caught `set_goal` /
-/// `charge_active_goal_tokens` shipping unstamped).
-///
-/// #2065 — the allocation also registers `watermark_key`, the SCOPED
-/// goal-store key the event is being built from (the compiler forces every
-/// producer to supply its build-time key — never a later re-resolution of
-/// the last-writer-wins cwd map, which a concurrent same-wire open flips).
-/// The transport's #1959 send guard keys its watermark by this identity via
-/// [`InProcessAgentOrchestrator::goal_event_watermark_key`], so two cwd
-/// scopes sharing one wire session id keep independent, independently
-/// monotonic guard streams — without it, one scope's later-allocated clear
-/// suppressed the sibling scope's earlier-built repaint at the guard. The
-/// registry is a bounded FIFO: at 4096 live entries the oldest is evicted,
-/// and an evicted generation falls back to wire-keyed watermarking at the
-/// guard (strictly the pre-fix behavior, and only for events ~4096
-/// generations stale).
+/// Capture the scoped goal key under the state lock so the send guard
+/// orders each workspace's updates against its own clears.
 fn next_goal_event_generation(state: &mut AutonomyRuntimeState, watermark_key: &SessionKey) -> u64 {
     const GOAL_EVENT_SCOPE_INDEX_CAP: usize = 4096;
     state.goal_event_generation += 1;
@@ -17101,32 +15896,17 @@ fn persist_goal_state(
     persist_goal_state_with_store(state.supervisor_store.as_ref(), session_id, goal, cleared);
 }
 
-/// Map a goal's REAL lifecycle status onto the supervised-group status the
-/// roster renders. Only an `active` goal is genuinely "orchestrating"
-/// (`Running`); every other status is idle/stopped and MUST NOT read as
-/// Running. Fixes the mini5 seq-454 symptom where a `budget_limited` /
-/// paused goal on an idle session still showed "Orchestrating… (N active)"
-/// because the group status was hardcoded to `Running`.
 fn group_status_for_goal(status: &str) -> GroupStatus {
     match status {
         "active" => GroupStatus::Running,
-        // Reached the objective (or was cleared) — a clean terminal.
         "complete" | "completed" | "cleared" => GroupStatus::Completed,
-        // Codex MED (lossy mapping): map to PRECISE non-running states rather
-        // than collapsing a paused goal onto `Cancelled` or a blocked goal
-        // onto `Failed`, both of which misrepresent the goal on a roster that
-        // renders GroupStatus. A blocked goal is a recoverable impasse, a
-        // budget-capped goal stopped on its cap, and a paused goal is a
-        // user hold — none of which is a hard failure or a cancellation.
+        // A blocked, paused or budget-limited goal can resume. Preserve its
+        // status on the roster.
         "blocked" => GroupStatus::Blocked,
         "budget_limited" => GroupStatus::BudgetLimited,
         "paused" => GroupStatus::Paused,
-        // #25 — `archived` is a TERMINAL goal status (operator-driven,
-        // irreversible); the roster must render it as a clean stop, never
-        // as a failure or a cancellation.
+        // Archiving is an operator-driven terminal transition.
         "archived" => GroupStatus::Completed,
-        // Anything unrecognised is treated conservatively as a stopped,
-        // non-running state rather than Running.
         _ => GroupStatus::Cancelled,
     }
 }
@@ -17152,7 +15932,6 @@ fn persist_goal_cleared(state: &AutonomyRuntimeState, session_id: &SessionKey, p
         wrap_up_emitted: false,
         consecutive_failed_turns: 0,
         no_progress_turns: 0,
-        // PR 5a — a cleared goal drives no fleet.
         fleet_id: None,
         controller_workspace_root: None,
         controller_workspace_has_runtime_hint: None,
@@ -17181,82 +15960,36 @@ fn persist_goal_state_with_store(
         group_status_for_goal(&goal.status)
     };
     group.updated_at_ms = now;
-    group
-        .metadata
-        .insert(AUTONOMY_RECORD_KIND.into(), json!(AUTONOMY_RECORD_GOAL));
-    group
-        .metadata
-        .insert(AUTONOMY_GOAL_CLEARED.into(), json!(cleared));
-    group
-        .metadata
-        .insert("session_id".into(), json!(session_id.to_string()));
-    group
-        .metadata
-        .insert("profile_id".into(), json!(goal.profile_id));
-    group.metadata.insert("goal_id".into(), json!(goal.goal_id));
-    group
-        .metadata
-        .insert("objective".into(), json!(goal.objective));
-    group.metadata.insert("status".into(), json!(goal.status));
-    group
-        .metadata
-        .insert("token_budget".into(), json!(goal.token_budget));
-    group
-        .metadata
-        .insert("tokens_used".into(), json!(goal.tokens_used));
-    group
-        .metadata
-        .insert("time_used_seconds".into(), json!(goal.time_used_seconds));
-    group
-        .metadata
-        .insert("created_at_ms".into(), json!(goal.created_at_ms));
-    group
-        .metadata
-        .insert("updated_at_ms".into(), json!(goal.updated_at_ms));
-    group.metadata.insert(
-        "continuations_used".into(),
-        json!(goal.continuations_used as u64),
+    meta!(
+        group.metadata,
+        AUTONOMY_RECORD_KIND => AUTONOMY_RECORD_GOAL,
+        AUTONOMY_GOAL_CLEARED => cleared,
+        "session_id" => session_id.to_string(),
+        "profile_id" => goal.profile_id,
+        "goal_id" => goal.goal_id,
+        "objective" => goal.objective,
+        "status" => goal.status,
+        "token_budget" => goal.token_budget,
+        "tokens_used" => goal.tokens_used,
+        "time_used_seconds" => goal.time_used_seconds,
+        "created_at_ms" => goal.created_at_ms,
+        "updated_at_ms" => goal.updated_at_ms,
+        "continuations_used" => goal.continuations_used as u64,
+        "last_continued_at_ms" => goal.last_continued_at_ms,
+        "rate_window_start_ms" => goal.rate_window_start_ms,
+        "rate_window_count" => goal.rate_window_count as u64,
+        "wrap_up_emitted" => goal.wrap_up_emitted,
+        "consecutive_failed_turns" => goal.consecutive_failed_turns,
+        "revision" => goal.revision,
+        "wrap_up_generation" => goal.wrap_up_generation as u64,
     );
-    group.metadata.insert(
-        "last_continued_at_ms".into(),
-        json!(goal.last_continued_at_ms),
-    );
-    group.metadata.insert(
-        "rate_window_start_ms".into(),
-        json!(goal.rate_window_start_ms),
-    );
-    group.metadata.insert(
-        "rate_window_count".into(),
-        json!(goal.rate_window_count as u64),
-    );
-    group
-        .metadata
-        .insert("wrap_up_emitted".into(), json!(goal.wrap_up_emitted));
-    group.metadata.insert(
-        "consecutive_failed_turns".into(),
-        json!(goal.consecutive_failed_turns),
-    );
-    // #1935 round 4 — ABA revision + wrap-up generation ride the open bag.
-    group
-        .metadata
-        .insert("revision".into(), json!(goal.revision));
-    group.metadata.insert(
-        "wrap_up_generation".into(),
-        json!(goal.wrap_up_generation as u64),
-    );
-    // PR 5a — ride the fleet binding + controller root through the open
-    // metadata bag (no schema bump). Both `None` for a pre-fleet or cleared
-    // goal; a serialized `null` restores as `None` via `supervisor_metadata_str`.
-    group
-        .metadata
-        .insert("fleet_id".into(), json!(goal.fleet_id));
-    group.metadata.insert(
-        "controller_workspace_root".into(),
-        json!(goal.controller_workspace_root),
-    );
-    group.metadata.insert(
-        "controller_workspace_has_runtime_hint".into(),
-        json!(goal.controller_workspace_has_runtime_hint),
+    // Optional bindings travel in the metadata bag so records without
+    // fleet ownership restore with empty bindings.
+    meta!(
+        group.metadata,
+        "fleet_id" => goal.fleet_id,
+        "controller_workspace_root" => goal.controller_workspace_root,
+        "controller_workspace_has_runtime_hint" => goal.controller_workspace_has_runtime_hint,
     );
     let event_id = format!(
         "autonomy_goal_state:{}:{}",
@@ -17287,52 +16020,24 @@ fn persist_loop_state_with_store(
         GroupStatus::Running
     };
     group.updated_at_ms = now;
-    group
-        .metadata
-        .insert(AUTONOMY_RECORD_KIND.into(), json!(AUTONOMY_RECORD_LOOP));
-    group.metadata.insert(
-        "session_id".into(),
-        json!(loop_record.session_id.to_string()),
+    meta!(
+        group.metadata,
+        AUTONOMY_RECORD_KIND => AUTONOMY_RECORD_LOOP,
+        "session_id" => loop_record.session_id.to_string(),
+        "profile_id" => loop_record.profile_id,
+        "loop_id" => loop_record.loop_id,
+        "prompt" => loop_record.prompt,
+        "mode" => loop_record.mode,
+        "interval_seconds" => loop_record.interval_seconds,
+        "status" => loop_record.status,
+        "next_run_at_ms" => loop_record.next_run_at_ms,
+        "last_run_at_ms" => loop_record.last_run_at_ms,
+        "expires_at_ms" => loop_record.expires_at_ms,
+        "created_at_ms" => loop_record.created_at_ms,
+        "updated_at_ms" => loop_record.updated_at_ms,
     );
-    group
-        .metadata
-        .insert("profile_id".into(), json!(loop_record.profile_id));
-    group
-        .metadata
-        .insert("loop_id".into(), json!(loop_record.loop_id));
-    group
-        .metadata
-        .insert("prompt".into(), json!(loop_record.prompt));
-    group
-        .metadata
-        .insert("mode".into(), json!(loop_record.mode));
-    group.metadata.insert(
-        "interval_seconds".into(),
-        json!(loop_record.interval_seconds),
-    );
-    group
-        .metadata
-        .insert("status".into(), json!(loop_record.status));
-    group
-        .metadata
-        .insert("next_run_at_ms".into(), json!(loop_record.next_run_at_ms));
-    group
-        .metadata
-        .insert("last_run_at_ms".into(), json!(loop_record.last_run_at_ms));
-    group
-        .metadata
-        .insert("expires_at_ms".into(), json!(loop_record.expires_at_ms));
-    group
-        .metadata
-        .insert("created_at_ms".into(), json!(loop_record.created_at_ms));
-    group
-        .metadata
-        .insert("updated_at_ms".into(), json!(loop_record.updated_at_ms));
-    // #1130 — persist the cumulative fires counter alongside the other
-    // runtime accountants (`next_run_at_ms`, `last_run_at_ms`, …). Without
-    // this every restart resets `fires_used` to zero and the
-    // `LOOP_DEFAULT_MAX_FIRES` safety cap silently becomes unenforceable
-    // for any loop that out-lives the daemon process.
+    // Persist lifetime usage with the schedule so a daemon restart cannot
+    // renew the loop's fire allowance.
     group
         .metadata
         .insert("fires_used".into(), json!(loop_record.fires_used as u64));
@@ -17344,9 +16049,8 @@ fn persist_loop_state_with_store(
     let _ = store.append_event(event_id, SupervisorEvent::GroupRegistered { group });
 }
 
-/// #1977 — persist one monitor record to the supervisor store (loop-record
-/// idiom: one `GroupRegistered` event carrying the whole record in the
-/// metadata open bag; last write wins on restore).
+/// A monitor's group metadata is a complete snapshot for
+/// last-write-wins restore.
 fn persist_monitor_state(state: &AutonomyRuntimeState, record: &AutonomyMonitorRecord) {
     persist_monitor_state_with_store(state.supervisor_store.as_ref(), record);
 }
@@ -17368,76 +16072,39 @@ fn persist_monitor_state_with_store(
         GroupStatus::Running
     };
     group.updated_at_ms = now;
-    group
-        .metadata
-        .insert(AUTONOMY_RECORD_KIND.into(), json!(AUTONOMY_RECORD_MONITOR));
-    group
-        .metadata
-        .insert("session_id".into(), json!(record.session_id.to_string()));
-    group
-        .metadata
-        .insert("profile_id".into(), json!(record.profile_id));
-    group
-        .metadata
-        .insert("monitor_id".into(), json!(record.monitor_id));
-    group.metadata.insert("name".into(), json!(record.name));
-    group.metadata.insert("argv".into(), json!(record.argv));
-    group
-        .metadata
-        .insert("filter_regex".into(), json!(record.filter_regex));
-    group.metadata.insert("mode".into(), json!(record.mode));
-    group
-        .metadata
-        .insert("interval_seconds".into(), json!(record.interval_seconds));
-    group
-        .metadata
-        .insert("batch_ms".into(), json!(record.batch_ms));
-    group.metadata.insert(
-        "max_events_per_hour".into(),
-        json!(record.max_events_per_hour),
+    meta!(
+        group.metadata,
+        AUTONOMY_RECORD_KIND => AUTONOMY_RECORD_MONITOR,
+        "session_id" => record.session_id.to_string(),
+        "profile_id" => record.profile_id,
+        "monitor_id" => record.monitor_id,
+        "name" => record.name,
+        "argv" => record.argv,
+        "filter_regex" => record.filter_regex,
+        "mode" => record.mode,
+        "interval_seconds" => record.interval_seconds,
+        "batch_ms" => record.batch_ms,
+        "max_events_per_hour" => record.max_events_per_hour,
+        "persistent" => record.persistent,
+        "status" => record.status,
+        "pause_reason" => record.pause_reason,
+        "goal_id" => record.goal_id,
+        "cwd" => record.cwd,
+        "data_dir" => record.data_dir,
     );
-    group
-        .metadata
-        .insert("persistent".into(), json!(record.persistent));
-    group.metadata.insert("status".into(), json!(record.status));
-    group
-        .metadata
-        .insert("pause_reason".into(), json!(record.pause_reason));
-    group
-        .metadata
-        .insert("goal_id".into(), json!(record.goal_id));
-    group.metadata.insert("cwd".into(), json!(record.cwd));
-    group
-        .metadata
-        .insert("data_dir".into(), json!(record.data_dir));
-    // The poll-mode change baseline is the load-bearing restart field: the
-    // first observation after re-arm fires ONLY when it differs from this
-    // hash — at most one catch-up wake (the loop restart rule).
-    group
-        .metadata
-        .insert("last_emit_hash".into(), json!(record.last_emit_hash));
-    group.metadata.insert(
-        "rate_window_start_ms".into(),
-        json!(record.rate_window_start_ms),
+    // The first poll after re-arm compares against the persisted baseline
+    // so an unchanged value cannot wake the master.
+    meta!(
+        group.metadata,
+        "last_emit_hash" => record.last_emit_hash,
+        "rate_window_start_ms" => record.rate_window_start_ms,
+        "rate_window_count" => record.rate_window_count,
+        "last_fired_at_ms" => record.last_fired_at_ms,
+        "fires_used" => record.fires_used as u64,
+        "expires_at_ms" => record.expires_at_ms,
+        "created_at_ms" => record.created_at_ms,
+        "updated_at_ms" => record.updated_at_ms,
     );
-    group
-        .metadata
-        .insert("rate_window_count".into(), json!(record.rate_window_count));
-    group
-        .metadata
-        .insert("last_fired_at_ms".into(), json!(record.last_fired_at_ms));
-    group
-        .metadata
-        .insert("fires_used".into(), json!(record.fires_used as u64));
-    group
-        .metadata
-        .insert("expires_at_ms".into(), json!(record.expires_at_ms));
-    group
-        .metadata
-        .insert("created_at_ms".into(), json!(record.created_at_ms));
-    group
-        .metadata
-        .insert("updated_at_ms".into(), json!(record.updated_at_ms));
     let event_id = format!(
         "autonomy_monitor_state:{}:{}",
         group.group_id,
@@ -17453,9 +16120,8 @@ fn autonomy_monitor_group_id(record: &AutonomyMonitorRecord) -> String {
     )
 }
 
-/// #1977 — the wire `monitor` snapshot. Field names MUST match
-/// `octos_core::ui_protocol::UiMonitorRecord` so the RPC-result →
-/// `monitor/updated` notification bridge deserializes it directly.
+/// The notification bridge deserializes this snapshot directly as
+/// UiMonitorRecord.
 fn autonomy_monitor_json(record: &AutonomyMonitorRecord) -> Value {
     json!({
         "monitor_id": record.monitor_id,
@@ -17480,11 +16146,6 @@ fn autonomy_monitor_json(record: &AutonomyMonitorRecord) -> Value {
     })
 }
 
-/// #2080 — the `monitor/expired` frame for one record that just transitioned
-/// to its terminal `expired` status. The snapshot reuses
-/// [`autonomy_monitor_json`] so the nested `monitor` record is the exact
-/// wire shape `monitor/list` and `monitor/updated` already publish
-/// (post-transition: `status = "expired"`, `updated_at_ms` stamped).
 fn monitor_expired_event(record: &AutonomyMonitorRecord, reason: &str) -> MonitorExpiredEvent {
     MonitorExpiredEvent {
         session_id: record.session_id.clone(),
@@ -17495,36 +16156,6 @@ fn monitor_expired_event(record: &AutonomyMonitorRecord, reason: &str) -> Monito
         expired_at_ms: Some(record.updated_at_ms),
         reason: Some(reason.to_owned()),
     }
-}
-
-fn ensure_monitor_scope(
-    record: &AutonomyMonitorRecord,
-    requested_session_id: Option<&SessionKey>,
-    profile_id: &str,
-) -> Result<(), RpcError> {
-    if record.profile_id != profile_id {
-        return Err(autonomy_error(
-            kinds::MONITOR_POLICY_DENIED,
-            "monitor is outside the requested profile scope",
-            requested_session_id.or(Some(&record.session_id)),
-            Some(profile_id),
-            Some(("monitor_id", record.monitor_id.as_str())),
-            true,
-        ));
-    }
-    if let Some(requested_session_id) = requested_session_id {
-        if !session_controls_target(requested_session_id, &record.session_id) {
-            return Err(autonomy_error(
-                kinds::MONITOR_POLICY_DENIED,
-                "monitor is outside the requested session scope",
-                Some(requested_session_id),
-                Some(profile_id),
-                Some(("monitor_id", record.monitor_id.as_str())),
-                true,
-            ));
-        }
-    }
-    Ok(())
 }
 
 struct AgentOutputWindow {
@@ -17565,38 +16196,9 @@ fn agent_output_cursor_offset(cursor: Option<&OutputCursor>, text: &str) -> usiz
     offset
 }
 
-fn ensure_loop_scope(
-    loop_record: &AutonomyLoopRecord,
-    requested_session_id: Option<&SessionKey>,
-    profile_id: &str,
-) -> Result<(), RpcError> {
-    if loop_record.profile_id != profile_id {
-        return Err(autonomy_error(
-            kinds::LOOP_POLICY_DENIED,
-            "loop is outside the requested profile scope",
-            requested_session_id.or(Some(&loop_record.session_id)),
-            Some(profile_id),
-            Some(("loop_id", loop_record.loop_id.as_str())),
-            true,
-        ));
-    }
-    if let Some(requested_session_id) = requested_session_id {
-        if !session_controls_target(requested_session_id, &loop_record.session_id) {
-            return Err(autonomy_error(
-                kinds::LOOP_POLICY_DENIED,
-                "loop is outside the requested session scope",
-                Some(requested_session_id),
-                Some(profile_id),
-                Some(("loop_id", loop_record.loop_id.as_str())),
-                true,
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn autonomy_agent_json(agent: &AutonomyAgentRecord) -> Value {
-    // #1021 / M17-C — surface `context_mode` / `context_refs` per child so AppUI clients can tell which dispatch context regime each specialist child is running under. `context_refs` is an array even though we only ever emit one ref today, so future managed-multiplex contracts (e.g. parent + sidecar) can extend it without a wire-format break.
+    // Keep context_refs array-shaped on the wire even when a child has
+    // only one reference.
     let context_mode = agent
         .context_contract
         .as_ref()
@@ -17656,41 +16258,25 @@ fn agent_artifact_json(artifact: &AgentArtifactRecord) -> Value {
     })
 }
 
-/// #967 / M13-C — strip well-known credential patterns from an artifact
-/// `content` payload before it is returned through `task/artifact/read`
-/// or `agent/artifact/read`. The matching rules are intentionally a
-/// conservative subset of the broader tool-output sanitizer in the
-/// agent crate: only deterministic credential prefixes (api keys,
-/// bearer tokens, AWS access keys, secret-assignment patterns). Base64
-/// blobs / long hex strings are NOT redacted because legitimate artifact
-/// payloads (e.g. validator-results.jsonl, captured diffs, log files)
-/// regularly contain such substrings and stripping them would mangle
-/// evidence.
-///
-/// Returns the input unchanged when no pattern matches.
+/// Match recognizable credentials so encoded artifact data and
+/// hexadecimal evidence survive redaction.
 fn redact_artifact_secrets(input: &str) -> std::borrow::Cow<'_, str> {
     use regex::Regex;
     use std::sync::LazyLock;
 
-    /// Anthropic API keys (must run before the generic `sk-` pattern).
+    /// Handle the specific key prefix before the generic sk- matcher.
     static ANTHROPIC_KEY_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"sk-ant-[A-Za-z0-9_-]{20,}").unwrap());
-    /// OpenAI-style `sk-` keys (catches OpenAI, OpenRouter, Together, ...).
     static OPENAI_KEY_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"sk-[A-Za-z0-9_-]{20,}").unwrap());
-    /// AWS access key IDs.
     static AWS_KEY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"AKIA[0-9A-Z]{16}").unwrap());
-    /// GitHub PAT / OAuth / server / refresh / fine-grained PAT prefixes.
     static GITHUB_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:ghp_|gho_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]{20,}").unwrap()
     });
-    /// GitLab personal access tokens.
     static GITLAB_TOKEN_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"glpat-[A-Za-z0-9_-]{20,}").unwrap());
-    /// `Authorization: Bearer <token>` header values.
     static BEARER_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"Bearer\s+[A-Za-z0-9_.+/=-]{20,}").unwrap());
-    /// Generic `password|secret|token|api_key = "..."` assignments.
     static SECRET_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?i)(?:password|secret|api_key|apikey|access_token|auth_token|private_key)\s*[=:]\s*["']?[A-Za-z0-9_.+/=-]{8,}["']?"#,
@@ -18082,24 +16668,11 @@ fn parse_loop_create(request: &LoopCreateRequest) -> Result<ParsedLoopCreate, Rp
     })
 }
 
-// ───── M15-D2/D3 LoopRuntime fire-path wiring (#977) ─────
-//
-// These helpers translate the persisted `AutonomyLoopRecord` into a
-// `LoopRuntime` view, gate the fire path through `decide_fire`, resolve
-// maintenance prompts at fire time, and parse the self-paced
-// `<<loop-next-in: …>>` sentinel emitted by the model.
-
-/// Project-level maintenance doc — resolved lazily at fire time. The
-/// CLI/serve daemon already runs with the project root as cwd, so a
-/// relative path is sufficient.
+/// The daemon runs from the project root, which anchors the relative
+/// maintenance path.
 const PROJECT_MAINTENANCE_PROMPT_PATH: &str = ".octos/loop.md";
-/// User-level fallback. Tilde expansion mirrors `tools/hooks` semantics
-/// (HOME-prefixed, no `~user` form).
 const USER_MAINTENANCE_PROMPT_PATH: &str = "~/.octos/loop.md";
 
-/// Build a fresh [`LoopRuntime`] view from the persisted record. The
-/// runtime is stateless across fires — it inspects the record's status,
-/// schedule, and prompt-kind, then runs the policy gate.
 fn loop_runtime_view(record: &AutonomyLoopRecord) -> LoopRuntime {
     let invocation = if record.mode == "maintenance" {
         LoopInvocation::maintenance_prompt()
@@ -18116,12 +16689,8 @@ fn loop_runtime_view(record: &AutonomyLoopRecord) -> LoopRuntime {
         "maintenance" => LoopRuntimePolicy::maintenance(LOOP_DEFAULT_MAX_FIRES),
         _ => LoopRuntimePolicy::self_paced(LOOP_DEFAULT_MAX_FIRES),
     };
-    // #1130 — seed the runtime with the persisted `fires_used` counter.
-    // Previously `LoopRuntime::new` zeroed this field on every decision
-    // call, so the `LOOP_DEFAULT_MAX_FIRES` safety cap could never trip
-    // for a loop that survived past a single decision (every `fire_now`,
-    // every scheduled tick, every restart). The wire-through makes
-    // `decide_fire` budget-aware across the entire loop lifetime.
+    // Each decision builds a fresh runtime. Seed lifetime usage from the
+    // record so the fire cap spans ticks and restarts.
     let mut runtime = LoopRuntime::new(record.loop_id.clone(), invocation, policy)
         .with_fires_used(record.fires_used);
     match record.status.as_str() {
@@ -18132,10 +16701,8 @@ fn loop_runtime_view(record: &AutonomyLoopRecord) -> LoopRuntime {
     runtime
 }
 
-/// Convert a `LoopRuntime` denial into a wire-shaped autonomy error.
-/// Bullet 1 / Bullet 2: every denial path carries `runtime_reason` so
-/// the AppUI can distinguish runtime-policy denials from legacy
-/// validation errors.
+/// Clients use runtime_reason to distinguish policy denials from
+/// request validation errors.
 fn loop_runtime_denied_error(record: &AutonomyLoopRecord, reason: &DenyReason) -> RpcError {
     let kind = match reason {
         DenyReason::SlashCommandDenied => kinds::LOOP_SLASH_DENIED,
@@ -18160,7 +16727,6 @@ fn loop_runtime_denied_error(record: &AutonomyLoopRecord, reason: &DenyReason) -
     error
 }
 
-/// Convert a `WaitUntil` outcome into a wire-shaped rate-limited error.
 fn loop_runtime_wait_error(record: &AutonomyLoopRecord, wait: &WaitUntil) -> RpcError {
     let detail = match wait {
         WaitUntil::At(_) => "loop is not yet due",
@@ -18181,26 +16747,17 @@ fn loop_runtime_wait_error(record: &AutonomyLoopRecord, wait: &WaitUntil) -> Rpc
     error
 }
 
-/// Resolve a maintenance loop's prompt at fire time. Project doc takes
-/// precedence over user doc, which takes precedence over the built-in
-/// fallback. Bullet 3 of #977.
+/// Read project and user overrides on each fire so running loops pick
+/// up maintenance edits.
 fn resolve_maintenance_prompt_at_fire_time() -> MaintenancePromptResolution {
-    // #38 — thin shell over the parameterized core: the PRODUCTION caller
-    // reads the process CWD; tests inject an explicit temp dir instead of
-    // chdir'ing the whole process (a process-global CWD races every
-    // parallel neighbor on Windows — the round-6 error-3 cluster).
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     resolve_maintenance_prompt_at_fire_time_in(&cwd)
 }
 
-/// #38 — the cwd-parameterized core of the fire-time prompt resolution.
 fn resolve_maintenance_prompt_at_fire_time_in(cwd: &Path) -> MaintenancePromptResolution {
     let project = std::fs::read_to_string(cwd.join(PROJECT_MAINTENANCE_PROMPT_PATH)).ok();
     let user = expand_home_path(USER_MAINTENANCE_PROMPT_PATH)
         .and_then(|path| std::fs::read_to_string(path).ok());
-    // `resolve_maintenance_prompt` only errors when *every* candidate is
-    // empty; we always pass the built-in as the final fallback, so the
-    // result is infallible here.
     resolve_maintenance_prompt(
         project.as_deref(),
         user.as_deref(),
@@ -18226,11 +16783,8 @@ fn maintenance_prompt_source_label(source: MaintenancePromptSource) -> &'static 
     }
 }
 
-/// Extract the `<<loop-next-in: N(s|m|h)>>` sentinel from a model
-/// response. The sentinel lets a self-paced loop tell the runtime when
-/// to fire next without round-tripping through a tool call. Returns
-/// `None` when the sentinel is absent or malformed, so callers can fall
-/// back to a configured default. Bullet 4 of #977.
+/// Interpret the reply's loop-next-in directive as the next delay. A
+/// missing or malformed value leaves the default to the caller.
 pub(crate) fn parse_self_paced_next_delay(text: &str) -> Option<Duration> {
     let start = text.find("<<loop-next-in:")?;
     let after = &text[start + "<<loop-next-in:".len()..];
