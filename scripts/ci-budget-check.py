@@ -12,7 +12,11 @@ REVIEWERS = TRUSTED | {"alan0x"}
 NOT_SOURCE = (".lock", ".md", ".json", ".svg", ".png", ".jpg", ".pdf")
 HASH_WORDS = r"sha256|fingerprint|checksum|digest"
 HASH_OK_PATHS = r"auth|crypto|oauth|secret|signature|signing|updater|download|webhook|release|install|ci-budget-check"
-CEREMONY = {"gate", "latch", "receipt", "evidence", "attestation", "provenance", "contract", "enforcer", "preflight", "ratchet"}
+CEREMONY = {"gate", "latch", "receipt", "evidence", "attestation", "provenance", "contract", "enforcer", "preflight", "ratchet",
+            "guard", "guardrail", "barrier", "sentinel", "audit", "ledger", "proof", "manifest", "verifier", "invariant",
+            "checkpoint"}
+# Self-checks: inode comparisons and confirm/authorized/marker files written and read back.
+SELF_CHECK = r"\.ino\(\)|\binode\b|\.(confirm|confirmed|authorized|approved|marker)\b|\bmarker[_ ]?file"
 errors = []
 
 
@@ -106,7 +110,7 @@ if number:
             if old.count("\n") > 1500 and not core_ok:
                 errors.append(f"{f['filename']} is over 1500 lines and grows by {f['additions'] - f['deletions']} (max 30)")
     def words(name):
-        return {w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)}
+        return {w.lower().removesuffix("s") for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)}
 
     if sum(f["additions"] for f in files) > sum(f["deletions"] for f in files):  # net-deletion PRs are exempt
         for f in source:
@@ -118,13 +122,15 @@ if number:
                     errors.append(f"{path}: adds a hash/fingerprint outside auth or crypto code: {line[1:].strip()[:100]}")
                 if re.search(r"\b(fn|struct|enum|trait|mod)\s+\w*smoke|^\+\s*(name:.*smoke|[\w-]*smoke[\w-]*:\s*$)", line, re.I):
                     errors.append(f"{path}: no smoke tests (Yao 12-01): {line[1:].strip()[:100]}")
+                if re.search(SELF_CHECK, line, re.I) and not re.search(HASH_OK_PATHS, path, re.I):
+                    errors.append(f"{path}: adds an inode or confirm/marker-file self-check: {line[1:].strip()[:100]}")
                 m = re.search(r"\b(struct|enum|trait|mod)\s+(\w+)", line)
-                if m and words(m.group(2)) & CEREMONY and not core_ok:
-                    errors.append(f"{path}: new {m.group(1)} {m.group(2)}; no Gate/Latch/Receipt/Evidence/Contract-style wrappers")
+                if m and words(m.group(2)) & CEREMONY:
+                    errors.append(f"{path}: new {m.group(1)} {m.group(2)}; no Gate/Guard/Receipt/Ledger/Manifest-style wrappers")
             if f["status"] == "added" and "smoke" in path.lower():
                 errors.append(f"new file {path}; no smoke tests (Yao 12-01)")
-            if f["status"] == "added" and words(os.path.basename(path)) & CEREMONY and not core_ok:
-                errors.append(f"new file {path}; no Gate/Latch/Receipt/Evidence/Contract-style modules")
+            if f["status"] == "added" and words(os.path.basename(path)) & CEREMONY:
+                errors.append(f"new file {path}; no Gate/Guard/Receipt/Ledger/Manifest-style modules")
             if f["status"] == "added" and path.startswith(("scripts/", ".github/")) and author not in REVIEWERS:
                 errors.append(f"new file {path}; only core maintainers add scripts or CI files")
     # Deleting comments to pad the line count (Yao 12-01 21:11).
