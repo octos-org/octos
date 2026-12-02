@@ -580,7 +580,7 @@ pub enum ServeNotificationOwner {
 /// continue to load plugins exactly as they did before this struct was
 /// introduced. Set `require_signed = true` to enforce strict signature
 /// verification — plugins without `manifest.sha256` will be rejected at
-/// load time and re-hash gates apply on every invocation.
+/// load time.
 ///
 /// # Bundled / first-party skills caveat
 ///
@@ -596,9 +596,7 @@ pub enum ServeNotificationOwner {
 #[serde(deny_unknown_fields)]
 pub struct PluginsConfig {
     /// When `true`, plugins must declare a `sha256` in their `manifest.json`
-    /// and that hash must match the bytes on disk both at load time and
-    /// before every invocation (pre-spawn re-hash closes the load→exec
-    /// TOCTOU window). When `false` (default), unsigned plugins still load
+    /// and that hash must match the bytes on disk at load time. When `false` (default), unsigned plugins still load
     /// with a warning to preserve backward compatibility.
     ///
     /// See the [`PluginsConfig`] struct docs for a note on bundled
