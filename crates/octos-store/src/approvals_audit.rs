@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// Default rotation threshold: 10 MiB.
-pub const DEFAULT_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const DEFAULT_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Default retention window: 90 days.
-pub const DEFAULT_RETENTION_DAYS: i64 = 90;
+pub(crate) const DEFAULT_RETENTION_DAYS: i64 = 90;
 
 const ENV_ENABLED: &str = "OCTOS_APPROVALS_AUDIT_ENABLED";
 const ENV_DIR: &str = "OCTOS_APPROVALS_AUDIT_DIR";
@@ -107,7 +107,7 @@ pub trait AuditClock: Send + Sync {
 }
 
 #[derive(Debug, Default)]
-pub struct SystemAuditClock;
+pub(crate) struct SystemAuditClock;
 
 impl AuditClock for SystemAuditClock {
     fn now(&self) -> DateTime<Utc> {
@@ -137,7 +137,7 @@ impl ApprovalsAuditLog {
         Self::with_clock(data_dir, config, Box::new(SystemAuditClock))
     }
 
-    pub fn with_clock(
+    pub(crate) fn with_clock(
         data_dir: impl AsRef<Path>,
         config: ApprovalsAuditConfig,
         clock: Box<dyn AuditClock>,

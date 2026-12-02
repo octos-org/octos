@@ -792,19 +792,6 @@ impl RecallStore {
         Ok(removed.len())
     }
 
-    /// Delete every record of a source (e.g. an account that was removed).
-    pub fn delete_source(&self, source: &str) -> Result<usize> {
-        let ids: Vec<String> = self
-            .meta
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(_, m)| m.source == source)
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.delete(&ids)
-    }
-
     /// Count a load: visits + 1, last_visit = now, and make the vector
     /// resident again if it had aged out of the graph.
     pub fn touch(&self, id: &str) -> Result<bool> {
@@ -1380,7 +1367,7 @@ pub fn record_from_bank_page(
 }
 
 /// Cheap stable content hash (FNV-1a 64) for fingerprints.
-pub fn md5_like(s: &str) -> u64 {
+pub(crate) fn md5_like(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
         h ^= *b as u64;
