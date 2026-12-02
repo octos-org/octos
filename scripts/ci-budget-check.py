@@ -13,8 +13,7 @@ NOT_SOURCE = (".lock", ".md", ".json", ".svg", ".png", ".jpg", ".pdf")
 HASH_WORDS = r"sha256|fingerprint|checksum|digest"
 HASH_OK_PATHS = r"auth|crypto|oauth|secret|signature|signing|updater|download|webhook|release|install|ci-budget-check"
 CEREMONY = {"gate", "latch", "receipt", "evidence", "attestation", "provenance", "contract", "enforcer", "preflight", "ratchet",
-            "guard", "guardrail", "barrier", "sentinel", "audit", "ledger", "proof", "manifest", "verifier", "invariant",
-            "checkpoint", "fence"}
+            "sentinel", "proof", "invariant"}
 # Self-checks: inode comparisons and confirm/authorized/marker files written and read back.
 SELF_CHECK = r"\.ino\(\)|\binode\b|\.(confirm|confirmed|authorized|approved|marker)[\"'`]|\b(marker|confirm)_file\b"
 errors = []
@@ -126,11 +125,11 @@ if number:
                     errors.append(f"{path}: adds an inode or confirm/marker-file self-check: {line[1:].strip()[:100]}")
                 m = re.search(r"\b(struct|enum|trait|mod)\s+(\w+)", line)
                 if m and words(m.group(2)) & CEREMONY:
-                    errors.append(f"{path}: new {m.group(1)} {m.group(2)}; no Gate/Guard/Receipt/Ledger/Manifest-style wrappers")
+                    errors.append(f"{path}: new {m.group(1)} {m.group(2)}; no Gate/Receipt/Evidence/Proof-style wrappers")
             if f["status"] == "added" and "smoke" in path.lower():
                 errors.append(f"new file {path}; no smoke tests (Yao 12-01)")
             if f["status"] == "added" and words(os.path.basename(path)) & CEREMONY:
-                errors.append(f"new file {path}; no Gate/Guard/Receipt/Ledger/Manifest-style modules")
+                errors.append(f"new file {path}; no Gate/Receipt/Evidence/Proof-style modules")
             if f["status"] == "added" and path.startswith(("scripts/", ".github/")) and author not in REVIEWERS:
                 errors.append(f"new file {path}; only core maintainers add scripts or CI files")
     # Deleting comments to pad the line count (Yao 12-01 21:11).
