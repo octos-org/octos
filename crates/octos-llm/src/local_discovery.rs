@@ -11,7 +11,7 @@
 
 /// The `local` family's default base URL: llama.cpp's `llama-server` default.
 /// Also the second entry of [`CANDIDATE_BASE_URLS`].
-pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
+pub(crate) const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 
 /// Placeholder model id used when neither config nor catalog names one.
 /// Single-model local servers (llama.cpp, LM Studio, vLLM) ignore the
@@ -54,7 +54,7 @@ fn sane_context_window(value: u64) -> Option<u32> {
 /// any per-model metadata: a model trained for 256K but served with
 /// `-c 32768` really does have 32K. `None` means the body is not the
 /// `/props` shape or carries no plausible window.
-pub fn parse_props_context_window(body: &str) -> Option<u32> {
+pub(crate) fn parse_props_context_window(body: &str) -> Option<u32> {
     let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
     let n_ctx = value
         .get("default_generation_settings")?
@@ -92,7 +92,7 @@ pub fn parse_props_context_window(body: &str) -> Option<u32> {
 /// requests fail (#2135 review, P2). `None` means the chosen entry carried
 /// no plausible runtime window — callers should fall back to the catalog,
 /// not error.
-pub fn parse_models_context_window(body: &str, model_id: &str) -> Option<u32> {
+pub(crate) fn parse_models_context_window(body: &str, model_id: &str) -> Option<u32> {
     let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
     let data = value.get("data")?.as_array()?;
     let window_of = |model: &serde_json::Value| -> Option<u32> {
@@ -151,7 +151,7 @@ pub fn parse_models_context_window(body: &str, model_id: &str) -> Option<u32> {
 /// exact id (`name` or `model`, with and without the `:latest` suffix),
 /// then substring, then the sole running model. `None` (older Ollama
 /// without the field, model not loaded yet) falls back to the catalog.
-pub fn parse_ollama_ps_context_window(body: &str, model_id: &str) -> Option<u32> {
+pub(crate) fn parse_ollama_ps_context_window(body: &str, model_id: &str) -> Option<u32> {
     let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
     let models = value.get("models")?.as_array()?;
     let window_of = |entry: &serde_json::Value| -> Option<u32> {
@@ -206,7 +206,7 @@ pub fn parse_ollama_ps_context_window(body: &str, model_id: &str) -> Option<u32>
 /// ignored. Models whose Modelfile sets no num_ctx yield `None` — the
 /// catalog stands for the first turn and `/api/ps` corrects on the next
 /// probe once the model is running.
-pub fn parse_ollama_show_num_ctx(body: &str) -> Option<u32> {
+pub(crate) fn parse_ollama_show_num_ctx(body: &str) -> Option<u32> {
     let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
     let parameters = value.get("parameters")?.as_str()?;
     for line in parameters.lines() {
