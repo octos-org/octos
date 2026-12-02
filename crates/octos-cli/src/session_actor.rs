@@ -2086,102 +2086,6 @@ fn topic_requires_serial_delivery(topic: Option<&str>) -> bool {
         || topic.is_some_and(|value| value == "site" || value.starts_with("site "))
 }
 
-async fn snapshot_workspace_turn_for_path(
-    session_key: &SessionKey,
-    workspace_root: std::path::PathBuf,
-    turn_summary: &str,
-) -> Option<String> {
-    let turn_summary = git_turn_summary(turn_summary);
-
-    match tokio::task::spawn_blocking(move || {
-        octos_agent::snapshot_workspace_turn(&workspace_root, &turn_summary)
-    })
-    .await
-    {
-        Ok(Ok(report)) => {
-            if !report.committed.is_empty() {
-                info!(
-                    session = %session_key,
-                    repos = ?report.committed,
-                    "workspace turn snapshot committed"
-                );
-            }
-            if report.enforced_failures.is_empty() && report.validation_failures.is_empty() {
-                return None;
-            }
-
-            if !report.validation_failures.is_empty() {
-                warn!(
-                    session = %session_key,
-                    failures = ?report.validation_failures,
-                    "workspace contract validation failed"
-                );
-            }
-
-            let enforcement_notice = if report.enforced_failures.is_empty() {
-                None
-            } else {
-                let repo_labels = report
-                    .enforced_failures
-                    .iter()
-                    .map(|failure| failure.repo_label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let first_error = report
-                    .enforced_failures
-                    .first()
-                    .map(|failure| failure.error.as_str())
-                    .unwrap_or("unknown error");
-                warn!(
-                    session = %session_key,
-                    failures = ?report.enforced_failures,
-                    "workspace turn snapshot enforcement failed"
-                );
-                Some(format!(
-                    "Workspace versioning failed for {repo_labels}. Turn snapshot was not recorded.\nError: {first_error}"
-                ))
-            };
-
-            let validation_notice = if report.validation_failures.is_empty() {
-                None
-            } else {
-                let failures = report
-                    .validation_failures
-                    .iter()
-                    .map(|failure| {
-                        format!(
-                            "{} [{}] {}: {}",
-                            failure.repo_label,
-                            match failure.phase {
-                                octos_agent::WorkspaceValidationPhase::TurnEnd => "turn_end",
-                                octos_agent::WorkspaceValidationPhase::Completion => "completion",
-                            },
-                            failure.check,
-                            failure.reason
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Some(format!("Workspace contract validation failed:\n{failures}"))
-            };
-
-            merge_attachment_prompt_summaries(enforcement_notice, validation_notice)
-        }
-        Ok(Err(error)) => {
-            warn!(session = %session_key, error = %error, "workspace turn snapshot failed");
-            Some(format!(
-                "Workspace versioning failed. Turn snapshot was not recorded.\nError: {error}"
-            ))
-        }
-        Err(error) => {
-            warn!(session = %session_key, error = %error, "workspace turn snapshot task failed");
-            Some(format!(
-                "Workspace versioning task failed. Turn snapshot was not recorded.\nError: {error}"
-            ))
-        }
-    }
-}
-
 /// Snapshot the workspace after a turn; tell the user if versioning or validation failed.
 #[allow(clippy::too_many_arguments)]
 async fn snapshot_workspace_turn_and_notify(
@@ -2194,15 +2098,79 @@ async fn snapshot_workspace_turn_and_notify(
     reply_to: Option<String>,
     sender_user_id: Option<&str>,
 ) {
-    let Some(content) =
-        snapshot_workspace_turn_for_path(session_key, workspace_root, turn_summary).await
-    else {
-        return;
+    let turn_summary = git_turn_summary(turn_summary);
+    let snapshot = tokio::task::spawn_blocking(move || {
+        octos_agent::snapshot_workspace_turn(&workspace_root, &turn_summary)
+    })
+    .await;
+    let content = match snapshot {
+        Ok(Ok(report)) => {
+            if !report.committed.is_empty() {
+                info!(session = %session_key, repos = ?report.committed, "workspace turn snapshot committed");
+            }
+            let mut notices = Vec::new();
+            if !report.validation_failures.is_empty() {
+                warn!(
+                    session = %session_key,
+                    failures = ?report.validation_failures,
+                    "workspace contract validation failed"
+                );
+            }
+            if let Some(first) = report.enforced_failures.first() {
+                let repo_labels = report
+                    .enforced_failures
+                    .iter()
+                    .map(|failure| failure.repo_label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                warn!(
+                    session = %session_key,
+                    failures = ?report.enforced_failures,
+                    "workspace turn snapshot enforcement failed"
+                );
+                notices.push(format!(
+                    "Workspace versioning failed for {repo_labels}. Turn snapshot was not recorded.\nError: {}",
+                    first.error
+                ));
+            }
+            if !report.validation_failures.is_empty() {
+                let failures = report
+                    .validation_failures
+                    .iter()
+                    .map(|failure| {
+                        let phase = match failure.phase {
+                            octos_agent::WorkspaceValidationPhase::TurnEnd => "turn_end",
+                            octos_agent::WorkspaceValidationPhase::Completion => "completion",
+                        };
+                        format!(
+                            "{} [{phase}] {}: {}",
+                            failure.repo_label, failure.check, failure.reason
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                notices.push(format!("Workspace contract validation failed:\n{failures}"));
+            }
+            if notices.is_empty() {
+                return;
+            }
+            notices.join("\n\n")
+        }
+        Ok(Err(error)) => {
+            warn!(session = %session_key, error = %error, "workspace turn snapshot failed");
+            format!("Workspace versioning failed. Turn snapshot was not recorded.\nError: {error}")
+        }
+        Err(error) => {
+            warn!(session = %session_key, error = %error, "workspace turn snapshot task failed");
+            format!(
+                "Workspace versioning task failed. Turn snapshot was not recorded.\nError: {error}"
+            )
+        }
     };
     let _ = out_tx
         .send(text_outbound(
-            channel.to_string(),
-            chat_id.to_string(),
+            channel,
+            chat_id,
             content,
             reply_to,
             system_notice_metadata(sender_user_id),
