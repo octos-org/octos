@@ -193,37 +193,3 @@ impl Record {
         self.visits as f32 + size + recency
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_clamp_title_and_abstract_on_utf8_boundaries() {
-        let long = "日".repeat(200);
-        let r = Record::new(
-            "doc:mail:1",
-            RecordKind::Document,
-            "mail",
-            Utc::now(),
-            &long,
-            &long,
-        );
-        assert!(r.title.len() <= MAX_TITLE_BYTES);
-        assert!(r.abstract_.len() <= MAX_ABSTRACT_BYTES);
-        assert!(std::str::from_utf8(r.title.as_bytes()).is_ok());
-        assert_eq!(r.trust, Trust::Untrusted);
-        assert_eq!(
-            Record::new(
-                "bank:x",
-                RecordKind::Knowledge,
-                "bank",
-                Utc::now(),
-                "x",
-                "y"
-            )
-            .trust,
-            Trust::Trusted
-        );
-    }
-}

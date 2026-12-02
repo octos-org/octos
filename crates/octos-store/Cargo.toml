@@ -28,8 +28,5 @@ constant_time_eq = "0.3"
 # downstream crates' test builds. Never enable in production.
 test-util = []
 
-[dev-dependencies]
-tempfile = { workspace = true }
-
 [lints]
 workspace = true
