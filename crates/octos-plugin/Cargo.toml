@@ -21,12 +21,6 @@ tokio = { workspace = true }
 metrics = { workspace = true }
 sha2 = { workspace = true }
 
-[dev-dependencies]
-octos-core = { workspace = true }
-tempfile = { workspace = true }
-tokio-test = { workspace = true }
-
-# RFC-2 CI entrypoint — used by scripts/validate-skill-manifests.sh.
 [[bin]]
 name = "validate_manifests"
 path = "src/bin/validate_manifests.rs"

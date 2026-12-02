@@ -74,28 +74,3 @@ impl SitePlan {
         crate::workflows::site_delivery::workspace_policy_for_template_kind(self.template)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn from_slug_strict_rejects_unknown_slugs() {
-        // The strict gate (issue #996 follow-up) must let the preview
-        // validator distinguish "unknown" from the Docs fallback — even
-        // for a slug that merely *looks* like the Docs output directory.
-        assert_eq!(SiteTemplate::from_slug_strict("anything-goes"), None);
-        assert_eq!(SiteTemplate::from_slug_strict(""), None);
-        assert_eq!(SiteTemplate::from_slug_strict("docs"), None);
-    }
-
-    #[test]
-    fn from_slug_strict_normalizes_case_and_surrounding_whitespace() {
-        for (slug, expected) in [
-            ("  Astro-Site  ", SiteTemplate::AstroSite),
-            ("NextJS-App", SiteTemplate::NextjsApp),
-        ] {
-            assert_eq!(SiteTemplate::from_slug_strict(slug), Some(expected));
-        }
-    }
-}

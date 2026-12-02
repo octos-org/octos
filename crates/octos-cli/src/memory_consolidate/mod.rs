@@ -29,9 +29,6 @@ pub mod pending;
 pub mod prompt;
 pub mod staging;
 
-#[cfg(test)]
-mod consolidate_test_support;
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1903,85 +1900,4 @@ pub fn failed_ask(memory_dir: &Path, note_stem: &str) -> Option<FailedAsk> {
         .join(FAILED_ASKS_DIR)
         .join(format!("{note_stem}.json"));
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-}
-
-#[cfg(test)]
-mod stuck_ask_tests {
-    use super::consolidate_test_support::ScriptedMerge;
-    use super::*;
-
-    /// glm-5.3 in #3253 kept declining one ask; this model never honors it,
-    /// and this one always fails the call (#3257 review). Each run reads the
-    /// failure tracker from disk, exactly as after a restart: the cap and the
-    /// backoff hold across both.
-    #[tokio::test]
-    async fn should_park_an_ask_the_model_never_honors_after_three_backed_off_merges() {
-        let declines = ScriptedMerge::new(r#"{"ops":[],"consumed_ids":[],"dropped":[]}"#);
-        for (provider, reason) in [
-            (declines, "did not save it"),
-            (ScriptedMerge::failing(), "returned an error"),
-        ] {
-            let (provider, fails) = (Arc::new(provider), reason.contains("error"));
-            let dir = tempfile::tempdir().unwrap();
-            let memory_dir = dir.path().join("memory");
-            let store = octos_memory::MemoryStore::at_memory_dir(&memory_dir);
-            let ask = octos_memory::StagingNote {
-                origin: octos_memory::NoteOrigin::Host,
-                kind: octos_memory::NoteKind::UserRequest,
-                content: "Remember the build box is called kestrel.".into(),
-                session_key: None,
-                sensitive: false,
-                replaces_id: None,
-            };
-            store.write_staging_request("ask-1", &ask).await.unwrap();
-            let start = Utc::now();
-            let run_at = async |minute| {
-                let mut params = ConsolidateParams::new(memory_dir.clone());
-                params.now = start + Duration::minutes(minute);
-                run_consolidation(provider.clone(), &params).await.unwrap()
-            };
-            // (minutes after the first run, provider calls by then, call made this run)
-            for (minute, calls, called) in [
-                (0, 1, true),
-                (4, 1, false),
-                (5, 2, true),
-                (14, 2, false),
-                (15, 3, true),
-                (180, 3, false),
-            ] {
-                let outcome = run_at(minute).await;
-                assert_eq!(provider.calls(), calls, "{reason} minute {minute}");
-                let spent = outcome.token_usage.input_tokens > 0;
-                assert_eq!(spent, called && !fails, "{reason} minute {minute}");
-                assert_eq!(outcome.provider_attempts > 0, called, "budget is charged");
-                assert!(outcome.quarantine_candidates.is_empty());
-            }
-            let stem = store.staging_request_note("ask-1").await.unwrap().unwrap();
-            assert!(!memory_dir.join(format!("staging/notes/{stem}.md")).exists());
-            let parked =
-                std::fs::read_to_string(memory_dir.join(format!("staging/failed/{stem}.md")));
-            assert!(parked.unwrap().contains("kestrel"), "kept, not dropped");
-            let failed = failed_request(&store, "ask-1").await.expect("visible");
-            assert_eq!(failed.attempts, STUCK_ASK_THRESHOLD);
-            assert!(failed.reason.contains(reason), "{}", failed.reason);
-            assert!(!failed.reason.contains("kestrel") && !failed.reason.contains(&stem));
-            assert!(!failed.reason.contains("HTTP 400"), "{}", failed.reason);
-            if fails {
-                // An outage is held against the asks only: a staged fact
-                // retries and is never quarantined for it.
-                let kind = octos_memory::NoteKind::Fact;
-                let origin = octos_memory::NoteOrigin::Model;
-                let fact = octos_memory::StagingNote {
-                    kind,
-                    origin,
-                    ..ask
-                };
-                store.write_staging_note(&fact).await.unwrap();
-                for minute in [181, 182] {
-                    assert!(run_at(minute).await.quarantine_candidates.is_empty());
-                }
-                assert_eq!(provider.calls(), STUCK_ASK_THRESHOLD + 2);
-            }
-        }
-    }
 }

@@ -1609,22 +1609,15 @@ pub(crate) fn background_child_completed(
     }
 }
 
-/// Hydrate a session and return the result payload. `after_seq` sets the
-/// incremental cursor on the session stream.
-#[allow(clippy::too_many_arguments)]
+/// Run a hydrate request with the same wire params as a reconnecting client.
 pub(crate) async fn hydrate_now(
     state: &std::sync::Arc<crate::api::AppState>,
     ledger: &std::sync::Arc<super::super::UiProtocolLedger>,
-    stores: &super::super::UiProtocolContractStores,
-    turns: &super::super::SharedActiveTurns,
-    session_id: &octos_core::SessionKey,
-    after_seq: Option<u64>,
-    include: Vec<String>,
-    projection_v2: bool,
+    params: serde_json::Value,
+    features: super::super::ConnectionUiFeatures,
 ) -> serde_json::Value {
-    use super::super::{
-        ConnectionUiFeatures, SessionHydrateParams, UiCursor, handle_session_hydrate,
-    };
+    use super::super::{UiProtocolContractStores, active_turns_registry, handle_session_hydrate};
+    let stores = UiProtocolContractStores::default();
     let (ws, mut rx) = ws_connection_for_test(8);
     handle_session_hydrate(
         &ws,
@@ -1632,22 +1625,12 @@ pub(crate) async fn hydrate_now(
         ledger,
         &stores.approvals,
         &stores.user_questions,
-        turns,
+        &active_turns_registry(),
         None,
         None,
-        ConnectionUiFeatures {
-            projection_envelope_v2: projection_v2,
-            ..Default::default()
-        },
+        features,
         "h".into(),
-        SessionHydrateParams {
-            session_id: session_id.clone(),
-            after: after_seq.map(|seq| UiCursor {
-                stream: session_id.0.clone(),
-                seq,
-            }),
-            include,
-        },
+        serde_json::from_value(params).expect("valid session/hydrate fixture parameters"),
     )
     .await;
     let response = recv_rpc_json(&mut rx).await;
@@ -1754,4 +1737,106 @@ pub(crate) fn seed_outcome_completions(
         let turn = octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
         ledger.append_notification(tool_completed(session, &turn, id, name, success));
     }
+}
+
+/// Write a minimal session meta file (per-user layout) with an optional
+/// parent — the nested-fork fixture plumbing.
+pub(crate) fn write_session_meta(
+    data_dir: &std::path::Path,
+    session_key: &octos_core::SessionKey,
+    parent_key: &octos_core::SessionKey,
+) -> std::io::Result<()> {
+    let dir = data_dir
+        .join("users")
+        .join(octos_bus::session::encode_path_component(&session_key.0))
+        .join("sessions");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("default.jsonl"),
+        serde_json::json!({
+            "schema_version": 1,
+            "session_key": session_key.0,
+            "parent_key": parent_key.0,
+            "created_at": "2026-11-29T00:00:00Z",
+            "updated_at": "2026-11-29T00:00:00Z",
+        })
+        .to_string()
+            + "\n",
+    )
+}
+
+/// Write a forked child's per-user session file: meta with the bound
+/// inherited-media grants, then the inherited rows.
+pub(crate) fn write_fork_child_session(
+    data_dir: &std::path::Path,
+    child: &octos_core::SessionKey,
+    parent: &octos_core::SessionKey,
+    grants: &[&str],
+    inherited_media: &[&str],
+    post_fork_media: Option<&str>,
+) -> std::io::Result<()> {
+    let dir = data_dir
+        .join("users")
+        .join(octos_bus::session::encode_path_component(&child.0))
+        .join("sessions");
+    std::fs::create_dir_all(&dir)?;
+    let grants: Vec<_> = grants
+        .iter()
+        .map(|path| serde_json::json!({"source_session": parent.0, "path": path}))
+        .collect();
+    let meta = serde_json::json!({
+        "schema_version": 1,
+        "session_key": child.0,
+        "parent_key": parent.0,
+        "created_at": "2026-11-29T00:00:00Z",
+        "updated_at": "2026-11-29T00:00:00Z",
+        "fork_inherited_media": grants,
+    });
+    let row = serde_json::json!({
+        "role": "user",
+        "content": "here is the alpha output",
+        "media": inherited_media,
+        "timestamp": "2026-11-29T00:00:01Z",
+    });
+    std::fs::write(dir.join("default.jsonl"), {
+        let mut content = format!("{meta}\n{row}\n");
+        if let Some(media) = post_fork_media {
+            let late = serde_json::json!({
+                "role": "user",
+                "content": "new row after the fork",
+                "media": [media],
+                "timestamp": "2026-11-29T00:00:02Z",
+            });
+            content.push_str(&format!("{late}\n"));
+        }
+        content
+    })
+}
+
+/// record path so the clear must fail (fork fail-closed case).
+pub(crate) fn plant_permission_record(
+    data_dir: &std::path::Path,
+    key: &octos_core::SessionKey,
+    mode: octos_core::ui_protocol::PermissionProfileMode,
+    network: octos_core::ui_protocol::PermissionNetworkPolicy,
+    as_dir: bool,
+) -> Result<(), String> {
+    let stored = crate::runtime::session_permissions::StoredSessionPermissionProfile {
+        selection: octos_core::ui_protocol::PermissionProfileSelection { mode, network },
+        approval_policy: None,
+    };
+    let path = crate::runtime::session_permissions::permission_record_path(data_dir, None, key);
+    let io = |e: std::io::Error| e.to_string();
+    if path.is_dir() {
+        std::fs::remove_dir(&path).map_err(io)?;
+    }
+    if as_dir {
+        // A directory at the record path: every clear attempt must fail.
+        let parent = path.parent().ok_or_else(|| "no parent".to_string())?;
+        std::fs::create_dir_all(parent).map_err(io)?;
+        std::fs::create_dir(&path).map_err(io)?;
+        return Ok(());
+    }
+    crate::runtime::session_permissions::persist_session_permission(data_dir, None, key, stored)
+        .map_err(|e| format!("{e:?}"))
 }

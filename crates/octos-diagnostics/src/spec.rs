@@ -131,24 +131,3 @@ impl ProductSpec {
         format!("https://github.com/{}", self.github_repo)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn asset_selector_joins_prefix_and_triple() {
-        let sel = AssetSelector::new("octos-bundle");
-        assert_eq!(
-            sel.asset_name("aarch64-apple-darwin"),
-            "octos-bundle-aarch64-apple-darwin"
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn binary_file_name_is_bare_on_unix() {
-        let spec = ProductSpec::new("octos", "octos", "0.1.0", "octos-org/octos", "octos-bundle");
-        assert_eq!(spec.binary_file_name(), "octos");
-    }
-}

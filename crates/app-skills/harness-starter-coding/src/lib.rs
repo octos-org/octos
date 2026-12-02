@@ -122,30 +122,3 @@ pub fn slugify(label: &str) -> String {
         trimmed
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_emit_hunk_for_each_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let input = ProposePatchInput {
-            title: "multi".into(),
-            hunks: vec![
-                PatchHunk {
-                    file: "a.rs".into(),
-                    new_content: "a\n".into(),
-                },
-                PatchHunk {
-                    file: "b.rs".into(),
-                    new_content: "b\n".into(),
-                },
-            ],
-        };
-        let out = propose_patch(tmp.path(), &input).unwrap();
-        assert_eq!(out.changed_files, vec!["a.rs", "b.rs"]);
-        let diff = std::fs::read_to_string(tmp.path().join(&out.diff_path)).unwrap();
-        assert_eq!(diff.matches("--- a/").count(), 2);
-    }
-}

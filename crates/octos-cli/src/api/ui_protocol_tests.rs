@@ -32,10 +32,6 @@ fn generic_interrupt_fixture() -> GenericInterruptFixture {
     // A later turn restores a read-only projection of the still-live task.
     let replica = Arc::new(octos_agent::TaskSupervisor::new());
     replica.enable_persistence(&ledger).unwrap();
-    assert_eq!(
-        replica.get_task(&task_id).unwrap().status,
-        octos_agent::TaskStatus::Running
-    );
     let store = crate::session_actor::SessionTaskQueryStore::default();
     store.register(&session_id, &owner, dir.path());
     store.register(&session_id, &replica, dir.path());
@@ -51,89 +47,95 @@ fn generic_interrupt_fixture() -> GenericInterruptFixture {
 }
 
 #[tokio::test]
-async fn generic_interrupt_routes_to_owner_and_terminates_real_producer() {
-    let fixture = generic_interrupt_fixture();
-    let owner_token = fixture.owner.cancel_token(&fixture.task_id);
-    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
-    let producer_owner = Arc::clone(&fixture.owner);
-    let producer_task_id = fixture.task_id.clone();
-    let producer = tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            _ = owner_token.cancelled() => "interrupted",
-            _ = finish_rx => {
-                producer_owner.mark_completed(&producer_task_id, Vec::new());
-                "completed"
+async fn generic_interrupt_preserves_the_execution_owners_terminal_state() {
+    use octos_agent::TaskStatus::{Cancelled, Completed, Running};
+    for terminal in [Cancelled, Completed] {
+        let fixture = generic_interrupt_fixture();
+        let status = |supervisor: &octos_agent::TaskSupervisor| {
+            supervisor.get_task(&fixture.task_id).unwrap().status
+        };
+        assert_eq!(status(&fixture.replica), Running);
+        let owner_token = fixture.owner.cancel_token(&fixture.task_id);
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let owner = Arc::clone(&fixture.owner);
+        let task_id = fixture.task_id.clone();
+        let producer = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = owner_token.cancelled() => Cancelled,
+                _ = finish_rx => {
+                    owner.mark_completed(&task_id, Vec::new());
+                    Completed
+                }
             }
+        });
+        tokio::task::yield_now().await;
+        let interrupt = || {
+            cancel_session_spawn_only_tasks(
+                Some(&fixture.store),
+                &fixture.replica,
+                &fixture.session_id,
+            )
+        };
+        if terminal == Cancelled {
+            interrupt();
+            interrupt();
         }
-    });
-    tokio::task::yield_now().await;
-
-    // The generic turn path must use the same execution-owner bridge as
-    // explicit task/cancel, not cancel only this turn's restored projection.
-    cancel_session_spawn_only_tasks(
-        Some(&fixture.store),
-        fixture.replica.as_ref(),
-        &fixture.session_id,
-    );
-    cancel_session_spawn_only_tasks(
-        Some(&fixture.store),
-        fixture.replica.as_ref(),
-        &fixture.session_id,
-    );
-    finish_tx.send(()).unwrap();
-    assert_eq!(producer.await.unwrap(), "interrupted");
-    assert_eq!(
-        fixture.owner.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Cancelled
-    );
-    assert_eq!(
-        fixture.replica.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Running,
-        "the restored replica must stay a read-only projection"
-    );
-    fixture.replica.refresh_from_persistence().unwrap();
-    assert_eq!(
-        fixture.replica.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Cancelled
-    );
+        finish_tx.send(()).unwrap();
+        assert_eq!(producer.await.unwrap(), terminal);
+        if terminal == Completed {
+            interrupt();
+        }
+        assert_eq!(status(&fixture.owner), terminal);
+        assert_eq!(status(&fixture.replica), Running);
+        fixture.replica.refresh_from_persistence().unwrap();
+        assert_eq!(status(&fixture.replica), terminal);
+    }
 }
 
 #[tokio::test]
-async fn generic_interrupt_after_real_completion_leaves_owner_completed() {
-    let fixture = generic_interrupt_fixture();
-    let owner_token = fixture.owner.cancel_token(&fixture.task_id);
-    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
-    let producer_owner = Arc::clone(&fixture.owner);
-    let producer_task_id = fixture.task_id.clone();
-    let producer = tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            _ = owner_token.cancelled() => "interrupted",
-            _ = finish_rx => {
-                producer_owner.mark_completed(&producer_task_id, Vec::new());
-                "completed"
-            }
+async fn queued_skill_action_starts_only_under_its_admitted_permissions() {
+    use octos_agent::TaskStatus::{Cancelled, Completed};
+    let directory = tempfile::tempdir().unwrap();
+    let cache = crate::runtime::SessionRuntimeCache::new(2, Duration::from_secs(60));
+    let session = SessionKey::new("api", "queued");
+    let mut registry = octos_agent::ToolRegistry::new();
+    registry.register(octos_agent::tools::UpdatePlanTool);
+    let registry = Arc::new(registry);
+    let action = serde_json::from_value(json!({
+        "id": "plan", "label": "Plan", "binding": {"type": "tool", "tool": "update_plan"}
+    }))
+    .unwrap();
+    let context = SkillActionExecutionContext {
+        tool_context: octos_agent::tools::ToolContext::zero(),
+        approval_requester: None,
+    };
+    for changed in [false, true] {
+        let generation = cache.watch_session_generation(&session);
+        let (_, jobs) = enqueue_background_skill_action_jobs(
+            &action,
+            "test",
+            &registry,
+            directory.path(),
+            None,
+            "main",
+            &session,
+            json!({}),
+            &context,
+        )
+        .unwrap();
+        let job = jobs.into_iter().next().unwrap();
+        let supervisor = registry.supervisor();
+        let id = job.task_id.clone();
+        if changed {
+            cache.invalidate_session(&session).await;
         }
-    });
-    tokio::task::yield_now().await;
-    finish_tx.send(()).unwrap();
-    assert_eq!(producer.await.unwrap(), "completed");
-
-    cancel_session_spawn_only_tasks(
-        Some(&fixture.store),
-        fixture.replica.as_ref(),
-        &fixture.session_id,
-    );
-    assert_eq!(
-        fixture.owner.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Completed
-    );
-    fixture.replica.refresh_from_persistence().unwrap();
-    assert_eq!(
-        fixture.replica.get_task(&fixture.task_id).unwrap().status,
-        octos_agent::TaskStatus::Completed
-    );
+        cache.invalidate_idle().await;
+        run_background_skill_action_job(registry.clone(), job, &generation).await;
+        let expected = if changed { Cancelled } else { Completed };
+        assert_eq!(supervisor.get_task(&id).unwrap().status, expected);
+        assert_eq!(supervisor.cancel_token(&id).is_cancelled(), changed);
+    }
 }
 
 #[test]
@@ -1083,34 +1085,9 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     ] {
         assert_eq!(open(&state, id, request, on).await, expected, "{id}");
     }
-    let (ws, mut rx) = ws_connection_for_test(8);
-    let params = SessionHydrateParams {
-        session_id: SessionKey("local:chat".into()),
-        after: None,
-        include: vec![],
-    };
-    let stores = UiProtocolContractStores::default();
-    let (approvals, questions, turns) = (
-        &stores.approvals,
-        &stores.user_questions,
-        active_turns_registry(),
-    );
     let ledger = event_ledger(&state).await;
-    handle_session_hydrate(
-        &ws,
-        &state,
-        &ledger,
-        approvals,
-        questions,
-        &turns,
-        None,
-        None,
-        on,
-        "h".into(),
-        params,
-    )
-    .await;
-    assert_eq!(recv_rpc_json(&mut rx).await["result"]["work_mode"], "chat");
+    let chat = hydrate_now(&state, &ledger, json!({"session_id":"local:chat"}), on).await;
+    assert_eq!(chat["work_mode"], "chat");
     let mut rows = json!(crate::api::handlers::list_profile_sessions(
         temp.path(),
         &HashSet::new(),
@@ -1136,6 +1113,148 @@ async fn session_work_mode_is_fixed_at_creation_and_read_back_after_a_restart() 
     stamp_session_work_modes(&mut rows, false);
     assert_eq!(mode(&rows, "local:chat"), Some(Value::Null));
 }
+// T-0751 (N13 P1): a fork inherits the parent's explicit permission selection
+// — never silently widens read_only/deny into the defaults. The table covers
+// all three explicit modes, the no-record default, and the execution gate.
+#[tokio::test]
+async fn fork_inherits_the_parents_explicit_permission_profile() {
+    use octos_core::ui_protocol::{
+        PermissionNetworkPolicy as Net, PermissionProfileMode as Mode, PermissionProfileSelection,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = state_with_sessions(temp.path());
+    let sessions = state.sessions.as_ref().unwrap().clone();
+    let data_dir = temp.path().to_path_buf();
+    let stored = |mode, network| StoredSessionPermissionProfile {
+        selection: PermissionProfileSelection { mode, network },
+        approval_policy: None,
+    };
+    let cases = [
+        (
+            "ro",
+            Some((Mode::ReadOnly, Net::Deny)),
+            Mode::ReadOnly,
+            octos_agent::FileAccessMode::ReadOnly,
+            false,
+        ),
+        (
+            "ww",
+            Some((Mode::WorkspaceWrite, Net::Deny)),
+            Mode::WorkspaceWrite,
+            octos_agent::FileAccessMode::ReadWrite,
+            false,
+        ),
+        (
+            "full",
+            Some((Mode::DangerFullAccess, Net::Allow)),
+            Mode::DangerFullAccess,
+            octos_agent::FileAccessMode::ReadWrite,
+            true,
+        ),
+        (
+            "plain",
+            None,
+            Mode::WorkspaceWrite,
+            octos_agent::FileAccessMode::ReadWrite,
+            true,
+        ),
+    ];
+    for (name, selection, expect_mode, expect_access, expect_net) in cases {
+        let parent = SessionKey(format!("local:{name}"));
+        sessions
+            .lock()
+            .await
+            .add_message(&parent, octos_core::Message::user("root"))
+            .await
+            .unwrap();
+        if let Some((mode, network)) = selection {
+            let stored = stored(mode, network);
+            crate::runtime::session_permissions::persist_session_permission(
+                &data_dir, None, &parent, stored,
+            )
+            .unwrap();
+            session_permission_profiles().set(parent.clone(), None, stored.selection, None);
+            // alan0x r3: the ro row simulates a restart — cold cache, the
+            // selection survives only on disk and must still be inherited.
+            if name == "ro" {
+                session_permission_profiles().remove(&parent, None);
+            }
+        }
+        // alan0x r5: the plain case plants an ORPHAN record at the child
+        // key — first a DIRECTORY so the clear fails and the fork is refused
+        // (fail closed), then a clearable record that must be cleared.
+        let params = |suffix: &str| octos_core::ui_protocol::SessionForkParams {
+            session_id: parent.clone(),
+            new_chat_id: format!("{name}-{suffix}"),
+            copy_messages: None,
+        };
+        if selection.is_none() {
+            let orphan = parent.fork_child(&format!("{name}-child"));
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, true).unwrap();
+            let (ws, mut rx) = ws_connection_for_test(8);
+            handle_session_fork(&ws, &state, None, None, "f0".into(), params("child")).await;
+            let refused = recv_rpc_json(&mut rx).await;
+            assert_eq!(
+                refused["error"]["data"]["kind"],
+                "fork_permission_inherit_failed"
+            );
+            plant_permission_record(&data_dir, &orphan, Mode::ReadOnly, Net::Deny, false).unwrap();
+        }
+        let (ws, _rx) = ws_connection_for_test(8);
+        handle_session_fork(&ws, &state, None, None, "f".into(), params("child")).await;
+        let child = parent.fork_child(&format!("{name}-child"));
+        let stored = effective_session_permission_state(&state, &child, None).unwrap();
+        assert_eq!(stored.selection.mode, expect_mode, "{name}: mode");
+        // alan0x P1: the child's record is DURABLE by the time fork returns
+        // (persisted before the transcript was published).
+        if selection.is_some() {
+            let disk = crate::runtime::session_permissions::load_session_permission(
+                &data_dir, None, &child,
+            );
+            assert!(
+                matches!(disk, Ok(Some(_))),
+                "{name}: no durable record for the child"
+            );
+        }
+        // The execution gate rejects danger_full_access in Local (non-solo)
+        // runtime mode by design — the inherited selection is what matters
+        // there; the executable gate is exercised for the safe modes below.
+        if expect_mode == Mode::DangerFullAccess {
+            continue;
+        }
+        let perms = effective_permissions_for_session(&state, &child, None)
+            .await
+            .unwrap();
+        assert_eq!(perms.file_access, expect_access, "{name}: file access");
+        assert_eq!(
+            perms.network == octos_agent::NetworkPolicy::Allowed,
+            expect_net,
+            "{name}: network"
+        );
+    }
+
+    // Execution-level deny regression (T-0746's write proof): the forked
+    // read_only child's real effective permissions feed the write tool — the
+    // write is refused and no file is created.
+    let child = SessionKey("local:ro".into()).fork_child("ro-child");
+    let perms = effective_permissions_for_session(&state, &child, None)
+        .await
+        .unwrap();
+    let target = temp.path().join("fork-probe-746.md");
+    let result = octos_agent::Tool::execute(
+        &octos_agent::WriteFileTool::new(temp.path()).with_file_access(perms.file_access),
+        &serde_json::json!({"path": target.display().to_string(), "content": "FORK_ONLY_746"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !result.success,
+        "a read_only fork child must not write: {}",
+        result.output
+    );
+    assert!(!target.exists(), "the refused write must leave no file");
+}
 
 // UPCR-2026-086: hydrate tool rows carry the ledger's recorded outcome, so
 // a reloaded client no longer guesses success/failure from the output text —
@@ -1152,6 +1271,8 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
     {
         let mut sessions = state.sessions.as_ref().unwrap().lock().await;
         let mut assistant = Message::assistant_with_thread("running tools", ThreadId("t".into()));
+        assistant.media.push("report.csv".into());
+        assistant.reasoning_content = Some("trace".into());
         assistant.tool_calls = Some(vec![
             call("call-1", "exec"),
             call("call-2", "exec"),
@@ -1209,57 +1330,51 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
         .unwrap();
     let b8 = tool_completed(&session_id, &new_turn(), "call-8", "exec", Some(true));
     ledger.append_notification(b8);
-    let (ws, mut rx) = ws_connection_for_test(8);
-    let params = SessionHydrateParams {
-        session_id: session_id.clone(),
-        after: None,
-        include: vec![],
-    };
-    let stores = UiProtocolContractStores::default();
-    let turns = active_turns_registry();
-    handle_session_hydrate(
-        &ws,
-        &state,
-        &ledger,
-        &stores.approvals,
-        &stores.user_questions,
-        &turns,
-        None,
-        None,
-        ConnectionUiFeatures::default(),
-        "h".into(),
-        params,
-    )
-    .await;
-    let result = recv_rpc_json(&mut rx).await;
-    let messages = result["result"]["messages"].as_array().unwrap();
-    let row = |id: &str| {
-        messages
-            .iter()
-            .find(|row| row["tool_call_id"] == id)
-            .unwrap_or_else(|| panic!("no hydrated row for {id}"))
-    };
-    assert_eq!(row("call-1")["is_error"], true);
-    assert_eq!(row("call-2")["is_error"], false);
-    assert_eq!(row("call-3")["is_error"], true);
-    assert!(row("call-4").get("is_error").is_none());
-    // Reused id with opposite outcomes: both rows omit is_error.
-    let call5: Vec<_> = messages
-        .iter()
-        .filter(|row| row["tool_call_id"] == "call-5")
-        .collect();
-    assert_eq!(call5.len(), 2);
-    for row in call5 {
-        assert!(row.get("is_error").is_none(), "{row}");
+    for projection_envelope_v2 in [false, true] {
+        let features = ConnectionUiFeatures {
+            projection_envelope_v2,
+            ..Default::default()
+        };
+        let read = |params| hydrate_now(&state, &ledger, params, features);
+        let result = read(json!({"session_id":session_id})).await;
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["media"], json!(["report.csv"]));
+        assert_eq!(
+            messages[0].get("reasoning_content").is_some(),
+            projection_envelope_v2
+        );
+        let mut cursor = json!({"snapshot":result["cursor"], "seq":0, "offset":0,
+        "through_seq":1, "through_persisted_at":messages[1]["persisted_at"]});
+        for expected in &messages[..2] {
+            let mut page = read(json!({"session_id":session_id, "message_cursor":cursor})).await;
+            let row = page["message_chunk"].as_object_mut().unwrap();
+            cursor = row.remove("next").unwrap();
+            assert_eq!(row.remove("offset"), Some(json!(0)));
+            assert_eq!(row, expected.as_object().unwrap());
+        }
+        assert!(cursor.is_null());
+        let row = |id: &str| {
+            messages
+                .iter()
+                .find(|row| row["tool_call_id"] == id)
+                .unwrap_or_else(|| panic!("no hydrated row for {id}"))
+        };
+        assert_eq!(row("call-1")["is_error"], true);
+        assert_eq!(row("call-2")["is_error"], false);
+        assert_eq!(row("call-3")["is_error"], true);
+        assert!(row("call-4").get("is_error").is_none());
+        // Reused id with opposite outcomes: both rows omit is_error.
+        for ambiguous in ["call-5", "call-6"] {
+            let rows: Vec<_> = messages
+                .iter()
+                .filter(|row| row["tool_call_id"] == ambiguous)
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row.get("is_error").is_none()));
+        }
+        assert!(row("call-7").get("is_error").is_none());
+        assert!(row("call-8").get("is_error").is_none());
     }
-    let call6: Vec<_> = messages
-        .iter()
-        .filter(|row| row["tool_call_id"] == "call-6")
-        .collect();
-    assert_eq!(call6.len(), 2);
-    assert!(call6.iter().all(|row| row.get("is_error").is_none()));
-    assert!(row("call-7").get("is_error").is_none());
-    assert!(row("call-8").get("is_error").is_none());
 }
 
 // T-0752 (T-0746 F-02): hydrate must not replay the trimmed turns' sections.
@@ -1341,20 +1456,16 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
         .await
         .unwrap();
 
-    let stores = UiProtocolContractStores::default();
-    let turns = active_turns_registry();
     let hydrated = hydrate_now(
         &state,
         &ledger,
-        &stores,
-        &turns,
-        &session_id,
-        None,
-        vec![],
-        true,
+        json!({"session_id":session_id}),
+        ConnectionUiFeatures {
+            projection_envelope_v2: true,
+            ..Default::default()
+        },
     )
     .await;
-    let hydrated = &hydrated;
     assert_eq!(hydrated["messages"].as_array().unwrap().len(), 1);
     let turns_json = hydrated["turns"].as_array().unwrap();
     assert_eq!(turns_json.len(), 1);
@@ -1388,12 +1499,9 @@ async fn hydrate_after_rollback_drops_every_section_of_the_trimmed_turns() {
     let incremental = hydrate_now(
         &state,
         &ledger,
-        &stores,
-        &turns,
-        &session_id,
-        Some(head_seq - 1),
-        vec!["turns".into()],
-        false,
+        json!({"session_id":session_id,
+        "after":{"stream":session_id, "seq":head_seq-1}, "include":["turns"]}),
+        Default::default(),
     )
     .await;
     assert!(
@@ -2057,8 +2165,9 @@ async fn host_scope_denies_an_already_loaded_foreign_profile() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         return;
     }
@@ -2077,7 +2186,23 @@ async fn host_scope_denies_an_already_loaded_foreign_profile() {
         .profiles
         .insert("foreign".into(), foreign);
     assert!(resolve_session_profile_runtime(&state, Some("foreign")).is_some());
+    use crate::autonomy::agent_orchestrator::InProcessAgentOrchestrator;
+    let check_timer = |queue: InProcessAgentOrchestrator| {
+        let target = SessionKey::new("web", "timer");
+        let _ = queue.enqueue_cron_fire_continuation(&target, "allowed", "tick", 1, "tick", false);
+        assert_eq!(
+            queue.pending_continuation_count_for_session_for_test(&target, "allowed"),
+            1
+        );
+    };
+    let queue = InProcessAgentOrchestrator::default();
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(store.path().join("supervisor-snapshot.json"), b"{").unwrap();
+    let error = queue.configure_supervisor_store(store.path()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    check_timer(queue);
     crate::runtime::host_scope::enable("allowed").unwrap();
+    check_timer(InProcessAgentOrchestrator::default());
     assert!(resolve_session_profile_runtime(&state, Some("allowed")).is_some());
     assert!(resolve_session_profile_runtime(&state, Some("foreign")).is_none());
     assert!(resolve_session_profile_runtime(&state, None).is_none());
@@ -2251,20 +2376,6 @@ async fn bc9_sf1_disconnect_releases_build_cache_slot() {
 // (docs/adr/personal-memory-tiers.md). Pure helpers; the handlers add only
 // the identity → runtime resolution shared with `memory/overview`.
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------
-// Oversized hydrate: shrink low-value fields first, never blank a reply.
-// A long coding session's `session/hydrate` reply is several MiB, spread
-// over hundreds of reasoning / tool-output / reply strings. Truncating
-// largest-first with a leftover budget blanked the biggest fields outright
-// — often the assistant's own replies — with `[oversized field omitted]`.
-// ---------------------------------------------------------------------
-
-// --- server/shutdown: stop a local --solo `octos serve` from a UI client ---
-
-// --- session keep-alive: an open Session must not age out of the runtime
-// cache under a client that is simply reading (see
-// APPUI_SESSION_KEEPALIVE_INTERVAL).
 
 // ── UPCR-2026-036: `octos serve --host-managed` ─────────────────────────────
 
@@ -2518,6 +2629,82 @@ async fn memory_delete(
     )
     .await;
     recv_rpc_json(&mut rx).await
+}
+
+#[tokio::test]
+async fn recall_records_page_and_delete_only_the_authorized_persisted_version() {
+    use octos_memory::{RecallStore, Record, RecordKind};
+    let (dir, state, _) = memory_state(&[]);
+    let open = || RecallStore::open(dir.path(), Default::default()).unwrap();
+    let store = open();
+    let doc = Record::new(
+        "doc:mail:1",
+        RecordKind::Document,
+        "mail",
+        chrono::Utc::now(),
+        "first",
+        "",
+    );
+    let mut changed = doc.clone();
+    changed.body = Some("edited".into());
+    let peer = Record::new(
+        "episode:2",
+        RecordKind::Episode,
+        "episodes",
+        doc.timestamp,
+        "",
+        "",
+    );
+    let bank = Record::new(
+        "bank:saved",
+        RecordKind::Knowledge,
+        "bank",
+        doc.timestamp,
+        "",
+        "",
+    );
+    store.upsert(vec![doc, peer, bank], vec![]).unwrap();
+    let cmd = |m, p| UiCommand::from_method_and_params(m, p).unwrap();
+    let call = |m, p| memory_records::execute(&store, cmd(m, p));
+    let page = call("memory/records", json!({"limit":1})).unwrap();
+    let old = &page["records"][0]["version"];
+    assert_eq!(page["next_cursor"], "doc:mail:1");
+    let tail = call("memory/records", json!({"cursor":page["next_cursor"]})).unwrap();
+    assert_eq!(tail["records"][0]["id"], "episode:2");
+    assert!(tail["next_cursor"].is_null());
+    assert_eq!(
+        call("memory/record_sources", json!({})).unwrap()["sources"],
+        json!(["episodes", "mail"])
+    );
+    store.upsert(vec![changed], vec![]).unwrap();
+    let del =
+        |id, version: &Value| call("memory/record_delete", json!({"id":id,"version":version}));
+    let stale = del("doc:mail:1", old).unwrap_err();
+    assert_eq!(stale.code, -32171);
+    let version = &stale.data.unwrap()["current_version"];
+    let (ws, mut rx) = ws_connection_for_test(8);
+    let foreign = SessionKey::with_profile("grace", "local", "web");
+    let params = json!({"id":"doc:mail:1","version":version,"session_id":foreign});
+    memory_records::handle(
+        &ws,
+        &state,
+        &HeaderMap::new(),
+        Some(&memory_user("ada")),
+        "deny".into(),
+        cmd("memory/record_delete", params),
+    )
+    .await;
+    let denied = recv_rpc_json(&mut rx).await;
+    assert_eq!(denied["error"]["code"], -32602);
+    assert_eq!(denied["error"]["data"]["auth_scope_violation"], true);
+    assert_eq!(del("bank:saved", version).unwrap_err().code, -32170);
+    store.touch("doc:mail:1").unwrap();
+    assert_eq!(del("doc:mail:1", version).unwrap()["version"], *version);
+    assert_eq!(del("doc:mail:1", version).unwrap_err().code, -32170);
+    drop(store);
+    let persisted = open();
+    assert!(persisted.get("doc:mail:1").unwrap().is_none());
+    assert!(persisted.get("bank:saved").unwrap().is_some());
 }
 
 const MEM_E1: &str = "likes green tea (updated: 2026-01-01) ^m4k2abq";
@@ -2938,6 +3125,33 @@ async fn registry_search_reports_the_core_host_platform_for_reviewed_install() {
 }
 
 #[tokio::test]
+async fn full_access_review_still_requires_a_backend_that_binds_its_tool_roster() {
+    use octos_agent::tools::mcp_agent::{SharedBackend, session_backend};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, profile, _cleanup) =
+        state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
+    let session = SessionKey::with_profile("alpha", "api", "review");
+    let full = octos_agent::EffectivePermissions::danger_full_access();
+    let runtime = state
+        .session_cache
+        .get_or_init_with_permissions(&profile, session, None, full, 0)
+        .await
+        .unwrap();
+    let (tools, grant) = native_review_tools(&runtime);
+    assert_eq!(grant.effective, full);
+    assert!(grant.scope.is_none());
+    let names: Vec<_> = tools
+        .specs_shared()
+        .as_slice()
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    assert_eq!(grant.allowed_tools.as_ref(), Some(&names));
+    let raw: SharedBackend = Arc::new(crate::api::swarm::TestStubBackend::default());
+    assert!(session_backend(&raw, &grant).is_err());
+}
+
+#[tokio::test]
 async fn permission_set_reloads_default_alias_runtime_policy() {
     let dir = tempfile::tempdir().unwrap();
     let (state, profile, _cleanup) =
@@ -2948,6 +3162,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     let mut sessions = octos_bus::SessionManager::open(&profile.data_dir).unwrap();
     sessions.ensure_session_record(&base).await.unwrap();
 
+    let generation = |key: &SessionKey| state.session_cache.session_generation(key);
     let before = state
         .session_cache
         .get_or_init_with_permissions(
@@ -2955,7 +3170,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
             alias.clone(),
             None,
             octos_agent::EffectivePermissions::default(),
-            state.session_cache.session_generation(&alias),
+            generation(&alias),
         )
         .await
         .unwrap();
@@ -2964,9 +3179,9 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
         octos_agent::PermissionProfile::WorkspaceWrite
     );
     assert!(before.sandbox.workspace_write);
-    let base_epoch = state.session_cache.session_generation(&base);
-    let alias_epoch = state.session_cache.session_generation(&alias);
-    let work_epoch = state.session_cache.session_generation(&other);
+    let base_epoch = generation(&base);
+    let alias_epoch = generation(&alias);
+    let work_epoch = generation(&other);
     permission_profile_set_result(
         &state,
         octos_core::ui_protocol::PermissionProfileSetParams {
@@ -2983,15 +3198,9 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        state.session_cache.session_generation(&base),
-        base_epoch + 1
-    );
-    assert_eq!(
-        state.session_cache.session_generation(&alias),
-        alias_epoch + 1
-    );
-    assert_eq!(state.session_cache.session_generation(&other), work_epoch);
+    assert_eq!(generation(&base), base_epoch + 1);
+    assert_eq!(generation(&alias), alias_epoch + 1);
+    assert_eq!(generation(&other), work_epoch);
     assert!(
         state
             .session_cache
@@ -3000,18 +3209,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
             .is_none(),
         "base SET must evict the writable alias runtime"
     );
-    let permissions = effective_permissions_for_session(&state, &alias, Some("alpha"))
-        .await
-        .unwrap();
-    let after = state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            alias.clone(),
-            None,
-            permissions,
-            state.session_cache.session_generation(&alias),
-        )
+    let after = session_runtime_with_effective_permissions(&state, &alias, Some("alpha"))
         .await
         .unwrap();
     assert!(!Arc::ptr_eq(&before, &after));
@@ -3021,6 +3219,65 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     );
     assert!(!after.sandbox.workspace_write);
 
+    use crate::api::swarm::TestStubBackend;
+    use octos_agent::tools::mcp_agent::{
+        DispatchRequest, DispatchResponse, McpAgentBackend, SessionDispatchPermissions,
+        SharedBackend,
+    };
+    use octos_agent::tools::{SpawnTool, Tool, ToolContext};
+    struct BindingAdapter(Arc<crate::runtime::SessionRuntime>);
+    #[async_trait::async_trait]
+    impl McpAgentBackend for BindingAdapter {
+        fn backend_label(&self) -> &'static str {
+            "test"
+        }
+        fn endpoint_label(&self) -> String {
+            "memory".into()
+        }
+        fn bind_session_permissions(
+            &self,
+            grant: &SessionDispatchPermissions,
+        ) -> eyre::Result<SharedBackend> {
+            let scope = self.0.agent.session_scope().unwrap();
+            assert_eq!(grant.effective, self.0.permissions);
+            assert!(Arc::ptr_eq(grant.scope.as_ref().unwrap(), scope));
+            assert_eq!(grant.workspace, scope.workspace());
+            assert!(!grant.sandbox.workspace_write && !grant.sandbox.allow_network);
+            assert_eq!(grant.allowed_tools.as_ref().unwrap(), &["read_file"]);
+            assert!(grant.disallowed_tools.is_empty());
+            Ok(Arc::new(TestStubBackend {
+                output: "bound executor".into(),
+            }))
+        }
+        async fn dispatch(&self, _: DispatchRequest) -> DispatchResponse {
+            panic!("spawn dispatched to the unbound adapter")
+        }
+    }
+    let ctx = ToolContext {
+        effective_permissions: Some(Arc::new(after.permissions)),
+        session_scope: after.agent.session_scope().cloned(),
+        ..ToolContext::zero()
+    };
+    let args = json!({"task": "Return a greeting", "backend": "agent_mcp", "allowed_tools": ["read_file"]});
+    let backends: [SharedBackend; 2] = [
+        Arc::new(TestStubBackend::default()),
+        Arc::new(BindingAdapter(after.clone())),
+    ];
+    for (backend, accepts) in backends.into_iter().zip([false, true]) {
+        let (inbound, _receiver) = mpsc::channel(1);
+        let spawn = SpawnTool::new(
+            after.profile.llm.clone(),
+            after.memory.episodes.clone(),
+            after.workspace_root.clone(),
+            inbound,
+        )
+        .with_sandbox(after.sandbox.clone())
+        .with_mcp_agent_backend(backend, None);
+        let result = spawn.execute_with_context(&ctx, &args).await.unwrap();
+        assert_eq!(result.success, accepts, "{}", result.output);
+        assert_eq!(result.output.contains("bound executor"), accepts);
+    }
+
     let base_before_reverse = state
         .session_cache
         .get_or_init_with_permissions(
@@ -3028,7 +3285,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
             base.clone(),
             None,
             octos_agent::EffectivePermissions::default(),
-            state.session_cache.session_generation(&base),
+            generation(&base),
         )
         .await
         .unwrap();
@@ -3057,7 +3314,7 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
         "alias SET must evict the base runtime"
     );
     assert_eq!(
-        state.session_cache.session_generation(&other),
+        generation(&other),
         work_epoch,
         "an unrelated topic must retain its generation"
     );
@@ -3143,18 +3400,7 @@ async fn permission_set_cancellation_still_invalidates_writable_runtime() {
     })
     .await
     .expect("cancelled SET must still evict the writable runtime");
-    let permissions = effective_permissions_for_session(&state, &base, Some("alpha"))
-        .await
-        .unwrap();
-    let after = state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile,
-            base.clone(),
-            None,
-            permissions,
-            state.session_cache.session_generation(&base),
-        )
+    let after = session_runtime_with_effective_permissions(&state, &base, Some("alpha"))
         .await
         .unwrap();
     assert!(!Arc::ptr_eq(&before, &after));
@@ -3318,6 +3564,36 @@ fn reviewed_install_keeps_the_existing_profile_isolation_scope() {
             .expect("the connection's own profile is in scope"),
         "alice"
     );
+}
+
+#[test]
+fn catalog_reports_only_declared_model_capabilities() {
+    let catalog = raw_catalog_result(&AppState::empty_for_tests(), None).unwrap();
+    let families = &catalog["families"];
+    let vertex = families["vertex"].as_object().unwrap();
+    assert!(!vertex.contains_key("default_base_url"));
+    assert_eq!(
+        families["openrouter"]["default_base_url"],
+        "https://openrouter.ai/api/v1"
+    );
+    for (family, model, vision, tools) in [
+        ("moonshot", "kimi-k3", Some(true), Some(true)),
+        (
+            "openrouter",
+            "deepseek/deepseek-v4-flash",
+            Some(false),
+            Some(true),
+        ),
+        ("ollama", "llama3.2", None, None),
+    ] {
+        let rows = families[family]["models"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == model).unwrap();
+        assert_eq!(
+            row.get("supports_vision"),
+            vision.map(|v| json!(v)).as_ref()
+        );
+        assert_eq!(row.get("supports_tools"), tools.map(|v| json!(v)).as_ref());
+    }
 }
 
 #[test]

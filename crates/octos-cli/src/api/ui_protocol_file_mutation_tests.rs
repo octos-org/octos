@@ -1,6 +1,5 @@
 // Included by ui_protocol_tests.rs; uses the existing transport fixtures.
 
-
 #[tokio::test]
 async fn session_hydrate_file_mutations_honor_include_after_and_profile_scope() {
     use octos_core::ui_protocol::{UiFileMutationNotice, UiProgressMetadata};
@@ -25,34 +24,22 @@ async fn session_hydrate_file_mutations_honor_include_after_and_profile_scope() 
     ));
     for (include, expected) in [
         (vec![], true),
-        (vec!["messages".into()], true),
-        (vec!["turns".into()], false),
+        (vec!["messages"], true),
+        (vec!["turns"], false),
     ] {
-        let (ws, mut rx) = ws_connection_for_test(8);
-        handle_session_hydrate(
-            &ws,
+        let result = hydrate_now(
             &state,
             &ledger,
-            &PendingApprovalStore::default(),
-            &PendingQuestionStore::default(),
-            &active_turns_registry(),
-            None,
-            None,
-            ConnectionUiFeatures::default(),
-            "hydrate".into(),
-            SessionHydrateParams {
-                session_id: session.clone(),
-                after: Some(entry.cursor.clone()),
-                include,
-            },
+            json!({"session_id":session,
+            "after":entry.cursor,"include":include}),
+            Default::default(),
         )
         .await;
-        let frame = recv_rpc_json(&mut rx).await;
-        assert!(frame.get("error").is_none(), "{frame}");
+        assert!(result.is_object(), "{result}");
         if expected {
-            assert_eq!(frame["result"]["file_mutations"], json!([notice]));
+            assert_eq!(result["file_mutations"], json!([notice]));
         } else {
-            assert!(frame["result"].get("file_mutations").is_none());
+            assert!(result.get("file_mutations").is_none());
         }
     }
     let (ws, mut rx) = ws_connection_for_test(8);
@@ -68,6 +55,7 @@ async fn session_hydrate_file_mutations_honor_include_after_and_profile_scope() 
         ConnectionUiFeatures::default(),
         "forbidden".into(),
         SessionHydrateParams {
+            message_cursor: None,
             session_id: SessionKey::with_profile("coding", "local", "private"),
             after: None,
             include: vec![],

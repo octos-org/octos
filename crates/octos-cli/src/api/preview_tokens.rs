@@ -583,50 +583,6 @@ fn identity_key(identity: &AuthIdentity) -> String {
     }
 }
 
-impl PreviewTokens {
-    /// Test-only: pad the cache with `count` synthetic grants whose
-    /// expiry runs from `base_ttl + 0s` upward in 1-second increments,
-    /// so the *first* injected entry is the earliest-expiring.
-    ///
-    /// Exposed `pub` (gated to `#[doc(hidden)]`) so integration tests
-    /// in `tests/preview_signed.rs` can prove the #1008 eviction path
-    /// end-to-end without minting `MAX_TOTAL` via the HTTP surface.
-    /// Each filler uses a unique synthetic bearer + identity so the
-    /// per-bearer/per-identity caps cannot trigger while padding —
-    /// only the global cap is exercised.
-    ///
-    /// Returns the token strings in injection order; the caller can
-    /// assert `tokens[0]` (the earliest-expiring) is the one evicted.
-    #[doc(hidden)]
-    pub async fn test_fill_with_synthetic_grants(
-        &self,
-        count: usize,
-        base_ttl: Duration,
-    ) -> Vec<String> {
-        let mut map = self.entries.write().await;
-        let base = Instant::now() + base_ttl;
-        let mut tokens = Vec::with_capacity(count);
-        for i in 0..count {
-            let token = format!("filltoken-{i:06}");
-            let identity = AuthIdentity::User {
-                id: format!("filler-{i}"),
-                role: crate::user_store::UserRole::User,
-            };
-            let grant = Grant {
-                issuer_bearer: format!("BEARER-FILL-{i}"),
-                identity_snapshot: identity,
-                profile_id: "synthetic".into(),
-                session_id: "synthetic".into(),
-                site_slug: "synthetic".into(),
-                expires_at: base + Duration::from_secs(i as u64),
-            };
-            map.insert(token.clone(), grant);
-            tokens.push(token);
-        }
-        tokens
-    }
-}
-
 /// `Arc<PreviewTokens>` is the shape stored in `AppState`. Aliased
 /// here so the router/handler wiring doesn't have to repeat the
 /// `Arc<...>` everywhere.

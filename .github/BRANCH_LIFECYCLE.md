@@ -75,3 +75,11 @@ for 90 days. Restore with
 
 See [`docs/reports/branch-audit-2026-10.md`](../docs/reports/branch-audit-2026-10.md)
 for the baseline audit that started this policy.
+
+## Merging into `main`
+
+`main` requires the CI checks and goes through the merge queue; force-pushes and
+deletion of `main` are blocked. Since 2026-12-01 no approving review is required
+(the required approving review count was lowered from 1 to 0), so that small
+cleanups and fixes do not wait on reviewer availability. Reviews are still
+welcome and can be requested on any PR.

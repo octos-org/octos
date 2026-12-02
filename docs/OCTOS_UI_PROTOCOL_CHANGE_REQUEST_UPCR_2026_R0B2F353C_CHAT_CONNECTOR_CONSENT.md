@@ -16,7 +16,7 @@ Negotiate `mcp.chat_consent.v1` on a person-facing OUP connection. Resolve the p
 
 | Surface | Contract |
 | --- | --- |
-| `mcp/status/list` | When negotiated for a Chat, each eligible server row has `chat_access: {enabled, always_allowed_tools: string[]}`. The row's `id` must be a persisted connector ID. A legacy name-only entry has no access field until it receives a stable ID. Other profiles, sessions and secrets are absent from this projection. |
+| `mcp/status/list` | When negotiated for a Chat, each eligible server row has `chat_access: {enabled, always_allowed_tools: string[]}`. The row's `id` must be a persisted connector ID. The ID must identify exactly one configured management row, counting disabled, failed and legacy rows. Ambiguous IDs and name-only entries expose no Chat access or tools. Other profiles, sessions and secrets are absent from this projection. |
 | `mcp/chat/set_access` | Accept `{session_id, connector_id, enabled}`. An enable requires a configured, profile-enabled connector. Return its server-confirmed access projection with both IDs. Repeating a request preserves the current state. Turning it off removes every remembered tool for this Chat and connector. |
 | `mcp/chat/forget_tool` | Accept `{session_id, connector_id, tool_name}`. Remove that tool's remembered grant for this Chat and return the current access projection. The next call requires approval. |
 | `approval/requested` | Use the existing request ID, turn, title and body. The typed details have `kind: "mcp_tool"` and `mcp_tool: {connector_id, tool_name, arguments}`. Arguments are the application payload that will be sent. Connector commands, environment, headers and OAuth credentials are never part of this projection. |

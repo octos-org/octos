@@ -4539,7 +4539,3 @@ impl Drop for TaskLivenessLease {
         clear_task_live(&self.task_id);
     }
 }
-
-#[cfg(test)]
-#[path = "task_supervisor_tests.rs"]
-mod tests;

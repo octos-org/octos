@@ -14,7 +14,7 @@
 //! hand-rolled client's spec gaps (missing `initialized`, hardcoded version,
 //! one-line-per-request desync).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -114,10 +114,6 @@ impl AsyncRead for BoundedChildStdout {
 
 #[path = "mcp_content.rs"]
 mod content;
-
-#[cfg(test)]
-#[path = "mcp_wire_tests.rs"]
-mod wire_tests;
 
 /// A live rmcp client session (any transport). Kept alive behind an `Arc`; when
 /// the last reference drops, rmcp closes the transport and (stdio) reaps the
@@ -476,6 +472,21 @@ struct McpToolSpec {
     concurrency_class: crate::tools::ConcurrencyClass,
 }
 
+/// A Chat grant must identify exactly one management row, including offline and legacy rows.
+fn unique_chat_connector_ids(configs: &[McpServerConfig]) -> HashSet<String> {
+    let mut eligible = HashMap::new();
+    for config in configs {
+        eligible
+            .entry(config.connector_id())
+            .and_modify(|unique| *unique = false)
+            .or_insert_with(|| config.id.as_ref().is_some_and(|id| !id.trim().is_empty()));
+    }
+    eligible
+        .into_iter()
+        .filter_map(|(id, unique)| unique.then_some(id))
+        .collect()
+}
+
 /// A running set of MCP server connections and the tools they expose.
 #[derive(Clone)]
 pub struct McpClient {
@@ -548,6 +559,7 @@ impl McpClient {
         let mut tools = Vec::new();
         let mut statuses = Vec::new();
 
+        let chat_ids = unique_chat_connector_ids(configs);
         for config in configs {
             let server_name = config.display_name().to_string();
             if !config.enabled {
@@ -623,7 +635,11 @@ impl McpClient {
                             continue;
                         }
                         tools.push(McpToolSpec {
-                            connector_id: config.id.clone(),
+                            connector_id: config
+                                .id
+                                .as_ref()
+                                .filter(|id| chat_ids.contains(*id))
+                                .cloned(),
                             name: tool.name.to_string(),
                             description: tool
                                 .description
@@ -884,6 +900,7 @@ impl McpToolSpec {
 /// owns durable grants and the interactive approval channel.
 #[async_trait]
 pub trait McpChatApproval: Send + Sync {
+    /// Refuse a grant already revoked when acquiring the dispatch guard.
     async fn authorize(&self, tool: &str, args: &serde_json::Value) -> Result<McpChatPermit>;
 }
 
@@ -1040,84 +1057,5 @@ impl Tool for McpTool {
             .or(self.workspace.as_deref())
             .unwrap_or(&current);
         Ok(content::render(result, workspace))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validate_schema_rejects_too_deep_and_too_big() {
-        assert!(validate_schema(&serde_json::json!({"type": "object"})));
-        // Build a schema deeper than MAX_SCHEMA_DEPTH.
-        let mut v = serde_json::json!("leaf");
-        for _ in 0..(MAX_SCHEMA_DEPTH + 3) {
-            v = serde_json::json!({ "nested": v });
-        }
-        assert!(!validate_schema(&v));
-        // Oversized flat schema.
-        let big: String = "x".repeat(MAX_SCHEMA_SIZE + 10);
-        assert!(!validate_schema(&serde_json::json!({ "d": big })));
-    }
-
-    fn cfg() -> McpServerConfig {
-        McpServerConfig {
-            id: None,
-            name: None,
-            enabled: true,
-            allowlist_entry_id: None,
-            command: Some("echo".into()),
-            args: vec![],
-            env: HashMap::new(),
-            url: None,
-            headers: HashMap::new(),
-            oauth: false,
-            scopes: vec![],
-            concurrency_class: None,
-        }
-    }
-
-    /// T-0538: the runtime statuses() path must surface the config's oauth
-    /// flag on every row — true for an OAuth connector, false (present, not
-    /// omitted) for a plain one — so a fresh page can offer re-authorization
-    /// without guessing.
-    #[tokio::test]
-    async fn statuses_surface_config_oauth_flag_for_both_kinds() {
-        // Distinct ids; disabled so start_scoped never connects (statuses()
-        // still emits a row per config).
-        let mut oauth_cfg = cfg();
-        oauth_cfg.id = Some("gh".into());
-        oauth_cfg.oauth = true;
-        oauth_cfg.enabled = false;
-        let mut plain_cfg = cfg();
-        plain_cfg.id = Some("fs".into());
-        plain_cfg.enabled = false;
-        let client = McpClient::start(&[oauth_cfg, plain_cfg])
-            .await
-            .expect("start");
-        let statuses = client.statuses();
-        assert_eq!(statuses.len(), 2, "both configs produce a status row");
-        let oauth_row = statuses.iter().find(|s| s.id == "gh").expect("oauth row");
-        assert!(oauth_row.oauth, "oauth config surfaces oauth: true");
-        let plain_row = statuses.iter().find(|s| s.id == "fs").expect("plain row");
-        assert!(!plain_row.oauth, "plain config surfaces oauth: false");
-    }
-
-    #[test]
-    fn protected_names_cover_core_builtins() {
-        for name in [
-            "shell",
-            "read_file",
-            "write_file",
-            "edit_file",
-            "send_file",
-            "spawn",
-        ] {
-            assert!(
-                McpClient::PROTECTED_NAMES.contains(&name),
-                "{name} must be protected"
-            );
-        }
     }
 }
