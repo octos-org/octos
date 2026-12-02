@@ -1,4 +1,4 @@
-//! Multilingual abort trigger detection.
+//! Multilingual abort-trigger detection.
 //!
 //! Recognizes 30+ trigger words across 9 languages for cancelling
 //! in-flight agent operations via chat messages.
