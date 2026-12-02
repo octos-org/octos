@@ -132,15 +132,46 @@ impl UserStore {
         Ok(())
     }
 
-    /// Delete a user by ID.
+    /// Delete a user by ID. The id is tombstoned: self-registration must
+    /// never re-issue it, so a deleted identity cannot be silently rebuilt
+    /// from a surviving invitation (T-0923).
     pub fn delete(&self, id: &str) -> Result<bool> {
         validate_user_id(id)?;
+        // Tombstone BEFORE removing the record (alan0x P1): a crash or a
+        // failed marker write must never leave the id reusable — the record
+        // survives a failed tombstone, and a retry after an interrupted
+        // delete (record gone, marker missing) repairs the marker.
+        self.tombstone(id)?;
         let path = self.user_path(id);
         if !path.exists() {
             return Ok(false);
         }
         std::fs::remove_file(&path).wrap_err_with(|| format!("failed to delete user: {id}"))?;
         Ok(true)
+    }
+
+    /// Record `id` as deleted. Idempotent; the marker is a small JSON file
+    /// under `.deleted/` (skipped by `list`, which only reads `*.json`).
+    pub fn tombstone(&self, id: &str) -> Result<()> {
+        validate_user_id(id)?;
+        let dir = self.users_dir.join(".deleted");
+        std::fs::create_dir_all(&dir).wrap_err("failed to create tombstone dir")?;
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            format!("{{\"deleted_at\":\"{}\"}}", Utc::now().to_rfc3339()),
+        )
+        .wrap_err_with(|| format!("failed to tombstone user: {id}"))
+    }
+
+    /// Whether `id` was deleted before (tombstoned). Registration treats a
+    /// tombstoned id as taken, advancing to the suffix candidates.
+    pub fn is_tombstoned(&self, id: &str) -> bool {
+        validate_user_id(id).is_ok()
+            && self
+                .users_dir
+                .join(".deleted")
+                .join(format!("{id}.json"))
+                .exists()
     }
 
     fn user_path(&self, id: &str) -> PathBuf {

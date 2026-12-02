@@ -1309,6 +1309,85 @@ fn merge_child_contracts(
     merged
 }
 
+/// One inherited attachment reference bound to the session whose chat
+/// folder it resolves in (T-0754 r6): a bare relative path is ambiguous
+/// across nested forks — two ancestors may contain the same name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InheritedMediaRef {
+    pub source_session: String,
+    pub path: String,
+}
+
+/// Client message ids of the rows a fork copies — the provenance the
+/// child's own children bind through (T-0754 r8). Newest 256.
+fn inherited_row_ids(copied: &[Message]) -> Vec<String> {
+    let mut ids: Vec<String> = copied
+        .iter()
+        .filter_map(|m| m.client_message_id.clone())
+        .collect();
+    let overflow = ids.len().saturating_sub(256);
+    if overflow > 0 {
+        ids.drain(..overflow);
+    }
+    ids
+}
+
+/// Compute a fork child's inherited-media grants (alan0x r8): each copied
+/// row's media binds through the row's PROVENANCE — rows the parent itself
+/// inherited (recorded client message ids) keep the parent's grant source
+/// for that path; every other row's media binds to the parent. A path whose
+/// occurrences disagree is genuinely ambiguous and loses the grant entirely
+/// (403 fail-closed, never a substitution). Bounded to the newest 256.
+fn inherited_media_grants(
+    parent_key: &SessionKey,
+    parent_grants: &[InheritedMediaRef],
+    parent_inherited_ids: &std::collections::HashSet<&str>,
+    copied: &[Message],
+) -> Vec<InheritedMediaRef> {
+    // BH3GEI r9: only a recorded id proves a row was inherited; an id the
+    // list does not know proves authorship ONLY when the list is complete
+    // (legacy metas have no list; the 256 cap evicts old ids). Everything
+    // else is unknown provenance: a grant-covered path loses the grant
+    // rather than risk binding the parent's same-named file.
+    let legacy_meta = !parent_grants.is_empty() && parent_inherited_ids.is_empty();
+    let ids_capped = parent_inherited_ids.len() >= 256;
+    let mut grants: Vec<InheritedMediaRef> = Vec::new();
+    let mut ambiguous: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for message in copied {
+        for media in &message.media {
+            let source = match message.client_message_id.as_deref() {
+                Some(id) if parent_inherited_ids.contains(id) => parent_grants
+                    .iter()
+                    .find(|g| g.path == *media)
+                    .map(|g| g.source_session.as_str()),
+                Some(_) if !legacy_meta && !ids_capped => Some(parent_key.0.as_str()),
+                _ if parent_grants.iter().any(|g| g.path == *media) => None,
+                _ => Some(parent_key.0.as_str()),
+            };
+            let Some(source) = source else {
+                ambiguous.insert(media.as_str());
+                continue;
+            };
+            match grants.iter().find(|g| g.path == *media) {
+                Some(existing) if existing.source_session == source => {}
+                Some(_) => {
+                    ambiguous.insert(media.as_str());
+                }
+                None => grants.push(InheritedMediaRef {
+                    source_session: source.to_owned(),
+                    path: media.clone(),
+                }),
+            }
+        }
+    }
+    grants.retain(|g| !ambiguous.contains(g.path.as_str()));
+    let overflow = grants.len().saturating_sub(256);
+    if overflow > 0 {
+        grants.drain(..overflow);
+    }
+    grants
+}
+
 /// Metadata stored as the first line of each JSONL session file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionMeta {
@@ -1337,6 +1416,14 @@ struct SessionMeta {
     /// survives its rewrites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     work_mode: Option<String>,
+    /// The exact attachment references the child inherited at fork time
+    /// (T-0754 r5): server-owned and immutable — the download grant reads
+    /// ONLY this list, so later rows, rollbacks and truncation cannot move
+    /// the boundary. Empty for never-forked sessions and legacy files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fork_inherited_media: Vec<InheritedMediaRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fork_inherited_row_ids: Vec<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     /// How many sealed segments precede this file (see [`segments_dir`]).
@@ -1368,6 +1455,8 @@ impl SessionMeta {
             title_manual: false,
             child_contracts: Vec::new(),
             work_mode: None,
+            fork_inherited_media: Vec::new(),
+            fork_inherited_row_ids: Vec::new(),
             created_at: now,
             updated_at: now,
             sealed_segments: 0,
@@ -1397,6 +1486,13 @@ pub struct Session {
     /// Chat / Code mode the session was created in (UPCR-2026-R6982BEFC), as
     /// stored. Set once, on the record's first write; `None` reads as Code.
     pub work_mode: Option<String>,
+    /// Attachment references inherited at fork time (T-0754 r5) — the
+    /// server-owned download-grant boundary. Empty for never-forked sessions.
+    pub fork_inherited_media: Vec<InheritedMediaRef>,
+    /// Client message ids of the rows this session inherited at fork time
+    /// (T-0754 r8): the per-occurrence provenance the next fork binds media
+    /// grants through. Capped to the newest 256 alongside the grants.
+    pub fork_inherited_row_ids: Vec<String>,
     /// The loaded window of the transcript: every visible message from seq
     /// `base_seq` onward. Equal to the whole history unless the session is
     /// larger than the load budget (see [`session_load_budget_bytes`]).
@@ -1440,6 +1536,8 @@ impl Session {
             messages: vec![],
             base_seq: 0,
             sealed_segments: 0,
+            fork_inherited_media: Vec::new(),
+            fork_inherited_row_ids: Vec::new(),
             loaded_sealed: 0,
             created_at: now,
             updated_at: now,
@@ -2927,6 +3025,81 @@ impl SessionManager {
         Some(session.messages.into_iter().enumerate().collect())
     }
 
+    /// The session's recorded fork parent, from the meta line only (no
+    /// transcript load). T-0754: file downloads resolve a fork child's
+    /// ancestor chat folders through this chain. Bounded read (first 64 KiB),
+    /// fail-closed `None` on any miss.
+    pub fn session_parent_key(data_dir: &Path, key: &SessionKey) -> Option<SessionKey> {
+        let base_key = key.base_key();
+        let encoded_base = SessionHandle::encode_path_component(base_key);
+        let topic = key.topic().unwrap_or("default");
+        let encoded_topic = SessionHandle::encode_path_component(topic);
+        let name = format!("{encoded_topic}.jsonl");
+        let per_user = data_dir
+            .join("users")
+            .join(&encoded_base)
+            .join("sessions")
+            .join(&name);
+        // Legacy flat files encode the WHOLE key, not the topic stem.
+        let legacy = Self::session_path_static(&data_dir.join("sessions"), key);
+        let read_meta = |path: &Path| -> Option<SessionMeta> {
+            let file = std::fs::File::open(path).ok()?;
+            use std::io::{BufRead, BufReader, Read};
+            let mut first = String::new();
+            BufReader::new(file.take(64 * 1024))
+                .read_line(&mut first)
+                .ok()?;
+            serde_json::from_str::<SessionMeta>(first.trim_end()).ok()
+        };
+        // alan0x r2: merge like the canonical loader — a valid fork may
+        // carry lineage only in the flat copy (or vice versa).
+        read_meta(&per_user)
+            .and_then(|m| m.parent_key)
+            .or_else(|| read_meta(&legacy).and_then(|m| m.parent_key))
+            .map(SessionKey)
+    }
+
+    /// The attachment paths the session's (rollback-folded) history
+    /// references — the media entries of its durable rows. T-0754 r2: the
+    /// fork child's download grant is limited to references it actually
+    /// inherited. Bounded read, fail-closed empty on any miss.
+    pub fn session_media_references(data_dir: &Path, key: &SessionKey) -> Vec<InheritedMediaRef> {
+        let base_key = key.base_key();
+        let encoded_base = SessionHandle::encode_path_component(base_key);
+        let topic = key.topic().unwrap_or("default");
+        let encoded_topic = SessionHandle::encode_path_component(topic);
+        let name = format!("{encoded_topic}.jsonl");
+        let mut references = Vec::new();
+        for path in [
+            data_dir
+                .join("users")
+                .join(&encoded_base)
+                .join("sessions")
+                .join(&name),
+            Self::session_path_static(&data_dir.join("sessions"), key),
+        ] {
+            // T-0754 r5 (alan0x P1/P2): the grant comes from the server-owned
+            // `fork_inherited_media` meta list — written once at fork time —
+            // never from the child's mutable transcript. No scan, no 8 MiB
+            // question, no positional fill: later rows, rollbacks and
+            // truncation cannot move the boundary, and a legacy fork record
+            // without the field gets NO inherited grant.
+            let Some(refs) = std::fs::File::open(&path)
+                .ok()
+                .and_then(|file| {
+                    use std::io::{BufRead, BufReader};
+                    BufReader::new(file).lines().next()?.ok()
+                })
+                .and_then(|line| serde_json::from_str::<SessionMeta>(&line).ok())
+                .map(|meta| meta.fork_inherited_media)
+            else {
+                continue;
+            };
+            references.extend(refs);
+        }
+        references
+    }
+
     /// Static version of `session_path` — used by `SessionHandle` too.
     pub(crate) fn session_path_static(sessions_dir: &Path, key: &SessionKey) -> PathBuf {
         // Max encoded name length: 200 chars + ".jsonl" (6) = 206, well within 255.
@@ -3087,6 +3260,8 @@ impl SessionManager {
                 title_manual: meta.title_manual,
                 child_contracts: meta.child_contracts,
                 work_mode: meta.work_mode,
+                fork_inherited_media: meta.fork_inherited_media,
+                fork_inherited_row_ids: meta.fork_inherited_row_ids,
                 messages: fold_session_timeline(timeline),
                 base_seq,
                 sealed_segments,
@@ -3200,6 +3375,16 @@ impl SessionManager {
                         per_user_meta.child_contracts,
                     ),
                     work_mode: per_user_meta.work_mode.or(flat_meta.work_mode),
+                    fork_inherited_media: if per_user_meta.fork_inherited_media.is_empty() {
+                        flat_meta.fork_inherited_media
+                    } else {
+                        per_user_meta.fork_inherited_media
+                    },
+                    fork_inherited_row_ids: if per_user_meta.fork_inherited_row_ids.is_empty() {
+                        flat_meta.fork_inherited_row_ids
+                    } else {
+                        per_user_meta.fork_inherited_row_ids
+                    },
                     messages,
                     base_seq,
                     sealed_segments,
@@ -3236,6 +3421,12 @@ impl SessionManager {
             .map(|session| session.child_contracts.clone())
             .unwrap_or_default();
         let work_mode = session_peek.and_then(|s| s.work_mode.clone());
+        let fork_inherited_row_ids = session_peek
+            .map(|s| s.fork_inherited_row_ids.clone())
+            .unwrap_or_default();
+        let fork_inherited_media = session_peek
+            .map(|s| s.fork_inherited_media.clone())
+            .unwrap_or_default();
         let key_str = key.0.clone();
         let msg_json = serde_json::to_string(message)?;
 
@@ -3259,6 +3450,8 @@ impl SessionManager {
                 title_manual,
                 child_contracts,
                 work_mode,
+                fork_inherited_media,
+                fork_inherited_row_ids,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 sealed_segments,
@@ -3317,6 +3510,8 @@ impl SessionManager {
             title_manual: session.title_manual,
             child_contracts: session.child_contracts.clone(),
             work_mode: session.work_mode.clone(),
+            fork_inherited_media: session.fork_inherited_media.clone(),
+            fork_inherited_row_ids: session.fork_inherited_row_ids.clone(),
             created_at: session.created_at,
             updated_at: session.updated_at,
             // Set by `rewrite_active_from_window` from the session's window.
@@ -3379,6 +3574,21 @@ impl SessionManager {
             title_manual: false,
             child_contracts: vec![],
             work_mode,
+            // T-0754 r5: the grant is the references of the COPIED rows,
+            // snapshotted server-side at fork time — positional counting
+            // cannot be confused by a later rollback that drops inherited
+            // rows. Bounded: an over-cap history narrows to the newest refs.
+            fork_inherited_row_ids: inherited_row_ids(&messages),
+            fork_inherited_media: inherited_media_grants(
+                parent_key,
+                &parent.fork_inherited_media,
+                &parent
+                    .fork_inherited_row_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect(),
+                &messages,
+            ),
             messages,
             base_seq: 0,
             sealed_segments: 0,
@@ -3842,6 +4052,8 @@ impl SessionManager {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: session_key_str,
                 parent_key: None,
+                fork_inherited_media: Vec::new(),
+                fork_inherited_row_ids: Vec::new(),
                 topic: if topic.is_empty() {
                     None
                 } else {
@@ -4436,11 +4648,15 @@ impl SessionHandle {
         child_key: &SessionKey,
         copy_messages: usize,
     ) -> Result<()> {
-        let parent_history = {
+        let (parent_history, parent_grants, parent_inherited_ids) = {
             let parent_lock = persist_lock_for(parent_key);
             let _parent_guard = parent_lock.lock().await;
             let parent = Self::try_open(data_dir, parent_key)?;
-            parent.get_history(copy_messages).to_vec()
+            (
+                parent.get_history(copy_messages).to_vec(),
+                parent.session.fork_inherited_media.clone(),
+                parent.session.fork_inherited_row_ids.clone(),
+            )
         };
 
         let child_lock = persist_lock_for(child_key);
@@ -4464,6 +4680,13 @@ impl SessionHandle {
             changed = true;
         }
         if child.session.messages.is_empty() {
+            child.session.fork_inherited_row_ids = inherited_row_ids(&parent_history);
+            child.session.fork_inherited_media = inherited_media_grants(
+                parent_key,
+                &parent_grants,
+                &parent_inherited_ids.iter().map(String::as_str).collect(),
+                &parent_history,
+            );
             child.session.messages = parent_history;
             changed = true;
             seeded_history = true;
@@ -4836,6 +5059,8 @@ impl SessionHandle {
             title_manual: self.session.title_manual,
             child_contracts: self.session.child_contracts.clone(),
             work_mode: self.session.work_mode.clone(),
+            fork_inherited_media: self.session.fork_inherited_media.clone(),
+            fork_inherited_row_ids: self.session.fork_inherited_row_ids.clone(),
             created_at: self.session.created_at,
             updated_at: self.session.updated_at,
             // Set by `rewrite_active_from_window` from the session's window.
@@ -4942,6 +5167,8 @@ impl SessionHandle {
             title_manual: session.title_manual,
             child_contracts: session.child_contracts.clone(),
             work_mode: session.work_mode.clone(),
+            fork_inherited_media: session.fork_inherited_media.clone(),
+            fork_inherited_row_ids: session.fork_inherited_row_ids.clone(),
             created_at: session.created_at,
             updated_at: session.updated_at,
             sealed_segments: 0,
@@ -4965,6 +5192,8 @@ impl SessionHandle {
         let title = self.session.title.clone();
         let title_manual = self.session.title_manual;
         let child_contracts = self.session.child_contracts.clone();
+        let fork_inherited_media = self.session.fork_inherited_media.clone();
+        let fork_inherited_row_ids = self.session.fork_inherited_row_ids.clone();
         let work_mode = self.session.work_mode.clone();
         let key_str = self.session.key.0.clone();
         let msg_json = serde_json::to_string(message)?;
@@ -4986,6 +5215,8 @@ impl SessionHandle {
                 title_manual,
                 child_contracts,
                 work_mode,
+                fork_inherited_media,
+                fork_inherited_row_ids,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 sealed_segments,
@@ -5028,6 +5259,8 @@ impl SessionHandle {
             title_manual: meta.title_manual,
             child_contracts: meta.child_contracts,
             work_mode: meta.work_mode,
+            fork_inherited_media: meta.fork_inherited_media.clone(),
+            fork_inherited_row_ids: meta.fork_inherited_row_ids.clone(),
             messages,
             base_seq,
             sealed_segments,

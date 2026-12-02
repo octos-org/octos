@@ -38,9 +38,3 @@ cap-primitives = "4.0.3"
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tokio-test = { workspace = true }
-tempfile = { workspace = true }
-wiremock = { workspace = true }
-tracing-subscriber = { workspace = true }

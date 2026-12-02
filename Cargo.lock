@@ -6420,10 +6420,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-test",
  "tracing",
- "tracing-subscriber",
- "wiremock",
 ]
 
 [[package]]
