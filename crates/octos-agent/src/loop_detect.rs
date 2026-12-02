@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 /// (name, args, text result) triples. It does not claim semantic failure,
 /// terminate the turn, or add a separate LLM request. Default execution
 /// relies on configured budgets and explicit tool contracts for hard limits.
-pub const NO_PROGRESS_HINT: &str = "\n\n[NO PROGRESS] The last 3 tool calls had identical names, arguments and returned text. This is a repetition signal, not proof of failure or that future results cannot change. If waiting for asynchronous work, use an available bounded wait or do independent work before checking again. If changing state, verify the actual effect before repeating; otherwise choose an evidence-based next action. Claim completion only from actual task evidence.";
+pub(crate) const NO_PROGRESS_HINT: &str = "\n\n[NO PROGRESS] The last 3 tool calls had identical names, arguments and returned text. This is a repetition signal, not proof of failure or that future results cannot change. If waiting for asynchronous work, use an available bounded wait or do independent work before checking again. If changing state, verify the actual effect before repeating; otherwise choose an evidence-based next action. Claim completion only from actual task evidence.";
 
 const PEER_POLLING_HINT: &str = "\n\n[PEER POLLING] Three consecutive reads returned the same peer snapshot. Peer work is asynchronous: this does not prove failure or that a later read cannot change. Do not busy-wait. Reflect on the reported peer state, do independent work or use an available bounded wait, and gather fresh evidence before claiming completion.";
 
@@ -40,12 +40,12 @@ fn is_peer_polling_tool(tool_name: &str) -> bool {
 /// Verifier-configured agents are likewise exempt — the verifier lane
 /// injects a `verdict: Repeating` note at this exact streak length and
 /// the planner self-corrects, which is a richer recovery than an abort.
-pub const DOOM_LOOP_THRESHOLD: usize = 3;
+pub(crate) const DOOM_LOOP_THRESHOLD: usize = 3;
 
 /// Legacy count-only heuristic. Multiple changes to one file may be productive;
 /// this signal does not establish semantic progress or failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileChurnSignal {
+pub(crate) struct FileChurnSignal {
     pub path: String,
     pub edits: usize,
     /// The second threshold asks the provider/router to move away from the
@@ -116,7 +116,7 @@ impl LoopDetector {
     /// hint at the first threshold and again at each threshold multiple. The
     /// second and later firings request provider/model escalation, but never
     /// terminate the user turn.
-    pub fn record_file_mutation(
+    pub(crate) fn record_file_mutation(
         &mut self,
         tool_name: &str,
         args: &serde_json::Value,
@@ -149,11 +149,11 @@ impl LoopDetector {
         ))
     }
 
-    pub fn take_file_churn_signal(&mut self) -> Option<FileChurnSignal> {
+    pub(crate) fn take_file_churn_signal(&mut self) -> Option<FileChurnSignal> {
         self.pending_file_churn.take()
     }
 
-    pub fn take_peer_polling_signal(&mut self) -> Option<String> {
+    pub(crate) fn take_peer_polling_signal(&mut self) -> Option<String> {
         self.pending_peer_polling.take()
     }
 
@@ -166,7 +166,11 @@ impl LoopDetector {
     /// or past the threshold (not just the first) so a caller that
     /// defers the abort once — e.g. because the shell-spiral recovery
     /// path owns the streak — still gets a signal on the next repeat.
-    pub fn record_doom(&mut self, tool_name: &str, args: &serde_json::Value) -> Option<usize> {
+    pub(crate) fn record_doom(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<usize> {
         if is_peer_polling_tool(tool_name) {
             // An asynchronous read breaks a consecutive mutating-call streak;
             // its progress cannot be known before the tool actually executes.

@@ -1333,7 +1333,6 @@ impl GatewayRuntime {
             hook_context_template,
             data_dir: data_dir.clone(),
             usage_ledger: Some(usage_ledger.clone()),
-            session_mgr: session_mgr.clone(),
             out_tx: out_tx.clone(),
             spawn_inbound_tx,
             cron_service: Some(cron_service.clone()),
@@ -1417,7 +1416,6 @@ impl GatewayRuntime {
                     memory_store: memory_store.clone(),
                     recall: recall.clone(),
                     agent_config: actor_factory.agent_config.clone(),
-                    session_mgr: session_mgr.clone(),
                     out_tx: out_tx.clone(),
                     spawn_inbound_tx: actor_factory.spawn_inbound_tx.clone(),
                     cron_service: cron_service.clone(),
@@ -1505,11 +1503,11 @@ impl GatewayRuntime {
         let mut channel_mgr = ChannelManager::new();
         // T-0654: the bots this gateway's channels consume stay locked to it
         // until it exits.
-        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let mut bot_owners = Vec::new();
-        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let bot_owner_dir = crate::bot_owner::default_dir();
-        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let bot_holder = format!(
             "octos gateway, profile {}",
             profile_id.as_deref().unwrap_or("(none)")
@@ -1577,7 +1575,7 @@ impl GatewayRuntime {
                 })),
                 #[cfg(feature = "matrix")]
                 matrix_channel: &mut matrix_channel,
-                #[cfg(any(feature = "telegram", feature = "feishu"))]
+                #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
                 bot_owners: adapters::BotOwners {
                     dir: bot_owner_dir.as_deref(),
                     holder: &bot_holder,

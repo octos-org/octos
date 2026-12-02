@@ -148,9 +148,8 @@ octos serve --stdio                       # AppUI JSON-RPC 走 stdin/stdout（�
 | `--data-dir <P>` | episodes/记忆/会话的数据目录（默认 `$OCTOS_HOME` 或 `~/.octos`） |
 | `--auth-token <T>` | API 访问的管理员 Bearer 令牌。令牌会出现在进程列表（`ps`）中——建议改用 `OCTOS_AUTH_TOKEN` 环境变量或配置文件 |
 | `--config <P>` | 配置文件路径 |
-| `--swarm-backend <stdio\|http>` | 启用 `/api/swarm/*` 契约创作端点（配合 `--swarm-backend-cmd` / `--swarm-backend-url`） |
 
-在 `/app/`（聊天/studio）和 `/admin/`（运维仪表盘）提供内嵌 SPA，并在 `/api/ui-protocol/ws` 提供 WS UI Protocol。`/metrics` 端点提供 Prometheus 格式的指标（`octos_tool_calls_total`、`octos_tool_call_duration_seconds`、`octos_llm_tokens_total`）。使用不同的 `--data-dir` + `--port` 可并行运行多个实例。
+在 `/admin/` 提供内嵌的运维仪表盘，并在 `/api/ui-protocol/ws` 提供 WS UI Protocol。`/metrics` 端点提供 Prometheus 格式的指标（`octos_tool_calls_total`、`octos_tool_call_duration_seconds`、`octos_llm_tokens_total`）。使用不同的 `--data-dir` + `--port` 可并行运行多个实例。
 
 ---
 

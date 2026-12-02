@@ -91,43 +91,6 @@ impl Turn {
         }
     }
 
-    /// Create a system reminder turn.
-    pub fn system_reminder(content: impl Into<String>) -> Self {
-        Self {
-            message: Message {
-                role: MessageRole::System,
-                content: content.into(),
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: chrono::Utc::now(),
-                source: None,
-                participant: None,
-            },
-            kind: TurnKind::SystemReminder,
-            iteration: 0,
-        }
-    }
-
-    /// Set the iteration number.
-    pub fn at_iteration(mut self, iteration: u32) -> Self {
-        self.iteration = iteration;
-        self
-    }
-
-    /// Check if this is a user-originated turn (input or steering).
-    pub fn is_user_originated(&self) -> bool {
-        matches!(self.kind, TurnKind::UserInput | TurnKind::SteeringFollowUp)
-    }
-
-    /// Check if this is a tool result.
-    pub fn is_tool_result(&self) -> bool {
-        matches!(self.kind, TurnKind::ToolResult { .. })
-    }
-
     /// Extract tool name if this is a tool result.
     pub fn tool_name(&self) -> Option<&str> {
         match &self.kind {

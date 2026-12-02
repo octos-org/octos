@@ -254,7 +254,7 @@ pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub robot: Option<RobotConfig>,
     /// Channel configurations.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_supported_channels")]
     pub channels: Vec<ChannelCredentials>,
     /// Gateway-specific settings.
     #[serde(default)]
@@ -326,13 +326,6 @@ pub struct ProfileConfig {
     /// records attributions so operators can audit spend retroactively.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_budget: Option<octos_agent::CostBudgetPolicy>,
-    /// Matrix-specific profile config (e.g. swarm supervisor rooms).
-    ///
-    /// Absent → behaves exactly like pre-M7.3 Matrix deployments. Present →
-    /// enables Matrix-as-supervisor-UI via agent puppets (see
-    /// [`MatrixProfileConfig`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matrix: Option<MatrixProfileConfig>,
     /// Content-classified smart routing configuration (M6.6).
     /// Missing config defaults to `enabled: false` (invariant #3 of issue #493).
     #[serde(default)]
@@ -547,96 +540,6 @@ pub struct RobotConfig {
     pub realtime: Option<octos_agent::RealtimeConfig>,
 }
 
-/// Current schema version for [`SwarmSupervisorConfig`].
-///
-/// Older configs that omit `schema_version` are accepted as v1 via
-/// [`default_swarm_supervisor_schema_version`]. Tracks
-/// [`octos_agent::SWARM_SUPERVISOR_CONFIG_SCHEMA_VERSION`] — the two MUST
-/// stay in lock-step so the agent-side ABI compat checks and the CLI-side
-/// profile loader agree on the serialized shape.
-pub const SWARM_SUPERVISOR_CONFIG_SCHEMA_VERSION: u32 =
-    octos_agent::SWARM_SUPERVISOR_CONFIG_SCHEMA_VERSION;
-
-fn default_swarm_supervisor_schema_version() -> u32 {
-    SWARM_SUPERVISOR_CONFIG_SCHEMA_VERSION
-}
-
-/// Matrix-specific profile configuration.
-///
-/// Holds optional Matrix-scoped features that extend the baseline appservice
-/// channel; absent fields leave the channel behavior unchanged.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MatrixProfileConfig {
-    /// Swarm supervisor UI contract — route harness events to per-swarm rooms
-    /// and accept supervisor replies as steering input. Absent → disabled.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swarm_supervisor: Option<SwarmSupervisorConfig>,
-}
-
-/// Configuration for Matrix-as-supervisor-UI via agent puppets (M7.3).
-///
-/// When present, each sub-agent in a swarm is surfaced as a Matrix puppet
-/// user in a per-swarm room. The human supervisor interacts through any
-/// Matrix client (Element, etc.) and replies route back to the addressed
-/// puppet as steering input.
-///
-/// The bot account backing the appservice MUST hold Matrix admin API
-/// permissions so it can register puppet users and invite them to rooms.
-/// Deployments without admin rights MUST leave this section absent, which
-/// preserves the pre-M7.3 Matrix channel behavior exactly.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SwarmSupervisorConfig {
-    /// Durable ABI schema version for this config section.
-    ///
-    /// See [`SWARM_SUPERVISOR_CONFIG_SCHEMA_VERSION`] for the current value
-    /// and `docs/OCTOS_HARNESS_ABI_VERSIONING.md` for per-version field
-    /// guarantees. Older configs without this field default to v1.
-    #[serde(default = "default_swarm_supervisor_schema_version")]
-    pub schema_version: u32,
-    /// Matrix localpart prefix used for puppet users (e.g. `"swarm_"` →
-    /// `@swarm_s3f1:server`). Scopes puppets out of the shared user
-    /// namespace used by baseline bots.
-    #[serde(default = "default_swarm_puppet_prefix")]
-    pub puppet_prefix: String,
-    /// Matrix room alias prefix for per-swarm supervisor rooms (e.g.
-    /// `"swarm_"` → `#swarm_s3f1:server`). Aliases are idempotent — re-running
-    /// `ensure_swarm_room` returns the same room ID.
-    #[serde(default = "default_swarm_room_prefix")]
-    pub room_prefix: String,
-    /// Matrix user IDs that will be invited to every swarm room as
-    /// supervisors. Replies from these users route to the addressed puppet.
-    #[serde(default)]
-    pub supervisor_user_ids: Vec<String>,
-    /// If true, verify the bot account reports `admin: true` on the
-    /// homeserver before provisioning puppets. When disabled, the channel
-    /// best-effort uses the appservice token for user registration (the
-    /// existing Matrix appservice pattern).
-    #[serde(default)]
-    pub require_admin_api: bool,
-}
-
-impl Default for SwarmSupervisorConfig {
-    fn default() -> Self {
-        Self {
-            schema_version: SWARM_SUPERVISOR_CONFIG_SCHEMA_VERSION,
-            puppet_prefix: default_swarm_puppet_prefix(),
-            room_prefix: default_swarm_room_prefix(),
-            supervisor_user_ids: Vec::new(),
-            require_admin_api: false,
-        }
-    }
-}
-
-fn default_swarm_puppet_prefix() -> String {
-    "swarm_".to_string()
-}
-
-fn default_swarm_room_prefix() -> String {
-    "swarm_".to_string()
-}
-
 /// Credential pool configuration (M6.5).
 ///
 /// Schema-versioned per M4.6 — older profiles default to
@@ -719,15 +622,6 @@ pub enum PatchField<T> {
     Value(T),
 }
 
-impl<T> PatchField<T> {
-    pub fn into_value(self) -> Option<T> {
-        match self {
-            Self::Value(value) => Some(value),
-            Self::Absent | Self::Clear => None,
-        }
-    }
-}
-
 impl<'de, T> Deserialize<'de> for PatchField<T>
 where
     T: Deserialize<'de>,
@@ -783,8 +677,6 @@ pub struct ProfileConfigPatch {
     pub adaptive_routing: PatchField<crate::config::AdaptiveRoutingConfig>,
     #[serde(default)]
     pub cost_budget: PatchField<octos_agent::CostBudgetPolicy>,
-    #[serde(default)]
-    pub matrix: PatchField<MatrixProfileConfig>,
     #[serde(default)]
     pub content_routing: PatchField<octos_llm::RoutingConfig>,
     #[serde(default)]
@@ -1121,11 +1013,6 @@ impl ProfileConfig {
             PatchField::Clear => self.cost_budget = None,
             PatchField::Value(cost_budget) => self.cost_budget = Some(cost_budget),
         }
-        match patch.matrix {
-            PatchField::Absent => {}
-            PatchField::Clear => self.matrix = None,
-            PatchField::Value(matrix) => self.matrix = Some(matrix),
-        }
         match patch.content_routing {
             PatchField::Absent => {}
             PatchField::Clear => self.content_routing = None,
@@ -1258,6 +1145,27 @@ impl LlmModelSelectionConfig {
             && self.top_p.is_none()
             && self.reasoning_effort.is_none()
     }
+}
+
+/// Profiles saved before a channel type was removed still list it; drop those
+/// entries instead of failing to load the whole profile.
+fn deserialize_supported_channels<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ChannelCredentials>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut channels = Vec::new();
+    for raw in Vec::<serde_json::Value>::deserialize(deserializer)? {
+        match serde_json::from_value(raw) {
+            Ok(channel) => channels.push(channel),
+            Err(e) if e.to_string().starts_with("unknown variant") => {
+                tracing::warn!("dropping removed channel type from profile: {e}");
+            }
+            Err(e) => return Err(serde::de::Error::custom(e)),
+        }
+    }
+    Ok(channels)
 }
 
 /// Channel-specific credentials (tagged by type).
@@ -1407,33 +1315,12 @@ pub enum ChannelCredentials {
         #[serde(default = "crate::config::default_true")]
         require_mention: bool,
     },
-    #[serde(rename = "qq-bot")]
-    QQBot {
-        #[serde(default)]
-        app_id: String,
-        #[serde(default = "default_qq_bot_secret_env")]
-        client_secret_env: String,
-    },
     #[serde(rename = "wechat")]
     WeChat {
         #[serde(default = "default_wechat_token_env")]
         token_env: String,
         #[serde(default = "default_wechat_base_url")]
         base_url: String,
-    },
-    Line {
-        #[serde(default = "default_line_secret_env")]
-        channel_secret_env: String,
-        #[serde(default = "default_line_token_env")]
-        channel_access_token_env: String,
-        #[serde(default)]
-        allowed_senders: String,
-        #[serde(default)]
-        webhook_port: Option<u16>,
-        #[serde(default)]
-        require_mention: bool,
-        #[serde(default)]
-        bot_user_id: String,
     },
 }
 
@@ -1506,20 +1393,11 @@ fn default_matrix_auto_join() -> String {
 fn default_matrix_group_policy() -> String {
     "allowlist".into()
 }
-fn default_qq_bot_secret_env() -> String {
-    "QQ_BOT_CLIENT_SECRET".into()
-}
 fn default_wechat_token_env() -> String {
     "WECHAT_BOT_TOKEN".into()
 }
 fn default_wechat_base_url() -> String {
     "https://ilinkai.weixin.qq.com".into()
-}
-fn default_line_secret_env() -> String {
-    "LINE_CHANNEL_SECRET".into()
-}
-fn default_line_token_env() -> String {
-    "LINE_CHANNEL_ACCESS_TOKEN".into()
 }
 
 /// Gateway-specific settings.
@@ -1795,6 +1673,11 @@ impl ProfileStore {
             std::fs::create_dir_all(data_dir.join(sub)).ok();
         }
 
+        let consent = crate::runtime::chat_workspace::connector_revisions::ProfileLock::acquire(
+            self,
+            &normalized.id,
+        )?;
+        consent.before_change(self, &normalized.id, Some(&normalized))?;
         let path = self.profile_path(&normalized.id);
         let mut serialized =
             serde_json::to_value(&normalized).wrap_err("failed to serialize profile")?;
@@ -1886,6 +1769,9 @@ impl ProfileStore {
         if !path.exists() {
             return Ok(false);
         }
+        let consent =
+            crate::runtime::chat_workspace::connector_revisions::ProfileLock::acquire(self, id)?;
+        consent.before_change(self, id, None)?;
         std::fs::remove_file(&path).wrap_err_with(|| format!("failed to delete profile: {id}"))?;
         Ok(true)
     }
@@ -2863,12 +2749,10 @@ pub(crate) fn config_from_profile(
                     entry["settings"]["bridge_url"] = serde_json::json!(url);
                 }
             }
-            // Override webhook_port if auto-assigned (Feishu webhook / LINE)
+            // Override webhook_port if auto-assigned (Feishu / DingTalk webhook)
             if matches!(
                 ch,
-                ChannelCredentials::Feishu { .. }
-                    | ChannelCredentials::Line { .. }
-                    | ChannelCredentials::DingTalk { .. }
+                ChannelCredentials::Feishu { .. } | ChannelCredentials::DingTalk { .. }
             ) {
                 if let Some(port) = feishu_port_override {
                     entry["settings"]["webhook_port"] = serde_json::json!(port);
@@ -3022,6 +2906,7 @@ pub(crate) fn config_from_profile(
         // permanently OFF while chat/gateway/acp worked).
         format_after_edit: profile.config.format_after_edit,
         appui: Default::default(),
+        browser_view: Default::default(),
         // Carry the profile-declared plugin loader policy through to the
         // flattened `Config` so callers reading
         // `config.plugins.require_signed` see the same value the profile
@@ -3238,16 +3123,6 @@ fn channel_to_entry(cred: &ChannelCredentials) -> serde_json::Value {
                 "settings": settings,
             })
         }
-        ChannelCredentials::QQBot {
-            app_id,
-            client_secret_env,
-        } => serde_json::json!({
-            "type": "qq-bot",
-            "settings": {
-                "app_id": app_id,
-                "client_secret_env": client_secret_env,
-            }
-        }),
         ChannelCredentials::WeChat {
             token_env,
             base_url,
@@ -3258,36 +3133,6 @@ fn channel_to_entry(cred: &ChannelCredentials) -> serde_json::Value {
                 "base_url": base_url,
             }
         }),
-        ChannelCredentials::Line {
-            channel_secret_env,
-            channel_access_token_env,
-            allowed_senders,
-            webhook_port,
-            require_mention,
-            bot_user_id,
-        } => {
-            let senders: Vec<&str> = allowed_senders
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let mut settings = serde_json::json!({
-                "channel_secret_env": channel_secret_env,
-                "channel_access_token_env": channel_access_token_env,
-                "require_mention": require_mention,
-            });
-            if let Some(port) = webhook_port {
-                settings["webhook_port"] = serde_json::json!(port);
-            }
-            if !bot_user_id.is_empty() {
-                settings["bot_user_id"] = serde_json::json!(bot_user_id);
-            }
-            serde_json::json!({
-                "type": "line",
-                "allowed_senders": senders,
-                "settings": settings,
-            })
-        }
     }
 }
 
@@ -3361,9 +3206,6 @@ pub fn diff_profiles(old: &UserProfile, new: &UserProfile) -> ProfileChange {
     if oc.cost_budget != nc.cost_budget {
         restart_fields.push("cost_budget".into());
     }
-    if oc.matrix != nc.matrix {
-        restart_fields.push("matrix".into());
-    }
     if oc.content_routing != nc.content_routing {
         restart_fields.push("content_routing".into());
     }
@@ -3420,21 +3262,6 @@ pub fn feishu_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
     None
 }
 
-/// Check if a profile has a LINE channel and return its webhook port configuration.
-///
-/// Returns:
-/// - `Some(Some(port))` — LINE channel exists with explicit webhook port
-/// - `Some(None)` — LINE channel exists but needs an auto-assigned port
-/// - `None` — no LINE channel
-pub fn line_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
-    for ch in &profile.config.channels {
-        if let ChannelCredentials::Line { webhook_port, .. } = ch {
-            return Some(*webhook_port);
-        }
-    }
-    None
-}
-
 /// Check if a profile has a DingTalk channel and return its webhook port configuration.
 ///
 /// Returns:
@@ -3452,9 +3279,7 @@ pub fn dingtalk_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
 
 /// Webhook port needed by any profile channel that listens for HTTP webhooks.
 pub fn profile_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
-    feishu_webhook_port(profile)
-        .or_else(|| line_webhook_port(profile))
-        .or_else(|| dingtalk_webhook_port(profile))
+    feishu_webhook_port(profile).or_else(|| dingtalk_webhook_port(profile))
 }
 
 /// Get the API channel port from a profile, if one is configured.

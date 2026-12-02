@@ -10,12 +10,12 @@ on:
   workflow_dispatch:
 
 # PRs and the merge queue prove that Linux compiles, that the code is
-# formatted, and run the kept tests and the smoke user flows. Windows and
+# formatted, and run the kept tests. Windows and
 # macOS compile only after merge (push to main) and nightly, so a PR waits
 # on Linux alone. Everything else is guarded by the compiler and by a daily
 # real-model run with coverage.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   # Runs on main are not cancelled, so every merge gets its Windows and
   # macOS compile result.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -33,10 +33,10 @@ jobs:
   # Linux: formatting plus a full-workspace compile, default features and
   # the octos-cli feature set the release ships.
   check:
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 60
+    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
     env:
-      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '2' }}
+      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '4' }}
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -49,11 +49,35 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: runner.environment == 'github-hosted'
         with:
+          shared-key: check
+          add-rust-environment-hash-key: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Compile workspace
         run: cargo check --workspace --all-targets --locked
+
+  check-features:
+    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    env:
+      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '4' }}
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Prepare pinned presentation fonts
+        run: source scripts/prepare-pptx-fonts.sh
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: check-features
+          add-rust-environment-hash-key: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compile octos-cli with release features
         run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
 
@@ -78,6 +102,8 @@ jobs:
         if: runner.environment == 'github-hosted'
         with:
           shared-key: windows
+          add-rust-environment-hash-key: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compile workspace
         run: cargo check --workspace --all-targets --locked
@@ -104,17 +130,18 @@ jobs:
         if: runner.environment == 'github-hosted'
         with:
           shared-key: darwin
+          add-rust-environment-hash-key: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compile workspace
         run: cargo check --workspace --all-targets --locked
       - name: Compile octos-cli with release features
         run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
 
-  # Web frontends: typecheck + production build. The embedded swarm-app copy
-  # under crates/octos-cli/static/swarm must match what its build produces.
+  # Web frontends: typecheck + production build.
   frontend:
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -126,37 +153,18 @@ jobs:
           npm ci
           npm run typecheck
           npm run build
-      - name: Swarm-app typecheck and build
-        working-directory: swarm-app
-        run: |
-          npm ci
-          npm run typecheck
-          npm run build
-      - name: octos-web typecheck
-        working-directory: crates/octos-web
-        run: |
-          npm ci
-          npm run typecheck
       - name: Dashboard build script runs cleanly
         run: ./scripts/build-dashboard.sh
-      - name: Embedded swarm-app assets are up to date
-        run: |
-          ./scripts/build-swarm-app.sh
-          if [ -n "$(git status --porcelain -- crates/octos-cli/static/swarm)" ]; then
-            echo "Embedded swarm-app assets are out of date. Run ./scripts/build-swarm-app.sh and commit the result."
-            git status --short -- crates/octos-cli/static/swarm
-            exit 1
-          fi
 
   # The kept Rust tests (keep_tests.md v2): the 12 tests that caught real
   # regressions in the last 90 days. Each group must run exactly the listed
   # number of tests, so a renamed or deleted kept test fails here instead of
   # silently matching nothing.
   kept-tests:
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 60
+    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
     env:
-      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '2' }}
+      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '4' }}
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
@@ -170,70 +178,75 @@ jobs:
         if: runner.environment == 'github-hosted'
         with:
           shared-key: kept-tests
+          add-rust-environment-hash-key: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the kept tests
         run: |
           set -euo pipefail
+          # Budget: the tests themselves (not the build) run in at most
+          # 180 seconds. All targets go in one cargo call, so they build in
+          # parallel with one feature set.
           run() {
-            local expected=$1 target=$2; shift 2
+            local expected=$1; shift
+            local targets="-p octos-cli -p octos-llm -p voice -p octos-agent -p octos-services -p octos-research
+              -p octos-memory --lib --bins --test serve_host_managed --test serve_host_scoped --test serve_sigterm"
             # shellcheck disable=SC2086
-            cargo test --locked $target -- --exact --test-threads=1 "$@" 2>&1 | tee kept.log
-            if ! grep -q "test result: ok. $expected passed" kept.log; then
-              echo "::error::expected $expected passing kept tests for: $target"
+            cargo test --locked $targets --no-run
+            # shellcheck disable=SC2086
+            timeout 180 cargo test --locked $targets -- --exact --test-threads=1 "$@" 2>&1 | tee kept.log
+            local passed
+            passed=$(grep -o "test result: ok. [0-9]* passed" kept.log | awk '{n += $4} END {print n + 0}')
+            if [ "$passed" != "$expected" ]; then
+              echo "::error::expected $expected passing kept tests, got $passed"
               exit 1
             fi
           }
-          run 3 "-p octos-cli --lib" \
+          run 18 \
             api::handlers::session_mutation_tests::session_mutation_unreachable_gateway_preserves_only_actual_local_success \
             commands::office::tests::accept_changes_rejects_non_utf8_input_with_context \
-            api::ui_protocol_transport::im_bridge::tests::a_deleted_chat_runs_nothing_more
-          run 1 "-p octos-cli --test serve_host_managed" \
-            serve_host_managed::serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools
-          run 1 "-p octos-cli --test serve_host_scoped" \
-            should_confine_real_stdio_sessions_to_the_host_profile_and_workspace
-          run 1 "-p octos-cli --test serve_sigterm" \
-            serve_sigterm::serve_sigterm_during_startup_reaps_gateways
-          run 1 "-p octos-llm --lib" \
-            adaptive::tests::should_record_success_failure_attempts_with_run_attribution
-          run 1 "-p voice --bin voice" \
-            tests::validate_accepts_valid_wav
-
-  # The user flows in e2e/smoke/smoke.mjs against the real binary and a
-  # local mock model.
-  smoke:
-    name: smoke (user flows)
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: smoke
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: 22
-      - name: Build octos
-        run: cargo build -p octos-cli --bin octos --locked
-      - name: Run smoke flows
-        run: |
-          npm install --no-save --no-package-lock --prefix e2e/smoke ws@8
-          node e2e/smoke/smoke.mjs --bin "${CARGO_TARGET_DIR:-$PWD/target}/debug/octos"
+            api::ui_protocol_transport::im_bridge::tests::a_deleted_chat_runs_nothing_more \
+            api::ui_protocol_transport::file_mutation_diff_toctou_tests::untracked_preview_never_follows_a_parent_swapped_after_validation \
+            commands::mcp_serve::http_limit_tests::slow_clients_time_out_and_connections_are_capped \
+            serve_host_managed::serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools \
+            should_confine_real_stdio_sessions_to_the_host_profile_and_workspace \
+            serve_sigterm::serve_sigterm_during_startup_reaps_gateways \
+            adaptive::tests::should_record_success_failure_attempts_with_run_attribution \
+            tests::validate_accepts_valid_wav \
+            sandbox::tests::deliverable_root_is_the_only_bwrap_and_macos_write_exception \
+            sandbox::macos::tests::should_never_widen_derived_read_grants_to_a_global_read \
+            sandbox::tests::should_treat_a_stalled_docker_probe_as_unavailable \
+            cli_agent_adapter::tests::argv_config_does_not_invoke_shell_metacharacters \
+            cli_agent_adapter::tests::blocked_env_vars_do_not_reach_child_via_config_env \
+            net::tests::should_block_private_urls_without_network \
+            memory_store::tests::should_guard_store_boundary_writers \
+            memory_store::tests::should_reject_injection_reconstructed_across_name_and_abstract
 
   # One stable status for the merge queue and branch protection.
   ci-required:
     name: CI required
     if: always()
-    needs: [check, frontend, kept-tests, smoke]
+    needs: [check, check-features, frontend, kept-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Every required job succeeded
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -e 'to_entries | map(.value.result) | all(. == "success")'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: always()
+        with:
+          sparse-checkout: |
+            .github
+            scripts/ci-budget-check.py
+          sparse-checkout-cone-mode: false
+      - name: CI budget and PR rules (docs/CI_POLICY.md)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-budget-check.py

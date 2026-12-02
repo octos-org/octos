@@ -46,22 +46,22 @@ use super::{Tool, ToolResult};
 
 /// Hard cap on the bytes any single `read_task_output` call returns. Keeps
 /// the LLM context from being re-polluted by large research reports.
-pub const MAX_OUTPUT_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 4 * 1024;
 
 /// Hard cap on the bytes the tool will read off disk before applying the
 /// requested mode. Larger than `MAX_OUTPUT_BYTES` so head/tail/grep can scan
 /// a meaningful slice of a multi-megabyte log without blowing the heap.
-pub const MAX_READ_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_READ_BYTES: usize = 1024 * 1024;
 
 /// Default line cap for head/tail when the LLM omits one.
-pub const DEFAULT_LINE_LIMIT: usize = 50;
+pub(crate) const DEFAULT_LINE_LIMIT: usize = 50;
 
 /// Hard cap on lines in head/tail/grep/line_range — bounds per-call latency
 /// and prevents adversarial line counts from triggering large allocations.
-pub const MAX_LINE_LIMIT: usize = 500;
+pub(crate) const MAX_LINE_LIMIT: usize = 500;
 
 /// Hard cap on grep matches per call.
-pub const MAX_GREP_MATCHES: usize = 100;
+pub(crate) const MAX_GREP_MATCHES: usize = 100;
 
 /// `read_task_output` tool.
 pub struct ReadTaskOutputTool {

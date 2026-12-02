@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 /// Manifests with a different `version` are rejected at load time so callers
 /// cannot accidentally mix incompatible shapes. Future schema revisions bump
 /// this constant.
-pub const AGENT_DEFINITION_SCHEMA_VERSION: u32 = 1;
+pub(crate) const AGENT_DEFINITION_SCHEMA_VERSION: u32 = 1;
 
 /// A single agent manifest — the declarative capability envelope for a
 /// spawned sub-agent.
@@ -158,7 +158,7 @@ impl AgentDefinition {
     /// flagged: `max_turns`, `background`, `memory`, `hooks`,
     /// `mcp_servers`, `isolation`. Each entry remains a placeholder
     /// until a follow-up milestone wires it into real runtime behaviour.
-    pub fn unimplemented_fields(&self) -> Vec<&'static str> {
+    pub(crate) fn unimplemented_fields(&self) -> Vec<&'static str> {
         let mut flagged = Vec::new();
         if self.max_turns.is_some() {
             flagged.push("max_turns");
@@ -227,7 +227,7 @@ const BUILTIN_AGENTS: &[(&str, &str)] = &[
 
 impl AgentDefinition {
     /// Parse an [`AgentDefinition`] from JSON text.
-    pub fn from_json_str(text: &str) -> Result<Self> {
+    pub(crate) fn from_json_str(text: &str) -> Result<Self> {
         let def: AgentDefinition =
             serde_json::from_str(text).wrap_err("failed to parse AgentDefinition as JSON")?;
         def.validate()?;
@@ -235,7 +235,7 @@ impl AgentDefinition {
     }
 
     /// Parse an [`AgentDefinition`] from TOML text.
-    pub fn from_toml_str(text: &str) -> Result<Self> {
+    pub(crate) fn from_toml_str(text: &str) -> Result<Self> {
         let def: AgentDefinition =
             toml::from_str(text).wrap_err("failed to parse AgentDefinition as TOML")?;
         def.validate()?;
@@ -320,7 +320,7 @@ impl AgentDefinitions {
 
     /// Load manifests from `dir` into an existing registry. Local manifests
     /// override any previous entry with the same id.
-    pub fn load_dir_into(&mut self, dir: &Path) -> Result<()> {
+    pub(crate) fn load_dir_into(&mut self, dir: &Path) -> Result<()> {
         if !dir.exists() {
             return Ok(());
         }

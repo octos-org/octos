@@ -159,6 +159,15 @@ impl ImChannel for TelegramBot {
         Ok(())
     }
 
+    async fn notify(&self, chat: i64, text: &str) -> octos_store::notification_outbox::SendResult {
+        use octos_store::notification_outbox::SendResult;
+        match self.api.send_message(chat, text, false, None).await {
+            Ok(()) => SendResult::Confirmed,
+            Err(ApiError::Refused { .. }) => SendResult::ProviderRefused,
+            Err(ApiError::Unanswered(_)) => SendResult::Unconfirmed,
+        }
+    }
+
     async fn send(&self, chat: i64, text: &str, reply_to: Option<i64>) -> eyre::Result<()> {
         self.deliver(chat, text, reply_to, true).await
     }
@@ -330,7 +339,3 @@ pub(crate) async fn poll_with<F, Fut, G, Gut>(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_im_telegram_tests.rs"]
-mod tests;

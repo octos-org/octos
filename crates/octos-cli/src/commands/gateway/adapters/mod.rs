@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use octos_bus::{ChannelManager, SessionManager};
 use tokio::sync::{Mutex, Notify};
 
-#[cfg(any(feature = "telegram", feature = "feishu"))]
+#[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
 use crate::bot_owner::BotOwner;
 use crate::config::ChannelEntry;
 
@@ -26,12 +26,8 @@ mod discord;
 mod email;
 #[cfg(feature = "feishu")]
 mod feishu;
-#[cfg(feature = "line")]
-mod line;
 #[cfg(feature = "matrix")]
 mod matrix;
-#[cfg(feature = "qq-bot")]
-mod qq_bot;
 #[cfg(feature = "slack")]
 mod slack;
 #[cfg(feature = "telegram")]
@@ -60,9 +56,7 @@ mod whatsapp;
     feature = "twilio",
     feature = "wecom",
     feature = "wecom-bot",
-    feature = "line",
     feature = "matrix",
-    feature = "qq-bot",
     feature = "wechat"
 ))]
 pub(crate) use super::prompt::settings_str;
@@ -79,7 +73,7 @@ pub type TaskRelaunchCb =
 
 /// The bots a gateway's channels consume (T-0654): where their locks are,
 /// who this gateway is, and the locks it holds while it runs.
-#[cfg(any(feature = "telegram", feature = "feishu"))]
+#[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
 pub struct BotOwners<'a> {
     pub dir: Option<&'a Path>,
     pub holder: &'a str,
@@ -112,7 +106,7 @@ pub struct ChannelRegistrationCtx<'a> {
     pub on_session_deleted: Option<SessionDeletedCallback>,
     #[cfg(feature = "matrix")]
     pub matrix_channel: &'a mut Option<Arc<octos_bus::MatrixChannel>>,
-    #[cfg(any(feature = "telegram", feature = "feishu"))]
+    #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
     pub bot_owners: BotOwners<'a>,
 }
 
@@ -176,9 +170,9 @@ pub fn register_all(
                 ctx.on_session_deleted.clone(),
             )?,
             #[cfg(feature = "wecom-bot")]
-            "wecom-bot" => wecom_bot::register(channel_mgr, entry, ctx.shutdown)?,
-            #[cfg(feature = "line")]
-            "line" => line::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
+            "wecom-bot" => {
+                wecom_bot::register(channel_mgr, entry, ctx.shutdown, &mut ctx.bot_owners)?
+            }
             #[cfg(feature = "matrix")]
             "matrix" => matrix::register(
                 channel_mgr,
@@ -188,8 +182,6 @@ pub fn register_all(
                 ctx.shutdown,
                 ctx.data_dir,
             )?,
-            #[cfg(feature = "qq-bot")]
-            "qq-bot" => qq_bot::register(channel_mgr, entry, ctx.shutdown)?,
             #[cfg(feature = "wechat")]
             "wechat" => wechat::register(channel_mgr, entry, ctx.shutdown, ctx.wechat_bridge_url)?,
             other => {

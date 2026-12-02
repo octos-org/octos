@@ -11,7 +11,6 @@ pub mod admin;
 pub mod admin_audit;
 pub mod admin_setup;
 pub mod auth_handlers;
-mod bilibili;
 pub(crate) mod coding_tool_contract;
 mod cron_panel;
 mod delivered_media;
@@ -25,6 +24,7 @@ pub(crate) mod host_managed;
 pub(crate) mod mcp_connectors;
 mod memory_panel;
 pub mod metrics;
+pub(crate) mod notification_events;
 pub(crate) mod ominix_runtime;
 pub(crate) mod pairing;
 pub mod preview;
@@ -42,7 +42,6 @@ mod smart_home_panel;
 pub(crate) mod solo_auth;
 pub(crate) mod static_files;
 pub mod storage_accounting;
-pub mod swarm;
 mod ui_protocol_alpha2_bridge;
 mod ui_protocol_alpha9_bridge;
 pub(crate) mod workspace_protocol;
@@ -114,13 +113,6 @@ pub use handlers::{
 };
 #[doc(hidden)]
 pub use router::AuthIdentity as TestAuthIdentity;
-pub use swarm::{
-    BroadcasterSwarmEventSink, CostAttributionView, CostAttributionsResponse, DispatchIndexRow,
-    SubtaskView, SwarmBudgetSpec, SwarmContextSpec, SwarmDispatchDetail, SwarmDispatchRequest,
-    SwarmDispatchResponse, SwarmDispatchesResponse, SwarmReviewRequest, SwarmReviewResponse,
-    SwarmState, TestStubBackend, ValidatorView, build_swarm_state, build_test_swarm_state,
-    build_test_swarm_state_with_broadcaster, parallel_topology,
-};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -460,10 +452,6 @@ pub struct AppState {
     pub allow_admin_shell: bool,
     /// Content catalog manager for per-profile file indexing.
     pub content_catalog_mgr: Option<Arc<ContentCatalogManager>>,
-    /// Shared swarm state for the M7.6 contract-authoring dashboard.
-    /// `None` when swarm wiring is not configured — handlers return
-    /// `503 Service Unavailable` in that case.
-    pub swarm_state: Option<Arc<swarm::SwarmState>>,
     /// Optional path to the JSONL harness-event sink. When `Some`,
     /// typed harness events (e.g. `SwarmReviewDecision`) are appended
     /// to the file in addition to being broadcast live to harness
@@ -608,7 +596,6 @@ impl AppState {
             mcp_stdio_allowlist: Vec::new(),
             allow_admin_shell: false,
             content_catalog_mgr: None,
-            swarm_state: None,
             harness_event_sink_path: None,
             credential_pool: None,
             content_classifier: None,

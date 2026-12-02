@@ -23,7 +23,7 @@ use eyre::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 /// File name under `<data_dir>/models/`.
-pub const DEFAULT_MODEL_FILE: &str = "embeddinggemma-300M-Q8_0.gguf";
+pub(crate) const DEFAULT_MODEL_FILE: &str = "embeddinggemma-300M-Q8_0.gguf";
 /// Public source (no account needed). The Gemma Terms of Use apply to the
 /// weights: <https://ai.google.dev/gemma/terms>.
 pub const DEFAULT_MODEL_URL: &str = "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/main/embeddinggemma-300M-Q8_0.gguf";
@@ -38,7 +38,7 @@ pub const DEFAULT_MODEL_LICENSE_URL: &str = "https://ai.google.dev/gemma/terms";
 pub const DEFAULT_MODEL_ID: &str = "llamacpp/embeddinggemma-300M-Q8_0";
 
 /// Environment switch that disables the automatic download everywhere.
-pub const NO_DOWNLOAD_ENV: &str = "OCTOS_NO_MODEL_DOWNLOAD";
+pub(crate) const NO_DOWNLOAD_ENV: &str = "OCTOS_NO_MODEL_DOWNLOAD";
 
 /// Total wall-clock budget for ONE fetch, shared across its retry attempts
 /// (each attempt receives the remaining budget as its own total timeout).

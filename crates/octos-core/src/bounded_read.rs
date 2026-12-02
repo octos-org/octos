@@ -28,7 +28,7 @@ pub const ARCHIVE_MAX_ENTRIES: usize = 100_000;
 
 /// Error returned when a stream exceeds its cap.
 #[derive(Debug)]
-pub struct CapExceeded {
+pub(crate) struct CapExceeded {
     pub cap: usize,
 }
 
