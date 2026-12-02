@@ -107,8 +107,9 @@ pub(crate) struct RawProfileSkillsInstallParams {
     pub(crate) force: bool,
 }
 
-/// `profile/skills/install_reviewed` params. Every identity field is an EXPECTED value from the
-/// review; unknown fields are rejected so a client can never smuggle a second source of truth
+/// UPCR-2026-R48CB467B `profile/skills/install_reviewed` params. Every
+/// identity field is an EXPECTED value from the review; unknown fields are
+/// rejected so a client can never smuggle a second source of truth
 /// (`deny_unknown_fields`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,9 +141,10 @@ pub(crate) struct RawProfileSkillsRemoveParams {
     pub(crate) name: String,
 }
 
-/// One provider route on the AppUI `profile/llm/*` wire (#2166 typed schema). Unknown keys are
-/// rejected by [`reject_unknown_llm_upsert_fields`] before serde sees them (so the error lists EVERY
-/// rejected field), and `deny_unknown_fields` here is the belt-and-braces second layer.
+/// One provider route on the AppUI `profile/llm/*` wire (#2166 typed
+/// schema). Unknown keys are rejected by [`reject_unknown_llm_upsert_fields`]
+/// before serde sees them (so the error lists EVERY rejected field), and
+/// `deny_unknown_fields` here is the belt-and-braces second layer.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawLlmRoute {
@@ -192,8 +194,12 @@ pub(crate) struct RawLlmSelection {
     /// [`octos_llm::openai::ModelHints`]) — never a request-body bag.
     #[serde(default)]
     pub(crate) model_hints: Option<octos_llm::openai::ModelHints>,
-    /// Local runtime context budget override (#2142). Reaches the runtime `ContextWindowOverride`
-    /// via the durable selection; NOT an upstream request field.
+    /// Local runtime context budget override (#2142). Reaches the runtime
+    /// `ContextWindowOverride` via the durable selection; NOT an upstream
+    /// request field. Carried as a raw integer on the wire so negative /
+    /// over-u32 values reach the typed range check (#2187) instead of a
+    /// generic serde error; validated into the `u32` store type by
+    /// [`validate_llm_inference_fields`].
     #[serde(default)]
     pub(crate) context_window: Option<WireContextWindow>,
     /// Per-model default sampling temperature (finite, 0.0..=2.0).
@@ -310,9 +316,10 @@ pub(crate) struct RawReviewStartParams {
     pub(crate) delivery: Option<String>,
 }
 
-/// `turn/steer` params: `{session_id, expected_turn_id?, input}` — mirrors codex `TurnSteerParams {
-/// thread_id, expected_turn_id, input }` with octos's optional-precondition twist: an ABSENT
-/// `expected_turn_id` steers whatever turn is live (a mismatch when present is rejected, codex
+/// `turn/steer` params: `{session_id, expected_turn_id?, input}` —
+/// mirrors codex `TurnSteerParams { thread_id, expected_turn_id, input }`
+/// with octos's optional-precondition twist: an ABSENT `expected_turn_id`
+/// steers whatever turn is live (a mismatch when present is rejected, codex
 /// `ExpectedTurnMismatch`).
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawTurnSteerParams {

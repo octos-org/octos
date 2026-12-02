@@ -1,4 +1,11 @@
 /// Per UPCR-2026-009: bundle the chat-state projection into one RPC.
+///
+/// Atomicity invariant (codex's review ask): the ledger snapshot and the
+/// returned `cursor` are read in one critical section via
+/// [`UiProtocolLedger::snapshot_with_cursor`]. A concurrent appender cannot
+/// land an event with cursor ≤ result.cursor that the client did not also
+/// observe — so a follow-up `session/hydrate { after: result.cursor }`
+/// returns only events strictly after the snapshot, with no gap.
 // The handler threads the ledger, approval/question stores, turn registry,
 // and the caller's profile scope plus negotiated features as one flat
 // per-request dependency list.
@@ -26,8 +33,9 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
         return;
     }
 
-    // Atomic snapshot of (events ≥ after, head cursor) — closes the codex-flagged gap where reading
-    // events and head separately could miss any event committed in between.
+    // Atomic snapshot of (events ≥ after, head cursor) — closes the
+    // codex-flagged gap where reading events and head separately could
+    // miss any event committed in between.
     let snapshot = if let Some(cursor) = &params.message_cursor {
         if params.after.is_some() || !params.include.is_empty() {
             let _ = send_rpc_error(
@@ -71,8 +79,9 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
     });
 
     let include_set = HydrateIncludeSet::from_request(&params.include);
-    // Route to the profile's session manager when the connection has a profile scope. Turn
-    // persistence writes to `SessionRuntime.sessions`; reads must hit the same handle or we'd
+    // #919.1: route to the profile's session manager when the connection
+    // has a profile scope. Turn persistence writes to
+    // `SessionRuntime.sessions`; reads must hit the same handle or we'd
     // report `unknown_session` on reconnect-hydrate.
     let Some(sessions) = resolve_sessions_for_lookup(
         state,
@@ -89,8 +98,9 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
         );
         return;
     };
-    // Reject unknown sessions per UPCR-2026-009 error model. The session must already exist
-    // (typically via a prior `session/open` call); we do NOT auto-create on hydrate.
+    // Reject unknown sessions per UPCR-2026-009 error model. The session
+    // must already exist (typically via a prior `session/open` call); we
+    // do NOT auto-create on hydrate.
     {
         let mut sessions_guard =
             match super::session_mutation_proxy::lock_sessions(sessions.clone()).await {
@@ -120,7 +130,10 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
             return;
         }
     }
-    // Hydrate carries the same canonical v2 records as live delivery.
+    // Hydrate carries the same canonical v2 records as live delivery. Route
+    // historical retained source records through the projector too, so an old
+    // on-disk turn/spawn_complete row remains readable without restoring a
+    // legacy wire lane.
     let mut replayed_envelopes = if features.projection_envelope_v2 && include_set.messages {
         Some(
             replayed
@@ -205,8 +218,12 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
     } else {
         Vec::new()
     };
-    // Tool outcomes come from the same retained scan that feeds the canonical identities — keyed by
-    // tool_call_id, never by text.
+    // UPCR-2026-086: tool outcomes come from the same retained scan that
+    // feeds the canonical identities — keyed by tool_call_id, never by text.
+    // A provider can reuse an id in a later turn; when the retained
+    // completions for one id disagree, the outcome is ambiguous and the row
+    // omits is_error ("unknown") instead of showing one occurrence's result
+    // for both.
     let completions_by_id: std::collections::HashMap<
         String,
         Vec<(bool, octos_core::ui_protocol::TurnId)>,
@@ -290,8 +307,18 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
             &session.messages,
             &canonical_envelopes,
         );
-        // An id's outcome is shown only when every durable tool row with it can be matched — the
-        // row count must equal the retained completions and they must agree.
+        // UPCR-2026-086 (alan0x r2): an id's outcome is shown only when every
+        // durable tool row with it can be matched — the row count must equal
+        // the retained completions and they must agree. A completion that
+        // fell out of retention must not lend its outcome to an older row.
+        // alan0x r4: equal counts do not identify the matching call — a
+        // rolled-back turn's completion must not lend its outcome to a
+        // surviving row that reused the id. Resolve each completion's turn
+        // to its thread through the retained ledger projection and keep it
+        // only when that thread survived; a turn with no ledger linkage
+        // falls back to the count rule.
+        // Unconditional, matching main's T-0752 merge: also the surviving-
+        // thread authority for scoping the ledger-derived sections.
         let threads_projection = Some(build_thread_graph_entries(session));
         let surviving_threads: std::collections::HashSet<&str> = threads_projection
             .iter()
@@ -395,16 +422,19 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
                 } else {
                     None
                 },
-                // .3 fix: surface canonical-ledger media so a client reconnecting after a
-                // disconnect can re-render the same `.md` / `.mp3` / `.pptx` attachment carried by
-                // the v2 projection.
+                // P1.3 fix: surface canonical-ledger media so a
+                // client reconnecting after a disconnect can
+                // re-render the same `.md` / `.mp3` / `.pptx`
+                // attachment carried by the v2 projection.
                 media: msg.media.clone(),
-                // Ungated like media. A client without v2 tool envelopes (a stdio host) names
+                // UPCR-2026-039: ungated like media. A client
+                // without v2 tool envelopes (a stdio host) names
                 // reloaded tool rows from these.
                 tool_call_id: msg.tool_call_id.clone(),
                 tool_name: tool_name.map(str::to_owned),
                 tool_calls: hydrated_tool_calls(msg),
-                // The row's outcome from the retained completion, only for tool rows with a
+                // UPCR-2026-086: the row's outcome from the
+                // retained completion, only for tool rows with a
                 // recorded result; absent means unknown.
                 is_error: (msg.role.as_str() == "tool")
                     .then(|| {
@@ -494,8 +524,9 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
     // mutations must not rebuild it after a refresh.
     let envelope_survives = |envelope: &octos_core::ui_protocol::EnvelopeV2| {
         let thread_id = envelope.thread_id.as_str();
-        // Alan0x r4: a background child completes on its own `<parent>:background:<task>` stream —
-        // keep it when the PARENT thread survived the trim (parent thread ids contain no colon).
+        // alan0x r4: a background child completes on its own
+        // `<parent>:background:<task>` stream — keep it when the PARENT
+        // thread survived the trim (parent thread ids contain no colon).
         surviving_thread_ids.contains(thread_id)
             || thread_id
                 .split_once(":background:")
@@ -541,9 +572,16 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
             )
             .await
             .into_iter()
-            // A turn whose thread did not survive the store's trim (a rollback) is not replayed —
-            // otherwise a refreshed client rebuilds the rolled-back turn from lifecycle state even
-            // though its messages are gone.
+            // T-0752: a turn whose thread did not survive the store's trim
+            // (a rollback) is not replayed — otherwise a refreshed client
+            // rebuilds the rolled-back turn from lifecycle state even though
+            // its messages are gone.
+            // A live turn may have no persisted thread yet (alan0x r2); an
+            // INCREMENTAL read can also fail to resolve a completed turn's
+            // thread (its linking envelope precedes the cursor). `None` is
+            // kept only for the turn still in the active registry (alan0x
+            // r4): a completed turn with no resolvable thread in the
+            // surviving graph is a rolled-back turn — drop it.
             .filter(|turn| {
                 turn.thread_id
                     .as_deref()
@@ -570,10 +608,12 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
         None
     };
 
-    // Hydrate still-pending structured user-questions alongside pending approvals (same
-    // `pending_approvals` include section), but only for a connection that negotiated
-    // `user_question.v1` — a client without the capability has no `user_question/respond` path, so
-    // the section is omitted (not `null`) exactly like a non-negotiated wire event is filtered out.
+    // UPCR-2026-023: hydrate still-pending structured user-questions alongside
+    // pending approvals (same `pending_approvals` include section), but only
+    // for a connection that negotiated `user_question.v1` — a client without
+    // the capability has no `user_question/respond` path, so the section is
+    // omitted (not `null`) exactly like a non-negotiated wire event is
+    // filtered out. Mirrors the `session/open` pending-question replay gate.
     let pending_questions = if include_set.pending_approvals && features.user_question_v1 {
         Some(
             questions
@@ -590,9 +630,10 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
 
     let file_mutations: Option<Vec<octos_core::ui_protocol::UiFileMutationNotice>> =
         include_set.messages.then(|| {
-            // Resolve each mutation to the thread of the LATEST tool start for its call BEFORE the
-            // mutation row — the retained list is seq-ordered, so a reused call id attributes each
-            // occurrence to its own turn, not the last one globally.
+            // T-0752 + alan0x r3: resolve each mutation to the thread of the
+            // LATEST tool start for its call BEFORE the mutation row — the
+            // retained list is seq-ordered, so a reused call id attributes
+            // each occurrence to its own turn, not the last one globally.
             let mut threads: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             let mut rows = Vec::new();
