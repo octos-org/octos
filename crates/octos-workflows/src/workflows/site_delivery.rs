@@ -1,11 +1,4 @@
-//! Site-delivery workflow definition.
-//!
-//! Declares the expected workspace artifacts and completion validators for
-//! the native delivery workflow. DOT execution is not part of this runtime.
-use crate::workflow_runtime::workflow_families::SiteTemplate;
-use crate::workflow_runtime::{
-    WorkflowInstance, WorkflowKind, WorkflowLimits, WorkflowPhase, WorkflowTerminalOutput,
-};
+//! Site project templates: build output directories and workspace policies.
 use octos_agent::workspace_policy::WorkspacePolicyWorkspace;
 use octos_agent::{
     ValidationPolicy, WorkspaceArtifactsPolicy, WorkspacePolicy, WorkspacePolicyKind,
@@ -13,6 +6,61 @@ use octos_agent::{
     WorkspaceVersionControlProvider,
 };
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteTemplate {
+    AstroSite,
+    NextjsApp,
+    ReactVite,
+    Docs,
+}
+
+impl SiteTemplate {
+    /// Lossy slug → template mapping. Unknown slugs collapse to
+    /// `Docs`, which keeps non-security call-sites (e.g.
+    /// `build_output_dir_for_template`, `workspace_policy_for_template`)
+    /// from panicking when callers pass in legacy / future template
+    /// slugs that should still be "scaffold a docs-ish workspace".
+    ///
+    /// **Security-sensitive callers MUST use [`from_slug_strict`]**.
+    /// Codex round-2 BLOCKING #2 (issue #996 follow-up): treating
+    /// unknown slugs as `Docs` was default-allow for the preview
+    /// validator — a malicious `metadata.template: "anything-goes"`
+    /// paired with `build_output_dir: "docs"` slipped past the
+    /// per-template-equality gate because the synthetic `Docs`
+    /// variant claims `output_dir() == "docs"`. The strict variant
+    /// returns `None` on unknown slugs so the validator can reject.
+    pub fn from_slug(slug: &str) -> Self {
+        Self::from_slug_strict(slug).unwrap_or(Self::Docs)
+    }
+
+    /// Strict slug → template mapping. Returns `None` for any slug
+    /// not produced by the in-tree scaffolders. Used by the
+    /// `build_output_dir` validator to reject unknown templates
+    /// instead of silently defaulting to `Docs`. The known set is:
+    /// `astro-site`, `nextjs-app`, `react-vite`, `quarto-lesson`.
+    ///
+    /// Keep this in sync with the preset table in
+    /// `crates/octos-cli/src/project_templates.rs::site_preset_from_topic`.
+    pub fn from_slug_strict(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "astro-site" => Some(Self::AstroSite),
+            "nextjs-app" => Some(Self::NextjsApp),
+            "react-vite" => Some(Self::ReactVite),
+            "quarto-lesson" => Some(Self::Docs),
+            _ => None,
+        }
+    }
+
+    pub const fn output_dir(self) -> &'static str {
+        match self {
+            Self::AstroSite => "dist",
+            Self::NextjsApp => "out",
+            Self::ReactVite => "dist",
+            Self::Docs => "docs",
+        }
+    }
+}
 
 pub fn build_output_dir_for_template_kind(template: SiteTemplate) -> &'static str {
     template.output_dir()
@@ -75,35 +123,4 @@ pub fn workspace_policy_for_template_kind(template: SiteTemplate) -> WorkspacePo
 
 pub fn workspace_policy_for_template(template: &str) -> WorkspacePolicy {
     workspace_policy_for_template_kind(SiteTemplate::from_slug(template))
-}
-
-pub fn build() -> WorkflowInstance {
-    WorkflowInstance {
-        kind: WorkflowKind::Site,
-        label: "Site deliverable".to_string(),
-        ack_message: "Site generation has started in the background. Only the final verified site entrypoint will be delivered once the workspace contract is satisfied.".to_string(),
-        current_phase: WorkflowPhase::new("scaffold"),
-        allowed_tools: vec![
-            "read_file".into(),
-            "write_file".into(),
-            "edit_file".into(),
-            "shell".into(),
-            "glob".into(),
-            "check_background_tasks".into(),
-            "check_workspace_contract".into(),
-        ],
-        limits: WorkflowLimits {
-            max_search_passes: None,
-            max_pipeline_runs: None,
-            max_dialogue_lines: Some(24),
-            target_audio_minutes: None,
-            max_generate_calls: Some(1),
-        },
-        terminal_output: WorkflowTerminalOutput {
-            deliver_final_artifact_only: true,
-            forbid_intermediate_files: true,
-            required_artifact_kind: "site".into(),
-        },
-        additional_instructions: "You are a background site builder. Follow the runtime-owned phases in order: scaffold, build, deliver_result. Read the session metadata to discover the selected template and build output directory, keep edits inside the project root, and deliver only the final built site entrypoint. Do not send intermediate logs, scratch files, or alternate build artifacts.\n\nM8 Runtime Parity W2.E: at the end of each phase, call check_workspace_contract once and surface the typed result back to the user as a single-line confirmation of the form \"\u{2713} <phase> phase: validators passed (<n>/<n>)\" — for example \"\u{2713} scaffold phase: validators passed (3/3)\". If a phase's validators reject the artifacts, instead emit \"\u{2717} <phase> phase: validators failed (<failed>/<total>) — <reason>\" before moving on.".to_string(),
-    }
 }

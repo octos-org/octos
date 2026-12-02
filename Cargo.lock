@@ -6231,7 +6231,6 @@ name = "octos-workflows"
 version = "2.1.0"
 dependencies = [
  "octos-agent",
- "serde",
 ]
 
 [[package]]
