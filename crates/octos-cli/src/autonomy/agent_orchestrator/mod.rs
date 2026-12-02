@@ -55,9 +55,8 @@ macro_rules! meta {
 }
 
 mod contract;
-// The contract split must not ripple: every historical
-// `crate::autonomy::agent_orchestrator::…` path (≈150 fan-in sites) keeps
-// resolving via this re-export.
+// Keep the contract types accessible through the orchestrator module
+// path.
 pub(crate) use contract::*;
 
 mod prompts;
@@ -68,172 +67,76 @@ pub(crate) use prompts::*;
 pub(crate) use types::*;
 pub(crate) use wire::*;
 
-/// #1865 — `Clone` is shallow (an `Arc` bump over [`OrchestratorShared`]):
-/// clones share the SAME goals/fleet state. The eager fleet-convergence
-/// monitor (`spawn_fleet_settle_monitor`) needs a `'static` handle to THIS
-/// orchestrator instance inside a `tokio::spawn` — the process singleton
-/// (`default_agent_orchestrator`) is `&'static`, but tests drive LOCAL
-/// instances, so the handle must be an owned clone, not the static.
+/// Clones share goal and fleet state, so a spawned monitor can own a
+/// handle to the instance that launched it.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct InProcessAgentOrchestrator {
     shared: Arc<OrchestratorShared>,
 }
 
-/// The shared innards of [`InProcessAgentOrchestrator`] (see its `Clone` note).
 #[derive(Debug, Default)]
 struct OrchestratorShared {
     state: StdMutex<AutonomyRuntimeState>,
-    /// #1666 residue — per-project (cwd) scope for the goal/autonomy store,
-    /// mirroring the ledger's `scopes` map (`ui_protocol_ledger.rs`).
-    /// Registered on `session/open` alongside `ledger.set_session_scope` so a
-    /// goal set in one folder does NOT leak into a fresh session that reuses
-    /// the same WIRE session key in another folder (same profile). Keyed by
-    /// the plain wire session id; held under a SEPARATE lock from `state` so
-    /// [`InProcessAgentOrchestrator::scoped_goal_key`] can be resolved without
-    /// re-entering the state mutex the goal handlers already hold. Empty (no
-    /// scope) → the goal store keys by the plain wire id, byte-identical to
-    /// the legacy behavior and to the gateway/session-actor path (which never
-    /// registers a scope).
+    /// A wire session can open several projects. Keep its current scope under a
+    /// separate lock so goal handlers can resolve storage keys while holding state.
     goal_scopes: StdMutex<HashMap<String, String>>,
-    /// #1973 fix A — where `goal_scopes` persists across restarts:
-    /// `<data_dir>/goal-scopes.json`, written atomically (write-tmp-then-
-    /// rename) on every scope mutation and loaded by
-    /// [`Self::configure_goal_scopes_sidecar`] BEFORE the supervisor store
-    /// restores goals. Unset (the default — unit tests, chat/gateway boots)
-    /// means the registry stays in-memory-only, byte-identical to the
-    /// pre-sidecar behavior. Same last-writer-wins single-scope-per-wire-key
-    /// semantics as the in-memory map (and as the ledger's documented
-    /// residual): the file records the MOST RECENTLY registered folder per
-    /// wire key, so a restart resumes the last-active folder's goals.
-    /// GC (#1973 fix-round 4b): mutation-driven saves prune FILE entries with
-    /// no goal under their scoped key and no live registration this process —
-    /// see [`Self::persist_goal_scopes_locked`] for the policy.
+    /// The sidecar restores the last folder registered for each wire before
+    /// supervisor goals load. Without a sidecar, registrations last one process.
     goal_scopes_sidecar: OnceLock<PathBuf>,
-    /// #1973 fix-round 4b — wires registered LIVE this process (by
-    /// `set_goal_scope(Some)` / `set_goal_scope_if_absent`), exempt from the
-    /// sidecar GC even before a goal exists under them. Only ever accessed
-    /// while the caller holds the `goal_scopes` lock (mutators + the persist
-    /// helper), which serializes it; it is never locked together with `state`.
+    /// Live registrations survive sidecar pruning even before their first
+    /// goal exists. Access this set under the scope lock.
     live_goal_scope_wires: StdMutex<std::collections::HashSet<String>>,
-    /// #1973 fix D — fleet keeper wakes whose durable persist FAILED (and was
-    /// rolled back) during the boot-resume pass, awaiting their ONE bounded
-    /// retry. Stashed by `fleet_wake::enqueue_fleet_boot_resume_wakes` and
-    /// consumed — never re-queued — by [`Self::retry_stashed_fleet_wakes`] at
-    /// the start of the next fleet-outbox drain tick.
+    /// A rolled-back boot wake gets one retry on the next fleet outbox tick.
     fleet_wake_retry: StdMutex<Vec<MasterContinuationRequest>>,
-    /// #2055/#2054 — supervisor task id → the goal-ledger location its row
-    /// was created under at registration time. The change-feed settle
-    /// resolves the entry to settle the SAME row — resolving afresh at
-    /// terminal time would chase whatever goal the session holds by then,
-    /// which can differ after a mid-flight clear/recreate. An entry is
-    /// removed only after a SUCCESSFUL settle write whose terminal is
-    /// final (`complete`, cancellation, owner-reported failure); an
-    /// observer-provisional failure keeps its entry so the owner's later
-    /// correcting completion (task_supervisor.rs:2527 semantics) can still
-    /// reach the ledger. In-memory only: entries are bounded by the
-    /// supervisor's fan-out caps (the retained-failure residue matches the
-    /// supervisor's own never-pruned task map); a restart drops them, and
-    /// the row a restored task left behind stays `running` — delivery
-    /// durability across restarts is #2056, out of scope here.
+    /// Capture the ledger at registration so a goal replacement cannot redirect
+    /// settlement. Keep a provisional failure bound for a later owner correction.
     goal_task_ledger_bindings: StdMutex<HashMap<String, GoalTaskLedgerBinding>>,
 }
 
-/// #2055 review round 3 — how long a settled OBSERVER-provisional failure
-/// keeps its binding open for the owner's correcting completion. The
-/// supervisor's correction (task_supervisor.rs:2527) fires when the owner
-/// watches its worker actually finish, which happens promptly after the
-/// observer's premature verdict or never — a correction arriving later than
-/// this is not a plausible owner signal, and the map is a process-global
-/// singleton that nothing else prunes (the supervisor task map never prunes,
-/// and detached registrations skip even the fan-out cap), so unbounded
-/// retention would grow with every provisionally-failed task for the
-/// process lifetime. A purged entry just drops the binding: the ledger row
-/// already reads `failed`, the honest final state when no correction came.
+/// Expiry bounds the correction window after a provisional failure has reached
+/// disk. The ledger retains that failure if the owner never corrects it.
 const PROVISIONAL_CORRECTION_RETENTION: std::time::Duration =
     std::time::Duration::from_secs(30 * 60);
 
-/// #2055 review round 3 — bounded retry budget for a settle whose ledger
-/// write failed (BUSY exhaustion, transient I/O). Cancellation emits exactly
-/// one change event, so without a retry a transient failure left the row
-/// `running` forever; five attempts with exponential backoff cover
-/// multi-second contention without unbounded queues.
+/// Cancellation may emit a single change event. Retry transient write
+/// failures so the ledger can settle without another notification.
 const GOAL_TASK_SETTLE_ATTEMPTS: u32 = 5;
 
-/// Exponential backoff for the settle retry chain. With
-/// [`GOAL_TASK_SETTLE_ATTEMPTS`] = 5 the reachable waits are 100ms, 200ms,
-/// 400ms, and 800ms (a failure at attempt N schedules attempt N+1 after
-/// `backoff(N)`; attempt 4's failure exhausts the budget, so the 2s cap
-/// below is reached only if the attempt budget is ever raised).
 fn goal_task_settle_backoff(attempt: u32) -> std::time::Duration {
     let base = std::time::Duration::from_millis(100);
     let capped = base.saturating_mul(1u32 << attempt.min(4));
     capped.min(std::time::Duration::from_secs(2))
 }
 
-/// #2055 review round 7 (W2) — the single source of binding generations: a
-/// process-wide monotonic counter, so a generation value can never repeat
-/// for any entry, ever — including a remove-then-re-stash of the SAME task
-/// id, which per-entry arithmetic restarted at zero (the ABA that let an old
-/// hold's release steal the new incarnation's live flight). Production task
-/// ids are fresh UUIDv7s today, but the monotonic counter also pre-covers
-/// the same-id restoration path #2056 tracks.
-///
-/// u64 wrap is a non-concern by arithmetic: at a million stashes per second
-/// the counter takes about 5.8 × 10^5 years (~585 millennia) to wrap.
+/// Generations span the process so a late guard cannot release a newer
+/// binding, even if the same task ID was removed and registered again.
 fn next_goal_task_binding_generation() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// #2055/#2054 — everything the ledger I/O for one task's row needs, captured
-/// at registration-stash time so BOTH the offloaded row creation and any
-/// later settle can run without re-entering orchestrator state: the FK-parent
-/// goals-row snapshot (only ever inserted if absent — never an update), the
-/// task row seed, and the profile data dir the per-goal ledger path derives
-/// from (`<profile_data_dir>/goal-ledgers/<goal_id>.db`).
+/// Capture the parent goal, task seed and profile directory together so ledger
+/// workers can create and settle the row without locking orchestrator state.
 #[derive(Debug, Clone)]
 struct GoalTaskLedgerBinding {
     goal_row: octos_fleet::Goal,
     title: String,
     assigned_peer: Option<String>,
     profile_data_dir: PathBuf,
-    /// `None` while the task is live (or its settle is still retrying);
-    /// stamped ONCE when a provisional-failed settle first SUCCEEDS and the
-    /// binding is retained purely as the correction window — the purge
-    /// deadline ([`PROVISIONAL_CORRECTION_RETENTION`]) applies only to that
-    /// state, so a legitimately long-running task can never be purged
-    /// mid-flight, and a redelivery no-op never refreshes the clock.
+    /// Start the correction window on the first successful provisional settle.
+    /// Redelivery must not extend it, and live tasks must never expire.
     retained_since: Option<std::time::Instant>,
-    /// #2055 review round 4 — chain-staleness fence. A settle chain captures
-    /// the generation it was started under and re-checks presence AND
-    /// generation immediately before EVERY write attempt; a re-registration
-    /// re-stashes with a fresh generation, and removal (success or purge)
-    /// deletes the entry, so a stale chain dies at its next check instead of
-    /// writing after its sleep.
-    ///
-    /// Round 7 (W2) — generations come from ONE process-wide monotonic
-    /// counter ([`next_goal_task_binding_generation`]), never from per-entry
-    /// arithmetic: a remove-then-re-stash of the same task id used to
-    /// restart at zero, so an old generation-0 hold could match the new
-    /// incarnation (ABA) and its release could steal a live flight.
+    /// Check the captured generation before each write attempt, including
+    /// attempts that wake from backoff after the task was registered again.
     generation: u64,
-    /// #2055 review round 5 — settle flights currently holding this entry:
-    /// incremented under the map lock at the moment settle work is enqueued,
-    /// decremented (generation-matched) when the chain ends in success or
-    /// budget exhaustion. The purge NEVER drops an entry with a flight in
-    /// progress, however expired — the staleness fence would otherwise kill
-    /// a queued/backing-off correction whose window expired mid-flight
-    /// (`TaskTerminalGuard` clears liveness BEFORE the final transition, so
-    /// liveness alone cannot protect it).
+    /// Count queued and backing-off attempts as in flight so expiry cannot
+    /// discard a correction between enqueue and its final write.
     in_flight: u32,
 }
 
 impl GoalTaskLedgerBinding {
-    /// Build a binding that has NOT been stashed yet: `generation` and
-    /// `in_flight` carry placeholder values here (round 8 — the one place
-    /// they appear) because the single stash point,
-    /// [`InProcessAgentOrchestrator::stash_goal_task_binding`], assigns
-    /// both authoritatively when the binding enters the map.
+    /// Stashing assigns the generation and initializes flight accounting
+    /// when the binding enters the map.
     fn new_unstashed(
         goal_row: octos_fleet::Goal,
         title: String,
@@ -251,12 +154,8 @@ impl GoalTaskLedgerBinding {
         }
     }
 
-    /// #2056 — the binding a supervisor task maps to, derived identically at
-    /// registration and at boot reconciliation so a reconciled row cannot
-    /// carry a different title or peer identity than the live path would have
-    /// written. `assigned_peer` is derivable only for the native-specialist
-    /// kind (peers and supervisor-spawned specialists), whose `tool_call_id`
-    /// IS the agent id; every other kind has no peer identity.
+    /// Restore and live registration must derive the same row identity. Only
+    /// native specialists use an agent ID as their tool call ID.
     fn for_task(
         goal_row: octos_fleet::Goal,
         task: &octos_agent::BackgroundTask,
@@ -277,19 +176,8 @@ impl GoalTaskLedgerBinding {
     }
 }
 
-/// #2055 review round 6 (V2b), ownership reworked in round 7 — THE one
-/// release point for a settle-attempt flight hold. Constructed by whoever
-/// SCHEDULES the attempt (the enqueue for attempt 0, the previous attempt's
-/// re-arm for every retry) and HANDED THROUGH the timer future and the
-/// blocking closure into the core, it releases the hold on EVERY fate of
-/// the attempt via `Drop` — success, budget exhaustion, fence-kill,
-/// panic-unwind, and a future dropped before it ever ran — so no exit can
-/// skip the release and no exit can release twice. The release is
-/// generation-matched inside
-/// [`InProcessAgentOrchestrator::release_goal_task_settle_flight`], so a
-/// hold whose entry was removed or re-stashed (the fence-kill cases) is a
-/// harmless no-op: the hold physically died with the old entry, and the new
-/// incarnation's accounting is never touched.
+/// The scheduler hands the guard through the timer to the writer. Dropping either
+/// future releases exactly its generation's hold, even before the attempt runs.
 struct GoalTaskSettleFlightGuard {
     orchestrator: InProcessAgentOrchestrator,
     task_id: String,
@@ -303,15 +191,8 @@ impl Drop for GoalTaskSettleFlightGuard {
     }
 }
 
-/// #2055 review round 2 (H9) — run goal-ledger I/O off the async executor.
-/// The registration/settle observers fire synchronously inside tokio-driven
-/// paths (SpawnTool's async execute, the session actor), and the I/O behind
-/// them is contended-open SQLite with multi-second busy budgets — so inside
-/// a runtime it goes to the blocking pool (detached: the observers are
-/// fire-and-forget by contract and must never stall registration), mirroring
-/// `sync_transition_to_ledger`'s `spawn_blocking` treatment. Without a
-/// runtime (plain threads, sync tests) the work runs inline — such a thread
-/// is not an executor worker, which is the only thing H9 protects.
+/// SQLite contention can outlast a registration callback. Use the blocking
+/// pool on executor threads and run inline on synchronous callers.
 fn offload_goal_ledger_io(work: impl FnOnce() + Send + 'static) {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
@@ -321,14 +202,8 @@ fn offload_goal_ledger_io(work: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// The plain WIRE session id underlying a (possibly cwd-scoped) goal-store
-/// key: strips a `\u{0}~cwd-<scope>` suffix if present, else returns the key
-/// unchanged. Used at the continuation-dispatch boundary so a goal enqueued
-/// under a scoped key is still delivered to the session runtime / actor keyed
-/// by the plain wire id (which is how `session_workspaces()`, `active_turns`,
-/// and the ledger's live-subscriber map are all keyed). The NUL separator is
-/// the same injective marker `storage_session_id` uses, so a legitimate wire
-/// id can never be mistaken for a scoped key.
+/// Runtime actors and workspace lookups use wire IDs. The NUL separator
+/// distinguishes a scoped storage key from any valid wire ID.
 pub(crate) fn wire_key_from_goal_key(key: &SessionKey) -> SessionKey {
     match key.0.split_once("\u{0}~cwd-") {
         Some((wire, _)) => SessionKey(wire.to_owned()),
@@ -336,14 +211,8 @@ pub(crate) fn wire_key_from_goal_key(key: &SessionKey) -> SessionKey {
     }
 }
 
-/// #1707 round 5 (board item #7) — process-singleton wrapper over
-/// [`InProcessAgentOrchestrator::upsert_background_task_agent`], the shape
-/// the two entry sinks (`forward_task_status_to_actor_inbox`,
-/// `route_terminal_event_to_continuation_queue`'s Completed arm) and the
-/// misc call sites already hold. The idempotency gate consults the SAME
-/// orchestrator the upsert targets — `self`, not a re-fetched singleton —
-/// so store-backed local orchestrators (tests, in-process peers) are gated
-/// against their OWN delivered marks, not the process global's.
+/// Terminal replay must consult the delivery marks of the orchestrator
+/// that owns the mirror, including when that instance is local.
 pub(crate) fn upsert_background_task_agent(
     task: &octos_agent::BackgroundTask,
     runtime_profile_id: Option<&str>,
@@ -367,26 +236,8 @@ impl InProcessAgentOrchestrator {
                 return Ok(None);
             }
         };
-        // #1707 round 5 (board item #7) — IDEMPOTENCY GATE for stale terminal
-        // re-forwards. A terminal mirror whose delivery mark already hit in a
-        // PREVIOUS runtime lifetime (a restart replay, or a task-status
-        // re-forward into a fresh runtime) must not be re-upserted: the upsert
-        // would look like a NEW agent admission into an already-joined group,
-        // bump the scatter-join epoch, and re-emit a ScatterJoinComplete the
-        // durable `last_joined_key` cannot swallow (the goal-clear incident's
-        // 84 stale continuations came partly from exactly this). The
-        // ChildCompleted side is already covered by `delivered_child_marks`;
-        // gating HERE — before the epoch bump — closes the scatter half.
-        // Because this is the shared sink for BOTH entry points
-        // (`forward_task_status_to_actor_inbox` and
-        // `route_terminal_event_to_continuation_queue`'s Completed arm), one
-        // gate covers both.
-        //
-        // #7 round 3 (outer-loop 08:48): the gate is provenance+status ONLY —
-        // a terminal passes through unless its delivered mark was
-        // store-seeded with the SAME status. Non-terminal tasks, in-process
-        // marks, and a status CHANGE (correction carries a different mark
-        // status) all pass through.
+        // A matching terminal status restored from disk has already been delivered.
+        // Readmitting the agent would advance the group's scatter epoch.
         if task.status.is_terminal() {
             let profile_id = runtime_profile_id
                 .filter(|profile| !profile.is_empty())
@@ -398,23 +249,8 @@ impl InProcessAgentOrchestrator {
                 &background_task_agent_id(task),
                 &background_task_agent_status(task),
             ) {
-                // #1707 round 7 (board item #12, codex round-2 #7-gate
-                // residue) — the gate splits into TWO steps.
-                //
-                // Step 1 (admission, what the gate BLOCKS): the re-forward
-                // must not RE-ADMIT the agent record — the upsert would look
-                // like a new admission into an already-joined group, bump the
-                // scatter-join epoch, and re-emit a ScatterJoinComplete.
-                //
-                // Step 2 (reconciliation, what the gate must NOT skip): the
-                // mirrors and the scatter repair still run.
-                // `set_agent_output_if_empty` / `set_agent_artifacts` keep the
-                // readable output/artifact mirrors fresh for `agent/output/
-                // read`; `reconcile_scatter_for_existing_group` re-derives the
-                // group's join key so a scatter whose persist failed in a
-                // previous lifetime (child record durable, scatter record
-                // missing — the round-7 crash window) is re-emitted instead
-                // of being permanently suppressed by this very gate.
+                // Refresh the mirrors and repair the join even when admission is skipped.
+                // The child record can survive a crash before its scatter is persisted.
                 tracing::debug!(
                     task_id = %task.id,
                     session = %session_id,
@@ -429,11 +265,8 @@ impl InProcessAgentOrchestrator {
                 }
                 if let Some(final_output) = task.final_output.as_deref() {
                     if !final_output.trim().is_empty() {
-                        // #15 R12-1 — the gated branch FORCE-overwrites: the
-                        // re-forwarded production `final_output` is
-                        // authoritative over the restored (possibly stale)
-                        // summary-derived mirror. The non-gated path keeps
-                        // `set_agent_output_if_empty`.
+                        // A restored mirror may contain only a summary. The supervisor's final
+                        // output is authoritative on replay.
                         let _ = self.set_agent_output_forced(
                             &agent_id,
                             &session_id,
@@ -450,23 +283,8 @@ impl InProcessAgentOrchestrator {
                 return Ok(None);
             }
         }
-        // mini5 soak fix: AppUI/TUI sessions use BARE session keys ("q5",
-        // "test1") with no `profile:channel:chat` prefix, so
-        // `SessionKey::profile_id()` is `None` and the terminal-agent
-        // continuation used to fall back to `MAIN_PROFILE_ID` ("_main"). But
-        // the owning turn actually runs under a real profile (e.g. "coding"
-        // resolved from the connection / `session/open` `profile_id`), and
-        // only THAT profile has a registered `ProfileRuntime`. Enqueuing the
-        // `ChildCompleted` / `ScatterJoinComplete` continuation under "_main"
-        // breaks re-entry two ways: a profile-scoped connection skips it in
-        // `due_loop_targets` (profile mismatch) and an unscoped connection
-        // drains it into a `run_standalone_turn` that fails closed with
-        // `runtime_unavailable` (no runtime for "_main"). Either way the
-        // task-completion notice never fires. Prefer the runtime profile the
-        // caller threads in (mirrors `set_on_failure_signal`'s
-        // `active_profile_id.or(routed_profile_id)` resolution); fall back to
-        // the key-derived profile for channel sessions whose key DOES carry
-        // it.
+        // Bare AppUI session keys carry no profile. Route completion to the
+        // turn's runtime profile so its continuation can re-enter the session.
         let profile_id = runtime_profile_id
             .filter(|profile| !profile.is_empty())
             .or_else(|| session_id.profile_id())
@@ -499,7 +317,7 @@ impl InProcessAgentOrchestrator {
             },
             workspace_scope,
         )?;
-        // Refresh output only after checked admission succeeds.
+        // Refresh the mirrors only after admission succeeds.
         if task.status.is_terminal()
             && let Some(final_output) = task.final_output.as_deref()
             && !final_output.trim().is_empty()
@@ -516,10 +334,8 @@ impl InProcessAgentOrchestrator {
             let _ =
                 orchestrator.set_agent_artifacts(&agent_id, &session_id, &profile_id, artifacts);
         }
-        // Mini4 re-review follow-up: surface the child's supervisor-recorded
-        // final output on the mirrored agent record so `agent/output/read` (the
-        // TUI Tab agent view) has something to render. Idempotent — only fills
-        // an empty record, and only once the task carries a final output.
+        // A specialist may already have streamed its output. Fill the mirror
+        // only if that stream left it empty.
         if let Some(final_output) = task.final_output.as_deref() {
             if !final_output.trim().is_empty() {
                 let _ = orchestrator.set_agent_output_if_empty(
@@ -530,8 +346,8 @@ impl InProcessAgentOrchestrator {
                 );
             }
         }
-        // Serialize after the successful output/artifact refresh so observers
-        // publish the same snapshot exposed by agent/output/read.
+        // Serialize after refreshing artifacts and output so observers see the
+        // same record as output readers.
         let state = self.state();
         let agent = get_agent(
             &state,
@@ -545,41 +361,8 @@ impl InProcessAgentOrchestrator {
     }
 }
 
-/// Gap-1 unification: the SINGLE sink that routes terminal background
-/// transitions through the master continuation queue. Wired via
-/// `TaskSupervisor::set_on_terminal` in every runtime mode (gateway, WS,
-/// headless drain).
-///
-/// - **Success** (`TerminalOutcome::Completed`) → mirror the agent record
-///   under the resolved runtime profile via [`upsert_background_task_agent`];
-///   its terminal transition enqueues a `ChildCompleted` (and, when at least
-///   two non-peer siblings are all terminal, a `ScatterJoinComplete`). This is
-///   exactly the success path the legacy `on_change` callback already
-///   drives — the explicit `child/...` dedupe key (step 3) keeps the
-///   strangler double-delivery collapsed to one continuation.
-/// - **Failure** (`TerminalOutcome::Failed`) → enqueue an
-///   `External("spawn_only_failure")` recovery continuation under the SAME
-///   profile-resolving rule (killing `_main` stranding for failures by
-///   construction). The synth-ack gate moves to PROMPT SELECTION here: a
-///   failure whose synth-ack was never emitted (sibling-error / pre-flight
-///   short-circuit) is SUPPRESSED — matching the documented skip cases —
-///   while the recovery body is rendered only when the LLM was previously
-///   told the work started. The failure dedupe key
-///   (`external/<kind>/<session>/<task_id>`) is shared with
-///   [`InProcessAgentOrchestrator::enqueue_spawn_only_failure_continuation`],
-///   which the deferred synth-ack stash still fires through `on_failure`, so
-///   the two producers collapse to one continuation.
-///
-/// #2020 (Gap-1 step 4): failure now routes here for EVERY runtime mode.
-/// The gateway used to opt out (its `ActorMessage::RecoveryHint` inbox was a
-/// second, parallel re-entry channel that owned the recovery caps); that
-/// inbox is retired and the caps moved onto the queue drain, so there is one
-/// re-entry path for both outcomes.
-///
-/// `runtime_profile_id` is the turn's resolved profile (mirrors the
-/// `active_profile_id.or(routed_profile_id)` resolution the call sites use);
-/// `None` falls back to the session-key-derived profile inside
-/// `upsert_background_task_agent` / `background_task_session_id`.
+/// Success mirrors the child into its group. Failure recovery shares a
+/// task key with deferred acknowledgement so both routes produce one turn.
 pub(crate) fn route_terminal_event_to_continuation_queue(
     event: &octos_agent::TerminalEvent,
     runtime_profile_id: Option<&str>,
@@ -594,16 +377,10 @@ impl InProcessAgentOrchestrator {
         event: &octos_agent::TerminalEvent,
         runtime_profile_id: Option<&str>,
     ) {
-        // #2054 settling does NOT live here (review round 2): this sink never
-        // fires for `cancel` (which emits only `notify_change`) and its
-        // once-per-task dedupe would swallow the owner's failed→complete
-        // correction. The goal-ledger settle rides the change feed instead —
-        // see `install_goal_task_row_settle_listener`.
+        // Goal-ledger settlement uses the change feed because cancellation and
+        // an owner's correction can both bypass this terminal callback.
         match &event.outcome {
             octos_agent::TerminalOutcome::Completed => {
-                // Mirror the terminal agent record; the upsert's terminal
-                // transition enqueues the autonomous ChildCompleted re-entry
-                // under the resolved profile.
                 if let Err(error) =
                     self.upsert_background_task_agent(&event.task, runtime_profile_id)
                 {
@@ -612,10 +389,8 @@ impl InProcessAgentOrchestrator {
                 }
             }
             octos_agent::TerminalOutcome::Failed(signal) => {
-                // Synth-ack-as-prompt-selection: only the ack-emitted failures
-                // get a recovery turn. The non-ack cases (the LLM already saw a
-                // sibling error or a `[VALIDATION FAILED]` synchronous result)
-                // are suppressed so we don't double-signal the model.
+                // Only a model told the task started needs an asynchronous recovery
+                // turn. Other failures already reached it synchronously.
                 if !event.synth_ack_emitted {
                     tracing::debug!(
                         task_id = %signal.task_id,
@@ -631,9 +406,8 @@ impl InProcessAgentOrchestrator {
                     );
                     return;
                 };
-                // Resolve the profile the SAME way the success side does (the
-                // threaded runtime profile, then the key-derived profile),
-                // never the `_main` fallback for a profile-bearing session.
+                // Use the same profile resolution as successful completions so both
+                // outcomes wake the runtime that owns the turn.
                 let profile_id = runtime_profile_id
                     .filter(|profile| !profile.is_empty())
                     .or_else(|| session_id.profile_id())
@@ -662,26 +436,8 @@ impl InProcessAgentOrchestrator {
     }
 }
 
-/// #2054 / #2056 — THE terminal-authority rule for a supervisor task row.
-/// Returns the [`octos_fleet::TaskSettleAuthority`] the ledger write carries
-/// and whether a successful settle RELEASES the binding, or `None` when the
-/// task is not terminal at all.
-///
-/// One function, two callers: the live change-feed settle
-/// ([`InProcessAgentOrchestrator::settle_goal_task_row_from_change`]) and the
-/// boot-time reconciliation sweep
-/// ([`InProcessAgentOrchestrator::reconcile_goal_task_rows_after_restore`]).
-/// The reconcile deliberately does NOT get a rule of its own: a row settled at
-/// boot must land the same status and the same persisted rank it would have
-/// landed had the delivery not been lost, so that whichever of the two
-/// actually wins the race is immaterial.
-///
-/// An observer-provisional failure stays PROVISIONAL even when it is
-/// reconciled from a restored row. Promoting it to a final failure "because
-/// the owner is gone now" would let a boot sweep outrank a completion (rank 1)
-/// that had already landed for the same task — the strictly-greater admission
-/// rule would admit 2 over 1 — turning a lost delivery into a corrupted
-/// verdict. Rank 0 can only ever displace "no verdict".
+/// Live and restored verdicts must have the same authority. An observer failure
+/// stays provisional across restart so it cannot supersede an owner's completion.
 fn terminal_settle_authority(
     task: &octos_agent::BackgroundTask,
 ) -> Option<(octos_fleet::TaskSettleAuthority, bool)> {
@@ -699,45 +455,23 @@ fn terminal_settle_authority(
             Some((octos_fleet::TaskSettleAuthority::FinalFailure, true))
         }
         octos_agent::TaskStatus::Spawned | octos_agent::TaskStatus::Running => None,
-        // #27c — a PARKED task carries no settle verdict (it awaits client
-        // re-attachment); rank it with the non-verdict statuses.
+        // A parked task awaits reattachment and has no terminal verdict.
         octos_agent::TaskStatus::Parked => None,
     }
 }
 
-/// #2054 (review round 2) — stable key for the goal-task-row settle observer
-/// on `TaskSupervisor::on_change_listeners`. A NAMED listener (not the
-/// primary `on_change`, which every runtime mode already owns for its own
-/// wake wiring), re-installed idempotently wherever a supervisor is wired
-/// and inherited by child/nested supervisors alongside `on_register`.
+/// A named listener can be installed repeatedly without replacing the
+/// runtime's primary change callback.
 pub(crate) const GOAL_TASK_ROW_SETTLE_LISTENER_KEY: &str = "goal-task-row-settle";
 
-/// #2054 (review round 2) — install the change-feed settle observer on a
-/// supervisor. See [`InProcessAgentOrchestrator::settle_goal_task_row_from_change`]
-/// for why settling rides the change feed rather than the `on_terminal`
-/// sink (cancel coverage + the failed→complete owner correction).
 pub(crate) fn install_goal_task_row_settle_listener(supervisor: &octos_agent::TaskSupervisor) {
     supervisor.set_on_change_listener(GOAL_TASK_ROW_SETTLE_LISTENER_KEY, |task| {
         default_agent_orchestrator().settle_goal_task_row_from_change(task);
     });
 }
 
-/// #2055 review round 3 — THE one installer for the goal-task-row observer
-/// pair (`on_register` recorder + the named settle listener). Every
-/// production wiring site AND the effect tests go through this function, so
-/// test wiring cannot drift from production wiring: only the goal-binding
-/// RESOLVER differs per site (the per-turn WS path passes a dispatch-time
-/// snapshot; callback-time resolution uses
-/// [`install_goal_task_row_observers_resolving_at_callback`]).
-///
-/// #2056 round 2 (H2b) — registration and reconciliation take SEPARATE
-/// resolvers, because they answer different questions. `resolve_register_
-/// binding` asks "may I record new work against a goal?", which is rightly
-/// active-only. `resolve_restore_binding` asks "whose ledger owns the rows
-/// this supervisor just rebuilt?", which must not be: a paused, blocked,
-/// budget-limited or completed goal keeps its stranded rows, and inheriting
-/// the active-only filter meant the sweep silently did nothing for every one
-/// of them.
+/// Registration requires an active goal. Restore resolves the ledger owner
+/// at any status because inactive goals can still have unsettled task rows.
 pub(crate) fn install_goal_task_row_observers(
     supervisor: &octos_agent::TaskSupervisor,
     profile_data_dir: &Path,
@@ -746,8 +480,6 @@ pub(crate) fn install_goal_task_row_observers(
 ) {
     let data_dir = profile_data_dir.to_path_buf();
     supervisor.set_on_register(move |task| {
-        // (goal_id, profile_id); `None` ⇒ no goal bound ⇒ no row — correct
-        // behavior, not an error.
         let Some((goal_id, profile_id)) = resolve_register_binding() else {
             return;
         };
@@ -758,14 +490,8 @@ pub(crate) fn install_goal_task_row_observers(
             task,
         );
     });
-    // #2056 — the boot-time reconciliation sweep. Wired HERE rather than at
-    // each `enable_persistence` call site so it cannot drift from the observer
-    // pair it repairs: the supervisor fires it at the end of every restore,
-    // which is the only moment the rebuilt table exists and the ledger is
-    // reachable (octos-agent has no octos-fleet dependency, and
-    // `enable_persistence` is a synchronous `std::io` API that may not park on
-    // SQLite — all ledger I/O below is offloaded). `set_on_restore` also
-    // delivers a restore that already happened before this wiring ran.
+    // Installing the restore handler also delivers a restore that finished
+    // before observer wiring.
     let restore_data_dir = profile_data_dir.to_path_buf();
     supervisor.set_on_restore(move |restored| {
         let Some((goal_id, profile_id)) = resolve_restore_binding() else {
@@ -781,11 +507,8 @@ pub(crate) fn install_goal_task_row_observers(
     install_goal_task_row_settle_listener(supervisor);
 }
 
-/// #8 — [`install_goal_task_row_observers`] with the restore callback body
-/// SUPPLIED rather than derived from a binding resolver, so several
-/// restore-time consumers can compose inside the SINGLE `on_restore` slot
-/// (reconciliation + peer adoption). Registration observer and settle
-/// listener are identical to the resolver variant.
+/// Restore consumers share a single callback slot. Compose them at
+/// installation so each sees the restored table.
 pub(crate) fn install_goal_task_row_observers_composed(
     supervisor: &octos_agent::TaskSupervisor,
     profile_data_dir: &Path,
@@ -794,8 +517,6 @@ pub(crate) fn install_goal_task_row_observers_composed(
 ) {
     let data_dir = profile_data_dir.to_path_buf();
     supervisor.set_on_register(move |task| {
-        // (goal_id, profile_id); `None` ⇒ no goal bound ⇒ no row — correct
-        // behavior, not an error.
         let Some((goal_id, profile_id)) = resolve_register_binding() else {
             return;
         };
@@ -810,26 +531,6 @@ pub(crate) fn install_goal_task_row_observers_composed(
     install_goal_task_row_settle_listener(supervisor);
 }
 
-/// #2055 review round 3 — [`install_goal_task_row_observers`] with the
-/// callback-time resolver: the session's ACTIVE goal is looked up on every
-/// registration via [`InProcessAgentOrchestrator::active_goal_id`]. For
-/// supervisors that outlive goals coming and going — the gateway actor's,
-/// and the cached `session_runtime.tools` supervisor the out-of-turn WS
-/// paths use — where a dispatch-time snapshot would go stale.
-///
-/// #2056 round 2 — reconciliation resolves through
-/// [`InProcessAgentOrchestrator::bound_goal_id`] instead, which drops the
-/// active-only filter.
-///
-/// `extra_restore_consumer` — when non-`None`, runs inside the SINGLE
-/// `on_restore` callback AFTER the goal reconciliation, receiving the same
-/// restored-table snapshot. `on_restore` is a single-callback slot, so
-/// restore-time consumers that live beside the goal bookkeeping (e.g. peer
-/// adoption, #8) must COMPOSE inside this one callback rather than race a
-/// second `set_on_restore`. The registration resolver is untouched.
-/// #8 — the boxed extra consumer composed into the shared `on_restore`
-/// callback (see `install_goal_task_row_observers_resolving_at_callback_
-/// composed`). A type alias keeps clippy's `type_complexity` happy.
 type ExtraRestoreConsumer = Box<dyn Fn(&[octos_agent::BackgroundTask]) + Send + Sync + 'static>;
 
 fn install_goal_task_row_observers_resolving_at_callback_composed(
@@ -862,11 +563,8 @@ fn install_goal_task_row_observers_resolving_at_callback_composed(
             );
         }
         Some(extra) => {
-            // ONE `on_restore` slot ⇒ install the COMPOSITE directly, with
-            // no intermediate goal-only install: an earlier goal-only
-            // `set_on_restore` would consume a pending MISSED restore through
-            // the goal-only callback before the composite replaced it, and
-            // the extra consumer would never see that restore.
+            // Installing an interim handler could consume a pending restore before
+            // the other consumer is attached.
             let reconcile_session = session_id.clone();
             let reconcile_profile = profile_id.to_owned();
             let reconcile_data_dir = profile_data_dir.to_path_buf();
@@ -892,11 +590,8 @@ fn install_goal_task_row_observers_resolving_at_callback_composed(
     }
 }
 
-/// #2055 review round 3 — [`install_goal_task_row_observers`] with the
-/// callback-time resolver. See
-/// [`install_goal_task_row_observers_resolving_at_callback_composed`] for the
-/// full resolver contract; this is the goal-only variant (no restore-time
-/// composition).
+/// Long-lived supervisors resolve the current goal when the task
+/// registers because sessions can replace goals between turns.
 pub(crate) fn install_goal_task_row_observers_resolving_at_callback(
     supervisor: &octos_agent::TaskSupervisor,
     session_id: &SessionKey,
@@ -912,24 +607,8 @@ pub(crate) fn install_goal_task_row_observers_resolving_at_callback(
     );
 }
 
-/// #14 (codex round 2, item A) — the WS per-turn path wires the composed
-/// installer with its OWN dispatch-time resolvers (the turn-scoped goal
-/// binding snapshot the gateway shape resolves at callback time), so it
-/// needs [`install_goal_task_row_observers_resolving_at_callback_composed`]
-/// under a callable name. Pure alias; the resolve-at-callback convenience
-/// above and the goal-only variant below both delegate to the same body.
-///
-/// #15 RA-3 — the WS per-turn supervisor wires this COMPOSED variant with an
-/// on_restore that reconciles the goal task rows against the RAW `restored`
-/// slice it is handed, i.e. the PRE-adoption snapshot — inconsistent with the
-/// callback resolver variant below, which reconciles `get_all_tasks()` AFTER
-/// adoption. That is deliberate and safe: the pre-adoption reconcile is a
-/// NO-OP for the parked (non-terminal) peer rows it would have missed —
-/// `reconcile_goal_task_rows_after_restore` settles only terminal rows, and
-/// parked rows are non-terminal in every snapshot, so reconciling pre- vs
-/// post-adoption makes no difference here. Adoption's own `mark_completed`
-/// fires the change-feed settle (wired by the same installer), which is what
-/// lands the adopted row's ledger flip.
+/// The turn-scoped path can reconcile the pre-adoption snapshot. Parked
+/// rows have no verdict until adoption fires the change listener.
 pub(crate) fn install_peer_restore_observers_composed(
     supervisor: &octos_agent::TaskSupervisor,
     profile_data_dir: &Path,
@@ -944,41 +623,8 @@ pub(crate) fn install_peer_restore_observers_composed(
     );
 }
 
-/// #8 (continuation-replay review) — the adoption sibling of the goal-task-row
-/// restore observer, deliberately NOT folded into
-/// [`install_goal_task_row_observers`]: `on_restore` is a SINGLE-callback slot,
-/// so two installers must COMPOSE inside one callback rather than both call
-/// `set_on_restore`, and peer adoption has nothing to do with goal bookkeeping.
-/// This installer ADOPTS parked peer rows first
-/// ([`crate::peers::adopt_parked_peer_tasks_with_results`], which re-stashes
-/// each adopted task's goal binding from the staged dir's `goal` file), then
-/// runs the goal reconciliation over the POST-adoption table
-/// (`get_all_tasks()`) — one `set_on_restore`, both consumers, and the
-/// adopted rows reach the ledger as terminal (#14: the #8 order reconciled
-/// the PRE-adoption snapshot and settled nothing for them). Replaces
-/// [`install_goal_task_row_observers_resolving_at_callback`] at every call
-/// site whose supervisor can carry `peer_handoff` rows — same signature, same
-/// resolvers, so a site cannot drift onto the goal-only variant.
-///
-/// The adoption half fires AFTER the restart orphan sweep has parked the
-/// unattributable peer rows (the observer delivers the FINAL rebuilt table),
-/// and is naturally idempotent: it filters on `TaskStatus::Parked`, so an
-/// already-adopted (Completed) row is skipped rather than re-marked terminal.
-/// Ungated: the gateway session actor (which owns the supervisor peer tasks
-/// register against) wires it WITHOUT the `api` feature.
-///
-/// #2353 — takes the supervisor behind its `Arc` so the composed consumer can
-/// capture a `Weak` and upgrade at fire time: a strong structural clone
-/// stored back into the supervisor's own `on_restore` slot would cycle
-/// (slot → closure → clone → the same slot) and pin the session's entire
-/// inner supervisor state until process shutdown. When the upgrade fails the
-/// session is gone, and there is nothing left to adopt or reconcile for, so
-/// the callback simply no-ops. The same applies to child supervisors that
-/// INHERIT the composed callback ([`octos_agent::TaskSupervisor::
-/// inherit_registration_observers`], e.g. the `snapshot_excluding` path): a
-/// child restoring after the parent's last owner dropped skips the adoption
-/// half, while the goal-reconcile half still runs over the child's own
-/// restored rows.
+/// Capture the supervisor weakly because it owns the restore callback.
+/// An inherited callback may outlive the parent supervisor.
 pub(crate) fn install_peer_restore_observers_resolving_at_callback(
     supervisor: &Arc<octos_agent::TaskSupervisor>,
     session_id: &SessionKey,
@@ -994,23 +640,12 @@ pub(crate) fn install_peer_restore_observers_resolving_at_callback(
         session_id,
         profile_id,
         profile_data_dir,
-        // #14 (codex round 2) — the callback ORDER flips from #8's
-        // reconcile-then-adopt to ADOPT-then-reconcile. The `restored` slice
-        // is the PRE-adoption snapshot: feeding it to reconcile first settled
-        // nothing for the parked peer rows (they are non-terminal in it), and
-        // adoption's own `mark_completed` then fired the change-feed settle
-        // with the task→goal binding already lost to the restart — the row
-        // stayed `running` forever. Adoption first re-stashes the binding
-        // from the staged dir's `goal` file (see
-        // `adopt_parked_peer_tasks_with_results`), and reconcile afterwards
-        // sees the POST-adoption table (`get_all_tasks()` — the same public
-        // full snapshot `notify_restore` itself delivers; no new octos-agent
-        // API needed), where the adopted rows are terminal with bindings
-        // intact.
+        // Adoption restores goal bindings from staged peers. Reconcile the
+        // updated table so newly completed peers settle against those bindings.
         Some(Box::new(move |_restored| {
             let Some(supervisor) = restore_supervisor.upgrade() else {
-                // #2353 — the session's supervisor is gone; the parked rows it
-                // would have adopted went with it.
+                // An inherited callback can outlive its parent supervisor. Adoption
+                // then has no parent table to update.
                 return;
             };
             crate::peers::adopt_parked_peer_tasks_with_results(
@@ -1035,27 +670,11 @@ pub(crate) fn install_peer_restore_observers_resolving_at_callback(
     );
 }
 
-// "Workspace is known in-memory" predicate accepted by
-// `due_loop_targets_with_filter` — aliased because the bare trait-object
-// type trips `clippy::type_complexity`.
 type LoopRunnableFilter<'a> = dyn Fn(&SessionKey, &str) -> bool + 'a;
 
 impl InProcessAgentOrchestrator {
-    /// #1935 codex round 3 (TOCTOU) — capture the goal identity AND the
-    /// objective the completion verifier will judge in ONE state-lock
-    /// acquisition. Reading them through two separate calls
-    /// (`goal_id_for_session` + `goal_objective_for_test`) left a window
-    /// where a clear/recreate between the reads paired the OLD objective
-    /// with the NEW goal_id (or a same-objective recreate slipped both
-    /// optional checks) — a mixed snapshot that
-    /// [`Self::maybe_complete_goal_from_model`]'s per-field rechecks could
-    /// not catch. Every verifier call site takes this snapshot, grades
-    /// `snapshot.objective`, and passes the whole snapshot to the completion
-    /// gate, which re-checks BOTH fields against the live record.
-    ///
-    /// Returns `None` when the session has no goal under its scoped key or
-    /// the goal belongs to a different profile — there is nothing safe to
-    /// verify, so callers skip the verifier spend entirely.
+    /// Capture identity, objective and revision together. The verifier's
+    /// verdict is valid only for that snapshot.
     pub(crate) fn goal_verification_snapshot(
         &self,
         session_id: &SessionKey,
@@ -1081,38 +700,21 @@ impl InProcessAgentOrchestrator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// #1666 residue — register (or clear) the per-project goal-store scope
-    /// for a wire session id. The goal/autonomy half of `appui.sessions_in_cwd`
-    /// isolation, called from `register_session_ledger_scope` right beside
-    /// `ledger.set_session_scope` so the goal store and the ledger agree on
-    /// each session's cwd scope. Mirrors
-    /// [`UiProtocolLedger::set_session_scope`].
-    /// Returns the goal-store key this registration establishes for
-    /// `session_id`, computed INSIDE the same `goal_scopes` lock acquisition
-    /// (#2065): registration and capture used to be two
-    /// separate lock acquisitions (`set_goal_scope` then `scoped_goal_key`),
-    /// a TOCTOU on a multi-thread runtime — a concurrent same-wire open
-    /// could flip the last-writer-wins map between them and the caller
-    /// would pin the OTHER open's key. A caller that pins the RETURNED key
-    /// cannot observe an interleaved flip; the race is unrepresentable at
-    /// this capture site.
+    /// Return the storage key while registering the scope under the same lock.
+    /// Another open on this wire can change the mapping immediately afterward.
     pub(crate) fn set_goal_scope(
         &self,
         session_id: &SessionKey,
         scope: Option<String>,
     ) -> SessionKey {
-        // #1973 fix-round 4b — GC snapshot: the scoped-goal keys currently in
-        // the store, taken (and the state lock RELEASED) BEFORE the
-        // goal_scopes lock — the two locks must never nest in that order
-        // anywhere else, and this way they never nest at all.
+        // Release state before taking the scope lock so collecting keys for
+        // pruning never nests the two locks.
         let gc_live_goal_keys = self.goal_key_snapshot_for_scope_gc();
         let mut scopes = self
             .shared
             .goal_scopes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Same injective encoding as `scoped_goal_key`, evaluated under THIS
-        // lock so it reflects exactly the registration below.
         let registered_key = match scope.as_deref() {
             Some(scope) => SessionKey(format!("{}\u{0}~cwd-{scope}", session_id.0)),
             None => session_id.clone(),
@@ -1124,28 +726,20 @@ impl InProcessAgentOrchestrator {
             }
             None => scopes.remove(session_id.0.as_str()).is_some(),
         };
-        // #1973 fix A — persist the mutation so a restart still resolves the
-        // scope. Skipped when nothing changed: `session/open` re-registers the
-        // SAME scope on every open, and rewriting an identical file each time
-        // is pure churn.
+        // Reopening a session often repeats its registration. Only a changed
+        // scope needs a disk write.
         if changed {
             self.persist_goal_scopes_locked(&scopes, Some(&gc_live_goal_keys));
         }
         registered_key
     }
 
-    /// PR 4b — register `scope` for `session_id` ONLY when no scope is registered
-    /// yet, holding the `goal_scopes` lock across the check + insert. Returns
-    /// whether this call registered the scope (`true`) or found an established one
-    /// it left untouched (`false`). The goal-scope twin of
-    /// `SessionWorkspaceStore::set_if_absent`: the fleet-keeper Gate-D re-seed uses
-    /// it so a headless seed can only ever fill a gap and never clobber a live
-    /// `session/open` cwd scope (a check via `scoped_goal_key` then a separate
-    /// `set_goal_scope` would race that authoritative live write).
+    /// A headless keeper may seed an unknown workspace. The check and insert
+    /// must be atomic with respect to an authoritative session open.
     pub(crate) fn set_goal_scope_if_absent(&self, session_id: &SessionKey, scope: &str) -> bool {
         use std::collections::hash_map::Entry;
-        // #1973 fix-round 4b — GC snapshot BEFORE the goal_scopes lock (see
-        // `set_goal_scope`).
+        // Snapshot goal keys outside the scope lock, even when this seed
+        // ultimately finds an existing registration.
         let gc_live_goal_keys = self.goal_key_snapshot_for_scope_gc();
         let mut scopes = self
             .shared
@@ -1159,7 +753,6 @@ impl InProcessAgentOrchestrator {
                 true
             }
         };
-        // #1973 fix A — a genuine registration is a mutation; persist it.
         if registered {
             self.mark_scope_wire_live(session_id);
             self.persist_goal_scopes_locked(&scopes, Some(&gc_live_goal_keys));
@@ -1167,12 +760,8 @@ impl InProcessAgentOrchestrator {
         registered
     }
 
-    /// #1973 fix-round 4b — record that `session_id`'s wire was registered
-    /// LIVE this process (by `session/open` or the Gate-D re-seed), so the
-    /// sidecar GC keeps its entry even before a goal exists under it. Only
-    /// ever called while the caller holds the `goal_scopes` lock, which is
-    /// what serializes access to this set (it is never locked together with
-    /// anything else).
+    /// Call under the scope lock so persistence sees a consistent view of
+    /// registrations and their live exemptions.
     fn mark_scope_wire_live(&self, session_id: &SessionKey) {
         self.shared
             .live_goal_scope_wires
@@ -1181,46 +770,24 @@ impl InProcessAgentOrchestrator {
             .insert(session_id.0.clone());
     }
 
-    /// #1973 fix-round 4b — the scoped-goal keys currently in the store, for
-    /// the sidecar GC's keep-if-goal-exists filter. Takes and RELEASES the
-    /// state lock; callers must invoke it BEFORE taking the `goal_scopes`
-    /// lock so the two never nest.
+    /// Collect keys before acquiring the scope lock. Goal handlers may
+    /// already hold the state lock when resolving a scope.
     fn goal_key_snapshot_for_scope_gc(&self) -> std::collections::HashSet<String> {
         self.state().goals.keys().map(|key| key.0.clone()).collect()
     }
 
-    /// #1973 fix A — install the `goal-scopes.json` sidecar path (first call
-    /// wins) and load its persisted scopes into the registry. Called from
-    /// serve boot right BEFORE [`Self::configure_supervisor_store`], so
-    /// restored SCOPED goals (stored under `<wire>\u{0}~cwd-<scope>`) resolve
-    /// through [`Self::scoped_goal_key`] immediately — and their persisted
-    /// continuations pass [`Self::goal_target_is_dispatchable`] — without
-    /// waiting for a client to reopen the session.
-    ///
-    /// The load fills VACANT keys only: a live `session/open` registration
-    /// that raced boot is authoritative and must never be clobbered by the
-    /// file (same rule as `set_goal_scope_if_absent`). A missing file is a
-    /// clean first boot; an unreadable/unparsable file is an error the caller
-    /// logs — the registry then simply starts empty (the pre-fix behavior).
-    ///
-    /// #1973 fix-round 4a — the MERGED map is written back to the file under
-    /// the same lock. A registration that raced in BEFORE this configure had
-    /// no sidecar path to persist to, so without the write-back it survives
-    /// this boot (occupied entry beats the load) but is silently lost on the
-    /// NEXT restart. The write-back is verbatim — no GC: goals are restored
-    /// AFTER this call (`configure_supervisor_store`), so the
-    /// keep-if-goal-exists filter would wipe every loaded entry here.
+    /// Load before supervisor restore so scoped work is dispatchable at boot.
+    /// Live registrations that raced the load take precedence over disk.
     pub(crate) fn configure_goal_scopes_sidecar(&self, path: PathBuf) -> std::io::Result<()> {
         let path = self.shared.goal_scopes_sidecar.get_or_init(|| path);
-        // File read BEFORE the lock (I/O stays off the mutex where possible)…
         let loaded: HashMap<String, String> = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(error) => return Err(error),
         };
-        // …merge + write-back UNDER it, so no registration can interleave
-        // between the merge and the flush.
+        // Hold the lock through write-back to capture registrations made before the
+        // sidecar was configured. Goals have yet to restore, so skip pruning here.
         let mut scopes = self
             .shared
             .goal_scopes
@@ -1233,24 +800,8 @@ impl InProcessAgentOrchestrator {
         Ok(())
     }
 
-    /// #1973 fix A — write the CURRENT scope map to the sidecar, atomically
-    /// (write `.tmp`, then rename), while the caller still holds the
-    /// `goal_scopes` lock — that lock is what serializes concurrent mutators
-    /// so a slow writer can never overwrite a newer map with a stale one. The
-    /// write is a few hundred bytes of JSON on the rare `session/open` scope
-    /// mutation path, so holding the (sync, never-awaited) mutex across it is
-    /// cheap. Best-effort: persistence failure must never break session open —
-    /// it is logged, and the in-memory registry stays correct for THIS boot.
-    ///
-    /// #1973 fix-round 4b — **GC policy**: when the caller supplies the
-    /// scoped-goal-key snapshot (`gc_live_goal_keys`, mutation-driven saves),
-    /// the FILE keeps only entries that are (a) backed by a goal under their
-    /// scoped key, or (b) registered live this process (`session/open` /
-    /// Gate-D re-seed — tracked in `live_goal_scope_wires`). Everything else
-    /// is a goalless leftover from a prior boot that nothing can resolve to
-    /// work at restart, so it is pruned — this is what bounds the sidecar's
-    /// growth. `None` (the boot write-back, before goals restore) writes the
-    /// map verbatim. The GC never touches the in-memory registry.
+    /// Serialize writes under the scope lock so an older snapshot cannot overwrite a
+    /// newer one. Prune only disk entries with neither a live registration nor a goal.
     fn persist_goal_scopes_locked(
         &self,
         scopes: &HashMap<String, String>,
@@ -1295,10 +846,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// The cwd scope currently registered for a wire session id, or `None` if
-    /// none is. The read accessor to [`Self::set_goal_scope`]; PR 4b's
-    /// fleet-keeper re-seed uses it to gate a scoped seed on the wire's goal
-    /// scope being absent (so a pair is only ever seeded into a FRESH wire).
+    /// The keeper checks this registration before seeding a fresh wire so it
+    /// cannot redirect work from a live workspace.
     pub(crate) fn goal_scope(&self, session_id: &SessionKey) -> Option<String> {
         self.shared
             .goal_scopes
@@ -1308,11 +857,8 @@ impl InProcessAgentOrchestrator {
             .cloned()
     }
 
-    /// #1666 residue — the STORAGE identity for a wire session id in the goal
-    /// store: the id itself, or `<id>\u{0}~cwd-<scope>` when a per-project
-    /// scope is registered. Mirrors [`UiProtocolLedger::storage_session_id`]
-    /// byte-for-byte (same NUL-separated, injective encoding) so the goal store
-    /// isolates cwds exactly as the ledger already isolates transcripts.
+    /// Match the ledger's NUL-separated storage identity so a folder's goal
+    /// and transcript resolve under the same scope.
     pub(crate) fn scoped_goal_key(&self, session_id: &SessionKey) -> SessionKey {
         let scopes = self
             .shared
@@ -1325,16 +871,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// #1666 residue — whether a (possibly cwd-scoped) goal-continuation
-    /// target is safe to dispatch on the AppUI tick path. A SCOPED goal target
-    /// fires ONLY when its cwd scope is the one CURRENTLY registered for its
-    /// wire id (the most-recently-opened folder — the same last-write-wins
-    /// scope the ledger and `session_workspaces()` resolve by). This stops a
-    /// backgrounded folder's goal from firing a continuation that
-    /// `run_standalone_turn` would then execute against the currently-active
-    /// folder's workspace (which resolves by the plain wire id), i.e. the
-    /// continuation-side twin of the get/set leak. Unscoped targets (loops,
-    /// gateway sessions) are always dispatchable.
+    /// Dispatch a scoped goal only while its folder owns the wire session.
+    /// The runtime resolves its workspace using the wire ID alone.
     pub(crate) fn goal_target_is_dispatchable(&self, target: &SessionKey) -> bool {
         if !target.0.contains("\u{0}~cwd-") {
             return true;
@@ -1350,7 +888,7 @@ impl InProcessAgentOrchestrator {
         let store = SupervisorStore::new(root_dir);
         let supervisor_state = store.load_state()?;
         let workspace_compat = WorkspaceCompat::build(&supervisor_state)?;
-        // Validate requests before installing any restored runtime state.
+        // Validate the entire persisted queue before publishing restored state.
         for continuation in supervisor_state.continuations.values() {
             workspace_compat.request_scope(continuation)?;
         }
@@ -1365,16 +903,8 @@ impl InProcessAgentOrchestrator {
         );
         restore_runtime_from_supervisor_state(&mut state, &supervisor_state, &workspace_compat);
         seed_delivered_terminal_marks(&mut state, &supervisor_state, &workspace_compat);
-        // #15 SF1 — DETERMINISTIC restart re-enqueue order.
-        // `supervisor_state.continuations` is a HashMap, so iterating
-        // `.values()` enqueues in a nondeterministic order and the restored
-        // scheduler sequence numbers (and therefore the post-restart delivery
-        // order) reflect iteration order instead of work age/epoch. Collect
-        // the candidates first and sort by: (1) the scatter join epoch parsed
-        // from the dedupe key's LAST segment (0 for non-scatter records),
-        // (2) the durable enqueue time `queued_at_ms`, (3) the continuation
-        // id as a final tiebreak. The sort is stable, so two fresh
-        // orchestrators over the same store re-enqueue identically.
+        // Restore assigns fresh scheduler sequence numbers. Sorting first makes
+        // delivery order deterministic across boots.
         let mut reenqueue: Vec<&PendingContinuationRecord> = supervisor_state
             .continuations
             .values()
@@ -1396,10 +926,8 @@ impl InProcessAgentOrchestrator {
                 }
                 let dedupe_key = request.stable_dedupe_key();
                 state.continuations.enqueue(request);
-                // #26 (round-4, #18 B4) — the restored item carries the
-                // DURABLE revision its record was persisted at, so its
-                // eventual delivery resolves exactly that attempt (and an
-                // old turn's lifecycle events cannot tombstone it).
+                // Preserve the durable attempt so late events from an older delivery
+                // cannot settle the restored revision.
                 if continuation.attempt > 0 {
                     state
                         .continuations
@@ -1407,26 +935,14 @@ impl InProcessAgentOrchestrator {
                 }
             }
         }
-        // #1707 round 7 (board item #12, codex round-2 B4 residue): after the
-        // roster/marks are restored and the still-pending records are
-        // re-enqueued, ACTIVELY rebuild any missing scatter join. The crash
-        // window this closes: child-B's `ChildCompleted` record persisted, the
-        // paired scatter's persist FAILED (or the process exited between the
-        // two enqueues), and every later terminal re-forward was suppressed
-        // by the seeded-mark gate BEFORE the sibling/scatter reconciliation
-        // ran — so the join was never re-emitted. The pass runs once per boot
-        // over the restored groups (O(groups)) and only enqueues through the
-        // same checked-persist helper the live terminal path uses.
+        // A crash can leave the last child durable without its scatter join.
+        // Rebuild missing joins after restoring delivery marks and pending work.
         reconcile_missing_scatters_on_restore(&mut state);
         Ok(())
     }
 
-    /// #1857 PR 4a — install the durable fleet-kernel store (opened async at
-    /// serve boot). Mirrors `configure_supervisor_store`; the fleet outbox
-    /// consumer (`autonomy::fleet_wake`) drives its drain against this orchestrator.
-    /// Install the profile's cron service so `loop/delete` can reap the cron
-    /// jobs that loop created. Mirrors [`Self::set_fleet_store`]; called at
-    /// serve boot, absent everywhere else.
+    /// Loop deletion needs the profile's cron service to remove jobs created
+    /// by the loop.
     pub(crate) fn set_cron_service(&self, service: std::sync::Arc<octos_bus::CronService>) {
         let mut state = self.state();
         state.cron_service = Some(service);
@@ -1436,69 +952,38 @@ impl InProcessAgentOrchestrator {
         state.fleet_store = Some(store);
     }
 
-    /// The installed fleet-kernel store, cloned out of the lock (`Arc`
-    /// internals → cheap). `None` on boot paths without a fleet kernel. The
-    /// symmetric read accessor to [`Self::set_fleet_store`] (mirrors the
-    /// `supervisor_store` pair); the drain loop owns its own store clone — live
-    /// readers are the goal↔fleet binding paths below and the serve-boot
-    /// readers (PR 5a worker-pool install; PR 4b re-seed rehydration).
+    /// The drain owns a store clone so it can access the fleet database
+    /// after releasing the orchestrator lock.
     pub(crate) fn fleet_store(&self) -> Option<FleetKernelStore> {
         self.state().fleet_store.clone()
     }
 
-    /// #1857 PR 5a — install the live fleet worker pool (built at serve boot
-    /// from the keeper profile's `ProfileRuntime`). The goal keeper's
-    /// `goal_dispatch` tool reaches it through [`Self::fleet_pool`] to launch
-    /// ready tasks. Mirrors [`Self::set_fleet_store`]; `None` on the
-    /// chat/gateway boot paths (no fleet kernel) and in unit tests that don't
-    /// dispatch.
+    /// Dispatch uses the keeper profile's worker pool. Boot paths without a
+    /// fleet kernel leave it unset.
     pub(crate) fn set_fleet_pool(&self, pool: Arc<FleetWorkerPool>) {
         let mut state = self.state();
         state.fleet_pool = Some(pool);
     }
 
-    /// The installed fleet worker pool (`Arc` clone out of the lock). `None`
-    /// until [`Self::set_fleet_pool`] runs at serve boot — the symmetric read
-    /// accessor `model_dispatch_fleet` uses to launch a goal's ready tasks.
     pub(crate) fn fleet_pool(&self) -> Option<Arc<FleetWorkerPool>> {
         self.state().fleet_pool.clone()
     }
 
-    /// #1865/#1964 — install the keeper profile's data dir for fleet-driven
-    /// goal-ledger syncs. Called at serve boot right beside
-    /// [`Self::set_fleet_pool`] (the pool and the ledger dir come from the SAME
-    /// keeper `ProfileRuntime`); the eager settle monitor reads it back via
-    /// [`Self::fleet_ledger_data_dir`] so a fleet-completed/blocked goal lands
-    /// in `<data_dir>/goal-ledgers/<goal_id>.db` like every other transition.
+    /// Use the worker pool's keeper profile directory so fleet-driven
+    /// terminal transitions reach the goal's own ledger.
     pub(crate) fn set_fleet_ledger_data_dir(&self, data_dir: std::path::PathBuf) {
         self.state().fleet_ledger_data_dir = Some(data_dir);
     }
 
-    /// The keeper profile's data dir for fleet-driven ledger syncs (see
-    /// [`Self::set_fleet_ledger_data_dir`]); `None` when never wired.
     pub(crate) fn fleet_ledger_data_dir(&self) -> Option<std::path::PathBuf> {
         self.state().fleet_ledger_data_dir.clone()
     }
 
-    /// #1857 PR 4a — drain the fleet outbox once against this orchestrator's
-    /// continuation scheduler. Thin wrapper over the singleton-free core
-    /// [`crate::autonomy::fleet_wake::drain_fleet_outbox_once`]: it supplies a
-    /// `commit_wake` closure that takes the `StdMutex` guard **only** for the
-    /// synchronous enqueue + durable persist, so the core's async store I/O
-    /// never runs under the guard.
-    ///
-    /// The wake rides the SAME durable-persist path as `peer_send_input`
-    /// (`persist_continuation_queued_checked` + rollback on failure): the core
-    /// acks the outbox event ONLY when the continuation is
-    /// [`WakeCommit::Durable`](super::fleet_wake::WakeCommit::Durable) — i.e.
-    /// persisted to the supervisor store (so it is restored on restart), or a
-    /// duplicate of an already-recorded occurrence. No store (in-memory serve)
-    /// or a persist error yields `NotDurable`, so the event is left for
-    /// redelivery rather than acking a wake that a crash could lose. Returns the
-    /// number of outbox events acked.
+    /// Acknowledge an outbox event only after its wake is durable. The state lock
+    /// covers synchronous enqueue and persist while async outbox I/O runs outside it.
     pub(crate) async fn drain_fleet_outbox(&self, store: &FleetKernelStore) -> eyre::Result<usize> {
-        // #1973 fix D — consume any boot-resume wakes whose durable persist
-        // failed: this tick IS their one bounded retry.
+        // The next drain tick provides the backoff for failed boot-resume
+        // writes.
         self.retry_stashed_fleet_wakes();
         super::fleet_wake::drain_fleet_outbox_once(
             store,
@@ -1509,11 +994,8 @@ impl InProcessAgentOrchestrator {
         .await
     }
 
-    /// #1973 fix D — stash a boot-resume keeper wake whose durable persist
-    /// failed (and was rolled back), for ONE bounded retry on the next
-    /// fleet-outbox drain tick. Before this, such a wake was dropped with no
-    /// retry at all: the fleet stayed `Ready` with no keeper wake for the
-    /// whole boot even when the persist failure was transient.
+    /// Keep the rolled-back boot wake until the next outbox tick so
+    /// transient store contention does not strand a ready fleet.
     pub(crate) fn stash_fleet_wake_retry(&self, request: MasterContinuationRequest) {
         self.shared
             .fleet_wake_retry
@@ -1522,16 +1004,8 @@ impl InProcessAgentOrchestrator {
             .push(request);
     }
 
-    /// #1973 fix D — re-attempt every stashed boot-resume wake ONCE through
-    /// the same durable-commit gate ([`Self::commit_fleet_keeper_wake`]),
-    /// returning how many committed durably. The stash is drained up front and
-    /// a failed re-attempt is NEVER re-queued — one retry, bounded and honest:
-    /// a wake whose persist fails twice is lost for THIS boot (loud warn
-    /// below; the fleet stays Ready with no keeper wake until the next fleet
-    /// event or a restart re-runs the boot-resume pass, which re-derives the
-    /// wake from the store). The ~3s gap to the next drain tick is the
-    /// backoff — long enough for a transient I/O condition (fsync pressure,
-    /// disk-full-then-freed) to clear, with no sleep on the boot path.
+    /// Drain the stash before retrying. The tick supplies the backoff and a
+    /// second failure waits for a new fleet event or restart.
     pub(crate) fn retry_stashed_fleet_wakes(&self) -> usize {
         let stashed: Vec<MasterContinuationRequest> = {
             let mut retry = self
@@ -1566,36 +1040,21 @@ impl InProcessAgentOrchestrator {
         committed
     }
 
-    /// The durable-commit half of [`Self::drain_fleet_outbox`]: enqueue the
-    /// keeper wake and report whether it is durably recorded (the ack gate).
-    /// Locks the runtime state ONLY for this synchronous enqueue + persist.
-    ///
-    /// Durability requires a supervisor store — with none, nothing is durable,
-    /// so BOTH a fresh `Queued` continuation AND a redelivery that collapses to
-    /// `Duplicate` return `NotDurable` (the outbox event is then left for
-    /// redelivery rather than acking a wake a crash could lose). With a store, a
-    /// `Queued` continuation is durable once persisted (a persist error rolls
-    /// the enqueue back, so it could not later surface as a `Duplicate`), and a
-    /// `Duplicate` means the occurrence is already durably queued → `Durable`.
+    /// A duplicate is durable only with a backing store. Roll back a failed write
+    /// so redelivery cannot mistake an in-memory enqueue for a durable one.
     pub(crate) fn commit_fleet_keeper_wake(
         &self,
         request: MasterContinuationRequest,
     ) -> super::fleet_wake::WakeCommit {
         use super::fleet_wake::WakeCommit;
         let mut state = self.state();
-        // Same gate for both arms: a duplicate is only durable if a store exists
-        // to have persisted the original occurrence (codex P1).
         let has_store = state.supervisor_store.is_some();
         match state.continuations.enqueue(request) {
             MasterContinuationEnqueueOutcome::Duplicate { .. } if has_store => WakeCommit::Durable,
-            // No store → the pending occurrence is in-memory only, NOT durable.
             MasterContinuationEnqueueOutcome::Duplicate { .. } => WakeCommit::NotDurable,
             MasterContinuationEnqueueOutcome::Queued(continuation) => {
                 match persist_continuation_queued_checked(&mut state, &continuation) {
-                    // Persisted to the durable store → survives a restart.
                     Ok(()) if has_store => WakeCommit::Durable,
-                    // No supervisor store: in-memory only, NOT durable — do not
-                    // ack (leave the event for redelivery).
                     Ok(()) => WakeCommit::NotDurable,
                     Err(err) => {
                         tracing::error!(
@@ -1610,44 +1069,14 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// Whether a durable supervisor store is configured. The fleet boot-resume
-    /// pass uses this to make a [`Self::commit_fleet_keeper_wake`] result
-    /// unambiguous: WITH a store, a `NotDurable` result can ONLY be a
-    /// persistence rollback (a `Queued` continuation whose persist errored is
-    /// cancelled — see the `Err` arm above), whereas WITHOUT a store
-    /// `NotDurable` is the benign in-memory-only wake. So the pass counts a
-    /// no-store `NotDurable` as a (this-boot-only) success but must NOT count a
-    /// with-store `NotDurable`, which means the wake was rolled back and the
-    /// fleet will not auto-resume.
+    /// Boot treats an in-memory wake as usable for this process. With a
+    /// store configured, a failed commit means the wake was rolled back.
     pub(crate) fn has_supervisor_store(&self) -> bool {
         self.state().supervisor_store.is_some()
     }
 
-    /// Solo-boot loop safety. Loops restored from a PRIOR process's
-    /// supervisor store resume firing REAL model turns with nobody having
-    /// asked this process for them — a forgotten test loop can burn a turn
-    /// every interval for hours, invisible unless the operator reads the
-    /// server log. On a `--solo` (single local operator) boot the surprising
-    /// default is wrong: park every restored active loop as `paused` and let
-    /// the operator resume explicitly (`/loop resume <id>`). The transition
-    /// is persisted so the pause survives further restarts. Returns the
-    /// paused `(loop_id, session_id)` pairs so the caller can log them.
-    ///
-    /// Parking also retires any boot-restored queued `LoopFire` belonging to
-    /// a loop parked here. Left queued, such a fire is a permanent zombie:
-    /// unschedulable at every drain (`pending_continuation_is_schedulable`
-    /// rejects non-active loops), deliberately spared by the drain path's
-    /// `stale_drop_should_tombstone` pause carve-out, and resurrected from
-    /// the ledger on every future boot. Unlike the drain path we DO write
-    /// the terminal ledger record here: the ledger's only consumer is boot
-    /// restore, and after a solo park the fire must not come back — while a
-    /// later `/loop resume` re-fires from the loop record's own persisted
-    /// schedule (`next_run_at_ms`), which never consults this ledger entry.
-    /// (The `Completed > Queued` upsert rank means a post-resume queued fire
-    /// won't re-persist under the same dedupe key, but that is already true
-    /// today after any loop's first drained fire completes — see
-    /// `mark_continuation_completed` — so parking loses no durability the
-    /// steady state ever had.)
+    /// Solo boot pauses restored loops until the operator resumes them. Retire
+    /// their queued fires durably since resume uses each loop's own schedule.
     pub(crate) fn pause_restored_loops_for_solo_boot(&self) -> Vec<(String, SessionKey)> {
         let mut state = self.state();
         let state = &mut *state;
@@ -1691,8 +1120,8 @@ impl InProcessAgentOrchestrator {
                     dedupe_key.as_str(),
                     now_ms_u64(),
                     Some("discarded:solo_boot_parked_loop".into()),
-                    // #26: discard-path tombstone — legacy shape (no revision
-                    // match), byte-identical to pre-#26 apply behavior.
+                    // Revision zero discards the queued fire without matching a particular
+                    // delivery attempt.
                     0,
                 );
             }
@@ -1705,18 +1134,8 @@ impl InProcessAgentOrchestrator {
         paused
     }
 
-    /// #1973 fix C — the full solo-boot goal park, plus a sync of each parked
-    /// goal's durable SQLite ledger row. The park used to flip the in-memory +
-    /// supervisor state to `paused` while the goals-row kept saying `active` —
-    /// a durable lie that outlived the boot (and every audit read of the
-    /// ledger). `profile_data_dir_for` maps a parked goal's `profile_id` to
-    /// its PROFILE data dir (serve boot resolves through the profile
-    /// registry); `None` for a profile skips its sync (no registry entry, or
-    /// the no-op resolver the plain [`Self::pause_restored_goals_for_solo_boot`]
-    /// passes). The sync reuses [`Self::sync_transition_to_ledger`] — a park is
-    /// a genuine `active → paused` status change, so it upserts the row AND
-    /// appends a decision — and runs strictly AFTER the state lock drops
-    /// (ledger writes are file I/O).
+    /// Persist each pause in supervisor state and sync its goal ledger when
+    /// the owning profile directory can be resolved.
     pub(crate) fn pause_restored_goals_for_solo_boot_with_ledger_sync(
         &self,
         profile_data_dir_for: &dyn Fn(&str) -> Option<PathBuf>,
@@ -1770,13 +1189,8 @@ impl InProcessAgentOrchestrator {
             }
             paused
         };
-        // #1973 fix C — ledger sync outside the state lock. Best-effort per
-        // goal (the sync helper swallows ledger I/O errors); a missing profile
-        // dir skips that goal's sync, matching the pre-fix behavior. This is a
-        // SYNC boot-time caller, so it uses the blocking core directly with
-        // the plain open profile (`retry_contended_open: false` — the bounded
-        // retry stays exclusive to the #1865 `spawn_blocking` facade); boot
-        // runs once before serving, so inline ledger I/O here is fine.
+        // Use the captured snapshots after releasing state so SQLite I/O for
+        // one profile cannot stall access to live goals.
         for (snapshot, session_id) in parked_snapshots {
             if let Some(profile_dir) = profile_data_dir_for(&snapshot.profile_id) {
                 self.sync_transition_to_ledger_blocking(
@@ -1792,41 +1206,8 @@ impl InProcessAgentOrchestrator {
         paused
     }
 
-    /// #25 — OPERATOR-owned goal transitions: `reopen` (→ `active`) and
-    /// `archive` (→ `archived`, an irreversible terminal state). This is the
-    /// escape hatch for the blocked/paused deadlock: `MODEL_ALLOWED_TRANSITIONS`
-    /// (goal_tool.rs) deliberately admits only `complete`/`blocked`, and the
-    /// completion gate accepts only `active|budget_limited`, so a `blocked`
-    /// or `paused` goal previously had NO model-reachable way back out —
-    /// and an orphaned goal whose session scope was taken over by a
-    /// replacement had no closing path at all. Only the operator (CLI /
-    /// outer loop) may call this; the model NEVER can (the tool schema does
-    /// not expose these statuses, and this method is not routed through the
-    /// model-actor paths).
-    ///
-    /// Transition rules (enforced under the state lock, before mutation):
-    /// - `reopen`: `blocked|paused|budget_limited` → `active`. Refuses from
-    ///   `complete`/`archived` (terminal) and from an already-`active` goal.
-    ///   A reopen must not resurrect an over-budget goal as `active` (that
-    ///   silently reverts `budget_limited` while still over cap) — raise the
-    ///   budget via `set_goal` first.
-    /// - `archive`: any status → `archived`. Refuses only from `archived`
-    ///   itself (idempotence guard).
-    /// - `archived` is TERMINAL: once archived there is no transition back —
-    ///   neither through this method nor through `set_goal`'s status field
-    ///   (its validation enum does not admit `archived`, so even the user
-    ///   wire path cannot forge it; archiving is only ever produced here).
-    ///
-    /// `session_id` is the session the goal is addressed under (the CLI
-    /// resolves the goal's persisted `session_id` from the supervisor event
-    /// stream); `scoped_goal_key` maps it to the storage key exactly like
-    /// every other goal path. On success the mutation is persisted to the
-    /// supervisor event stream (the AUTHORITATIVE goal-state layer that
-    /// `restore_goal_from_group` replays at boot) and — when
-    /// `ledger_data_dir` is `Some` — synced into the goal-ledger SQLite
-    /// row + decisions (best-effort, outside the state lock).
-    ///
-    /// Returns the post-transition goal JSON snapshot.
+    /// Only an operator may reopen or archive a goal. Archive is terminal,
+    /// and reopening an exhausted goal requires raising its budget first.
     pub(crate) fn operator_transition_goal(
         &self,
         session_id: &SessionKey,
@@ -1886,8 +1267,6 @@ impl InProcessAgentOrchestrator {
                             ));
                         }
                     }
-                    // Same over-budget guard as `set_goal`'s reactivation
-                    // guard: never leave an over-budget goal `active`.
                     if goal.token_budget > 0 && goal.tokens_used >= goal.token_budget {
                         return Err(format!(
                             "cannot reopen goal `{}`: it has exhausted its token budget \
@@ -1895,9 +1274,8 @@ impl InProcessAgentOrchestrator {
                             goal.goal_id, goal.tokens_used, goal.token_budget
                         ));
                     }
-                    // Mirror `set_goal`'s reactivation bookkeeping: a fresh
-                    // wrap-up window, forgiven failure streak, restarted
-                    // rate-limit window.
+                    // Reopening grants a fresh wrap-up opportunity and resets the failure
+                    // streak and rate window.
                     goal.wrap_up_emitted = false;
                     goal.wrap_up_generation = goal.wrap_up_generation.wrapping_add(1);
                     goal.consecutive_failed_turns = 0;
@@ -1915,9 +1293,8 @@ impl InProcessAgentOrchestrator {
                 }
                 _ => unreachable!("action validated above"),
             }
-            // Operator-path mutation bumps the ABA revision exactly like the
-            // user wire path, so a verifier snapshot taken before the
-            // operator acted can never be honored after it.
+            // Invalidate verifier snapshots taken before the operator changed the
+            // goal, even if its objective still matches.
             goal.revision = goal.revision.wrapping_add(1);
             goal.status = target_status.to_owned();
             goal.updated_at_ms = now_ms();
@@ -1925,12 +1302,8 @@ impl InProcessAgentOrchestrator {
             if snapshot.status == "active" {
                 enqueue_goal_continuation(&mut state, &key, &snapshot.profile_id, &snapshot);
             } else if snapshot.status == "archived" {
-                // An online archive is a scheduler fence, not merely a status
-                // repaint. Retire every queued, not-yet-started continuation
-                // bound to this exact goal while holding the same state lock
-                // as the status transition. An in-flight turn is deliberately
-                // left alone; its goal-id/status/revision gates may settle
-                // cost but cannot re-activate the archived record.
+                // Retire queued work for this goal under the archive lock. An in-flight
+                // turn can still settle its cost against the archived record.
                 let queued = state
                     .continuations
                     .pending_items()
@@ -1988,7 +1361,7 @@ impl InProcessAgentOrchestrator {
         let previous = state.agents.get(&upsert.agent_id);
         let previous_status = previous.map(|agent| agent.status.clone());
         let existing = previous.is_some();
-        // Stage a complete candidate without publishing any live admission.
+        // Stage the candidate privately until admission succeeds.
         let mut agent = previous.cloned().unwrap_or_else(|| AutonomyAgentRecord {
             agent_id: upsert.agent_id.clone(),
             parent_agent_id: upsert.parent_agent_id.clone(),
@@ -2027,7 +1400,8 @@ impl InProcessAgentOrchestrator {
 
         let cwd_hash = scatter_scope_hash(agent.workspace_scope.as_ref());
         let cohort_key = scatter_cohort_key(&agent_continuation_group_id(&agent), cwd_hash);
-        // Peers do not expand ordinary spawn cohorts, even after a join.
+        // Peer handoffs do not enlarge an ordinary spawn cohort after it has
+        // joined.
         let cohort = (!existing && agent.backend_kind != PEER_HANDOFF_BACKEND_KIND)
             .then(|| state.scatter_join_state.get(&cohort_key))
             .flatten()
@@ -2048,9 +1422,8 @@ impl InProcessAgentOrchestrator {
                 .is_none_or(|status| !is_agent_terminal_status(status) || status != agent.status);
         let payload = autonomy_agent_json(&agent);
         state.agents.insert(agent.agent_id.clone(), agent.clone());
-        // A failed carrier read defers notification after the live status
-        // already changed. Same-status re-forwards must retry that undelivered
-        // verdict, while a matching delivered mark keeps normal dedupe intact.
+        // A carrier read can fail after the status changes. Retry same-status
+        // delivery until the matching verdict has a delivered mark.
         let terminal_delivery_pending = is_agent_terminal_status(&agent.status)
             && state
                 .delivered_child_marks
@@ -2128,14 +1501,8 @@ impl InProcessAgentOrchestrator {
                 ));
             }
         }
-        // #1127 codex P2 follow-up to #991 / M15-B: arm the
-        // cancellation handle BEFORE we publish the agent as `running`
-        // and emit the AGENT_UPDATED event. A client that sees the
-        // running event and immediately calls `interrupt_agent` /
-        // `close_agent` must hit a registered token. With the prior
-        // ordering (register after publish + after worker construction)
-        // the notification was lost and the worker ran to completion
-        // even though the agent's terminal status had been stamped.
+        // Register before publishing the running event so an immediate
+        // interrupt can signal the worker before its first await.
         let cancel_token = self.register_agent_cancellation(&agent_id);
 
         let workspace_scope = WorkspaceScope::from_path(&cwd);
@@ -2218,7 +1585,8 @@ impl InProcessAgentOrchestrator {
         if let Some(agent) = self.state().agents.get_mut(&agent_id) {
             agent.task_id = task_id.clone();
         }
-        // #1021 / M17-C — native specialists currently run on the parent session's context manager without forking; from the dispatch contract's perspective that is `external_context_unmanaged` with `risk: "medium"`. When the native runner starts forking child contexts via `ContextManager::from_forked_child_context` this should switch to `managed_payload(context_ref)` with `risk: "low"` (see #1022).
+        // The native specialist shares its parent's context manager, so its
+        // dispatch contract describes externally managed context.
         let native_contract = DispatchContextContract::external_unmanaged(
             "native_specialist_context_not_yet_managed",
         )
@@ -2249,16 +1617,10 @@ impl InProcessAgentOrchestrator {
         if let Some(system_prompt) = system_prompt {
             worker = worker.with_system_prompt(system_prompt);
         }
-        // RFC-1: wire mofa_make for spawned workers too — child
-        // registries inherit a shared catalog so the dispatcher must
-        // resolve through the right registry handle.
+        // Child registries share the catalog but the dispatcher must resolve
+        // tools through the worker's own registry.
         worker.wire_mofa_make_dispatcher();
 
-        // #991 / M15-B — `cancel_token` was registered above (see the
-        // P2 follow-up comment) before the agent was published. The
-        // `tokio::select!` below short-circuits `process_message` with
-        // an `interrupted` status when a notify lands, instead of
-        // letting the model finish.
         let run = worker.process_message(&task, &[], Vec::new());
         tokio::pin!(run);
         let cancel_wait = cancel_token.notified();
@@ -2301,9 +1663,6 @@ impl InProcessAgentOrchestrator {
                 ("failed".to_owned(), output, Vec::new())
             }
         };
-        // Clear the registered handle regardless of outcome — by the
-        // time we reach this point the worker has stopped running, so
-        // any subsequent `signal_agent_cancellation` would be a no-op.
         self.deregister_agent_cancellation(&agent_id);
 
         if !output.is_empty() {
@@ -2404,12 +1763,6 @@ impl InProcessAgentOrchestrator {
             .is_some_and(|status| is_agent_terminal_status(&status))
     }
 
-    /// #991 / M15-B — register (or replace) the cancellation handle
-    /// for `agent_id`. Returns the registered `Notify` so the worker
-    /// can `notified()` on the same instance. Callers should drop
-    /// their clone when they finish or transition the agent into a
-    /// terminal state — the orchestrator clears the slot on
-    /// `interrupt_agent` / `close_agent` after signalling.
     pub(crate) fn register_agent_cancellation(&self, agent_id: &str) -> Arc<tokio::sync::Notify> {
         let token = Arc::new(tokio::sync::Notify::new());
         self.state()
@@ -2418,26 +1771,12 @@ impl InProcessAgentOrchestrator {
         token
     }
 
-    /// #991 / M15-B — drop the registered cancellation handle for
-    /// `agent_id` (typically called by the runner once it has reached
-    /// a terminal state and no longer wants to be wakeable). Safe to
-    /// call when no handle is registered.
     pub(crate) fn deregister_agent_cancellation(&self, agent_id: &str) {
         self.state().cancellations.remove(agent_id);
     }
 
-    /// #991 / M15-B — signal cancellation for the running agent task
-    /// (if any) and drop the handle. Returns whether a handle was
-    /// found. Used by `interrupt_agent` / `close_agent` to wake the
-    /// worker after the in-memory terminal status has been stamped.
-    ///
-    /// #1127 codex P2 follow-up: use `notify_one()` instead of
-    /// `notify_waiters()` so a notification that lands BEFORE the
-    /// worker has had a chance to `.notified().await` is queued as
-    /// a permit and consumed by the next await. With
-    /// `notify_waiters()`, a fast interrupt that arrived in the
-    /// window between agent publish (the `running` event) and the
-    /// worker's first `notified()` await was silently lost.
+    /// A fast interrupt can precede the worker's first await. Retaining one
+    /// notification permit lets that worker observe cancellation on startup.
     pub(crate) fn signal_agent_cancellation(&self, agent_id: &str) -> bool {
         let token = self.state().cancellations.remove(agent_id);
         if let Some(token) = token {
@@ -2448,7 +1787,6 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// #1021 / M17-C — stamp the dispatch context contract onto the agent record so subsequent `agent/updated` events surface `context_mode` / `context_refs` / `context_contract` to AppUI clients. Returns the freshly serialised agent JSON so callers can emit it through the supervisor event sink. Idempotent: the stored contract is overwritten on each call, mirroring how MCP dispatches stamp the most-recent contract on every response.
     pub(crate) fn set_agent_context_contract(
         &self,
         agent_id: &str,
@@ -2507,8 +1845,8 @@ impl InProcessAgentOrchestrator {
         Ok(payload)
     }
 
-    // The ping payload mirrors the wire contract field-for-field; bundling
-    // the optional fields into a struct would drift from the RPC surface.
+    // Keep optional parameters aligned with the RPC fields so this entry
+    // point can accept the wire payload directly.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_agent_ping(
         &self,
@@ -2573,16 +1911,8 @@ impl InProcessAgentOrchestrator {
         Ok(())
     }
 
-    /// Set the agent record's output ONCE — only while it is still empty.
-    ///
-    /// Used by the background-task mirror at completion: a spawn child's
-    /// supervisor-recorded `final_output` becomes the agent's readable
-    /// output so `agent/output/read` (the TUI Tab agent view) renders the
-    /// child's actual result instead of empty text (mini4 re-review:
-    /// "sub-agent status shows, but nothing comes out"). Upserts fire on
-    /// every status transition, so this must be idempotent; specialist
-    /// agents that stream via `append_agent_output` are never empty here
-    /// and are left untouched.
+    /// Supervisor status can be forwarded repeatedly. Fill an empty mirror
+    /// once so a live specialist keeps its streamed output.
     pub(crate) fn set_agent_output_if_empty(
         &self,
         agent_id: &str,
@@ -2609,16 +1939,8 @@ impl InProcessAgentOrchestrator {
         Ok(true)
     }
 
-    /// #15 R12-1 — set the agent record's output, OVERWRITING whatever is
-    /// there. The gated stale-terminal re-forward branch of
-    /// `upsert_background_task_agent` uses this: the store-seeded mark proves
-    /// a PREVIOUS runtime delivered the verdict, but the restored record's
-    /// output (derived from the persisted summary) may be stale or empty
-    /// relative to the re-forwarded task's richer `final_output` — the
-    /// production `final_output` is authoritative and must replace the
-    /// mirror, not fill-if-empty behind it. The NON-gated path keeps the
-    /// fill-once contract ([`Self::set_agent_output_if_empty`]) so a live
-    /// streaming agent's output is never clobbered by a mirror upsert.
+    /// On terminal replay, the supervisor's final output supersedes a
+    /// restored summary. Live mirrors use the fill-once path.
     pub(crate) fn set_agent_output_forced(
         &self,
         agent_id: &str,
@@ -2677,10 +1999,8 @@ impl InProcessAgentOrchestrator {
         max_items: usize,
     ) -> Vec<QueuedMasterContinuation> {
         let mut state = self.state();
-        // #27 (round-4, #18 SF3) — retry site 3: re-attempt any scatter whose
-        // persist failed before this turn drains the queue, so a recovered
-        // store durably records the join BEFORE the in-memory item is consumed
-        // (consuming it would otherwise drop the last in-process retry hook).
+        // Retry scatter persistence before draining. Popping the item removes
+        // the last live opportunity to persist its join.
         retry_pending_unpersisted_scatters(&mut state);
         Self::drain_ready_continuations_locked(
             &mut state,
@@ -2691,19 +2011,8 @@ impl InProcessAgentOrchestrator {
         )
     }
 
-    /// Atomic drain-and-claim for the cross-subsystem occupancy race (#1529).
-    /// Runs the enqueue + pop AND the in-flight claim under a SINGLE state
-    /// lock, returning the drained continuations plus a clearing guard when
-    /// anything was drained. This is the only way to claim without a race
-    /// window: setting the marker BEFORE the drain self-suppresses the
-    /// session's own due-goal enqueue (which skips in-flight sessions);
-    /// setting it AFTER the drain releases the lock in between, letting a
-    /// concurrent AppUI tick re-enqueue and spawn a duplicate turn for the
-    /// same due goal (both caught by codex re-review). Because the marker is
-    /// set in the same lock scope as the pop, once this returns a continuation
-    /// no other subsystem can re-enqueue for the session until the guard drops
-    /// at the end of the turn. A session already in-flight drains nothing (its
-    /// enqueue is suppressed) → the caller defers.
+    /// Pop and claim under one lock. An early claim would suppress this drain's
+    /// due work, while a later claim would allow a second dispatcher in.
     pub(crate) fn drain_and_claim_ready_continuation_for_session(
         &'static self,
         session_id: &SessionKey,
@@ -2715,18 +2024,13 @@ impl InProcessAgentOrchestrator {
         Option<GoalDispatchInFlightGuard>,
     ) {
         let mut state = self.state();
-        // Defer ENTIRELY if a turn is already in flight for this session —
-        // before draining anything. The enqueue suppression only covers
-        // goal/loop DUE-scans; a pre-queued loop / ChildCompleted / External
-        // continuation would otherwise still be popped here, run concurrently
-        // with the other subsystem's turn, AND its returned guard's drop would
-        // clear that turn's marker (codex re-review). Checking first, under
-        // the same lock, makes the whole claim generation-safe.
+        // Check occupancy before popping even prequeued work. A second guard
+        // could otherwise clear the first dispatcher's claim.
         if in_flight_marker_is_held(&state, session_id) {
             return (Vec::new(), None);
         }
-        // #27 (round-4, #18 SF3) — retry site 3 (claim path): same pre-drain
-        // re-attempt as `drain_ready_continuations_for_session`.
+        // Persist outstanding scatters while the pending items still provide a
+        // retry point.
         retry_pending_unpersisted_scatters(&mut state);
         let kept = Self::drain_ready_continuations_locked(
             &mut state,
@@ -2756,12 +2060,8 @@ impl InProcessAgentOrchestrator {
         (kept, guard)
     }
 
-    /// Enqueue due continuations for `(session, profile)` and drain up to
-    /// `max_items` schedulable ones — the shared body of
-    /// [`Self::drain_ready_continuations_for_session`] and
-    /// [`Self::drain_and_claim_ready_continuation_for_session`], run under a
-    /// caller-held state lock so the latter can claim the in-flight marker
-    /// atomically with the pop.
+    /// The caller holds state across this drain and the optional claim, so
+    /// another dispatcher cannot enqueue in between.
     fn drain_ready_continuations_locked(
         state: &mut AutonomyRuntimeState,
         session_id: &SessionKey,
@@ -2771,40 +2071,11 @@ impl InProcessAgentOrchestrator {
     ) -> Vec<QueuedMasterContinuation> {
         let now = now_ms();
         enqueue_due_loop_continuations(state, session_id, profile_id, runtime_state, now);
-        // #1129 codex P1 follow-up: active goals whose
-        // `last_continued_at_ms + GOAL_MIN_CONTINUATION_INTERVAL_MS`
-        // is past must also be re-queued here. Previously the only
-        // goal enqueue happened immediately after `record_goal_turn`
-        // (which had just stamped `last_continued_at_ms = now`,
-        // tripping the min-delay gate), so an active goal only ran
-        // its initial continuation and never recurred.
+        // Post-turn accounting starts the minimum interval. Recheck due goals
+        // here once that interval has elapsed.
         enqueue_due_goal_continuations(state, session_id, profile_id, runtime_state, now);
-        // #1150 codex P2 follow-up to #1145: `pending_continuation_is_schedulable`
-        // gates which sessions `due_loop_targets` surfaces, but the
-        // scheduler's drain pops by `(session_key, profile)` without
-        // re-applying the predicate. So a session correctly woken by
-        // a fresh active continuation could drain an older stale
-        // wrap-up first if both share the same `(session, profile)`
-        // (lower sequence pops first under FIFO tie-break). Re-apply
-        // the predicate here at the drain site and DROP unschedulable
-        // items — do NOT re-enqueue. This matches `due_loop_targets`'s
-        // silent-skip semantics for stale wrap-ups whose owning
-        // entity has been paused/cleared/replaced.
-        //
-        // #1160 codex P3 follow-up to #1150/#1159: dropped stale items
-        // already consumed a slot of the scheduler's `max_items`
-        // budget, so a caller with `max_items=1` (production AppUI
-        // tick loop) that finds a stale item at heap head returns an
-        // empty vec — the fresh continuation queued behind it waits a
-        // full tick (~30s) before draining. Refill from the scheduler
-        // until `kept.len() == max_items` or the queue is empty for
-        // this `(session, profile)`. The scheduler removes each popped
-        // item from `pending_by_key` and pushes back any non-matching
-        // heap entries, so repeated calls cannot revisit a previously
-        // drained item.
-        // Cap the initial allocation: callers (notably tests and
-        // sweep paths) sometimes pass `usize::MAX` to mean
-        // "everything", which would overflow `Vec::with_capacity`.
+        // A fresh wake may share its queue with an older, stale item. Refill after
+        // each discard so stale work cannot consume the caller's delivery budget.
         let mut kept: Vec<QueuedMasterContinuation> = Vec::with_capacity(max_items.min(32));
         while kept.len() < max_items {
             let remaining = max_items - kept.len();
@@ -2824,21 +2095,8 @@ impl InProcessAgentOrchestrator {
             }
             for mut item in drained {
                 if pending_continuation_is_schedulable(&*state, &item) {
-                    // #2066 round 3 (codex fix 3) — bind-at-drain for legacy
-                    // UNBOUND goal continuations. A persisted `goal_id: None`
-                    // item passed every identity gate as a WILDCARD (the
-                    // schedulability check binds identity only for `Some`,
-                    // the dispatch recheck treats `None` as match-any, and
-                    // `record_goal_turn`'s live path charges unbound), so a
-                    // legacy item enqueued for a since-cleared goal would
-                    // launch against — and charge — a create-after-clear
-                    // REPLACEMENT. Resolve the binding here, under the same
-                    // lock as the pop: the live goal takes the binding ONLY
-                    // if it already existed when the item was enqueued
-                    // (goal.created_at_ms <= the item's creation time);
-                    // otherwise the item predates the live goal — it belongs
-                    // to a cleared predecessor — and is completed as stale
-                    // without launching or charging anything.
+                    // Bind unbound restored work while popping it. A goal created after
+                    // enqueue is a replacement and must never receive that turn or its charge.
                     match bind_unbound_goal_continuation_at_drain(state, session_id, &mut item) {
                         UnboundGoalBinding::Keep => kept.push(item),
                         UnboundGoalBinding::Stale => {
@@ -2864,16 +2122,8 @@ impl InProcessAgentOrchestrator {
                         }
                     }
                 } else {
-                    // #1159 codex P2 follow-up: only TOMBSTONE drops whose
-                    // owning entity is genuinely gone (goal cleared and
-                    // replaced, loop deleted), where the same dedupe_key
-                    // cannot recur. For the *paused* subset (loop status
-                    // != active, goal status != active but goal_id still
-                    // matches), leave the supervisor ledger untouched —
-                    // resuming the entity is expected to re-queue the
-                    // same dedupe_key, and a Completed tombstone would
-                    // make `upsert_continuation` silently drop the new
-                    // Queued event because Completed outranks Queued.
+                    // Tombstone only work whose owner is gone. Resuming a paused owner can
+                    // reuse the same key, and a completed record outranks a new queued one.
                     if stale_drop_should_tombstone(&*state, &item)
                         && let Some(store) = state.supervisor_store.as_ref()
                     {
@@ -2912,15 +2162,8 @@ impl InProcessAgentOrchestrator {
         self.due_loop_targets_with_filter(profile_filter, max_items, None)
     }
 
-    /// Like [`Self::due_loop_targets`] but only counts a target toward
-    /// `max_items` when `runnable(session, profile_id)` is true. The connection-independent
-    /// global drain passes a "workspace is known in-memory" predicate so it can
-    /// use a small `max_items` (bounded result + bounded allocation) yet never
-    /// let deferred (workspace-unknown) sessions at the head of the queue starve
-    /// runnable continuations behind them: the filter is applied BEFORE the
-    /// limit, so non-runnable candidates are skipped without consuming a slot.
-    /// (codex review of e1f611f4: filter-before-limit, replacing an unbounded
-    /// `usize::MAX` scan that materialized the whole due set every tick.)
+    /// Apply the workspace filter before counting targets so deferred
+    /// sessions cannot exhaust the limit ahead of runnable work.
     pub(crate) fn due_loop_targets_with_filter(
         &self,
         profile_filter: Option<&str>,
@@ -2936,16 +2179,8 @@ impl InProcessAgentOrchestrator {
         let now_system = SystemTime::now();
         let mut targets = Vec::new();
         for loop_record in state.loops.values() {
-            // #1128 codex P1 follow-up: `due_loop_targets` previously
-            // skipped every loop whose mode was not `fixed_interval`,
-            // which meant self-paced and maintenance loops with a
-            // recorded `next_run_at_ms` (set by
-            // `apply_self_paced_response` after a model
-            // `<<loop-next-in: ...>>` reply) never fired again
-            // automatically. The schedule cue for every active mode is
-            // the same — `next_run_at_ms <= now` — so we drop the mode
-            // filter here and let the per-mode fire-decision logic
-            // handle slash re-auth / budget / wait policies downstream.
+            // Self-paced and maintenance loops also schedule by next-run time.
+            // Mode-specific decisions happen when the loop fires.
             if loop_record.status != "active"
                 || loop_record.expires_at_ms <= now
                 || profile_filter.is_some_and(|profile_id| loop_record.profile_id != profile_id)
@@ -2969,32 +2204,16 @@ impl InProcessAgentOrchestrator {
                 }
             }
         }
-        // #1129 codex P1 follow-up: include sessions whose active goal
-        // is past the min-delay so the AppUI / session-actor scheduler
-        // visits them too. The drain path
-        // (`drain_ready_continuations_for_session`) is where the
-        // actual goal-continuation enqueue happens; this scan only
-        // tells the scheduler WHICH sessions need a visit. Without
-        // this, sessions with a goal but no loop never tick again
-        // after `set_goal`'s initial enqueue.
+        // A due goal can be the session's only work. Visiting it lets the drain
+        // enqueue the next continuation.
         if targets.len() < max_items {
             let idle_state = GoalRuntimeIdleState::idle();
             for (session_id, goal) in &state.goals {
                 if profile_filter.is_some_and(|profile_id| goal.profile_id != profile_id) {
                     continue;
                 }
-                // #1140 codex P2 re-review #3: skip sessions whose
-                // AppUI tick path has already dispatched a goal
-                // continuation that hasn't reached post-accounting
-                // yet. The `last_continued_at_ms` stamp alone is not
-                // enough — for goal turns that run longer than
-                // `GOAL_MIN_CONTINUATION_INTERVAL_MS` (30s), the
-                // stamp expires before `record_goal_turn` re-stamps
-                // it, opening a race where the scheduler tick can
-                // re-dispatch in the await gap. The in-flight set is
-                // cleared by `clear_goal_dispatch_in_flight` from the
-                // post-accountant, so a session leaves the set
-                // exactly when it's safe to re-dispatch.
+                // A long turn can outlive the minimum interval. Its in-flight claim
+                // protects it until post-turn accounting finishes.
                 if in_flight_marker_is_held(&state, session_id) {
                     continue;
                 }
@@ -3013,19 +2232,8 @@ impl InProcessAgentOrchestrator {
                 }
             }
         }
-        // #1141 — sweep the master continuation queue itself so any
-        // session with a pending continuation (e.g. the wrap-up turn
-        // enqueued by `record_goal_turn` when token_budget is
-        // exhausted) gets a scheduler visit even if its owning goal
-        // is no longer `active` (e.g. `budget_limited`) and it has no
-        // active loop. Without this sweep the wrap-up remains queued
-        // indefinitely for goal-only AppUI sessions because the
-        // loop+goal scans above gate on active status.
-        // #1145 codex P1 follow-up: filter the pending-queue sweep so
-        // a paused/cleared goal or paused/deleted loop with a queued
-        // continuation doesn't get woken by the scheduler. The
-        // existing control paths (pause/clear/delete) don't cancel
-        // queued items, so we filter here at scheduling time.
+        // A budget-limited goal can still have a queued wrap-up. Scan pending work
+        // even when neither an active goal nor a loop schedules this session.
         if targets.len() < max_items {
             let mut seen_targets: std::collections::HashSet<(SessionKey, String)> =
                 targets.iter().cloned().collect();
@@ -3058,11 +2266,8 @@ impl InProcessAgentOrchestrator {
         let mut state = self.state();
         retire_scatter_retry(&mut state, continuation);
         if let Some(store) = state.supervisor_store.as_ref() {
-            // #26 (round-4, #18 B4) — the start carries the revision of the
-            // payload this delivery actually resolved
-            // (`QueuedMasterContinuation::persisted_attempt`); the store's
-            // apply-side revision check keeps a late OLD-attempt start from
-            // touching a NEWER queued revision.
+            // Record the revision this delivery claimed so a delayed start cannot
+            // mark a newer queued attempt as running.
             let _ = store.record_continuation_started(
                 continuation.group_id.as_str(),
                 continuation.dedupe_key.as_str(),
@@ -3080,9 +2285,8 @@ impl InProcessAgentOrchestrator {
         let mut state = self.state();
         retire_scatter_retry(&mut state, continuation);
         if let Some(store) = state.supervisor_store.as_ref() {
-            // #26 (round-4, #18 B4) — same revision-match rule as the start:
-            // an old turn's Completed for attempt 1 must not tombstone a
-            // correction's attempt-2 Queued record that has not run yet.
+            // A correction can enqueue a newer attempt before the old turn ends.
+            // Complete only the revision that actually ran.
             let _ = store.record_continuation_completed(
                 continuation.group_id.as_str(),
                 continuation.dedupe_key.as_str(),
@@ -3093,43 +2297,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// #979 / M15-C2 — record an actual goal continuation turn as
-    /// having fired. Bumps `continuations_used`, the sliding rate
-    /// window, token and time counters, and — if this fires the
-    /// token-budget exhaustion edge — enqueues the wrap-up turn and
-    /// transitions the goal to `budget_limited`.
-    /// #1129 codex P2 re-review #2 — dispatch-only timestamp update
-    /// for the AppUI tick path. Only bumps `last_continued_at_ms` and
-    /// the `updated_at_ms` field so the 30s min-delay gate fires
-    /// immediately on dispatch. Does NOT touch `continuations_used`
-    /// or the sliding rate-window counter — those are the
-    /// caller-budget accountants and must only be incremented when a
-    /// turn actually consumes tokens (which the AppUI path can't
-    /// observe yet — see follow-up #1133).
-    ///
-    /// Returns true if the timestamp was updated, false if the goal
-    /// was not found or the profile didn't match.
-    /// #1129 codex P1 re-review #3 — count the dispatch toward the
-    /// continuation budget + sliding-window cap so AppUI-backed
-    /// active goals can't recur indefinitely. We deliberately do NOT
-    /// bump `tokens_used` here — token spend is observed by the real
-    /// LLM turn (only `SessionActor` records this today; AppUI parity
-    /// is tracked in #1133). Counting dispatch against the
-    /// continuation budget is the conservative interim: the 12/hr
-    /// hard cap fires correctly, and the derived continuation budget
-    /// (`token_budget / 2500`) bounds total fires until token-side
-    /// accounting catches up.
-    ///
-    /// #1140 codex P2 follow-up — dispatch-time stamp that ONLY
-    /// touches `last_continued_at_ms` (and `updated_at_ms`), with NO
-    /// counter increments. Used by the AppUI tick path before a goal
-    /// turn starts so `due_loop_targets` doesn't keep seeing the
-    /// same goal as due every 2s while the turn is in flight. The
-    /// post-turn `record_goal_turn` then handles the full counter
-    /// + token accounting once `run_standalone_turn` returns.
-    ///
-    /// Returns true if the timestamp was updated, false if the goal
-    /// is not found or the profile didn't match.
+    /// Stamp dispatch immediately to suppress another due scan during the turn.
+    /// Post-turn accounting owns the counters once actual spend is known.
     pub(crate) fn record_goal_dispatch_timestamp_only(
         &self,
         session_id: &SessionKey,
@@ -3150,40 +2319,16 @@ impl InProcessAgentOrchestrator {
         true
     }
 
-    /// #2003 — refresh an EXISTING in-flight marker to prove the turn holding
-    /// it is still making progress.
-    ///
-    /// The staleness horizon ([`IN_FLIGHT_STALE_AFTER_MS`]) exists so a leaked
-    /// [`GoalDispatchInFlightGuard`] cannot wedge a session forever. But a
-    /// legitimately long turn (a big peer fleet's synthesis turn ran ~13
-    /// minutes; a larger fleet can exceed the horizon) would otherwise have its
-    /// marker age out MID-FLIGHT and stop protecting the session.
-    ///
-    /// Liveness here deliberately means OBSERVABLE PROGRESS, not "the guard
-    /// object still exists". A naive periodic heartbeat tied to the guard's
-    /// existence would keep re-stamping in exactly the case the horizon is for
-    /// — a turn wedged forever awaiting something that never resolves, whose
-    /// future (and therefore guard) is still alive — and would silently revert
-    /// the fix. Driving the refresh from real turn output means a producing
-    /// turn stays protected while a stuck one still ages out and is rescued.
-    ///
-    /// No-op when the session has no marker: this must never CREATE one, or a
-    /// stray progress event could mark an idle session busy.
+    /// Refresh only on observable output. A wedged future can still hold its
+    /// guard and must eventually lose its marker.
     pub(crate) fn touch_goal_dispatch_in_flight(&self, session_id: &SessionKey) {
         if let Some(marker) = self.state().in_flight_goal_sessions.get_mut(session_id) {
             marker.marked_at_ms = now_ms_u64();
         }
     }
 
-    /// #2066 round 5 (codex fix 1) — GENERATION-MATCHED marker refresh: a
-    /// heartbeat may only refresh the marker incarnation its OWN turn
-    /// claimed. The key-only [`Self::touch_goal_dispatch_in_flight`] let a
-    /// stale turn A — evicted at the staleness horizon and replaced by turn
-    /// B on the same scoped key — refresh B's marker whenever A resumed
-    /// producing, keeping a wedged replacement protected indefinitely (the
-    /// same A/B incarnation hazard the claim guard's generation exists for,
-    /// #2003). No-ops with a debug log when the held marker's generation
-    /// differs from the caller's; never creates a marker.
+    /// A turn can resume producing after its marker expires. Its heartbeat
+    /// must never extend a replacement turn's claim.
     pub(crate) fn touch_goal_dispatch_in_flight_generation(
         &self,
         session_id: &SessionKey,
@@ -3207,13 +2352,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// #2003 — clear the marker ONLY if it is still the incarnation `generation`
-    /// claimed. This is what makes staleness eviction safe: an evicted turn that
-    /// unwinds late must not wipe the marker a NEWER turn now holds, or the
-    /// rescue silently hands the session to two concurrent turns (#1529).
-    ///
-    /// Returns whether it cleared, so callers/tests can assert the identity
-    /// check actually fired.
+    /// Release only the caller's generation because an evicted turn may
+    /// unwind after another dispatcher has claimed the session.
     pub(crate) fn clear_goal_dispatch_in_flight_generation(
         &self,
         session_id: &SessionKey,
@@ -3230,38 +2370,8 @@ impl InProcessAgentOrchestrator {
         owned
     }
 
-    // #2066 round 2 (codex R2) — `goal_dispatch_in_flight_guard` (the
-    // UNCONDITIONAL mark-and-guard, #1140) is deleted: its one production
-    // caller — the AppUI continuation spawn — silently OVERWROTE whatever
-    // marker existed (a clear's claim, another dispatcher's live turn) and
-    // was the root of the launch-from-destroyed-state race. Every production
-    // claim is now atomic: [`Self::try_claim_goal_in_flight`] (dispatch +
-    // interactive), [`Self::drain_and_claim_ready_continuation_for_session`]
-    // (session actor), and `claim_clear_dispatch_slot` (the clear path). The
-    // source guard `appui_continuation_spawn_should_use_atomic_try_claim_
-    // source_guard` pins the spawn site against reintroduction.
-
-    /// #1650 — atomic, OWNER-AWARE claim of the in-flight marker for an
-    /// interactive turn, returning a drop-guard ONLY if the marker was
-    /// free.
-    ///
-    /// Unlike the deleted unconditional `goal_dispatch_in_flight_guard`,
-    /// this checks-and-inserts under a single lock and
-    /// returns `None` if another dispatcher already owns the marker —
-    /// e.g. a `SessionActor` `GoalContinue` running for the same session
-    /// on the CLI/gateway path (which AppUI's `active_turns` can't see).
-    /// That prevents an interactive turn from becoming a SECOND owner of
-    /// the non-refcounted `in_flight_goal_sessions` entry, whose Drop
-    /// would otherwise wipe the other dispatcher's marker and admit a
-    /// concurrent continuation.
-    ///
-    /// The interactive accountant uses this to keep the goal non-runnable
-    /// from turn start until its post-loop charge commits — closing the
-    /// window where, on the multi-threaded serve runtime, a queued
-    /// `GoalContinue` could drain in the gap between `try_emit_terminal`
-    /// and the charge and run past a just-crossed budget. When the marker
-    /// is already held the interactive turn still charges (the spend is
-    /// real); it simply doesn't add redundant marker protection.
+    /// The marker has one owner. An interactive turn that cannot claim it still charges
+    /// its spend without acquiring a guard that could clear another turn's marker.
     pub(crate) fn try_claim_goal_in_flight(
         &'static self,
         session_id: &SessionKey,
@@ -3286,24 +2396,8 @@ impl InProcessAgentOrchestrator {
         })
     }
 
-    /// Charge a completed turn's tokens to the session's goal.
-    ///
-    /// #1982 — returns the goal snapshot ONLY when the goal is TERMINAL
-    /// (`complete`/`blocked`) after the charge. The additive offload owns the
-    /// turn's token/time delta in either case; the terminal caller additionally
-    /// syncs the post-transition metadata and stable counter base through
-    /// [`Self::reconcile_terminal_goal_ledger`], without appending a decision.
-    /// #2066 round 2 (codex R1c) — `expected_goal_id` is the goal identity
-    /// the continuation was DISPATCHED under (`QueuedMasterContinuation::
-    /// goal_id`, threaded through both autonomous accountant call sites).
-    /// The live charge is now identity-bound like the interactive path: when
-    /// the binding is `Some` and the session's live goal is a DIFFERENT
-    /// incarnation (the old goal was cleared and a new one created
-    /// mid-turn), the charge must not land on the replacement — it routes to
-    /// the cleared goal's tombstone instead (which enforces the same
-    /// binding). `None` keeps the pre-existing unbound live charge for
-    /// legacy persisted continuations, but is REFUSED by the tombstone
-    /// settle — an unbound charge can never be attributed to a cleared goal.
+    /// Charge the goal bound at dispatch, even if it was cleared mid-turn.
+    /// Return a terminal snapshot for the caller's metadata reconciliation.
     pub(crate) fn record_goal_turn(
         &self,
         session_id: &SessionKey,
@@ -3311,10 +2405,8 @@ impl InProcessAgentOrchestrator {
         expected_goal_id: Option<&str>,
         tokens_consumed: u64,
         elapsed_seconds: u64,
-        // #2083 — profile data dir for the additive ledger settle of this
-        // turn's charge; `None` skips the durable settle (the in-memory
-        // accounting still lands). The charge is profile-checked below, so
-        // the caller's profile dir IS the goal owner's ledger root.
+        // With no ledger directory the cost still accrues in memory, with no
+        // additive disk write.
         ledger_data_dir: Option<&Path>,
     ) -> Option<AutonomyGoalRecord> {
         let now = now_ms();
@@ -3325,12 +2417,8 @@ impl InProcessAgentOrchestrator {
                 && expected_goal_id.is_none_or(|goal_id| goal_id == goal.goal_id)
         });
         if !live_chargeable {
-            // #2064(b) — the goal may have been CLEARED (or cleared and
-            // REPLACED) while this continuation turn was in flight: settle
-            // the charge into the parked tombstone (profile-checked,
-            // goal-id-bound; unbound settlement refused). Returns None —
-            // `cleared` is not the complete/blocked reconcile family, and a
-            // replacement goal must never absorb the old turn's spend.
+            // Only a charge bound to the cleared goal can settle its tombstone. An
+            // unbound charge cannot establish ownership after a replacement.
             let settle = accrue_cleared_goal_tombstone_charge(
                 &mut state,
                 session_id,
@@ -3349,9 +2437,8 @@ impl InProcessAgentOrchestrator {
             .goals
             .get_mut(session_id)
             .expect("live_chargeable checked the record exists under this lock");
-        // #26b — capture the revision BEFORE the turn's accounting so the
-        // turn-end hook can tell "the model acted" (revision bumped by a
-        // goal_update / status change) from an inert re-read.
+        // Compare revisions across accounting to distinguish an intent change
+        // from a turn that spent nothing and made no progress.
         let prior_revision = goal.revision;
         let wrap_up = record_goal_turn_internal(goal, tokens_consumed, elapsed_seconds, now);
         if ledger_data_dir.is_some() {
@@ -3363,9 +2450,8 @@ impl InProcessAgentOrchestrator {
         }
         let goal_snapshot = goal.clone();
         persist_goal_state(&state, session_id, &goal_snapshot, false);
-        // The additive writer exclusively owns this turn's token/time delta.
-        // `goal_ledger_row` removes every such delta from the snapshot's
-        // counter base, so terminal/base syncs cannot replay the charge.
+        // The additive writer owns this delta. Snapshot writers exclude additive
+        // counters from their base so either write order charges the turn once.
         if let Some(profile_dir) = ledger_data_dir {
             Self::offload_goal_charge_delta(
                 goal_ledger_row(&goal_snapshot),
@@ -3375,28 +2461,12 @@ impl InProcessAgentOrchestrator {
             );
         }
         if let Some(prompt) = wrap_up {
-            // #1131 — Enqueue a one-shot wrap-up turn under the
-            // dedicated `GoalWrapUp` reason so the prompt renderer
-            // emits the wrap-up directive verbatim instead of the
-            // standard "Advance the goal..." template. The shared
-            // `enqueue_goal_wrap_up` applies the explicit dedupe key so
-            // the wrap-up cannot collide with the normal-continuation
-            // key shape.
+            // Wrap-up has a separate dedupe key and prompt so a pending ordinary
+            // continuation cannot absorb it.
             enqueue_goal_wrap_up(&mut state, session_id, &goal_snapshot, prompt, now_system);
         }
-        // #26b — the turn-end continuation hook: while the goal is still
-        // LIVE (active, budget unspent, not terminal), the session keeps
-        // work queued (an active goal means unfinished business), so
-        // re-arm a ZERO-DELAY continuation immediately instead of waiting
-        // for an external driver. Guards (all three = the #26b 防呆):
-        // ①progress gate — a turn that neither spent tokens nor bumped the
-        //   revision made no observable progress; after
-        //   GOAL_NO_PROGRESS_TURN_LIMIT such turns in a row the hook parks
-        //   the goal `blocked` (user-resumable) instead of spinning.
-        // ②budget gate — an exhausted goal already flipped
-        //   budget_limited above; the policy layer would refuse anyway.
-        // ③status-link gate — only an `active` goal of THIS profile
-        //   re-arms (terminal / cleared / foreign goals never do).
+        // Re-arm an active goal immediately while budget remains. Consecutive
+        // turns with neither spend nor a revision change eventually park the goal.
         if goal_snapshot.status == "active"
             && goal_snapshot.token_budget > 0
             && goal_snapshot.tokens_used < goal_snapshot.token_budget
@@ -3444,20 +2514,16 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// #1982 — sync terminal metadata and the stable counter base after a
-    /// goal completed/blocked MID-TURN (see [`Self::record_goal_turn`]).
-    /// `status_changed == false` appends NO decision row. The turn's cost is
-    /// settled only by the additive charge, including when these writes commit
-    /// in the opposite order. A missing ledger file remains a no-op here; the
-    /// additive charge itself can create a row when one is needed.
+    /// Sync terminal metadata and the stable counter base without appending a
+    /// decision. The additive write owns the turn's cost regardless of commit order.
     pub(crate) fn reconcile_terminal_goal_ledger(
         &self,
         decided_by: &SessionKey,
         snapshot: &AutonomyGoalRecord,
         ledger_data_dir: &std::path::Path,
     ) {
-        // This reconcile remains a metadata/base sync, not a second charge or
-        // an unconditional reason to create a ledger for a non-peer goal.
+        // Reconciliation alone should not create a ledger. The additive charge
+        // can create its own row when needed.
         let ledger_path = Self::goal_ledger_dir(ledger_data_dir).join(format!(
             "{}.db",
             sanitize_filename_for_ledger(&snapshot.goal_id)
@@ -3465,8 +2531,8 @@ impl InProcessAgentOrchestrator {
         if !ledger_path.is_file() {
             return;
         }
-        // `status_changed == false` syncs the base and returns before the
-        // decision append; counters already settled additively are MAX-preserved.
+        // A terminal metadata sync carries no new decision. Its counter base
+        // can arrive before or after the additive charge.
         self.sync_transition_to_ledger_blocking(
             ledger_data_dir,
             snapshot,
@@ -3477,21 +2543,15 @@ impl InProcessAgentOrchestrator {
         );
     }
 
-    /// #1650 — the `goal_id` of the session's active goal for
-    /// `profile_id`, or `None` when there is no goal, it is outside the
-    /// profile scope, or it is not `active`. Captured at TURN START by
-    /// the interactive accountant so the post-turn charge can (a) bind
-    /// to exactly this goal (reject a mid-turn clear+recreate) and (b)
-    /// decide whether to hold the goal in-flight for the turn.
+    /// Pin the active goal at turn start so later accounting can reject a
+    /// replacement and protect the bound goal while the turn runs.
     pub(crate) fn active_goal_id(
         &self,
         session_id: &SessionKey,
         profile_id: &str,
     ) -> Option<String> {
-        // #1666 scoping: resolve the same cwd-scoped store key
-        // `model_create_goal` writes under (identity when no scope is
-        // registered). Used by peer_handoff auto-bind — a raw lookup would
-        // miss a scoped goal and stage the peer goal-less.
+        // Peer sessions provide a wire key. Resolve the folder scope that the
+        // creating session used to store the goal.
         let key = self.scoped_goal_key(session_id);
         let state = self.state();
         let goal = state.goals.get(&key)?;
@@ -3502,12 +2562,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// #20a (smart worktree fencing) — the count of this profile's goals
-    /// whose status is `active`, across ALL store keys. Pure in-memory map
-    /// scan (one MutexGuard, no I/O) — cheap enough to evaluate on the
-    /// `peer_handoff` staging path only. Used by the collision predicate:
-    /// more than one active goal in the instance means concurrent work
-    /// streams, so an unspecified peer worktree auto-fences.
+    /// Peer staging uses the profile-wide count to detect concurrent goals
+    /// that may need separate worktrees.
     pub(crate) fn profile_active_goal_count(&self, profile_id: &str) -> usize {
         let state = self.state();
         state
@@ -3517,29 +2573,16 @@ impl InProcessAgentOrchestrator {
             .count()
     }
 
-    /// #20b — scan `goal-ledgers/` for ANY recorded main-tree owner. The owner
-    /// goal records sovereignty in its OWN ledger, but the shell guard runs for
-    /// whichever goal issued the command — usually NOT the owner — so the owner
-    /// must be discovered by enumeration, not by reading the caller's ledger.
-    /// Returns the first owner found. Best-effort and fail-open: a missing dir,
-    /// an unreadable/corrupt ledger, or no claim anywhere yields `None`, which
-    /// the guard treats as "no owner → never block". This runs only on the shell
-    /// path (one bounded dir scan per command), never a hot loop.
+    /// The main-tree owner records its claim in its own ledger, which may
+    /// differ from the caller's. Unreadable ledgers provide no claim.
     pub(crate) fn scan_main_tree_owner(
         &self,
         profile_data_dir: &std::path::Path,
     ) -> Option<String> {
         let dir = Self::goal_ledger_dir(profile_data_dir);
         let entries = std::fs::read_dir(&dir).ok()?;
-        // #34c — pick the EARLIEST claim ACROSS ledgers, never the first
-        // directory entry: `read_dir` order is inode/allocation order, so
-        // with two goals each claiming in their OWN ledger (kv_put OR IGNORE
-        // is first-writer-wins only WITHIN one file), the old scan returned
-        // whichever .db the OS listed first — nondeterministic (CI red,
-        // local green). Fix: compare claim timestamps (earliest wins); ties
-        // broken by goal id lexicographic order (a deterministic, documented
-        // tiebreak — identical ms claims are a same-clock race, and a stable
-        // order beats coin-flipping).
+        // First-writer precedence is local to each file. Across ledgers choose the
+        // earliest claim, breaking timestamp ties by goal ID for deterministic results.
         let mut earliest: Option<(i64, String)> = None;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -3565,12 +2608,8 @@ impl InProcessAgentOrchestrator {
         earliest.map(|(_, owner)| owner)
     }
 
-    /// #20b — record `goal_id` as the first goal to land a non-default
-    /// branch on the main tree. First-writer-wins: when the tree already has
-    /// an owner the incumbent's id is kept (and logged), so a second goal
-    /// branching the main tree later cannot silently take sovereignty. The
-    /// claim is persisted through the goal's own ledger, so it is recovered
-    /// by any process that reopens the ledger after a restart.
+    /// Record a first-writer claim in the goal's ledger so main-tree
+    /// ownership survives a process restart.
     pub(crate) fn claim_main_tree_owner(&self, profile_data_dir: &std::path::Path, goal_id: &str) {
         let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
         if let Err(error) = std::fs::create_dir_all(&ledger_dir) {
@@ -3601,19 +2640,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// #20b — wire the shell tool's main-tree sovereignty provider for this
-    /// profile. Installed once per profile runtime; the closure is
-    /// process-global (the shell tool consults one provider) so it re-reads
-    /// the main-tree branch and the caller-bound goal's ledger on EVERY shell
-    /// execution, never caching a stale owner or branch. When the main tree
-    /// sits on a non-default branch and the bound goal is not yet the owner,
-    /// this also best-effort CLAIMS the owner for that goal — the "first goal
-    /// to land a branch on the main tree" rule.
-    ///
-    /// `main_tree_root` is the session workspace root (the shared main tree).
-    /// Fail-open throughout: a non-git tree, an unreadable branch, or a
-    /// missing ledger simply yields no owner, and the guard stays out of the
-    /// way — exactly the solo-CLI / single-goal default.
+    /// Re-read the branch and ownership on each shell invocation. The process-wide
+    /// provider can serve different bound goals as the shared tree changes.
     pub(crate) fn install_main_tree_sovereignty(
         profile_data_dir: std::path::PathBuf,
         main_tree_root: std::path::PathBuf,
@@ -3622,7 +2650,6 @@ impl InProcessAgentOrchestrator {
         octos_agent::tools::shell::set_main_tree_sovereignty_provider(Some(std::sync::Arc::new(
             move |caller_goal_id: Option<&str>| {
                 let root = main_tree_root.clone();
-                // Read the main tree's CURRENT branch (fail-open on any error).
                 let branch = std::process::Command::new("git")
                     .arg("-C")
                     .arg(&root)
@@ -3633,20 +2660,13 @@ impl InProcessAgentOrchestrator {
                     .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
                     .filter(|b| !b.is_empty());
                 let orchestrator = default_agent_orchestrator();
-                // If the tree is on a non-default branch and the CALLER's goal
-                // is bound, that goal is the one working the tree — claim it
-                // (first-writer-wins) so later cross-goal checkouts are refused.
+                // A bound caller working a non-default branch can claim the main tree.
+                // Existing claims keep their precedence.
                 if let (Some(b), Some(goal)) = (branch.as_deref(), caller_goal_id) {
                     if b != "main" && b != "master" {
                         orchestrator.claim_main_tree_owner(&profile_data_dir_for_closure, goal);
                     }
                 }
-                // The owner is recorded in SOME goal's ledger (whichever goal
-                // first branched the tree) — the caller is usually a DIFFERENT
-                // goal, so reading only the caller's ledger would miss it. Scan
-                // the goal-ledgers dir for any recorded owner (first found
-                // wins; ledger_kv is first-writer-wins per-ledger, and a single
-                // tree has one true owner, so any hit is authoritative).
                 let owner_goal_id =
                     orchestrator.scan_main_tree_owner(&profile_data_dir_for_closure);
                 Some(octos_agent::tools::shell::MainTreeSovereigntyContext {
@@ -3659,16 +2679,8 @@ impl InProcessAgentOrchestrator {
         )));
     }
 
-    /// #2056 round 2 (H2b) — the goal BOUND to this session, whatever its
-    /// status. [`Self::active_goal_id`] additionally requires `active`, which
-    /// is right for recording NEW work and wrong for reconciling work that has
-    /// already been recorded: a paused, blocked, budget-limited or completed
-    /// goal keeps its ledger, and its stranded task rows are still wrong.
-    /// `budget_limited` in particular is not an edge case — a goal that spends
-    /// its budget sits there for the rest of its life.
-    ///
-    /// A CLEARED goal has no record at all (`clear_goal` REMOVES it from the
-    /// state map), so this returns `None` for it without a status test.
+    /// A paused or completed goal can still own stranded task rows.
+    /// Reconciliation therefore resolves the binding at any status.
     pub(crate) fn bound_goal_id(
         &self,
         session_id: &SessionKey,
@@ -3680,40 +2692,8 @@ impl InProcessAgentOrchestrator {
         (goal.profile_id == profile_id).then(|| goal.goal_id.clone())
     }
 
-    /// #1650 — charge an *interactive* (user-driven) turn's token spend
-    /// against the session's active goal so the goal chip's token
-    /// counter climbs while the user works.
-    ///
-    /// Unlike [`Self::record_goal_turn`] (the autonomous-continuation
-    /// accountant) this touches ONLY the accounting fields the user
-    /// watches climb — `tokens_used`, `time_used_seconds`,
-    /// `updated_at_ms` — and deliberately does NOT advance
-    /// `continuations_used`, `last_continued_at_ms`, the sliding rate
-    /// window, or the completion sentinel. Interactive turns are not
-    /// continuations: folding them into the recurrence machinery would
-    /// corrupt the autonomous fire cadence and the hourly cap.
-    ///
-    /// When the charge crosses `token_budget` it DOES flip the goal to
-    /// `budget_limited` and enqueue the one-shot wrap-up (via the shared
-    /// [`enqueue_goal_wrap_up`], exactly as `record_goal_turn` does).
-    /// The flip is required, not cosmetic: an ALREADY-QUEUED
-    /// `GoalContinue` is admitted by the drain-time schedulability check
-    /// solely because the goal is still `active`
-    /// ([`goal_policy_allows_fire`] only gates the *enqueue* path on the
-    /// token count), so without the status flip one more autonomous turn
-    /// would fire after exhaustion.
-    ///
-    /// Charges the goal keyed to `session_id` only when it is `active`
-    /// AND `goal.profile_id == profile_id`. The profile match mirrors
-    /// `record_goal_turn` and is a hard isolation requirement: an
-    /// unprofiled/shared session key can be driven by a different
-    /// authenticated profile than the one that owns the goal, so an
-    /// unmatched charge would both miscount and leak the goal snapshot
-    /// across tenants. Returns a `SessionGoalUpdated`-shaped wire value
-    /// so the caller can push a live notification and refresh the
-    /// TUI/web goal chip; `None` when the session has no active goal for
-    /// `profile_id` (the common interactive case) or the turn spent
-    /// nothing.
+    /// Interactive turns consume goal tokens and time without advancing the
+    /// autonomous schedule or its hourly continuation limit.
     pub(crate) fn charge_active_goal_tokens(
         &self,
         session_id: &SessionKey,
@@ -3721,12 +2701,8 @@ impl InProcessAgentOrchestrator {
         expected_goal_id: &str,
         tokens_consumed: u64,
         elapsed_seconds: u64,
-        // #2083 — profile data dir for the additive ledger settle of this
-        // charge; `None` skips the durable settle.
         ledger_data_dir: Option<&Path>,
     ) -> Option<Value> {
-        // Turn charges keep the strict active-only gate — `false` here means
-        // every pre-existing caller is byte-identical in behavior.
         self.charge_goal_tokens_gated(
             session_id,
             profile_id,
@@ -3738,19 +2714,8 @@ impl InProcessAgentOrchestrator {
         )
     }
 
-    /// Shared charge body for [`Self::charge_active_goal_tokens`] (turn
-    /// charges, `allow_budget_limited = false`) and
-    /// [`Self::charge_goal_verifier_usage`] (`true`).
-    ///
-    /// #1935 codex blocker — `allow_budget_limited`: each sentinel path
-    /// charges the TURN's spend first; when that flip crosses the budget the
-    /// goal is `budget_limited` by the time the verifier's own usage lands,
-    /// and the strict active-only gate would silently drop the verifier
-    /// charge exactly when the budget matters most. `budget_limited` is an
-    /// accounting freeze for SCHEDULING (no further autonomous fires), not a
-    /// ledger freeze — the verifier ran as part of concluding an active
-    /// goal's turn, so its spend must still count. `complete` / `blocked` /
-    /// `paused` goals never accrue on either path.
+    /// The turn's charge can exhaust the budget before its verifier returns.
+    /// Allow verifier spend to settle on that same budget-limited goal.
     #[allow(clippy::too_many_arguments)]
     fn charge_goal_tokens_gated(
         &self,
@@ -3760,45 +2725,26 @@ impl InProcessAgentOrchestrator {
         tokens_consumed: u64,
         elapsed_seconds: u64,
         allow_budget_limited: bool,
-        // #2083 — profile data dir for the additive ledger settle; `None`
-        // skips the durable settle (the in-memory charge still lands).
         ledger_data_dir: Option<&Path>,
     ) -> Option<Value> {
         if tokens_consumed == 0 && elapsed_seconds == 0 {
             return None;
         }
-        // #1966 (#1666 family) — resolve the cwd-SCOPED goal key. The caller
-        // passes the plain wire session id; under `appui.sessions_in_cwd` the
-        // goal record lives under `<wire>\0~cwd-<scope>`, so the previous raw
-        // lookup silently skipped the charge on the DEFAULT coding-session
-        // path: the turn BOUND to the goal (via the re-scoping
-        // `active_goal_id`) but never charged it — no tokens_used growth, no
-        // budget_limited flip, no chip event. `scoped_goal_key` is a no-op
-        // for an already-scoped key (the scope registry is keyed by wire ids
-        // only), so callers that pass a scoped key stay correct.
+        // Resolve the wire ID to the folder key used at goal creation so
+        // accounting reaches the turn's bound workspace.
         let key = self.scoped_goal_key(session_id);
         let now = now_ms();
         let now_system = SystemTime::now();
         let mut state = self.state();
-        // The live record is chargeable only when it exists, belongs to this
-        // profile (isolation — never charge or leak a goal owned by a
-        // different profile on a shared session key), AND is the same
-        // incarnation the caller bound at TURN START (a mid-turn
-        // clear+recreate must not charge the replacement).
+        // Match both profile and turn-start identity. A shared wire or a
+        // mid-turn replacement must never receive another goal's spend.
         let live_chargeable = state
             .goals
             .get(&key)
             .is_some_and(|goal| goal.profile_id == profile_id && goal.goal_id == expected_goal_id);
         if !live_chargeable {
-            // #2064(b) — the bound goal may have been CLEARED (absent) or
-            // cleared and REPLACED (identity mismatch — #2066 round 2, codex
-            // R1b: this branch used to drop the old goal's cost outright)
-            // while this turn was in flight: settle the charge into the
-            // parked tombstone keyed by the charge's OWN goal_id
-            // (profile-checked inside the accrual) so the cleared row's
-            // recorded cost stays true. Deliberately NO wire event, NO
-            // wrap-up, NO continuation — the goal is gone for the client and
-            // terminal for scheduling.
+            // A cleared goal can still accrue its bound turn's charge. It has no
+            // live client goal to repaint or schedule.
             let settle = accrue_cleared_goal_tombstone_charge(
                 &mut state,
                 &key,
@@ -3817,11 +2763,6 @@ impl InProcessAgentOrchestrator {
             .goals
             .get_mut(&key)
             .expect("live_chargeable checked the record exists under this lock");
-        // Only an actively-accruing goal advances on a TURN charge. A paused /
-        // budget_limited / complete goal must not creep forward on a stray
-        // interactive turn. The verifier charge (`allow_budget_limited`)
-        // additionally admits `budget_limited` — see the doc comment above —
-        // but never complete/blocked/paused.
         let status_ok =
             goal.status == "active" || (allow_budget_limited && goal.status == "budget_limited");
         if !status_ok {
@@ -3830,13 +2771,8 @@ impl InProcessAgentOrchestrator {
         goal.updated_at_ms = now;
         goal.tokens_used = goal.tokens_used.saturating_add(tokens_consumed);
         goal.time_used_seconds = goal.time_used_seconds.saturating_add(elapsed_seconds);
-        // Budget exhaustion: flip to `budget_limited` and enqueue the
-        // one-shot wrap-up, mirroring `record_goal_turn_internal` minus
-        // the continuation/rate-window bumps that only apply to
-        // autonomous turns. The flip STOPS an already-queued
-        // `GoalContinue` from draining past the cap (drain-time
-        // schedulability gates on `status == "active"`, not on the live
-        // token count).
+        // Drain checks the goal's status. Crossing the token cap must change
+        // that status even if a continuation is already queued.
         let goal_id = goal.goal_id.clone();
         let wrap_up_prompt = {
             let exhausted = goal.token_budget > 0
@@ -3863,15 +2799,11 @@ impl InProcessAgentOrchestrator {
         }
         let snapshot = goal.clone();
         let profile_for_event = snapshot.profile_id.clone();
-        // #1966 — persist and enqueue under the SCOPED key: the supervisor
-        // group id and any wrap-up continuation must address the same record
-        // the map holds, or restart/drain would resolve a different goal.
+        // Persist the goal and its wrap-up under the same scoped key so restore
+        // and drain resolve the same record.
         persist_goal_state(&state, &key, &snapshot, false);
-        // The additive writer exclusively owns this delta. The base captured
-        // below excludes all deltas handed to that writer, including earlier
-        // turns and verifier calls, so any later transition snapshot commutes
-        // with this offload instead of replaying it. The profile check above
-        // proves the caller's dir is the goal owner's ledger root.
+        // Exclude all offloaded deltas from the stable base so a later
+        // transition cannot count earlier verifier or turn spend twice.
         if let Some(profile_dir) = ledger_data_dir {
             Self::offload_goal_charge_delta(
                 goal_ledger_row(&snapshot),
@@ -3883,13 +2815,11 @@ impl InProcessAgentOrchestrator {
         if let Some(prompt) = wrap_up_prompt {
             enqueue_goal_wrap_up(&mut state, &key, &snapshot, prompt, now_system);
         }
-        // #1959 (codex #1) — stamp the generation like every other goal-event
-        // producer so the send guard can order this token-charge update.
-        // #2065: watermark identity = the scoped key this charge mutated
-        // under (per-scope guard streams).
+        // Order updates by the scope actually charged. Several folders can
+        // share the wire ID carried in the client event.
         let generation = next_goal_event_generation(&mut state, &key);
-        // #1966 — the event carries the WIRE key: clients key goal chips by
-        // the wire session id, never the internal scoped storage form.
+        // Goal chips use wire IDs even when their backing records have
+        // folder-scoped storage keys.
         Some(json!({
             "session_id": wire_key_from_goal_key(&key),
             "profile_id": profile_for_event,
@@ -3899,37 +2829,14 @@ impl InProcessAgentOrchestrator {
         }))
     }
 
-    /// #1958 / #1935 — fold a goal-completion VERIFIER call's token usage
-    /// into the goal's `tokens_used`. The verifier makes a real LLM call at
-    /// every verifier site — the three sentinel accountants (SessionActor
-    /// gateway, AppUI autonomous, AppUI interactive) AND the `goal_update`
-    /// tool, which since codex round 5 charges DIRECTLY through this method
-    /// too (its former `ToolResult.tokens_used` stamp rode turn totals into
-    /// the active-only post-turn charge and was rejected exactly when the
-    /// tool had just completed the goal). This is the single goal-side
-    /// charge route for verifier spend.
-    ///
-    /// Interactive-shaped charge (delegates to the shared
-    /// [`Self::charge_goal_tokens_gated`] body): input+output tokens only, no
-    /// elapsed seconds, no continuation / rate-window side effects. Callers
-    /// must charge BEFORE [`Self::maybe_complete_goal_from_model`] — a goal
-    /// that has flipped to `complete` can no longer be charged. No-op when
-    /// the caller holds no goal binding (`expected_goal_id` is `None` — the
-    /// binding is what rejects a mid-verify goal replacement) or the verifier
-    /// reported zero usage (the provider-error fail-safe path).
-    ///
-    /// #1935 codex blocker — charges with `allow_budget_limited = true`: the
-    /// sentinel paths charge the TURN first, and when that flips the goal to
-    /// `budget_limited` the verifier's own spend must still land (the strict
-    /// active-only gate would drop it exactly at the budget boundary).
+    /// Charge each verifier call before applying its verdict. Completion closes
+    /// accounting, and a turn that just exhausted its budget still owes verifier spend.
     pub(crate) fn charge_goal_verifier_usage(
         &self,
         session_id: &SessionKey,
         profile_id: &str,
         expected_goal_id: Option<&str>,
         usage: &octos_llm::TokenUsage,
-        // #2083 — profile data dir for the additive ledger settle of this
-        // charge; `None` skips the durable settle.
         ledger_data_dir: Option<&Path>,
     ) -> Option<Value> {
         let expected_goal_id = expected_goal_id?;
@@ -3948,60 +2855,8 @@ impl InProcessAgentOrchestrator {
         )
     }
 
-    // ── evo-goal-verifier: bounded verification wrapper (spec v4 Decision 1) ──
-
-    /// The single shared recovery entry for goal-completion verification.
-    ///
-    /// v4 layering: the FREE function
-    /// ([`run_goal_completion_verifier_with_usage`]) performs exactly ONE
-    /// provider call and classifies it; this wrapper owns everything that
-    /// needs orchestrator state — the persistent same-evidence gate, the
-    /// per-attempt charge, the budget gate, the ≤2-attempt retry loop and
-    /// the ledger append. All four call sites (goal_update tool, the two
-    /// ui-protocol sentinels, the session-actor sentinel) route through
-    /// here so the gate/charge/append logic exists exactly once.
-    ///
-    /// Order of operations (gate precedence is deliberate — read failure
-    /// fail-closes BEFORE any cooldown logic, because an unreadable ledger
-    /// cannot be trusted to gate anything):
-    /// 1. compute `evidence_digest` (domain-labelled, length-bounded) and
-    ///    the full `VerifierScope` (data_dir storage identity + cwd-scoped
-    ///    session + profile + goal_id — VG-SCOPE: the persistent path and
-    ///    every record are bound to the whole tuple, so another session /
-    ///    profile can never replay this scope's durable Done);
-    /// 2. read the ledger — IO error / truncated tail / unknown version /
-    ///    foreign scope or goal_id → fail-closed diagnostic (no new chat,
-    ///    no Done, goal stays open);
-    /// 3. no matching (scope, digest) record → proceed; the persistent
-    ///    path also consults the in-process overlay (a previous append
-    ///    failure on this scope+digest replays inside the infra cooldown
-    ///    instead of re-spending against the same bad storage);
-    /// 4. semantic outcomes (done / insufficient_evidence /
-    ///    invalid_response) → replay permanently (idempotent verdicts);
-    /// 5. infra outcomes (call_failed / empty_response) → replay only
-    ///    within the 10-minute cooldown; after it a new call is allowed
-    ///    (a recovered provider must not stay wedged by a stale transient
-    ///    record);
-    /// 6. per-scope in-flight reservation (single-flight) — two concurrent
-    ///    gate misses share one provider call (NOT an append mutex, and no
-    ///    orchestrator state lock is held across the await);
-    /// 7. VG-PREFLIGHT: with a data_dir, prove the ledger is appendable
-    ///    (create dirs, open create+append, sync) BEFORE any provider
-    ///    chat — unusable storage fail-closes with 0 chats / 0 attempts /
-    ///    0 charge, no matter how often it is called;
-    /// 8. attempt 1 → charge its usage immediately → budget gate
-    ///    (`goal.status == active`, snapshot-bound goal_id) → retry once
-    ///    only for retryable CallFailed / EmptyResponse;
-    /// 9. append the outcome; write failure fail-closes (a Done that
-    ///    cannot be persisted is reported as a diagnostic failure, the
-    ///    goal stays open — the attempt's usage is already charged, which
-    ///    is the honest cost of the real call that happened) and is
-    ///    mirrored into the overlay so the SAME bad storage is not
-    ///    re-spent on every call.
-    ///
-    /// A truncated-tail ledger does NOT self-heal: fail-closed here is an
-    /// intentional one-time manual intervention point (repair or remove the
-    /// jsonl). The diagnostic names the path so operators can act on it.
+    /// Replay verdicts for the same scope and evidence. Unreadable storage
+    /// keeps the goal open, and transient failures replay only during cooldown.
     pub(crate) async fn verify_goal_completion_bounded(
         &self,
         session_id: &SessionKey,
@@ -4018,21 +2873,10 @@ impl InProcessAgentOrchestrator {
         let digest = verifier_evidence_digest(&snapshot.objective, evidence, snapshot.revision);
         let scope = self.verifier_scope(data_dir, session_id, profile_id, &snapshot.goal_id);
 
-        // ── single-flight — outer defect ①/④: a REAL per-scope async mutex.
-        // The registry's std map lock is held ONLY for the get-or-insert
-        // clone (never across an await); the returned owned guard IS held
-        // across the whole gate-read → preflight → attempts → append
-        // section. A second caller for the SAME scope parks on
-        // `lock_owned().await`, then re-reads the gate INSIDE the lock — it
-        // sees the first caller's freshly appended record and replays it
-        // instead of issuing a second provider chat. Different scopes
-        // (session / profile / goal_id / data_dir) never wait on each
-        // other. No raw pointers, no no-op RAII counter guard.
+        // Hold the per-scope guard from lookup through append. A waiter then observes
+        // the completed record before deciding whether to spend another provider call.
         let _scope_guard = verifier_scope_guard(&scope.fingerprint).await;
 
-        // Read gate INSIDE the async lock (outer defect ④: the old code
-        // read the gate before reserving, so two concurrent callers could
-        // both see Miss and both chat).
         match self.verifier_gate_lookup(data_dir, &scope, &digest).await {
             VerifierGateLookup::FailClosed(diagnostic) => {
                 return GoalVerifierOutcome {
@@ -4047,8 +2891,8 @@ impl InProcessAgentOrchestrator {
                 };
             }
             VerifierGateLookup::Replay(record) => {
-                // Replay: no new call, no charge, usage=0/attempts=0, the
-                // historical source ts is surfaced for the caller.
+                // Replaying a verdict incurs no new usage. Preserve the source
+                // timestamp so callers can identify the cached result.
                 return GoalVerifierOutcome {
                     verdict: record.verdict,
                     kind: record.kind,
@@ -4061,12 +2905,8 @@ impl InProcessAgentOrchestrator {
             VerifierGateLookup::Miss => {}
         }
 
-        // ── VG-PREFLIGHT: with a data_dir, prove the ledger is appendable
-        // BEFORE any provider chat (still inside the single-flight guard).
-        // Unusable storage fail-closes here with zero spend — previously
-        // the IO checks only ran at append time, AFTER the chat, so a
-        // read-only ledger dir was paid one provider call per invocation
-        // forever.
+        // Check appendability before spending tokens. Repeated verification
+        // against an unusable ledger should incur no provider cost.
         if let Some(data_dir) = data_dir {
             let ledger_path = verifier_ledger_path(data_dir, &scope.fingerprint);
             if let Err(diagnostic) = verifier_ledger_preflight(data_dir, &ledger_path).await {
@@ -4083,9 +2923,8 @@ impl InProcessAgentOrchestrator {
             }
         }
 
-        // ── bounded loop: at most TWO single calls. Retry only for
-        // retryable CallFailed or EmptyResponse, and only while the goal is
-        // still active after the previous per-attempt charge.
+        // A transient provider failure permits one retry only if the same goal
+        // remains active after accounting.
         let mut attempts: u32 = 0;
         let mut usage = octos_llm::TokenUsage::default();
         let (verdict, outcome_kind, missing_evidence, call_error, record_reason);
@@ -4097,8 +2936,8 @@ impl InProcessAgentOrchestrator {
                 evidence,
             )
             .await;
-            // Per-attempt charge BEFORE the budget decision (spec v4):
-            // the attempt's tokens are real spend the moment it returns.
+            // Charge each attempt before checking the remaining budget so a retry
+            // cannot spend past a newly exhausted goal.
             let _ = self.charge_goal_verifier_usage(
                 session_id,
                 profile_id,
@@ -4118,13 +2957,8 @@ impl InProcessAgentOrchestrator {
             if retry {
                 continue;
             }
-            // PR-2273 P2-③: an InvalidResponse verdict carries its bounded
-            // raw-quote reason ONLY in `NotDone.reason`. Persist it into
-            // the NEW `reason` column (ROOT #1: NOT `missing_evidence` —
-            // that field keeps its parser semantics and stuffing a
-            // protocol error there would disguise it as missing evidence).
-            // The reader prefers `reason`, then falls back to the v3
-            // legacy columns (missing_evidence → error → outcome).
+            // Preserve the protocol error in the verdict reason. The missing-evidence
+            // field is reserved for the verifier's evidence assessment.
             record_reason = match (&call.verdict, call.kind) {
                 (
                     GoalCompletionVerdict::NotDone { reason },
@@ -4139,7 +2973,6 @@ impl InProcessAgentOrchestrator {
             break;
         }
 
-        // ── append the outcome (fail-closed on write error).
         let ts_ms = current_epoch_ms();
         if let Err(diagnostic) = self
             .verifier_ledger_append(
@@ -4174,14 +3007,8 @@ impl InProcessAgentOrchestrator {
             )
             .await
         {
-            // Composite outcome (k3 round-3 suggestion B): a Done verdict
-            // that could not be persisted is NOT reported as success — the
-            // gate would then replay a Done the ledger never stored. The
-            // failure is mirrored into the in-process overlay (infra class,
-            // 10-minute cooldown) so the SAME bad storage is not paid a
-            // fresh provider call on every invocation (VG-PREFLIGHT covers
-            // the common open-failure case before any chat; this covers
-            // write/flush/sync failures the preflight cannot detect).
+            // A verdict whose append failed cannot complete the goal. Cache the failure
+            // locally so the same storage fault does not repeatedly incur spend.
             if data_dir.is_some() {
                 verifier_memory_cache_insert(
                     &scope.fingerprint,
@@ -4218,10 +3045,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// The full real scope of one verification (VG-SCOPE): data_dir storage
-    /// identity + cwd-scoped session + profile + goal_id, fingerprinted
-    /// once. Used for the ledger path, the record's `scope` field, the
-    /// single-flight registry key and the memory-cache key.
+    /// Use one scope fingerprint for the file, its records, locking and replay.
+    /// It includes the storage root as well as session, profile and goal.
     fn verifier_scope(
         &self,
         data_dir: Option<&std::path::Path>,
@@ -4241,20 +3066,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// Retry gate for the verifier's second attempt (spec v4 Decision 3,
-    /// status-based): `true` only when the goal bound to the snapshot is
-    /// still `active`. The charge return value is deliberately NOT consulted
-    /// — it has five `None` branches that do not mean "not exhausted".
-    /// The goal must STILL be the exact incarnation the verifier snapshotted.
-    /// Three outer-review fixes over the original body:
-    /// 1. The lookup must go through `scoped_goal_key` — the goal store is
-    ///    keyed by the cwd-scoped key (#1666), so a scoped session's goal is
-    ///    INVISIBLE under its bare wire id (the old bare `get(session_id)`
-    ///    always returned false for scoped sessions... when the wire key
-    ///    itself held a DIFFERENT goal it could even gate on the wrong goal).
-    /// 2. Identity is the full snapshot (goal_id + objective + revision), not
-    ///    merely (id, status): a second chat is only safe when the goal the
-    ///    user sees is still the goal the first attempt judged.
+    /// Retry requires the same active goal, objective and revision. The charge result
+    /// alone cannot distinguish exhaustion from other reasons to skip accounting.
     fn goal_status_is_active(
         &self,
         session_id: &SessionKey,
@@ -4276,9 +3089,8 @@ impl InProcessAgentOrchestrator {
             .unwrap_or(false)
     }
 
-    /// Read-side gate: look up the last record for (scope, digest) — must
-    /// be called while holding the scope's single-flight guard, so a
-    /// concurrent same-scope caller re-reads AFTER the first one's append.
+    /// Look up the evidence under the scope guard so a concurrent verification's
+    /// append is visible before a cache miss can start another call.
     async fn verifier_gate_lookup(
         &self,
         data_dir: Option<&std::path::Path>,
@@ -4286,13 +3098,8 @@ impl InProcessAgentOrchestrator {
         digest: &str,
     ) -> VerifierGateLookup {
         let Some(data_dir) = data_dir else {
-            // No data_dir — legacy ephemeral session: a REAL in-memory
-            // cache keyed by (full scope fingerprint, digest) (outer
-            // defect ②). The second call with identical evidence replays
-            // attempts=0/usage=0 instead of re-chattering. Explicitly NOT
-            // restart-durable — annotated as such, never claimed
-            // persistent. Same infra cooldown semantics as the JSONL path
-            // (outer fix ②).
+            // Ephemeral sessions share the same replay and cooldown rules for the
+            // lifetime of this process.
             return verifier_memory_cache_lookup(&scope.fingerprint, digest);
         };
         let path = verifier_ledger_path(data_dir, &scope.fingerprint);
@@ -4308,12 +3115,8 @@ impl InProcessAgentOrchestrator {
                 ));
             }
         };
-        // Parse strictly (outer defect ③ + VG-SCOPE): an unparseable tail
-        // line, an unknown `version`, a record whose `scope` fingerprint or
-        // `goal_id` does not belong in this file, or an unknown `outcome`
-        // string is a fail-closed condition (never fall back to an old
-        // Done; never accept a foreign scope's/goal's Done; never map
-        // unknown outcomes onto InsufficientEvidence).
+        // Validate the entire ledger before replaying a verdict. Even an
+        // unrelated corrupt record makes a cached completion unsafe to trust.
         let mut last_for_digest: Option<VerifierLedgerRecord> = None;
         for (idx, line) in bytes.split(|b| *b == b'\n').enumerate() {
             if line.is_empty() {
@@ -4348,11 +3151,8 @@ impl InProcessAgentOrchestrator {
                 }
             };
             if record.scope != scope.fingerprint {
-                // Every line in `<scope-fingerprint>.jsonl` must belong to
-                // that exact scope (data_dir identity + cwd-scoped session
-                // + profile + goal_id). A foreign scope means the file was
-                // merged, moved, hard-linked or tampered with — fail closed
-                // rather than accept another session's/profile's Done.
+                // Every record must belong to the scope named by the file. A copied
+                // record cannot authorize another session's completion.
                 return VerifierGateLookup::FailClosed(format!(
                     "verifier ledger line {} carries a scope foreign to this ledger ({}): refusing to verify; repair or remove the file",
                     idx + 1,
@@ -4360,10 +3160,6 @@ impl InProcessAgentOrchestrator {
                 ));
             }
             if record.goal_id != scope.goal_id {
-                // Belt-and-braces under the scope check: the goal_id text
-                // must also match. A foreign goal_id means the file was
-                // merged, moved or tampered with — fail closed rather than
-                // accept another goal's Done.
                 return VerifierGateLookup::FailClosed(format!(
                     "verifier ledger line {} carries goal_id {:?} foreign to this ledger ({}, {}): refusing to verify; repair or remove the file",
                     idx + 1,
@@ -4390,8 +3186,8 @@ impl InProcessAgentOrchestrator {
             if record.evidence_digest != digest {
                 continue;
             }
-            // Infra outcomes replay only within the cooldown window;
-            // semantic outcomes replay permanently.
+            // Provider failures expire so recovery permits a new attempt. Semantic
+            // verdicts remain valid for the same evidence.
             if record.outcome == "call_failed" || record.outcome == "empty_response" {
                 let age_ms = current_epoch_ms().saturating_sub(record.ts_ms);
                 if age_ms > VERIFIER_INFRA_COOLDOWN_MS {
@@ -4402,11 +3198,8 @@ impl InProcessAgentOrchestrator {
         }
         match last_for_digest {
             None => {
-                // No replayable ledger record: consult the in-process
-                // overlay — a previous append FAILURE on this scope+digest
-                // is remembered there (infra class, 10-minute cooldown) so
-                // storage that cannot persist is not paid a fresh provider
-                // call on every invocation.
+                // An append failure may exist only in the process cache. Honor its
+                // cooldown even when disk has no replayable record.
                 verifier_memory_cache_lookup(&scope.fingerprint, digest)
             }
             Some(record) => {
@@ -4415,20 +3208,15 @@ impl InProcessAgentOrchestrator {
                     "call_failed" => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::CallFailed),
                     "empty_response" => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::EmptyResponse),
                     "invalid_response" => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::InvalidResponse),
-                    // The outcome string was validated against the five
-                    // known values above, so this arm is exactly
-                    // "insufficient_evidence" — never a silent fallback for
-                    // unknown outcomes (outer defect ③).
+                    // Validation above leaves insufficient evidence as the only remaining
+                    // outcome.
                     _ => Some(crate::autonomy::goal_loop_runtime::GoalVerifierFailureKind::InsufficientEvidence),
                 };
                 let verdict = if kind.is_none() {
                     GoalCompletionVerdict::Done
                 } else {
-                    // PR-2273 P2-③ reader: prefer the persisted bounded
-                    // `reason` (new rows), then the v3 legacy fallbacks —
-                    // missing_evidence (insufficient_evidence rows),
-                    // error (call_failed rows), bare outcome (old
-                    // invalid_response rows carry no detail).
+                    // Older rows can carry the explanation in missing evidence or the
+                    // provider error when no separate verdict reason was recorded.
                     GoalCompletionVerdict::NotDone {
                         reason: record
                             .reason
@@ -4447,9 +3235,6 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// Append one record to the per-scope verifier ledger JSONL (fail-closed
-    /// on any IO error — the caller surfaces the diagnostic and keeps the
-    /// goal open).
     async fn verifier_ledger_append(
         &self,
         data_dir: Option<&std::path::Path>,
@@ -4458,20 +3243,12 @@ impl InProcessAgentOrchestrator {
         cached: CachedVerdict,
     ) -> Result<(), String> {
         let Some(data_dir) = data_dir else {
-            // No data_dir — legacy ephemeral session: remember the verdict
-            // in the REAL in-memory cache (outer defect ②) keyed by
-            // (full scope fingerprint, digest). Non-durable by construction
-            // (process-local); never claimed persistent.
             verifier_memory_cache_insert(&scope.fingerprint, &record.evidence_digest, cached);
             return Ok(());
         };
         let path = verifier_ledger_path(data_dir, &scope.fingerprint);
-        // Append-time IO recheck (brief ⑤). The wrapper already ran
-        // `verifier_ledger_preflight` BEFORE any provider chat; this is the
-        // same check re-run at append time so a data_dir that broke between
-        // preflight and append is still fail-closed. Creation/recording
-        // failure is fail-closed (the caller turns the Err into a NotDone
-        // diagnostic, preserving usage, never reporting Done).
+        // Storage can fail between preflight and append. Propagate the failure
+        // so the caller keeps the goal open after charging the real attempt.
         if let Err(err) = tokio::fs::create_dir_all(data_dir).await {
             return Err(format!(
                 "verifier data dir create failed ({}): {err}",
@@ -4511,11 +3288,8 @@ impl InProcessAgentOrchestrator {
         file.write_all(&line)
             .await
             .map_err(|err| format!("verifier ledger write failed ({}): {err}", path.display()))?;
-        // Durable completion point (brief ⑤): the append is not 'recorded'
-        // until the bytes are flushed AND synced to the storage device. A
-        // crash between write_all and sync could otherwise lose a Done
-        // verdict while the caller already reported it. Sync failure is
-        // fail-closed like every other IO failure here.
+        // Report a durable verdict only after flushing and syncing the record.
+        // A buffered append can still disappear on restart.
         file.flush()
             .await
             .map_err(|err| format!("verifier ledger flush failed ({}): {err}", path.display()))?;
@@ -4525,11 +3299,6 @@ impl InProcessAgentOrchestrator {
         Ok(())
     }
 
-    /// #979 / M15-C2 — after a goal-driven turn finishes, re-queue
-    /// another continuation only if the runtime is idle AND the
-    /// per-goal policy still allows another fire. This is the
-    /// recurring path that keeps an active goal alive without
-    /// burst-firing or busy-looping.
     pub(crate) fn maybe_enqueue_goal_after_turn(
         &self,
         session_id: &SessionKey,
@@ -4548,32 +3317,8 @@ impl InProcessAgentOrchestrator {
             .unwrap_or(false)
     }
 
-    /// PR #1324 follow-up — enqueue a synthetic recovery continuation for a
-    /// failed `spawn_only` task.
-    ///
-    /// The per-turn registry's `TaskSupervisor` outlives the turn (background
-    /// tokio::spawn tasks may fail AFTER the turn terminates), and on the WS
-    /// path the connection itself may have closed before the failure
-    /// surfaces. The survivor in every runtime mode is the in-process master
-    /// continuation queue, so we enqueue an
-    /// `External("spawn_only_failure")` request carrying the recovery fields
-    /// in metadata. `master_continuation_prompt` recognises the kind and
-    /// renders the `[system-internal] Your previous ...` body via the shared
-    /// [`crate::session_actor::build_recovery_prompt_body`] formatter.
-    ///
-    /// #2020: BOTH runtime modes now call this. It is reached two ways —
-    /// directly from `on_failure` (which is what re-delivers a
-    /// *fail-before-ack* failure once the deferred synth-ack stash drains,
-    /// the case the unified `on_terminal` sink prompt-suppresses because the
-    /// ack had not been recorded when its event was built), and from
-    /// [`route_terminal_event_to_continuation_queue`] for an already-acked
-    /// failure. Both carry the SAME dedupe key, so the pair collapses to one
-    /// continuation; the scheduler's recently-claimed guard closes the drain
-    /// race between them.
-    ///
-    /// The dedupe key is keyed on `task_id` so repeated `mark_failed`
-    /// calls (live + cascade-fail, idempotent re-marks) collapse onto a
-    /// single queued continuation.
+    /// A spawn failure can outlive the turn or connection. Immediate and deferred
+    /// acknowledgement paths share a task key so they schedule one recovery turn.
     pub(crate) fn enqueue_spawn_only_failure_continuation(
         &self,
         session_id: &SessionKey,
@@ -4606,12 +3351,8 @@ impl InProcessAgentOrchestrator {
             );
         }
         if !signal.suggested_alternatives.is_empty() {
-            // Comma-separated list; the renderer in `master_continuation_prompt`
-            // parses it back into a bullet block. We deliberately use a
-            // separator (`,`) that the existing `parse_alternatives`
-            // splitter does NOT recognise so an alternative containing
-            // `, ` isn't mis-split — alternatives are joined as supplied
-            // and rendered verbatim in the prompt.
+            // The unit separator preserves alternatives containing commas when the
+            // prompt renderer splits this field.
             request = request.with_metadata(
                 SPAWN_ONLY_FAILURE_META_ALTERNATIVES,
                 signal.suggested_alternatives.join("\u{001f}"),
@@ -4628,7 +3369,8 @@ impl InProcessAgentOrchestrator {
         enqueue_and_persist_continuation(&mut state, request)
     }
 
-    /// Timer fires stay queued in-process when the supervisor store is unavailable.
+    /// Timer fires stay queued in memory when the supervisor store is
+    /// unavailable.
     pub(crate) fn enqueue_cron_fire_continuation(
         &self,
         target_session: &SessionKey,
@@ -4649,7 +3391,7 @@ impl InProcessAgentOrchestrator {
         enqueue_and_persist_continuation(&mut self.state(), request)
     }
 
-    /// A folder batch records success only once the queue handoff is durable.
+    /// A folder batch records success only after a durable queue handoff.
     pub(crate) fn enqueue_folder_fire_continuation(
         &self,
         target_session: &SessionKey,
@@ -4680,25 +3422,8 @@ impl InProcessAgentOrchestrator {
         Ok(())
     }
 
-    /// #436 — enqueue a `peer_send_input` injection as a master continuation
-    /// on the TARGET peer session's queue. The serve `peer_send_input` tool
-    /// calls this after resolving a slug to the peer's wire `SessionKey`; the
-    /// continuation is drained on the peer's next `appui_continuation_tick`
-    /// (or the connection-independent global drain) and rendered verbatim as
-    /// the peer's next user turn by `master_continuation_prompt`.
-    ///
-    /// Dedupe keys on the UNIQUE per-call `occurrence_id` (#436 P1 #4), so two
-    /// DISTINCT injections (separate tool calls, even identical text) each get
-    /// a fresh turn, while a genuine retry of the SAME call collapses. Returns
-    /// a real delivery status (#436 P1 #3): a durable-store write failure rolls
-    /// the enqueue back and reports [`PeerSendInputEnqueueOutcome::PersistFailed`]
-    /// so the tool surfaces an error rather than acking a false success.
-    ///
-    /// `inputs` is the declaration of the files the message's task needs, as
-    /// JSON (`octos_core::task_inputs`), or `None`. It is queued and persisted
-    /// with the message, so the turn that delivers the message — on this wire
-    /// or the one a reopen re-homes it to, before or after a restart — brings
-    /// them.
+    /// Deduplicate by call occurrence so identical text from distinct calls still
+    /// produces distinct turns. Declared input files travel with the persisted message.
     pub(crate) fn enqueue_peer_send_input_continuation(
         &self,
         target_session: &SessionKey,
@@ -4743,9 +3468,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// Workspace peers use the same durable scheduler and turn admission as
-    /// staged peers, with an attributed synthetic prompt rather than a forged
-    /// human message. The caller has already checked profile/team membership.
+    /// The caller checks team and profile membership. Attribute the injected
+    /// turn to its sending peer so it cannot be mistaken for human input.
     pub(crate) fn enqueue_workspace_peer_message(
         &self,
         target_session: &SessionKey,
@@ -4789,21 +3513,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// Peer-fleet auto-synthesis — enqueue ONE autonomous synthesis turn on the
-    /// master (originator) session when its whole peer fleet has completed. The
-    /// fire decision (every owned peer has a `result.md`, none is mid-turn, the
-    /// master is idle, and the fleet has not already been synthesized) is made
-    /// by the caller in `ui_protocol.rs`; this method only performs the enqueue.
-    ///
-    /// The dedupe key is PER-MASTER, so a second enqueue for the same master
-    /// (concurrent terminals, or any stray re-evaluation) collapses onto the
-    /// first — one synthesis per fleet. `owned_slugs` scopes the prompt's
-    /// `peer_gather` to this master's fleet only.
-    ///
-    /// In-memory enqueue (no durable persist): losing a synthesis TRIGGER across
-    /// a restart is benign — the master's next real turn still picks up the
-    /// passive `peer_results_ready_note` nudge — so, unlike a user's
-    /// `peer_send_input` message, it need not survive a crash.
+    /// Synthesis deduplicates per master. A lost in-memory trigger is recoverable
+    /// because the master's next turn also receives the results-ready note.
     pub(crate) fn enqueue_peer_fleet_synthesis_continuation(
         &self,
         master_session: &SessionKey,
@@ -4819,44 +3530,24 @@ impl InProcessAgentOrchestrator {
             SystemTime::now(),
         )
         .with_metadata(PEER_FLEET_SYNTHESIS_META_PEER_COUNT, peer_count.to_string())
-        // Carry the OWNED slugs so the prompt scopes `peer_gather` to this
-        // master's fleet only. The explicit `with_dedupe_key` below is
-        // authoritative, so this metadata never widens the key.
+        // Limit gathering to the slugs owned by this master, even when other
+        // fleets finish concurrently.
         .with_metadata(PEER_FLEET_SYNTHESIS_META_SLUGS, owned_slugs.join(","))
         .with_dedupe_key(peer_fleet_synthesis_dedupe_key(master_session));
         let mut state = self.state();
         state.continuations.enqueue(request)
     }
 
-    /// Peer-fleet auto-synthesis RESET — clear the scheduler's recent-claim
-    /// guard entry for a master's (stable, per-master) synthesis dedupe key, so
-    /// a fresh fleet completing within `RECENT_CLAIM_GUARD_WINDOW` after a reset
-    /// is not wrongly deduped against the just-claimed prior synthesis. Called
-    /// when the fleet RESET removes the `.synthesized` marker.
+    /// Reset the recent claim along with the synthesis marker so a new fleet
+    /// on the same master can complete within the claim window.
     pub(crate) fn clear_peer_fleet_synthesis_claim(&self, master_session: &SessionKey) {
         let key =
             MasterContinuationDedupeKey::from(peer_fleet_synthesis_dedupe_key(master_session));
         self.state().continuations.clear_recent_external_claim(&key);
     }
 
-    /// Peer awaiting-input WAKE — enqueue ONE autonomous continuation on the
-    /// master (originator) session so an IDLE master is notified to answer a
-    /// peer that just PARKED on an approval/question. The park decision (a REAL
-    /// park past the auto-resolve short-circuit, a peer session, an originator
-    /// that resolves) is made by the caller in `ui_protocol.rs`; this method
-    /// only performs the enqueue.
-    ///
-    /// The dedupe key is PER-PENDING-ID ([`peer_awaiting_input_dedupe_key`]), so
-    /// distinct parks each wake the master while the SAME park dedupes; the
-    /// unique pending id satisfies the `External`-producer occurrence invariant,
-    /// so there is no re-arm hazard.
-    ///
-    /// In-memory enqueue (no durable persist): losing a wake TRIGGER across a
-    /// restart is benign — the peer re-parks on its next turn and the master can
-    /// always `peer_list` — so, like fleet-synthesis and unlike a user's
-    /// `peer_send_input` message, it need not survive a crash. The scheduler's
-    /// `is_idle_eligible` gate (checked at drain) means the wake never fires
-    /// while the MASTER itself is mid-turn or blocked on its own input/approval.
+    /// A park wakes the master once per pending question. The peer can
+    /// re-park after restart, so this trigger can remain in memory.
     pub(crate) fn enqueue_peer_awaiting_input_continuation(
         &self,
         master_session: &SessionKey,
@@ -4876,26 +3567,15 @@ impl InProcessAgentOrchestrator {
         .with_metadata(PEER_AWAITING_INPUT_META_SLUG, slug.to_owned())
         .with_metadata(PEER_AWAITING_INPUT_META_KIND, park_kind.to_owned())
         .with_metadata(PEER_AWAITING_INPUT_META_PROMPT, prompt_summary.to_owned())
-        // The explicit per-pending-id key below is authoritative; the metadata
-        // above never widens it (a same-park retry with a re-summarized prompt
-        // still dedupes on the pending id).
+        // A reworded summary still addresses the same pending question and must
+        // share its wake.
         .with_dedupe_key(peer_awaiting_input_dedupe_key(master_session, pending_id));
         let mut state = self.state();
         state.continuations.enqueue(request)
     }
 
-    /// Peer-agent-based goal: enqueue a MASTER continuation when a goal-scoped
-    /// peer completes a turn. This is the "real wake" codex PR review #2
-    /// flagged — `enqueue_goal_progress_wake` previously only appended a
-    /// file, which the master reads on its NEXT turn (not a true wake). This
-    /// continuation fires the master's actor loop immediately (subject to
-    /// the scheduler's dedupe/rate-limit), so the master sees the finding
-    /// without waiting for its next scheduled goal turn.
-    ///
-    /// Dedupes on `(master_session, goal_id, peer_slug, turn_count)` so a
-    /// peer completing multiple turns in quick succession doesn't spam the
-    /// master (each turn gets its own wake, but a retry of the SAME turn
-    /// dedupes).
+    /// Each finished peer turn warrants a master wake. Retries of that turn share
+    /// its identity even if another turn on the same peer has since completed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_goal_progress_continuation(
         &self,
@@ -4925,26 +3605,13 @@ impl InProcessAgentOrchestrator {
         state.continuations.enqueue(request)
     }
 
-    /// OLP-CTRL 首航第二回合 整改 (cross-process steer wake): the drain
-    /// loop calls this every tick with the instance data dir. For every
-    /// unconsumed `inbox/*.reviewer-notes` sidecar whose companion
-    /// `<hash>.reviewer-session` marker names a session, enqueue an
-    /// `External("steer")` continuation so the steered session is
-    /// scheduled — the CLI only ever WRITES files (its in-process
-    /// continuation enqueue never reaches a running serve), so this sweep
-    /// is what makes the cross-process wake real. Idempotent: the dedupe
-    /// key pins the notes file's (session, mtime), so an already-queued
-    /// batch is not re-enqueued every tick, and a NEW append (mtime
-    /// bumps) re-arms exactly once. The notes file itself is consumed
-    /// (read+cleared) by the turn-start injection, which also removes the
-    /// marker — so a consumed batch stops matching here.
+    /// The CLI writes steer notes in another process. Sweep the sidecars to
+    /// schedule their target sessions on the running server.
     pub(crate) fn steer_inbox_sweep(&self, data_dir: &std::path::Path, profile_id: &str) {
         let inbox = data_dir.join("inbox");
         let entries = match std::fs::read_dir(&inbox) {
             Ok(entries) => entries,
             Err(error) => {
-                // 回合 4 整改: a failed inbox read MUST be loud — a
-                // silent return here was the r4 5-minute blind spot.
                 tracing::warn!(
                     ?error,
                     inbox = %inbox.display(),
@@ -4970,20 +3637,14 @@ impl InProcessAgentOrchestrator {
             if session_id.is_empty() {
                 continue;
             }
-            // Skip empty files (already drained but not yet unlinked).
             let is_nonempty = std::fs::metadata(&notes_path)
                 .map(|m| m.len() > 0)
                 .unwrap_or(false);
             if !is_nonempty {
                 continue;
             }
-            // #8c ② — exactly-once delivery: enqueue ONE continuation PER
-            // STEER LINE (not one per file), deduped by a content hash of
-            // (session, enqueued_ts, text). The mtime-keyed per-file
-            // dedupe both SWALLOWED a same-millisecond second append and
-            // RE-EXECUTED stale lines on a later append (the file's full
-            // text rode every continuation). Per-line enqueue with a
-            // content hash gives each steer its own exactly-once identity.
+            // Deduplicate individual lines so appending one steer neither repeats
+            // older steers nor hides another append with the same file timestamp.
             let body = std::fs::read_to_string(&notes_path).unwrap_or_default();
             for line in body.lines() {
                 let line = line.trim();
@@ -4995,10 +3656,8 @@ impl InProcessAgentOrchestrator {
                     None => ("0", line),
                 };
                 let steer_text = text.to_owned();
-                // Content hash over the full line identity (ts + text):
-                // two appends of the same text at different times are two
-                // steers; the SAME line re-swept (file unchanged) hashes
-                // identically and dedupes.
+                // Include the enqueue timestamp with the text and session so repeating
+                // a request later receives a distinct identity.
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 session_id.hash(&mut hasher);
@@ -5025,10 +3684,6 @@ impl InProcessAgentOrchestrator {
                 }
             }
         }
-        // 回合 4 整改: sweep MUST leave a trace — a throttled (once per
-        // minute) line even for 0 sidecars, so a silent drift between the
-        // CLI's inbox root and this sweep's root can never again hide for
-        // minutes. Cheap: a process-global last-log timestamp.
         {
             use std::sync::atomic::{AtomicI64, Ordering};
             static LAST_LOG_MS: AtomicI64 = AtomicI64::new(0);
@@ -5052,13 +3707,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// OLP-CTRL (slice 2): wake a steered session. Enqueues an
-    /// `External("steer")` continuation for the target session — the SAME
-    /// mechanism `enqueue_goal_progress_continuation` uses, so a steered
-    /// idle master is scheduled exactly like a goal-progress wake. The
-    /// steer text itself is NOT carried here (it lives in the
-    /// `.reviewer-notes` sidecar the prompt renderer injects); this is
-    /// purely the doorbell + scheduling trigger.
+    /// Wake the target session to consume its sidecar at turn start. This
+    /// request carries only the scheduling signal.
     pub(crate) fn enqueue_steer_continuation(
         &self,
         target_session: &SessionKey,
@@ -5076,9 +3726,8 @@ impl InProcessAgentOrchestrator {
         state.continuations.enqueue(request)
     }
 
-    /// The session a monitor belongs to (`None` for an unknown id). Used to
-    /// confine controls of a host-owned app peer's monitors to its host
-    /// (UPCR-2026-035).
+    /// Monitor controls use the owning session to confine operations on
+    /// host-owned peers.
     pub(crate) fn monitor_session(&self, monitor_id: &str) -> Option<SessionKey> {
         self.state()
             .monitors
@@ -5086,12 +3735,8 @@ impl InProcessAgentOrchestrator {
             .map(|record| record.session_id.clone())
     }
 
-    /// codex #1 — true when peer `slug` (under `profile_id`) has a
-    /// `peer_send_input` injection still QUEUED (a follow-up turn that has not
-    /// run yet). Such a peer is NOT settled: the fleet-synthesis gate must not
-    /// count it as done, or it would synthesize a stale result before the
-    /// queued turn produces a fresher one. Mirrors the pending-item scan in
-    /// [`Self::cancel_peer_send_input_continuations_for_peer`].
+    /// A peer with queued input can produce a newer result. Fleet synthesis
+    /// must wait even when its current result is already on disk.
     pub(crate) fn has_pending_peer_send_input_for_peer(
         &self,
         profile_id: &str,
@@ -5109,47 +3754,28 @@ impl InProcessAgentOrchestrator {
         })
     }
 
-    /// codex #1 (residual, TOCTOU) — true when peer `slug` has a
-    /// `peer_send_input` injection that is either QUEUED or was just CLAIMED
-    /// (popped by the drain for its wire session `target_session`, turn not yet
-    /// active) within the scheduler's recent-claim window. Blocks the
-    /// fleet-synthesis gate so a peer whose injection is IN-FLIGHT — pending OR
-    /// popped-but-not-yet-active — is never treated as settled.
-    ///
-    /// Race-free by ORDER, not by a single lock: `pop_ready` removes the item
-    /// from `pending_by_key` AND records its claim in `recently_claimed_external`
-    /// in ONE critical section. So if the pending check (taken FIRST) finds
-    /// nothing, the pop must already have completed and recorded its claim,
-    /// which the second check then observes. A concurrent drain can therefore
-    /// never leave the injection invisible to BOTH checks.
+    /// Check pending before recent claims. The scheduler records a claim atomically
+    /// with the pop, covering the gap before the peer turn appears active.
     pub(crate) fn peer_has_inflight_send_input(
         &self,
         profile_id: &str,
         slug: &str,
         target_session: Option<&SessionKey>,
     ) -> bool {
-        // Check pending FIRST: a still-queued injection short-circuits, and a
-        // `false` here means any concurrent pop already recorded its claim.
         if self.has_pending_peer_send_input_for_peer(profile_id, slug) {
             return true;
         }
         let Some(session) = target_session else {
             return false;
         };
-        // The just-claimed (popped, dispatch in-flight) case: match the
-        // per-session key stem `peer_send_input_dedupe_key` builds.
         let prefix = format!("external/{PEER_SEND_INPUT_EXTERNAL_KIND}/{session}/");
         self.state()
             .continuations
             .has_recent_external_claim_with_prefix(&prefix, SystemTime::now())
     }
 
-    /// #436 P1 (#1/#5) — re-home any PENDING `peer_send_input` injections for
-    /// `slug` onto the peer's CURRENT wire key when the peer reopens as a fresh
-    /// client-chosen session. Without this, a queued injection stays bound to
-    /// the closed session and is lost. Called from `session/open`. Returns the
-    /// number of injections re-homed. The occurrence id is preserved so a true
-    /// retry still dedups after the re-home.
+    /// A reopened peer can have a new wire ID. Preserve the occurrence ID
+    /// when moving its pending inputs so a retry still deduplicates.
     pub(crate) fn retarget_peer_send_input_continuations(
         &self,
         profile_id: &str,
@@ -5158,7 +3784,6 @@ impl InProcessAgentOrchestrator {
     ) -> usize {
         let new_session_str = new_session.to_string();
         let mut state = self.state();
-        // Snapshot stranded items (immutable borrow) before mutating the queue.
         let stranded: Vec<(MasterContinuationDedupeKey, String, String, Option<String>)> = state
             .continuations
             .pending_items()
@@ -5190,14 +3815,8 @@ impl InProcessAgentOrchestrator {
             .collect();
         let mut rehomed = 0;
         for (old_key, occurrence_id, message, inputs) in stranded {
-            // #436 P1 #1 — CRASH-ORDER SAFETY. The re-home is three writes
-            // (persist-new / tombstone-old-durable / cancel-old-in-mem) with no
-            // transaction. Order them so no crash window can lose the injection:
-            // persist the NEW record FIRST, and only AFTER it is durable retire
-            // the OLD one. A crash between the two leaves BOTH durable — never
-            // "neither" — and the redundant old is handled by the freshness gate
-            // (+ dedup) on the next drain. `restore`'s completed-only skip means
-            // the tombstone is what prevents a restart re-delivering the old.
+            // Persist the new target before retiring the old record. A crash between
+            // writes may leave both durable, but at least one copy remains deliverable.
             let mut request = MasterContinuationRequest::new(
                 PEER_SEND_INPUT_GROUP,
                 new_session_str.clone(),
@@ -5209,14 +3828,13 @@ impl InProcessAgentOrchestrator {
             .with_metadata(PEER_SEND_INPUT_META_SLUG, slug.to_owned())
             .with_metadata(PEER_SEND_INPUT_META_OCCURRENCE, occurrence_id.clone())
             .with_dedupe_key(peer_send_input_dedupe_key(new_session, &occurrence_id));
-            // The files the message's task declared move with the message.
             if let Some(inputs) = inputs {
                 request = request.with_metadata(PEER_SEND_INPUT_META_INPUTS, inputs);
             }
             let new_cont = match state.continuations.enqueue(request) {
                 MasterContinuationEnqueueOutcome::Queued(cont) => cont,
-                // Already re-homed (e.g. a prior retarget for the same reopen);
-                // fall through to retire the stale old record.
+                // A duplicate at the new target can still leave an old record to retire
+                // after a partial retarget.
                 MasterContinuationEnqueueOutcome::Duplicate { .. } => {
                     retire_old_peer_injection(
                         &mut state,
@@ -5227,9 +3845,8 @@ impl InProcessAgentOrchestrator {
                     continue;
                 }
             };
-            // Persist the NEW record before touching the old. On a durable-write
-            // failure, propagate it: roll back the in-mem new and LEAVE the old
-            // intact (still deliverable + durable) rather than risk losing both.
+            // Roll back only the new enqueue on write failure. The old record
+            // remains available for delivery or another retarget.
             if let Err(err) = persist_continuation_queued_checked(&mut state, &new_cont) {
                 tracing::error!(
                     ?err,
@@ -5240,27 +3857,20 @@ impl InProcessAgentOrchestrator {
                 cancel_pending_continuation(&mut state, &new_cont.dedupe_key);
                 continue;
             }
-            // New is durable — NOW retire the old (cancel in-mem + tombstone).
             retire_old_peer_injection(&mut state, &old_key, "retargeted_to_reopened_peer_wire");
             rehomed += 1;
         }
         rehomed
     }
 
-    /// #436 leak fix — CANCEL + tombstone every PENDING `peer_send_input`
-    /// injection targeting `slug` (any wire session) under `profile_id`. Called
-    /// by `peer_close`: without it, an injection queued just before the close
-    /// is skipped by the closed-target drain gate before it is ever popped, so
-    /// it is never reinserted/capped/tombstoned and lingers in the durable queue
-    /// forever. Mirrors [`retarget_peer_send_input_continuations`]'s pending-item
-    /// scan, but retires each match instead of re-homing it. Returns the count.
+    /// A closed peer is skipped by the drain. Retire its pending injections
+    /// on every wire so they cannot remain queued indefinitely.
     pub(crate) fn cancel_peer_send_input_continuations_for_peer(
         &self,
         profile_id: &str,
         slug: &str,
     ) -> usize {
         let mut state = self.state();
-        // Snapshot matching keys (immutable borrow) before mutating the queue.
         let keys: Vec<MasterContinuationDedupeKey> = state
             .continuations
             .pending_items()
@@ -5283,19 +3893,8 @@ impl InProcessAgentOrchestrator {
         cancelled
     }
 
-    /// #436 P1 #2/#4 — re-insert a popped-but-UNDELIVERED peer injection so it
-    /// is retried live on the next tick (and re-homed by a reopen's retarget),
-    /// instead of waiting for a server restart's durable replay. The durable
-    /// record is still `Queued` (an undelivered turn is never tombstoned), so
-    /// this only restores the in-memory queue entry.
-    ///
-    /// #436 follow-up — re-delivery is bounded ([`MAX_REDELIVERY_ATTEMPTS`]) so
-    /// a permanently-undeliverable injection cannot starve newer work. When the
-    /// bound is hit the item is dropped from the live queue; log it so a dropped
-    /// peer message is never silent. In durable-store mode its record is still
-    /// `Queued` and replays on the next restart (a natural point to re-evaluate
-    /// whether the target is back); in pure in-memory serve there is no record,
-    /// so the capped drop is final — which is why the drop is logged.
+    /// Retry undelivered input in memory while its durable row stays queued. Capping
+    /// live retries lets newer work run and leaves disk replay available on restart.
     pub(crate) fn reinsert_peer_continuation(&self, continuation: QueuedMasterContinuation) {
         let slug = continuation
             .metadata
@@ -5317,40 +3916,22 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// #979 / M15-C2 — flip the goal to `complete` when the model
-    /// emits a known completion sentinel during a goal turn.
     pub(crate) fn maybe_complete_goal_from_model(
         &self,
         session_id: &SessionKey,
         profile_id: &str,
         assistant_content: &str,
         verdict: &GoalCompletionVerdict,
-        // #1935 codex round 3 (stale-verdict TOCTOU) — the goal_id + the
-        // exact objective the verifier judged, captured under ONE lock via
-        // [`Self::goal_verification_snapshot`] BEFORE the verifier await.
-        // Both fields are re-checked against the live record below: a
-        // clear/recreate (new id, even with identical objective text) fails
-        // the id check; a same-id objective edit fails the objective check.
-        // Required — a caller without a snapshot has nothing safe to
-        // complete and must not call at all.
+        // Pin the snapshot judged by the verifier. A session can replace its
+        // goal or edit its objective while verification awaits the provider.
         snapshot: &GoalVerificationSnapshot,
-        // #1957 (codex #1) — profile data dir. The sentinel-driven completion
-        // path used to flip `status = "complete"` in memory only, leaving the
-        // durable ledger showing the goal still `active`. When `Some`, sync the
-        // completion into the ledger (guarded upsert + a decision row) using the
-        // snapshot we just flipped — same treatment as the `goal_update` tool
-        // path in `model_transition_goal`. `None` skips the sync (tests).
         ledger_data_dir: Option<&std::path::Path>,
     ) -> bool {
         if !detect_goal_complete_sentinel(assistant_content) {
             return false;
         }
-        // Loop-engineering completion gate: the model's `<goal:complete>`
-        // sentinel is the agent's CLAIM, not proof. An INDEPENDENT verifier
-        // (a separate cheap-lane pass — see `run_goal_completion_verifier`)
-        // must confirm the objective is actually met before we flip to
-        // `complete`; otherwise the goal stays Active and the scheduler
-        // re-queues. This is what stops the agent grading its own homework.
+        // The model's completion sentinel requests verification. Only an
+        // independent verdict can authorize this transition.
         if !verdict.is_done() {
             return false;
         }
@@ -5362,15 +3943,10 @@ impl InProcessAgentOrchestrator {
             return false;
         }
         if goal.status == "complete" {
-            // Idempotent re-claim of an already-complete goal — silent.
             return false;
         }
-        // #1935 codex (stale-verdict TOCTOU) — a sentinel completion may only
-        // conclude a goal that is still concluding: `active`, or
-        // `budget_limited` (the turn/verifier charge crossed the budget while
-        // the reply was in flight). A goal the user PAUSED — or the breaker
-        // BLOCKED — mid-verify keeps its `goal_id`, so the id recheck below
-        // would admit the flip; refuse on status instead.
+        // Budget exhaustion can occur while verification runs. Pause or breaker
+        // intervention withdraws permission to complete the goal.
         if !matches!(goal.status.as_str(), "active" | "budget_limited") {
             tracing::warn!(
                 session_id = %session_id,
@@ -5381,9 +3957,6 @@ impl InProcessAgentOrchestrator {
             );
             return false;
         }
-        // CRITICAL: Revalidate goal identity to prevent stale verifier verdicts.
-        // If the goal changed between the snapshot (taken for the verifier)
-        // and completing it here, the Done verdict may be for the WRONG goal.
         if goal.goal_id != snapshot.goal_id {
             tracing::warn!(
                 session_id = %session_id,
@@ -5393,9 +3966,6 @@ impl InProcessAgentOrchestrator {
             );
             return false;
         }
-        // #1935 codex (stale-verdict TOCTOU) — same-id objective edit: the
-        // verdict certifies the objective the VERIFIER saw, not whatever the
-        // record says now.
         if goal.objective != snapshot.objective {
             tracing::warn!(
                 session_id = %session_id,
@@ -5405,10 +3975,8 @@ impl InProcessAgentOrchestrator {
             );
             return false;
         }
-        // #1935 codex round 4 (ABA) — same-id, same-objective-text replace
-        // (edit away and back, or an identical-text user re-set) still bumps
-        // the revision, so a verdict rendered against the PREVIOUS incarnation
-        // refuses here even though every other field matches.
+        // Revising the objective away and back preserves its text but
+        // invalidates the verdict. The revision distinguishes those edits.
         if goal.revision != snapshot.revision {
             tracing::warn!(
                 session_id = %session_id,
@@ -5420,23 +3988,13 @@ impl InProcessAgentOrchestrator {
             );
             return false;
         }
-        // The verified flip is itself an intent write.
         goal.revision = goal.revision.wrapping_add(1);
         goal.status = "complete".to_owned();
         goal.updated_at_ms = now_ms();
         let snapshot = goal.clone();
         persist_goal_state(&state, session_id, &snapshot, false);
-        // Drop the state lock before any ledger file I/O.
+        // Release orchestrator state before opening or writing the ledger.
         drop(state);
-        // #1957 (codex #1) — sync the sentinel completion into the durable
-        // ledger. `status_changed` is always true here: we returned early above
-        // if the goal was already `complete`, so this is a genuine transition.
-        // Inline blocking core (this fn is sync; its sentinel call sites in
-        // session_actor/ui_protocol own their own threading) with
-        // `retry_contended_open: false` — the plain default-profile open, so
-        // this path's blocking behavior is exactly its pre-#1865 self (review
-        // round 3; the async facade + retry profile exist for the
-        // fleet/goal_update paths only).
         if let Some(data_dir) = ledger_data_dir {
             self.sync_transition_to_ledger_blocking(
                 data_dir,
@@ -5450,28 +4008,20 @@ impl InProcessAgentOrchestrator {
         true
     }
 
-    /// Whether `content` carries the agent's self-declared goal-completion
-    /// sentinel. Callers use this to decide whether to spend an INDEPENDENT
-    /// verifier LLM call (only when completion is actually claimed) before
-    /// passing the verdict to [`Self::maybe_complete_goal_from_model`].
+    /// Check for a completion claim before spending a separate verifier
+    /// call.
     pub(crate) fn goal_completion_claimed(&self, content: &str) -> bool {
         detect_goal_complete_sentinel(content)
     }
 
-    /// #1696/#1698 — `SessionGoalUpdated`-shaped snapshot of the session's
-    /// CURRENT goal, for the autonomous post-turn accountant to push to the
-    /// owning connection after `record_goal_turn` / a model `goal_update`.
-    /// Without this push, autonomous transitions (complete via the goal
-    /// tool, blocked via the circuit breaker, budget_limited) repainted
-    /// nothing until an explicit `goal/get`.
+    /// The post-turn accountant sends this snapshot to refresh the owning
+    /// connection after an autonomous goal transition.
     pub(crate) fn session_goal_updated_event_json(
         &self,
         session_id: &SessionKey,
         profile_id: &str,
     ) -> Option<Value> {
         let mut state = self.state();
-        // Build the goal JSON in a scoped borrow so the immutable `goal`
-        // reference is released before the mutable generation bump below.
         let goal_json = {
             let goal = state
                 .goals
@@ -5479,16 +4029,11 @@ impl InProcessAgentOrchestrator {
                 .filter(|goal| goal.profile_id == profile_id)?;
             autonomy_goal_json(goal)
         };
-        // #1666 residue — `session_id` here is the goal STORE identity (the
-        // cwd-scoped key for an AppUI folder), but the client keys the goal
-        // chip by the plain WIRE id and would drop an event carrying a scoped
-        // key. Emit the wire id in the event while looking up under the scoped
-        // key. Unscoped/gateway keys strip to themselves (no-op).
+        // Look up the folder-scoped goal but address its chip by wire ID, the
+        // identity known to the client.
         let wire_id = wire_key_from_goal_key(session_id);
-        // #1959 — stamp a monotonic generation so a stale update can't
-        // resurrect a cleared goal on the client (see the field's doc comment).
-        // #2065: the watermark identity is the SCOPED key this fn looked up
-        // under (the caller's turn-pinned key), not the wire id emitted.
+        // Allocate the generation under the same scope used for lookup so a
+        // clear in another folder cannot suppress this repaint.
         let generation = next_goal_event_generation(&mut state, session_id);
         Some(json!({
             "session_id": wire_id,
@@ -5499,24 +4044,8 @@ impl InProcessAgentOrchestrator {
         }))
     }
 
-    /// #2065 — the SCOPED goal-store key a goal event's `generation` was
-    /// built from, registered at allocation time by
-    /// [`next_goal_event_generation`]. The transport's #1959 send guard
-    /// keys its watermark map by THIS identity rather than the plain wire
-    /// session id the frames carry (falling back to the wire id for
-    /// unstamped/unregistered generations — legacy events, hand-built test
-    /// frames, FIFO-evicted entries).
-    ///
-    /// Two cwd scopes can share one wire session id (`appui.sessions_in_cwd`
-    /// — the same session key opened from two folders), and the guard is
-    /// strictly monotonic per key. Wire-keyed, the two scopes shared one
-    /// watermark, so scope A's later-ALLOCATED clear suppressed scope B's
-    /// earlier-built repaint when B's frame reached the guard second: B's
-    /// live goal chip silently stopped repainting. Per-scope identities
-    /// keep the two streams independent, which is what the guard's
-    /// monotonicity assumption requires. The four goal-event producers
-    /// (set / clear / token-charge / turn repaint) all allocate through
-    /// [`next_goal_event_generation`], so every stamped frame is covered.
+    /// The send guard uses the scope captured at generation allocation.
+    /// Folders sharing a wire ID need independent monotonic watermarks.
     pub(crate) fn goal_event_watermark_key(&self, generation: u64) -> Option<SessionKey> {
         if generation == 0 {
             return None;
@@ -5527,13 +4056,9 @@ impl InProcessAgentOrchestrator {
             .cloned()
     }
 
-    /// #1696 — read-only goal snapshot for the model's `goal_get` tool.
-    /// Never errors: no goal (or a goal outside the profile scope) renders
-    /// as `status: "none"` so the model gets a stable shape either way.
+    /// Expose the same empty goal shape for an absent goal and one owned by
+    /// another profile.
     pub(crate) fn model_goal_snapshot(&self, session_id: &SessionKey, profile_id: &str) -> Value {
-        // #1666 residue — the `goal_get` tool runs inside a turn keyed by the
-        // plain wire session id; resolve it to the cwd-scoped store identity so
-        // the model reads THIS folder's goal, not another folder's.
         let key = self.scoped_goal_key(session_id);
         let state = self.state();
         match state
@@ -5555,29 +4080,16 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// Peer-agent-based goal: snapshot a goal DIRECTLY by its `goal_id`,
-    /// bypassing session-key resolution. Used when a peer session calls
-    /// `goal_get` — the peer's session key does NOT carry the goal (the
-    /// master staged it), but the peer's Agent was populated with the goal
-    /// id from `peers/<slug>/goal` at boot, which the tool threads through
-    /// `ToolContext.goal_id`.
-    ///
-    /// # Authorization
-    ///
-    /// The goal must be OWNED by `originator_session` (the session that
-    /// staged the peer) under `profile_id`. This mirrors the binding check
-    /// in [`Self::model_goal_record_peer_finding`] — without it, any peer
-    /// on this profile that learns a foreign goal's UUID could read its
-    /// objective/budget.
+    /// Peers carry their master's goal ID outside their own session. Authorize
+    /// reads against the staging session and profile before exposing the goal.
     pub(crate) fn model_goal_snapshot_by_id(
         &self,
         goal_id: &str,
         profile_id: &str,
         originator_session: &str,
     ) -> Value {
-        // #1666 scoped-key match (see model_goal_record_peer_finding): compare
-        // the originator's scoped key too, else a cwd-scoped goal is unreadable
-        // by its own peer.
+        // The originator can own the goal through its current folder scope even
+        // when the staged peer records only the wire session ID.
         let originator_scoped = self.scoped_goal_key(&SessionKey(originator_session.to_owned()));
         let state = self.state();
         let found = state.goals.iter().find(|(key, goal)| {
@@ -5602,15 +4114,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// Peer-agent-based goal: list the (slug, goal_id, task_id, result)
-    /// tuples for every peer currently staged under `peers_root` whose
-    /// `goal` file points at `goal_id`. This is the ledger-association
-    /// mechanism for goal-scoped peers: each peer's `result.md` is the
-    /// finding it produced, surfaced to the master on `goal_get` so a
-    /// keeper can synthesize results without manually `peer_gather`-ing
-    /// each peer. Result text is capped (first 500 chars) to keep the
-    /// snapshot bounded; peers with no result yet are included with
-    /// `result = null` so the master can see work-in-progress.
+    /// Include staged peers that have yet to produce a result so the master
+    /// can distinguish unfinished work from a missing peer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn model_goal_peer_findings(
         &self,
@@ -5622,14 +4127,8 @@ impl InProcessAgentOrchestrator {
         let Ok(read_dir) = std::fs::read_dir(peers_root) else {
             return out;
         };
-        // Goal-binding pre-computation: collect every (scoped_key_str, base_key_str)
-        // pair whose goal record matches `goal_id` AND `profile_id`. A peer is
-        // surfaced ONLY if its originator session matches one of these —
-        // otherwise it is a foreign-goal injection attempt and excluded from
-        // the live findings view. The profile filter mirrors the durable
-        // ledger write path (`model_goal_record_peer_finding`): a same-ID
-        // goal owned under ANOTHER profile must not authorize this
-        // profile's live findings.
+        // A staged goal ID alone does not establish ownership. Collect the
+        // matching profile's session identities before reading peer findings.
         let goal_owner_keys: std::collections::HashSet<String> = {
             let state = self.state();
             state
@@ -5646,11 +4145,8 @@ impl InProcessAgentOrchestrator {
         };
         for entry in read_dir.flatten() {
             let slug = entry.file_name().to_string_lossy().into_owned();
-            // Use the same fd-anchored, symlink-refusing gate as the rest of
-            // the peer blackboard scan (`staged_peer_dir` + `read_peer_file`).
-            // This refuses to surface a peer whose dir or `goal`/`result.md`
-            // leaf is a symlink, so a hostile staged dir cannot redirect the
-            // read outside `peers_root` or inject fabricated findings.
+            // Anchor reads to the staged directory and refuse symlinks so a peer
+            // cannot redirect a finding outside its staging root.
             let Some(dir) = staged_peer_dir_for_ledger(peers_root, &slug) else {
                 continue;
             };
@@ -5662,11 +4158,8 @@ impl InProcessAgentOrchestrator {
             if peer_goal_id != goal_id {
                 continue;
             }
-            // Goal-binding: the peer's originator session must own this
-            // goal. Without this check, any same-profile caller that learns
-            // a foreign goal's UUID could stage a peer "for" that goal and
-            // inject live findings (the ledger write is separately gated,
-            // but the live view here would still surface them).
+            // Check the peer's recorded originator before surfacing the live
+            // finding. The goal ID in staging is insufficient on its own.
             let originator = read_peer_file_for_ledger(&dir, "originator")
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
@@ -5706,13 +4199,8 @@ impl InProcessAgentOrchestrator {
         out
     }
 
-    /// Peer-agent-based goal: list the DURABLE findings persisted to this
-    /// goal's ledger (the write half is `model_goal_record_peer_finding`,
-    /// called when a goal-scoped peer completes a turn). These survive
-    /// across restarts and peer-result overwrites — the authoritative
-    /// history of what each peer contributed to the goal. Returns the same
-    /// summary shape as `model_goal_peer_findings` so the tool can merge
-    /// the two views.
+    /// Durable findings survive replacement of a peer's result file. Their
+    /// shape matches the live view so the master can merge both sources.
     pub(crate) fn model_goal_ledger_findings(
         &self,
         profile_data_dir: &std::path::Path,
@@ -5726,8 +4214,6 @@ impl InProcessAgentOrchestrator {
         let Ok(ledger) = octos_fleet::GoalLedger::open(&ledger_path) else {
             return Vec::new();
         };
-        // Read all findings for this goal (no cursor — goal_get is called
-        // rarely enough that a full scan is acceptable).
         let findings = ledger
             .list_findings_since(goal_id, 0)
             .unwrap_or_else(|_| Vec::new());
@@ -5747,23 +4233,8 @@ impl InProcessAgentOrchestrator {
             .collect()
     }
 
-    /// #1945 — the ledger DIGEST read path, the bounded counterpart of
-    /// [`Self::model_goal_ledger_findings`]: reduce the goal's durable ledger
-    /// to a fixed-size compact summary — task counts by status, finding counts
-    /// by lifecycle and by kind, and the goal's total learning cost. `goal_get`
-    /// folds this in as `ledger_digest`, so a master re-orienting after a
-    /// restart reads counts, never a row dump that grows with the goal.
-    /// Returns `None` when this goal has no ledger file (or it cannot be
-    /// read): absent, not zeros, so a fresh goal adds nothing to the snapshot.
-    ///
-    /// codex round — computed from direct SQL aggregates (`GROUP BY` / `SUM`
-    /// in `GoalLedger`), NOT from `digest_from_ledger`, on two counts: the
-    /// path digest's `cost_by_path` SKIPS every finding with `task_id = NULL`
-    /// — exactly what ordinary peers write (peer_handoff stages no fleet
-    /// task) and exactly the rows the #1965 cost lane populates — and running
-    /// a second full findings scan inside this tool path (on top of the
-    /// `ledger_findings` dump above) is O(N) per `goal_get`. digest.rs stays
-    /// untouched for the future PM path-digest.
+    /// Aggregate directly in the ledger to include findings without task
+    /// IDs. An unreadable or absent ledger has no digest.
     pub(crate) fn model_goal_ledger_digest(
         &self,
         profile_data_dir: &std::path::Path,
@@ -5774,15 +4245,8 @@ impl InProcessAgentOrchestrator {
         if !ledger_path.is_file() {
             return None;
         }
-        // NOTE: `GoalLedger::open` is read-write + `CREATE TABLE IF NOT
-        // EXISTS` DDL (WAL) — inherited from every existing reader, incl. the
-        // findings dump above; there is no read-only open variant yet.
+        // Opening a ledger for this read can initialize its schema and WAL.
         let ledger = octos_fleet::GoalLedger::open(&ledger_path).ok()?;
-        // Tasks by status. HONEST-SEMANTICS caveat: production's only task
-        // writer today is the `running` FK stub in
-        // [`Self::model_goal_record_peer_finding`] and nothing ever updates a
-        // task row's status, so real ledgers read `{"running": N}` until a
-        // task-status writer lands.
         let tasks: std::collections::BTreeMap<String, u64> = ledger
             .task_status_counts(goal_id)
             .ok()?
@@ -5799,9 +4263,6 @@ impl InProcessAgentOrchestrator {
             .into_iter()
             .collect();
         let total: u64 = by_lifecycle.values().sum();
-        // Total learning cost over ALL findings — including task-less ones.
-        // NOTE: reads 0 for production-written ledgers until #1965 lands (the
-        // finding writer hardcodes `cost_tokens: 0` today).
         let cost_tokens = ledger.total_cost_tokens(goal_id).ok()?;
         Some(json!({
             "tasks": tasks,
@@ -5814,20 +4275,8 @@ impl InProcessAgentOrchestrator {
         }))
     }
 
-    /// #1935 codex round 4 (A1) — like [`Self::model_transition_goal`], but
-    /// when `expected_snapshot` is `Some`, the transition re-checks the goal's
-    /// (id, objective, revision) against the caller's one-lock
-    /// [`GoalVerificationSnapshot`] INSIDE the same lock that performs the
-    /// mutation. The `goal_update` tool previously read the objective and the
-    /// goal id in separate lock acquisitions, re-read the id after the
-    /// verifier await, and then transitioned UNCONDITIONALLY in yet another
-    /// acquisition — a goal swapped between its re-read and the transition
-    /// still completed on a stale verdict. Passing the snapshot into the
-    /// transition closes that window the same way
-    /// [`Self::maybe_complete_goal_from_model`] does for the sentinel paths.
-    /// Resolves the scoped key, then delegates to the shared
-    /// [`Self::model_transition_goal_at_key`] core (no fleet expectation —
-    /// the snapshot is the verifier paths' guard).
+    /// Check the verifier's snapshot under the lock that changes status. A
+    /// goal can be replaced between an earlier check and the mutation.
     pub(crate) async fn model_transition_goal_guarded(
         &self,
         session_id: &SessionKey,
@@ -5850,28 +4299,8 @@ impl InProcessAgentOrchestrator {
         .await
     }
 
-    /// #1865 — the storage-key core of [`Self::model_transition_goal`]: takes
-    /// the goals-map key DIRECTLY (already scoped — or the fleet's persisted
-    /// `controller_session_key`, which IS the scoped key `goal_plan` bound).
-    /// The fleet paths (`drive_goal_terminal_transition`, and through it the
-    /// eager settle monitor) use this so a transition always lands on the
-    /// EXACT goal the fleet is bound to, even if the wire session's cwd scope
-    /// was re-registered while an attempt ran.
-    ///
-    /// #1865 review FIX 2 — `expected_fleet_id`: when `Some`, the transition
-    /// commits ONLY if the goal's CURRENT `fleet_id` still equals it, checked
-    /// UNDER the state lock immediately before the flip. The fleet callers'
-    /// out-of-lock fences (reconciler binding check, `resolve_owned_fleet`)
-    /// all run BEFORE awaits; a `goal_clear` + re-plan landing inside that
-    /// await window would otherwise let a STALE fleet's evidence terminalize
-    /// the REPLACEMENT goal. Fleet-driven callers pass their in-hand fleet id;
-    /// the `goal_update` wrapper passes `None` (no fleet expectation).
-    ///
-    /// #1935 codex round 4/train-merge — `expected_snapshot` is the verifier
-    /// paths' twin guard (id, objective, revision under this same lock);
-    /// fleet callers pass `None`. The shared mutation body enforces BOTH
-    /// re-checks and bumps the revision exactly once per committed
-    /// transition.
+    /// Use the persisted storage key so a concurrent folder switch cannot redirect
+    /// the transition. Recheck the caller's fleet or verifier binding under lock.
     #[allow(clippy::too_many_arguments)]
     async fn model_transition_goal_at_key(
         &self,
@@ -5888,8 +4317,8 @@ impl InProcessAgentOrchestrator {
                 "status `{status}` is not a model-allowed transition (only complete|blocked)"
             ));
         }
-        // Do the mutation + persist under the lock, then DROP it before any
-        // ledger file I/O below.
+        // Persist the supervisor mutation under the lock and use its captured
+        // snapshot for the subsequent ledger write.
         let (snapshot, status_changed) = {
             let mut state = self.state();
             let Some(goal) = state.goals.get_mut(key) else {
@@ -5898,7 +4327,8 @@ impl InProcessAgentOrchestrator {
             if goal.profile_id != profile_id {
                 return Err("goal is outside this profile's scope".to_owned());
             }
-            // Review FIX 2 — the authoritative, under-lock binding recheck.
+            // Fleet evidence can arrive after a clear and re-plan. Only the fleet
+            // still bound at commit can change this goal.
             if let Some(expected) = expected_fleet_id {
                 if goal.fleet_id.as_deref() != Some(expected) {
                     tracing::warn!(
@@ -5917,27 +4347,14 @@ impl InProcessAgentOrchestrator {
                 }
             }
             if goal.status == "archived" {
-                // #2237 — an archived goal is terminal and operator-only;
-                // point the model at the create path instead of a generic
-                // stale-verdict refusal.
                 return Err("goal is archived; create a new goal instead".to_owned());
             }
             if goal.status == "complete" {
                 return Err("goal is already complete".to_owned());
             }
-            // #1935 codex round 4 (A1) — verifier-gated transitions re-check
-            // the one-lock snapshot here, under the SAME lock that mutates:
-            // id (clear+recreate), objective (same-id edit), and revision
-            // (same-id same-text ABA replace) all refuse.
             if let Some(expected) = expected_snapshot {
-                // #1935 codex round 5 — status-gate parity with the sentinel
-                // path (`maybe_complete_goal_from_model`): a verifier-gated
-                // completion may only conclude a goal that is still concluding
-                // (`active` | `budget_limited`). A breaker-blocked or paused
-                // goal must not be completed by a stale Done verdict.
-                // Unguarded callers (fleet terminal transitions, escalation
-                // denials, `blocked` declarations) pass no snapshot and keep
-                // their pre-existing semantics.
+                // Verification may finish after a pause or breaker action. Only active
+                // or newly budget-limited goals can accept the pending verdict.
                 if !matches!(goal.status.as_str(), "active" | "budget_limited") {
                     return Err(format!(
                         "goal left the completable states (active|budget_limited) \
@@ -5957,7 +4374,6 @@ impl InProcessAgentOrchestrator {
                 }
             }
             let status_changed = goal.status != status;
-            // A model-owned transition is an intent write (#1935 round 4).
             goal.revision = goal.revision.wrapping_add(1);
             goal.status = status.to_owned();
             goal.updated_at_ms = now_ms();
@@ -5972,13 +4388,8 @@ impl InProcessAgentOrchestrator {
             reason = %reason,
             "model transitioned goal via goal_update tool"
         );
-        // #1957 — sync the transition into the durable ledger using the snapshot
-        // we JUST transitioned (no re-fetch → codex #3). Best-effort. The
-        // guarded `upsert_goal_counter_base` makes this newer state win over a stale
-        // finding-path upsert (codex #2), and a decision is appended only on a
-        // real status change (codex #5 — `blocked → blocked` retries add none).
-        // Awaited (not detached) so a caller returning implies the ledger row
-        // is settled — the write itself runs on the blocking pool (FIX 1).
+        // Sync the snapshot that actually changed. Await the best-effort disk
+        // write so callers cannot race a still-pending sync on return.
         if let Some(data_dir) = ledger_data_dir {
             self.sync_transition_to_ledger(data_dir, &snapshot, reason, key, status_changed)
                 .await;
@@ -5986,17 +4397,8 @@ impl InProcessAgentOrchestrator {
         Ok(autonomy_goal_json(&snapshot))
     }
 
-    /// #1957 — sync a JUST-transitioned goal snapshot into the durable ledger.
-    /// Async facade over [`Self::sync_transition_to_ledger_blocking`]: the
-    /// whole body (contended open + SQLite writes) is synchronous rusqlite
-    /// I/O — `GoalLedger::open_with_busy_retry` waits up to 1s PER lock
-    /// acquisition across ≤3 attempts, a practical worst case in single-digit
-    /// seconds (per-op timeout, NOT a wall-clock bound) — so it runs on the
-    /// BLOCKING pool via `tokio::task::spawn_blocking` (review FIX 1; same
-    /// treatment as the escalation timeout sweep). AWAITED, not detached, so
-    /// "the transition call returned" still implies "the ledger row is
-    /// settled" — multiple settling children may briefly occupy blocking-pool
-    /// threads, but they can no longer pin executor workers.
+    /// A contended SQLite open can block for seconds. Run the sync on the
+    /// blocking pool and await it to preserve transition ordering for the caller.
     async fn sync_transition_to_ledger(
         &self,
         profile_data_dir: &std::path::Path,
@@ -6017,8 +4419,6 @@ impl InProcessAgentOrchestrator {
                 &reason,
                 &decided_by,
                 status_changed,
-                // Bounded-retry open profile — this closure is the ONLY place
-                // it is enabled, and it always runs on the blocking pool.
                 true,
             );
         })
@@ -6028,40 +4428,8 @@ impl InProcessAgentOrchestrator {
         }
     }
 
-    /// #1957 — the blocking core of [`Self::sync_transition_to_ledger`]:
-    /// upsert the goals-row (guarded, so a stale finding upsert can't undo it)
-    /// AND — only when the status actually changed — append a `decisions` row.
-    /// Takes the caller's IN-HAND snapshot, never a re-fetch, so it always
-    /// targets the goal the transition mutated even if another folder re-bound
-    /// the same wire session concurrently (codex #3). Best-effort: a ledger
-    /// failure never affects the in-memory transition. Opens (creates) the
-    /// ledger, since a transition can be the FIRST ledger write for a
-    /// finding-less goal.
-    ///
-    /// #1865 review round 3 — `retry_contended_open` picks the open profile:
-    /// - `true` (the fleet/goal_update transition sync, reached ONLY through
-    ///   the `spawn_blocking` facade above): `open_with_busy_retry`, because
-    ///   two connections racing the FIRST WAL initialization of a fresh
-    ///   ledger can fail `database is locked` through the wal-index/shm
-    ///   recovery path the busy handler does not cover (the #1865 flake
-    ///   root-cause). Busy-only, ≤3 attempts, 1s per lock acquisition —
-    ///   practical worst case single-digit seconds, on the blocking pool.
-    /// - `false` (the sentinel completion path,
-    ///   [`Self::maybe_complete_goal_from_model`] — a sync fn whose call
-    ///   sites another lane owns): plain `GoalLedger::open`, i.e. rusqlite's
-    ///   default busy handling — the EXACT pre-#1865 blocking profile for
-    ///   that path (call sites untouched; this restores the core's behavior
-    ///   for them after this branch briefly routed them through the retry).
-    ///
-    /// #1973 fix-round — when the guarded base upsert is NOT admitted and this
-    /// is a status transition, re-read and retry ONCE via targeted status-CAS
-    /// ([`octos_fleet::GoalLedger::cas_goal_status`]). The retry is
-    /// ORDERING-GATED on `snapshot.updated_at_ms >= row.updated_at_ms`, so an
-    /// older transition cannot overwrite a newer status. Complete stays
-    /// terminal on both layers. Cost columns MAX-merge the stable base, never
-    /// reject the whole snapshot merely because an additive charge landed.
-    /// The decision is appended ONLY when the row's status now reflects the
-    /// transition, so the audit trail cannot contradict the goals row.
+    /// Sync the in-hand snapshot to its own ledger even if the wire is rebound.
+    /// Append a decision only for a status change observed in the row.
     fn sync_transition_to_ledger_blocking(
         &self,
         profile_data_dir: &std::path::Path,
@@ -6096,23 +4464,15 @@ impl InProcessAgentOrchestrator {
         let row = goal_ledger_row(snapshot);
         let admitted = ledger.upsert_goal_counter_base(&row).unwrap_or(false);
         if !admitted && status_changed {
-            // Guarded rejection of a genuine status transition. Retry ONCE via
-            // the targeted status-CAS, but ONLY when this transition is still
-            // at least as new as the row (ordering gate), the row is not
-            // terminal (complete gate), and the status actually differs. An older
-            // transition, or one racing a terminal row, is dropped here and
-            // the decision gate below keeps the audit trail consistent.
+            // Retry a rejected transition only if the row still admits it by timestamp
+            // and terminal status. An older snapshot cannot move the ledger clock back.
             if let Ok(Some(current)) = ledger.get_goal(&snapshot.goal_id) {
                 let retry_admissible = snapshot_ts >= current.updated_at_ms
                     && current.status != "complete"
                     && current.status != snapshot.status;
                 if retry_admissible {
-                    // True CAS on the exact (status, updated_at_ms) pair just
-                    // read: any interleaved write defeats it and the newer
-                    // state wins (one shot, never re-attempted). Combined
-                    // with the `snapshot_ts >= current.updated_at_ms` gate
-                    // above, the stamp written can never regress the row's
-                    // clock.
+                    // Compare both status and timestamp from this read. A racing write defeats the
+                    // single retry even when it leaves the status unchanged but advances time.
                     let _ = ledger.cas_goal_status(
                         &snapshot.goal_id,
                         &snapshot.status,
@@ -6123,22 +4483,11 @@ impl InProcessAgentOrchestrator {
                 }
             }
         }
-        // codex #5 — no decision row for a no-op (e.g. `blocked → blocked`
-        // retry after a lost response), so the audit trail can't fill with
-        // indistinguishable duplicates.
         if !status_changed {
             return;
         }
-        // #1973 fix-round — append the decision ONLY when the row actually
-        // reflects the transition, so the audit trail can never claim a
-        // status the goals-row rejected.
-        //
-        // DOCUMENTED RESIDUAL (codex-acknowledged): this re-read and the
-        // append below are NOT atomic with the write above. A writer racing
-        // into the gap can flip the row after our status landed, suppressing
-        // a decision for a transition that DID happen — an UNDER-REPORT of
-        // the audit trail, never a contradiction (a decision is only ever
-        // appended while the row was observed carrying that very status).
+        // The row check and decision append are separate writes. A racing
+        // transition can suppress an audit entry for a status that briefly landed.
         let row_reflects_transition = ledger
             .get_goal(&snapshot.goal_id)
             .ok()
@@ -6171,7 +4520,6 @@ impl InProcessAgentOrchestrator {
             decided_by: decided_by.to_string(),
         };
         let _ = ledger.append_decision(&decision);
-        // OLP L1 (slice 5): goal_transition event, best-effort.
         crate::obs_events::append_obs_event(
             profile_data_dir,
             &crate::obs_events::ObsEvent::new(
