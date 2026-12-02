@@ -6849,6 +6849,15 @@ pub struct ApprovalTypedDetails {
     /// UPCR-2026-035 `kind: "host_tool"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_tool: Option<ApprovalHostToolDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<ApprovalMcpToolDetails>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalMcpToolDetails {
+    pub connector_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ApprovalTypedDetails {
@@ -6864,6 +6873,7 @@ impl ApprovalTypedDetails {
             filesystem: None,
             network: None,
             sandbox_escalation: None,
+            mcp_tool: None,
             host_tool: None,
         }
     }
@@ -6878,7 +6888,21 @@ impl ApprovalTypedDetails {
             filesystem: None,
             network: None,
             sandbox_escalation: None,
+            mcp_tool: None,
             host_tool: Some(details),
+        }
+    }
+    pub fn mcp_tool(details: ApprovalMcpToolDetails) -> Self {
+        Self {
+            kind: "mcp_tool".into(),
+            command: None,
+            sandbox: None,
+            diff: None,
+            filesystem: None,
+            network: None,
+            sandbox_escalation: None,
+            host_tool: None,
+            mcp_tool: Some(details),
         }
     }
 }

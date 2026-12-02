@@ -929,6 +929,7 @@ Runtime, auth, profile, and onboarding inspection (server-handled
 - `mcp/connector/create`, `mcp/connector/update`, `mcp/connector/delete`,
   `mcp/connector/set_enabled`, `mcp/connector/reconnect`
   (gate `mcp.connector.manage.v1`, UPCR-2026-062)
+- `mcp/chat/set_access`, `mcp/chat/forget_tool` (negotiated `mcp.chat_consent.v1` and `approval.typed.v1`)
 - `mcp/oauth/start`, `mcp/oauth/complete`, `mcp/oauth/cancel`, `mcp/oauth/revoke`
   (gate `mcp.oauth.v1`, UPCR-2026-062)
 - `onboarding/workspace_probe` (gate `onboarding.workspace_probe.v1`,
@@ -2302,6 +2303,23 @@ Clients must use that method list to enable or disable slash commands.
   disabled/connected/failed/closed state from the profile's live MCP client.
 - Limits: 32 connectors per profile and one explicit reconnect per connector
   every 5 seconds. Mutations use the existing next-turn runtime transition.
+
+Chat connector consent is available to an interactive WebSocket client that requests
+both `mcp.chat_consent.v1` and `approval.typed.v1`. For a canonical Chat in its
+authorized profile, `mcp/status/list` adds `chat_access` with `enabled` and
+`always_allowed_tools` to eligible connector rows. A persisted ID must be unique
+across all configured rows, including disabled and legacy rows. Chats start with
+every connector off. `mcp/chat/set_access` takes `session_id`, `connector_id`
+and a boolean `enabled`. `mcp/chat/forget_tool` takes the same IDs and a
+`tool_name`. Both return the IDs and the updated `chat_access`.
+
+An MCP approval carries `typed_details.kind = "mcp_tool"` and
+`typed_details.mcp_tool = {connector_id, tool_name, arguments}`. An interactive
+client may approve once, deny, or approve with `approval_scope = "chat_connector_tool"`
+to remember that exact tool for the current grant. Revoking the grant, disabling
+or deleting the connector, and changing its transport invalidate prior authority.
+Attempts to answer with a broader scope fail. For queued or in-flight calls,
+see [the Chat connector consent contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R0B2F353C_CHAT_CONNECTOR_CONSENT.md).
 
 `mcp/oauth/*` (UPCR-2026-062, gate `mcp.oauth.v1`, PR2):
 

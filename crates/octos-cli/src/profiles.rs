@@ -1777,6 +1777,11 @@ impl ProfileStore {
             std::fs::create_dir_all(data_dir.join(sub)).ok();
         }
 
+        let consent = crate::runtime::chat_workspace::connector_revisions::ProfileLock::acquire(
+            self,
+            &normalized.id,
+        )?;
+        consent.before_change(self, &normalized.id, Some(&normalized))?;
         let path = self.profile_path(&normalized.id);
         let mut serialized =
             serde_json::to_value(&normalized).wrap_err("failed to serialize profile")?;
@@ -1868,6 +1873,9 @@ impl ProfileStore {
         if !path.exists() {
             return Ok(false);
         }
+        let consent =
+            crate::runtime::chat_workspace::connector_revisions::ProfileLock::acquire(self, id)?;
+        consent.before_change(self, id, None)?;
         std::fs::remove_file(&path).wrap_err_with(|| format!("failed to delete profile: {id}"))?;
         Ok(true)
     }

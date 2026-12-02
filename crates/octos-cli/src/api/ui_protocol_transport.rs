@@ -2,6 +2,8 @@
 
 use octos_core::ui_protocol::user_question_cancelled_reasons;
 
+#[path = "ui_protocol_chat_connector.rs"]
+mod chat_connector;
 #[cfg(unix)]
 #[path = "ui_protocol_delivered_text.rs"]
 mod delivered_text;
@@ -2213,6 +2215,7 @@ pub(crate) struct ConnectionUiFeatures {
     catalog_bootstrap_v1: bool,
     /// UPCR-2026-062: profile-scoped MCP connector management.
     mcp_connector_manage_v1: bool,
+    chat_connector_consent: bool,
     /// UPCR-2026-062: OAuth authorization for MCP connectors.
     mcp_oauth_v1: bool,
     /// `true` when the client sent at least one feature token via the
@@ -2391,6 +2394,7 @@ impl ConnectionUiFeatures {
                 query,
                 UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1,
             ),
+            chat_connector_consent: has_ui_feature(headers, query, chat_connector::FEATURE),
             mcp_connector_manage_v1: has_ui_feature(
                 headers,
                 query,
@@ -2463,6 +2467,7 @@ impl ConnectionUiFeatures {
             // clients without a feature list must keep the legacy listing.
             workspace_session_refs_v1: false,
             catalog_bootstrap_v1: false,
+            chat_connector_consent: false,
             mcp_connector_manage_v1: true,
             mcp_oauth_v1: true,
             notification_access: false,
@@ -2543,6 +2548,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             ),
             catalog_bootstrap_v1: has(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
+            chat_connector_consent: !stdio_transport && has(chat_connector::FEATURE),
             mcp_connector_manage_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
             ),
@@ -2762,6 +2768,15 @@ impl ConnectionUiFeatures {
 
     fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
+        if chat_connector::available(state, self) {
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                chat_connector::FEATURE,
+            );
+            for method in [chat_connector::SET_ACCESS, chat_connector::FORGET_TOOL] {
+                capabilities.supported_methods.push(method.to_owned());
+            }
+        }
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
             push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
             if self.delivered_html {
@@ -6687,6 +6702,19 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             self.features,
         );
 
+        self.request_event(event, once_only, None).await
+    }
+}
+
+impl UiProtocolApprovalRequester {
+    async fn request_event(
+        &self,
+        event: ApprovalRequestedEvent,
+        once_only: bool,
+        connector: Option<crate::contracts::approvals::ConnectorDecision>,
+    ) -> ToolApprovalDecision {
+        let approval_id = event.approval_id.clone();
+        let external_turn = self.ws.is_external();
         // Scope-policy short circuit: if the user previously chose
         // `approve_for_*` for a matching tool/turn/session, resolve this
         // approval automatically. Emit BOTH:
@@ -6830,6 +6858,7 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             Some(self.ws.connection_id().0),
             once_only,
             host_route.clone(),
+            connector,
         );
         if let Some(route) = host_route {
             crate::peers::host_tools::register_host_approval(&approval_id.0.to_string(), route);
@@ -7840,6 +7869,9 @@ async fn ui_protocol_connection(
     };
     features.notification_access = ws.notification_identity.is_some();
     ws.set_external(connection_is_external);
+    if !ws.server_owns_turns() {
+        features.chat_connector_consent = false;
+    }
     if connection_is_external {
         features.session_workspace_cwd = false;
     }
@@ -22537,6 +22569,18 @@ async fn handle_raw_appui_rpc_with_identity(
             }
             return true;
         }
+        chat_connector::SET_ACCESS | chat_connector::FORGET_TOOL => {
+            if !chat_connector::available(state, features) || !ws.server_owns_turns() {
+                Err(RpcError::method_not_supported(&request.method))
+            } else {
+                chat_connector::change(
+                    state,
+                    connection_profile_id,
+                    &request.method,
+                    &request.params,
+                )
+            }
+        }
         APPUI_METHOD_MCP_STATUS_LIST | APPUI_METHOD_TOOL_STATUS_LIST => {
             let params: RawProfileParams = match parse_raw_params(request) {
                 Ok(params) => params,
@@ -22565,14 +22609,18 @@ async fn handle_raw_appui_rpc_with_identity(
                 }
             };
             if request.method == APPUI_METHOD_MCP_STATUS_LIST {
-                Ok(super::mcp_connectors::status_list(
+                let mut value = super::mcp_connectors::status_list(
                     state,
                     &session_id,
                     active_profile_id.as_deref(),
                     connection_profile_id,
                     features.mcp_connector_manage_v1,
                     ws.is_external(),
-                ))
+                );
+                if chat_connector::available(state, features) && ws.server_owns_turns() {
+                    chat_connector::project(state, connection_profile_id, &session_id, &mut value);
+                }
+                Ok(value)
             } else {
                 match tool_status_list_result(state, &session_id, active_profile_id.as_deref())
                     .await
@@ -22727,6 +22775,9 @@ fn handle_client_hello_rpc(
     // receive legacy frames on direct sends.
     // `octos serve --host-managed`: an external client never chooses a
     // workspace; its sessions stay in the workspace octos bound them to.
+    if !ws.server_owns_turns() {
+        features.chat_connector_consent = false;
+    }
     if ws.is_external() {
         features.session_workspace_cwd = false;
     }
@@ -22983,6 +23034,8 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_AUTH_SEND_CODE
             | APPUI_METHOD_AUTH_VERIFY
             | APPUI_METHOD_AUTH_LOGOUT
+            | chat_connector::SET_ACCESS
+            | chat_connector::FORGET_TOOL
             | APPUI_METHOD_MCP_STATUS_LIST
             | APPUI_METHOD_MCP_CONNECTOR_CREATE
             | APPUI_METHOD_MCP_CONNECTOR_UPDATE
@@ -41690,11 +41743,38 @@ async fn run_standalone_turn(
     if ws.is_external() {
         super::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
+    let approval_requester = Arc::new(UiProtocolApprovalRequester {
+        ws: ws.clone(),
+        ledger: ledger.clone(),
+        contracts: contracts.clone(),
+        state: state.clone(),
+        // #1842(b) — `peers/` of the profile this turn was ADMITTED under,
+        // the exact root peer_close/stage_peer use for this profile.
+        peers_root: session_runtime.profile.data_dir.join("peers"),
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        features,
+    });
     // A chat's turn keeps only the chat tools, whatever was registered above.
     let chat_turn = session_runtime.chat_root.is_some() || is_chat_session(&state, &session_id);
     if chat_turn {
         chat_workspace::confine_chat_tools(&mut tool_registry);
+        if !internal_master_continuation
+            && ws.server_owns_turns()
+            && chat_connector::available(&state, features)
+            && session_runtime.chat_root.is_some()
+        {
+            chat_connector::register(
+                approval_requester.clone(),
+                &session_runtime.profile,
+                &mut tool_registry,
+            );
+            session_runtime
+                .profile
+                .apply_tool_envelope(&mut tool_registry);
+        }
     }
+    let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> = approval_requester;
     let tool_registry = Arc::new(tool_registry);
 
     // C1 fix: `progress_tx` / `progress_dropped` are now created earlier
@@ -42241,19 +42321,7 @@ async fn run_standalone_turn(
     request_agent.wire_mofa_make_dispatcher();
 
     let agent_session_id = session_id.clone();
-    let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> =
-        Arc::new(UiProtocolApprovalRequester {
-            ws: ws.clone(),
-            ledger: ledger.clone(),
-            contracts: contracts.clone(),
-            state: state.clone(),
-            // #1842(b) — `peers/` of the profile this turn was ADMITTED under,
-            // the exact root peer_close/stage_peer use for this profile.
-            peers_root: session_runtime.profile.data_dir.join("peers"),
-            session_id: session_id.clone(),
-            turn_id: turn_id.clone(),
-            features,
-        });
+
     // UPCR-2026-023: install the structured-user-question bridge ONLY when the
     // connection negotiated `user_question.v1`. When unset the task-local stays
     // empty, so the agent's `ask_user_question` tool degrades to its

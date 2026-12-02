@@ -3,7 +3,7 @@
 //! visibility per turn, routing to the host (`peer/tool/call` →
 //! `peer/tool/result`), timeouts, and risk gating through the existing
 //! approval path.
-use super::tests::test_support::{RawRpc, stub_reply, stub_tool_call};
+use super::tests::test_support::{RawRpc, stub_reply, stub_tool_call, ws_connection_for_test};
 use super::*;
 
 use crate::peers::host_tools::{apply_session_host_tools, resolve_session_host_tools};
@@ -110,11 +110,6 @@ async fn fixture_with(setup: impl FnOnce(&mut AppState)) -> Fx {
         system: SessionKey::with_profile_topic("dev", "api", &host_chat(), "system"),
         _tmp: tmp,
     }
-}
-
-fn ws_connection_for_test(capacity: usize) -> (WsConnection, mpsc::Receiver<WsMessage>) {
-    let (tx, rx) = mpsc::channel(capacity);
-    (WsConnection::new(tx), rx)
 }
 
 fn rpc(method: &str, params: Value) -> RpcRequest<Value> {
@@ -933,6 +928,7 @@ async fn should_answer_a_host_tool_approval_only_on_its_connection_when_turn_ids
             &peers_root(&fx),
             "news",
         )),
+        None,
     );
     assert!(crate::peers::host_tools::host_approval_visible(
         &approval_id.0.to_string(),
