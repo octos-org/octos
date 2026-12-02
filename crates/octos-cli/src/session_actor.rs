@@ -6596,188 +6596,20 @@ impl SessionActor {
     ///   /status remove <id>            — remove custom layer
     ///   /status reset                  — reset to defaults
     async fn handle_status_command(&mut self, args: &[&str]) {
-        use crate::status_layers::{CustomLayerDef, LayerPolicy};
-
         if args.is_empty() {
-            let cfg = &self.user_status_config;
-            let mut lines = vec![
-                "**Status Config**".to_string(),
-                format!(
-                    "Greeting: {}",
-                    cfg.greeting_template.as_deref().unwrap_or("(none)")
-                ),
-                format!("Provider visible: {}", cfg.provider_visible),
-                format!("Metrics visible: {}", cfg.metrics_visible),
-                format!("Greeting duration: {}s", cfg.greeting_duration_secs),
-            ];
-            if let Some(ref words) = cfg.status_words {
-                lines.push(format!("Words: {}", words.join(", ")));
-            }
-            if let Some(ref locale) = cfg.locale {
-                lines.push(format!("Locale: {locale}"));
-            }
-            for custom in &cfg.custom_layers {
-                lines.push(format!(
-                    "Custom layer `{}` (p={}): {}",
-                    custom.id, custom.priority, custom.content
-                ));
-            }
-            self.send_reply(&lines.join("\n")).await;
+            let summary = status_config_summary(&self.user_status_config);
+            self.send_reply(&summary).await;
             return;
         }
-
-        match args[0] {
-            "greeting" => {
-                if args.len() < 2 {
-                    self.send_reply("Usage: /status greeting <text>  (or /status greeting off)")
-                        .await;
-                    return;
-                }
-                let text = args[1..].join(" ");
-                if text == "off" || text == "none" {
-                    self.user_status_config.greeting_template = None;
-                    self.send_reply("Greeting disabled.").await;
-                } else {
-                    self.user_status_config.greeting_template = Some(text.clone());
-                    self.send_reply(&format!("Greeting set: {text}")).await;
+        match apply_status_command(&mut self.user_status_config, args) {
+            Ok(reply) => {
+                self.send_reply(&reply).await;
+                let base_key = self.session_key.base_key();
+                if let Err(e) = self.user_status_config.save(&self.data_dir, base_key) {
+                    warn!(error = %e, "failed to save user status config");
                 }
             }
-            "provider" => {
-                let on = match args.get(1).copied() {
-                    Some("on" | "true" | "1") => true,
-                    Some("off" | "false" | "0") => false,
-                    _ => {
-                        self.send_reply("Usage: /status provider on|off").await;
-                        return;
-                    }
-                };
-                self.user_status_config.provider_visible = on;
-                self.send_reply(&format!(
-                    "Provider layer: {}",
-                    if on { "visible" } else { "hidden" }
-                ))
-                .await;
-            }
-            "metrics" => {
-                let on = match args.get(1).copied() {
-                    Some("on" | "true" | "1") => true,
-                    Some("off" | "false" | "0") => false,
-                    _ => {
-                        self.send_reply("Usage: /status metrics on|off").await;
-                        return;
-                    }
-                };
-                self.user_status_config.metrics_visible = on;
-                self.send_reply(&format!(
-                    "Metrics layer: {}",
-                    if on { "visible" } else { "hidden" }
-                ))
-                .await;
-            }
-            "words" => {
-                if args.len() < 2 {
-                    self.send_reply("Usage: /status words word1,word2,...")
-                        .await;
-                    return;
-                }
-                let words: Vec<String> = args[1..]
-                    .join(" ")
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if words.is_empty() {
-                    self.user_status_config.status_words = None;
-                    self.send_reply("Status words reset to default.").await;
-                } else {
-                    let preview = words.join(", ");
-                    self.user_status_config.status_words = Some(words);
-                    self.send_reply(&format!("Status words: {preview}")).await;
-                }
-            }
-            "add" => {
-                // /status add <id> <priority> <text>
-                if args.len() < 4 {
-                    self.send_reply("Usage: /status add <id> <priority> <text>")
-                        .await;
-                    return;
-                }
-                let id = args[1].to_string();
-                let priority: u8 = match args[2].parse() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        self.send_reply("Priority must be a number 0-255.").await;
-                        return;
-                    }
-                };
-                let content = args[3..].join(" ");
-                // Remove existing layer with same ID
-                self.user_status_config.custom_layers.retain(|l| l.id != id);
-                self.user_status_config.custom_layers.push(CustomLayerDef {
-                    id: id.clone(),
-                    priority,
-                    policy: LayerPolicy::Fixed,
-                    content: content.clone(),
-                });
-                self.send_reply(&format!("Added layer `{id}` (p={priority}): {content}"))
-                    .await;
-            }
-            "remove" => {
-                if args.len() < 2 {
-                    self.send_reply("Usage: /status remove <id>").await;
-                    return;
-                }
-                let id = args[1];
-                let before = self.user_status_config.custom_layers.len();
-                self.user_status_config.custom_layers.retain(|l| l.id != id);
-                if self.user_status_config.custom_layers.len() < before {
-                    self.send_reply(&format!("Removed layer `{id}`.")).await;
-                } else {
-                    self.send_reply(&format!("No custom layer `{id}` found."))
-                        .await;
-                }
-            }
-            "duration" => {
-                if let Some(secs) = args.get(1).and_then(|s| s.parse::<u64>().ok()) {
-                    self.user_status_config.greeting_duration_secs = secs;
-                    self.send_reply(&format!("Greeting duration: {secs}s"))
-                        .await;
-                } else {
-                    self.send_reply("Usage: /status duration <seconds>").await;
-                    return;
-                }
-            }
-            "locale" => {
-                if let Some(loc) = args.get(1) {
-                    if *loc == "auto" || *loc == "off" {
-                        self.user_status_config.locale = None;
-                        self.send_reply("Locale: auto-detect").await;
-                    } else {
-                        self.user_status_config.locale = Some(loc.to_string());
-                        self.send_reply(&format!("Locale: {loc}")).await;
-                    }
-                } else {
-                    self.send_reply("Usage: /status locale <en|zh|auto>").await;
-                    return;
-                }
-            }
-            "reset" => {
-                self.user_status_config = UserStatusConfig::default();
-                self.send_reply("Status config reset to defaults.").await;
-            }
-            other => {
-                self.send_reply(&format!(
-                    "Unknown status subcommand: {other}\n\
-                    Usage: /status [greeting|provider|metrics|words|add|remove|duration|locale|reset]"
-                )).await;
-                return;
-            }
-        }
-
-        // Persist changes
-        let base_key = self.session_key.base_key();
-        if let Err(e) = self.user_status_config.save(&self.data_dir, base_key) {
-            warn!(error = %e, "failed to save user status config");
+            Err(usage) => self.send_reply(&usage).await,
         }
     }
 
@@ -9433,6 +9265,142 @@ fn set_thread_id(metadata: &mut serde_json::Value, thread_id: Option<&str>) {
             "thread_id".to_string(),
             serde_json::Value::String(tid.to_string()),
         );
+    }
+}
+
+fn status_config_summary(cfg: &UserStatusConfig) -> String {
+    let mut lines = vec![
+        "**Status Config**".to_string(),
+        format!(
+            "Greeting: {}",
+            cfg.greeting_template.as_deref().unwrap_or("(none)")
+        ),
+        format!("Provider visible: {}", cfg.provider_visible),
+        format!("Metrics visible: {}", cfg.metrics_visible),
+        format!("Greeting duration: {}s", cfg.greeting_duration_secs),
+    ];
+    if let Some(ref words) = cfg.status_words {
+        lines.push(format!("Words: {}", words.join(", ")));
+    }
+    if let Some(ref locale) = cfg.locale {
+        lines.push(format!("Locale: {locale}"));
+    }
+    for custom in &cfg.custom_layers {
+        lines.push(format!(
+            "Custom layer `{}` (p={}): {}",
+            custom.id, custom.priority, custom.content
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Apply a `/status <subcommand>`. `Ok(reply)` means the config changed and
+/// must be saved; `Err(reply)` is a usage error that changes nothing.
+fn apply_status_command(cfg: &mut UserStatusConfig, args: &[&str]) -> Result<String, String> {
+    use crate::status_layers::{CustomLayerDef, LayerPolicy};
+    let on_off = |usage: &str| match args.get(1).copied() {
+        Some("on" | "true" | "1") => Ok(true),
+        Some("off" | "false" | "0") => Ok(false),
+        _ => Err(usage.to_string()),
+    };
+    let visible = |on: bool| if on { "visible" } else { "hidden" };
+    match args[0] {
+        "greeting" => {
+            if args.len() < 2 {
+                return Err("Usage: /status greeting <text>  (or /status greeting off)".into());
+            }
+            let text = args[1..].join(" ");
+            if text == "off" || text == "none" {
+                cfg.greeting_template = None;
+                Ok("Greeting disabled.".into())
+            } else {
+                let reply = format!("Greeting set: {text}");
+                cfg.greeting_template = Some(text);
+                Ok(reply)
+            }
+        }
+        "provider" => {
+            cfg.provider_visible = on_off("Usage: /status provider on|off")?;
+            Ok(format!("Provider layer: {}", visible(cfg.provider_visible)))
+        }
+        "metrics" => {
+            cfg.metrics_visible = on_off("Usage: /status metrics on|off")?;
+            Ok(format!("Metrics layer: {}", visible(cfg.metrics_visible)))
+        }
+        "words" => {
+            if args.len() < 2 {
+                return Err("Usage: /status words word1,word2,...".into());
+            }
+            let words: Vec<String> = args[1..]
+                .join(" ")
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if words.is_empty() {
+                cfg.status_words = None;
+                Ok("Status words reset to default.".into())
+            } else {
+                let reply = format!("Status words: {}", words.join(", "));
+                cfg.status_words = Some(words);
+                Ok(reply)
+            }
+        }
+        "add" => {
+            if args.len() < 4 {
+                return Err("Usage: /status add <id> <priority> <text>".into());
+            }
+            let id = args[1].to_string();
+            let priority: u8 = args[2]
+                .parse()
+                .map_err(|_| "Priority must be a number 0-255.".to_string())?;
+            let content = args[3..].join(" ");
+            let reply = format!("Added layer `{id}` (p={priority}): {content}");
+            cfg.custom_layers.retain(|l| l.id != id);
+            cfg.custom_layers.push(CustomLayerDef {
+                id,
+                priority,
+                policy: LayerPolicy::Fixed,
+                content,
+            });
+            Ok(reply)
+        }
+        "remove" => {
+            let id = *args.get(1).ok_or("Usage: /status remove <id>")?;
+            let before = cfg.custom_layers.len();
+            cfg.custom_layers.retain(|l| l.id != id);
+            Ok(if cfg.custom_layers.len() < before {
+                format!("Removed layer `{id}`.")
+            } else {
+                format!("No custom layer `{id}` found.")
+            })
+        }
+        "duration" => {
+            let secs = args
+                .get(1)
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or("Usage: /status duration <seconds>")?;
+            cfg.greeting_duration_secs = secs;
+            Ok(format!("Greeting duration: {secs}s"))
+        }
+        "locale" => {
+            let loc = *args.get(1).ok_or("Usage: /status locale <en|zh|auto>")?;
+            if loc == "auto" || loc == "off" {
+                cfg.locale = None;
+                Ok("Locale: auto-detect".into())
+            } else {
+                cfg.locale = Some(loc.to_string());
+                Ok(format!("Locale: {loc}"))
+            }
+        }
+        "reset" => {
+            *cfg = UserStatusConfig::default();
+            Ok("Status config reset to defaults.".into())
+        }
+        other => Err(format!(
+            "Unknown status subcommand: {other}\n\
+            Usage: /status [greeting|provider|metrics|words|add|remove|duration|locale|reset]"
+        )),
     }
 }
 
