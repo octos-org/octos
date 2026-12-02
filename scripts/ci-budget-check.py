@@ -24,15 +24,14 @@ REQUIRED_JOBS = {"check", "frontend", "kept-tests", "smoke"}
 MAX_TIMEOUT = 10
 MAX_KEPT_TESTS = 30
 OWNER = "BH3GEI"
-MAX_NEW_TEST_LINES = 50
 MAX_NET_LINES = 600
 MAX_FILES = 20
-MAX_GIANT_GROWTH = 50
-GIANT_FILES = (
-    "crates/octos-cli/src/api/ui_protocol_transport.rs",
-    "crates/octos-cli/src/autonomy/agent_orchestrator/",
-    "crates/octos-cli/src/session_actor.rs",
-)
+MAX_DOC_LINES = 100
+LARGE_FILE = 1500
+MAX_LARGE_FILE_GROWTH = 30
+MAX_NEW_FILE = 800
+MAINTAINERS = {"BH3GEI", "anantheparty", "alan0x"}
+LINT_DODGES = re.compile(r"^\+.*(\btodo!\s*\(|\bunimplemented!\s*\(|#!?\[allow\([^)]*(dead_code|unused|clippy::))")
 NOT_SOURCE = (".lock", "package-lock.json", ".md", ".svg", ".png", ".jpg", ".pdf", ".json")
 GENERATED = ("crates/octos-cli/static/",)
 BODY_SECTIONS = (
@@ -137,22 +136,38 @@ def is_test_file(name):
     return bool(re.search(r"(^|/)tests?/|_tests?\.rs$|(^|/)tests\.rs$|\.test\.[jt]sx?$|(^|/)__tests__/", name))
 
 
-def added_test_lines(f):
-    """Added lines in test files, plus added lines after a #[cfg(test)] in a .rs patch."""
+def is_source(name):
+    return not name.endswith(NOT_SOURCE) and not name.startswith(GENERATED)
+
+
+def test_net(f):
+    """Net test lines: whole test files, or lines after a #[cfg(test)] in a .rs patch."""
     if is_test_file(f["filename"]):
-        return f["additions"]
+        return f["additions"] - f["deletions"]
     if not f["filename"].endswith(".rs"):
         return 0
-    count, in_test = 0, False
+    net, in_test = 0, False
     for line in (f.get("patch") or "").splitlines():
         if line.startswith("@@"):
             in_test = False
             continue
-        if "#[cfg(test)]" in line and not line.startswith("-"):
+        if "#[cfg(test)]" in line:
             in_test = True
-        if in_test and line.startswith("+"):
-            count += 1
-    return count
+        if in_test and line.startswith("+") and "#[cfg(test)]" not in line:
+            net += 1
+        elif in_test and line.startswith("-") and "#[cfg(test)]" not in line:
+            net -= 1
+    return net
+
+
+def base_lines(repo, path, ref):
+    try:
+        out = subprocess.run(["gh", "api", f"repos/{repo}/contents/{path}?ref={ref}",
+                              "-H", "Accept: application/vnd.github.raw"],
+                             check=True, capture_output=True, text=True).stdout
+    except subprocess.CalledProcessError:
+        return 0
+    return out.count("\n")
 
 
 def check_pr():
@@ -164,48 +179,84 @@ def check_pr():
     files = gh(f"repos/{repo}/pulls/{number}/files?per_page=100", items=True)
     labels = {lb["name"] for lb in pr.get("labels", [])}
     author = pr["user"]["login"]
+    head = pr["head"]["sha"]
+
+    def fail(msg):
+        errors.append(f"PR #{number} {msg}")
+
+    reviews = None
+
+    def approvers():
+        nonlocal reviews
+        if reviews is None:
+            reviews = gh(f"repos/{repo}/pulls/{number}/reviews?per_page=100", items=True)
+        latest = {}
+        for r in reviews:
+            latest[r["user"]["login"]] = r
+        return {u for u, r in latest.items() if r["state"] == "APPROVED" and r.get("commit_id") == head}
+
+    adds = sum(f["additions"] for f in files)
+    dels = sum(f["deletions"] for f in files)
+    source = [f for f in files if is_source(f["filename"])]
+    src_add = sum(f["additions"] for f in source)
+    src_del = sum(f["deletions"] for f in source)
+    print(f"PR #{number} by {author}: {len(files)} files, +{adds} -{dels} (source +{src_add} -{src_del}), labels {sorted(labels)}")
 
     # Ownership of the CI budget itself.
     touched = sorted(f["filename"] for f in files if f["filename"].startswith(GUARDED))
-    if touched:
-        approved = any(r["user"]["login"] == OWNER and r["state"] == "APPROVED"
-                       for r in gh(f"repos/{repo}/pulls/{number}/reviews?per_page=100", items=True))
-        if author != OWNER and not approved:
-            errors.append(f"PR #{number} by {author} changes {touched}; it needs an APPROVED review from @{OWNER}, then re-run `CI required`")
+    if touched and author != OWNER and OWNER not in approvers():
+        fail(f"changes {touched}; needs an APPROVED review from @{OWNER} on the current head")
 
-    # Size and test-growth rules; a net-deletion PR is exempt.
-    adds = sum(f["additions"] for f in files)
-    dels = sum(f["deletions"] for f in files)
-    print(f"PR #{number}: {len(files)} files, +{adds} -{dels}, labels {sorted(labels)}")
-    if dels < adds:
-        tests = sum(added_test_lines(f) for f in files)
-        if tests > MAX_NEW_TEST_LINES and "keep-test" not in labels:
-            errors.append(f"PR #{number} adds {tests} test lines (limit {MAX_NEW_TEST_LINES}); a maintainer can add the `keep-test` label")
-        source = [f for f in files if not f["filename"].endswith(NOT_SOURCE)
-                  and not f["filename"].startswith(GENERATED)]
-        net = sum(f["additions"] - f["deletions"] for f in source)
-        if "large-pr-ok" not in labels:
-            if net > MAX_NET_LINES:
-                errors.append(f"PR #{number} grows the source by {net} lines (limit {MAX_NET_LINES}); split it or get the `large-pr-ok` label")
-            if len(files) > MAX_FILES:
-                errors.append(f"PR #{number} changes {len(files)} files (limit {MAX_FILES}); split it or get the `large-pr-ok` label")
-        for giant in GIANT_FILES:
-            grow = sum(f["additions"] - f["deletions"] for f in files if f["filename"].startswith(giant))
-            if grow > MAX_GIANT_GROWTH:
-                errors.append(f"PR #{number} grows {giant} by {grow} lines (limit {MAX_GIANT_GROWTH})")
+    # 1. Tests do not grow.
+    tests = sum(test_net(f) for f in files)
+    if tests > 0 and "keep-test" not in labels:
+        fail(f"adds {tests} net test lines; tests may only shrink (remove as many as you add), or @{OWNER} adds `keep-test`")
 
-    # The PR body states what and why, how it was verified, and how to revert.
+    # 2. Size, unless the PR is a net source deletion.
+    if src_del < src_add and "large-pr-ok" not in labels:
+        if src_add - src_del > MAX_NET_LINES:
+            fail(f"grows the source by {src_add - src_del} lines (limit {MAX_NET_LINES}); split it or get `large-pr-ok`")
+        if len(files) > MAX_FILES:
+            fail(f"changes {len(files)} files (limit {MAX_FILES}); split it or get `large-pr-ok`")
+
+    # 3. Body: what and why, how it was verified, how to revert.
     body = pr.get("body") or ""
-    # An opening paragraph before the first heading also states what and why.
     intro = re.split(r"^#", re.sub(r"<!--.*?-->", "", body, flags=re.S), maxsplit=1, flags=re.M)[0].strip()
     for what, pattern in BODY_SECTIONS:
         if what == "what/why" and len(intro) >= 40:
             continue
         if not re.search(pattern, body, re.I | re.M):
-            errors.append(f"PR #{number} body has no {what} section (see .github/pull_request_template.md)")
-    deletes = any(f["status"] == "removed" for f in files) or (dels >= adds and dels > 0)
-    if deletes and not re.search(r"how to revert", body, re.I):
-        errors.append(f"PR #{number} deletes code but its body has no `## How to Revert / Restore` section")
+            fail(f"body has no {what} section (see .github/pull_request_template.md)")
+    if (any(f["status"] == "removed" for f in files) or (dels >= adds and dels > 0)) \
+            and not re.search(r"how to revert", body, re.I):
+        fail("deletes code but the body has no `## How to Revert / Restore` section")
+
+    # 5. No documentation padding, no silencing the compiler.
+    docs = sum(f["additions"] - f["deletions"] for f in files if f["filename"].endswith(".md"))
+    if docs > MAX_DOC_LINES:
+        fail(f"adds {docs} net lines of Markdown (limit {MAX_DOC_LINES})")
+    if "allow-lint-ok" not in labels:
+        for f in files:
+            hits = [ln[1:].strip() for ln in (f.get("patch") or "").splitlines() if LINT_DODGES.match(ln)]
+            if hits:
+                fail(f"{f['filename']} adds {hits[:3]}; no todo!/unimplemented!/#[allow(dead_code|unused|clippy)] (or @{OWNER} adds `allow-lint-ok`)")
+
+    # 6. Large files only shrink; new files stay small.
+    base = pr["base"]["sha"]
+    for f in source:
+        grow = f["additions"] - f["deletions"]
+        if f["status"] == "added":
+            if f["additions"] > MAX_NEW_FILE:
+                fail(f"new file {f['filename']} has {f['additions']} lines (limit {MAX_NEW_FILE})")
+        elif grow > MAX_LARGE_FILE_GROWTH:
+            size = base_lines(repo, f.get("previous_filename") or f["filename"], base)
+            if size > LARGE_FILE:
+                fail(f"{f['filename']} ({size} lines) grows by {grow}; files over {LARGE_FILE} lines may only shrink (limit +{MAX_LARGE_FILE_GROWTH})")
+
+    # 7. Outside authors need a maintainer approval to grow the source.
+    if src_add > src_del and author != OWNER and not (approvers() & MAINTAINERS):
+        fail(f"grows the source and {author} is not @{OWNER}; needs an APPROVED review on the current head from one of {sorted(MAINTAINERS)}")
+
 
 
 check_budget()

@@ -47,20 +47,29 @@ still merge with no review.
 ### PR rules
 
 `scripts/ci-budget-check.py` also reads the PR itself (on `pull_request` and
-in the merge queue). A net-deletion PR (deletions ≥ additions) is exempt from
-the size rules.
+in the merge queue). "Source" means every file except lockfiles, Markdown,
+JSON, images and `crates/octos-cli/static/`.
 
-- More than 50 added test lines (test files, `*_tests.rs`, lines after a
-  `#[cfg(test)]`) fails, unless a maintainer adds the `keep-test` label.
-- A net source growth above 600 lines or more than 20 changed files fails,
-  unless the PR has the `large-pr-ok` label. Lockfiles, Markdown, JSON,
-  images and `crates/octos-cli/static/` do not count as source.
-- Growing `api/ui_protocol_transport.rs`, `autonomy/agent_orchestrator/` or
-  `session_actor.rs` by more than 50 lines fails.
-- The body needs a "What and why" and a "How it was verified" section, and a
-  "How to Revert / Restore" section when the PR deletes anything (see
-  `.github/pull_request_template.md`). After editing the body or labels,
-  re-run the failed `CI required` job.
+1. Tests do not grow: net added test lines (test files, `*_tests.rs`, lines
+   after a `#[cfg(test)]`) above 0 fail. Remove as many as you add; only
+   @BH3GEI adds the `keep-test` label for a test that must stay.
+2. Size: net source growth above 600 lines or more than 20 changed files
+   fails, unless the PR is a net source deletion or has `large-pr-ok`.
+3. Body: a "What and why" (or an opening paragraph), a "How it was verified"
+   section, and "How to Revert / Restore" when the PR deletes anything (see
+   `.github/pull_request_template.md`).
+4. New crates and new dependencies are not restricted.
+5. More than 100 net added Markdown lines fail. Added `todo!()`,
+   `unimplemented!()`, `#[allow(dead_code)]`, `#[allow(unused…)]` or
+   `#[allow(clippy::…)]` fail, unless @BH3GEI adds `allow-lint-ok`.
+6. A source file that already has more than 1,500 lines may grow by at most
+   30 lines; a new source file has at most 800 lines.
+7. A PR that grows the source and is not authored by @BH3GEI needs an
+   APPROVED review on its current head from @BH3GEI, @anantheparty or
+   @alan0x. Net-deletion PRs and @BH3GEI's PRs merge with no review.
+
+After editing the body, labels or reviews, re-run the failed `CI required`
+job.
 
 ### Changing the kept tests
 
