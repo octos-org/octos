@@ -56,13 +56,7 @@ async fn handle_session_list(cx: &UiCommandCx<'_>, connection_is_external: bool,
     // flag is on AND the connection negotiated `session.workspace_cwd.v1`, the listing is scoped to
     // `<cwd>/.octos`.
     let cwd_scope =
-        match resolve_session_list_cwd_root(state, features, connection_profile_id, &params) {
-            Ok(scope) => scope,
-            Err(error) => {
-                let _ = send_rpc_error(ws, Some(id), error);
-                return;
-            }
-        };
+        or_reply!(ws, id, resolve_session_list_cwd_root(state, features, connection_profile_id, &params));
     // When the listing is project-scoped, the effective profile is the one
     // the store was resolved for (which may come from `params.profile_id` on
     // an admin connection), so `active_turn` is stamped against the same

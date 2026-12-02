@@ -59,13 +59,7 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
     } else {
         ledger.snapshot_with_cursor(&params.session_id, params.after.as_ref())
     };
-    let (mut replayed, head_cursor) = match snapshot {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let (mut replayed, head_cursor) = or_reply!(ws, id, snapshot);
     replayed.retain(|event| {
         replayed_event_visible_to_connection(event, ws.connection_id, approvals, questions)
     });
@@ -195,13 +189,7 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
             super::ui_protocol_ledger::hydrate_references_error("worker_failed", None)
         })
         .and_then(|result| result);
-        match references {
-            Ok(references) => references,
-            Err(error) => {
-                let _ = send_rpc_error(ws, Some(id), error);
-                return;
-            }
-        }
+        or_reply!(ws, id, references)
     } else {
         Vec::new()
     };

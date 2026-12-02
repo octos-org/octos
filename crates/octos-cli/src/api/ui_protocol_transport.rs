@@ -1,5 +1,22 @@
 //! UI Protocol v1 WebSocket transport.
 
+/// Unwrap `$result`, or answer request `$id` with its error and leave via
+/// `$exit` (default `return`).
+macro_rules! or_reply {
+    ($ws:expr, $id:expr, $result:expr) => {
+        or_reply!($ws, $id, $result, return)
+    };
+    ($ws:expr, $id:expr, $result:expr, $exit:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = send_rpc_error($ws, Some($id), error);
+                $exit
+            }
+        }
+    };
+}
+
 use octos_core::ui_protocol::user_question_cancelled_reasons;
 
 #[cfg(unix)]
@@ -6561,13 +6578,7 @@ async fn ui_protocol_connection(
         {
             continue;
         }
-        let command = match route_rpc_command(request, features) {
-            Ok(command) => command,
-            Err(error) => {
-                let _ = send_rpc_error(&ws, Some(id), error);
-                continue;
-            }
-        };
+        let command = or_reply!(&ws, id, route_rpc_command(request, features), continue);
         if let Some(scope) = session_ingress_scope.as_ref() {
             if let Err(error) = validate_session_ingress_command_scope(&command, &scope.session_id)
             {
@@ -7383,13 +7394,7 @@ where
                 continue;
             }
 
-            let command = match route_rpc_command(request, features) {
-                Ok(command) => command,
-                Err(error) => {
-                    let _ = send_rpc_error(&ws, Some(id), error);
-                    continue;
-                }
-            };
+            let command = or_reply!(&ws, id, route_rpc_command(request, features), continue);
 
             match command {
                 UiCommand::LaunchResolve(params) => {
@@ -18634,13 +18639,8 @@ async fn handle_raw_appui_rpc_with_identity(
         APPUI_METHOD_SESSION_COMPACT_MODE_SET => handle_session_compact_mode_set(state, request),
         APPUI_METHOD_PROFILE_LLM_CATALOG => raw_catalog_result(state, connection_profile_id),
         APPUI_METHOD_PROFILE_LLM_LIST => {
-            let params: RawProfileParams = match parse_raw_params(request) {
-                Ok(params) => params,
-                Err(error) => {
-                    let _ = send_rpc_error(ws, Some(id), error);
-                    return true;
-                }
-            };
+            let params: RawProfileParams =
+                or_reply!(ws, id, parse_raw_params(request), return true);
             let profile_id = raw_profile_id(&params, connection_profile_id);
             let profile = state
                 .profile_store
@@ -18977,13 +18977,8 @@ async fn handle_raw_appui_rpc_with_identity(
             return true;
         }
         APPUI_METHOD_MCP_STATUS_LIST | APPUI_METHOD_TOOL_STATUS_LIST => {
-            let params: RawProfileParams = match parse_raw_params(request) {
-                Ok(params) => params,
-                Err(error) => {
-                    let _ = send_rpc_error(ws, Some(id), error);
-                    return true;
-                }
-            };
+            let params: RawProfileParams =
+                or_reply!(ws, id, parse_raw_params(request), return true);
             let Some(session_id) = params.session_id else {
                 let _ = send_rpc_error(
                     ws,
@@ -18992,17 +18987,16 @@ async fn handle_raw_appui_rpc_with_identity(
                 );
                 return true;
             };
-            let active_profile_id = match validate_session_scope(
-                &session_id,
-                params.profile_id.as_deref(),
-                connection_profile_id,
-            ) {
-                Ok(active_profile_id) => active_profile_id,
-                Err(error) => {
-                    let _ = send_rpc_error(ws, Some(id), error);
-                    return true;
-                }
-            };
+            let active_profile_id = or_reply!(
+                ws,
+                id,
+                validate_session_scope(
+                    &session_id,
+                    params.profile_id.as_deref(),
+                    connection_profile_id
+                ),
+                return true
+            );
             if request.method == APPUI_METHOD_MCP_STATUS_LIST {
                 Ok(super::mcp_connectors::status_list(
                     state,
@@ -19025,35 +19019,20 @@ async fn handle_raw_appui_rpc_with_identity(
             }
         }
         APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE => {
-            let params: OnboardingWorkspaceProbeParams = match parse_raw_params(request) {
-                Ok(params) => params,
-                Err(error) => {
-                    let _ = send_rpc_error(ws, Some(id), error);
-                    return true;
-                }
-            };
+            let params: OnboardingWorkspaceProbeParams =
+                or_reply!(ws, id, parse_raw_params(request), return true);
             onboarding_workspace_probe_result(state, &params.path)
         }
         APPUI_METHOD_ONBOARDING_WORKSPACE_LIST => {
             // WEB-WORKSPACE-BROWSER-CONTRACT-5000 §1: params may be omitted entirely, which means
             // the same as `{"path": null}` — list the server's own working directory.
-            let params: OnboardingWorkspaceListParams = match parse_optional_raw_params(request) {
-                Ok(params) => params,
-                Err(error) => {
-                    let _ = send_rpc_error(ws, Some(id), error);
-                    return true;
-                }
-            };
+            let params: OnboardingWorkspaceListParams =
+                or_reply!(ws, id, parse_optional_raw_params(request), return true);
             onboarding_workspace_list_result(state, params.path.as_deref())
         }
         APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE => {
-            let params: OnboardingWorkspaceCreateParams = match parse_raw_params(request) {
-                Ok(params) => params,
-                Err(error) => {
-                    let _ = send_rpc_error(ws, Some(id), error);
-                    return true;
-                }
-            };
+            let params: OnboardingWorkspaceCreateParams =
+                or_reply!(ws, id, parse_raw_params(request), return true);
             onboarding_workspace_create_result(state, &params.parent, &params.name)
         }
         // Unreachable: the `raw_method_is_dispatched` guard at the top of this function admits
@@ -19133,13 +19112,8 @@ fn handle_client_hello_rpc(
     if request.method != APPUI_METHOD_CLIENT_HELLO {
         return false;
     }
-    let params: RawClientHelloParams = match parse_optional_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return true;
-        }
-    };
+    let params: RawClientHelloParams =
+        or_reply!(ws, id, parse_optional_raw_params(request), return true);
     if !params.supported_features.is_empty() {
         *features = ConnectionUiFeatures::from_requested_feature_tokens(
             params.supported_features.iter().map(String::as_str),
@@ -23175,13 +23149,7 @@ async fn handle_review_start(
         return;
     }
 
-    let params: RawReviewStartParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let params: RawReviewStartParams = or_reply!(ws, id, parse_raw_params(request));
     // A client-chosen review turn id is being admitted from here until the registry insert below.
     let _admission = params
         .turn_id
@@ -23437,13 +23405,7 @@ async fn handle_voice_admit(
     id: String,
     request: &RpcRequest<Value>,
 ) {
-    let params: RawVoiceAdmitParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let params: RawVoiceAdmitParams = or_reply!(ws, id, parse_raw_params(request));
     if params.request_id.trim().is_empty() {
         let _ = send_rpc_error(
             ws,
@@ -23473,14 +23435,11 @@ async fn handle_voice_admit(
         );
         return;
     }
-    let session_runtime =
-        match resolve_voice_admission_runtime(state, &session_id, connection_profile_id).await {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                let _ = send_rpc_error(ws, Some(id), error);
-                return;
-            }
-        };
+    let session_runtime = or_reply!(
+        ws,
+        id,
+        resolve_voice_admission_runtime(state, &session_id, connection_profile_id).await
+    );
     let materialized = octos_bus::file_handle::materialize_turn_uploads(
         &session_runtime.workspace_root,
         Some(session_runtime.profile.profile_id.as_str()),
@@ -23621,13 +23580,7 @@ async fn handle_voice_commit_admission(
     id: String,
     request: &RpcRequest<Value>,
 ) {
-    let mut params: RawVoiceCommitAdmissionParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let mut params: RawVoiceCommitAdmissionParams = or_reply!(ws, id, parse_raw_params(request));
     let session_id =
         voice_session_with_topic(&params.turn.session_id, params.turn.topic.as_deref());
     if let Err(error) = validate_session_scope(&session_id, None, connection_profile_id) {
@@ -23904,13 +23857,7 @@ async fn handle_turn_steer(
     id: String,
     request: &RpcRequest<Value>,
 ) {
-    let params: RawTurnSteerParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let params: RawTurnSteerParams = or_reply!(ws, id, parse_raw_params(request));
     if params.require_active && params.expected_turn_id.is_none() {
         let _ = send_rpc_error(
             ws,
@@ -25745,13 +25692,11 @@ async fn handle_user_question_respond(
         return;
     }
 
-    let outcome = match contracts.user_questions.respond_with_context(&params) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let outcome = or_reply!(
+        ws,
+        id,
+        contracts.user_questions.respond_with_context(&params)
+    );
 
     let result = match serde_json::to_value(&outcome.result) {
         Ok(value) => value,
@@ -26130,13 +26075,7 @@ async fn handle_task_cancel(cx: &UiCommandCx<'_>, id: String, params: TaskCancel
         }
     }
 
-    let store = match task_query_store_or_error(state) {
-        Ok(store) => store,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let store = or_reply!(ws, id, task_query_store_or_error(state));
     match ensure_task_in_session(state, session_id, &task_id).and_then(|()| {
         store
             .cancel_task(&task_id.to_string())
@@ -26431,13 +26370,7 @@ async fn handle_task_restart_from_node(
         }
     }
 
-    let store = match task_query_store_or_error(state) {
-        Ok(store) => store,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let store = or_reply!(ws, id, task_query_store_or_error(state));
     let opts = octos_agent::RelaunchOpts {
         from_node: from_node.clone(),
     };
@@ -26751,13 +26684,11 @@ async fn handle_session_rollback(cx: &UiCommandCx<'_>, id: String, params: Sessi
 
     // Snapshot the ledger once for the trimmed-thread projection's cursor +
     // turn overlay (mirrors the hydrate handler).
-    let (replayed, head_cursor) = match ledger.snapshot_with_cursor(&params.session_id, None) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let (replayed, head_cursor) = or_reply!(
+        ws,
+        id,
+        ledger.snapshot_with_cursor(&params.session_id, None)
+    );
 
     let Some(sessions) = resolve_sessions_for_lookup(
         state,
@@ -27593,13 +27524,11 @@ async fn handle_thread_graph_get(cx: &UiCommandCx<'_>, id: String, params: Threa
     // Atomic snapshot for `at`/`cursor` consistency. We don't actually
     // need the events here, but the cursor read piggybacks off the same
     // helper so the wire result echoes the head-of-snapshot moment.
-    let (_events, head_cursor) = match ledger.snapshot_with_cursor(&params.session_id, None) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let (_events, head_cursor) = or_reply!(
+        ws,
+        id,
+        ledger.snapshot_with_cursor(&params.session_id, None)
+    );
 
     // #919.1: route to the profile's session manager when under profile auth.
     let Some(sessions) = resolve_sessions_for_lookup(
@@ -29303,19 +29232,17 @@ async fn handle_memory_overview(cx: &UiCommandCx<'_>, id: String, params: Memory
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
-    let profile_id = match resolve_memory_profile_id(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    ) {
-        Ok(profile_id) => profile_id,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let profile_id = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_id(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method
+        )
+    );
     let result = super::memory_panel::MemoryQueryService::new(state.clone())
         .overview(&profile_id)
         .await;
@@ -29366,19 +29293,17 @@ async fn handle_memory_entity(cx: &UiCommandCx<'_>, id: String, params: MemoryEn
         return;
     };
     let entity_name = params.name.clone();
-    let profile_id = match resolve_memory_profile_id(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    ) {
-        Ok(profile_id) => profile_id,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let profile_id = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_id(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method
+        )
+    );
     let result = super::memory_panel::MemoryQueryService::new(state.clone())
         .entity(&profile_id, params.name)
         .await;
@@ -29533,28 +29458,19 @@ async fn handle_memory_search(cx: &UiCommandCx<'_>, id: String, params: MemorySe
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
-    let filter = match memory_search_filter(&params) {
-        Ok(filter) => filter,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
-    let (profile_id, runtime) = match resolve_memory_profile_runtime(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let filter = or_reply!(ws, id, memory_search_filter(&params));
+    let (profile_id, runtime) = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_runtime(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method
+        )
+        .await
+    );
     let query = params.query.trim().to_owned();
     let query_vector = match runtime.embedder.as_ref() {
         Some(embedder) => match embedder.embed(&[query.as_str()]).await {
@@ -29629,21 +29545,18 @@ async fn handle_memory_load(cx: &UiCommandCx<'_>, id: String, params: MemoryLoad
         );
         return;
     }
-    let (profile_id, runtime) = match resolve_memory_profile_runtime(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let (profile_id, runtime) = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_runtime(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method
+        )
+        .await
+    );
     let recall = runtime.recall.clone();
     let lookup_id = record_id.clone();
     let fetched = tokio::task::spawn_blocking(move || {
@@ -29868,28 +29781,14 @@ async fn handle_memory_ingest(cx: &UiCommandCx<'_>, id: String, params: MemoryIn
     };
     let session_id = params.session_id.clone();
     let embed_requested = params.embed.unwrap_or(true);
-    let ValidatedMemoryIngest { records, vectors } = match validate_memory_ingest(params) {
-        Ok(validated) => validated,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
-    let (profile_id, runtime) = match resolve_memory_profile_runtime(
-        state,
-        headers,
-        &identity,
-        session_id.as_deref(),
-        method,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let ValidatedMemoryIngest { records, vectors } =
+        or_reply!(ws, id, validate_memory_ingest(params));
+    let (profile_id, runtime) = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_runtime(state, headers, &identity, session_id.as_deref(), method)
+            .await
+    );
     let mut embedded = 0usize;
     let (records, vectors): (Vec<octos_memory::Record>, Vec<Option<Vec<f32>>>) = match vectors {
         Some(vectors) => (records, vectors),
@@ -40194,78 +40093,73 @@ fn send_notification_ephemeral(
     }
 }
 
+/// Frame a ledger event for durable delivery, keeping what the post-send
+/// accounting needs.
+fn ledger_event_frame(
+    event: UiProtocolLedgerEvent,
+) -> Result<
+    (
+        WsMessage,
+        String,
+        Option<UiProtocolDeliveryMetric>,
+        Option<UiCursor>,
+    ),
+    SendError,
+> {
+    let method = ledger_event_method(&event).to_string();
+    let delivery_metric = ui_protocol_delivery_metric(&event);
+    let cursor = ledger_event_cursor(&event);
+    // Callers already applied `live_event_passes_capability_filter` where it matters.
+    let frame = frame_from_ledger(event).ok_or(SendError::BackpressureDrop)?;
+    Ok((frame, method, delivery_metric, cursor))
+}
+
+/// Durable-send accounting shared by the sync and offloaded lanes: record the
+/// delivered cursor, or disclose a backpressure drop with `replay_lossy`.
+fn finish_ledger_event_send(
+    ws: &dyn TurnConnection,
+    ledger: &UiProtocolLedger,
+    delivery_metric: Option<UiProtocolDeliveryMetric>,
+    cursor: Option<UiCursor>,
+    result: Result<(), SendError>,
+) -> Result<(), SendError> {
+    match &result {
+        Ok(()) => {
+            record_ui_protocol_delivery_metric(delivery_metric);
+            if let Some(cursor) = cursor {
+                ws.metrics().record_durable_cursor(&cursor);
+            }
+        }
+        Err(SendError::BackpressureDrop) => {
+            if let Some(cursor) = cursor.as_ref() {
+                emit_replay_lossy_opportunistic(ws, ledger, &cursor.stream);
+            }
+        }
+        Err(_) => {}
+    }
+    result
+}
+
 fn send_ledger_event_durable(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     event: UiProtocolLedgerEvent,
 ) -> Result<(), SendError> {
-    let method = ledger_event_method(&event).to_string();
-    let delivery_metric = ui_protocol_delivery_metric(&event);
-    // `event` already carries its cursor (set by the ledger before storage)
-    // — pull a copy out before consuming the event into a frame.
-    let cursor = ledger_event_cursor(&event);
-    // Codex #1336 round-2 BLOCKER 1: this helper is called from THREE paths — (a) the live
-    // forwarder, which already filters via `live_event_passes_capability_filter(features)` BEFORE
-    // invoking; (b) the session/open replay loop, which ALSO already filters before invoking; (c)
-    // handler-direct paths that flush a ledger event they just appended (progress status,
-    // opened-event, synthetic emits) — these always send shapes that aren't gated by
-    // `projection_envelope` (Progress, SessionOpened, etc.).
-    let frame = match frame_from_ledger(event) {
-        Some(frame) => frame,
-        None => return Err(SendError::BackpressureDrop),
-    };
-    match ws.send_durable(frame, &method) {
-        Ok(()) => {
-            record_ui_protocol_delivery_metric(delivery_metric);
-            if let Some(cursor) = cursor {
-                ws.metrics().record_durable_cursor(&cursor);
-            }
-            Ok(())
-        }
-        Err(SendError::BackpressureDrop) => {
-            if let Some(cursor) = cursor.as_ref() {
-                emit_replay_lossy_opportunistic(ws, ledger, &cursor.stream);
-            }
-            Err(SendError::BackpressureDrop)
-        }
-        Err(other) => Err(other),
-    }
+    let (frame, method, metric, cursor) = ledger_event_frame(event)?;
+    let result = ws.send_durable(frame, &method);
+    finish_ledger_event_send(ws, ledger, metric, cursor, result)
 }
 
-/// Async twin of [`send_ledger_event_durable`] for the live-forwarder task (#2065): identical prep,
-/// metrics, and `replay_lossy` semantics — keep the two in lockstep — but the enqueue goes through
-/// [`WsConnection::send_durable_offloaded`], whose stdio lane parks THIS task cooperatively
-/// (non-blocking probe + async sleep) instead of a blocking `SyncSender::send` — never an
-/// executor-worker stall, and cancellable with an atomic enqueue so abort+join leaves nothing
-/// detached in flight.
+/// Async twin of [`send_ledger_event_durable`] for the live-forwarder task: the stdio lane parks
+/// this task cooperatively via [`WsConnection::send_durable_offloaded`] instead of blocking.
 async fn send_ledger_event_durable_offloaded(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
     event: UiProtocolLedgerEvent,
 ) -> Result<(), SendError> {
-    let method = ledger_event_method(&event).to_string();
-    let delivery_metric = ui_protocol_delivery_metric(&event);
-    let cursor = ledger_event_cursor(&event);
-    let frame = match frame_from_ledger(event) {
-        Some(frame) => frame,
-        None => return Err(SendError::BackpressureDrop),
-    };
-    match ws.send_durable_offloaded(frame, &method).await {
-        Ok(()) => {
-            record_ui_protocol_delivery_metric(delivery_metric);
-            if let Some(cursor) = cursor {
-                ws.metrics().record_durable_cursor(&cursor);
-            }
-            Ok(())
-        }
-        Err(SendError::BackpressureDrop) => {
-            if let Some(cursor) = cursor.as_ref() {
-                emit_replay_lossy_opportunistic(ws, ledger, &cursor.stream);
-            }
-            Err(SendError::BackpressureDrop)
-        }
-        Err(other) => Err(other),
-    }
+    let (frame, method, metric, cursor) = ledger_event_frame(event)?;
+    let result = ws.send_durable_offloaded(frame, &method).await;
+    finish_ledger_event_send(ws, ledger, metric, cursor, result)
 }
 
 fn frame_from_ledger(event: UiProtocolLedgerEvent) -> Option<WsMessage> {
