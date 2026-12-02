@@ -2564,34 +2564,29 @@ impl ActorRegistry {
             sender_user_id,
         } = params;
         let key_str = Self::actor_key(&session_key, profile_id);
-        let actor_msg = ActorMessage::Inbound {
-            message,
-            image_media,
-            attachment_media,
-            attachment_prompt,
+        let mut queued = QueuedActorMessage {
+            message: ActorMessage::Inbound {
+                message,
+                image_media,
+                attachment_media,
+                attachment_prompt,
+            },
+            reply_channel: reply_channel.to_owned(),
+            reply_chat_id: reply_chat_id.to_owned(),
+            sender_user_id,
+            delivery_permit,
         };
 
-        if matches!(self.actors.get(&key_str), Some(ActorSlot::Starting(_))) {
-            let queued = QueuedActorMessage {
-                message: actor_msg,
-                reply_channel: reply_channel.to_owned(),
-                reply_chat_id: reply_chat_id.to_owned(),
-                sender_user_id,
-                delivery_permit,
-            };
-            let full = match self.actors.get(&key_str) {
-                Some(ActorSlot::Starting(starting)) => starting.queued.len() >= ACTOR_INBOX_SIZE,
-                _ => unreachable!("slot changed while dispatching"),
-            };
-            if full {
-                drop(admission);
-                self.reject_queued(queued, "session actor is starting; retry")
-                    .await;
-            } else if let Some(ActorSlot::Starting(starting)) = self.actors.get_mut(&key_str) {
+        if let Some(ActorSlot::Starting(starting)) = self.actors.get_mut(&key_str) {
+            if starting.queued.len() < ACTOR_INBOX_SIZE {
                 starting.queued.push_back(queued);
                 // Admission guards slot capture only; afterwards key+generation and delete own
                 // invalidation.
                 drop(admission);
+            } else {
+                drop(admission);
+                self.reject_queued(queued, "session actor is starting; retry")
+                    .await;
             }
             return;
         }
@@ -2606,126 +2601,86 @@ impl ActorRegistry {
             }
         }
 
-        if !self.actors.contains_key(&key_str) {
-            let (factory, factory_profile_id) = self.resolve_factory(profile_id);
-            self.begin_construction(
-                key_str,
-                ConstructionRequest {
-                    factory,
-                    session_key,
-                    admission,
-                    reply_channel: reply_channel.to_owned(),
-                    reply_chat_id: reply_chat_id.to_owned(),
-                    status_indicator,
-                    system_prompt_override,
-                    sender_user_id: sender_user_id.clone(),
-                    tenant_id: tenant_id.map(ToOwned::to_owned),
-                    profile_id: profile_id.map(ToOwned::to_owned),
-                    factory_profile_id,
-                    retired_forwarders,
-                    first: QueuedActorMessage {
-                        message: actor_msg,
-                        reply_channel: reply_channel.to_owned(),
-                        reply_chat_id: reply_chat_id.to_owned(),
-                        sender_user_id,
-                        delivery_permit,
-                    },
-                },
-            )
-            .await;
-            return;
-        }
-
-        let result = match self.actors.get(&key_str) {
-            Some(ActorSlot::Running(handle)) => handle.tx.try_send(actor_msg),
-            _ => unreachable!("starting slots return above"),
-        };
-        match result {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(actor_msg)) => {
-                let startup_pending = match self.actors.get(&key_str) {
-                    Some(ActorSlot::Running(handle)) => {
-                        !handle.startup_complete.load(Ordering::Acquire)
-                    }
-                    _ => unreachable!("running slot changed while dispatching"),
-                };
-                if startup_pending {
+        // A closed inbox is rebuilt with the dead actor's prompt override, sender and factory.
+        let mut rebuild_from: Option<(Option<String>, Option<String>)> = None;
+        if let Some(ActorSlot::Running(handle)) = self.actors.get(&key_str) {
+            let tx = handle.tx.clone();
+            match tx.try_send(queued.message) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(message)) => {
+                    queued.message = message;
                     drop(admission);
-                    self.reject_queued(
-                        QueuedActorMessage {
-                            message: actor_msg,
-                            reply_channel: reply_channel.to_owned(),
-                            reply_chat_id: reply_chat_id.to_owned(),
-                            sender_user_id,
-                            delivery_permit,
-                        },
-                        "session actor is starting; retry",
-                    )
-                    .await;
+                    let startup_pending = matches!(
+                        self.actors.get(&key_str),
+                        Some(ActorSlot::Running(handle))
+                            if !handle.startup_complete.load(Ordering::Acquire)
+                    );
+                    if startup_pending {
+                        self.reject_queued(queued, "session actor is starting; retry")
+                            .await;
+                        return;
+                    }
+                    let _ = self
+                        .out_tx
+                        .send(OutboundMessage {
+                            channel: reply_channel.to_string(),
+                            chat_id: reply_chat_id.to_string(),
+                            content: "⏳ Still processing, your message is queued...".to_string(),
+                            reply_to: None,
+                            media: vec![],
+                            metadata: system_notice_metadata(queued.sender_user_id.as_deref()),
+                        })
+                        .await;
+                    let _ = tx.send(queued.message).await;
                     return;
                 }
-                drop(admission);
-                let _ = self
-                    .out_tx
-                    .send(OutboundMessage {
-                        channel: reply_channel.to_string(),
-                        chat_id: reply_chat_id.to_string(),
-                        content: "⏳ Still processing, your message is queued...".to_string(),
-                        reply_to: None,
-                        media: vec![],
-                        metadata: system_notice_metadata(sender_user_id.as_deref()),
-                    })
-                    .await;
-                let handle = match self.actors.get(&key_str) {
-                    Some(ActorSlot::Running(handle)) => handle,
-                    _ => unreachable!("running slot changed while dispatching"),
-                };
-                let _ = handle.tx.send(actor_msg).await;
+                Err(mpsc::error::TrySendError::Closed(message)) => {
+                    queued.message = message;
+                    if let Some(ActorSlot::Running(handle)) = self.actors.remove(&key_str) {
+                        queued.sender_user_id = handle.sender_user_id.clone();
+                        rebuild_from = Some((
+                            handle.system_prompt_override.clone(),
+                            handle.factory_profile_id.clone(),
+                        ));
+                        retired_forwarders = handle.into_forwarders();
+                    }
+                }
             }
-            Err(mpsc::error::TrySendError::Closed(actor_msg)) => {
-                let dead = self.actors.remove(&key_str);
-                let (prompt_override, uid_override, factory_profile_id, retired_forwarders) =
-                    match dead {
-                        Some(ActorSlot::Running(handle)) => {
-                            let prompt = handle.system_prompt_override.clone();
-                            let uid = handle.sender_user_id.clone();
-                            let factory = handle.factory_profile_id.clone();
-                            (prompt, uid, factory, handle.into_forwarders())
-                        }
-                        _ => (None, None, None, Vec::new()),
-                    };
+        }
+
+        let (factory, factory_profile_id, system_prompt_override) = match rebuild_from {
+            Some((prompt_override, factory_profile_id)) => {
                 let factory = factory_profile_id
                     .as_deref()
                     .and_then(|pid| self.profile_factories.get(pid))
                     .cloned()
                     .unwrap_or_else(|| self.factory.clone());
-                self.begin_construction(
-                    key_str,
-                    ConstructionRequest {
-                        factory,
-                        session_key,
-                        admission,
-                        reply_channel: reply_channel.to_owned(),
-                        reply_chat_id: reply_chat_id.to_owned(),
-                        status_indicator,
-                        system_prompt_override: prompt_override,
-                        sender_user_id: uid_override.clone(),
-                        tenant_id: tenant_id.map(ToOwned::to_owned),
-                        profile_id: profile_id.map(ToOwned::to_owned),
-                        factory_profile_id,
-                        retired_forwarders,
-                        first: QueuedActorMessage {
-                            message: actor_msg,
-                            reply_channel: reply_channel.to_owned(),
-                            reply_chat_id: reply_chat_id.to_owned(),
-                            sender_user_id: uid_override,
-                            delivery_permit,
-                        },
-                    },
-                )
-                .await;
+                (factory, factory_profile_id, prompt_override)
             }
-        }
+            None => {
+                let (factory, factory_profile_id) = self.resolve_factory(profile_id);
+                (factory, factory_profile_id, system_prompt_override)
+            }
+        };
+        self.begin_construction(
+            key_str,
+            ConstructionRequest {
+                factory,
+                session_key,
+                admission,
+                reply_channel: reply_channel.to_owned(),
+                reply_chat_id: reply_chat_id.to_owned(),
+                status_indicator,
+                system_prompt_override,
+                sender_user_id: queued.sender_user_id.clone(),
+                tenant_id: tenant_id.map(ToOwned::to_owned),
+                profile_id: profile_id.map(ToOwned::to_owned),
+                factory_profile_id,
+                retired_forwarders,
+                first: queued,
+            },
+        )
+        .await;
     }
 
     async fn begin_construction(&mut self, key: String, request: ConstructionRequest) {
