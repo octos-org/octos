@@ -878,7 +878,10 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   use the same active profile runtime as `session/open` and `turn/start`.)
 - `profile/skills/list`, `profile/skills/registry/search`,
   `profile/skills/install`, `profile/skills/remove` (server-handled skills
-  management)
+  management). Installed list rows may include a package-local plain-text
+  `description` (up to 1,024 UTF-8 bytes), omitted when unavailable.
+  See [UPCR-2026-R54FDFF12](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R54FDFF12_INSTALLED_SKILL_DESCRIPTION.md)
+  for source precedence, account/version binding, and compatibility.
 - `profile/skills/install_reviewed` (gate `profile.skills.reviewed_install.v1`,
   accepted `UPCR-2026-R48CB467B`; strict opt-in review-bound install: params
   `{profile_id?, package, repo, source_commit, reviewed_at, platform,
