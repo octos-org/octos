@@ -6356,17 +6356,12 @@ impl SessionActor {
             METADATA_APPROVAL_REQUEST: pending.request,
             METADATA_APPROVAL_ACTIONS: Self::approval_actions_metadata(),
         });
-        let _ = self
-            .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content: Self::approval_request_message_content(&pending.request),
-                reply_to: None,
-                media: vec![],
-                metadata,
-            })
-            .await;
+        self.send_outbound(
+            Self::approval_request_message_content(&pending.request),
+            None,
+            metadata,
+        )
+        .await;
     }
 
     fn parse_approval_response(message: &InboundMessage) -> Option<ApprovalResponsePayload> {
@@ -6399,17 +6394,12 @@ impl SessionActor {
     }
 
     async fn emit_approval_notice(&self, content: String) {
-        let _ = self
-            .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content,
-                reply_to: None,
-                media: vec![],
-                metadata: system_notice_metadata(self.sender_user_id.as_deref()),
-            })
-            .await;
+        self.send_outbound(
+            content,
+            None,
+            system_notice_metadata(self.sender_user_id.as_deref()),
+        )
+        .await;
     }
 
     /// Persist the outcome of a resolved approval into session history as a
@@ -6710,21 +6700,16 @@ impl SessionActor {
                 "error": reason,
                 "_history_persisted": false,
             });
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: if self.channel == "api" {
-                        String::new()
-                    } else {
-                        reason.to_owned()
-                    },
-                    reply_to: message.message_id.clone(),
-                    media: vec![],
-                    metadata,
-                })
-                .await;
+            self.send_outbound(
+                if self.channel == "api" {
+                    String::new()
+                } else {
+                    reason.to_owned()
+                },
+                message.message_id.clone(),
+                metadata,
+            )
+            .await;
         }
     }
 
@@ -6850,14 +6835,7 @@ impl SessionActor {
                             if octos_core::is_abort_trigger(&message.content) {
                                 debug!(session = %self.session_key, "abort trigger detected");
                                 self.cancelled.store(true, Ordering::Release);
-                                let _ = self.out_tx.send(OutboundMessage {
-                                    channel: self.channel.clone(),
-                                    chat_id: self.chat_id.clone(),
-                                    content: octos_core::abort_response(&message.content).to_string(),
-                                    reply_to: None,
-                                    media: vec![],
-                                    metadata: serde_json::json!({}),
-                                }).await;
+                                self.send_outbound(octos_core::abort_response(&message.content).to_string(), None, serde_json::json!({})).await;
                                 // Reset for next message
                                 self.cancelled.store(false, Ordering::Release);
                                 continue;
@@ -6870,14 +6848,7 @@ impl SessionActor {
                                 self.overflow_cancelled.store(true, Ordering::Release);
                                 // Send completion signal so the web client's SSE stream closes
                                 if self.channel == "api" {
-                                    let _ = self.out_tx.send(OutboundMessage {
-                                        channel: self.channel.clone(),
-                                        chat_id: self.chat_id.clone(),
-                                        content: String::new(),
-                                        reply_to: None,
-                                        media: vec![],
-                                        metadata: serde_json::json!({"_completion": true}),
-                                    }).await;
+                                    self.send_outbound(String::new(), None, serde_json::json!({"_completion": true})).await;
                                 }
                                 continue;
                             }
@@ -7037,17 +7008,10 @@ impl SessionActor {
                         Some(ActorMessage::TaskStatusChanged { task_json }) => {
                             idle_sleep.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
                             // Push task status change to the web client via SSE
-                            let _ = self.out_tx.send(octos_core::OutboundMessage {
-                                channel: self.channel.clone(),
-                                chat_id: self.chat_id.clone(),
-                                content: String::new(),
-                                reply_to: None,
-                                media: vec![],
-                                metadata: serde_json::json!({
+                            self.send_outbound(String::new(), None, serde_json::json!({
                                     "topic": self.session_key.topic(),
                                     "_task_status": task_json
-                                }),
-                            }).await;
+                                })).await;
                         }
                         Some(ActorMessage::Cancel) => {
                             idle_sleep.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
@@ -7685,30 +7649,12 @@ impl SessionActor {
             }
         }
 
-        let _ = self
-            .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content: content.to_string(),
-                reply_to: None,
-                media: vec![],
-                metadata: reply_metadata,
-            })
+        self.send_outbound(content.to_string(), None, reply_metadata)
             .await;
 
         // Send completion marker so the API channel closes the SSE stream.
         if self.channel == "api" {
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: completion_metadata,
-                })
+            self.send_outbound(String::new(), None, completion_metadata)
                 .await;
         }
     }
@@ -8299,16 +8245,7 @@ impl SessionActor {
             "spawn_output": spawn_result.output,
         });
         set_thread_id(&mut ack_metadata, client_message_id.as_deref());
-        let _ = self
-            .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content: ack_content,
-                reply_to,
-                media: vec![],
-                metadata: ack_metadata,
-            })
+        self.send_outbound(ack_content, reply_to, ack_metadata)
             .await;
 
         if self.channel == "api" {
@@ -8326,16 +8263,7 @@ impl SessionActor {
                 "bg_tasks": bg_tasks,
             });
             set_thread_id(&mut completion_metadata, client_message_id.as_deref());
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: completion_metadata,
-                })
+            self.send_outbound(String::new(), None, completion_metadata)
                 .await;
         }
 
@@ -8659,16 +8587,7 @@ impl SessionActor {
             mark_history_persistence_failure(&mut reply_metadata, error);
         }
         set_thread_id(&mut reply_metadata, client_message_id);
-        let _ = self
-            .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content: display_content,
-                reply_to: inbound.message_id.clone(),
-                media: vec![],
-                metadata: reply_metadata,
-            })
+        self.send_outbound(display_content, inbound.message_id.clone(), reply_metadata)
             .await;
     }
 
@@ -8694,15 +8613,25 @@ impl SessionActor {
         if let Some(error) = persistence_error {
             mark_history_persistence_failure(&mut completion_meta, error);
         }
+        self.send_outbound(String::new(), None, completion_meta)
+            .await;
+    }
+
+    async fn send_outbound(
+        &self,
+        content: String,
+        reply_to: Option<String>,
+        metadata: serde_json::Value,
+    ) {
         let _ = self
             .out_tx
             .send(OutboundMessage {
                 channel: self.channel.clone(),
                 chat_id: self.chat_id.clone(),
-                content: String::new(),
-                reply_to: None,
+                content,
+                reply_to,
                 media: vec![],
-                metadata: completion_meta,
+                metadata,
             })
             .await;
     }
@@ -8780,14 +8709,7 @@ impl SessionActor {
             self.responsiveness.set_active(true);
             self.queue_mode = QueueMode::Speculative;
             if self.adaptive_router.is_some() {
-                let _ = self.out_tx.send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: "⚡ Detected slow responses. Enabling hedge racing + speculative queue — you won't be blocked.".to_string(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: serde_json::json!({}),
-                }).await;
+                self.send_outbound("⚡ Detected slow responses. Enabling hedge racing + speculative queue — you won't be blocked.".to_string(), None, serde_json::json!({})).await;
             }
         } else if self.responsiveness.should_deactivate() {
             info!(session = %self.session_key, "provider recovered, reverting to normal mode");
@@ -9127,17 +9049,10 @@ impl SessionActor {
                             expired_approval_requests.push(request_id);
                         }
                         Some(ActorMessage::TaskStatusChanged { task_json }) => {
-                            let _ = self.out_tx.send(octos_core::OutboundMessage {
-                                channel: self.channel.clone(),
-                                chat_id: self.chat_id.clone(),
-                                content: String::new(),
-                                reply_to: None,
-                                media: vec![],
-                                metadata: serde_json::json!({
+                            self.send_outbound(String::new(), None, serde_json::json!({
                                     "topic": self.session_key.topic(),
                                     "_task_status": task_json
-                                }),
-                            }).await;
+                                })).await;
                         }
                         Some(ActorMessage::Cancel) => {
                             self.cancelled.store(true, Ordering::Release);
