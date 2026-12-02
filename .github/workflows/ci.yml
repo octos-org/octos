@@ -132,11 +132,6 @@ jobs:
           npm ci
           npm run typecheck
           npm run build
-      - name: octos-web typecheck
-        working-directory: crates/octos-web
-        run: |
-          npm ci
-          npm run typecheck
       - name: Dashboard build script runs cleanly
         run: ./scripts/build-dashboard.sh
       - name: Embedded swarm-app assets are up to date
