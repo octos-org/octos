@@ -3560,7 +3560,7 @@ fn persist_appui_context_transition(
     )
 }
 
-fn appui_context_status_value(manager: &ContextManager) -> Value {
+pub(crate) fn appui_context_status_value(manager: &ContextManager) -> Value {
     appui_context_status_with_state(manager, &manager.state())
 }
 
