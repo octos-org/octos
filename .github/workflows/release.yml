@@ -424,7 +424,7 @@ jobs:
           tar -tzf verify/octos-bundle-x86_64-unknown-linux-gnu.tar.gz >/dev/null
 
   package-publishers:
-    name: Publish npm and Homebrew packages
+    name: Publish Homebrew package
     needs: verify-release
     if: ${{ !failure() && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
     uses: ./.github/workflows/publish-packages.yml
@@ -436,8 +436,6 @@ jobs:
     name: Verify distribution alignment
     needs: [verify-release, package-publishers]
     # The release above is already public by the time the publishers run.
-    # Homebrew alignment remains required; npm is best-effort by shu's
-    # 2026-11-25 O-002 decision, so its live checks below are warnings only.
     # This gate still runs when publishers fail so Homebrew cannot silently
     # keep serving the previous version (#2798).
     if: ${{ !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
@@ -452,7 +450,7 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: Check npm dist-tag and Homebrew formula against the release
+      - name: Check the Homebrew formula against the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -467,39 +465,18 @@ jobs:
           fi
           fail=0
           # A publisher/upstream failure remains a gate signal for Homebrew;
-          # npm's own live checks are advisory regardless of that result. For
-          # Homebrew, a failed publisher downgrades the live checks to
-          # diagnostics because re-running an old release after a newer one
-          # would otherwise always red on a formula that has moved on.
+          # a failed publisher downgrades the live checks to diagnostics
+          # because re-running an old release after a newer one would
+          # otherwise always red on a formula that has moved on.
           level=error
           if [ "$PUBLISHERS" = "skipped" ]; then
             echo "::error::package publishers did not run — an upstream job failed and the release is public without verified distributions. Fix the failing job above; re-running the publishers alone will not align it."
             fail=1
             level=warning
           elif [ "$PUBLISHERS" != "success" ]; then
-            echo "::error::package publishers concluded '${PUBLISHERS}' — the release is public while its npm/Homebrew distribution did not complete; re-run 'Publish npm and Homebrew packages' for ${TAG} if no newer release has superseded it."
+            echo "::error::package publishers concluded '${PUBLISHERS}' — the release is public while its Homebrew distribution did not complete; re-run 'Publish Homebrew package' for ${TAG} if no newer release has superseded it."
             fail=1
             level=warning
-          fi
-          # Same dist-tag rule as the npm publish step: stable → latest,
-          # prerelease → its label (2.0.3-rc.11 → rc).
-          case "$version" in
-            *-*) dist_tag="${version#*-}"; dist_tag="${dist_tag%%.*}" ;;
-            *)   dist_tag="latest" ;;
-          esac
-          published=""
-          for attempt in 1 2 3; do
-            published=$(npm view "@octos-org/octos@${version}" version 2>/dev/null || true)
-            [ "$published" = "$version" ] && break
-            [ "$attempt" = 3 ] || sleep 10
-          done
-          if [ "$published" != "$version" ]; then
-            echo "::warning::@octos-org/octos@${version} is not visible on npm — the ${dist_tag} dist-tag still serves the previous version (npm is non-blocking, shu 2026-11-25)."
-          else
-            tagged=$(npm view "@octos-org/octos" dist-tags --json 2>/dev/null | jq -r --arg tag "$dist_tag" '.[$tag] // ""' || true)
-            if [ "$tagged" != "$version" ]; then
-              echo "::warning::npm dist-tag '${dist_tag}' points at '${tagged:-none}', not ${version} (npm is non-blocking, shu 2026-11-25)."
-            fi
           fi
           # The Homebrew publisher only runs for stable tags — mirror that gate,
           # then hold the tap formula to the published bytes.
