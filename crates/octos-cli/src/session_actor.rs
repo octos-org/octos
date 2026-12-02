@@ -1059,50 +1059,47 @@ fn build_approval_continuation_inbound(
     approved_by: &str,
     result: &octos_agent::tools::ToolResult,
 ) -> InboundMessage {
-    let mut metadata = serde_json::Map::new();
-    metadata.insert(
-        "_approval_continuation".to_string(),
-        serde_json::json!(true),
-    );
-    metadata.insert(
-        "approval_request_id".to_string(),
-        serde_json::json!(pending.request.request_id),
-    );
-    metadata.insert(
-        "approval_tool_name".to_string(),
-        serde_json::json!(pending.request.tool_name),
-    );
-    metadata.insert(
-        "approval_execution_success".to_string(),
-        serde_json::json!(result.success),
-    );
+    let mut metadata = serde_json::json!({
+        "_approval_continuation": true,
+        "approval_request_id": pending.request.request_id,
+        "approval_tool_name": pending.request.tool_name,
+        "approval_execution_success": result.success,
+    });
     if let Some(path) = &result.file_modified {
-        metadata.insert(
-            "file_modified".to_string(),
-            serde_json::json!(path.to_string_lossy()),
-        );
+        metadata["file_modified"] = serde_json::json!(path.to_string_lossy());
     }
     if !result.files_to_send.is_empty() {
-        metadata.insert(
-            "files_to_send".to_string(),
-            serde_json::json!(
-                result
-                    .files_to_send
-                    .iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-            ),
+        metadata["files_to_send"] = serde_json::json!(
+            result
+                .files_to_send
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
         );
     }
+    runtime_inbound(
+        channel,
+        chat_id,
+        build_approval_continuation_prompt(pending, approved_by, result),
+        metadata,
+    )
+}
 
+/// A synthetic inbound the runtime sends itself (continuations, reviews).
+fn runtime_inbound(
+    channel: &str,
+    chat_id: &str,
+    content: String,
+    metadata: serde_json::Value,
+) -> InboundMessage {
     InboundMessage {
         channel: channel.to_string(),
         sender_id: "octos-runtime".to_string(),
         chat_id: chat_id.to_string(),
-        content: build_approval_continuation_prompt(pending, approved_by, result),
+        content,
         timestamp: chrono::Utc::now(),
         media: vec![],
-        metadata: serde_json::Value::Object(metadata),
+        metadata,
         message_id: None,
         origin: octos_core::MessageOrigin::Synthetic,
     }
@@ -4826,68 +4823,38 @@ impl SessionActor {
         prompt: String,
         originating_client_message_id: Option<String>,
     ) -> InboundMessage {
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("_completion_review".to_string(), serde_json::json!(true));
-        if let Some(cmid) = originating_client_message_id {
-            if !cmid.is_empty() {
-                metadata.insert(
-                    "client_message_id".to_string(),
-                    serde_json::Value::String(cmid),
-                );
-            }
+        let mut metadata = serde_json::json!({ "_completion_review": true });
+        if let Some(cmid) = originating_client_message_id.filter(|cmid| !cmid.is_empty()) {
+            metadata["client_message_id"] = serde_json::Value::String(cmid);
         }
-        InboundMessage {
-            channel: self.channel.clone(),
-            sender_id: "octos-runtime".to_string(),
-            chat_id: self.chat_id.clone(),
-            content: prompt,
-            timestamp: chrono::Utc::now(),
-            media: vec![],
-            metadata: serde_json::Value::Object(metadata),
-            message_id: None,
-            origin: octos_core::MessageOrigin::Synthetic,
-        }
+        runtime_inbound(&self.channel, &self.chat_id, prompt, metadata)
     }
 
     fn synthetic_master_continuation_inbound(
         &self,
         continuation: &QueuedMasterContinuation,
     ) -> InboundMessage {
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("_master_continuation".to_string(), serde_json::json!(true));
-        metadata.insert(
-            "continuation_id".to_string(),
-            serde_json::json!(continuation.id.as_u64()),
-        );
-        metadata.insert(
-            "continuation_reason".to_string(),
-            serde_json::json!(master_continuation_reason_name(&continuation.reason)),
-        );
+        let mut metadata = serde_json::json!({
+            "_master_continuation": true,
+            "continuation_id": continuation.id.as_u64(),
+            "continuation_reason": master_continuation_reason_name(&continuation.reason),
+        });
         // `_recovery_turn` keeps the counter and persists the prompt; the cmid keeps output in its
         // bubble.
         if let Some(fields) =
             crate::autonomy::agent_orchestrator::spawn_only_failure_recovery_fields(continuation)
         {
-            metadata.insert("_recovery_turn".to_string(), serde_json::json!(true));
+            metadata["_recovery_turn"] = serde_json::json!(true);
             if let Some(cmid) = fields.originating_client_message_id {
-                metadata.insert(
-                    "client_message_id".to_string(),
-                    serde_json::Value::String(cmid.to_owned()),
-                );
+                metadata["client_message_id"] = serde_json::Value::String(cmid.to_owned());
             }
         }
-
-        InboundMessage {
-            channel: self.channel.clone(),
-            sender_id: "octos-runtime".to_string(),
-            chat_id: self.chat_id.clone(),
-            content: master_continuation_prompt(continuation),
-            timestamp: chrono::Utc::now(),
-            media: vec![],
-            metadata: serde_json::Value::Object(metadata),
-            message_id: None,
-            origin: octos_core::MessageOrigin::Synthetic,
-        }
+        runtime_inbound(
+            &self.channel,
+            &self.chat_id,
+            master_continuation_prompt(continuation),
+            metadata,
+        )
     }
 
     async fn drain_master_continuations(&mut self) -> bool {
