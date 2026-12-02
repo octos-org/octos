@@ -13,7 +13,7 @@ Owner: repo maintainers. See also
 | `check-windows` | the same compile on Windows; on `main` after merge and nightly only |
 | `check-darwin` | the same compile on macOS; on `main` after merge and nightly only |
 | `frontend` | dashboard, swarm-app and octos-web typecheck; dashboard and swarm-app production builds; the embedded swarm-app assets match their build |
-| `kept-tests` | the kept Rust tests, run by exact name. Each group must pass exactly its listed count, so a deleted or renamed kept test fails the job |
+| `kept-tests` | the kept Rust tests, run by exact name. The run must pass exactly the listed count, so a deleted or renamed kept test fails the job |
 | `CI required` | succeeds only when `check`, `frontend` and `kept-tests` succeeded; also runs `scripts/ci-budget-check.py` |
 
 A PR waits on Linux only. A red `check-windows` or `check-darwin` on `main`
@@ -68,9 +68,15 @@ JSON, images and `crates/octos-cli/static/`.
 
 8. Added lines in source files must not mention sha256, fingerprint,
    checksum or digest outside auth, crypto, signature, updater, download or
-   release code (`crypto-ok` label for a real cryptography need).
-9. No new file, struct, enum, trait or mod named with Gate, Latch, Receipt,
-   Evidence, Attestation, Provenance, Contract, Enforcer, Preflight or Ratchet.
+   release code (`crypto-ok` label only for real external cryptography).
+   The same paths are the only ones that may add inode checks (`.ino()`,
+   `inode`) or confirm/authorized/marker files (`*.confirm`, `*.authorized`,
+   `*.approved`, `*.marker` names, `marker_file`).
+9. No new file, struct, enum, trait or mod named with Gate, Guard, Guardrail,
+   Barrier, Sentinel, Audit, Ledger, Proof, Manifest, Verifier, Invariant,
+   Checkpoint, Fence, Latch, Receipt, Evidence, Attestation, Provenance, Contract,
+   Enforcer, Preflight or Ratchet (plurals too). No label exempts it: rename
+   or delete and resubmit.
 10. Only @BH3GEI, @anantheparty, @ymote and @alan0x add new files under
     `scripts/` or `.github/`.
 11. No smoke tests (Yao 12-01): no new file, CI job, test or function named
@@ -78,6 +84,11 @@ JSON, images and `crates/octos-cli/static/`.
 12. A PR that deletes more than 300 comment lines (`//`, `///`, `/*`) and
     more comment lines than code lines fails: deleting comments is not
     slimming (core maintainers can add `comment-cut-ok`).
+
+`core-review-ok` exempts only the size limits: Markdown over 100 lines
+(rule 5), files over 1,500 lines and new files over 800 lines (rule 6). It
+counts only when @BH3GEI added it and the author is @BH3GEI, @anantheparty
+or @ymote. Rules 8, 9 and 11 have no label exemption.
 
 Rules 8–10 skip net-deletion PRs. See also the hard rules at the top of
 `AGENTS.md`.
@@ -88,8 +99,8 @@ job.
 ### Changing the kept tests
 
 The kept test list is the `Run the kept tests` step of `kept-tests`. To add
-or drop a test, edit that step: the filter names and the expected count of
-the group. Tests outside that list are not run in CI and should not be added.
+or drop a test, edit that step: the filter names, the expected count and, for
+a new crate, its `-p` target. Tests outside that list are not run in CI and should not be added.
 
 ## Rules
 

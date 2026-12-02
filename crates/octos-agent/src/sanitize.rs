@@ -119,7 +119,7 @@ pub fn sanitize_tool_output(input: &str) -> String {
 /// `edit_file`, `grep`, ...): the model must receive file bytes verbatim,
 /// so the hex/base64 context-saving rewrites and the best-effort injection
 /// defang are skipped while the credential scrub still applies (T-0380).
-pub fn sanitize_credentials(input: &str) -> String {
+pub(crate) fn sanitize_credentials(input: &str) -> String {
     scrub_credentials(input).into_owned()
 }
 
@@ -132,7 +132,7 @@ pub fn sanitize_credentials(input: &str) -> String {
 /// `tools::registry::RESERVED_BUILTIN_TOOL_NAMES`); the execution path
 /// additionally checks `ToolOrigin::Builtin`, so a third-party tool using
 /// one of these names still gets the full pipeline.
-pub fn is_file_content_tool(name: &str) -> bool {
+pub(crate) fn is_file_content_tool(name: &str) -> bool {
     matches!(
         name,
         "read_file" | "edit_file" | "apply_patch" | "diff_edit" | "grep" | "glob" | "list_dir"

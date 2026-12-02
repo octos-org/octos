@@ -19,7 +19,7 @@ use super::Agent;
 use super::turn_state::LoopTurnState;
 use crate::TokenTracker;
 
-pub const TURN_LEDGER_SCHEMA_VERSION: u32 = 1;
+pub(crate) const TURN_LEDGER_SCHEMA_VERSION: u32 = 1;
 const MAX_LEDGER_ENTRIES_IN_MEMORY: usize = 64;
 const VERIFIER_MAX_TOKENS: u32 = 512;
 
@@ -57,11 +57,6 @@ impl AgentVerifierConfig {
         self
     }
 
-    pub fn with_max_quiet_turns(mut self, turns: u32) -> Self {
-        self.max_quiet_turns = turns;
-        self
-    }
-
     pub fn with_lane_context(mut self, lane_context: LaneContext) -> Self {
         self.lane_context = lane_context;
         self
@@ -70,7 +65,7 @@ impl AgentVerifierConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TurnOutcome {
+pub(crate) enum TurnOutcome {
     Ok,
     Err,
 }
@@ -106,7 +101,7 @@ impl ErrorClass {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnLedgerEntry {
+pub(crate) struct TurnLedgerEntry {
     pub schema_version: u32,
     pub turn: u32,
     pub stated_intent: String,
@@ -156,7 +151,7 @@ impl VerifierVerdict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerifierRecord {
+pub(crate) struct VerifierRecord {
     pub schema_version: u32,
     pub turn: u32,
     pub verdict: VerifierVerdict,
@@ -538,11 +533,20 @@ impl Agent {
             },
         ];
         let verifier_config = verifier_chat_config();
+        // Open until the call returns; its usage is recorded below before the
+        // next await (see `call_llm_with_hooks`).
+        if let Some(tracker) = tracker {
+            tracker.begin_spend();
+        }
         let response = octos_llm::with_lane_context(
             config.lane_context.clone(),
             config.provider.chat(&messages, &[], &verifier_config),
         )
-        .await?;
+        .await;
+        if let Some(tracker) = tracker {
+            tracker.end_spend();
+        }
+        let response = response?;
         // The verifier runs on its own provider — price its usage at the
         // model that actually answered, resolved from the provider (which
         // also handles verifier-side failover). `config.model_label` is a

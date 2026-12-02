@@ -33,9 +33,6 @@ members = [
     "crates/octos-fleet-worker",
     "crates/octos-embed-llama",
     "crates/octos-ffi",
-    "crates/octos-uniffi",
-    "crates/octos-wasm",
-    "crates/octos-pyo3",
 ]
 [workspace.package]
 version = "2.1.0"

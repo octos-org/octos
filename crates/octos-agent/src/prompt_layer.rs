@@ -35,24 +35,6 @@ impl PromptLayerBuilder {
         }
     }
 
-    /// Set project instructions content directly.
-    pub fn with_project_instructions(mut self, instructions: impl Into<String>) -> Self {
-        self.project_instructions = Some(instructions.into());
-        self
-    }
-
-    /// Set AGENTS.md content directly.
-    pub fn with_agents_md(mut self, agents: impl Into<String>) -> Self {
-        self.agents_md = Some(agents.into());
-        self
-    }
-
-    /// Add an extra layer (e.g., skill instructions, runtime context).
-    pub fn with_extra(mut self, layer: impl Into<String>) -> Self {
-        self.extra_layers.push(layer.into());
-        self
-    }
-
     /// Auto-discover and load project files from a working directory.
     /// Files larger than 64 KB are skipped to prevent memory exhaustion.
     pub fn discover(mut self, working_dir: &Path) -> Self {
