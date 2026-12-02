@@ -22,10 +22,8 @@ pub mod telegram_api;
 
 #[cfg(feature = "api")]
 pub mod api_channel;
-#[cfg(any(feature = "dingtalk", feature = "feishu", feature = "wecom-bot"))]
+#[cfg(any(feature = "feishu", feature = "wecom-bot"))]
 mod channel_shared;
-#[cfg(feature = "dingtalk")]
-pub mod dingtalk_channel;
 #[cfg(feature = "discord")]
 pub mod discord_channel;
 #[cfg(feature = "email")]
@@ -36,12 +34,8 @@ pub mod feishu_channel;
 pub mod matrix_channel;
 #[cfg(feature = "matrix")]
 pub mod matrix_user_channel;
-#[cfg(feature = "slack")]
-pub mod slack_channel;
 #[cfg(feature = "telegram")]
 pub mod telegram_channel;
-#[cfg(feature = "twilio")]
-pub mod twilio_channel;
 #[cfg(feature = "wechat")]
 pub mod wechat_channel;
 #[cfg(feature = "wecom-bot")]
@@ -74,8 +68,6 @@ pub use session::{
 
 #[cfg(feature = "api")]
 pub use api_channel::{ApiChannel, TaskCancelOutcome, TaskRelaunchOutcome};
-#[cfg(feature = "dingtalk")]
-pub use dingtalk_channel::DingTalkChannel;
 #[cfg(feature = "discord")]
 pub use discord_channel::DiscordChannel;
 #[cfg(feature = "email")]
@@ -93,12 +85,8 @@ pub use matrix_user_channel::{
     MatrixAutoJoin, MatrixGroupPolicy, MatrixInviteStore, MatrixMentionPolicy, MatrixPendingInvite,
     MatrixUserChannel,
 };
-#[cfg(feature = "slack")]
-pub use slack_channel::SlackChannel;
 #[cfg(feature = "telegram")]
 pub use telegram_channel::TelegramChannel;
-#[cfg(feature = "twilio")]
-pub use twilio_channel::TwilioChannel;
 #[cfg(feature = "wechat")]
 pub use wechat_channel::WeChatChannel;
 #[cfg(feature = "wecom-bot")]

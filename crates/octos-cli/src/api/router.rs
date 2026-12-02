@@ -873,20 +873,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         my_api.merge(chat_api).merge(admin_api)
     };
 
-    // Webhook proxy routes (unauthenticated — Feishu/Twilio servers can't authenticate)
-    let webhook_routes = Router::new()
-        .route(
-            "/webhook/feishu/{profile_id}",
-            post(webhook_proxy::feishu_webhook_proxy),
-        )
-        .route(
-            "/webhook/dingtalk/{profile_id}",
-            post(webhook_proxy::dingtalk_webhook_proxy),
-        )
-        .route(
-            "/webhook/twilio/{profile_id}",
-            post(webhook_proxy::twilio_webhook_proxy),
-        );
+    // Webhook proxy routes (unauthenticated — Feishu servers can't authenticate)
+    let webhook_routes = Router::new().route(
+        "/webhook/feishu/{profile_id}",
+        post(webhook_proxy::feishu_webhook_proxy),
+    );
 
     // Metrics route — protected when auth is configured, public otherwise
     let metrics_route = Router::new().route("/metrics", get(metrics::metrics_handler));
