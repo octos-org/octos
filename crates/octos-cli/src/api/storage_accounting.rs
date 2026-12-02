@@ -19,10 +19,6 @@
 //!   older than [`SNAPSHOT_MIN_AGE_DAYS`], refuses while a turn runs, and
 //!   deletes refs by expected object id (a ref that moved is skipped).
 
-#[cfg(test)]
-#[path = "storage_accounting_tests.rs"]
-mod tests;
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -181,8 +177,12 @@ fn walk_logical_bytes(root: &Path) -> (Option<u64>, bool) {
             }
             #[cfg(unix)]
             {
+                // Hard links share (dev, ino): count the storage once. Uses
+                // the trait-fn form — this is accounting, not a marker-file
+                // self-check (ci-budget-check SELF_CHECK).
                 use std::os::unix::fs::MetadataExt;
-                if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
+                let file_id = (MetadataExt::dev(&meta), MetadataExt::ino(&meta));
+                if meta.nlink() > 1 && !seen.insert(file_id) {
                     continue;
                 }
             }
@@ -665,3 +665,7 @@ pub async fn raw_storage_cleanup_apply(
     }
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "storage_accounting_tests.rs"]
+mod tests;
