@@ -576,11 +576,6 @@ impl RealSessionDispatch {
     pub fn new(config: SessionDispatchConfig, factory: AgentLlmFactory) -> Self {
         Self { config, factory }
     }
-
-    /// Alias used by integration tests for visibility.
-    pub fn new_for_test(config: SessionDispatchConfig, factory: AgentLlmFactory) -> Self {
-        Self::new(config, factory)
-    }
 }
 
 #[async_trait]

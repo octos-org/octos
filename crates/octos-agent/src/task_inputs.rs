@@ -51,7 +51,7 @@ use crate::tools::coding_tools::{MAX_MODEL_IMAGE_BYTES, VISION_FORMATS};
 
 /// The largest text or data file delivered as an input, the same bound
 /// `read_file` puts on a file it will read.
-pub const MAX_TEXT_INPUT_BYTES: u64 = 10_000_000;
+pub(crate) const MAX_TEXT_INPUT_BYTES: u64 = 10_000_000;
 
 /// The most bytes of UTF-8 [`estimate_tokens`] counts as one token: four
 /// ASCII bytes, or one and a half characters of at most four bytes each. A

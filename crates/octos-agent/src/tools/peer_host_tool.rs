@@ -50,7 +50,7 @@ use super::{
 };
 
 /// Maximum serialized size of one call's arguments.
-pub const HOST_TOOL_MAX_ARGS_BYTES: usize = 64 * 1024;
+pub(crate) const HOST_TOOL_MAX_ARGS_BYTES: usize = 64 * 1024;
 
 /// A declared tool's risk (ADR 0002 section 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +143,7 @@ impl HostToolDecl {
     /// tool the HOST confirms. A `confirm: app` tool's confirmation is the
     /// owning app's own sheet, for callers of every kind (the host hands it
     /// to the app), so the kernel asks nothing.
-    pub fn requires_kernel_approval(&self) -> bool {
+    pub(crate) fn requires_kernel_approval(&self) -> bool {
         self.gated() && self.confirm != HostToolConfirm::App
     }
 }

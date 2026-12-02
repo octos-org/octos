@@ -127,7 +127,7 @@ impl ProductSpec {
     }
 
     /// `https://github.com/<owner/repo>`.
-    pub fn github_url(&self) -> String {
+    pub(crate) fn github_url(&self) -> String {
         format!("https://github.com/{}", self.github_repo)
     }
 }

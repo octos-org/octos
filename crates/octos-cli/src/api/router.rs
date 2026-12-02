@@ -17,7 +17,6 @@ use super::admin;
 use super::admin_audit;
 use super::admin_setup;
 use super::auth_handlers;
-use super::bilibili;
 use super::events_harness;
 use super::frps_plugin;
 use super::handlers;
@@ -333,10 +332,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/ui-protocol/ws",
             get(ui_protocol_transport::ws_handler),
-        )
-        .route(
-            "/api/integrations/bilibili/first-video",
-            get(bilibili::first_video),
         )
         .route(
             "/api/upload",
@@ -883,10 +878,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/webhook/feishu/{profile_id}",
             post(webhook_proxy::feishu_webhook_proxy),
-        )
-        .route(
-            "/webhook/line/{profile_id}",
-            post(webhook_proxy::line_webhook_proxy),
         )
         .route(
             "/webhook/dingtalk/{profile_id}",

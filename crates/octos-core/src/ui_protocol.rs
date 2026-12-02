@@ -26,7 +26,7 @@ pub const UI_PROTOCOL_V1: &str = "octos-ui/v1alpha1";
 pub const UI_PROTOCOL_SCHEMA_VERSION: u32 = 1;
 
 /// Durable schema version for the advertised capability payload.
-pub const UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION: u32 = 2;
+pub(crate) const UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION: u32 = 2;
 
 /// JSON-RPC version used by UI protocol v1 wire envelopes.
 pub const JSON_RPC_VERSION: &str = "2.0";
@@ -209,10 +209,11 @@ pub const UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1: &str = "catalog.bootstrap.v1
 
 /// Feature flag for UPCR-2026-061: bounded redacted write paths in v2 tool
 /// replay. Optional fields are omitted for clients that do not support them.
-pub const UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1: &str = "projection.write_path.v1";
+pub(crate) const UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1: &str = "projection.write_path.v1";
 
 /// UPCR-2026-066: retained file mutations and their preview IDs in hydrate.
-pub const UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1: &str = "state.session_file_mutations.v1";
+pub(crate) const UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1: &str =
+    "state.session_file_mutations.v1";
 
 /// UPCR-2026-062: profile-scoped MCP connector management.
 pub const UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1: &str = "mcp.connector.manage.v1";
@@ -338,7 +339,7 @@ pub const UI_PROTOCOL_FEATURE_PLAN_TODOS_V1: &str = "plan.todos.v1";
 /// so the profile's bridge credentials never reach the browser; camera video
 /// itself still streams directly browser-to-bridge (these methods only
 /// return the playback URL).
-pub const UI_PROTOCOL_FEATURE_SMART_HOME_V1: &str = "smart_home.v1";
+pub(crate) const UI_PROTOCOL_FEATURE_SMART_HOME_V1: &str = "smart_home.v1";
 
 /// Record-only retries check the full live transcript, including sealed
 /// history outside the resident window, and echo the original thread binding.
@@ -352,6 +353,20 @@ pub const UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1: &str =
 /// acknowledged.
 pub const UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1: &str =
     "session.append_message.participant.v1";
+
+/// UPCR-2026-RF506E103: the client renders a delivered workspace peer message
+/// as an attributed record. When negotiated, the connection receives
+/// `peer/team/message_received` and `session/hydrate` rows carry
+/// [`HydratedMessage::peer_message`]. Not negotiated → the connection sees
+/// neither the notification nor the hydrated row, exactly as before the
+/// record existed.
+pub const UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1: &str = "peer.team_message_record.v1";
+
+/// UPCR-2026-RF506E103: [`crate::Message::source`] of the history row that
+/// records a delivered workspace peer message. Its `participant` is the
+/// sending agent. The row is agent-generated input and is never something
+/// the session's user typed.
+pub const WORKSPACE_PEER_MESSAGE_SOURCE: &str = "workspace_peer_message";
 
 /// UPCR-2026-R6982BEFC: a session's durable Chat / Code [`WorkMode`]. Gates
 /// `work_mode` on `session/open` and `session/create` and its echo on
@@ -409,53 +424,9 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_SMART_HOME_V1,
     UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
     UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
+    UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
     UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
     UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
-];
-
-/// The features an `octos serve --stdio` connection has without negotiating.
-///
-/// A host that moves a native client from the stdio pipe to the WebSocket of
-/// `octos serve --host-managed` sends exactly these in `X-Octos-Ui-Features`
-/// to keep that client's contract. `voice.asr_admission.v1`,
-/// `skill.actions.v1` and `skill.action_jobs.v1` are server-local AppUI
-/// features without an entry in [`UI_PROTOCOL_KNOWN_FEATURES`]. octos-cli
-/// tests that this list and its stdio defaults stay equal.
-pub const UI_PROTOCOL_STDIO_DEFAULT_FEATURES: &[&str] = &[
-    UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
-    UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1,
-    UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
-    UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1,
-    UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1,
-    UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
-    UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1,
-    UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1,
-    UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1,
-    UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
-    UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1,
-    UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1,
-    "voice.asr_admission.v1",
-    UI_PROTOCOL_FEATURE_PLAN_TODOS_V1,
-    UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1,
-    UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
-    UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
-    UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
-    UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
-    UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1,
-    UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1,
-    UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
-    UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
-    UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
-    UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
-    UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_REVIEW_START_V1,
-    UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
-    UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
-    "skill.actions.v1",
-    "skill.action_jobs.v1",
-    UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1,
 ];
 
 /// Returns the feature flag that gates `method` per spec § 7 capability
@@ -583,7 +554,7 @@ pub mod approval_scopes {
 ///
 /// `unspecified` is intentionally distinct from `low`: the server does not
 /// silently downgrade unknown tool risk.
-pub const RISK_UNSPECIFIED: &str = "unspecified";
+pub(crate) const RISK_UNSPECIFIED: &str = "unspecified";
 
 /// Normalize a manifest-declared tool risk.
 ///
@@ -623,14 +594,6 @@ pub fn tool_approval_risk(tool_name: &str) -> String {
 fn tool_approval_risk_registry() -> &'static RwLock<HashMap<String, String>> {
     static REGISTRY: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-#[doc(hidden)]
-pub fn clear_tool_approval_risks_for_test() {
-    tool_approval_risk_registry()
-        .write()
-        .expect("tool approval risk registry poisoned")
-        .clear();
 }
 
 /// JSON-RPC and Octos-application error codes (spec §10 "Error Model").
@@ -1217,6 +1180,11 @@ pub mod methods {
     pub const PEER_TEAM_LIST: &str = "peer/team/list";
     pub const PEER_TEAM_LEADER_SET: &str = "peer/team/leader/set";
     pub const PEER_TEAM_MESSAGE: &str = "peer/team/message";
+    /// UPCR-2026-RF506E103 `peer/team/message_received` — a workspace peer
+    /// message was delivered to this session and recorded in its history.
+    /// Durable; gated by
+    /// [`super::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1`].
+    pub const PEER_TEAM_MESSAGE_RECEIVED: &str = "peer/team/message_received";
     pub const CONFIG_CAPABILITIES_LIST: &str = "config/capabilities/list";
     pub const SESSION_STATUS_READ: &str = "session/status/read";
     /// UPCR-2026-067 actual backend/image/tool facts for one session runtime.
@@ -1452,6 +1420,9 @@ pub mod methods {
     /// Replaces `GET /api/status` — agent/server status (distinct from
     /// `/api/auth/status` which stays REST).
     pub const SYSTEM_STATUS_GET: &str = "system/status.get";
+    pub const NOTIFICATION_GET: &str = "notification/get";
+    pub const NOTIFICATION_SET: &str = "notification/set";
+    pub const NOTIFICATION_RESOLVE: &str = "notification/resolve";
     /// UPCR-2026-R0181A057: authenticated, redacted, read-only IM status.
     pub const IM_STATUS_GET: &str = "im/status/get";
     /// Replaces `GET /api/my/content` — content gallery listing.
@@ -1780,6 +1751,7 @@ pub const UI_PROTOCOL_NOTIFICATION_METHODS: &[&str] = &[
     methods::PEER_STAGED,
     methods::PEER_CLOSED,
     methods::BACKGROUND_ACTIVITY,
+    methods::PEER_TEAM_MESSAGE_RECEIVED,
     methods::PEER_TOOL_CALL,
     methods::PEER_TOOL_CANCEL,
     methods::PEER_INPUT,
@@ -2001,6 +1973,9 @@ impl UiProtocolCapabilities {
                     *feature != UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1
                 })
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1)
+                // UPCR-2026-RF506E103 adds a notification kind and a hydrated
+                // row a legacy client cannot render; never claimed unrequested.
+                .filter(|feature| *feature != UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1)
                 // Adds `work_mode` to open/hydrate/list replies; opt-in only.
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1)
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1)
@@ -2272,7 +2247,7 @@ pub enum UiResultKind {
     UnsupportedCapability,
 }
 
-pub fn first_server_result_kind_for_method(method: &str) -> Option<UiResultKind> {
+pub(crate) fn first_server_result_kind_for_method(method: &str) -> Option<UiResultKind> {
     match method {
         methods::PROFILE_LOCAL_CREATE => Some(UiResultKind::ProfileLocalCreate),
         methods::SESSION_OPEN => Some(UiResultKind::SessionOpen),
@@ -2569,6 +2544,9 @@ pub struct ApprovalRespondParams {
     pub approval_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_note: Option<String>,
+    /// An approval opened through a notification retains that notification's deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_event_id: Option<Uuid>,
 }
 
 impl ApprovalRespondParams {
@@ -2583,6 +2561,7 @@ impl ApprovalRespondParams {
             decision,
             approval_scope: None,
             client_note: None,
+            notification_event_id: None,
         }
     }
 }
@@ -3281,6 +3260,7 @@ pub struct TaskOutputReadResult {
 /// `include` filter. Unknown tokens are silently dropped per UPCR-2026-009.
 pub mod hydrate_sections {
     pub const MESSAGES: &str = "messages";
+    pub const COMPLETE_MESSAGES: &str = "complete_messages";
     pub const THREADS: &str = "threads";
     pub const TURNS: &str = "turns";
     pub const PENDING_APPROVALS: &str = "pending_approvals";
@@ -3396,6 +3376,27 @@ pub struct HydratedMessage {
     /// every non-tool row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
+    /// UPCR-2026-RF506E103: present on the row that records a delivered
+    /// workspace peer message, for connections that negotiated
+    /// `peer.team_message_record.v1` (others do not receive the row). The
+    /// row's `content` is the attributed prompt the model was given; clients
+    /// render this record instead and never show the row as typed input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_message: Option<PeerMessageRecord>,
+}
+
+/// UPCR-2026-RF506E103: who sent a workspace peer message and what it said.
+/// Carried by `peer/team/message_received` and by
+/// [`HydratedMessage::peer_message`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerMessageRecord {
+    /// Team agent id of the sending session (`workspace-2`).
+    pub from_agent: String,
+    /// The message body as the sender wrote it.
+    pub text: String,
+    /// `true` when the coordinator admitted this message as an assignment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assignment: bool,
 }
 
 /// One tool call made by an assistant row, in `HydratedMessage.tool_calls`
@@ -6848,6 +6849,15 @@ pub struct ApprovalTypedDetails {
     /// UPCR-2026-035 `kind: "host_tool"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_tool: Option<ApprovalHostToolDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<ApprovalMcpToolDetails>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalMcpToolDetails {
+    pub connector_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ApprovalTypedDetails {
@@ -6863,6 +6873,7 @@ impl ApprovalTypedDetails {
             filesystem: None,
             network: None,
             sandbox_escalation: None,
+            mcp_tool: None,
             host_tool: None,
         }
     }
@@ -6877,7 +6888,21 @@ impl ApprovalTypedDetails {
             filesystem: None,
             network: None,
             sandbox_escalation: None,
+            mcp_tool: None,
             host_tool: Some(details),
+        }
+    }
+    pub fn mcp_tool(details: ApprovalMcpToolDetails) -> Self {
+        Self {
+            kind: "mcp_tool".into(),
+            command: None,
+            sandbox: None,
+            diff: None,
+            filesystem: None,
+            network: None,
+            sandbox_escalation: None,
+            host_tool: None,
+            mcp_tool: Some(details),
         }
     }
 }
@@ -8035,6 +8060,31 @@ pub struct PeerClosedEvent {
     pub profile_id: String,
 }
 
+/// UPCR-2026-RF506E103 `peer/team/message_received` — a workspace peer
+/// message was delivered to `session_id` and recorded in its history.
+///
+/// Emitted once, when the record commits, before the recipient's reply
+/// streams. Durable (ledger-appended), so reconnect replay redelivers it;
+/// `thread_id` and `message_id` equal the hydrated row's, so a client that
+/// also hydrates the row shows the record once. Sent only to connections
+/// that negotiated `peer.team_message_record.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTeamMessageReceivedEvent {
+    /// The RECIPIENT session.
+    pub session_id: SessionKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Thread of the recipient turn this message starts.
+    pub thread_id: String,
+    /// Identity of the recorded row (`HydratedMessage.message_id`).
+    pub message_id: String,
+    /// Index of the recorded row in the session history
+    /// (`HydratedMessage.seq`).
+    pub seq: u64,
+    pub persisted_at: DateTime<Utc>,
+    pub peer_message: PeerMessageRecord,
+}
+
 /// #2019 — one background event surfaced to the HUMAN.
 ///
 /// Background events (a monitor's filtered stdout line, a claimed fleet outbox
@@ -8198,6 +8248,9 @@ pub enum UiNotification {
     /// #2019: a background event that woke the model, surfaced to the HUMAN.
     /// See [`BackgroundActivityEvent`].
     BackgroundActivity(BackgroundActivityEvent),
+    /// UPCR-2026-RF506E103: a workspace peer message was delivered to the
+    /// session and recorded. See [`PeerTeamMessageReceivedEvent`].
+    PeerTeamMessageReceived(PeerTeamMessageReceivedEvent),
     /// Canonical projection envelope (`projection/envelope`). The sole
     /// projection lane: every streamed/persisted assistant, reasoning, tool,
     /// file, terminal, and background-child row is carried here. Delivered to
@@ -8272,6 +8325,7 @@ impl UiNotification {
             Self::PeerStaged(_) => methods::PEER_STAGED,
             Self::PeerClosed(_) => methods::PEER_CLOSED,
             Self::BackgroundActivity(_) => methods::BACKGROUND_ACTIVITY,
+            Self::PeerTeamMessageReceived(_) => methods::PEER_TEAM_MESSAGE_RECEIVED,
             Self::EnvelopeV2(_) => methods::PROJECTION_ENVELOPE,
         }
     }
@@ -8330,6 +8384,7 @@ impl UiNotification {
             Self::PeerStaged(event) => &event.session_id,
             Self::PeerClosed(event) => &event.session_id,
             Self::BackgroundActivity(event) => &event.session_id,
+            Self::PeerTeamMessageReceived(event) => &event.session_id,
             Self::EnvelopeV2(event) => &event.session_id,
         }
     }
@@ -8403,6 +8458,9 @@ impl UiNotification {
                 event.topic.as_deref().or_else(|| event.session_id.topic())
             }
             Self::EnvelopeV2(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
+            Self::PeerTeamMessageReceived(event) => {
+                event.topic.as_deref().or_else(|| event.session_id.topic())
+            }
             _ => self.session_id().topic(),
         }
     }
@@ -8439,6 +8497,7 @@ impl UiNotification {
             Self::VoiceAudioChunk(event) => set_topic_if_absent(&mut event.topic, &topic),
             Self::SessionEventBridged(event) => set_topic_if_absent(&mut event.topic, &topic),
             Self::EnvelopeV2(event) => set_topic_if_absent(&mut event.topic, &topic),
+            Self::PeerTeamMessageReceived(event) => set_topic_if_absent(&mut event.topic, &topic),
             _ => {}
         }
     }
@@ -8505,6 +8564,7 @@ impl UiNotification {
             // #2019: routing keys off `session_id` like every other
             // session-scoped notification; the origin fields are payload.
             Self::BackgroundActivity(params) => serde_json::to_value(params),
+            Self::PeerTeamMessageReceived(params) => serde_json::to_value(params),
             // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): the wire
             // shape per spec § 14.1 is the bare `Envelope` fields FLATTENED
             // with the routing keys `session_id` (the bare base key) +
@@ -8659,6 +8719,9 @@ impl UiNotification {
             methods::BACKGROUND_ACTIVITY => {
                 Ok(Self::BackgroundActivity(decode_params(method, params)?))
             }
+            methods::PEER_TEAM_MESSAGE_RECEIVED => Ok(Self::PeerTeamMessageReceived(
+                decode_params(method, params)?,
+            )),
             // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): decode
             // the FLATTENED wire frame — bare Envelope keys plus the
             // routing keys `session_id` + `topic`. Backward-compatible:

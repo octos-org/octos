@@ -7,7 +7,7 @@ octos 是一个 Rust 工作区（Edition 2024，rust-version 1.85.0），提供�
 **工作区成员**（取自 `Cargo.toml`）：
 - **分层核心**（7 个）：`octos-core`（共享类型）→ `octos-memory` + `octos-llm` → `octos-agent`（agent 循环、工具、沙箱、MCP、压缩）→ `octos-cli`（命令、配置、serve/API），外加 `octos-bus`（14 个渠道、会话、合并、cron）与 `octos-diagnostics`（支撑 `octos doctor`）。
 - **agent 周边**（3 个）：`octos-plugin`（插件/技能 SDK）、`octos-swarm`（多 agent 契约创作）、`octos-sandbox`。
-- **内置技能 crate**（15 个）：`crates/app-skills/` 下每个应用技能都是独立 crate——`news`、`deep-search`、`deep-crawl`、`send-email`、`account-manager`、`time`、`weather`、`smart-home`、`wechat-bridge`、`skill-evolve`，以及 `harness-starter-{generic,report,audio,coding}` 模板——再加上 `platform-skills/voice`（ASR/TTS）。
+- **内置技能 crate**（13 个）：`crates/app-skills/` 下每个应用技能都是独立 crate——`news`、`deep-search`、`deep-crawl`、`send-email`、`time`、`weather`、`smart-home`、`wechat-bridge`，以及 `harness-starter-{generic,report,audio,coding}` 模板——再加上 `platform-skills/voice`（ASR/TTS）。
 
 （Web SPA 与终端客户端分别位于独立的 `octos-web` 和 `octoscode` 仓库，通过 UI Protocol 与 `octos serve` 通信。）
 
@@ -1475,4 +1475,4 @@ Dashboard (octos serve)
 - **安全测试**：沙箱路径注入、环境清理、SSRF 阻断、符号链接拒绝（O_NOFOLLOW）、私有 IP 检测、去重溢出、工具参数大小限制、会话分段滚动与加载预算、熔断器阈值边界、MCP schema 验证
 - **频道测试**：allowed_senders、消息解析、去重逻辑、邮件地址提取
 
-本地 CI：`./scripts/ci.sh`（与 GitHub Actions 一致 + 针对性子系统测试）。见 [TESTING.md](./TESTING.md)。
+CI：见 [测试](./testing.md)。

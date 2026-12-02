@@ -256,7 +256,34 @@ impl ChatCommand {
                 &uuid::Uuid::now_v7().to_string(),
             )
         };
-        let session = OupSession::open(state.clone(), session_key, &cwd, permissions).await?;
+        let change_mode = self.sandbox.is_some() || self.dangerously_bypass_approvals_and_sandbox;
+        let update = (change_mode || self.ask_for_approval.is_some()).then(|| {
+            use octos_core::ui_protocol::{
+                PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileUpdate,
+            };
+            let mode = match permissions.permission_profile {
+                octos_agent::PermissionProfile::ReadOnly => PermissionProfileMode::ReadOnly,
+                octos_agent::PermissionProfile::WorkspaceWrite => {
+                    PermissionProfileMode::WorkspaceWrite
+                }
+                octos_agent::PermissionProfile::DangerFullAccess => {
+                    PermissionProfileMode::DangerFullAccess
+                }
+            };
+            PermissionProfileUpdate {
+                mode: change_mode.then_some(mode),
+                network: permissions
+                    .is_dangerous()
+                    .then_some(PermissionNetworkPolicy::Allow),
+                approval_policy: (self.ask_for_approval.is_some() || change_mode).then(|| {
+                    match permissions.approval_policy {
+                        octos_agent::ApprovalPolicy::Never => "never".into(),
+                        octos_agent::ApprovalPolicy::Ask => "ask".into(),
+                    }
+                }),
+            }
+        });
+        let session = OupSession::open(state.clone(), session_key, &cwd, update, true).await?;
         let frontend = TerminalFrontend {
             json: self.json,
             verbose: self.verbose,
@@ -266,7 +293,7 @@ impl ChatCommand {
             pending_prompts: std::sync::Mutex::new(Vec::new()),
             peers: self
                 .peers
-                .then(|| crate::commands::oup_peers::OupPeerHost::new(state, permissions)),
+                .then(|| crate::commands::oup_peers::OupPeerHost::new(state)),
         };
         // A one-shot invocation owns only its own lifetime. A persistent
         // terminal reconnects its original peers before the next master turn.

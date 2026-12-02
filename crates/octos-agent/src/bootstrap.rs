@@ -49,7 +49,7 @@ pub struct BootstrapReport {
 }
 
 impl BootstrapReport {
-    pub fn into_required(self, bundle: &str) -> eyre::Result<Self> {
+    pub(crate) fn into_required(self, bundle: &str) -> eyre::Result<Self> {
         if self.failed.is_empty() {
             return Ok(self);
         }

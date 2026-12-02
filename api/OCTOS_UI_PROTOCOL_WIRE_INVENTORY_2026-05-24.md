@@ -56,7 +56,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/title.set` | shipped REST-to-WS method |
 | `session/delete` | shipped REST-to-WS method |
 | `session/status/read` | shipped AppUI extra, UPCR-2026-017; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
-| `session/hydrate` | shipped, UPCR-2026-009; bounded message bodies and optional `message_cursor` reads, UPCR-2026-R69DCBC9B |
+| `session/hydrate` | shipped, UPCR-2026-009; bounded message bodies and optional `message_cursor` reads, UPCR-2026-R69DCBC9B; explicit full-history export selection UPCR-2026-R2B71E5ED |
 | `thread/graph/get` | shipped, UPCR-2026-010 |
 | `turn/state/get` | shipped, UPCR-2026-011; `running` field UPCR-2026-031 |
 | `turn/start` | shipped base method; optional `origin` on a host-owned app peer's session or sharing request context (UPCR-2026-034, shared peer conversation; parallel person context) |
@@ -120,7 +120,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `mcp/oauth/cancel` | idempotent OAuth flow cancellation, gate `mcp.oauth.v1`, UPCR-2026-062 |
 | `mcp/oauth/revoke` | profile-scoped token deletion and reconnect, gate `mcp.oauth.v1`, UPCR-2026-062 |
 | `tool/status/list` | shipped AppUI extra, UPCR-2026-017 / UPCR-2026-020 |
-| `profile/skills/list` | shipped AppUI extra when profile store is configured |
+| `profile/skills/list` | shipped AppUI extra when profile store is configured; optional package-local `skills[].description` (UPCR-2026-R54FDFF12) |
 | `profile/skills/registry/search` | shipped AppUI extra when profile store is configured; result adds `server_platform` (Core host platform, UPCR-2026-R79767D0C) |
 | `profile/skills/install` | shipped AppUI extra when profile store is configured |
 | `profile/skills/install_reviewed` | shipped AppUI extra when profile store is configured, gate `profile.skills.reviewed_install.v1`, UPCR-2026-R48CB467B |
@@ -159,6 +159,9 @@ spec and UPCR documents. The authoritative source remains code:
 | `memory/delete` | synchronous entry delete with id-bound-forget scrub semantics, preconditioned on `version`, UPCR-2026-RD1002E7E |
 | `cron/create` | capability-gated create with server id and exact session/profile origin, UPCR-2026-058 |
 | `cron/delete` | idempotent delete with profile authorization, UPCR-2026-058 |
+| `notification/get` | authenticated interactive read of an owned subscription, eligible private destinations and delivery receipts |
+| `notification/set` | authenticated revision-checked set or revoke for a canonical session or cron job |
+| `notification/resolve` | authenticated, read-only resolution of a notification event with ownership and expiry checks |
 | `cron/list` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `cron/toggle` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `launch/resolve` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
@@ -253,6 +256,7 @@ form an additional live stream. See the [spec §14](OCTOS_UI_PROTOCOL_V1_SPEC_20
 | `peer/staged` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `peer/closed` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `background/activity` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
+| `peer/team/message_received` | durable record of a delivered workspace peer message; gated by `peer.team_message_record.v1` (UPCR-2026-RF506E103) |
 
 > **Audit note (2026-08-21):** commands were backfilled from the code constants of
 > truth (`UI_PROTOCOL_COMMAND_METHODS` in `crates/octos-core/src/ui_protocol.rs` plus

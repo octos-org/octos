@@ -8,7 +8,14 @@ use octos_core::ui_protocol::{
 };
 use serde_json::json;
 
-#[derive(Debug)]
+/// Marked only for a live request from an explicitly enabled Chat connector.
+/// The originating turn owns the scope flag and the invalidation signal.
+#[derive(Clone)]
+pub(crate) struct ConnectorDecision {
+    pub(crate) remember: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) revoked: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
 struct ApprovalEntry {
     session_id: SessionKey,
     state: ApprovalEntryState,
@@ -22,6 +29,7 @@ struct ApprovalEntry {
     /// Covers exactly one call: no remembered scope may be recorded from it
     /// (UPCR-2026-035 host-routed app tools).
     once_only: bool,
+    connector: Option<ConnectorDecision>,
     /// For a host-routed app tool's call (UPCR-2026-035): the peer's route
     /// key (`crate::peers::host_tools::route_key`). Only the owning
     /// connection or the peer's current host connection may answer it.
@@ -124,6 +132,17 @@ impl PendingApprovalStore {
         params: ApprovalRespondParams,
         persist: impl FnOnce(&RespondOutcome) -> Result<(), E>,
     ) -> Result<RespondOutcome, ApprovalRespondPersistError<E>> {
+        self.respond_from(params, false, persist)
+    }
+
+    /// Every ingress uses the same store. Only a negotiated interactive caller
+    /// can resolve a connector request, including the once-only case.
+    pub(crate) fn respond_from<E>(
+        &self,
+        params: ApprovalRespondParams,
+        connector_consent: bool,
+        persist: impl FnOnce(&RespondOutcome) -> Result<(), E>,
+    ) -> Result<RespondOutcome, ApprovalRespondPersistError<E>> {
         let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = entries.get_mut(&params.approval_id) else {
             return Err(ApprovalRespondPersistError::Rpc(approval_not_found_error(
@@ -138,6 +157,33 @@ impl PendingApprovalStore {
 
         match &entry.state {
             ApprovalEntryState::Pending => {
+                let scope = params.approval_scope.as_deref();
+                if let Some(connector) = &entry.connector {
+                    if (connector.revoked)() {
+                        return Err(ApprovalRespondPersistError::Rpc(
+                            RpcError::permission_denied("Chat connector access was revoked"),
+                        ));
+                    }
+                    if !connector_consent {
+                        return Err(ApprovalRespondPersistError::Rpc(
+                            RpcError::permission_denied(
+                                "A Chat connector approval requires an interactive connector client",
+                            ),
+                        ));
+                    }
+                    if !matches!(scope, None | Some("request"))
+                        && !(scope == Some("chat_connector_tool")
+                            && params.decision == ApprovalDecision::Approve)
+                    {
+                        return Err(ApprovalRespondPersistError::Rpc(RpcError::invalid_params(
+                            "Invalid Chat connector approval scope",
+                        )));
+                    }
+                } else if scope == Some("chat_connector_tool") {
+                    return Err(ApprovalRespondPersistError::Rpc(RpcError::invalid_params(
+                        "The pending request is not a Chat connector call",
+                    )));
+                }
                 let context = entry
                     .request
                     .as_ref()
@@ -154,6 +200,12 @@ impl PendingApprovalStore {
                     context: context.clone(),
                 };
                 persist(&preview).map_err(ApprovalRespondPersistError::Persist)?;
+                if let Some(connector) = &entry.connector {
+                    connector.remember.store(
+                        scope == Some("chat_connector_tool"),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
                 entry.state = ApprovalEntryState::Responded {
                     decision: params.decision.clone(),
                 };
@@ -286,6 +338,7 @@ impl PendingApprovalStore {
                 response_tx: None,
                 owner_connection: None,
                 once_only: false,
+                connector: None,
                 host_route: None,
                 external: false,
             },
@@ -309,7 +362,7 @@ impl PendingApprovalStore {
         event: ApprovalRequestedEvent,
         owner_connection: Option<u64>,
     ) -> tokio::sync::oneshot::Receiver<ApprovalDecision> {
-        self.request_runtime_entry(event, owner_connection, false, None)
+        self.request_runtime_entry(event, owner_connection, false, None, None)
     }
 
     /// [`Self::request_runtime_owned`] with the UPCR-2026-035 flags: a
@@ -322,6 +375,7 @@ impl PendingApprovalStore {
         owner_connection: Option<u64>,
         once_only: bool,
         host_route: Option<String>,
+        connector: Option<ConnectorDecision>,
     ) -> tokio::sync::oneshot::Receiver<ApprovalDecision> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
@@ -335,6 +389,7 @@ impl PendingApprovalStore {
                 response_tx: Some(tx),
                 owner_connection,
                 once_only,
+                connector,
                 host_route,
                 external: false,
             },
