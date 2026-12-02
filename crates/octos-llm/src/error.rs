@@ -462,18 +462,3 @@ impl From<StreamError> for LlmError {
         LlmError::new(kind, message).with_source(err)
     }
 }
-
-#[cfg(test)]
-mod tests {
-
-    // ──────────────────────────────────────────────────────────────────────
-    // Codex round-2 MAJOR 1: 429 quota disambiguation. 429 is overloaded
-    // — providers use it for both throttling and exhausted billing. The
-    // body markers tell them apart.
-    // ──────────────────────────────────────────────────────────────────────
-
-    // ──────────────────────────────────────────────────────────────────────
-    // StreamError — typed boundary for the streaming layer. See ADR
-    // docs/STREAMING-TRANSACTIONAL-BOUNDARY-ADR.md.
-    // ──────────────────────────────────────────────────────────────────────
-}

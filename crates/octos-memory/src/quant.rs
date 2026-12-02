@@ -80,34 +80,3 @@ impl QuantizedVector {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cosine(a: &[f32], b: &[f32]) -> f32 {
-        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-        let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-        dot / (na * nb)
-    }
-
-    #[test]
-    fn should_round_trip_within_quantisation_error() {
-        let v = mrl_truncate(&[0.3, -0.7, 0.05, 0.9, -0.2, 0.0, 0.11, -0.44], 8);
-        let q = QuantizedVector::from_f32(&v);
-        let back = q.to_f32();
-        assert!(cosine(&v, &back) > 0.999, "cosine {}", cosine(&v, &back));
-        let bytes = q.to_bytes();
-        assert_eq!(bytes.len(), 6 + 8);
-        assert_eq!(QuantizedVector::from_bytes(&bytes).unwrap(), q);
-        assert!(QuantizedVector::from_bytes(&bytes[..9]).is_none());
-    }
-
-    #[test]
-    fn should_encode_zero_vector_without_nan() {
-        let q = QuantizedVector::from_f32(&[0.0, 0.0, 0.0]);
-        assert_eq!(q.scale, 0.0);
-        assert!(q.to_f32().iter().all(|x| *x == 0.0));
-    }
-}

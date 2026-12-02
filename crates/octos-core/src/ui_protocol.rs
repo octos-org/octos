@@ -7,6 +7,9 @@
 //! task-control requests so clients can target a stable AppUI contract while
 //! backend support lands behind capabilities.
 
+/// Negotiated local WebSocket extension for server-bound editable deliveries.
+pub mod delivered_text;
+
 use crate::{SessionKey, TaskId, ThreadId};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
@@ -1454,6 +1457,8 @@ pub mod methods {
     /// Replaces `GET /api/sessions/{id}/files` — files panel listing.
     pub const SESSION_FILES_LIST: &str = "session/files.list";
     /// Reads a byte range from one session file as base64 content.
+    pub const SESSION_DELIVERED_TEXT_OPEN: &str = "session/delivered_text/open";
+    pub const SESSION_DELIVERED_TEXT_SAVE: &str = "session/delivered_text/save";
     pub const SESSION_FILES_READ: &str = "session/files/read";
     /// Replaces `GET /api/sessions/{id}/tasks` — background tasks panel.
     pub const SESSION_TASKS_LIST: &str = "session/tasks.list";
@@ -8759,7 +8764,3 @@ impl UiNotification {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_tests.rs"]
-mod tests;

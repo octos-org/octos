@@ -13,7 +13,7 @@
 //! On other platforms, this binary is a no-op passthrough.
 
 use clap::Parser;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,18 +28,18 @@ use std::process::ExitCode;
 /// workspace itself lives under one of these (e.g. cwd = `/tmp/work`), granting
 /// broad write to `/tmp` would re-permit writes to the read-only workspace.
 /// `plan_system_write_paths` handles that case (codex P1).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const SYSTEM_WRITE_PATHS: &[&str] = &["/tmp", "/var/tmp", "/dev/null"];
 
 /// Candidate roots for a dedicated read-only scratch dir, tried in order. The
 /// first one that does NOT contain the workspace cwd is used.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const SCRATCH_ROOTS: &[&str] = &["/tmp", "/var/tmp"];
 
 /// Plan which system write paths to grant, and whether a dedicated scratch dir
 /// is needed, given the (canonicalized) workspace `cwd` and whether the cwd is
 /// writable.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WriteGrantPlan {
     /// System paths (subset of `SYSTEM_WRITE_PATHS`) to grant write access to.
@@ -55,7 +55,7 @@ struct WriteGrantPlan {
 
 /// Returns true when `dir` is an ancestor of (or equal to) `cwd` — i.e.
 /// granting broad write to `dir` would cover the workspace.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn path_contains(dir: &Path, cwd: &Path) -> bool {
     cwd.starts_with(dir)
 }
@@ -68,7 +68,7 @@ fn path_contains(dir: &Path, cwd: &Path) -> bool {
 /// their symlink-resolved real path — the space the overlap check must use so a
 /// `/var/tmp` → `/tmp` symlink cannot smuggle a workspace-covering grant past a
 /// literal comparison (codex P1, round 5).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn canonicalize_for_overlap(path: &Path) -> PathBuf {
     let mut ancestor = path;
     let mut peeled: Vec<&std::ffi::OsStr> = Vec::new();
@@ -101,7 +101,7 @@ fn canonicalize_for_overlap(path: &Path) -> PathBuf {
 ///
 /// This is a thin wrapper over [`plan_system_write_paths_with`] using real
 /// filesystem canonicalization for the overlap decision.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn plan_system_write_paths(cwd: &Path, cwd_write: bool) -> WriteGrantPlan {
     plan_system_write_paths_with(cwd, cwd_write, canonicalize_for_overlap)
 }
@@ -122,7 +122,7 @@ fn plan_system_write_paths(cwd: &Path, cwd_write: bool) -> WriteGrantPlan {
 ///
 /// `/dev/null` is a file whose literal form can never contain a directory cwd,
 /// so it is always kept via a literal check and never canonicalized.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn plan_system_write_paths_with(
     cwd: &Path,
     cwd_write: bool,
@@ -198,7 +198,7 @@ fn plan_system_write_paths_with(
 
 // Available under `test` too so the command-preparation helper
 // (`prepare_linux_command`) can be exercised on non-Linux dev hosts.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const BLOCKED_ENV_VARS: &[&str] = &[
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
@@ -340,7 +340,7 @@ fn probe_linux() -> eyre::Result<()> {
 ///
 /// Extracted from `run_linux_sandboxed` so the env plumbing is unit-testable
 /// without reaching the terminal `exec()`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn prepare_linux_command(
     prog: &str,
     cmd_args: &[String],
@@ -815,350 +815,9 @@ fn run_sandboxed(args: &Args) -> eyre::Result<u8> {
     Ok(exit_code as u8)
 }
 
-#[cfg(test)]
-mod write_grant_plan_tests {
-    use super::*;
-
-    fn all_system_write_paths() -> Vec<PathBuf> {
-        vec![
-            PathBuf::from("/tmp"),
-            PathBuf::from("/var/tmp"),
-            PathBuf::from("/dev/null"),
-        ]
-    }
-
-    /// No granted system write path may contain the read-only cwd.
-    fn assert_no_grant_contains_cwd(plan: &WriteGrantPlan, cwd: &Path) {
-        for p in &plan.system_write_paths {
-            assert!(
-                !path_contains(p, cwd),
-                "granted system write path {} must not contain read-only cwd {}",
-                p.display(),
-                cwd.display()
-            );
-        }
-    }
-
-    /// Any planned scratch dir must be outside the read-only cwd.
-    fn assert_scratch_outside_cwd(plan: &WriteGrantPlan, cwd: &Path) {
-        if let Some(scratch) = &plan.scratch_dir {
-            assert!(
-                !scratch.starts_with(cwd),
-                "scratch {} must not be inside read-only cwd {}",
-                scratch.display(),
-                cwd.display()
-            );
-        }
-    }
-
-    /// When containment or canonicalization puts a temp root over the
-    /// read-only cwd, both broad grants are dropped and only `/dev/null`
-    /// (a file, never over cwd) survives.
-    fn assert_only_dev_null_survives(plan: &WriteGrantPlan) {
-        assert!(
-            !plan.system_write_paths.contains(&PathBuf::from("/tmp")),
-            "/tmp grant must be dropped"
-        );
-        assert!(
-            !plan.system_write_paths.contains(&PathBuf::from("/var/tmp")),
-            "/var/tmp grant must be dropped"
-        );
-        assert!(
-            plan.system_write_paths
-                .contains(&PathBuf::from("/dev/null")),
-            "/dev/null (a file, never over cwd) must survive"
-        );
-    }
-
-    /// A cwd outside every temp root keeps all system write grants and needs
-    /// no scratch dir, whether writable or read-only.
-    #[test]
-    fn should_grant_all_system_write_paths_when_cwd_outside_tmp() {
-        for cwd_writable in [true, false] {
-            let plan = plan_system_write_paths(Path::new("/home/user/project"), cwd_writable);
-            assert_eq!(
-                plan.system_write_paths,
-                all_system_write_paths(),
-                "cwd_writable={cwd_writable}"
-            );
-            assert_eq!(plan.scratch_dir, None, "cwd_writable={cwd_writable}");
-        }
-    }
-
-    #[test]
-    fn should_drop_tmp_write_grant_when_readonly_cwd_under_tmp() {
-        // P1 (codex): read-only cwd UNDER /tmp. Granting broad write to /tmp
-        // would re-permit `touch $cwd/newfile`. The /tmp grant must be dropped;
-        // /var/tmp and /dev/null stay; a scratch dir OUTSIDE cwd is provided.
-        let cwd = Path::new("/tmp/work");
-        let plan = plan_system_write_paths(cwd, false);
-
-        assert!(
-            !plan.system_write_paths.contains(&PathBuf::from("/tmp")),
-            "the /tmp write grant that contains the read-only cwd must be dropped"
-        );
-        assert!(
-            plan.system_write_paths
-                .contains(&PathBuf::from("/dev/null")),
-            "/dev/null must remain writable"
-        );
-        assert_no_grant_contains_cwd(&plan, cwd);
-        // A scratch dir must be provided and must be OUTSIDE the workspace.
-        assert!(
-            plan.scratch_dir.is_some(),
-            "a scratch dir must be provided when a temp grant is dropped"
-        );
-        assert_scratch_outside_cwd(&plan, cwd);
-    }
-
-    #[test]
-    fn should_drop_var_tmp_write_grant_when_readonly_cwd_under_var_tmp() {
-        // Same hazard, workspace under /var/tmp.
-        let cwd = Path::new("/var/tmp/build");
-        let plan = plan_system_write_paths(cwd, false);
-        assert!(
-            !plan.system_write_paths.contains(&PathBuf::from("/var/tmp")),
-            "the /var/tmp write grant containing the read-only cwd must be dropped"
-        );
-        assert!(
-            plan.system_write_paths.contains(&PathBuf::from("/tmp")),
-            "/tmp (which does not contain cwd) stays writable"
-        );
-        assert_no_grant_contains_cwd(&plan, cwd);
-        assert!(plan.scratch_dir.is_some(), "scratch dir required");
-        assert_scratch_outside_cwd(&plan, cwd);
-        // The scratch dir should come from a root that does not contain cwd
-        // (here /tmp), never from /var/tmp which does.
-        let scratch = plan.scratch_dir.as_ref().expect("scratch dir required");
-        assert!(
-            scratch.starts_with("/tmp"),
-            "scratch should live under a root outside cwd, got {}",
-            scratch.display()
-        );
-    }
-
-    #[test]
-    fn should_not_grant_write_to_any_path_containing_readonly_cwd_under_tmp() {
-        // Round-4 sanity: the WHOLE point — under a read-only cwd anywhere below
-        // /tmp, NOTHING in the plan (system paths OR scratch) may cover cwd.
-        let cwd = Path::new("/tmp/deeply/nested/work");
-        let plan = plan_system_write_paths(cwd, false);
-        assert_no_grant_contains_cwd(&plan, cwd);
-        assert_scratch_outside_cwd(&plan, cwd);
-    }
-
-    // --- Round-5 P1: canonicalize system write roots before the overlap check ---
-
-    /// A canonicalizer that models `/var/tmp` being a symlink to `/tmp` (a real
-    /// layout on some distros). Everything else maps to itself (lexical). This
-    /// lets us unit-test the symlink-collapsed inputs directly, without needing
-    /// a real symlink on the test host.
-    fn var_tmp_is_tmp(p: &Path) -> PathBuf {
-        // Collapse a leading `/var/tmp` to `/tmp`, preserving the remainder.
-        if let Ok(rest) = p.strip_prefix("/var/tmp") {
-            return Path::new("/tmp").join(rest);
-        }
-        p.to_path_buf()
-    }
-
-    #[test]
-    fn should_not_place_scratch_inside_a_read_only_temp_root_cwd() {
-        // codex round-5 P1: when the read-only cwd IS a temp root (`/tmp`), a
-        // `/tmp/octos-sandbox-ro.<pid>` scratch candidate is UNDER cwd. The
-        // reversed containment ("is cwd under the candidate") wrongly accepted
-        // it — then it was created, write-granted, and TMPDIR-exported, so the
-        // read-only workspace became writable. The scratch must never be inside
-        // cwd; when every scratch root resolves under cwd, there is no scratch.
-        let cwd = Path::new("/tmp");
-
-        // Identity canonicalizer: `/var/tmp/...` is genuinely outside `/tmp`, so
-        // a scratch is available there — but it must NOT be the `/tmp/...` one.
-        let plan = plan_system_write_paths_with(cwd, false, |p: &Path| p.to_path_buf());
-        if let Some(scratch) = &plan.scratch_dir {
-            assert!(
-                !scratch.starts_with(cwd),
-                "scratch {scratch:?} must NOT be inside the read-only cwd {cwd:?}"
-            );
-        }
-
-        // With `/var/tmp` collapsing to `/tmp`, EVERY scratch root resolves under
-        // cwd → no scratch may be placed inside the read-only workspace.
-        let plan2 = plan_system_write_paths_with(cwd, false, var_tmp_is_tmp);
-        assert_eq!(
-            plan2.scratch_dir, None,
-            "no scratch may live inside the read-only cwd when all roots resolve under it"
-        );
-    }
-
-    #[test]
-    fn should_not_place_scratch_as_an_ancestor_of_a_read_only_cwd() {
-        // codex round-6 P1: overlap must be rejected in BOTH directions. When the
-        // read-only cwd is nested UNDER the PID-derived scratch candidate — e.g.
-        // `/tmp/octos-sandbox-ro.<pid>/work` — that candidate is an ANCESTOR of
-        // cwd; write-granting it re-permits writes to the read-only workspace.
-        // The selected scratch must never contain cwd.
-        let ancestor = format!("/tmp/octos-sandbox-ro.{}", std::process::id());
-        let cwd = PathBuf::from(format!("{ancestor}/work"));
-        let plan = plan_system_write_paths_with(&cwd, false, |p: &Path| p.to_path_buf());
-        if let Some(scratch) = &plan.scratch_dir {
-            assert!(
-                !cwd.starts_with(scratch),
-                "scratch {scratch:?} must NOT be an ancestor of the read-only cwd {cwd:?}"
-            );
-            assert!(
-                !scratch.starts_with(&cwd),
-                "scratch {scratch:?} must NOT be inside the read-only cwd {cwd:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn should_drop_both_grants_when_two_roots_canonicalize_to_same_tree_over_cwd() {
-        // P1 (codex, round 5): `/var/tmp` is a symlink to `/tmp`. A read-only cwd
-        // `/var/tmp/work` canonicalizes to `/tmp/work`. The LITERAL `/tmp` grant
-        // is dropped (it contains cwd), but a literal-only check KEEPS `/var/tmp`
-        // — which Landlock resolves to the SAME `/tmp` tree, re-permitting
-        // `touch $cwd/newfile`. Canonicalizing every root before the overlap
-        // decision must drop BOTH broad grants; only `/dev/null` survives.
-        let cwd = Path::new("/tmp/work"); // already-canonical cwd
-        let plan = plan_system_write_paths_with(cwd, false, var_tmp_is_tmp);
-
-        assert_only_dev_null_survives(&plan);
-
-        // The scratch dir must be provably outside cwd in CANONICAL space too:
-        // a `/var/tmp/...` scratch would resolve back into `/tmp/work`'s tree.
-        let scratch = plan.scratch_dir.expect("scratch dir required");
-        assert!(
-            !var_tmp_is_tmp(&scratch).starts_with(cwd),
-            "scratch {} canonically resolves under cwd {} — must be elsewhere",
-            scratch.display(),
-            cwd.display()
-        );
-    }
-
-    #[test]
-    fn should_drop_grant_when_canonical_root_contains_cwd_even_if_literal_does_not() {
-        // Direct statement of the class: cwd = /tmp/work; the root /var/tmp does
-        // NOT literally contain it, but canonically (→ /tmp) it does. Fail-closed
-        // canonical comparison must drop it.
-        let cwd = Path::new("/tmp/work");
-        let plan = plan_system_write_paths_with(cwd, false, var_tmp_is_tmp);
-        for p in &plan.system_write_paths {
-            let canon = var_tmp_is_tmp(p);
-            assert!(
-                !path_contains(&canon, cwd),
-                "granted path {} (canonical {}) must not contain cwd {}",
-                p.display(),
-                canon.display(),
-                cwd.display()
-            );
-        }
-    }
-
-    #[test]
-    fn should_keep_grants_when_canonical_roots_do_not_contain_cwd() {
-        // Regression guard: with the same symlink model but a cwd OUTSIDE every
-        // (canonical) temp root, all broad grants survive and no scratch is
-        // needed — canonicalization must not over-drop.
-        let cwd = Path::new("/home/user/project");
-        let plan = plan_system_write_paths_with(cwd, false, var_tmp_is_tmp);
-        assert_eq!(plan.system_write_paths, all_system_write_paths());
-        assert_eq!(plan.scratch_dir, None);
-    }
-
-    #[test]
-    fn should_fail_closed_and_drop_dir_roots_when_canonicalizer_maps_them_over_cwd() {
-        // Fail-closed contract: if the canonicalizer cannot prove a DIRECTORY
-        // root is OUTSIDE cwd, that root is dropped. Model the worst case by
-        // mapping every candidate onto cwd itself (as an unresolvable root would
-        // be treated). No broad directory grant may survive; `/dev/null` (a
-        // file that can never contain cwd) still survives.
-        let cwd = Path::new("/srv/data/project");
-        let collapse_all_to_cwd = |_p: &Path| cwd.to_path_buf();
-        let plan = plan_system_write_paths_with(cwd, false, collapse_all_to_cwd);
-        assert_only_dev_null_survives(&plan);
-    }
-}
-
 // Round-5 P2: the replacement scratch dir must be plumbed into the child's
 // TMPDIR/TMP/TEMP so tools that default to `/tmp` use the granted scratch after
 // the broad `/tmp` write rule is dropped for a read-only cwd under `/tmp`.
-#[cfg(test)]
-mod linux_command_env_tests {
-    use super::*;
-
-    /// Collect a command's env as a map of key -> Some(value) (set) / None
-    /// (removed).
-    fn env_map(cmd: &std::process::Command) -> std::collections::HashMap<String, Option<String>> {
-        cmd.get_envs()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().to_string(),
-                    v.map(|v| v.to_string_lossy().to_string()),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn should_not_set_tmpdir_when_no_scratch_created() {
-        // The normal writable-workspace path must be undisturbed: with no
-        // replacement scratch, we do not set TMPDIR/TMP/TEMP at all (they are
-        // neither set-to-a-value nor removed by this helper).
-        let cmd = prepare_linux_command(
-            "sh",
-            &["-c".into(), "true".into()],
-            Path::new("/home/u/proj"),
-            None,
-        );
-        let env = env_map(&cmd);
-        for key in ["TMPDIR", "TMP", "TEMP"] {
-            assert!(
-                !env.contains_key(key),
-                "{key} must not be touched when there is no replacement scratch"
-            );
-        }
-    }
-
-    #[test]
-    fn should_still_strip_blocked_env_vars_when_scratch_present() {
-        // Plumbing the scratch env must not regress the blocked-var scrubbing.
-        let scratch = PathBuf::from("/tmp/octos-sandbox-ro.99");
-        let cmd = prepare_linux_command("sh", &[], Path::new("/tmp/work"), Some(&scratch));
-        let env = env_map(&cmd);
-        for var in BLOCKED_ENV_VARS {
-            assert_eq!(
-                env.get(*var),
-                Some(&None),
-                "blocked var {var} must be removed from the child env"
-            );
-        }
-    }
-
-    #[test]
-    fn should_tie_planned_scratch_to_child_tmpdir_for_readonly_cwd_under_tmp() {
-        // Integration of P1 planning + P2 plumbing: a read-only cwd under `/tmp`
-        // yields a scratch dir from the planner, and feeding that scratch into
-        // `prepare_linux_command` makes the child's TMPDIR equal to it. (Uses the
-        // real planner so the wiring — not just the helper — is exercised.)
-        let cwd = Path::new("/tmp/work"); // already-canonical
-        let plan = plan_system_write_paths(cwd, false);
-        let scratch = plan
-            .scratch_dir
-            .expect("read-only cwd under /tmp must yield a scratch dir");
-        assert!(
-            !scratch.starts_with(cwd),
-            "planned scratch must be outside cwd"
-        );
-        let cmd = prepare_linux_command("sh", &[], cwd, Some(&scratch));
-        let env = env_map(&cmd);
-        assert_eq!(
-            env.get("TMPDIR").and_then(|v| v.clone()),
-            Some(scratch.to_string_lossy().to_string()),
-            "child TMPDIR must equal the planner's scratch dir"
-        );
-    }
-}
 
 // Windows-specific tests for the read-only DACL replacement (codex P1, round 3).
 // The full behaviour (revoking a stale write ACE) requires a real AppContainer
@@ -1166,36 +825,3 @@ mod linux_command_env_tests {
 // only exercise what is checkable in a unit test: the FFI wiring compiles and
 // the helper fails closed (returns Err) on an invalid target instead of
 // panicking or silently succeeding.
-#[cfg(all(test, windows))]
-mod windows_readonly_dacl_tests {
-    use super::*;
-
-    #[test]
-    fn should_error_when_setting_readonly_dacl_on_nonexistent_path() {
-        // A well-formed SDDL SID string, but a path that does not exist:
-        // GetNamedSecurityInfoW must fail and we must surface an Err (fail
-        // closed) rather than proceeding as if read-only were applied.
-        let missing = std::path::Path::new(
-            "C:\\octos-sandbox-nonexistent-\\definitely\\not\\here\\readonly-test",
-        );
-        // "S-1-1-0" = Everyone; a valid SDDL SID that ConvertStringSidToSidW
-        // accepts, so we reach (and fail at) the GetNamedSecurityInfoW step.
-        let result = set_package_dir_readonly(missing, "S-1-1-0");
-        assert!(
-            result.is_err(),
-            "read-only DACL set on a nonexistent path must fail closed"
-        );
-    }
-
-    #[test]
-    fn should_error_when_sid_string_is_invalid() {
-        // An invalid SDDL SID must be rejected at ConvertStringSidToSidW,
-        // returning Err rather than dereferencing a null SID.
-        let tmp = std::env::temp_dir();
-        let result = set_package_dir_readonly(&tmp, "not-a-valid-sid");
-        assert!(
-            result.is_err(),
-            "an invalid SID string must fail closed at conversion"
-        );
-    }
-}

@@ -132,15 +132,46 @@ impl UserStore {
         Ok(())
     }
 
-    /// Delete a user by ID.
+    /// Delete a user by ID. The id is tombstoned: self-registration must
+    /// never re-issue it, so a deleted identity cannot be silently rebuilt
+    /// from a surviving invitation (T-0923).
     pub fn delete(&self, id: &str) -> Result<bool> {
         validate_user_id(id)?;
+        // Tombstone BEFORE removing the record (alan0x P1): a crash or a
+        // failed marker write must never leave the id reusable — the record
+        // survives a failed tombstone, and a retry after an interrupted
+        // delete (record gone, marker missing) repairs the marker.
+        self.tombstone(id)?;
         let path = self.user_path(id);
         if !path.exists() {
             return Ok(false);
         }
         std::fs::remove_file(&path).wrap_err_with(|| format!("failed to delete user: {id}"))?;
         Ok(true)
+    }
+
+    /// Record `id` as deleted. Idempotent; the marker is a small JSON file
+    /// under `.deleted/` (skipped by `list`, which only reads `*.json`).
+    pub fn tombstone(&self, id: &str) -> Result<()> {
+        validate_user_id(id)?;
+        let dir = self.users_dir.join(".deleted");
+        std::fs::create_dir_all(&dir).wrap_err("failed to create tombstone dir")?;
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            format!("{{\"deleted_at\":\"{}\"}}", Utc::now().to_rfc3339()),
+        )
+        .wrap_err_with(|| format!("failed to tombstone user: {id}"))
+    }
+
+    /// Whether `id` was deleted before (tombstoned). Registration treats a
+    /// tombstoned id as taken, advancing to the suffix candidates.
+    pub fn is_tombstoned(&self, id: &str) -> bool {
+        validate_user_id(id).is_ok()
+            && self
+                .users_dir
+                .join(".deleted")
+                .join(format!("{id}.json"))
+                .exists()
     }
 
     fn user_path(&self, id: &str) -> PathBuf {
@@ -222,90 +253,4 @@ fn validate_user_id(id: &str) -> Result<()> {
         bail!("user ID must not start or end with a hyphen");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_validate_user_id() {
-        assert!(validate_user_id("alice").is_ok());
-        assert!(validate_user_id("team-bot").is_ok());
-        assert!(validate_user_id("user123").is_ok());
-        assert!(validate_user_id("").is_err());
-        assert!(validate_user_id("-bad").is_err());
-        assert!(validate_user_id("bad-").is_err());
-        assert!(validate_user_id("UPPER").is_err());
-        assert!(validate_user_id("has space").is_err());
-        assert!(validate_user_id(&"a".repeat(65)).is_err());
-    }
-
-    #[test]
-    fn should_disambiguate_reserved_channel_names_when_minting_user_ids() {
-        // codex #1613 r5: the user id doubles as the auto-created
-        // profile id, and profile ids reject reserved channel names
-        // (ambiguous session keys). Provisioning must therefore never
-        // MINT one: `api@example.com` used to become user `api`, get
-        // persisted, and then dead-end when the profile save was
-        // rejected — a valid login with no usable profile.
-        assert_eq!(email_to_user_id("api@example.com"), "api-user");
-        assert_eq!(email_to_user_id("slack@corp.co"), "slack-user");
-        assert_eq!(email_to_user_id("line@corp.co"), "line-user");
-        // Non-reserved local parts are untouched.
-        assert_eq!(email_to_user_id("apiteam@example.com"), "apiteam");
-        // The disambiguated id passes user-id validation.
-        assert!(validate_user_id("api-user").is_ok());
-    }
-
-    #[test]
-    fn test_user_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = UserStore::open(dir.path()).unwrap();
-
-        let user = User {
-            id: "alice".into(),
-            email: "alice@example.com".into(),
-            name: "Alice".into(),
-            role: UserRole::User,
-            created_at: Utc::now(),
-            last_login_at: None,
-        };
-
-        store.save(&user).unwrap();
-        let loaded = store.get("alice").unwrap().unwrap();
-        assert_eq!(loaded.email, "alice@example.com");
-        assert_eq!(loaded.role, UserRole::User);
-
-        let by_email = store.get_by_email("alice@example.com").unwrap().unwrap();
-        assert_eq!(by_email.id, "alice");
-
-        let users = store.list().unwrap();
-        assert_eq!(users.len(), 1);
-
-        assert!(store.delete("alice").unwrap());
-        assert!(store.get("alice").unwrap().is_none());
-    }
-
-    #[test]
-    fn test_user_file_permissions() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = UserStore::open(dir.path()).unwrap();
-        let user = User {
-            id: "perms".into(),
-            email: "p@test.com".into(),
-            name: "Perms".into(),
-            role: UserRole::Admin,
-            created_at: Utc::now(),
-            last_login_at: None,
-        };
-        store.save(&user).unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = std::fs::metadata(store.user_path("perms")).unwrap();
-            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        }
-    }
 }

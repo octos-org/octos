@@ -1,49 +1,17 @@
-<!--
-Keep PRs small and single-purpose. A PR that fixes one thing and refactors
-three others is hard to review and hard to revert. Split it.
--->
+<!-- `CI required` checks this body: the first two sections are mandatory,
+the third whenever the PR deletes anything. Small, single-purpose PRs. -->
 
-## What & why
+## What and why
 
-<!-- One paragraph: what changed and the problem it solves. Link the issue. -->
-
-Closes #
-
-## Type
-
-- [ ] `feat/` — new feature
-- [ ] `fix/` — bug fix
-- [ ] `refactor/` — behaviour-preserving refactor
-- [ ] `docs/` — documentation only
-- [ ] `ci/` — CI/CD only
-- [ ] `chore/` — maintenance, deps, cleanup
-- [ ] `perf/` — performance
-
-## Checklist
-
-- [ ] Branch name follows `.github/BRANCH_LIFECYCLE.md`
-- [ ] `cargo fmt --all -- --check` passes
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
-- [ ] Relevant tests pass; new behaviour has a test
-- [ ] `scripts/quality-ratchet.sh` passes (no new debt — see `docs/CI_POLICY.md`)
-- [ ] No new `unwrap()` / `panic!()` in production paths (tests may use them)
-- [ ] New source files are under 3000 lines; large existing files were not grown
-- [ ] No new dependency, or the PR description justifies it
-- [ ] Docs updated for user-visible changes
-- [ ] CHANGELOG / release notes not required (release.yml generates them)
-
-## Performance impact
-
-- [ ] None / negligible
-- [ ] Improvement (describe)
-- [ ] Regression (describe, and why it is acceptable)
-
-## Breaking changes
-
-- [ ] None
-- [ ] Yes — describe the migration and note it for the release notes
+<!-- What changed and the problem it solves. -->
 
 ## How it was verified
 
-<!-- Exact commands, environments, and results. "It builds" is not verification
-     for anything that touches runtime behaviour. -->
+<!-- Real verification: commands run, real-model use, CI run links. -->
+
+## How to Revert / Restore
+
+<!-- Required if this PR deletes anything:
+1. git revert --no-edit <squash-commit>
+2. git checkout <squash-commit>^ -- <every deleted path>
+3. where it hooks back in: Cargo.toml members/deps, mod, routes/registration, CI job (file:line) -->

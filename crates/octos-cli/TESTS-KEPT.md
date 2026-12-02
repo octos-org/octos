@@ -520,11 +520,14 @@ Creation admission also retains these persistence regressions (T-0323):
 | 4 | `conversation_episode::tests::incomplete_handoffs_are_retried_after_permit_drop` | Dropping canonical or degraded permits without completion retries downstream work after reopen and only then publishes completion; interrupted handoffs are not falsely acknowledged, and a completed handoff is not repeated after the real redb store is reopened. |
 | 5 | `conversation_episode::tests::handoff_is_a_noop_without_compaction_memory_or_embedder` | No compaction, disabled memory, or a missing embedder cannot create an invisible or spurious Conversation episode. |
 
-## Workspace peer message record (UPCR-2026-RF506E103)
+## MCP HTTP slow clients and connection cap (#1598)
 
 | Cat. | Exact test | Guard |
 |---|---|---|
-| 1 | `tests/serve_workspace_team.rs::should_record_attributed_peer_message_when_delivered_to_a_team_member` | Against a real shared server, a delivered peer message is recorded for the recipient and announced before its reply, and a window on the same session that did not ask for the record receives no notification, no user echo and no row on hydrate. |
-| 4 | `api::ui_protocol_transport::tests::peer_message_record::should_keep_record_attributed_when_interrupted_prompt_is_recovered` | Interrupted-prompt recovery writes the record once, still attributed to the sender, and never as a prompt the person typed. |
-| 4 | `api::ui_protocol_transport::tests::peer_message_record::should_read_sender_and_body_back_when_prompt_wording_changes` | A stored record stays readable after the guidance wording changes, and a row is a record only by its source tag, never by its text. |
-| 3 | `api::ui_protocol_transport::tests::peer_message_record::should_drop_sender_label_when_envelope_names_an_unusable_one` | A sender label that is empty, multi-line, oversize or carries bracket characters is never stored as the row's participant. |
+| 3 | `commands::mcp_serve::http_limit_tests::slow_clients_time_out_and_connections_are_capped` | An unauthenticated client that connects and sends nothing cannot hold a connection slot (HTTP/1-only, header read timeout). Connections over the cap wait instead of being served, and an authenticated client trickling its body gets 408 instead of pinning the slot. |
+
+## Diff-preview untracked fallback TOCTOU (#1646)
+
+| Cat. | Exact test | Guard |
+|---|---|---|
+| 3 | `api::ui_protocol_transport::file_mutation_diff_toctou_tests::untracked_preview_never_follows_a_parent_swapped_after_validation` | After the canonical containment check, swapping a repo directory for an outside symlink cannot put outside bytes into the untracked-file preview; the in-repo file still renders as an added file, and an untracked FIFO is refused without blocking in `open()`. |

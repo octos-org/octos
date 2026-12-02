@@ -47,6 +47,8 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/messages_page` | shipped REST-to-WS method |
 | `session/status.get` | shipped REST-to-WS method |
 | `session/files.list` | shipped REST-to-WS method |
+| `session/delivered_text/open` | negotiated local AppUI extension to read an editable original, UPCR-2026-R36BA863C |
+| `session/delivered_text/save` | negotiated local AppUI extension to commit one versioned user edit, UPCR-2026-R36BA863C |
 | `session/files/read` | capability-gated read-only session workspace file chunks, UPCR-2026-057 |
 | `session/execution_environment/read` | capability-gated read-only actual backend/image/tool probe, UPCR-2026-067 |
 | `session/tasks.list` | shipped REST-to-WS method |

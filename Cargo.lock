@@ -2059,12 +2059,9 @@ dependencies = [
 name = "deep-crawl"
 version = "1.0.0"
 dependencies = [
- "chrono",
  "futures-util",
  "octos-research",
- "regex",
  "reqwest 0.12.28",
- "scraper 0.22.0",
  "serde",
  "serde_json",
  "tempfile",
@@ -4170,7 +4167,6 @@ dependencies = [
 name = "harness-starter-report"
 version = "1.0.0"
 dependencies = [
- "chrono",
  "eyre",
  "octos-agent",
  "octos-plugin",
@@ -4750,7 +4746,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
 dependencies = [
  "byteorder-lite",
- "quick-error 2.0.1",
+ "quick-error",
 ]
 
 [[package]]
@@ -5833,7 +5829,6 @@ name = "news_fetch"
 version = "1.0.0"
 dependencies = [
  "chrono",
- "regex",
  "reqwest 0.12.28",
  "scraper 0.21.0",
  "serde",
@@ -6099,7 +6094,6 @@ dependencies = [
  "chrono",
  "dirs",
  "dunce",
- "ed25519-dalek",
  "eyre",
  "flate2",
  "fs2",
@@ -6112,12 +6106,10 @@ dependencies = [
  "html5ever 0.35.0",
  "ignore",
  "keyring",
- "lettre",
  "libc",
  "markup5ever_rcdom",
  "metrics",
  "oauth2",
- "octos-bus",
  "octos-core",
  "octos-llm",
  "octos-memory",
@@ -6141,7 +6133,6 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "tokio",
- "tokio-test",
  "tokio-util",
  "toml 0.8.23",
  "tracing",
@@ -6153,7 +6144,6 @@ dependencies = [
  "url",
  "webbrowser",
  "which 7.0.3",
- "wiremock",
 ]
 
 [[package]]
@@ -6179,7 +6169,6 @@ dependencies = [
  "mailparse",
  "metrics",
  "octos-core",
- "proptest",
  "reqwest 0.12.28",
  "rustix",
  "rustls",
@@ -6191,14 +6180,10 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "teloxide",
- "tempfile",
  "tokio",
  "tokio-rustls",
- "tokio-test",
  "tokio-tungstenite 0.26.2",
- "tower",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "webpki-roots 0.26.11",
 ]
@@ -6219,7 +6204,6 @@ dependencies = [
  "clap_complete",
  "color-eyre",
  "colored 2.2.0",
- "constant_time_eq 0.3.1",
  "dirs",
  "dunce",
  "ed25519-dalek",
@@ -6228,9 +6212,9 @@ dependencies = [
  "fs2",
  "futures",
  "getrandom 0.2.17",
+ "hyper-util",
  "iana-time-zone",
  "image",
- "keyring",
  "lettre",
  "libc",
  "metrics",
@@ -6257,7 +6241,6 @@ dependencies = [
  "qrcode",
  "quick-xml 0.37.5",
  "rand 0.8.8",
- "redb",
  "regex",
  "reqwest 0.12.28",
  "rmcp",
@@ -6275,7 +6258,6 @@ dependencies = [
  "subtle",
  "sysinfo",
  "tar",
- "teloxide",
  "tempfile",
  "tokio",
  "tokio-test",
@@ -6304,8 +6286,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
- "tokio-test",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -6318,16 +6298,7 @@ dependencies = [
  "eyre",
  "octos-core",
  "reqwest 0.12.28",
- "serde",
  "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "octos-dora-mcp"
-version = "2.1.0"
-dependencies = [
- "octos-agent",
 ]
 
 [[package]]
@@ -6338,11 +6309,8 @@ dependencies = [
  "eyre",
  "llama-cpp-2",
  "octos-llm",
- "octos-memory",
  "self_cell",
- "serde_json",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -6387,7 +6355,6 @@ name = "octos-fleet-worker"
 version = "2.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "eyre",
  "octos-agent",
  "octos-core",
@@ -6396,10 +6363,8 @@ dependencies = [
  "octos-memory",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
  "tracing",
- "wiremock",
 ]
 
 [[package]]
@@ -6425,10 +6390,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-test",
  "tracing",
- "tracing-subscriber",
- "wiremock",
 ]
 
 [[package]]
@@ -6462,13 +6424,10 @@ dependencies = [
  "ed25519-dalek",
  "eyre",
  "metrics",
- "octos-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
- "tokio-test",
  "tracing",
  "which 7.0.3",
 ]
@@ -6539,46 +6498,7 @@ dependencies = [
  "libc",
  "rappct",
  "seccompiler",
- "serde_json",
- "tempfile",
- "tokio",
  "windows 0.62.2",
-]
-
-[[package]]
-name = "octos-server"
-version = "2.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "eyre",
- "futures",
- "lettre",
- "metrics",
- "metrics-exporter-prometheus",
- "octos-agent",
- "octos-bus",
- "octos-core",
- "octos-llm",
- "octos-plugin",
- "octos-services",
- "octos-store",
- "octos-workflows",
- "rand 0.8.8",
- "rust-embed",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "subtle",
- "sysinfo",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tokio-util",
- "tower-http",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -6624,7 +6544,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
  "tracing",
  "uuid",
@@ -6635,7 +6554,6 @@ name = "octos-swarm"
 version = "2.1.0"
 dependencies = [
  "async-trait",
- "chrono",
  "eyre",
  "metrics",
  "octos-agent",
@@ -6643,11 +6561,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
- "tokio-test",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -6679,14 +6594,8 @@ dependencies = [
 name = "octos-workflows"
 version = "2.1.0"
 dependencies = [
- "chrono",
- "eyre",
  "octos-agent",
- "octos-core",
  "serde",
- "serde_json",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -7356,25 +7265,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proptest"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744"
-dependencies = [
- "bit-set",
- "bit-vec",
- "bitflags 2.13.2",
- "num-traits",
- "rand 0.9.5",
- "rand_chacha 0.9.0",
- "rand_xorshift",
- "regex-syntax",
- "rusty-fork",
- "tempfile",
- "unarray",
-]
-
-[[package]]
 name = "psm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7470,12 +7360,6 @@ dependencies = [
  "web-sys",
  "winapi",
 ]
-
-[[package]]
-name = "quick-error"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quick-error"
@@ -7678,15 +7562,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
 dependencies = [
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_xorshift"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "513962919efc330f829edb2535844d1b912b0fbe2ca165d613e4e8788bb05a5a"
-dependencies = [
- "rand_core 0.9.5",
 ]
 
 [[package]]
@@ -8301,18 +8176,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
-name = "rusty-fork"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc6bf79ff24e648f6da1f8d1f011e9cac26491b619e6b9280f2b47f1774e6ee2"
-dependencies = [
- "fnv",
- "quick-error 1.2.3",
- "tempfile",
- "wait-timeout",
-]
-
-[[package]]
 name = "rustybuzz"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8628,7 +8491,6 @@ dependencies = [
 name = "send-email"
 version = "1.0.0"
 dependencies = [
- "base64 0.22.1",
  "lettre",
  "reqwest 0.12.28",
  "serde",
@@ -9760,7 +9622,7 @@ dependencies = [
  "fax",
  "flate2",
  "half",
- "quick-error 2.0.1",
+ "quick-error",
  "weezl",
  "zune-jpeg 0.4.21",
 ]
@@ -10410,12 +10272,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unarray"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
-
-[[package]]
 name = "unicase"
 version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10780,15 +10636,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "wait-timeout"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
-dependencies = [
- "libc",
 ]
 
 [[package]]
