@@ -2376,6 +2376,7 @@ pub(crate) fn stage_peer_with_inputs(
     seed: &str,
     name: Option<&str>,
     originator: Option<&str>,
+    profile_id: Option<&str>,
     brief: &str,
     worktree: bool,
     goal_id: Option<&str>,
@@ -2390,6 +2391,24 @@ pub(crate) fn stage_peer_with_inputs(
             "token_budget must be a positive integer",
         ));
     }
+    // Read the parent's selection before reserving anything. A failed read
+    // cannot publish a peer that would start with the profile default.
+    let initial_permission = if let Some(owner) = originator {
+        let owner = SessionKey(owner.to_owned());
+        let data_dir = peers_root
+            .parent()
+            .ok_or_else(|| RpcError::internal_error("missing peer data directory"))?;
+        Some(
+            crate::runtime::session_permissions::InitialPeerPermission::capture(
+                data_dir,
+                profile_id.or_else(|| owner.profile_id()),
+                &owner,
+            )
+            .map_err(|error| RpcError::internal_error(error.detail))?,
+        )
+    } else {
+        None
+    };
     // A NAMED peer reserves its EXACT (name-derived) slug and rejects
     // collisions — a name is the primary address, so it must be unique and
     // stable. An unnamed (legacy `peer/prepare`) peer keeps the auto-suffix
@@ -2538,6 +2557,20 @@ pub(crate) fn stage_peer_with_inputs(
             cleanup_staged_peer(workspace_root, &slug, &peer_dir);
             return Err(RpcError::internal_error(format!(
                 "failed to record peer originator: {err}"
+            )));
+        }
+    }
+
+    if let Some(initial) = initial_permission {
+        let written = serde_json::to_string(&initial)
+            .map_err(std::io::Error::other)
+            .and_then(|json| {
+                peer_io::write_peer_file_durable(&peer_dir, "initial-permission.json", &json)
+            });
+        if let Err(error) = written {
+            cleanup_staged_peer(workspace_root, &slug, &peer_dir);
+            return Err(RpcError::internal_error(format!(
+                "failed to record initial peer permission: {error}"
             )));
         }
     }
@@ -3037,6 +3070,7 @@ pub(crate) fn build_peer_handoff_callback(
             &request.name,
             Some(&request.name),
             Some(originator.as_str()),
+            Some(&profile_id),
             &request.brief,
             effective_worktree,
             // Explicit goal_id wins; else the master's active goal (auto-bind).
@@ -3539,6 +3573,7 @@ pub(crate) fn peer_respond_resolve(
                 approval_id,
                 decision: ApprovalDecision::from(decision.to_owned()),
                 approval_scope: None,
+                notification_event_id: None,
                 client_note: Some(format!(
                     "answered by master via peer_respond ({origin_session})"
                 )),
@@ -4419,6 +4454,7 @@ pub(crate) fn fork_staged_peer(
     ident: &str,
     origin_session: &str,
     new_name: Option<&str>,
+    profile_id: Option<&str>,
 ) -> Result<(String, String), String> {
     let slug = resolve_peer_name_to_slug(peers_root, ident).ok_or_else(|| {
         format!("no peer named '{ident}' — check the name (or slug) with peer_list")
@@ -4500,6 +4536,7 @@ pub(crate) fn fork_staged_peer(
         &fork_name,
         named,
         Some(origin_session),
+        profile_id,
         &brief,
         false,
         None,

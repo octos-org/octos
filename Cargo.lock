@@ -5938,6 +5938,7 @@ dependencies = [
  "shlex",
  "similar",
  "symphonia",
+ "sysinfo",
  "tar",
  "tempfile",
  "tiny_http",
@@ -5951,6 +5952,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "url",
+ "walkdir",
  "webbrowser",
  "which 7.0.3",
 ]

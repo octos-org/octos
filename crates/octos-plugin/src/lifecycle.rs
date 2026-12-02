@@ -29,7 +29,6 @@
 use std::path::Path;
 use std::time::Duration;
 
-use eyre::Result;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
@@ -668,8 +667,3 @@ enum StepError {
     /// Command failed for any other reason (non-zero exit, spawn error).
     Failed(String),
 }
-
-/// Backwards-compatible alias. Older callers used `Result<()>` without the
-/// [`StepError`] discriminant; keep the alias so they compile unchanged.
-#[doc(hidden)]
-pub type LifecycleResult = Result<()>;

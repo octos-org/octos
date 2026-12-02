@@ -1735,7 +1735,8 @@ impl ServeCommand {
                 // Per-project session storage (opt-in, default off). When set,
                 // a cwd-hinted AppUi session's transcript store relocates to
                 // `<cwd>/.octos`; no-hint/gateway sessions are unaffected.
-                .with_sessions_in_cwd(config.appui.sessions_in_cwd),
+                .with_sessions_in_cwd(config.appui.sessions_in_cwd)
+                .with_browser_view(&config.browser_view)?,
         );
 
         let (http_listener, effective_serve_port) = match self.listen_fd {
@@ -2203,8 +2204,13 @@ impl ServeCommand {
         // until serve exits. Without `serve.im` nothing here runs.
         let _serve_im = match config.serve.as_ref().filter(|serve| !serve.im.is_empty()) {
             Some(serve) => Some(
-                crate::api::ui_protocol_transport::start_serve_im(&state, &serve.im, &data_dir)
-                    .await?,
+                crate::api::ui_protocol_transport::start_serve_im(
+                    &state,
+                    &serve.im,
+                    &data_dir,
+                    self.web_url.as_deref(),
+                )
+                .await?,
             ),
             None => None,
         };
