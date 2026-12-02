@@ -24,7 +24,6 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
     - [Send Email](#124-send-email)
     - [Clock](#126-clock)
     - [Weather](#127-weather)
-    - [WeChat Bridge](#128-wechat-bridge)
     - [Smart Home](#129-smart-home)
     - [Harness Starters](#1211-harness-starters)
 13. [Platform Skills (ASR/TTS)](#13-platform-skills-asrtts)
@@ -39,7 +38,7 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
 Octos is a Rust-native AI agent platform that runs in three modes:
 
 - **`octos serve`** — Control plane with admin dashboard + ~140 REST endpoints. Manages multiple **profiles** (bot instances), each running as an isolated gateway child process with its own config, memory, sessions, and messaging channels. On first launch with no admin profile, the embedded dashboard runs the **setup wizard**.
-- **`octos gateway`** — A single gateway instance serving messaging channels (Telegram, Discord, DingTalk, Slack, WhatsApp, Matrix, Feishu, Email, WeChat, WeCom, WeCom Bot, QQ Bot, Twilio).
+- **`octos gateway`** — A single gateway instance serving messaging channels (Telegram, Discord, Matrix, Feishu, Email, WeCom, WeCom Bot).
 - **`octos chat`** — Interactive CLI chat for development and testing.
 
 Chat and `octos acp` use the same OUP session runtime as OctosCode, via an
@@ -53,8 +52,8 @@ permissions; structured OUP user questions remain a terminal/OctosCode feature.
 ```
 octos serve (control plane + dashboard, ~140 REST endpoints)
   ├── First-run wizard /api/admin/setup/{state,step,complete,skip}
-  ├── Profile A → gateway process (Telegram, WhatsApp)
-  ├── Profile B → gateway process (Feishu, Slack, Matrix)
+  ├── Profile A → gateway process (Telegram, Discord)
+  ├── Profile B → gateway process (Feishu, Matrix)
   └── Profile C → gateway process (CLI)
        │
        ├── LLM Provider (15 providers via AdaptiveRouter → ProviderChain → RetryProvider)
@@ -228,7 +227,6 @@ Once logged in, the dashboard provides:
 - **Profile Management** — Create, edit, start, stop, restart, and delete profiles
 - **Log Viewer** — Real-time SSE log streaming for each gateway process
 - **Provider Testing** — Test LLM provider/model/API key combinations before deploying
-- **WhatsApp QR** — Scan QR code to link a WhatsApp number
 - **Platform Skills** — Monitor and manage ASR/TTS services; mofa-fm voice-clone registration via the voice_profiles deploy script
 - **Swarm Dispatch** — Inspect running fan-out dispatches, artifacts, and per-dispatch ledger
 - **Pipeline Runs** — Node tree, per-node cost, cancel/restart for in-flight runs
@@ -801,7 +799,7 @@ Profiles are bot instances managed through the admin dashboard or API. Each prof
 
 1. Click "New Profile" on the dashboard
 2. Fill in: ID (slug), display name, provider, model, API key env var
-3. Add channels (Telegram token, WhatsApp bridge URL, etc.)
+3. Add channels (Telegram token, Feishu app credentials, etc.)
 4. Set system prompt
 5. Click "Create"
 
@@ -1246,7 +1244,7 @@ Bundled app skills ship as compiled binaries alongside the `octos` binary. On ga
 
 > **Bundled (auto-installed):** news, deep-search, deep-crawl, send-email, time (binary `clock`), weather, smart-home. Plus the platform-skill `voice`.
 
-Sections 12.8 (WeChat Bridge) and 12.11 (Harness Starters) below describe **workspace example crates** under `crates/app-skills/` that are *not* in `BUNDLED_APP_SKILLS` — they ship in the source tree as templates / transport helpers, not as auto-installed runtime skills.
+Section 12.11 (Harness Starters) below describes **workspace example crates** under `crates/app-skills/` that are *not* in `BUNDLED_APP_SKILLS` — they ship in the source tree as templates, not as auto-installed runtime skills.
 
 ### 12.1 News Fetch
 
@@ -1587,12 +1585,6 @@ Bot: [uses get_forecast with city="New York, US", days=5]
      - Sunday: Clear skies, 10°C/18°C
      Looks like Saturday might have some light rain, but Sunday should be clear!
 ```
-
-### 12.8 WeChat Bridge
-
-**Binary:** `wechat-bridge`
-
-WebSocket bridge for WeChat personal accounts. Connects to the WeChat client via WebSocket and forwards messages to the gateway.
 
 ### 12.9 Smart Home
 
@@ -2266,10 +2258,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | **Channels** | |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token |
 | `DISCORD_BOT_TOKEN` | Discord bot token |
-| `DINGTALK_BOT_WEBHOOK` | DingTalk custom robot webhook URL |
-| `DINGTALK_BOT_SECRET` | DingTalk robot signing secret |
-| `SLACK_BOT_TOKEN` | Slack bot token |
-| `SLACK_APP_TOKEN` | Slack app-level token |
 | `FEISHU_APP_ID` | Feishu/Lark app ID |
 | `FEISHU_APP_SECRET` | Feishu/Lark app secret |
 | `WECOM_CORP_ID` | WeCom corp ID |
@@ -2352,7 +2340,7 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
     └── chat_history            # Readline history (CLI)
 ```
 
-> **Not present in the runtime tree:** `harness-starter-{audio,coding,generic,report}` and `wechat-bridge` are workspace-only example/utility crates under `crates/app-skills/`. They build with `cargo build --workspace` but are not part of `BUNDLED_APP_SKILLS`, so the gateway never copies them into `~/.octos/bundled-app-skills/`. Don't expect to find them at runtime — open the source tree if you want the templates.
+> **Not present in the runtime tree:** `harness-starter-{audio,coding,generic,report}` are workspace-only example crates under `crates/app-skills/`. They build with `cargo build --workspace` but are not part of `BUNDLED_APP_SKILLS`, so the gateway never copies them into `~/.octos/bundled-app-skills/`. Don't expect to find them at runtime — open the source tree if you want the templates.
 
 ---
 

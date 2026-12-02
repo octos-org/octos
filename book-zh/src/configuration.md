@@ -32,8 +32,6 @@
       {"type": "cli"},
       {"type": "telegram", "allowed_senders": ["123456789"]},
       {"type": "discord", "settings": {"token_env": "DISCORD_BOT_TOKEN"}},
-      {"type": "slack", "settings": {"bot_token_env": "SLACK_BOT_TOKEN", "app_token_env": "SLACK_APP_TOKEN"}},
-      {"type": "whatsapp", "settings": {"bridge_url": "ws://localhost:3001"}},
       {"type": "feishu", "settings": {"app_id_env": "FEISHU_APP_ID", "app_secret_env": "FEISHU_APP_SECRET"}}
     ],
     "max_history": 50,
@@ -328,8 +326,6 @@ agent 设置。模型请求使用固定的常用工具与调用入口；其他�
 |------|------|
 | `TELEGRAM_BOT_TOKEN` | Telegram 机器人令牌 |
 | `DISCORD_BOT_TOKEN` | Discord 机器人令牌 |
-| `SLACK_BOT_TOKEN` | Slack 机器人令牌 |
-| `SLACK_APP_TOKEN` | Slack 应用级令牌 |
 | `FEISHU_APP_ID` | 飞书/Lark 应用 ID |
 | `FEISHU_APP_SECRET` | 飞书/Lark 应用密钥 |
 | `WECOM_CORP_ID` | 企业微信企业 ID |
