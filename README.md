@@ -118,10 +118,9 @@ cargo build --release -p octos-ffi
 
 Pin related Octos crates to the same Git revision when integrating them into
 another workspace. For other host languages, use the
-[C ABI](crates/octos-ffi/README.md), [native Python binding](crates/octos-pyo3/README.md),
-or [Swift/Kotlin bindings](crates/octos-uniffi/README.md). The C ABI produces
-shared and static libraries. These bindings expose task execution; OUP provides
-the session, turn, supervision, and replay interface described below.
+[C ABI](crates/octos-ffi/README.md), which produces shared and static libraries.
+It exposes task execution; OUP provides the session, turn, supervision, and
+replay interface described below.
 
 ### Platforms and architectures
 
@@ -135,9 +134,8 @@ Other operating systems can connect an application through OUP or port the
 kernel's platform integrations, including process execution, filesystem access,
 and sandboxing. The application/protocol boundary stays the same.
 
-For browser applications, [the WASM crate](crates/octos-wasm/README.md) supplies
-protocol and utility types. The full agent kernel runs natively, with the
-browser communicating over OUP.
+For browser applications, the full agent kernel runs natively, with the browser
+communicating over OUP.
 
 ## Control through OUP
 
