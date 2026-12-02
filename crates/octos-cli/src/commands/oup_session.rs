@@ -353,21 +353,4 @@ impl OupSession {
     pub(crate) async fn close(&self) -> Result<()> {
         self.client.close().await
     }
-
-    pub(crate) async fn interrupt(&self) -> Result<()> {
-        let turn_id = self.active_turn.lock().unwrap().clone();
-        let Some(turn_id) = turn_id else {
-            return Ok(());
-        };
-        self.client
-            .request(
-                methods::TURN_INTERRUPT,
-                json!({
-                    "session_id": self.session_id,
-                    "turn_id": turn_id,
-                }),
-            )
-            .await?;
-        Ok(())
-    }
 }
