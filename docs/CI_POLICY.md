@@ -44,6 +44,24 @@ from @BH3GEI; after the approval, re-run the failed `CI required` job. This
 check lives in CI rather than in a code-owner rule so that ordinary PRs
 still merge with no review.
 
+### PR rules
+
+`scripts/ci-budget-check.py` also reads the PR itself (on `pull_request` and
+in the merge queue). A net-deletion PR (deletions ≥ additions) is exempt from
+the size rules.
+
+- More than 50 added test lines (test files, `*_tests.rs`, lines after a
+  `#[cfg(test)]`) fails, unless a maintainer adds the `keep-test` label.
+- A net source growth above 600 lines or more than 20 changed files fails,
+  unless the PR has the `large-pr-ok` label. Lockfiles, Markdown, JSON,
+  images and `crates/octos-cli/static/` do not count as source.
+- Growing `api/ui_protocol_transport.rs`, `autonomy/agent_orchestrator/` or
+  `session_actor.rs` by more than 50 lines fails.
+- The body needs a "What and why" and a "How it was verified" section, and a
+  "How to Revert / Restore" section when the PR deletes anything (see
+  `.github/pull_request_template.md`). After editing the body or labels,
+  re-run the failed `CI required` job.
+
 ### Changing the kept tests
 
 The kept test list is the `Run the kept tests` step of `kept-tests`. To add
