@@ -1735,7 +1735,8 @@ impl ServeCommand {
                 // Per-project session storage (opt-in, default off). When set,
                 // a cwd-hinted AppUi session's transcript store relocates to
                 // `<cwd>/.octos`; no-hint/gateway sessions are unaffected.
-                .with_sessions_in_cwd(config.appui.sessions_in_cwd),
+                .with_sessions_in_cwd(config.appui.sessions_in_cwd)
+                .with_browser_view(&config.browser_view)?,
         );
 
         let (http_listener, effective_serve_port) = match self.listen_fd {

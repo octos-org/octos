@@ -423,6 +423,27 @@ impl SessionRuntime {
         // Threaded from the `SessionRuntimeCache`'s process-global flag.
         sessions_in_cwd: bool,
     ) -> Result<Arc<Self>> {
+        Self::bootstrap_for_store(
+            profile,
+            session_key,
+            workspace_hint,
+            permissions,
+            sandbox_override,
+            sessions_in_cwd,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn bootstrap_for_store(
+        profile: &Arc<ProfileRuntime>,
+        session_key: SessionKey,
+        workspace_hint: Option<PathBuf>,
+        permissions: EffectivePermissions,
+        sandbox_override: Option<SandboxConfig>,
+        sessions_in_cwd: bool,
+        browser_views: Option<&octos_agent::tools::browser::managed::SessionBrowsers>,
+    ) -> Result<Arc<Self>> {
         // Step 1: resolve workspace_root. Capture whether a hint was supplied
         // BEFORE it is consumed — the sessions-root resolution below keys off
         // "was this a cwd/coding-agent session" (a hint), not off the derived
@@ -605,6 +626,28 @@ impl SessionRuntime {
             create_sandbox(&sandbox),
             permissions,
         );
+        // `resolve_sessions_root` returns `profile.data_dir` for every
+        // no-hint session (web-chat, gateway) and for every session while
+        // `sessions_in_cwd` is off, so this is byte-identical to the historic
+        // `SessionManager::open(&profile.data_dir)` unless a cwd-scoped AppUi
+        // session has explicitly opted in. Sidecars that build their path
+        // from `sessions.data_dir()` (reasoning-effort, task ledger) follow to
+        // the same root by construction.
+        let sessions_root = resolve_sessions_root(
+            profile,
+            &workspace_root,
+            had_workspace_hint,
+            sessions_in_cwd,
+        );
+        if let Some(pool) = browser_views {
+            let binding = octos_agent::tools::browser::managed::BrowserBinding {
+                profile: profile.profile_id.clone(),
+                session: session_key.to_string(),
+                workspace: workspace_root.clone(),
+                store: sessions_root.clone(),
+            };
+            pool.bind_tool(&mut tools, profile.tool_config.clone(), binding);
+        }
         tools.set_output_dir_hint(plugin_work_dir.to_string_lossy().into_owned());
         tools.rebind_plugin_work_dirs(if profile.session_defaults.is_some() {
             &workspace_root
@@ -1094,19 +1137,6 @@ impl SessionRuntime {
         // relocates the whole store with zero storage-code change — the store
         // is fully root-parameterized.
         //
-        // `resolve_sessions_root` returns `profile.data_dir` for every
-        // no-hint session (web-chat, gateway) and for every session while
-        // `sessions_in_cwd` is off, so this is byte-identical to the historic
-        // `SessionManager::open(&profile.data_dir)` unless a cwd-scoped AppUi
-        // session has explicitly opted in. Sidecars that build their path
-        // from `sessions.data_dir()` (reasoning-effort, task ledger) follow to
-        // the same root by construction.
-        let sessions_root = resolve_sessions_root(
-            profile,
-            &workspace_root,
-            had_workspace_hint,
-            sessions_in_cwd,
-        );
         // Keep a project-local `.gitignore` under a freshly-created
         // `<cwd>/.octos` so transcripts never leak into the user's repo. No-op
         // for the profile-data-dir root (not a project working tree).
