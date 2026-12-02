@@ -6,7 +6,7 @@ use super::*;
 
 #[path = "session_delivery_edit.rs"]
 mod edit;
-pub use edit::{DeliveryEditRequest, DeliveryEditResult, EditError};
+pub use edit::{DeliveryEditRequest, DeliveryEditResult, EditError, edit_format};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::MetadataExt;

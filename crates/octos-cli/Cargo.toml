@@ -11,6 +11,7 @@ name = "octos"
 path = "src/main.rs"
 
 [dependencies]
+serde_norway = { workspace = true }
 office = { path = "../app-skills/office" }
 # In-process llama.cpp GGUF embedding provider. Deliberately NOT target-gated:
 # unlike octos-embed-mlx this builds on macOS, Linux and Windows, ARM and x86,
@@ -49,7 +50,9 @@ dirs = { workspace = true }
 # breaks downstream tools (git treats it as a URL). Same use as octos-agent.
 dunce = "1"
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
+# `preserve_order` keeps JSON object keys in insertion order across the
+# workspace (it used to arrive through agent-client-protocol).
+serde_json = { workspace = true, features = ["raw_value", "preserve_order"] }
 colored = { workspace = true }
 chrono = { workspace = true }
 iana-time-zone = { workspace = true }
@@ -89,12 +92,6 @@ base64 = { workspace = true }
 # `octos_agent::workspace_policy::WorkspacePolicy` as the canonical schema
 # and only needs the `toml` deserializer entry point here.
 toml = { workspace = true }
-# `octos acp` speaks the Agent Client Protocol (Zed editor <-> agent standard)
-# over stdio. The official Rust SDK provides the JSON-RPC framing, the schema
-# types (initialize/session-new/prompt/cancel + session/update notifications),
-# and the connection runtime; `acp.rs` implements the agent side on top of the
-# existing octos agent loop. Pinned to the published 1.2.0 line.
-agent-client-protocol = "1.2.0"
 flate2 = { workspace = true }
 qrcode = { workspace = true }
 chacha20poly1305 = { workspace = true }
