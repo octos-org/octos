@@ -2998,11 +2998,9 @@ impl InProcessAgentOrchestrator {
     /// The live charge is now identity-bound like the interactive path: when
     /// the binding is `Some` and the session's live goal is a DIFFERENT
     /// incarnation (the old goal was cleared and a new one created
-    /// mid-turn), the charge must not land on the replacement — it routes to
-    /// the cleared goal's tombstone instead (which enforces the same
-    /// binding). `None` keeps the pre-existing unbound live charge for
-    /// legacy persisted continuations, but is REFUSED by the tombstone
-    /// settle — an unbound charge can never be attributed to a cleared goal.
+    /// mid-turn), the charge must not land on the replacement and is
+    /// dropped. `None` keeps the pre-existing unbound live charge for legacy
+    /// persisted continuations.
     pub(crate) fn record_goal_turn(
         &self,
         session_id: &SessionKey,
@@ -3024,24 +3022,6 @@ impl InProcessAgentOrchestrator {
                 && expected_goal_id.is_none_or(|goal_id| goal_id == goal.goal_id)
         });
         if !live_chargeable {
-            // #2064(b) — the goal may have been CLEARED (or cleared and
-            // REPLACED) while this continuation turn was in flight: settle
-            // the charge into the parked tombstone (profile-checked,
-            // goal-id-bound; unbound settlement refused). Returns None —
-            // `cleared` is not the complete/blocked reconcile family, and a
-            // replacement goal must never absorb the old turn's spend.
-            let settle = accrue_cleared_goal_tombstone_charge(
-                &mut state,
-                session_id,
-                profile_id,
-                expected_goal_id,
-                tokens_consumed,
-                elapsed_seconds,
-            );
-            drop(state);
-            if let Some((base, ledger_data_dir, tokens_delta, time_delta)) = settle {
-                Self::offload_cleared_goal_settle(base, ledger_data_dir, tokens_delta, time_delta);
-            }
             return None;
         }
         let goal = state
@@ -3484,27 +3464,6 @@ impl InProcessAgentOrchestrator {
             .get(&key)
             .is_some_and(|goal| goal.profile_id == profile_id && goal.goal_id == expected_goal_id);
         if !live_chargeable {
-            // #2064(b) — the bound goal may have been CLEARED (absent) or
-            // cleared and REPLACED (identity mismatch — #2066 round 2, codex
-            // R1b: this branch used to drop the old goal's cost outright)
-            // while this turn was in flight: settle the charge into the
-            // parked tombstone keyed by the charge's OWN goal_id
-            // (profile-checked inside the accrual) so the cleared row's
-            // recorded cost stays true. Deliberately NO wire event, NO
-            // wrap-up, NO continuation — the goal is gone for the client and
-            // terminal for scheduling.
-            let settle = accrue_cleared_goal_tombstone_charge(
-                &mut state,
-                &key,
-                profile_id,
-                Some(expected_goal_id),
-                tokens_consumed,
-                elapsed_seconds,
-            );
-            drop(state);
-            if let Some((base, ledger_data_dir, tokens_delta, time_delta)) = settle {
-                Self::offload_cleared_goal_settle(base, ledger_data_dir, tokens_delta, time_delta);
-            }
             return None;
         }
         let goal = state
@@ -5355,39 +5314,6 @@ impl InProcessAgentOrchestrator {
         );
     }
 
-    /// #2064(b) — durably settle a late (post-clear) turn charge into the
-    /// cleared goals-row. #2066 round 2 (codex R6): the settle is a
-    /// COUNTERS-ONLY additive delta
-    /// ([`octos_fleet::GoalLedger::settle_cleared_goal_cost_delta`]) — never
-    /// an absolute snapshot. The round-1 snapshot upsert was arrival-order
-    /// dependent (its monotonic `updated_at >= AND tokens >=` clauses meant a
-    /// clear-stamp landing AFTER the settle could reject or a settle landing
-    /// after a fresher stamp could be refused, losing the charge); additive
-    /// deltas and the clear's status stamp commute by arithmetic, so the
-    /// settled total is identical in every order. The frozen base row is
-    /// inserted first via `create_goal_if_absent` (only fires when the goal
-    /// never synced a ledger row; never updates an existing one). No
-    /// decision row — the clear already wrote its one audit entry.
-    ///
-    /// Runs through [`offload_goal_ledger_io`] so the accountants (which
-    /// fire on tokio worker threads) never do ledger I/O inline; without a
-    /// runtime the settle runs synchronously (plain-thread/test callers).
-    /// Best-effort like every ledger sync: failures warn, never propagate.
-    ///
-    /// Idempotency assumption (codex R6 note): per-charge SINGLE DELIVERY —
-    /// each in-process accountant charge settles exactly once (one offload
-    /// per charge); the delta write has no dedupe key.
-    ///
-    /// #2068 — the settle carries BOTH cost dimensions. `time_used_seconds`
-    /// MAX-folds its own frozen clear-time base exactly as tokens do, and it
-    /// has to: the counter is monotonic per goal_id, the row lags the frozen
-    /// base (nonterminal turns never sync), and the clear stamp MAX-merges,
-    /// so plain accumulation would be order-DEPENDENT — a settle landing
-    /// before the stamp would store `lag + delta`, which the stamp then
-    /// collapses back to the base whenever the lag exceeds the delta (the
-    /// normal case: the lag is a whole goal's history). See
-    /// [`octos_fleet::GoalLedger::settle_cleared_goal_cost_delta`].
-    ///
     /// Settle a live turn charge through
     /// [`octos_fleet::GoalLedger::charge_goal_counters`]. `base_snapshot`
     /// excludes every additive delta accumulated by this goal incarnation;
@@ -5396,7 +5322,7 @@ impl InProcessAgentOrchestrator {
     /// delta`: the snapshot cannot replay the charge, and a later MAX cannot
     /// erase it when the durable row started behind the base.
     ///
-    /// Idempotency assumption (same as the post-clear settle): per-charge
+    /// Idempotency assumption: per-charge
     /// SINGLE DELIVERY — one offload per accountant charge, no dedupe key.
     ///
     /// Runs through [`offload_goal_ledger_io`] so the accountants (which fire
@@ -5442,86 +5368,6 @@ impl InProcessAgentOrchestrator {
                             tokens_delta,
                             time_delta,
                             "goal charge delta: write failed after retry (best-effort; charge dropped)");
-                    }
-                }
-            }
-        });
-    }
-
-    fn offload_cleared_goal_settle(
-        base_snapshot: AutonomyGoalRecord,
-        ledger_data_dir: std::path::PathBuf,
-        tokens_delta: u64,
-        time_delta: u64,
-    ) {
-        offload_goal_ledger_io(move || {
-            let ledger_dir = Self::goal_ledger_dir(&ledger_data_dir);
-            if std::fs::create_dir_all(&ledger_dir).is_err() {
-                return;
-            }
-            let ledger_path = ledger_dir.join(ledger_file_name(&base_snapshot.goal_id));
-            // #2084 — retry the open once with busy-retry before dropping:
-            // a transient lock/contention must not silently discard the charge.
-            let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
-                Ok(ledger) => ledger,
-                Err(first_error) => {
-                    match octos_fleet::GoalLedger::open_with_busy_retry(&ledger_path) {
-                        Ok(ledger) => ledger,
-                        Err(error) => {
-                            tracing::warn!(%error, %first_error, ledger = %ledger_path.display(),
-                                "post-clear settle: goal-ledger open failed after busy retry (best-effort; charge dropped)");
-                            return;
-                        }
-                    }
-                }
-            };
-            let base = goal_ledger_row(&base_snapshot);
-            let _ = ledger.create_goal_if_absent(&base);
-            // #2066 round 3 (codex fix 1) — the settle MAX-folds the frozen
-            // clear-time base before adding its delta, so a settle that
-            // lands ahead of the clear stamp already carries the pre-clear
-            // lag and a later stamp MAX-merges to the identical total.
-            match ledger.settle_cleared_goal_cost_delta(
-                &base_snapshot.goal_id,
-                base.tokens_used,
-                tokens_delta,
-                base.time_used_seconds,
-                time_delta,
-                now_ms_u64(),
-            ) {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!(
-                    goal_id = %base_snapshot.goal_id,
-                    tokens_delta,
-                    time_delta,
-                    "post-clear settle: no goals row matched even after \
-                     create-if-absent; charge dropped"
-                ),
-                Err(first_error) => {
-                    // #2084 — retry the settle once before dropping: the row
-                    // may be contended by a concurrent writer; one retry is
-                    // cheap and preserves the commutation guarantee for
-                    // operational drops.
-                    match ledger.settle_cleared_goal_cost_delta(
-                        &base_snapshot.goal_id,
-                        base.tokens_used,
-                        tokens_delta,
-                        base.time_used_seconds,
-                        time_delta,
-                        now_ms_u64(),
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => tracing::warn!(
-                            goal_id = %base_snapshot.goal_id,
-                            tokens_delta,
-                            time_delta,
-                            "post-clear settle: no goals row matched after retry; charge dropped"
-                        ),
-                        Err(error) => tracing::warn!(%error, %first_error,
-                            goal_id = %base_snapshot.goal_id,
-                            tokens_delta,
-                            time_delta,
-                            "post-clear settle: delta write failed after retry (best-effort; charge dropped)"),
                     }
                 }
             }
@@ -5668,7 +5514,7 @@ impl InProcessAgentOrchestrator {
                 }
                 None => None,
             };
-            if let Some(goal) = removed.as_ref() {
+            if removed.is_some() {
                 persist_goal_cleared(&state, &key, &request.profile_id);
                 // #2064(a) — serialize with the continuation dispatcher,
                 // under the SAME lock that removed the record: claim the
@@ -5678,10 +5524,7 @@ impl InProcessAgentOrchestrator {
                 // the state being destroyed. When a turn is already IN
                 // FLIGHT the marker is left untouched (stealing it would
                 // strip the running turn's #1529 protection); the clear
-                // stamps `cleared` immediately and parks the settle
-                // tombstone instead, so the turn's charge lands on the
-                // cleared row (#2064(b)). No tombstone without a ledger dir
-                // — there is no durable row to settle into.
+                // stamps `cleared` immediately.
                 clear_claim_guard = claim_clear_dispatch_slot(&mut state, &key).map(|generation| {
                     ClearDispatchClaimGuard {
                         orchestrator: self.clone(),
@@ -5689,11 +5532,6 @@ impl InProcessAgentOrchestrator {
                         generation,
                     }
                 });
-                if clear_claim_guard.is_none() {
-                    if let Some(data_dir) = ledger_data_dir {
-                        park_cleared_goal_tombstone(&mut state, &key, goal, data_dir);
-                    }
-                }
             }
             // #1959 — stamp the same monotonic generation as
             // `SessionGoalUpdated` so the client can order a clear against a
@@ -5746,9 +5584,7 @@ impl InProcessAgentOrchestrator {
                 // SYNC caller (the clear RPC arm): blocking core, plain open
                 // profile — same inline best-effort class as the pre-existing
                 // finding/escalation writers (#1865 keeps the bounded retry
-                // exclusive to the spawn_blocking facade). #2066 round 3 —
-                // the clear uses its dedicated MAX-merge stamp writer, which
-                // commutes with the tombstone settle deltas in every order.
+                // exclusive to the spawn_blocking facade).
                 self.stamp_goal_cleared_blocking(data_dir, &snapshot, &request.session_id);
             }
         }
@@ -8761,24 +8597,6 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             }
             goal.clone()
         } else {
-            // #2066 round 2 (codex R1a) — create-after-clear: a tombstone
-            // parked for THIS key keeps serving the CLEARED goal's
-            // still-in-flight turn and cannot absorb the new goal's charges
-            // by construction — settlement is goal-id-bound with unbound
-            // charges refused (R1c), and the fresh goal_id minted below can
-            // never collide with the tombstone's (the sequence is monotonic
-            // in-process, and cleared ids are folded into the restart
-            // high-water mark — R1d). Dropping the tombstone here would
-            // break R1b/c's routing of the old turn's late charge, so it
-            // stays parked; logged for visibility.
-            if let Some(tombstone) = state.cleared_goal_tombstones.get(&key) {
-                tracing::debug!(
-                    session = %key,
-                    cleared_goal_id = %tombstone.snapshot.goal_id,
-                    "creating a new goal while the cleared predecessor's settle \
-                     tombstone is still parked (its in-flight turn may still charge)"
-                );
-            }
             state.next_goal_seq += 1;
             let goal = AutonomyGoalRecord {
                 profile_id: request.profile_id.clone(),
@@ -9521,94 +9339,6 @@ fn bind_unbound_goal_continuation_at_drain(
     }
 }
 
-/// #2064(b) — upper bound on parked [`ClearedGoalTombstone`]s. A tombstone
-/// stays parked after settling (the turn charge AND its verifier charge must
-/// both land) and is replaced by the next clear on its key, so the cap only
-/// matters when cleared-mid-turn turns keep dying without charging.
-/// Oldest-parked is evicted first — dropping one merely restores the pre-fix
-/// behavior for that turn (its late charge lands nowhere); the eviction is
-/// debug-logged (#2066 round 2).
-const MAX_CLEARED_GOAL_TOMBSTONES: usize = 16;
-
-/// #2066 round 2 (codex R1) — settle horizon for a parked tombstone,
-/// deliberately the SAME horizon as the dispatch marker
-/// ([`IN_FLIGHT_STALE_AFTER_MS`]): once the in-flight marker that justified
-/// parking has aged out (its turn is treated as abandoned and the session is
-/// rescued), no legitimate late charge for that turn can arrive either.
-/// Purged opportunistically on map touches (park/accrue), mirroring the
-/// #2059 retention pattern.
-const CLEARED_GOAL_TOMBSTONE_TTL_MS: u64 = IN_FLIGHT_STALE_AFTER_MS;
-
-/// #2064(b) — the settle context for a goal cleared while its dispatched turn
-/// was still in flight. See the field doc on
-/// `AutonomyRuntimeState::cleared_goal_tombstones`.
-#[derive(Debug, Clone)]
-struct ClearedGoalTombstone {
-    /// The removed record, FROZEN at clear time with `status == "cleared"` —
-    /// the base row for `create_goal_if_absent` when the goal never synced a
-    /// ledger row. #2066 round 2 (codex R6): late charges are NOT folded in
-    /// here; each charge settles as a COUNTERS-ONLY additive delta
-    /// ([`octos_fleet::GoalLedger::settle_cleared_goal_cost_delta`]), which
-    /// commutes with the clear's status stamp in every arrival order.
-    snapshot: AutonomyGoalRecord,
-    /// The profile data dir the clear RPC resolved — the settle writes the
-    /// same `<data_dir>/goal-ledgers/<goal_id>.db` row the clear stamped.
-    ledger_data_dir: std::path::PathBuf,
-    parked_at_ms: u64,
-    /// Total tokens settled through this tombstone so far (observability —
-    /// surfaced in the eviction/purge debug logs).
-    settled_tokens: u64,
-    /// #2068 — the wall-clock twin of `settled_tokens`: total seconds settled
-    /// through this tombstone. Same purpose (observability), and now backed
-    /// by a real durable column, so it is no longer dead accumulation.
-    settled_time_seconds: u64,
-}
-
-/// #2066 round 2 (codex R1) — drop tombstones past the settle horizon.
-/// Opportunistic: called on the map's own touch points (park + accrue), so a
-/// quiet orchestrator retains at most [`MAX_CLEARED_GOAL_TOMBSTONES`] inert
-/// entries and an active one self-cleans.
-///
-/// #2066 round 3 (codex fix 4) — expiry alone is NOT sufficient: the
-/// in-flight marker is REFRESHED by real turn output
-/// (`touch_goal_dispatch_in_flight`) and kept live by nonterminal supervised
-/// work, so a legitimately long (>30min) turn can outlive the tombstone's
-/// parked_at horizon and would then lose its charge. Purge eligibility is
-/// therefore expired AND the session's marker is no longer held — the same
-/// liveness consult the marker's own staleness rescue uses
-/// ([`in_flight_marker_is_held`] covers both the fresh-stamp and
-/// supervised-work halves). Once the marker is gone, no legitimate late
-/// charge for that turn can arrive.
-fn purge_stale_cleared_goal_tombstones(state: &mut AutonomyRuntimeState) {
-    let now = now_ms_u64();
-    let expired: Vec<SessionKey> = state
-        .cleared_goal_tombstones
-        .iter()
-        .filter(|(_, tombstone)| {
-            now.saturating_sub(tombstone.parked_at_ms) >= CLEARED_GOAL_TOMBSTONE_TTL_MS
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in expired {
-        if in_flight_marker_is_held(state, &key) {
-            // The turn that justified parking is still provably alive
-            // (refreshed marker or live supervised work) — its charge may
-            // still arrive; keep the tombstone.
-            continue;
-        }
-        if let Some(dropped) = state.cleared_goal_tombstones.remove(&key) {
-            tracing::debug!(
-                session = %key,
-                goal_id = %dropped.snapshot.goal_id,
-                settled_tokens = dropped.settled_tokens,
-                settled_time_seconds = dropped.settled_time_seconds,
-                "cleared-goal tombstone aged past the settle horizon with no \
-                 live in-flight marker; dropping it"
-            );
-        }
-    }
-}
-
 /// #2064(a) — the clear path's half of the dispatcher serialization: claim
 /// the SAME in-flight marker the continuation dispatcher holds, under the
 /// same state lock that removes the goal record.
@@ -9621,8 +9351,7 @@ fn purge_stale_cleared_goal_tombstones(state: &mut AutonomyRuntimeState) {
 ///   (`pending_continuation_is_schedulable` refuses absent goals).
 /// - Marker held (a turn is in flight) → `None`, and the marker is NOT
 ///   touched: stealing it would strip the running turn's #1529 protection.
-///   The caller stamps `cleared` immediately and parks a tombstone instead
-///   (stamp-and-accept-late-charge; deferring the stamp until the claim
+///   The caller stamps `cleared` immediately (deferring the stamp until the claim
 ///   frees would leave the durable row claiming `active` through a crash —
 ///   the exact lie #1973 fix B exists to prevent).
 ///
@@ -9668,126 +9397,6 @@ impl Drop for ClearDispatchClaimGuard {
         self.orchestrator
             .clear_goal_dispatch_in_flight_generation(&self.key, self.generation);
     }
-}
-
-/// #2064(b) — park the settle context for the in-flight turn of a goal that
-/// was just cleared. Bounded (see [`MAX_CLEARED_GOAL_TOMBSTONES`]); a newer
-/// clear on the same key replaces the older tombstone (whose turn's late
-/// charge then lands nowhere — exactly the pre-fix behavior for that turn).
-fn park_cleared_goal_tombstone(
-    state: &mut AutonomyRuntimeState,
-    key: &SessionKey,
-    goal: &AutonomyGoalRecord,
-    ledger_data_dir: &Path,
-) {
-    purge_stale_cleared_goal_tombstones(state);
-    if state.cleared_goal_tombstones.len() >= MAX_CLEARED_GOAL_TOMBSTONES
-        && !state.cleared_goal_tombstones.contains_key(key)
-    {
-        // #2084 — eviction consults the SAME liveness proof the TTL purge
-        // uses: a tombstone whose turn is still provably alive (refreshed
-        // in-flight marker or live supervised work) can still legitimately
-        // receive a charge, so evicting it drops spend and breaks the settle
-        // commutation guarantee. Evict the oldest entry whose marker is GONE;
-        // when every parked tombstone is still live, grow past the cap
-        // temporarily rather than drop a live charge.
-        let oldest = state
-            .cleared_goal_tombstones
-            .iter()
-            .filter(|(session, _)| !in_flight_marker_is_held(state, session))
-            .min_by_key(|(_, tombstone)| tombstone.parked_at_ms)
-            .map(|(key, _)| key.clone());
-        if let Some(oldest) = oldest {
-            if let Some(dropped) = state.cleared_goal_tombstones.remove(&oldest) {
-                // #2066 round 2 (codex R1) — the cap eviction silently
-                // discarded the oldest late charge; make the discard visible.
-                tracing::debug!(
-                    session = %oldest,
-                    goal_id = %dropped.snapshot.goal_id,
-                    settled_tokens = dropped.settled_tokens,
-                    settled_time_seconds = dropped.settled_time_seconds,
-                    "cleared-goal tombstone cap reached; evicting the oldest entry \
-                     whose turn is provably dead (its marker is gone)"
-                );
-            }
-        } else {
-            tracing::debug!(
-                count = state.cleared_goal_tombstones.len(),
-                "cleared-goal tombstone cap reached but every entry's turn is still \
-                 provably alive; growing past the cap rather than dropping live charges"
-            );
-        }
-    }
-    let mut snapshot = goal.clone();
-    snapshot.status = "cleared".to_owned();
-    snapshot.updated_at_ms = now_ms();
-    state.cleared_goal_tombstones.insert(
-        key.clone(),
-        ClearedGoalTombstone {
-            snapshot,
-            ledger_data_dir: ledger_data_dir.to_path_buf(),
-            parked_at_ms: now_ms_u64(),
-            settled_tokens: 0,
-            settled_time_seconds: 0,
-        },
-    );
-}
-
-/// #2064(b) — resolve a turn-end charge against the key's parked tombstone
-/// (if any) and hand back the settle work: the frozen base row (for
-/// `create_goal_if_absent` when the goal never synced a ledger row), the
-/// ledger dir, and the charge's DELTA. Guards mirror the live charge path:
-/// profile isolation always, and — #2066 round 2 (codex R1c) — a MANDATORY
-/// goal-identity binding: unbound (`None`) settlement is REFUSED outright,
-/// so a stale tombstone can never absorb a charge that was not provably made
-/// under the cleared goal. The tombstone stays parked (turn charge + verifier
-/// charge both settle); it is replaced by the next clear on the key, evicted
-/// by the cap, or purged past [`CLEARED_GOAL_TOMBSTONE_TTL_MS`]. `None` ⇒
-/// nothing to settle — the charge is dropped exactly as before this fix.
-///
-/// #2068 — the charge is TWO-DIMENSIONAL now. #2066 round 2 (codex MEDIUM)
-/// deliberately left wall-clock out because the ledger schema had no time
-/// column ANYWHERE (not a cleared-goal gap), so accruing it here could never
-/// persist — and accumulating structurally-dead state is worse than not
-/// accruing. `goals.time_used_seconds` exists as of this change, so the
-/// elapsed seconds of a cleared-mid-turn turn settle alongside its tokens.
-///
-/// A charge counts when EITHER dimension is nonzero: an elapsed-only turn
-/// (one that spent no tokens) is a real cost the cleared row must record, and
-/// the live charge path admits exactly the same pair
-/// ([`InProcessAgentOrchestrator::charge_goal_tokens_gated`]'s own zero-guard
-/// is `tokens == 0 && elapsed == 0`).
-fn accrue_cleared_goal_tombstone_charge(
-    state: &mut AutonomyRuntimeState,
-    key: &SessionKey,
-    profile_id: &str,
-    expected_goal_id: Option<&str>,
-    tokens_consumed: u64,
-    elapsed_seconds: u64,
-) -> Option<(AutonomyGoalRecord, std::path::PathBuf, u64, u64)> {
-    // R1c — refuse unbound settlement: no goal identity, no settle.
-    let expected_goal_id = expected_goal_id?;
-    if tokens_consumed == 0 && elapsed_seconds == 0 {
-        return None;
-    }
-    purge_stale_cleared_goal_tombstones(state);
-    let tombstone = state.cleared_goal_tombstones.get_mut(key)?;
-    if tombstone.snapshot.profile_id != profile_id {
-        return None;
-    }
-    if expected_goal_id != tombstone.snapshot.goal_id {
-        return None;
-    }
-    tombstone.settled_tokens = tombstone.settled_tokens.saturating_add(tokens_consumed);
-    tombstone.settled_time_seconds = tombstone
-        .settled_time_seconds
-        .saturating_add(elapsed_seconds);
-    Some((
-        tombstone.snapshot.clone(),
-        tombstone.ledger_data_dir.clone(),
-        tokens_consumed,
-        elapsed_seconds,
-    ))
 }
 
 /// #2003 — whether a marked session still has SUPERVISED WORK running, i.e.
@@ -10741,24 +10350,6 @@ struct AutonomyRuntimeState {
     /// four different reason kinds stuck `queued` for 35 minutes, including the
     /// `goal_wrap_up` that would have explained the stall to the user).
     in_flight_goal_sessions: std::collections::HashMap<SessionKey, InFlightMarker>,
-    /// #2064(b) — goals cleared WHILE a dispatched turn was still in flight
-    /// (the in-flight marker was held at clear time), keyed by the scoped
-    /// goal-store key. `clear_goal` removes the live record and stamps the
-    /// durable row `cleared` immediately (crash-safe: the row must stop
-    /// claiming `active` the moment the user cleared, #1973 fix B), but the
-    /// running turn's spend is unknowable until the turn ends — octos charges
-    /// from turn OUTPUT, so there is nothing to flush at clear time. The
-    /// tombstone keeps the cleared snapshot + the resolved ledger dir so the
-    /// turn-end accountants (`charge_goal_tokens_gated`, `record_goal_turn`)
-    /// can settle the late charge into the cleared row via the guarded
-    /// upsert; the monotonic clauses make the settle commutative with the
-    /// clear's own stamp in either arrival order. Entries are parked only
-    /// when a turn is actually in flight AND a ledger dir was resolved,
-    /// replaced by a newer clear on the same key, and bounded by
-    /// [`MAX_CLEARED_GOAL_TOMBSTONES`] (an unsettled leftover — the turn
-    /// died without charging — is inert: the charge paths consult it only
-    /// when the key has no live goal, profile-checked and goal-id-bound).
-    cleared_goal_tombstones: std::collections::HashMap<SessionKey, ClearedGoalTombstone>,
 }
 
 impl InProcessAgentOrchestrator {
