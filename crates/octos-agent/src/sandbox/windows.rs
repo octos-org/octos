@@ -19,7 +19,7 @@ use super::{BLOCKED_ENV_VARS, Sandbox};
 ///
 /// Delegates to `octos-sandbox.exe` helper binary which creates/reuses
 /// an AppContainer profile and launches the command inside it.
-pub struct AppContainerSandbox {
+pub(crate) struct AppContainerSandbox {
     /// Allow network access inside the sandbox.
     pub allow_network: bool,
     /// Additional paths to grant read access to.

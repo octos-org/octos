@@ -1027,17 +1027,6 @@ impl Agent {
         .await
     }
 
-    pub async fn process_message_with_attachments(
-        &self,
-        user_content: &str,
-        history: &[Message],
-        media: Vec<String>,
-        attachments: TurnAttachmentContext,
-    ) -> Result<ConversationResponse> {
-        self.process_message_inner(user_content, history, media, attachments, None)
-            .await
-    }
-
     /// Like `process_message`, but updates a `TokenTracker` in real-time after each LLM call.
     /// Used by the gateway status indicator to show live token counts.
     pub async fn process_message_tracked(
