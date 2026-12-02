@@ -253,7 +253,7 @@ if [ "$UNINSTALL" = true ]; then
     esac
 
     # Remove binaries
-    BINS=(octos news_fetch deep-search deep_crawl send_email account_manager clock weather frpc)
+    BINS=(octos news_fetch deep-search deep_crawl send_email clock weather frpc)
     for bin in "${BINS[@]}"; do
         rm -f "$PREFIX/$bin"
     done
@@ -394,14 +394,14 @@ ok "octos binary installed to $PREFIX/octos"
 # App-skills
 if [ "$BUILD_SKILLS" = true ]; then
     section "Building app-skills"
-    SKILL_CRATES=(news_fetch deep-search deep-crawl send-email account-manager clock weather)
+    SKILL_CRATES=(news_fetch deep-search deep-crawl send-email clock weather)
     for crate in "${SKILL_CRATES[@]}"; do
         echo "    Building $crate..."
         cargo build $BUILD_FLAG -p "$crate" 2>&1 | tail -1
     done
 
     # Copy skill binaries to install prefix
-    SKILL_BINS=(news_fetch deep-search deep_crawl send_email account_manager clock weather)
+    SKILL_BINS=(news_fetch deep-search deep_crawl send_email clock weather)
     BIN_DIR="target/release"
     [ "$PROFILE" = "dev" ] && BIN_DIR="target/debug"
     for bin in "${SKILL_BINS[@]}"; do

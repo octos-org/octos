@@ -13,8 +13,8 @@ For the next hardening/generalization round after the runtime refactor, see [OCT
   - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`, `octos-swarm`
   - Host and execution: `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
   - Bindings: `octos-ffi`, `octos-uniffi`, `octos-pyo3`, `octos-wasm`
-- **15 app-skill workspace crates**, of which **9 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
-  - **Bundled (9)**: news, deep-search, deep-crawl, send-email, account-manager, time (binary `clock`), weather, smart-home, skill-evolve
+- **13 app-skill workspace crates**, of which **7 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
+  - **Bundled (7)**: news, deep-search, deep-crawl, send-email, time (binary `clock`), weather, smart-home
   - **Not bundled (6)**: `office`, `wechat-bridge`, and the `harness-starter-{audio, coding, generic, report}` templates
 - **1 platform-skill crate**: voice (auto-bootstrapped)
 
@@ -597,7 +597,7 @@ Triggered when estimated tokens exceed 80% of context window / 1.2 safety margin
 
 ### Bundled App Skills (`bundled_app_skills.rs`)
 
-`BUNDLED_APP_SKILLS` is a `&[(dir_name, binary_name, SKILL.md, manifest.json)]` slice of nine entries — the only app-skills that ship inside the `octos` binary and get auto-installed at gateway startup:
+`BUNDLED_APP_SKILLS` is a `&[(dir_name, binary_name, SKILL.md, manifest.json)]` slice of seven entries — the only app-skills that ship inside the `octos` binary and get auto-installed at gateway startup:
 
 | dir | binary | purpose |
 |---|---|---|
@@ -605,11 +605,9 @@ Triggered when estimated tokens exceed 80% of context window / 1.2 safety margin
 | `deep-search` | `deep-search` | Multi-step research (plugin protocol v2) |
 | `deep-crawl` | `deep_crawl` | Site crawl + synthesis (plugin protocol v2) |
 | `send-email` | `send_email` | SMTP send |
-| `account-manager` | `account_manager` | Sub-account ops |
 | `time` | `clock` | Time/timezone |
 | `weather` | `weather` | Weather API |
 | `smart-home` | `smart_home` | List/control smart-home devices via profile bridge |
-| `skill-evolve` | `skill-evolve` | Patch-management for skill SKILL.md drift |
 
 `PLATFORM_SKILLS` adds one more entry — `voice` — bootstrapped once by `octos serve` at admin-bot startup and shared across all gateway profiles. Its ASR leg uses `ASR_API_URL` when configured or OminiX otherwise; TTS and model-management operations remain on OminiX. Voice cloning is **not** part of the platform voice skill — it is handled by the separate `mofa-fm` skill (`fm_tts`).
 
@@ -1566,11 +1564,10 @@ crates/
 ├── octos-swarm/src/
 │   └── lib.rs, dispatcher.rs, ledger.rs, topology.rs,
 │       persistence.rs, result.rs
-├── app-skills/    (14 workspace crates; only 9 are auto-bootstrapped via
+├── app-skills/    (12 workspace crates; only 7 are auto-bootstrapped via
 │                    BUNDLED_APP_SKILLS:
 │                      news, deep-search, deep-crawl, send-email,
-│                      account-manager, time, weather, smart-home,
-│                      skill-evolve.
+│                      time, weather, smart-home.
 │                    Workspace-only (not bundled):
 │                      harness-starter-{audio, coding, generic, report},
 │                      wechat-bridge)

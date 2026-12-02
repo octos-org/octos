@@ -286,14 +286,6 @@ export SMTP_FROM="your-email@gmail.com"
 |-----------|------|---------|-------------|
 | `timezone` | string | 服务器本地时区 | IANA 时区名称（如 `Asia/Shanghai`、`US/Eastern`） |
 
-### 账户管理
-
-**工具：** `manage_account`
-
-管理当前配置下的子账户。操作：`list`、`create`、`update`、`delete`、`info`、`start`、`stop`、`restart`。
-
----
-
 ## 平台技能（ASR/TTS）
 
 平台技能提供设备端语音转写和合成。需要在 Apple Silicon（M1/M2/M3/M4）上运行 OminiX 后端。
