@@ -100,16 +100,6 @@ impl PendingQuestionStore {
         }
     }
 
-    /// Register a runtime-blocking question and return the oneshot the waiting
-    /// tool awaits. Mirrors `PendingApprovalStore::request_runtime`.
-    #[cfg(test)]
-    pub(crate) fn request_runtime(
-        &self,
-        event: UserQuestionRequestedEvent,
-    ) -> tokio::sync::oneshot::Receiver<UserQuestionResolution> {
-        self.request_runtime_owned(event, None)
-    }
-
     /// [`Self::request_runtime`], recording the connection that owns the
     /// question (see [`Self::pending_owner`]).
     pub(crate) fn request_runtime_owned(
