@@ -18,7 +18,6 @@
 //! `tokio::runtime::Handle::current().block_on()` call from their
 //! [`Summarizer::summarize`] impl.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,10 +29,9 @@ use octos_llm::context::{estimate_message_tokens, estimate_tokens};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::abi_schema::COMPACTION_POLICY_SCHEMA_VERSION;
 use crate::harness_events::{HarnessEvent, write_event_to_sink};
+pub use crate::summarizer::Summarizer;
 use crate::summarizer::default_summarizer_for_with_provider;
-pub use crate::summarizer::{ExtractiveSummarizer, Summarizer};
 pub use crate::workspace_policy::{CompactionPolicy, CompactionSummarizerKind};
 use crate::workspace_policy::{WorkspaceArtifactsPolicy, WorkspacePolicy};
 
@@ -51,13 +49,13 @@ pub(crate) const MIN_RECENT_MESSAGES: usize = 6;
 const BASE_CHUNK_RATIO: f64 = 0.4;
 
 /// Schema version for [`ToolResultPlaceholder`] persistence.
-pub const TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION: u32 = 1;
+pub(crate) const TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION: u32 = 1;
 
 /// Prefix stamped into tool-result content when a pruning pass replaces the
 /// original with a typed [`ToolResultPlaceholder`]. Used by replay parsing to
 /// recognise a placeholder without teaching every downstream pipeline about
 /// the M6.3 shape.
-pub const TOOL_RESULT_PLACEHOLDER_PREFIX: &str = "[OCTOS_TOOL_RESULT_PLACEHOLDER]";
+pub(crate) const TOOL_RESULT_PLACEHOLDER_PREFIX: &str = "[OCTOS_TOOL_RESULT_PLACEHOLDER]";
 
 const TOOL_RESULT_PLACEHOLDER_SCHEMA_V1: &str = "octos.tool_result_placeholder.v1";
 
@@ -378,7 +376,7 @@ pub use crate::workspace_policy::CompactionPolicy as CompactionPolicyRef;
 /// the raw glob/path pattern declared there. The runner looks for occurrences
 /// of `pattern` (or sensible prefixes) in the compacted message stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreservedArtifact {
+pub(crate) struct PreservedArtifact {
     name: String,
     pattern: String,
 }
@@ -401,7 +399,7 @@ impl PreservedArtifact {
 }
 
 /// Phase name for compaction-phase events (kind=phase).
-pub const COMPACTION_PHASE: &str = "compaction";
+pub(crate) const COMPACTION_PHASE: &str = "compaction";
 
 /// The specific stage of the compaction pipeline. Emitted on phase events so
 /// operators can distinguish a preflight pass from a post-LLM compaction.
@@ -450,7 +448,7 @@ pub struct CompactionOutcome {
 /// Result of the preservation check — which declared artifacts/invariants were
 /// dropped during compaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PreservationLedger {
+pub(crate) struct PreservationLedger {
     /// Declared artifacts that remain referenced in the compacted messages.
     pub preserved: Vec<PreservedArtifact>,
     /// Declared artifacts or invariants that are no longer referenced.
@@ -458,14 +456,14 @@ pub struct PreservationLedger {
 }
 
 impl PreservationLedger {
-    pub fn all_preserved(&self) -> bool {
+    pub(crate) fn all_preserved(&self) -> bool {
         self.missing.is_empty()
     }
 }
 
 /// Report from a tool-result pruning pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToolPruneReport {
+pub(crate) struct ToolPruneReport {
     /// Number of tool-result messages replaced with a typed placeholder.
     pub replaced: usize,
 }
@@ -478,7 +476,7 @@ pub struct ToolPruneReport {
 /// placeholders during replay without misidentifying legitimate tool output
 /// that happens to parse as JSON.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolResultPlaceholder {
+pub(crate) struct ToolResultPlaceholder {
     /// Schema version; matches [`TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION`].
     pub schema_version: u32,
     /// Tool name that originally produced the result.
@@ -559,7 +557,11 @@ pub fn describe_tool_call(tool_name: &str, args: &serde_json::Value) -> Option<S
 }
 
 /// Human-readable elision note carried in the placeholder's `hint`.
-pub fn elision_hint(target: Option<&str>, original_byte_len: Option<u64>, reason: &str) -> String {
+pub(crate) fn elision_hint(
+    target: Option<&str>,
+    original_byte_len: Option<u64>,
+    reason: &str,
+) -> String {
     let what = target.unwrap_or("this tool output");
     let size = original_byte_len
         .map(|n| {
@@ -581,7 +583,7 @@ pub fn elision_hint(target: Option<&str>, original_byte_len: Option<u64>, reason
 }
 
 #[derive(Debug)]
-pub enum ToolResultPlaceholderError {
+pub(crate) enum ToolResultPlaceholderError {
     NotAPlaceholder,
     InvalidJson(serde_json::Error),
     UnsupportedSchema(String),
@@ -604,7 +606,7 @@ impl std::error::Error for ToolResultPlaceholderError {}
 impl ToolResultPlaceholder {
     /// Serialize into a marker-prefixed JSON string suitable for storage in a
     /// `Message.content` field.
-    pub fn to_placeholder_content(&self) -> String {
+    pub(crate) fn to_placeholder_content(&self) -> String {
         let envelope = serde_json::json!({
             "schema": TOOL_RESULT_PLACEHOLDER_SCHEMA_V1,
             "schema_version": self.schema_version,
@@ -630,7 +632,9 @@ impl ToolResultPlaceholder {
     /// Parse a placeholder back from message content. Returns
     /// [`ToolResultPlaceholderError::NotAPlaceholder`] when the content does
     /// not carry the prefix.
-    pub fn from_placeholder_content(content: &str) -> Result<Self, ToolResultPlaceholderError> {
+    pub(crate) fn from_placeholder_content(
+        content: &str,
+    ) -> Result<Self, ToolResultPlaceholderError> {
         let rest = content
             .strip_prefix(TOOL_RESULT_PLACEHOLDER_PREFIX)
             .ok_or(ToolResultPlaceholderError::NotAPlaceholder)?;
@@ -724,13 +728,6 @@ impl CompactionRunner {
         }
     }
 
-    /// Override the summarizer implementation (e.g. swap in the LLM-iterative
-    /// variant in M6.4).
-    pub fn with_summarizer<S: Summarizer + 'static>(mut self, summarizer: S) -> Self {
-        self.summarizer = Arc::new(summarizer);
-        self
-    }
-
     /// Route `octos.harness.event.v1 { kind: phase }` events to `sink_path`
     /// for the given session/task IDs.
     pub fn with_event_sink(
@@ -744,12 +741,6 @@ impl CompactionRunner {
             session_id: session_id.into(),
             task_id: task_id.into(),
         });
-        self
-    }
-
-    /// Attach a repository label used as the workflow tag on phase events.
-    pub fn with_repo_label(mut self, label: impl Into<String>) -> Self {
-        self.repo_label = Some(label.into());
         self
     }
 
@@ -779,17 +770,12 @@ impl CompactionRunner {
         &self.policy
     }
 
-    /// Access the summarizer kind for diagnostics (e.g. logs/metrics).
-    pub fn summarizer_kind(&self) -> &'static str {
-        self.summarizer.kind()
-    }
-
     /// Decide whether preflight compaction should fire for `messages`.
     ///
     /// Returns `Some(estimated_tokens)` when the conversation exceeds the
     /// policy's `preflight_threshold`, and `None` otherwise (including when
     /// preflight is disabled).
-    pub fn needs_preflight(&self, messages: &[Message]) -> Option<u32> {
+    pub(crate) fn needs_preflight(&self, messages: &[Message]) -> Option<u32> {
         let threshold = self.policy.preflight_threshold?;
         let total: u32 = messages.iter().map(estimate_message_tokens).sum();
         if total > threshold { Some(total) } else { None }
@@ -930,7 +916,7 @@ impl CompactionRunner {
 
     /// Replace tool-result messages older than `prune_tool_results_after_turns`
     /// user-turn boundaries with a typed [`ToolResultPlaceholder`].
-    pub fn prune_tool_results(&self, messages: &mut [Message]) -> ToolPruneReport {
+    pub(crate) fn prune_tool_results(&self, messages: &mut [Message]) -> ToolPruneReport {
         let Some(keep_turns) = self.policy.prune_tool_results_after_turns else {
             return ToolPruneReport::default();
         };
@@ -1023,7 +1009,7 @@ impl CompactionRunner {
 
     /// Check that every declared `preserved_artifact` and `preserved_invariant`
     /// is still referenced in the compacted message stream.
-    pub fn check_preserved(
+    pub(crate) fn check_preserved(
         &self,
         messages: &[Message],
         workspace: &WorkspacePolicy,
@@ -1164,42 +1150,6 @@ fn fallback_trim(messages: &mut Vec<Message>, budget: u32) -> usize {
     }
 }
 
-/// Convenience: resolve the declared `preserved_artifacts` from a workspace
-/// policy into typed [`PreservedArtifact`] records, skipping unknown names.
-pub fn resolve_preserved_artifacts(
-    policy: &CompactionPolicy,
-    artifacts: &WorkspaceArtifactsPolicy,
-) -> Vec<PreservedArtifact> {
-    policy
-        .preserved_artifacts
-        .iter()
-        .map(|name| {
-            let pattern = artifacts
-                .entries
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| name.clone());
-            PreservedArtifact::new(name.clone(), pattern)
-        })
-        .collect()
-}
-
-/// Drop-in helper for metrics: reports the current schema version number for
-/// a policy file, or [`COMPACTION_POLICY_SCHEMA_VERSION`] when absent.
-pub fn policy_schema_version(policy: Option<&CompactionPolicy>) -> u32 {
-    policy
-        .map(|p| p.schema_version)
-        .unwrap_or(COMPACTION_POLICY_SCHEMA_VERSION)
-}
-
-/// Attempt to infer a repo label suitable for phase events from the workspace
-/// root path.
-pub fn repo_label_from_path(path: &Path) -> String {
-    path.file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.display().to_string())
-}
-
 /// Byte cap on the preserved-plan block (bytes, matching
 /// `octos_core::truncate_utf8` semantics): the plan is a checklist, not a
 /// transcript — anything longer is a model mis-using update_plan.
@@ -1315,7 +1265,7 @@ fn strip_plan_blocks(summary: &str) -> String {
 /// after a pass that dropped the tool-call rows, the carried block is what
 /// survives. Degenerate calls (cleared plans, unparseable args) are
 /// SKIPPED, not allowed to shadow an older valid plan.
-pub fn latest_plan_snapshot(messages: &[Message]) -> Option<String> {
+pub(crate) fn latest_plan_snapshot(messages: &[Message]) -> Option<String> {
     for message in messages.iter().rev() {
         if let Some(calls) = message.tool_calls.as_ref() {
             for call in calls.iter().rev() {
@@ -1408,28 +1358,6 @@ fn render_transcript(messages: &[Message]) -> String {
         out.push_str("</message>\n");
     }
     out
-}
-
-/// One-shot LLM context-compaction summary: prompts the model for a handoff
-/// summary of `messages`, bounded by the model's max output and `timeout`. Returns
-/// `None` on ANY error, timeout, empty content, or unsupported runtime so the
-/// caller falls back to the deterministic [`compact_messages`] heuristic —
-/// compaction must never block or fail a turn.
-///
-/// Requires a **multi-threaded** Tokio runtime. The async→sync bridge relies on
-/// `block_in_place`, which keeps the runtime's I/O + timer drivers alive on
-/// other workers while this thread parks; on a single-worker `current_thread`
-/// runtime that same worker would be parked while the summary future needs the
-/// very same runtime to drive its network call and 60s timeout — which can hang
-/// indefinitely. AppUI (`octos serve`), `chat`, and `acp` all run multi-threaded
-/// (`new_multi_thread`), so the LLM path always applies there; anywhere else
-/// (tests, exotic embeddings, no runtime at all) we degrade to the heuristic.
-pub fn llm_compaction_summary(
-    provider: &Arc<dyn LlmProvider>,
-    messages: &[Message],
-    timeout: Duration,
-) -> Option<String> {
-    llm_compaction_summary_with_budget(provider, messages, provider.max_output_tokens(), timeout)
 }
 
 /// Budgeted variant used by OUP semantic compaction. The output is capped both

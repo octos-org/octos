@@ -1,6 +1,8 @@
 //! T-0653: the IM bridge against a real serve runtime and an existing chat,
 //! with a scripted model and a fake channel.
-use super::super::external_turns::tests::{Fixture, ScriptedLlm, restart, scripted, serve, unique};
+use super::super::external_turns::tests::{
+    Fixture, ScriptedLlm, restart, scripted, serve, served_chat, unique,
+};
 use super::super::tests::test_support::*;
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,9 +98,7 @@ pub(crate) fn message(id: i64, text: &str) -> ImMessage {
 /// A served chat and its scripted model, on a temp profile.
 async fn setup(key: &str) -> (tempfile::TempDir, Arc<ScriptedLlm>, Fixture, BoundChat) {
     let dir = tempfile::tempdir().unwrap();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let chat = fx.chat(&unique(key)).await;
+    let (llm, fx, chat) = served_chat(dir.path(), key).await;
     (dir, llm, fx, chat)
 }
 
@@ -142,10 +142,6 @@ async fn assert_answered(bridge: &Arc<ServeImBridge>, command: ImMessage) {
     assert!(matches!(bridge.handle(command).await, Handled::Answered));
 }
 
-fn prompts(llm: &ScriptedLlm) -> Vec<String> {
-    llm.prompts.lock().unwrap().clone()
-}
-
 #[tokio::test]
 async fn a_bound_message_runs_once_and_its_result_goes_back_to_its_chat() {
     let (_dir, llm, fx, chat) = setup("im").await;
@@ -157,13 +153,13 @@ async fn a_bound_message_runs_once_and_its_result_goes_back_to_its_chat() {
     );
     assert_eq!(channel.take(), [(ME, "reply: hello".into(), Some(1))]);
     // The model sees the text alone, not where it came from.
-    assert_eq!(prompts(&llm), ["hello"]);
+    assert_eq!(llm.prompts(), ["hello"]);
     // A redelivery names the turn that ran.
     assert!(matches!(
         bridge.handle(message(1, "hello")).await,
         Handled::Duplicate(TurnRecord::Completed)
     ));
-    assert_eq!(prompts(&llm), ["hello"]);
+    assert_eq!(llm.prompts(), ["hello"]);
     assert!(channel.take().is_empty());
     // Delivered, the turn is forgotten.
     assert!(fx.entry.reconcile(&fx.profile).await.is_empty());
@@ -274,7 +270,7 @@ async fn the_bridge_refuses_in_the_chat_what_it_cannot_tie_to_its_one_person() {
         sent.iter().map(|(chat, ..)| *chat).collect::<Vec<_>>(),
         replies
     );
-    assert!(prompts(&llm).is_empty());
+    assert!(llm.prompts().is_empty());
     assert!(fx.entry.reconcile(&fx.profile).await.is_empty());
 }
 
@@ -304,7 +300,7 @@ async fn a_revoked_chat_gets_no_result() {
         channel.take(),
         [(ME, "This chat is not linked to octos.".into(), Some(2))]
     );
-    assert_eq!(prompts(&llm), ["hold"]);
+    assert_eq!(llm.prompts(), ["hold"]);
 }
 
 #[tokio::test]
@@ -376,7 +372,7 @@ async fn after_a_restart_a_redelivered_message_runs_nothing_again() {
     assert_eq!(channel.take(), [(ME, "reply: hold".into(), Some(7))]);
     // Nothing ran twice; the stopped turn may end before it reaches the
     // model.
-    let seen = prompts(&llm);
+    let seen = llm.prompts();
     assert_eq!(seen[..2], ["before", "lost"]);
     assert!(matches!(seen[2..].len(), 1 | 2) && seen[2..].iter().all(|p| p == "hold"));
 }
@@ -430,7 +426,7 @@ async fn a_deleted_chat_runs_nothing_more() {
         Handled::Refused(Refusal::NotStarted(why)) => assert!(why.contains("not a chat"), "{why}"),
         other => panic!("ran after the delete: {other:?}"),
     }
-    assert_eq!(prompts(&llm), ["hello", "hello"]);
+    assert_eq!(llm.prompts(), ["hello", "hello"]);
     assert!(
         channel
             .take()

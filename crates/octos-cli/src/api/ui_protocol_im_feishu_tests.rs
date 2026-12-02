@@ -1,7 +1,5 @@
 use super::super::{
-    external_turns::tests::{scripted, serve, unique},
-    im_config::assemble,
-    tests::test_support::CHAT_PROFILE,
+    external_turns::tests::served_chat, im_config::assemble, tests::test_support::CHAT_PROFILE,
 };
 use super::*;
 use sha2::{Digest, Sha256};
@@ -13,15 +11,12 @@ use wiremock::{
 #[tokio::test]
 async fn signed_private_message_replies_to_its_parent_once() {
     let (dir, _guard) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let model = scripted();
-    let fx = serve(dir.path(), model.clone()).await;
-    let session = unique("feishu");
-    fx.chat(&session).await;
+    let (model, fx, chat) = served_chat(dir.path(), "feishu").await;
     let config: Vec<crate::config::ServeImChannel> = serde_json::from_value(json!([{
         "type": "feishu", "app_id": "cli_fixture4821", "webhook_port": 0,
         "app_secret_env": "SECRET", "encrypt_key_env": "KEY", "verification_token_env": "TOKEN",
         "allowed_senders": ["ou_owner"],
-        "bindings": [{"chat": "oc_dm", "sender": "ou_owner", "profile": CHAT_PROFILE, "session": session.0}]
+        "bindings": [{"chat": "oc_dm", "sender": "ou_owner", "profile": CHAT_PROFILE, "session": chat.session_id().0}]
     }])).unwrap();
     let api = MockServer::start().await;
     let ok = |body: Value| ResponseTemplate::new(200).set_body_json(body);
@@ -86,5 +81,5 @@ async fn signed_private_message_replies_to_its_parent_once() {
     )
     .await
     .unwrap();
-    assert_eq!(*model.prompts.lock().unwrap(), ["hello"]);
+    assert_eq!(model.prompts(), ["hello"]);
 }

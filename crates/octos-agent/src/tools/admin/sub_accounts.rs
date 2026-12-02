@@ -10,7 +10,7 @@ use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, format_duration};
 
 // ── admin_list_sub_accounts ───────────────────────────────────────────
 
-pub struct ListSubAccountsTool {
+pub(crate) struct ListSubAccountsTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -127,7 +127,7 @@ impl Tool for ListSubAccountsTool {
 
 // ── admin_create_sub_account ──────────────────────────────────────────
 
-pub struct CreateSubAccountTool {
+pub(crate) struct CreateSubAccountTool {
     ctx: Arc<AdminApiContext>,
 }
 

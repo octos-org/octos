@@ -22,7 +22,7 @@ use super::{Tool, ToolResult};
 // ---------------------------------------------------------------------------
 
 /// Describes one configurable field for a tool.
-pub struct ConfigField {
+pub(crate) struct ConfigField {
     pub key: &'static str,
     pub description: &'static str,
     pub value_type: ConfigValueType,
@@ -89,7 +89,7 @@ impl ConfigValueType {
 
 /// Returns the configurable fields for a given tool name, or None if the tool
 /// has no configurable fields.
-pub fn configurable_fields(tool_name: &str) -> Option<&'static [ConfigField]> {
+pub(crate) fn configurable_fields(tool_name: &str) -> Option<&'static [ConfigField]> {
     match tool_name {
         "news_digest" => Some(&NEWS_DIGEST_FIELDS),
         "deep_crawl" => Some(&DEEP_CRAWL_FIELDS),
@@ -322,25 +322,20 @@ impl ToolConfigStore {
     // --- Typed helpers ---
 
     /// Get a string setting.
-    pub async fn get_str(&self, tool: &str, key: &str) -> Option<String> {
+    pub(crate) async fn get_str(&self, tool: &str, key: &str) -> Option<String> {
         self.get(tool, key)
             .await
             .and_then(|v| v.as_str().map(String::from))
     }
 
     /// Get a u64 setting.
-    pub async fn get_u64(&self, tool: &str, key: &str) -> Option<u64> {
+    pub(crate) async fn get_u64(&self, tool: &str, key: &str) -> Option<u64> {
         self.get(tool, key).await.and_then(|v| v.as_u64())
     }
 
     /// Get a usize setting.
-    pub async fn get_usize(&self, tool: &str, key: &str) -> Option<usize> {
+    pub(crate) async fn get_usize(&self, tool: &str, key: &str) -> Option<usize> {
         self.get_u64(tool, key).await.map(|v| v as usize)
-    }
-
-    /// Get a bool setting.
-    pub async fn get_bool(&self, tool: &str, key: &str) -> Option<bool> {
-        self.get(tool, key).await.and_then(|v| v.as_bool())
     }
 
     /// Persist configs to disk atomically (write-to-tmp + rename).

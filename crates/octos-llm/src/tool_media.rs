@@ -29,7 +29,7 @@ use std::collections::HashSet;
 /// Pixels are sent unresized, and Anthropic refuses images over 2000 px a
 /// side once a request carries more than 20, so a request stays at 20 unless
 /// one batch alone returns more.
-pub const MAX_RETAINED_IMAGES: usize = 20;
+pub(crate) const MAX_RETAINED_IMAGES: usize = 20;
 
 /// Start of the rows whose images may still render: the first row of the
 /// batch that last pushed the kept count past [`MAX_RETAINED_IMAGES`]. It
@@ -85,7 +85,7 @@ fn names(paths: &[String]) -> String {
 
 /// What a tool row shows the model on this request.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct ToolMedia {
+pub(crate) struct ToolMedia {
     /// Image paths to encode inline.
     pub images: Vec<String>,
     /// Video paths to encode inline, for the protocols that take video.
@@ -95,16 +95,12 @@ pub struct ToolMedia {
     pub note: Option<String>,
 }
 
-impl ToolMedia {
-    pub fn is_empty(&self) -> bool {
-        self.images.is_empty() && self.videos.is_empty()
-    }
-}
+impl ToolMedia {}
 
 /// Index of the assistant row whose tool calls the transcript's trailing
 /// tool rows answer: the last assistant row carrying tool calls. Tool rows
 /// after it are the batch the model is about to see for the first time.
-pub fn current_batch_start(messages: &[Message]) -> Option<usize> {
+pub(crate) fn current_batch_start(messages: &[Message]) -> Option<usize> {
     messages.iter().rposition(|m| {
         m.role == MessageRole::Assistant && m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
     })
@@ -124,7 +120,7 @@ fn file_name(path: &str) -> String {
 
 /// The media of the tool row at `idx` to render on this request, given what
 /// the model can take. `lacks_video` alone keeps the images.
-pub fn for_tool_row(
+pub(crate) fn for_tool_row(
     messages: &[Message],
     idx: usize,
     lacks_vision: bool,
@@ -136,7 +132,7 @@ pub fn for_tool_row(
 /// Image history for providers that keep visual evidence across tool batches.
 /// A row renders the same way on every request until a bulk drop (see the
 /// module docs). The modality guards still apply; old videos stay omitted.
-pub fn for_tool_row_with_image_history(
+pub(crate) fn for_tool_row_with_image_history(
     messages: &[Message],
     idx: usize,
     lacks_vision: bool,
@@ -239,7 +235,7 @@ pub fn for_tool_row_with_image_history(
 /// The text that accompanies media rendered as a separate user turn (the
 /// protocols with no media in tool outputs), naming the call it answers so
 /// the model can tell a returned screenshot from a person's attachment.
-pub fn shown_note(call_id: &str, paths: &[String]) -> String {
+pub(crate) fn shown_note(call_id: &str, paths: &[String]) -> String {
     format!(
         "[media returned by tool call {call_id}: {}]",
         paths
@@ -252,7 +248,7 @@ pub fn shown_note(call_id: &str, paths: &[String]) -> String {
 
 /// The note for media that was to be shown but could not be read when the
 /// request was built (deleted or replaced since the tool validated it).
-pub fn unreadable_note(path: &str) -> String {
+pub(crate) fn unreadable_note(path: &str) -> String {
     format!(
         "[media returned by this call could not be read when this request was sent: {}; not shown]",
         file_name(path)
@@ -260,7 +256,7 @@ pub fn unreadable_note(path: &str) -> String {
 }
 
 /// Append `note` to tool output text, on its own line.
-pub fn with_note(content: &str, note: Option<&str>) -> String {
+pub(crate) fn with_note(content: &str, note: Option<&str>) -> String {
     match note {
         Some(note) if content.is_empty() => note.to_string(),
         Some(note) => format!("{content}\n{note}"),
@@ -273,9 +269,9 @@ pub fn with_note(content: &str, note: Option<&str>) -> String {
 /// screenshot lands near this. Video is billed per second; a short clip
 /// is a few thousand tokens.
 pub const IMAGE_TOKEN_ESTIMATE: u32 = 1_600;
-pub const VIDEO_TOKEN_ESTIMATE: u32 = 8_000;
+pub(crate) const VIDEO_TOKEN_ESTIMATE: u32 = 8_000;
 
-pub fn estimate_media_tokens(paths: &[String]) -> u32 {
+pub(crate) fn estimate_media_tokens(paths: &[String]) -> u32 {
     paths
         .iter()
         .map(|p| {

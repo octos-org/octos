@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::{AdminApiContext, Tool, ToolResult};
 
-pub struct UpdateOctosTool {
+pub(crate) struct UpdateOctosTool {
     ctx: Arc<AdminApiContext>,
 }
 

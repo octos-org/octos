@@ -744,7 +744,7 @@ struct Loaded {
 /// downcastable from the returned `eyre::Report` via
 /// `downcast_ref::<PlanGraphError>()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanGraphError {
+pub(crate) enum PlanGraphError {
     /// Two tasks share a `task_id`.
     DuplicateTask(String),
     /// `AddTask` for an id already in the plan.

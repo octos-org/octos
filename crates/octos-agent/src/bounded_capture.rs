@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// capped at `cap` bytes (R-23). Returns `(status, stdout, stdout_overflow,
 /// stderr, stderr_overflow)`; read errors degrade to empty non-overflow
 /// captures exactly like the pre-cap `let _ = read_to_end(...)` handling.
-pub async fn drain_child_capped(
+pub(crate) async fn drain_child_capped(
     child: &mut tokio::process::Child,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
@@ -37,14 +37,14 @@ pub async fn drain_child_capped(
 /// Cap on retained hook stdout/stderr (R-23). Hook diagnostics surface to
 /// the model after a 2000-char display truncation, so 256 KiB retained is
 /// already far beyond any useful payload while bounding memory.
-pub const HOOK_CAPTURE_CAP_BYTES: usize = 256 * 1024;
+pub(crate) const HOOK_CAPTURE_CAP_BYTES: usize = 256 * 1024;
 
 /// Cap on retained plugin stdout (the parsed JSON result) and stderr
 /// (progress/error text) (R-23). Plugin results legitimately carry larger
 /// payloads than hooks, so stdout gets 4 MiB; stderr is progress chatter and
 /// gets 256 KiB.
-pub const PLUGIN_STDOUT_CAP_BYTES: usize = 4 * 1024 * 1024;
-pub const PLUGIN_STDERR_CAP_BYTES: usize = 256 * 1024;
+pub(crate) const PLUGIN_STDOUT_CAP_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const PLUGIN_STDERR_CAP_BYTES: usize = 256 * 1024;
 
 /// Read `handle` to EOF, retaining at most `cap` bytes. Returns the retained
 /// prefix and whether the stream overflowed the cap. The pipe is ALWAYS
