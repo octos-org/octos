@@ -36,8 +36,8 @@ GIANT_FILES = (
 NOT_SOURCE = (".lock", "package-lock.json", ".md", ".svg", ".png", ".jpg", ".pdf", ".json")
 GENERATED = ("crates/octos-cli/static/",)
 BODY_SECTIONS = (
-    ("what/why", r"^(#+\s*|\*\*)?(what|why|summary|motivation|改什么|为什么|变更|背景)"),
-    ("verification", r"^(#+\s*|\*\*)?(how (it was |this was )?(verified|tested)|verification|verified|testing|test plan|tests?:|验证|怎么验证|实测)"),
+    ("what/why", r"^([-*]\s*)?(#+\s*|\*\*)?(what|why|summary|motivation|改什么|为什么|变更|背景)"),
+    ("verification", r"^([-*]\s*)?(#+\s*|\*\*)?(how (it was |this was )?(verified|tested)|verification|verified|testing|test plan|tests?:|验证|怎么验证|实测)"),
 )
 GUARDED = (".github/workflows/", ".github/CODEOWNERS", "e2e/smoke/", "scripts/ci-budget-check.py")
 WORKFLOWS = ".github/workflows"
@@ -196,7 +196,11 @@ def check_pr():
 
     # The PR body states what and why, how it was verified, and how to revert.
     body = pr.get("body") or ""
+    # An opening paragraph before the first heading also states what and why.
+    intro = re.split(r"^#", re.sub(r"<!--.*?-->", "", body, flags=re.S), maxsplit=1, flags=re.M)[0].strip()
     for what, pattern in BODY_SECTIONS:
+        if what == "what/why" and len(intro) >= 40:
+            continue
         if not re.search(pattern, body, re.I | re.M):
             errors.append(f"PR #{number} body has no {what} section (see .github/pull_request_template.md)")
     deletes = any(f["status"] == "removed" for f in files) or (dels >= adds and dels > 0)
