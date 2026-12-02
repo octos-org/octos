@@ -67,7 +67,8 @@ use crate::conversation_outcome::{
     ConversationOutcome, display_incomplete, mark_incomplete, mark_incomplete_usage,
 };
 use crate::cron_tool::CronTool;
-use crate::status_layers::{StatusComposer, UserStatusConfig};
+use crate::status_layers::{ComposerHandle, StatusComposer, UserStatusConfig};
+use crate::stream_reporter::StreamResult;
 
 /// #2131: adapts the per-session `ContextManager` to the `RecallTool`'s
 /// ledger read-back trait, so an evicted tool output can be re-materialized by
@@ -1371,16 +1372,7 @@ async fn persist_terminal_reply_and_fanout(
     };
 
     let mut metadata = serde_json::json!({});
-    if let Some(tid) = thread_id {
-        if !tid.is_empty() {
-            if let Some(map) = metadata.as_object_mut() {
-                map.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(tid.to_string()),
-                );
-            }
-        }
-    }
+    set_thread_id(&mut metadata, thread_id.filter(|tid| !tid.is_empty()));
 
     send_outbound_with_timeout(
         session_key,
@@ -8455,41 +8447,13 @@ impl SessionActor {
         // events bind to this user message's bubble, not a stale primary.
         // See #616.
         if let Some(seq) = user_seq {
-            let mut session_result = serde_json::json!({
-                "seq": seq,
-                "role": "user",
-                "content": persisted_user_content.to_string(),
-                "timestamp": user_msg_timestamp.to_rfc3339(),
-                "media": Vec::<String>::new(),
-            });
-            if let Some(cmid) = client_message_id.as_deref() {
-                session_result.as_object_mut().expect("json object").insert(
-                    "client_message_id".to_string(),
-                    serde_json::Value::String(cmid.to_string()),
-                );
-            }
-            let mut metadata_obj = serde_json::Map::new();
-            if let Some(topic) = self.session_key.topic() {
-                metadata_obj.insert(
-                    "topic".to_string(),
-                    serde_json::Value::String(topic.to_string()),
-                );
-            }
-            metadata_obj.insert(
-                "_history_persisted".to_string(),
-                serde_json::Value::Bool(true),
+            let metadata = user_session_result_metadata(
+                &self.session_key,
+                seq,
+                persisted_user_content,
+                user_msg_timestamp,
+                client_message_id.as_deref(),
             );
-            metadata_obj.insert("_session_result".to_string(), session_result);
-            // M8.10 PR #2: tag the user-message session_result emission with
-            // thread_id so the API channel can stamp it on subsequent
-            // wire events for this turn.
-            if let Some(cmid) = client_message_id.as_deref() {
-                metadata_obj.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(cmid.to_string()),
-                );
-            }
-
             let _ = send_outbound_with_timeout(
                 &self.session_key,
                 &self.out_tx,
@@ -8499,7 +8463,7 @@ impl SessionActor {
                     content: String::new(),
                     reply_to: None,
                     media: vec![],
-                    metadata: serde_json::Value::Object(metadata_obj),
+                    metadata,
                 },
                 "user_message_session_result_forced_background",
             )
@@ -8525,14 +8489,7 @@ impl SessionActor {
             "_history_persisted": persisted,
             "spawn_output": spawn_result.output,
         });
-        if let Some(ref tid) = client_message_id {
-            if let Some(map) = ack_metadata.as_object_mut() {
-                map.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(tid.clone()),
-                );
-            }
-        }
+        set_thread_id(&mut ack_metadata, client_message_id.as_deref());
         let _ = self
             .out_tx
             .send(OutboundMessage {
@@ -8559,14 +8516,7 @@ impl SessionActor {
                 "has_bg_tasks": !bg_tasks.is_empty(),
                 "bg_tasks": bg_tasks,
             });
-            if let Some(ref tid) = client_message_id {
-                if let Some(map) = completion_metadata.as_object_mut() {
-                    map.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(tid.clone()),
-                    );
-                }
-            }
+            set_thread_id(&mut completion_metadata, client_message_id.as_deref());
             let _ = self
                 .out_tx
                 .send(OutboundMessage {
@@ -8585,11 +8535,6 @@ impl SessionActor {
         true
     }
 
-    /// Speculative processing: runs the LLM call but monitors the inbox.
-    /// If the call exceeds 2× responsiveness baseline and a new user message
-    /// arrives, the new message gets a quick LLM response via the adaptive
-    /// router (no tools, lightweight) while the original call continues.
-    /// Both results are delivered to the user.
     /// #2605 (UPCR-2026-035 "Durable host session tool list"): narrow the
     /// actor's shared registry to the host's durable, exact kernel tool list
     /// for this session, re-read at every turn start so a change applies from
@@ -8665,6 +8610,327 @@ impl SessionActor {
         false
     }
 
+    /// Start this turn's status bubble, bind a stream reporter (and the
+    /// router's failover status callback) to it, and spawn the forwarder that
+    /// edits the channel message as text arrives (edit-capable channels only).
+    fn begin_turn_stream(
+        &self,
+        inbound: &InboundMessage,
+        status_prompt: &str,
+        client_message_id: &Option<String>,
+        token_tracker: &Arc<TokenTracker>,
+    ) -> (Option<ComposerHandle>, Option<JoinHandle<StreamResult>>) {
+        let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
+        self.agent.set_reporter(Arc::new(
+            crate::stream_reporter::ChannelStreamReporter::new(
+                stream_tx
+                    .clone()
+                    .with_cancel_flag(Arc::clone(&self.cancelled)),
+            )
+            .with_thread_id(client_message_id.clone()),
+        ));
+        if let Some(ref router) = self.adaptive_router {
+            let status_tx = stream_tx.clone();
+            router.set_status_callback(Some(Arc::new(move |message: String| {
+                status_tx.send_noncritical(
+                    crate::stream_reporter::StreamProgressEvent::LlmStatus { message },
+                );
+            })));
+        }
+        // Only the reporter and the callback may keep senders alive, or the
+        // forwarder never sees the channel close and its await deadlocks.
+        drop(stream_tx);
+        let voice_transcript = inbound
+            .metadata
+            .get("voice_transcript")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let (status_handle, forwarder) = start_turn_status(
+            self.status_indicator.as_ref(),
+            &self.agent,
+            stream_rx,
+            &self.chat_id,
+            status_prompt,
+            token_tracker,
+            voice_transcript,
+            &self.user_status_config,
+            &self.sender_user_id,
+            client_message_id,
+            &self.active_sessions,
+            &self.session_key,
+            true,
+        );
+        if let Some(ref handle) = status_handle {
+            handle.set_provider(self.agent.provider_name(), self.agent.model_id());
+        }
+        (status_handle, forwarder)
+    }
+
+    /// Persist one turn's agent messages and its final assistant reply,
+    /// pinning Assistant/Tool rows to the turn's thread (the cmid, or on linear
+    /// channels the most recent user row) so rapid-fire sibling turns cannot
+    /// capture them. Returns the committed assistant seq or the first error.
+    async fn persist_turn_messages(
+        &self,
+        handle: &mut SessionHandle,
+        messages: &[Message],
+        user_row: TurnUserRow<'_>,
+        final_content: &str,
+        conv_response: &ConversationResponse,
+        client_message_id: Option<&str>,
+    ) -> Result<Option<u64>, String> {
+        let turn = client_message_id.unwrap_or("<linear>");
+        let linear_fallback = client_message_id
+            .filter(|s| !s.is_empty())
+            .is_none()
+            .then(|| fallback_thread_id_for_assistant(&handle.session().messages));
+        let mut user_seen = matches!(user_row, TurnUserRow::AlreadyPersisted);
+        for msg in messages {
+            let to_save = if !user_seen && msg.role == MessageRole::User {
+                user_seen = true;
+                let TurnUserRow::Replace(content) = user_row else {
+                    debug!(session = %self.session_key, "skipping durable user-row persist for internal continuation");
+                    continue;
+                };
+                let mut sanitized = msg.clone();
+                sanitized.content = content.to_string();
+                // Recovery turns carry the originating cmid only in metadata.
+                if sanitized.client_message_id.is_none() {
+                    sanitized.client_message_id = client_message_id.map(str::to_string);
+                }
+                sanitized
+            } else {
+                let mut to_save = msg.clone();
+                if to_save.thread_id.is_none()
+                    && matches!(to_save.role, MessageRole::Assistant | MessageRole::Tool)
+                {
+                    if let Some(tid) = client_message_id {
+                        if !tid.is_empty() {
+                            to_save.thread_id = Some(tid.to_string());
+                        }
+                    } else if let Some(ref tid) = linear_fallback {
+                        to_save.thread_id = Some(tid.clone());
+                    }
+                }
+                to_save
+            };
+            match handle.add_message_with_seq(to_save.clone()).await {
+                Ok(seq) => self.record_committed(handle, seq, &to_save),
+                Err(e) => {
+                    warn!(session = %self.session_key, role = ?msg.role, error = %e, "failed to persist message");
+                    return Err(format!(
+                        "operation=intermediate_message session={} turn={turn} role={}: {e:#}",
+                        self.session_key.0, msg.role,
+                    ));
+                }
+            }
+        }
+
+        // EndTurn may leave the final text only in `content`; persist it.
+        if conv_response.content.is_empty() {
+            return Ok(None);
+        }
+        let tid = match client_message_id {
+            Some(tid) if !tid.is_empty() => tid.to_string(),
+            _ => fallback_thread_id_for_assistant(&handle.session().messages),
+        };
+        let mut assistant_msg = Message::assistant_with_thread(
+            final_content.to_string(),
+            octos_core::ThreadId::new(tid),
+        );
+        assistant_msg.reasoning_content = conv_response.reasoning_content.clone();
+        match handle.add_message_with_seq(assistant_msg.clone()).await {
+            Ok(seq) => {
+                self.record_committed(handle, seq, &assistant_msg);
+                Ok(u64::try_from(seq).ok())
+            }
+            Err(e) => {
+                warn!(session = %self.session_key, error = %e, "failed to persist assistant reply");
+                Err(format!(
+                    "operation=final_assistant session={} turn={turn}: {e:#}",
+                    self.session_key.0,
+                ))
+            }
+        }
+    }
+
+    fn record_committed(&self, handle: &SessionHandle, seq: usize, message: &Message) {
+        let committed = committed_message_or_fallback(handle, seq, message);
+        record_context_manager_message(
+            &self.context_manager,
+            &self.session_key,
+            &self.data_dir,
+            &committed,
+            seq,
+        );
+    }
+
+    /// Send the visible reply of a completed turn: finish the streamed bubble
+    /// when the session is active and one exists, otherwise send a message.
+    /// Silent cron results are dropped unless something went wrong.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_turn_reply(
+        &self,
+        inbound: &InboundMessage,
+        final_content: &str,
+        reasoning_content: Option<&str>,
+        incomplete: bool,
+        annotation: Option<(String, u64, u64, u64)>,
+        persistence_error: Option<&str>,
+        stream_result: Option<&StreamResult>,
+        honor_app_reply: bool,
+        client_message_id: Option<&str>,
+    ) {
+        let content = display_incomplete(strip_think_tags(final_content), incomplete);
+        let is_cron = inbound.channel == "system" && inbound.sender_id == "cron";
+        let is_silent = content.trim().is_empty()
+            || content.contains("[SILENT]")
+            || content.contains("[NO_CHANGE]");
+        if persistence_error.is_none() && !incomplete && is_cron && is_silent {
+            return;
+        }
+        let mut display_content = if content.trim().is_empty() && !is_cron {
+            tracing::warn!(session = %self.session_key, "LLM returned empty content, sending fallback");
+            "(The model returned an empty response. Please try again.)".to_string()
+        } else {
+            content
+                .trim_start()
+                .strip_prefix("[SILENT]")
+                .or_else(|| content.trim_start().strip_prefix("[NO_CHANGE]"))
+                .unwrap_or(&content)
+                .to_string()
+        };
+        if self.user_status_config.show_thinking {
+            display_content = format!(
+                "{}{display_content}",
+                format_thinking_prefix(reasoning_content)
+            );
+        }
+        if self.channel != "api" {
+            if let Some((model, tok_in, tok_out, secs)) = annotation {
+                display_content = format!(
+                    "{display_content}\n\n{}",
+                    format_annotation(&model, tok_in, tok_out, secs)
+                );
+            }
+        }
+        let display_content =
+            append_history_persistence_warning(display_content, persistence_error);
+
+        // When inactive, skip the streaming edit so the reply goes through
+        // the proxy → pending buffer path. An app-card tool that already
+        // delivered the reply counts as replied.
+        let session_active = self.is_active().await;
+        let app_reply_suppressed = honor_app_reply
+            && persistence_error.is_none()
+            && !incomplete
+            && stream_result.is_some_and(|sr| sr.suppressed_by_app_reply);
+        let streamed = if app_reply_suppressed {
+            true
+        } else if let Some(mid) = stream_result
+            .filter(|_| session_active)
+            .and_then(|sr| sr.message_id.as_ref())
+        {
+            if let Some(ref si) = self.status_indicator {
+                let _ = si
+                    .channel()
+                    .finish_stream(&self.chat_id, mid, &display_content)
+                    .await;
+            }
+            true
+        } else {
+            false
+        };
+        if streamed {
+            return;
+        }
+        let mut reply_metadata = serde_json::json!({});
+        mark_incomplete(&mut reply_metadata, incomplete);
+        if let Some(error) = persistence_error {
+            mark_history_persistence_failure(&mut reply_metadata, error);
+        }
+        set_thread_id(&mut reply_metadata, client_message_id);
+        let _ = self
+            .out_tx
+            .send(OutboundMessage {
+                channel: self.channel.clone(),
+                chat_id: self.chat_id.clone(),
+                content: display_content,
+                reply_to: inbound.message_id.clone(),
+                media: vec![],
+                metadata: reply_metadata,
+            })
+            .await;
+    }
+
+    async fn fanout_terminal_reply(
+        &self,
+        reply_to: Option<String>,
+        content: String,
+        thread_id: Option<&str>,
+    ) {
+        let _ = persist_terminal_reply_and_fanout(
+            &self.session_handle,
+            Some(&self.context_manager),
+            &self.session_key,
+            &self.data_dir,
+            &self.out_tx,
+            &self.channel,
+            &self.chat_id,
+            reply_to,
+            content,
+            vec![],
+            thread_id,
+        )
+        .await;
+    }
+
+    fn detach_turn_reporter(&self) {
+        self.agent
+            .set_reporter(Arc::new(octos_agent::SilentReporter));
+        if let Some(ref router) = self.adaptive_router {
+            router.set_status_callback(None);
+        }
+    }
+
+    /// Feed turn latency to the local observer and (when present) the
+    /// AdaptiveRouter. The gateway owns the queue-mode flip and the "⚡"
+    /// notice; the router owns the global AdaptiveMode flip.
+    async fn observe_turn_latency(&mut self, llm_latency: Duration) {
+        self.responsiveness.record(llm_latency);
+        if let Some(ref router) = self.adaptive_router {
+            let session_id = self.session_key.to_string();
+            router.record_turn_latency(&session_id, llm_latency);
+        }
+        if self.responsiveness.should_activate() {
+            warn!(
+                session = %self.session_key,
+                baseline_ms = ?self.responsiveness.baseline().map(|b| b.as_millis()),
+                latency_ms = llm_latency.as_millis(),
+                consecutive_slow = self.responsiveness.consecutive_slow_count(),
+                "sustained latency degradation detected, activating auto-protection"
+            );
+            self.responsiveness.set_active(true);
+            self.queue_mode = QueueMode::Speculative;
+            if self.adaptive_router.is_some() {
+                let _ = self.out_tx.send(OutboundMessage {
+                    channel: self.channel.clone(),
+                    chat_id: self.chat_id.clone(),
+                    content: "⚡ Detected slow responses. Enabling hedge racing + speculative queue — you won't be blocked.".to_string(),
+                    reply_to: None,
+                    media: vec![],
+                    metadata: serde_json::json!({}),
+                }).await;
+            }
+        } else if self.responsiveness.should_deactivate() {
+            info!(session = %self.session_key, "provider recovered, reverting to normal mode");
+            self.responsiveness.set_active(false);
+            self.queue_mode = QueueMode::Followup;
+        }
+    }
+
+    /// Speculative processing: runs the LLM call but keeps polling the inbox,
+    /// serving follow-up messages as concurrent overflow turns.
     async fn process_inbound_speculative(
         &mut self,
         inbound: InboundMessage,
@@ -8807,125 +9073,9 @@ impl SessionActor {
         let _ = persisted_user_content_for_event;
         let _ = user_media_for_event;
 
-        // Token tracker for status indicator
         let token_tracker = Arc::new(TokenTracker::new());
-
-        // Matrix app-reply hook: tools tagged "app_reply" produce GPU cards
-        // that replace the agent's text reply on capable clients. When any
-        // such tool is registered AND we're on matrix, suppress the persistent
-        // status message and final streamed text after an app-reply succeeds.
-        let app_reply_tools: Arc<HashSet<String>> = Arc::new(
-            self.agent
-                .tool_registry()
-                .names_with_tag("app_reply")
-                .into_iter()
-                .collect(),
-        );
-        let channel_is_matrix = self
-            .status_indicator
-            .as_ref()
-            .map(|si| si.channel().name() == "matrix")
-            .unwrap_or(false);
-        let persist_visible_status = !channel_is_matrix || app_reply_tools.is_empty();
-
-        // Start status indicator
-        let status_handle = self.status_indicator.as_ref().map(|si| {
-            let voice_transcript = inbound
-                .metadata
-                .get("voice_transcript")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            // PR F (M8.10) — codex review P1 #1: bind the originating
-            // turn's `client_message_id` to the status composer so its
-            // `edit_message_bound` calls and initial `send_with_id`
-            // metadata route to THIS turn's bubble, even when sticky
-            // has rotated under rapid-fire concurrent writes.
-            si.start_with_thread(
-                self.chat_id.clone(),
-                status_prompt,
-                Arc::clone(&token_tracker),
-                voice_transcript,
-                &self.user_status_config,
-                self.sender_user_id.clone(),
-                client_message_id.clone(),
-                persist_visible_status,
-            )
-        });
-
-        // Set up progressive streaming reporter.
-        //
-        // M8.10 PR #2: bind the user message's `client_message_id` to the
-        // reporter so every emitted SSE payload (token, tool_start, ...)
-        // carries `thread_id`. Speculative overflow + forced-background paths
-        // construct their own reporter with their own cmid below — the same
-        // event types flow through, just tagged with a different thread_id.
-        let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
-        let reporter = Arc::new(
-            crate::stream_reporter::ChannelStreamReporter::new(
-                stream_tx
-                    .clone()
-                    .with_cancel_flag(Arc::clone(&self.cancelled)),
-            )
-            .with_thread_id(client_message_id.clone()),
-        );
-        self.agent.set_reporter(reporter);
-
-        // Wire adaptive router status callback to forward through the stream channel.
-        // This lets failover events inside chat_stream() surface as LlmStatus messages.
-        if let Some(ref router) = self.adaptive_router {
-            let status_tx = stream_tx.clone();
-            router.set_status_callback(Some(Arc::new(move |message: String| {
-                status_tx.send_noncritical(
-                    crate::stream_reporter::StreamProgressEvent::LlmStatus { message },
-                );
-            })));
-        }
-
-        // Drop the original stream_tx — the reporter and callback each hold their
-        // own clones.  If we keep this alive, the stream forwarder will never see
-        // channel-closed and the await at the end of this function deadlocks.
-        drop(stream_tx);
-
-        // Set provider layer on the status composer
-        if let Some(ref handle) = status_handle {
-            handle.set_provider(self.agent.provider_name(), self.agent.model_id());
-        }
-
-        // Spawn stream forwarder task (only for channels that support editing)
-        let stream_forwarder = if let Some(ref si) = self.status_indicator {
-            let channel = Arc::clone(si.channel());
-            if channel.supports_edit() {
-                let cancel_status = status_handle.as_ref().map(|h| Arc::clone(&h.cancelled));
-                let status_msg_id = status_handle.as_ref().map(|h| Arc::clone(&h.status_msg_id));
-                let op_updater = status_handle.as_ref().map(|h| h.operation_updater());
-                Some(crate::stream_reporter::spawn_stream_forwarder(
-                    stream_rx,
-                    channel,
-                    self.chat_id.clone(),
-                    cancel_status,
-                    status_msg_id,
-                    Arc::clone(&self.active_sessions),
-                    self.session_key.clone(),
-                    self.sender_user_id.clone(),
-                    op_updater,
-                    // #649 follow-up (rapid-fire): forward THIS turn's
-                    // cmid so the forwarder stamps every `send_with_id` /
-                    // `edit_message` outbound with it. Concurrent overflow
-                    // turns each get their OWN forwarder + their OWN
-                    // cmid — under rapid-fire 5 turns that prevents the
-                    // shared sticky map from collapsing them onto one
-                    // bubble.
-                    client_message_id.clone(),
-                    Arc::clone(&app_reply_tools),
-                ))
-            } else {
-                drop(stream_rx);
-                None
-            }
-        } else {
-            drop(stream_rx);
-            None
-        };
+        let (status_handle, stream_forwarder) =
+            self.begin_turn_stream(&inbound, status_prompt, &client_message_id, &token_tracker);
 
         // ── Spawn agent call as a separate task (Arc<Agent>, no &mut self) ──
 
@@ -9002,7 +9152,6 @@ impl SessionActor {
         // ── Select loop: poll inbox while agent runs ────────────────────
 
         let started = Instant::now();
-        let mut overflow_served = false;
         let mut overflow_commands: Vec<InboundMessage> = Vec::new();
         // Phase 4: expiry wake-ups that arrive while the agent turn is
         // running are buffered and processed once the turn completes.
@@ -9027,11 +9176,7 @@ impl SessionActor {
                             if let Some(ref handle) = stream_forwarder {
                                 handle.abort();
                             }
-                            // Clean up reporter + status + callback
-                            self.agent.set_reporter(Arc::new(octos_agent::SilentReporter));
-                            if let Some(ref router) = self.adaptive_router {
-                                router.set_status_callback(None);
-                            }
+                            self.detach_turn_reporter();
                             if let Some(handle) = status_handle {
                                 handle.stop().await;
                             }
@@ -9086,7 +9231,6 @@ impl SessionActor {
                                 // Process the interrupting message as overflow
                                 // (same as speculative, but the primary is now dead)
                                 self.serve_overflow(&message, &overflow_history);
-                                overflow_served = true;
                                 continue;
                             }
 
@@ -9099,7 +9243,6 @@ impl SessionActor {
                             // Always spawn — the user sent a new message while
                             // the primary is running, so it needs processing.
                             self.serve_overflow(&message, &overflow_history);
-                            overflow_served = true;
                         }
                         Some(ActorMessage::BackgroundResult {
                             task_label,
@@ -9162,10 +9305,7 @@ impl SessionActor {
                             if let Some(ref handle) = stream_forwarder {
                                 handle.abort();
                             }
-                            self.agent.set_reporter(Arc::new(octos_agent::SilentReporter));
-                            if let Some(ref router) = self.adaptive_router {
-                                router.set_status_callback(None);
-                            }
+                            self.detach_turn_reporter();
                             if let Some(handle) = status_handle {
                                 handle.stop().await;
                             }
@@ -9215,53 +9355,9 @@ impl SessionActor {
             self.overflow_cancelled.store(true, Ordering::Release);
         }
 
-        // Feed latency to the gateway-local observer + (when present)
-        // the AdaptiveRouter's per-session state machine. The gateway
-        // owns the queue_mode flip + "⚡" chat notification (preserves
-        // legacy behavior on single-provider profiles where there is no
-        // router to flip). The router (when present) owns the global
-        // AdaptiveMode flip, decoupled from the gateway-only UX so
-        // `octos serve`'s `run_standalone_turn` benefits from the same
-        // signal.
-        self.responsiveness.record(llm_latency);
-        if let Some(ref router) = self.adaptive_router {
-            let session_id = self.session_key.to_string();
-            router.record_turn_latency(&session_id, llm_latency);
-        }
-        if self.responsiveness.should_activate() {
-            warn!(
-                session = %self.session_key,
-                baseline_ms = ?self.responsiveness.baseline().map(|b| b.as_millis()),
-                latency_ms = llm_latency.as_millis(),
-                consecutive_slow = self.responsiveness.consecutive_slow_count(),
-                "sustained latency degradation detected, activating auto-protection"
-            );
-            self.responsiveness.set_active(true);
-            self.queue_mode = QueueMode::Speculative;
-            if self.adaptive_router.is_some() {
-                let _ = self.out_tx.send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: "⚡ Detected slow responses. Enabling hedge racing + speculative queue — you won't be blocked.".to_string(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: serde_json::json!({}),
-                }).await;
-            }
-        } else if self.responsiveness.should_deactivate() {
-            info!(session = %self.session_key, "provider recovered, reverting to normal mode");
-            self.responsiveness.set_active(false);
-            self.queue_mode = QueueMode::Followup;
-        }
+        self.observe_turn_latency(llm_latency).await;
 
-        // Reset reporter to silent (drops stream_tx → forwarder finishes)
-        self.agent
-            .set_reporter(Arc::new(octos_agent::SilentReporter));
-
-        // Clear adaptive router status callback (stream_tx is being dropped)
-        if let Some(ref router) = self.adaptive_router {
-            router.set_status_callback(None);
-        }
+        self.detach_turn_reporter();
 
         // Wait for stream forwarder — but NOT for API channel.
         // For API channel, the forwarder blocks on rx.recv() which requires
@@ -9398,9 +9494,7 @@ impl SessionActor {
                         &conv_response.content,
                     )
                 };
-                // Save tool calls, tool results, and assistant reply to history.
-                // Skip the first message (user msg) — we already saved it before
-                // spawning to maintain chronological ordering.
+                // The primary user row was saved before the agent ran.
                 let mut assistant_committed_seq: Option<u64> = None;
                 {
                     let mut handle = self.session_handle.lock().await;
@@ -9411,175 +9505,26 @@ impl SessionActor {
                     } else {
                         &conv_response.messages
                     };
-                    // PR F (M8.10): cache the linear-channel fallback once
-                    // up front so all intermediate Assistant/Tool rows of
-                    // this turn share the same thread_id. Codex's PR-F
-                    // review (P1 #2) flagged that the per-message
-                    // pre-stamp dropped intermediate rows on linear
-                    // channels (CLI/telegram/discord) where
-                    // `client_message_id` is None — those rows now
-                    // hit the new-write fail-closed split and get
-                    // dropped silently. Computing the fallback once
-                    // here keeps the whole turn pinned to one thread.
-                    let linear_fallback_for_turn: Option<String> = if client_message_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .is_none()
+                    match self
+                        .persist_turn_messages(
+                            &mut handle,
+                            messages_to_save,
+                            TurnUserRow::AlreadyPersisted,
+                            &final_content,
+                            &conv_response,
+                            client_message_id.as_deref(),
+                        )
+                        .await
                     {
-                        Some(fallback_thread_id_for_assistant(&handle.session().messages))
-                    } else {
-                        None
-                    };
-                    for msg in messages_to_save {
-                        if turn_persistence_error.is_some() {
-                            break;
+                        Ok(seq) => {
+                            assistant_committed_seq = seq;
+                            // Overflow turns may have landed rows mid-turn; sort
+                            // only the in-memory mirror (a full-file rewrite
+                            // could erase concurrent delivery rows).
+                            handle.sort_by_timestamp();
                         }
-                        // Issue #740 fix: pre-stamp `thread_id` on Assistant /
-                        // Tool messages produced inside the agent loop. The
-                        // agent builds these with `thread_id: None` and on
-                        // persist `add_message_with_seq` derives thread_id
-                        // from the most-recent USER message in history. Under
-                        // rapid-fire fast-burst (live-overflow-stress.spec
-                        // `rapid-fire-five-fast`), Q2/Q3 user rows have already
-                        // been persisted to the same JSONL by the speculative-
-                        // overflow tasks before THIS primary turn finalises,
-                        // so derivation picks Qn's cmid instead of Q1's —
-                        // mis-binding Q1's reply under Q3's bubble on reload.
-                        // Pre-stamping the originating turn's cmid here pins
-                        // the persisted JSONL row to the correct thread, the
-                        // same fix shape PR #739 applied to the M8.9 spawn_only
-                        // recovery path.
-                        //
-                        // PR F (M8.10): when `client_message_id` is absent
-                        // (linear channels), use the cached
-                        // `linear_fallback_for_turn` so intermediate
-                        // Assistant/Tool rows pass the fail-closed split.
-                        let mut to_save = msg.clone();
-                        if to_save.thread_id.is_none()
-                            && matches!(to_save.role, MessageRole::Assistant | MessageRole::Tool)
-                        {
-                            if let Some(ref tid) = client_message_id {
-                                if !tid.is_empty() {
-                                    to_save.thread_id = Some(tid.clone());
-                                }
-                            } else if let Some(ref tid) = linear_fallback_for_turn {
-                                to_save.thread_id = Some(tid.clone());
-                            }
-                        }
-                        match handle.add_message_with_seq(to_save.clone()).await {
-                            Ok(seq) => {
-                                let committed =
-                                    committed_message_or_fallback(&handle, seq, &to_save);
-                                record_context_manager_message(
-                                    &self.context_manager,
-                                    &self.session_key,
-                                    &self.data_dir,
-                                    &committed,
-                                    seq,
-                                );
-                            }
-                            Err(e) => {
-                                turn_persistence_error = Some(format!(
-                                    "operation=intermediate_message session={} turn={} role={}: {e:#}",
-                                    self.session_key.0,
-                                    client_message_id.as_deref().unwrap_or("<linear>"),
-                                    msg.role,
-                                ));
-                                warn!(session = %self.session_key, role = ?msg.role, error = %e, "failed to persist message");
-                            }
-                        }
+                        Err(error) => turn_persistence_error = Some(error),
                     }
-
-                    // The agent's ConversationResponse puts the final assistant
-                    // text in `content` but may not include it as a Message in
-                    // `messages` (EndTurn returns early without appending).
-                    // Persist it explicitly so session history is complete.
-                    if !conv_response.content.is_empty() && turn_persistence_error.is_none() {
-                        // PR A: when the originating turn supplied a cmid,
-                        // build via `assistant_with_thread` so the typed
-                        // ThreadId argument can't be silently dropped.
-                        // Issue #740 fix: pre-stamp `thread_id` from the
-                        // originating turn's cmid so the persisted JSONL
-                        // row is pinned to the correct thread. Without
-                        // this, `add_message_with_seq`'s "most recent
-                        // user in history" derivation picks the LATEST
-                        // user message — which under rapid-fire is a
-                        // sibling overflow user, not THIS turn — and
-                        // reload mis-pairs the assistant under the
-                        // wrong bubble (live-overflow-stress mini3
-                        // `rapid-fire-five-fast` evidence: 1+1=2 rendered
-                        // under the 3+3 bubble). Mirrors PR #739's M8.9
-                        // recovery-path fix for the foreground SSE path.
-                        //
-                        // PR F (M8.10): non-API channels (CLI/telegram/etc.)
-                        // arrive with `client_message_id == None`. The
-                        // session.rs new-write split fail-closes for
-                        // unbound Assistant rows; on those linear
-                        // single-channel transcripts (one user at a time
-                        // on the wire) deriving from the most-recent
-                        // user is structurally safe. Use the helper to
-                        // keep the fallback in one place.
-                        let mut assistant_msg = match client_message_id.as_deref() {
-                            Some(tid) if !tid.is_empty() => Message::assistant_with_thread(
-                                final_content.clone(),
-                                octos_core::ThreadId::new(tid),
-                            ),
-                            _ => {
-                                let tid =
-                                    fallback_thread_id_for_assistant(&handle.session().messages);
-                                Message::assistant_with_thread(
-                                    final_content.clone(),
-                                    octos_core::ThreadId::new(tid),
-                                )
-                            }
-                        };
-                        assistant_msg.reasoning_content = conv_response.reasoning_content.clone();
-                        // M8.10-A: capture the committed seq so the SSE `done`
-                        // event can thread it back to the web client. The
-                        // assistant timestamp is `Utc::now()` (newer than any
-                        // tool message) so the post-sort position matches the
-                        // append index returned here.
-                        match handle.add_message_with_seq(assistant_msg.clone()).await {
-                            Ok(seq) => {
-                                let committed =
-                                    committed_message_or_fallback(&handle, seq, &assistant_msg);
-                                record_context_manager_message(
-                                    &self.context_manager,
-                                    &self.session_key,
-                                    &self.data_dir,
-                                    &committed,
-                                    seq,
-                                );
-                                assistant_committed_seq = u64::try_from(seq).ok();
-                            }
-                            Err(e) => {
-                                turn_persistence_error = Some(format!(
-                                    "operation=final_assistant session={} turn={}: {e:#}",
-                                    self.session_key.0,
-                                    client_message_id.as_deref().unwrap_or("<linear>"),
-                                ));
-                                warn!(session = %self.session_key, error = %e, "failed to persist assistant reply");
-                            }
-                        }
-                    }
-
-                    // Sort messages by timestamp to restore chronological order.
-                    // During concurrent speculative overflow, overflow responses
-                    // may have been inserted before the primary call's messages.
-                    if turn_persistence_error.is_none() {
-                        // Sort only this actor's in-memory mirror. A full-file
-                        // rewrite can erase concurrent ApiChannel media commits.
-                        handle.sort_by_timestamp();
-                        // Every row above is already durable. Keep sorting local:
-                        // a whole-file rewrite would erase independent delivery
-                        // rows and could resurrect a transcript deleted mid-turn.
-                    }
-
-                    // M16-D2: ContextManager owns production prompt
-                    // compaction. Keep the user-facing session history raw
-                    // here; rewriting it through the legacy in-memory
-                    // compactor would create a second model-context truth and
-                    // force a stale rebuild over the compacted context ledger.
                 }
 
                 // M8.10-A: thread the committed assistant seq into the
@@ -9613,155 +9558,43 @@ impl SessionActor {
                     }
                 }
 
-                // Send reply
-                let content = display_incomplete(strip_think_tags(&final_content), incomplete);
-                let is_cron = inbound.channel == "system" && inbound.sender_id == "cron";
-                let is_silent = content.trim().is_empty()
-                    || content.contains("[SILENT]")
-                    || content.contains("[NO_CHANGE]");
-
-                if turn_persistence_error.is_some() || incomplete || !(is_cron && is_silent) {
-                    let display_content = if content.trim().is_empty() && !is_cron {
-                        tracing::warn!(session = %self.session_key, "LLM returned empty content, sending fallback");
-                        "(The model returned an empty response. Please try again.)".to_string()
-                    } else {
-                        content
-                            .trim_start()
-                            .strip_prefix("[SILENT]")
-                            .or_else(|| content.trim_start().strip_prefix("[NO_CHANGE]"))
-                            .unwrap_or(&content)
-                            .to_string()
-                    };
-
-                    // Prepend thinking content when show_thinking is enabled
-                    let display_content = if self.user_status_config.show_thinking {
-                        let prefix =
-                            format_thinking_prefix(conv_response.reasoning_content.as_deref());
-                        format!("{prefix}{display_content}")
-                    } else {
-                        display_content
-                    };
-
-                    // The legacy "⬆️ Earlier task completed:" prefix was
-                    // dropped because users misread it — the wording sounded
-                    // like a stray prior reply when it actually meant "I
-                    // also processed your follow-up below in parallel." Tool
-                    // chips and the message timeline already convey that
-                    // without confusing boilerplate. The `overflow_served`
-                    // flag stays in scope so a future UI surface can render
-                    // a richer indicator if needed.
-                    let _ = overflow_served;
-
-                    // Append annotation as last line for non-API channels
-                    let display_content = if self.channel != "api" {
-                        if let Some(model) = completion_meta.get("model").and_then(|v| v.as_str()) {
-                            let tok_in = completion_meta
-                                .get("tokens_in")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let tok_out = completion_meta
-                                .get("tokens_out")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let secs = completion_meta
-                                .get("duration_s")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            format!(
-                                "{display_content}\n\n{}",
-                                format_annotation(model, tok_in, tok_out, secs)
+                let annotation =
+                    completion_meta
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(|model| {
+                            let num = |key: &str| {
+                                completion_meta
+                                    .get(key)
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                            };
+                            (
+                                model.to_string(),
+                                num("tokens_in"),
+                                num("tokens_out"),
+                                num("duration_s"),
                             )
-                        } else {
-                            display_content
-                        }
-                    } else {
-                        display_content
-                    };
-
-                    let display_content = append_history_persistence_warning(
-                        display_content,
-                        turn_persistence_error.as_deref(),
-                    );
-
-                    // Skip streaming edit when session is inactive — let the
-                    // reply go through proxy → pending buffer for later flush.
-                    let session_active = self.is_active().await;
-                    // Review finding #6: when an app-card tool already delivered
-                    // the reply (suppression fired in the stream forwarder),
-                    // treat the turn as already replied so we neither finish a
-                    // streamed bubble nor send conv_response.content separately.
-                    let app_reply_suppressed = turn_persistence_error.is_none()
-                        && !incomplete
-                        && stream_result
-                            .as_ref()
-                            .is_some_and(|sr| sr.suppressed_by_app_reply);
-                    let streamed = if app_reply_suppressed {
-                        true
-                    } else if session_active {
-                        if let Some(ref sr) = stream_result {
-                            if let Some(ref mid) = sr.message_id {
-                                if let Some(ref si) = self.status_indicator {
-                                    let _ = si
-                                        .channel()
-                                        .finish_stream(&self.chat_id, mid, &display_content)
-                                        .await;
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-
-                    if !streamed {
-                        // M8.10 PR #2: tag the assistant reply with the
-                        // turn's thread_id so the API channel can stamp
-                        // it onto the SSE `replace` event it emits.
-                        let mut reply_metadata = serde_json::json!({});
-                        mark_incomplete(&mut reply_metadata, incomplete);
-                        if let Some(error) = turn_persistence_error.as_deref() {
-                            mark_history_persistence_failure(&mut reply_metadata, error);
-                        }
-                        if let Some(ref tid) = client_message_id {
-                            if let Some(map) = reply_metadata.as_object_mut() {
-                                map.insert(
-                                    "thread_id".to_string(),
-                                    serde_json::Value::String(tid.clone()),
-                                );
-                            }
-                        }
-                        let _ = self
-                            .out_tx
-                            .send(OutboundMessage {
-                                channel: self.channel.clone(),
-                                chat_id: self.chat_id.clone(),
-                                content: display_content,
-                                reply_to: inbound_message_id.clone(),
-                                media: vec![],
-                                metadata: reply_metadata,
-                            })
-                            .await;
-                    }
-                }
+                        });
+                self.deliver_turn_reply(
+                    &inbound,
+                    &final_content,
+                    conv_response.reasoning_content.as_deref(),
+                    incomplete,
+                    annotation,
+                    turn_persistence_error.as_deref(),
+                    stream_result.as_ref(),
+                    true,
+                    client_message_id.as_deref(),
+                )
+                .await;
             }
             Ok(ConversationOutcome::Failed(e)) => {
                 tracing::error!(session = %self.session_key, error = %e, "agent processing failed");
                 let content = format!("Error: {e}");
-                let _ = persist_terminal_reply_and_fanout(
-                    &self.session_handle,
-                    Some(&self.context_manager),
-                    &self.session_key,
-                    &self.data_dir,
-                    &self.out_tx,
-                    &self.channel,
-                    &self.chat_id,
+                self.fanout_terminal_reply(
                     inbound_message_id.clone(),
                     content,
-                    vec![],
                     client_message_id.as_deref(),
                 )
                 .await;
@@ -9770,17 +9603,9 @@ impl SessionActor {
                 record_timeout("session_turn");
                 tracing::error!(session = %self.session_key, "session processing timed out");
                 let content = "Processing timed out. Please try again.".to_string();
-                let _ = persist_terminal_reply_and_fanout(
-                    &self.session_handle,
-                    Some(&self.context_manager),
-                    &self.session_key,
-                    &self.data_dir,
-                    &self.out_tx,
-                    &self.channel,
-                    &self.chat_id,
+                self.fanout_terminal_reply(
                     inbound_message_id.clone(),
                     content,
-                    vec![],
                     client_message_id.as_deref(),
                 )
                 .await;
@@ -9800,14 +9625,7 @@ impl SessionActor {
         // (= the user message's client_message_id) so ApiChannel can stamp
         // it onto the SSE `done` payload. Applied uniformly across success,
         // error, and timeout branches above.
-        if let Some(ref tid) = client_message_id {
-            if let Some(map) = completion_meta.as_object_mut() {
-                map.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(tid.clone()),
-                );
-            }
-        }
+        set_thread_id(&mut completion_meta, client_message_id.as_deref());
         if let Some(error) = turn_persistence_error.as_deref() {
             mark_history_persistence_failure(&mut completion_meta, error);
         }
@@ -9956,42 +9774,13 @@ impl SessionActor {
             // (api_channel.rs) only honours `_session_result` for the api
             // channel; non-api adapters (telegram/etc) ignore it harmlessly.
             if let Some(seq) = user_seq_for_overflow {
-                let mut session_result = serde_json::json!({
-                    "seq": seq,
-                    "role": "user",
-                    "content": content.clone(),
-                    "timestamp": user_msg_timestamp.to_rfc3339(),
-                    "media": Vec::<String>::new(),
-                });
-                if let Some(cmid) = overflow_client_message_id.as_deref() {
-                    session_result.as_object_mut().expect("json object").insert(
-                        "client_message_id".to_string(),
-                        serde_json::Value::String(cmid.to_string()),
-                    );
-                }
-                let mut metadata_obj = serde_json::Map::new();
-                if let Some(topic) = session_key.topic() {
-                    metadata_obj.insert(
-                        "topic".to_string(),
-                        serde_json::Value::String(topic.to_string()),
-                    );
-                }
-                metadata_obj.insert(
-                    "_history_persisted".to_string(),
-                    serde_json::Value::Bool(true),
+                let metadata = user_session_result_metadata(
+                    &session_key,
+                    seq,
+                    &content,
+                    user_msg_timestamp,
+                    overflow_client_message_id.as_deref(),
                 );
-                metadata_obj.insert("_session_result".to_string(), session_result);
-                // M8.10 PR #2: tag the user-message session_result emission
-                // with thread_id so any SSE event the API channel emits in
-                // response (e.g. when this metadata path also wraps content
-                // into a `replace`) carries the right per-cmid routing key.
-                if let Some(cmid) = overflow_client_message_id.as_deref() {
-                    metadata_obj.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(cmid.to_string()),
-                    );
-                }
-
                 let _ = send_outbound_with_timeout(
                     &session_key,
                     &out_tx,
@@ -10001,7 +9790,7 @@ impl SessionActor {
                         content: String::new(),
                         reply_to: None,
                         media: vec![],
-                        metadata: serde_json::Value::Object(metadata_obj),
+                        metadata,
                     },
                     "user_message_session_result_overflow",
                 )
@@ -10051,46 +9840,6 @@ impl SessionActor {
             };
             let tracker = Arc::new(TokenTracker::new());
 
-            // Matrix app-reply hook (see process_inbound for rationale).
-            let app_reply_tools: Arc<HashSet<String>> = Arc::new(
-                agent
-                    .tool_registry()
-                    .names_with_tag("app_reply")
-                    .into_iter()
-                    .collect(),
-            );
-            let channel_is_matrix = status_indicator
-                .as_ref()
-                .map(|si| si.channel().name() == "matrix")
-                .unwrap_or(false);
-            let persist_visible_status = !channel_is_matrix || app_reply_tools.is_empty();
-
-            // ── Per-overflow status indicator (own "✦ Thinking..." message) ──
-            //
-            // PR F (M8.10): bind the overflow turn's cmid to the status
-            // composer so its wire events route to the OVERFLOW
-            // bubble, not whatever sticky/primary turn the chat is
-            // currently on.
-            let status_handle = status_indicator.as_ref().map(|si| {
-                si.start_with_thread(
-                    chat_id.clone(),
-                    &content,
-                    Arc::clone(&tracker),
-                    None,
-                    &user_status_config,
-                    sender_user_id.clone(),
-                    overflow_client_message_id.clone(),
-                    persist_visible_status,
-                )
-            });
-
-            // ── Per-overflow stream reporter (own chat bubble) ──────────────
-            //
-            // M8.10 PR #2: tag every SSE payload emitted by this reporter
-            // with the overflow user's cmid so the web client can route
-            // streaming tokens to the right per-thread bubble. This is the
-            // critical bit that makes overflow stop being a special case —
-            // same code path, same events, just a different thread_id.
             let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
             let overflow_reporter: Arc<dyn octos_agent::ProgressReporter> = Arc::new(
                 crate::stream_reporter::ChannelStreamReporter::new(
@@ -10098,36 +9847,23 @@ impl SessionActor {
                 )
                 .with_thread_id(overflow_client_message_id.clone()),
             );
-
-            // Spawn stream forwarder — edits its OWN message, not the primary's
-            let stream_forwarder = if let Some(ref si) = status_indicator {
-                let fwd_channel = Arc::clone(si.channel());
-                let cancel_status = status_handle.as_ref().map(|h| Arc::clone(&h.cancelled));
-                let status_msg_id = status_handle.as_ref().map(|h| Arc::clone(&h.status_msg_id));
-                let op_updater = status_handle.as_ref().map(|h| h.operation_updater());
-                Some(crate::stream_reporter::spawn_stream_forwarder(
-                    stream_rx,
-                    fwd_channel,
-                    chat_id.clone(),
-                    cancel_status,
-                    status_msg_id,
-                    active_sessions.clone(),
-                    session_key.clone(),
-                    sender_user_id.clone(),
-                    op_updater,
-                    // #649 follow-up (rapid-fire): each overflow turn
-                    // captures its OWN cmid up front so its stream
-                    // forwarder stamps every outbound with it. Without
-                    // this, 5 concurrent rapid-fire overflow forwarders
-                    // fight over the shared sticky map and collapse onto
-                    // the bubble of whichever turn arrived last.
-                    overflow_client_message_id.clone(),
-                    Arc::clone(&app_reply_tools),
-                ))
-            } else {
-                drop(stream_rx);
-                None
-            };
+            // Each overflow turn gets its own bubble and forwarder, stamped
+            // with its own cmid so rapid-fire turns never collapse together.
+            let (status_handle, stream_forwarder) = start_turn_status(
+                status_indicator.as_ref(),
+                &agent,
+                stream_rx,
+                &chat_id,
+                &content,
+                &tracker,
+                None,
+                &user_status_config,
+                &sender_user_id,
+                &overflow_client_message_id,
+                &active_sessions,
+                &session_key,
+                false,
+            );
 
             // ── Run agent with task-local reporter override ─────────────────
             //
@@ -10713,121 +10449,9 @@ impl SessionActor {
         self.agent.llm_provider().ensure_ready().await;
         let history: Vec<Message> = self.context_history_for_agent("pre_turn");
 
-        // Token tracker for status indicator
         let token_tracker = Arc::new(TokenTracker::new());
-
-        // Matrix app-reply hook (see process_inbound_speculative for rationale).
-        let app_reply_tools: Arc<HashSet<String>> = Arc::new(
-            self.agent
-                .tool_registry()
-                .names_with_tag("app_reply")
-                .into_iter()
-                .collect(),
-        );
-        let channel_is_matrix = self
-            .status_indicator
-            .as_ref()
-            .map(|si| si.channel().name() == "matrix")
-            .unwrap_or(false);
-        let persist_visible_status = !channel_is_matrix || app_reply_tools.is_empty();
-
-        // Start status indicator
-        //
-        // PR F (M8.10) — codex review P1 #1: bind the inbound's cmid
-        // to the status composer so its wire events route to the
-        // correct turn under rapid-fire concurrent writes.
-        let status_handle = self.status_indicator.as_ref().map(|si| {
-            let voice_transcript = inbound
-                .metadata
-                .get("voice_transcript")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-
-            si.start_with_thread(
-                self.chat_id.clone(),
-                status_prompt,
-                Arc::clone(&token_tracker),
-                voice_transcript,
-                &self.user_status_config,
-                self.sender_user_id.clone(),
-                client_message_id.clone(),
-                persist_visible_status,
-            )
-        });
-
-        // Set up progressive streaming reporter if we have a channel.
-        //
-        // M8.10 follow-up (#636): bind the inbound's `client_message_id`
-        // to the reporter (matching the speculative-overflow path at
-        // line 4006) so SSE payloads from this serial-delivery path
-        // also carry `thread_id`. Most callers of `process_inbound`
-        // are non-API channels (telegram/etc) where cmid is None, but
-        // the recovery-hint path here is also reached from the API
-        // channel and must thread cmid through for parity.
-        let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
-        let reporter = Arc::new(
-            crate::stream_reporter::ChannelStreamReporter::new(
-                stream_tx
-                    .clone()
-                    .with_cancel_flag(Arc::clone(&self.cancelled)),
-            )
-            .with_thread_id(client_message_id.clone()),
-        );
-        self.agent.set_reporter(reporter);
-
-        // Wire adaptive router status callback for failover notifications
-        if let Some(ref router) = self.adaptive_router {
-            let status_tx = stream_tx.clone();
-            router.set_status_callback(Some(Arc::new(move |message: String| {
-                status_tx.send_noncritical(
-                    crate::stream_reporter::StreamProgressEvent::LlmStatus { message },
-                );
-            })));
-        }
-
-        // Drop the original stream_tx — clones live in reporter + callback.
-        // Without this, the stream forwarder await deadlocks.
-        drop(stream_tx);
-
-        // Set provider layer on the status composer
-        if let Some(ref handle) = status_handle {
-            handle.set_provider(self.agent.provider_name(), self.agent.model_id());
-        }
-
-        // Spawn stream forwarder task — edits a channel message as text arrives.
-        // Only for channels that support message editing/streaming (Discord,
-        // Telegram, Feishu, WeCom bot). Channels without edit support (Slack,
-        // etc.) skip streaming to avoid sending duplicate messages.
-        let stream_forwarder = if let Some(ref si) = self.status_indicator {
-            let channel = Arc::clone(si.channel());
-            if channel.supports_edit() {
-                let cancel_status = status_handle.as_ref().map(|h| Arc::clone(&h.cancelled));
-                let status_msg_id = status_handle.as_ref().map(|h| Arc::clone(&h.status_msg_id));
-                let op_updater = status_handle.as_ref().map(|h| h.operation_updater());
-                Some(crate::stream_reporter::spawn_stream_forwarder(
-                    stream_rx,
-                    channel,
-                    self.chat_id.clone(),
-                    cancel_status,
-                    status_msg_id,
-                    Arc::clone(&self.active_sessions),
-                    self.session_key.clone(),
-                    self.sender_user_id.clone(),
-                    op_updater,
-                    // #649 follow-up (rapid-fire): forward this turn's
-                    // cmid so streaming chunks stamp it on the wire.
-                    client_message_id.clone(),
-                    Arc::clone(&app_reply_tools),
-                ))
-            } else {
-                drop(stream_rx);
-                None
-            }
-        } else {
-            // No channel available — drop the receiver so events are discarded
-            drop(stream_rx);
-            None
-        };
+        let (status_handle, stream_forwarder) =
+            self.begin_turn_stream(&inbound, status_prompt, &client_message_id, &token_tracker);
 
         // Process through agent (potentially long LLM call).
         //
@@ -10906,53 +10530,9 @@ impl SessionActor {
             result.is_ok()
         );
 
-        // Feed latency to the gateway-local observer + (when present)
-        // the AdaptiveRouter's per-session state machine. The gateway
-        // owns the queue_mode flip + "⚡" chat notification (preserves
-        // legacy behavior on single-provider profiles where there is no
-        // router to flip). The router (when present) owns the global
-        // AdaptiveMode flip, decoupled from the gateway-only UX so
-        // `octos serve`'s `run_standalone_turn` benefits from the same
-        // signal.
-        self.responsiveness.record(llm_latency);
-        if let Some(ref router) = self.adaptive_router {
-            let session_id = self.session_key.to_string();
-            router.record_turn_latency(&session_id, llm_latency);
-        }
-        if self.responsiveness.should_activate() {
-            warn!(
-                session = %self.session_key,
-                baseline_ms = ?self.responsiveness.baseline().map(|b| b.as_millis()),
-                latency_ms = llm_latency.as_millis(),
-                consecutive_slow = self.responsiveness.consecutive_slow_count(),
-                "sustained latency degradation detected, activating auto-protection"
-            );
-            self.responsiveness.set_active(true);
-            self.queue_mode = QueueMode::Speculative;
-            if self.adaptive_router.is_some() {
-                let _ = self.out_tx.send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: "⚡ Detected slow responses. Enabling hedge racing + speculative queue — you won't be blocked.".to_string(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: serde_json::json!({}),
-                }).await;
-            }
-        } else if self.responsiveness.should_deactivate() {
-            info!(session = %self.session_key, "provider recovered, reverting to normal mode");
-            self.responsiveness.set_active(false);
-            self.queue_mode = QueueMode::Followup;
-        }
+        self.observe_turn_latency(llm_latency).await;
 
-        // Reset reporter to silent (drop the stream sender → forwarder will finish)
-        self.agent
-            .set_reporter(Arc::new(octos_agent::SilentReporter));
-
-        // Clear adaptive router status callback
-        if let Some(ref router) = self.adaptive_router {
-            router.set_status_callback(None);
-        }
+        self.detach_turn_reporter();
 
         // Wait for stream forwarder to complete and get its result
         let stream_result = if let Some(handle) = stream_forwarder {
@@ -11033,12 +10613,8 @@ impl SessionActor {
                         &conv_response.content,
                     )
                 };
-                // Save all messages from the agent (user msg, tool calls, tool
-                // results, assistant replies) so the full context is preserved
-                // for subsequent calls.
                 {
                     let mut handle = self.session_handle.lock().await;
-                    // Auto-generate summary from first user message
                     {
                         let session = handle.get_or_create();
                         if !is_runtime_internal_inbound
@@ -11049,172 +10625,24 @@ impl SessionActor {
                             session.summary = Some(summary);
                         }
                     }
-
-                    // PR F (M8.10): cache the linear-channel fallback
-                    // once per turn so intermediate Assistant/Tool rows
-                    // share a stable thread_id when no `client_message_id`
-                    // is supplied. See codex's PR-F review P1 #2.
-                    let recovery_linear_fallback: Option<String> = if client_message_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .is_none()
-                    {
-                        Some(fallback_thread_id_for_assistant(&handle.session().messages))
+                    let user_row = if is_runtime_internal_inbound {
+                        TurnUserRow::Skip
                     } else {
-                        None
+                        TurnUserRow::Replace(&persisted_user_content)
                     };
-                    let mut persisted_user_message = false;
-                    for msg in &conv_response.messages {
-                        if turn_persistence_error.is_some() {
-                            break;
-                        }
-                        if is_runtime_internal_inbound
-                            && !persisted_user_message
-                            && msg.role == MessageRole::User
-                        {
-                            persisted_user_message = true;
-                            debug!(
-                                session = %self.session_key,
-                                approval_continuation = is_approval_continuation,
-                                master_continuation = is_master_continuation,
-                                "skipping durable user-row persist for internal continuation"
-                            );
-                            continue;
-                        }
-                        let message_to_save =
-                            if !persisted_user_message && msg.role == MessageRole::User {
-                                persisted_user_message = true;
-                                let mut sanitized = msg.clone();
-                                sanitized.content = persisted_user_content.clone();
-                                // Issue #738 fix: stamp the inbound's
-                                // `client_message_id` onto the persisted user
-                                // Message. The agent's `process_message`
-                                // builds the user Message with
-                                // `client_message_id: None` so without this
-                                // override, recovery turns (whose synthetic
-                                // InboundMessage carries the originating cmid
-                                // in metadata) lose the cmid before reaching
-                                // the SessionHandle — leaving the eventual
-                                // successful retry's deliverables stranded
-                                // under an orphan thread_id with no DOM bubble.
-                                if sanitized.client_message_id.is_none() {
-                                    sanitized.client_message_id = client_message_id.clone();
-                                }
-                                sanitized
-                            } else {
-                                let mut to_save = msg.clone();
-                                // Issue #740 fix: pre-stamp `thread_id` on
-                                // Assistant / Tool messages so the persisted
-                                // JSONL row is pinned to THIS turn's cmid
-                                // rather than letting `add_message_with_seq`
-                                // derive it from the most-recent user in
-                                // history (which can be a sibling rapid-fire
-                                // turn that landed in the JSONL between this
-                                // turn's user persist and assistant persist).
-                                //
-                                // PR F (M8.10): when client_message_id is
-                                // absent (linear channels), use the cached
-                                // recovery_linear_fallback so intermediate
-                                // rows pass the fail-closed split.
-                                if to_save.thread_id.is_none()
-                                    && matches!(
-                                        to_save.role,
-                                        MessageRole::Assistant | MessageRole::Tool
-                                    )
-                                {
-                                    if let Some(ref tid) = client_message_id {
-                                        if !tid.is_empty() {
-                                            to_save.thread_id = Some(tid.clone());
-                                        }
-                                    } else if let Some(ref tid) = recovery_linear_fallback {
-                                        to_save.thread_id = Some(tid.clone());
-                                    }
-                                }
-                                to_save
-                            };
-                        match handle.add_message_with_seq(message_to_save.clone()).await {
-                            Ok(seq) => {
-                                let committed =
-                                    committed_message_or_fallback(&handle, seq, &message_to_save);
-                                record_context_manager_message(
-                                    &self.context_manager,
-                                    &self.session_key,
-                                    &self.data_dir,
-                                    &committed,
-                                    seq,
-                                );
-                            }
-                            Err(e) => {
-                                turn_persistence_error = Some(format!(
-                                    "operation=intermediate_message session={} turn={} role={}: {e:#}",
-                                    self.session_key.0,
-                                    client_message_id.as_deref().unwrap_or("<linear>"),
-                                    msg.role,
-                                ));
-                                warn!(session = %self.session_key, role = ?msg.role, error = %e, "failed to persist message");
-                            }
-                        }
+                    if let Err(error) = self
+                        .persist_turn_messages(
+                            &mut handle,
+                            &conv_response.messages,
+                            user_row,
+                            &final_content,
+                            &conv_response,
+                            client_message_id.as_deref(),
+                        )
+                        .await
+                    {
+                        turn_persistence_error = Some(error);
                     }
-
-                    // The agent's ConversationResponse puts the final assistant
-                    // text in `content` but may not include it as a Message in
-                    // `messages` (EndTurn returns early without appending).
-                    // Persist it explicitly so session history is complete.
-                    if !conv_response.content.is_empty() && turn_persistence_error.is_none() {
-                        // PR A: when we know the originating cmid, build the
-                        // assistant Message via the typed constructor — that
-                        // requires the ThreadId argument at the type level so
-                        // a future regression cannot silently drop the
-                        // pre-stamp. Issue #740 fix: pre-stamp `thread_id`
-                        // from the originating turn's cmid so reload pairs
-                        // the assistant under the correct user bubble.
-                        // Sibling fix to PR #739's M8.9 recovery path.
-                        //
-                        // PR F (M8.10): linear-channel fallback when no
-                        // cmid is present. See site 1 above.
-                        let mut assistant_msg = match client_message_id.as_deref() {
-                            Some(tid) if !tid.is_empty() => Message::assistant_with_thread(
-                                final_content.clone(),
-                                octos_core::ThreadId::new(tid),
-                            ),
-                            _ => {
-                                let tid =
-                                    fallback_thread_id_for_assistant(&handle.session().messages);
-                                Message::assistant_with_thread(
-                                    final_content.clone(),
-                                    octos_core::ThreadId::new(tid),
-                                )
-                            }
-                        };
-                        assistant_msg.reasoning_content = conv_response.reasoning_content.clone();
-                        match handle.add_message_with_seq(assistant_msg.clone()).await {
-                            Ok(seq) => {
-                                let committed =
-                                    committed_message_or_fallback(&handle, seq, &assistant_msg);
-                                record_context_manager_message(
-                                    &self.context_manager,
-                                    &self.session_key,
-                                    &self.data_dir,
-                                    &committed,
-                                    seq,
-                                );
-                            }
-                            Err(e) => {
-                                turn_persistence_error = Some(format!(
-                                    "operation=final_assistant session={} turn={}: {e:#}",
-                                    self.session_key.0,
-                                    client_message_id.as_deref().unwrap_or("<linear>"),
-                                ));
-                                warn!(session = %self.session_key, error = %e, "failed to persist assistant reply");
-                            }
-                        }
-                    }
-
-                    // M16-D2: ContextManager owns production prompt
-                    // compaction. Keep the user-facing session history raw
-                    // here; rewriting it through the legacy in-memory
-                    // compactor would create a second model-context truth and
-                    // force a stale rebuild over the compacted context ledger.
                 }
 
                 // Phase 4: suspend-and-resume human approval (see
@@ -11228,124 +10656,27 @@ impl SessionActor {
                     }
                 }
 
-                // Send reply — always goes to this actor's chat (no race!)
-                let content = display_incomplete(strip_think_tags(&final_content), incomplete);
-
-                let is_cron = inbound.channel == "system" && inbound.sender_id == "cron";
-                let is_silent = content.trim().is_empty()
-                    || content.contains("[SILENT]")
-                    || content.contains("[NO_CHANGE]");
-
-                if turn_persistence_error.is_some() || incomplete || !(is_cron && is_silent) {
-                    let display_content = if content.trim().is_empty() && !is_cron {
-                        tracing::warn!(session = %self.session_key, "LLM returned empty content, sending fallback");
-                        "(The model returned an empty response. Please try again.)".to_string()
-                    } else {
-                        content
-                            .trim_start()
-                            .strip_prefix("[SILENT]")
-                            .or_else(|| content.trim_start().strip_prefix("[NO_CHANGE]"))
-                            .unwrap_or(&content)
-                            .to_string()
-                    };
-
-                    // Prepend thinking content when show_thinking is enabled
-                    let display_content = if self.user_status_config.show_thinking {
-                        let prefix =
-                            format_thinking_prefix(conv_response.reasoning_content.as_deref());
-                        format!("{prefix}{display_content}")
-                    } else {
-                        display_content
-                    };
-
-                    // Append annotation as last line for non-API channels
-                    let display_content = if self.channel != "api" {
-                        if let Some((ref model, tok_in, tok_out, secs)) = annotation_data {
-                            format!(
-                                "{display_content}\n\n{}",
-                                format_annotation(model, tok_in as u64, tok_out as u64, secs)
-                            )
-                        } else {
-                            display_content
-                        }
-                    } else {
-                        display_content
-                    };
-
-                    let display_content = append_history_persistence_warning(
-                        display_content,
-                        turn_persistence_error.as_deref(),
-                    );
-
-                    // If stream forwarder already sent a message AND this session
-                    // is active, do a final edit. When inactive, skip the edit so
-                    // the reply goes through the proxy → pending buffer path.
-                    let session_active = self.is_active().await;
-                    let streamed = if session_active {
-                        if let Some(ref sr) = stream_result {
-                            if let Some(ref mid) = sr.message_id {
-                                if let Some(ref si) = self.status_indicator {
-                                    let _ = si
-                                        .channel()
-                                        .finish_stream(&self.chat_id, mid, &display_content)
-                                        .await;
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-
-                    if !streamed {
-                        // M8.10 PR #2: tag the assistant reply with the
-                        // turn's thread_id so the API channel can stamp
-                        // it onto the SSE `replace` event it emits.
-                        let mut reply_metadata = serde_json::json!({});
-                        mark_incomplete(&mut reply_metadata, incomplete);
-                        if let Some(error) = turn_persistence_error.as_deref() {
-                            mark_history_persistence_failure(&mut reply_metadata, error);
-                        }
-                        if let Some(ref tid) = client_message_id {
-                            if let Some(map) = reply_metadata.as_object_mut() {
-                                map.insert(
-                                    "thread_id".to_string(),
-                                    serde_json::Value::String(tid.clone()),
-                                );
-                            }
-                        }
-                        let _ = self
-                            .out_tx
-                            .send(OutboundMessage {
-                                channel: self.channel.clone(),
-                                chat_id: self.chat_id.clone(),
-                                content: display_content,
-                                reply_to: inbound_message_id.clone(),
-                                media: vec![],
-                                metadata: reply_metadata,
-                            })
-                            .await;
-                    }
-                }
+                self.deliver_turn_reply(
+                    &inbound,
+                    &final_content,
+                    conv_response.reasoning_content.as_deref(),
+                    incomplete,
+                    annotation_data.map(|(model, tok_in, tok_out, secs)| {
+                        (model, u64::from(tok_in), u64::from(tok_out), secs)
+                    }),
+                    turn_persistence_error.as_deref(),
+                    stream_result.as_ref(),
+                    false,
+                    client_message_id.as_deref(),
+                )
+                .await;
             }
             Ok(ConversationOutcome::Failed(e)) => {
                 tracing::error!(session = %self.session_key, error = %e, "agent processing failed");
                 let content = format!("Error: {e}");
-                let _ = persist_terminal_reply_and_fanout(
-                    &self.session_handle,
-                    Some(&self.context_manager),
-                    &self.session_key,
-                    &self.data_dir,
-                    &self.out_tx,
-                    &self.channel,
-                    &self.chat_id,
+                self.fanout_terminal_reply(
                     inbound_message_id.clone(),
                     content,
-                    vec![],
                     client_message_id.as_deref(),
                 )
                 .await;
@@ -11354,17 +10685,9 @@ impl SessionActor {
                 record_timeout("session_turn");
                 tracing::error!(session = %self.session_key, "session processing timed out");
                 let content = "Processing timed out. Please try again.".to_string();
-                let _ = persist_terminal_reply_and_fanout(
-                    &self.session_handle,
-                    Some(&self.context_manager),
-                    &self.session_key,
-                    &self.data_dir,
-                    &self.out_tx,
-                    &self.channel,
-                    &self.chat_id,
+                self.fanout_terminal_reply(
                     inbound_message_id.clone(),
                     content,
-                    vec![],
                     client_message_id.as_deref(),
                 )
                 .await;
@@ -11387,14 +10710,7 @@ impl SessionActor {
             if let Some(usage) = incomplete_usage {
                 mark_incomplete_usage(&mut completion_metadata, &usage);
             }
-            if let Some(ref tid) = client_message_id {
-                if let Some(map) = completion_metadata.as_object_mut() {
-                    map.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(tid.clone()),
-                    );
-                }
-            }
+            set_thread_id(&mut completion_metadata, client_message_id.as_deref());
             if let Some(error) = turn_persistence_error.as_deref() {
                 mark_history_persistence_failure(&mut completion_metadata, error);
             }
@@ -11410,6 +10726,116 @@ impl SessionActor {
                 })
                 .await;
         }
+    }
+}
+
+/// One turn's status bubble plus the forwarder that streams progress into it
+/// (skipped when `require_edit` and the channel cannot edit messages).
+#[allow(clippy::too_many_arguments)]
+fn start_turn_status(
+    status_indicator: Option<&Arc<StatusComposer>>,
+    agent: &Agent,
+    stream_rx: crate::stream_reporter::StreamEventReceiver,
+    chat_id: &str,
+    prompt: &str,
+    tracker: &Arc<TokenTracker>,
+    voice_transcript: Option<String>,
+    user_status_config: &UserStatusConfig,
+    sender_user_id: &Option<String>,
+    thread_id: &Option<String>,
+    active_sessions: &Arc<RwLock<ActiveSessionStore>>,
+    session_key: &SessionKey,
+    require_edit: bool,
+) -> (Option<ComposerHandle>, Option<JoinHandle<StreamResult>>) {
+    let Some(si) = status_indicator else {
+        return (None, None);
+    };
+    // Matrix app-reply hook: tools tagged "app_reply" produce GPU cards that
+    // replace the text reply, so matrix keeps no persistent status message.
+    let app_reply_tools: Arc<HashSet<String>> = Arc::new(
+        agent
+            .tool_registry()
+            .names_with_tag("app_reply")
+            .into_iter()
+            .collect(),
+    );
+    let persist_visible_status = si.channel().name() != "matrix" || app_reply_tools.is_empty();
+    let status_handle = si.start_with_thread(
+        chat_id.to_string(),
+        prompt,
+        Arc::clone(tracker),
+        voice_transcript,
+        user_status_config,
+        sender_user_id.clone(),
+        thread_id.clone(),
+        persist_visible_status,
+    );
+    let channel = Arc::clone(si.channel());
+    if require_edit && !channel.supports_edit() {
+        return (Some(status_handle), None);
+    }
+    let forwarder = crate::stream_reporter::spawn_stream_forwarder(
+        stream_rx,
+        channel,
+        chat_id.to_string(),
+        Some(Arc::clone(&status_handle.cancelled)),
+        Some(Arc::clone(&status_handle.status_msg_id)),
+        Arc::clone(active_sessions),
+        session_key.clone(),
+        sender_user_id.clone(),
+        Some(status_handle.operation_updater()),
+        thread_id.clone(),
+        app_reply_tools,
+    );
+    (Some(status_handle), Some(forwarder))
+}
+
+/// How [`SessionActor::persist_turn_messages`] treats the turn's first user row.
+#[derive(Clone, Copy)]
+enum TurnUserRow<'a> {
+    /// Saved before the agent ran; persist any user rows verbatim.
+    AlreadyPersisted,
+    /// Runtime-internal continuation: never persist it.
+    Skip,
+    /// Persist it with this sanitized content.
+    Replace(&'a str),
+}
+
+/// Metadata announcing a durably persisted user row (`_session_result`), so the
+/// web client can route the turn's streaming events to that row's bubble.
+fn user_session_result_metadata(
+    session_key: &SessionKey,
+    seq: usize,
+    content: &str,
+    timestamp: chrono::DateTime<chrono::Utc>,
+    client_message_id: Option<&str>,
+) -> serde_json::Value {
+    let mut session_result = serde_json::json!({
+        "seq": seq,
+        "role": "user",
+        "content": content,
+        "timestamp": timestamp.to_rfc3339(),
+        "media": Vec::<String>::new(),
+    });
+    let mut metadata = serde_json::json!({});
+    if let Some(topic) = session_key.topic() {
+        metadata["topic"] = serde_json::Value::String(topic.to_string());
+    }
+    metadata["_history_persisted"] = serde_json::Value::Bool(true);
+    if let Some(cmid) = client_message_id {
+        session_result["client_message_id"] = serde_json::Value::String(cmid.to_string());
+    }
+    metadata["_session_result"] = session_result;
+    set_thread_id(&mut metadata, client_message_id);
+    metadata
+}
+
+fn set_thread_id(metadata: &mut serde_json::Value, thread_id: Option<&str>) {
+    if let (Some(tid), Some(map)) = (thread_id, metadata.as_object_mut()) {
+        map.insert(
+            "thread_id".to_string(),
+            serde_json::Value::String(tid.to_string()),
+        );
     }
 }
 
