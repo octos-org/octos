@@ -22,6 +22,14 @@ pub mod telegram_api;
 
 #[cfg(feature = "api")]
 pub mod api_channel;
+#[cfg(any(
+    feature = "line",
+    feature = "dingtalk",
+    feature = "feishu",
+    feature = "qq-bot",
+    feature = "wecom-bot"
+))]
+mod channel_shared;
 #[cfg(feature = "dingtalk")]
 pub mod dingtalk_channel;
 #[cfg(feature = "discord")]
