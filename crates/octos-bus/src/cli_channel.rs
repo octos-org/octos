@@ -29,7 +29,7 @@ impl CliChannel {
         }
     }
 
-    pub fn is_exit_command(input: &str) -> bool {
+    pub(crate) fn is_exit_command(input: &str) -> bool {
         matches!(
             input.trim().to_ascii_lowercase().as_str(),
             "quit" | "exit" | "/quit" | "/exit" | ":q"

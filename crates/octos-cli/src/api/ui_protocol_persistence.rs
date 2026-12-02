@@ -165,14 +165,7 @@ fn editable_delivery_media(root: &Path, media: &[String]) -> bool {
             let path = Path::new(reference);
             path.starts_with(root)
                 && octos_agent::tools::refuse_git_internal_path(path).is_ok()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ["md", "markdown", "csv"]
-                            .iter()
-                            .any(|format| ext.eq_ignore_ascii_case(format))
-                    })
+                && octos_bus::session::delivery::edit_format(path, true).is_some()
         })
 }
 

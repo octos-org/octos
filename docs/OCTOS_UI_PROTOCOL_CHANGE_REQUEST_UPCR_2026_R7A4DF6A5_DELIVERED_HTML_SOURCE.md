@@ -19,3 +19,5 @@ With both features, `session/delivered_text/open` can return `format: "html"` fo
 Source selection uses coordinates in the opened revision. The client presents literal source and diffs as text. Any rendered preview retains its existing opaque sandbox and content policy. Selecting, requesting suggestions and rejecting leave the original untouched. Applying a selection calls the base conditional save once.
 
 Exercise old client/new server, new client/old server, and a connection negotiating both features. Check exact bytes after a selective edit, the edit receipt, replay of an identical save and refusal after a revision or permission change. Verify that a delivered HTML preview stays available on a server that only implements the base format set.
+
+The local Unix WebSocket implementation negotiates the HTML flag per connection. The storage transaction checks the verified origin format before starting a publication. HTML delivered before the server recorded its workspace provenance stays preview-only. A fresh delivery establishes that provenance. Recovery uses the original transaction when completing a published edit.

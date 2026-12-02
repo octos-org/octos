@@ -5,7 +5,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use octos_bus::session::delivery::{
     DeliveryEditRequest, DeliveryEditResult, DeliveryWorkspace, EditError, EditingWorkspace,
-    MAX_EDIT_BYTES,
+    MAX_EDIT_BYTES, edit_format,
 };
 
 use octos_core::ui_protocol::delivered_text::{Open, Save};
@@ -84,6 +84,7 @@ pub(super) async fn rpc(
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
     connection_profile: Option<&str>,
+    allow_html: bool,
 ) -> Result<Value, RpcError> {
     if !ws.server_owns_turns() {
         return Err(rpc_error(EditError::Denied));
@@ -100,6 +101,7 @@ pub(super) async fn rpc(
             .decode(p.content_base64)
             .map_err(|_| rpc_error(EditError::InvalidContent))?;
         let req = DeliveryEditRequest {
+            allow_html,
             reference: p.reference.clone(),
             expected_revision: p.expected_revision,
             operation_id: p.operation_id,
@@ -132,6 +134,9 @@ pub(super) async fn rpc(
         .is_bound_or_refused()
     {
         return Err(rpc_error(EditError::Denied));
+    }
+    if edit_format(Path::new(&reference), allow_html).is_none() {
+        return Err(rpc_error(EditError::Ineligible));
     }
     if let Some(req) = save.as_ref()
         && let Some(done) = auth
@@ -186,18 +191,8 @@ pub(super) async fn rpc(
     if octos_agent::tools::refuse_git_internal_path(&origin.relative).is_err() {
         return Err(rpc_error(EditError::Ineligible));
     }
-    let format = match origin
-        .relative
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "md" | "markdown" => "markdown",
-        "csv" => "csv",
-        _ => return Err(rpc_error(EditError::Ineligible)),
-    };
+    let format = edit_format(&origin.relative, allow_html)
+        .ok_or_else(|| rpc_error(EditError::Ineligible))?;
     let snap = origin
         .snapshot(workspace.workspace(), &key, &reference)
         .map_err(|e| {
