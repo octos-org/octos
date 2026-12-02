@@ -67,7 +67,7 @@ tar xzf "octos-bundle-${TARGET}.tar.gz" -C ~/.octos/bin
 git clone https://github.com/octos-org/octos
 cd octos
 
-# 推荐：规范特性集（与 scripts/milestone-ci.sh 一致）。
+# 推荐：规范特性集。
 # 包含 REST API + 仪表板（`octos serve`）以及常用的消息渠道适配器——
 # 这是 CI 所构建的集合。（发布工作流使用相近的集合；确切的发布特性
 # 请查看 .github/workflows。）如需其他渠道（slack、email、matrix、

@@ -547,8 +547,8 @@ type OnFailureCallback = Box<dyn Fn(&SpawnOnlyFailureSignal) + Send + Sync>;
 // `large_enum_variant`: the `Failed` variant carries a
 // [`SpawnOnlyFailureSignal`], which holds a `serde_json::Value`
 // (`tool_input`). When any workspace crate enables serde_json's
-// `preserve_order` feature (the `octos acp` bridge's `agent-client-protocol`
-// dependency requires it, and Cargo unifies features workspace-wide),
+// `preserve_order` feature (octos-cli does, and Cargo unifies features
+// workspace-wide),
 // `Value::Object` switches from `BTreeMap` to `IndexMap` and the struct grows
 // past the lint's threshold. Boxing the payload here would ripple through the
 // `pub` API and every match site for a terminal (cold) event; the size
