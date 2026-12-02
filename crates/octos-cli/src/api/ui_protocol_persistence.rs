@@ -116,11 +116,31 @@ pub(super) async fn persist_send_file_delivery(
             Message::assistant_with_thread(msg.content, octos_core::ThreadId::new(thread_id));
         message.media = msg.media;
         let committed_message = message.clone();
-        let committed_seq = sessions
-            .lock()
-            .await
-            .add_message_with_seq(session_id, message)
-            .await
+        let mut sessions = sessions.lock().await;
+        #[cfg(unix)]
+        let append = if let Ok(Some(chat)) = &chat
+            && let Some(stamp) = msg
+                .metadata
+                .get(octos_core::gateway::DeliveryFileStamp::METADATA_KEY)
+            && editable_delivery_media(&chat.root, &message.media)
+        {
+            match serde_json::from_value(stamp.clone()) {
+                Ok(stamp) => {
+                    sessions
+                        .add_workspace_delivery(session_id, message, chat.root.clone(), stamp)
+                        .await
+                }
+                Err(error) => {
+                    warn!(%error, "invalid internal delivery stamp; recording download only");
+                    sessions.add_message_with_seq(session_id, message).await
+                }
+            }
+        } else {
+            sessions.add_message_with_seq(session_id, message).await
+        };
+        #[cfg(not(unix))]
+        let append = sessions.add_message_with_seq(session_id, message).await;
+        let committed_seq = append
             .inspect_err(|error| {
                 tracing::warn!(session = %session_id.0, error = %error, "send_file persist failed");
             })
@@ -134,4 +154,90 @@ pub(super) async fn persist_send_file_delivery(
     } else {
         persist.await
     }
+}
+
+/// Downloadable files may also come from profile resources, uploads or
+/// managed artifact storage. Those paths have no workspace edit provenance.
+#[cfg(unix)]
+fn editable_delivery_media(root: &Path, media: &[String]) -> bool {
+    !media.is_empty()
+        && media.iter().all(|reference| {
+            let path = Path::new(reference);
+            path.starts_with(root)
+                && octos_agent::tools::refuse_git_internal_path(path).is_ok()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ["md", "markdown", "csv"]
+                            .iter()
+                            .any(|format| ext.eq_ignore_ascii_case(format))
+                    })
+        })
+}
+
+pub(super) fn merge_appui_out_of_band_row(
+    manager: &mut ContextManager,
+    session_id: &SessionKey,
+    message: &Message,
+    seq: usize,
+    source_event_kind: &str,
+) {
+    // An external record is not a turn boundary: unlike background rows it
+    // must never close the receiving ledger's open tool interactions.
+    let ids = if source_event_kind == EXTERNAL_RECORD_EVENT_KIND {
+        manager.record_external_message_merging_prompt_equivalent(message, seq)
+    } else {
+        manager.record_persisted_message_merging_prompt_equivalent(message, seq)
+    };
+    manager.mark_source_event_kind(&ids, source_event_kind);
+    debug!(
+        session = %session_id.0,
+        seq,
+        generated_items = ids.len(),
+        "appui context manager recorded background row"
+    );
+}
+
+/// Record an out-of-band `session/append_message` row (UPCR-2026-042) into
+/// the session's AppUI context view, tagged `external_record`. Mirrors the
+/// background-row recording path (live manager first, durable snapshot
+/// otherwise) minus the per-turn fallback: a session with neither a live
+/// manager nor a snapshot has nothing to keep in sync — its next bootstrap
+/// reads the durable transcript, which already contains the row.
+pub(super) fn record_appui_context_manager_external_record(
+    data_dir: &Path,
+    session_id: &SessionKey,
+    message: &Message,
+    seq: usize,
+) -> Result<(), String> {
+    if let Some(live) = live_appui_session_context_manager(session_id) {
+        let mut manager = live.lock().unwrap_or_else(|error| error.into_inner());
+        merge_appui_out_of_band_row(
+            &mut manager,
+            session_id,
+            message,
+            seq,
+            EXTERNAL_RECORD_EVENT_KIND,
+        );
+        publish_appui_context_status(session_id, &manager);
+        persist_appui_context_snapshot(data_dir, session_id, &manager)?;
+        return Ok(());
+    }
+    let persist_lock = appui_context_persist_lock(session_id);
+    let _persist_guard = persist_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(mut manager) = load_context_manager_snapshot(data_dir, &session_id.to_string())? {
+        merge_appui_out_of_band_row(
+            &mut manager,
+            session_id,
+            message,
+            seq,
+            EXTERNAL_RECORD_EVENT_KIND,
+        );
+        publish_appui_context_status(session_id, &manager);
+        persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)?;
+    }
+    Ok(())
 }

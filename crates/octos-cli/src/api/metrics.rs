@@ -103,39 +103,6 @@ pub struct OperatorSummarySourceInput {
     pub metrics_text: Option<String>,
 }
 
-pub fn build_operator_summary(metrics_text: &str) -> OperatorSummary {
-    let samples = parse_metric_samples(metrics_text);
-    let (available, totals, breakdowns) = build_operator_summary_parts(&samples);
-
-    OperatorSummary {
-        available,
-        collection: empty_collection(),
-        totals,
-        breakdowns,
-        sources: Vec::new(),
-    }
-}
-
-pub fn build_operator_summary_from_texts<I, S>(metrics_texts: I) -> OperatorSummary
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let samples = metrics_texts
-        .into_iter()
-        .flat_map(|text| parse_metric_samples(text.as_ref()))
-        .collect::<Vec<_>>();
-    let (available, totals, breakdowns) = build_operator_summary_parts(&samples);
-
-    OperatorSummary {
-        available,
-        collection: empty_collection(),
-        totals,
-        breakdowns,
-        sources: Vec::new(),
-    }
-}
-
 pub fn build_operator_summary_from_sources<I>(sources: I) -> OperatorSummary
 where
     I: IntoIterator<Item = OperatorSummarySourceInput>,
@@ -223,20 +190,6 @@ where
         totals,
         breakdowns,
         sources: source_rows,
-    }
-}
-
-fn empty_collection() -> OperatorSummaryCollection {
-    OperatorSummaryCollection {
-        running_gateways: 0,
-        configuration_error_gateways: 0,
-        gateways_with_api_port: 0,
-        gateways_missing_api_port: 0,
-        scrape_failures: 0,
-        sources_observed: 0,
-        sources_with_metrics: 0,
-        sources_without_metrics: 0,
-        partial: false,
     }
 }
 
@@ -496,38 +449,6 @@ fn build_breakdowns(samples: &[ParsedMetricSample]) -> BTreeMap<String, Vec<Valu
             ),
         ),
     ])
-}
-
-/// Operator-facing cost rollup exposed alongside the summary. Consumed
-/// by the admin dashboard to show a per-contract spend breakdown from
-/// the ledger. Construction is isolated behind a pure function so it
-/// remains unit-testable without touching redb.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct OperatorContractCostSummary {
-    pub contract_id: String,
-    pub dispatch_count: u64,
-    pub tokens_in: u64,
-    pub tokens_out: u64,
-    pub cost_usd: f64,
-}
-
-/// Convert [`octos_agent::ContractCostRollup`] records into the
-/// serialized dashboard shape. The conversion is deliberately
-/// one-way so the API layer stays decoupled from the ledger crate's
-/// internal types.
-pub fn operator_contract_cost_summary(
-    rollups: &[octos_agent::ContractCostRollup],
-) -> Vec<OperatorContractCostSummary> {
-    rollups
-        .iter()
-        .map(|rollup| OperatorContractCostSummary {
-            contract_id: rollup.contract_id.clone(),
-            dispatch_count: rollup.dispatch_count,
-            tokens_in: rollup.tokens_in,
-            tokens_out: rollup.tokens_out,
-            cost_usd: rollup.cost_usd,
-        })
-        .collect()
 }
 
 fn total_for_metric(samples: &[ParsedMetricSample], metric: &str) -> u64 {
@@ -937,21 +858,6 @@ pub fn record_tool_call(name: &str, success: bool, duration_secs: f64) {
 pub fn record_llm_tokens(direction: &str, count: u32) {
     counter!("octos_llm_tokens_total", "direction" => direction.to_string())
         .increment(u64::from(count));
-}
-
-/// Record a content-classified smart routing decision (M6.6).
-///
-/// Increments `octos_routing_decision_total{tier, lane}`. `lane` is optional —
-/// the classifier emits decisions before lane selection, so callers either
-/// pass the lane they ultimately picked or `None` to record as `"unset"`.
-pub fn record_routing_decision(tier: &str, lane: Option<&str>) {
-    let lane_label = lane.unwrap_or("unset").to_string();
-    counter!(
-        "octos_routing_decision_total",
-        "tier" => tier.to_string(),
-        "lane" => lane_label,
-    )
-    .increment(1);
 }
 
 /// Decorator that records Prometheus metrics for progress events,

@@ -15,7 +15,9 @@ use serde_json::json;
 
 use super::AppState;
 use super::admin::ProfileResponse;
-use super::handlers::response_path_for_profile_file;
+use super::handlers::{
+    is_local_request_host, request_host, response_path_for_profile_file, strip_port_from_host,
+};
 use crate::profiles::{ChannelCredentials, UserProfile, is_display_secret_value, mask_secrets};
 use crate::user_store::{User, UserRole};
 
@@ -73,22 +75,6 @@ pub(crate) fn scoped_host_allows_profile_id(
     scoped_profile_id == candidate_profile_id
 }
 
-fn request_host(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get("host"))?
-        .to_str()
-        .ok()?
-        .split(',')
-        .next()?
-        .trim()
-        .to_ascii_lowercase();
-    if raw.is_empty() {
-        return None;
-    }
-    Some(strip_port_from_host(&raw).to_string())
-}
-
 /// The endpoint URL a scanning client should dial: original authority
 /// (host AND port — `request_host` strips the port, which would send
 /// scanners to :80/:443, codex P2) plus `X-Forwarded-Proto` when a
@@ -121,22 +107,6 @@ fn request_endpoint(headers: &HeaderMap) -> Option<String> {
         }
     });
     Some(format!("{scheme}://{authority}"))
-}
-
-fn strip_port_from_host(host: &str) -> &str {
-    if let Some(stripped) = host.strip_prefix('[') {
-        return stripped.split(']').next().unwrap_or(host);
-    }
-
-    if host.matches(':').count() == 1 {
-        return host.split(':').next().unwrap_or(host);
-    }
-
-    host
-}
-
-fn is_local_request_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
 fn resolve_routed_profile_id_candidate(state: &AppState, candidate: &str) -> Option<String> {

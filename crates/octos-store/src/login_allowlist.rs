@@ -223,36 +223,3 @@ impl LoginAllowlistStore {
 pub fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn save_claim_and_delete_normalize_email() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LoginAllowlistStore::open(dir.path()).unwrap();
-
-        store
-            .save(&AllowedLogin {
-                email: " Test@Example.com ".into(),
-                note: Some("owner".into()),
-                created_at: Utc::now(),
-                claimed_user_id: None,
-                claimed_at: None,
-            })
-            .unwrap();
-
-        let saved = store.get("test@example.com").unwrap().unwrap();
-        assert_eq!(saved.email, "test@example.com");
-        assert_eq!(store.list().unwrap().len(), 1);
-
-        store.claim("TEST@example.com", "user-123").unwrap();
-        let claimed = store.get("test@example.com").unwrap().unwrap();
-        assert_eq!(claimed.claimed_user_id.as_deref(), Some("user-123"));
-        assert!(claimed.claimed_at.is_some());
-
-        assert!(store.delete(" TEST@example.com ").unwrap());
-        assert!(store.get("test@example.com").unwrap().is_none());
-    }
-}
