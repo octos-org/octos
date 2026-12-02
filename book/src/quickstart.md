@@ -68,8 +68,8 @@ octos serve
 ```
 
 The built-in operator **admin dashboard** stays available at
-`http://localhost:50080/admin/`. The octos-web SPA previously embedded at
-`/app/` is deprecated and is no longer the recommended entry point — use
+`http://localhost:50080/admin/`. The octos-web SPA that used to be embedded at
+`/app/` has been removed — use
 **[Octoscode Web](https://github.com/octos-org/octoscode-web)** as the browser
 client (see its
 [getting-started guide](https://github.com/octos-org/octoscode-web/blob/main/docs/getting-started.md))

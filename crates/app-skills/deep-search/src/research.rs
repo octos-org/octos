@@ -112,17 +112,7 @@ impl Options {
     /// Languages to search in: the requested ones, else a guess from the
     /// query script, else "provider default" (`None`).
     pub fn search_langs(&self, query: &str) -> Vec<Option<String>> {
-        let mut langs: Vec<Option<String>> = if self.filters.langs.is_empty() {
-            vec![octos_research::lang::guess_from_script(query).map(String::from)]
-        } else {
-            self.filters.langs.iter().cloned().map(Some).collect()
-        };
-        for l in self.query_by_lang.keys() {
-            if !langs.iter().flatten().any(|x| x == l) {
-                langs.push(Some(l.clone()));
-            }
-        }
-        langs
+        octos_research::lang::search_langs(&self.filters.langs, &self.query_by_lang, query)
     }
 
     /// The query for one language round.
@@ -530,7 +520,7 @@ async fn run_provider(
         Provider::Keenable => {
             // Keenable fetches a query that is a bare URL instead of searching it, and
             // returns that page with a `warning`. That is not a search, so skip it.
-            if is_bare_url_query(query) {
+            if octos_research::serp::is_bare_url_query(query) {
                 return Err("Keenable skipped: the query is a URL, not search terms".to_string());
             }
             let text = get_text(
@@ -700,13 +690,6 @@ pub(crate) fn parse_tavily(text: &str) -> Result<ProviderOut, String> {
         answer,
         ..Default::default()
     })
-}
-
-/// True when the whole query is one http(s) URL.
-fn is_bare_url_query(query: &str) -> bool {
-    let query = query.trim();
-    (query.starts_with("http://") || query.starts_with("https://"))
-        && !query.chars().any(char::is_whitespace)
 }
 
 /// Keenable request body. Default snippets run to several KB, so `snippet_max_length` bounds
