@@ -189,6 +189,15 @@ const IN_FLIGHT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 /// the turn that owns it on ANY exit path (return, error, cancellation).
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
+/// One active speculative-overflow task; frees its slot when dropped.
+struct OverflowSlot(Arc<std::sync::atomic::AtomicU32>);
+
+impl Drop for OverflowSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -2544,14 +2553,24 @@ async fn snapshot_workspace_turn_for_path(
     }
 }
 
-async fn emit_workspace_snapshot_notice(
+/// Snapshot the workspace after a turn and tell the user when versioning or
+/// contract validation failed.
+#[allow(clippy::too_many_arguments)]
+async fn snapshot_workspace_turn_and_notify(
+    session_key: &SessionKey,
+    workspace_root: std::path::PathBuf,
+    turn_summary: &str,
     out_tx: &mpsc::Sender<OutboundMessage>,
     channel: &str,
     chat_id: &str,
     reply_to: Option<String>,
     sender_user_id: Option<&str>,
-    content: String,
 ) {
+    let Some(content) =
+        snapshot_workspace_turn_for_path(session_key, workspace_root, turn_summary).await
+    else {
+        return;
+    };
     let _ = out_tx
         .send(OutboundMessage {
             channel: channel.to_string(),
@@ -5567,23 +5586,17 @@ impl SessionActor {
         turn_summary: &str,
         reply_to: Option<String>,
     ) {
-        if let Some(notice) = snapshot_workspace_turn_for_path(
+        snapshot_workspace_turn_and_notify(
             &self.session_key,
             self.user_workspace.clone(),
             turn_summary,
+            &self.out_tx,
+            &self.channel,
+            &self.chat_id,
+            reply_to,
+            self.sender_user_id.as_deref(),
         )
-        .await
-        {
-            emit_workspace_snapshot_notice(
-                &self.out_tx,
-                &self.channel,
-                &self.chat_id,
-                reply_to,
-                self.sender_user_id.as_deref(),
-                notice,
-            )
-            .await;
-        }
+        .await;
     }
 
     /// Check if this session is currently the active session for its chat.
@@ -8659,6 +8672,41 @@ impl SessionActor {
             .await;
     }
 
+    /// Close a turn: workspace snapshot, turn-end hook, reset cancellation
+    /// (only after the agent could observe it), and on the API channel the
+    /// thread-tagged `_completion` marker that ends the SSE stream.
+    async fn finish_turn(
+        &self,
+        status_prompt: &str,
+        reply_to: Option<String>,
+        mut completion_meta: serde_json::Value,
+        client_message_id: Option<&str>,
+        persistence_error: Option<&str>,
+    ) {
+        self.snapshot_workspace_turn_if_needed(status_prompt, reply_to)
+            .await;
+        self.emit_turn_end_hook(status_prompt).await;
+        self.cancelled.store(false, Ordering::Release);
+        if self.channel != "api" {
+            return;
+        }
+        set_thread_id(&mut completion_meta, client_message_id);
+        if let Some(error) = persistence_error {
+            mark_history_persistence_failure(&mut completion_meta, error);
+        }
+        let _ = self
+            .out_tx
+            .send(OutboundMessage {
+                channel: self.channel.clone(),
+                chat_id: self.chat_id.clone(),
+                content: String::new(),
+                reply_to: None,
+                media: vec![],
+                metadata: completion_meta,
+            })
+            .await;
+    }
+
     /// Persist and fan out the reply for a failed (`Some(error)`) or
     /// timed-out (`None`) turn.
     async fn reply_turn_failure(
@@ -9406,38 +9454,14 @@ impl SessionActor {
             }
         }
 
-        self.snapshot_workspace_turn_if_needed(status_prompt, inbound_message_id.clone())
-            .await;
-        self.emit_turn_end_hook(status_prompt).await;
-
-        // Reset per-session cancellation flag so the next message starts fresh.
-        // This must happen AFTER the agent finishes, so it has had a chance to
-        // observe the shutdown signal during its iteration loop.
-        self.cancelled.store(false, Ordering::Release);
-
-        // M8.10 PR #2: tag the completion event with this turn's thread_id
-        // (= the user message's client_message_id) so ApiChannel can stamp
-        // it onto the SSE `done` payload. Applied uniformly across success,
-        // error, and timeout branches above.
-        set_thread_id(&mut completion_meta, client_message_id.as_deref());
-        if let Some(error) = turn_persistence_error.as_deref() {
-            mark_history_persistence_failure(&mut completion_meta, error);
-        }
-
-        // Send completion marker so the API channel can close the SSE stream.
-        if self.channel == "api" {
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: completion_meta,
-                })
-                .await;
-        }
+        self.finish_turn(
+            status_prompt,
+            inbound_message_id.clone(),
+            completion_meta,
+            client_message_id.as_deref(),
+            turn_persistence_error.as_deref(),
+        )
+        .await;
     }
 
     /// Spawn a full agent task for an overflow message (with tools).
@@ -9473,6 +9497,8 @@ impl SessionActor {
             return;
         }
         self.active_overflow_tasks.fetch_add(1, Ordering::Release);
+        // Released on every exit path of the spawned task below.
+        let overflow_slot = OverflowSlot(Arc::clone(&self.active_overflow_tasks));
 
         info!(
             session = %self.session_key,
@@ -9486,7 +9512,6 @@ impl SessionActor {
         let agent = Arc::clone(&self.agent);
         let session_handle = Arc::clone(&self.session_handle);
         let context_manager = Arc::clone(&self.context_manager);
-        let overflow_counter = Arc::clone(&self.active_overflow_tasks);
         let out_tx = self.out_tx.clone();
         let channel = self.channel.clone();
         let chat_id = self.chat_id.clone();
@@ -9518,6 +9543,7 @@ impl SessionActor {
         let overflow_usage_profile_id = self.usage_profile_id.clone();
 
         tokio::spawn(async move {
+            let _overflow_slot = overflow_slot;
             // Save user message to history first so it survives even if the
             // primary turn or this overflow agent fails — preserves the user's
             // query in the session log no matter what.
@@ -9792,22 +9818,17 @@ impl SessionActor {
                     session = %session_key,
                     "overflow task cancelled by command, suppressing response"
                 );
-                if let Some(notice) =
-                    snapshot_workspace_turn_for_path(&session_key, user_workspace.clone(), &content)
-                        .await
-                {
-                    emit_workspace_snapshot_notice(
-                        &out_tx,
-                        &channel,
-                        &chat_id,
-                        overflow_reply_to.clone(),
-                        sender_user_id.as_deref(),
-                        notice,
-                    )
-                    .await;
-                }
-                // Still decrement and return — skip sending any reply.
-                overflow_counter.fetch_sub(1, Ordering::Release);
+                snapshot_workspace_turn_and_notify(
+                    &session_key,
+                    user_workspace.clone(),
+                    &content,
+                    &out_tx,
+                    &channel,
+                    &chat_id,
+                    overflow_reply_to.clone(),
+                    sender_user_id.as_deref(),
+                )
+                .await;
                 return;
             }
 
@@ -9837,12 +9858,6 @@ impl SessionActor {
                                 metadata: serde_json::json!({}),
                             })
                             .await;
-                        // Decrement before the early return, like the
-                        // workspace-snapshot path above. Otherwise this
-                        // speculative-overflow task leaks an active-task slot,
-                        // permanently inflating the counter and eventually
-                        // blocking master continuations / new overflow turns.
-                        overflow_counter.fetch_sub(1, Ordering::Release);
                         return;
                     }
                     let final_content = if incomplete {
@@ -10095,21 +10110,17 @@ impl SessionActor {
                 }
             }
 
-            if let Some(notice) =
-                snapshot_workspace_turn_for_path(&session_key, user_workspace, &content).await
-            {
-                emit_workspace_snapshot_notice(
-                    &out_tx,
-                    &channel,
-                    &chat_id,
-                    overflow_reply_to.clone(),
-                    sender_user_id.as_deref(),
-                    notice,
-                )
-                .await;
-            }
-            // Decrement active overflow counter
-            overflow_counter.fetch_sub(1, Ordering::Release);
+            snapshot_workspace_turn_and_notify(
+                &session_key,
+                user_workspace,
+                &content,
+                &out_tx,
+                &channel,
+                &chat_id,
+                overflow_reply_to.clone(),
+                sender_user_id.as_deref(),
+            )
+            .await;
         });
     }
 
@@ -10479,38 +10490,19 @@ impl SessionActor {
             }
         }
 
-        self.snapshot_workspace_turn_if_needed(status_prompt, inbound_message_id.clone())
-            .await;
-        self.emit_turn_end_hook(status_prompt).await;
-
-        // Reset per-session cancellation flag so the next message starts fresh.
-        self.cancelled.store(false, Ordering::Release);
-
-        // Send completion marker so the API channel can close the SSE stream.
-        if self.channel == "api" {
-            // M8.10 PR #2: tag the completion with the turn's thread_id
-            // so ApiChannel stamps it onto the SSE `done` payload.
-            let mut completion_metadata = serde_json::json!({"_completion": true});
-            mark_incomplete(&mut completion_metadata, incomplete);
-            if let Some(usage) = incomplete_usage {
-                mark_incomplete_usage(&mut completion_metadata, &usage);
-            }
-            set_thread_id(&mut completion_metadata, client_message_id.as_deref());
-            if let Some(error) = turn_persistence_error.as_deref() {
-                mark_history_persistence_failure(&mut completion_metadata, error);
-            }
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: completion_metadata,
-                })
-                .await;
+        let mut completion_meta = serde_json::json!({"_completion": true});
+        mark_incomplete(&mut completion_meta, incomplete);
+        if let Some(usage) = incomplete_usage {
+            mark_incomplete_usage(&mut completion_meta, &usage);
         }
+        self.finish_turn(
+            status_prompt,
+            inbound_message_id.clone(),
+            completion_meta,
+            client_message_id.as_deref(),
+            turn_persistence_error.as_deref(),
+        )
+        .await;
     }
 }
 
