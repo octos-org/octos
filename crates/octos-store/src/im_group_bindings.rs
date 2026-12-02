@@ -295,17 +295,26 @@ impl GroupBindings {
         })
     }
 
-    pub fn claim(&self, message: &Message<'_>, now: DateTime<Utc>) -> Result<Decision> {
-        if !valid_group(message.group)
-            || !identifier(message.sender_id)
-            || !identifier(message.id)
-            || message.sent_at > now
-            || now.signed_duration_since(message.sent_at) >= MESSAGE_TTL
+    pub fn claim(&self, message: &Message<'_>) -> Result<Decision> {
+        self.claim_with_clock(message, Utc::now)
+    }
+
+    fn claim_with_clock(
+        &self,
+        message: &Message<'_>,
+        clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> Result<Decision> {
+        if !valid_group(message.group) || !identifier(message.sender_id) || !identifier(message.id)
         {
             return Ok(Decision::Ignore);
         }
         self.write(|table, expiry| {
-            if load::<DateTime<Utc>>(table, "message_clock")?.is_some_and(|seen| now < seen) {
+            // This sample must follow writer acquisition, just like the persisted clock update.
+            let now = clock();
+            if message.sent_at > now
+                || now.signed_duration_since(message.sent_at) >= MESSAGE_TTL
+                || load::<DateTime<Utc>>(table, "message_clock")?.is_some_and(|seen| now < seen)
+            {
                 return Ok(Decision::Ignore);
             }
             save(table, "message_clock", &now)?;
