@@ -8,10 +8,10 @@ For the background-task delivery model used by web chat, see [SESSION_EVENT_ARCH
 For the next hardening/generalization round after the runtime refactor, see [OCTOS_RUNTIME_PHASE2.md](OCTOS_RUNTIME_PHASE2.md).
 
 **Workspace members**:
-- **23 octos-* crates**:
+- **21 octos-* crates**:
   - Foundation and integrations: `octos-core`, `octos-diagnostics`, `octos-research`, `octos-plugin`, `octos-sandbox`
   - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`, `octos-swarm`
-  - Host and execution: `octos-cli`, `octos-server` (**scaffold only**), `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`, `octos-dora-mcp`
+  - Host and execution: `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
   - Bindings: `octos-ffi`, `octos-uniffi`, `octos-pyo3`, `octos-wasm`
 - **15 app-skill workspace crates**, of which **9 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
   - **Bundled (9)**: news, deep-search, deep-crawl, send-email, account-manager, time (binary `clock`), weather, smart-home, skill-evolve
@@ -31,11 +31,9 @@ octos-cli ──→ octos-agent ──→ octos-bus ──→ octos-core
     ├─→ octos-services / octos-store ───────────┤
     ├─→ octos-fleet / octos-fleet-worker        │
     └─→ octos-workflows / octos-swarm           │
-
-octos-server: manifest and feature scaffold only; no runtime modules and no consumers
 ```
 
-`octos-agent → octos-bus` and `octos-ffi → octos-cli` are present in the current graph, not desired target-state dependencies. `octos-server` must not be described as an extracted server until real runtime modules move into it.
+`octos-agent → octos-bus` and `octos-ffi → octos-cli` are present in the current graph, not desired target-state dependencies.
 
 ---
 
@@ -1741,4 +1739,4 @@ Highlights of the current suite:
 - **Security**: sandbox path injection, env sanitization, SSRF blocking, symlink rejection (O_NOFOLLOW), private IP detection, dedup overflow, tool argument size limits, session segment rolling and load budget, circuit breaker threshold edge cases, MCP schema validation, prompt-injection corpus (67 cases)
 - **Channel**: allowed_senders, message parsing, dedup logic, email address extraction, Matrix MSC4357 finish_stream
 
-Local CI: `./scripts/ci.sh` (mirrors GitHub Actions + focused subsystem tests). See [TESTING.md](./TESTING.md).
+CI: see [TESTING.md](./TESTING.md).
