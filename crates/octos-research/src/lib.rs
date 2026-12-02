@@ -37,6 +37,7 @@ pub mod providers;
 #[cfg(all(feature = "fetch", feature = "extract"))]
 pub mod reader;
 pub mod robots;
+pub mod serp;
 pub mod text;
 pub mod throttle;
 #[cfg(all(feature = "metasearch", feature = "extract"))]

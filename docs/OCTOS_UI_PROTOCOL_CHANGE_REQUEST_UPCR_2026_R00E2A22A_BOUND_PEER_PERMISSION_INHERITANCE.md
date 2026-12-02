@@ -10,7 +10,7 @@ It preserves the read-only default of a chat. Later changes to the parent's
 selection apply to future children. Only legacy bindings without a snapshot
 resolve their recorded parent in that profile.
 
-An explicit session selection takes precedence on reconnect. Terminal peers,
-persistent terminal goals and ACP sessions retain their saved selection when
-opened again. An explicit terminal permission change still applies through the
-existing permission update method.
+An explicit session selection takes precedence on reconnect. Terminal peers and
+persistent terminal goals retain their saved selection when opened again.
+An explicit terminal permission change still applies through the existing
+permission update method.

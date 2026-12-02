@@ -32883,6 +32883,7 @@ async fn handle_session_btw(
 #[derive(Debug, Clone, Copy)]
 struct HydrateIncludeSet {
     messages: bool,
+    complete_messages: bool,
     threads: bool,
     turns: bool,
     pending_approvals: bool,
@@ -32894,6 +32895,7 @@ impl HydrateIncludeSet {
             // Empty / absent = include all (UPCR-2026-009).
             return Self {
                 messages: true,
+                complete_messages: false,
                 threads: true,
                 turns: true,
                 pending_approvals: true,
@@ -32901,6 +32903,7 @@ impl HydrateIncludeSet {
         }
         let mut set = Self {
             messages: false,
+            complete_messages: false,
             threads: false,
             turns: false,
             pending_approvals: false,
@@ -32908,6 +32911,10 @@ impl HydrateIncludeSet {
         for token in include {
             match token.as_str() {
                 hydrate_sections::MESSAGES => set.messages = true,
+                hydrate_sections::COMPLETE_MESSAGES => {
+                    set.messages = true;
+                    set.complete_messages = true;
+                }
                 hydrate_sections::THREADS => set.threads = true,
                 hydrate_sections::TURNS => set.turns = true,
                 hydrate_sections::PENDING_APPROVALS => set.pending_approvals = true,

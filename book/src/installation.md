@@ -72,7 +72,7 @@ the v2.1.0 Chat-workspace layout constraints are in
 git clone https://github.com/octos-org/octos
 cd octos
 
-# Recommended: canonical feature set (matches scripts/milestone-ci.sh).
+# Recommended: canonical feature set.
 # Includes the REST API + dashboard (`octos serve`) and the common
 # messaging channel adapters — this is the set CI builds. (Release
 # workflows use a similar set; check .github/workflows for the exact
