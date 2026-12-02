@@ -813,6 +813,24 @@ impl PromptContextManager for SessionActorPromptContextBridge {
     }
 }
 
+/// A text-only outbound (no media).
+fn text_outbound(
+    channel: impl Into<String>,
+    chat_id: impl Into<String>,
+    content: impl Into<String>,
+    reply_to: Option<String>,
+    metadata: serde_json::Value,
+) -> OutboundMessage {
+    OutboundMessage {
+        channel: channel.into(),
+        chat_id: chat_id.into(),
+        content: content.into(),
+        reply_to,
+        media: vec![],
+        metadata,
+    }
+}
+
 /// `thread_id` for an Assistant row lacking one: latest User's, else a new UUIDv7.
 /// Only valid for linear single-channel foreground turns.
 fn fallback_thread_id_for_assistant(history: &[Message]) -> String {
@@ -2182,14 +2200,13 @@ async fn snapshot_workspace_turn_and_notify(
         return;
     };
     let _ = out_tx
-        .send(OutboundMessage {
-            channel: channel.to_string(),
-            chat_id: chat_id.to_string(),
+        .send(text_outbound(
+            channel.to_string(),
+            chat_id.to_string(),
             content,
             reply_to,
-            media: vec![],
-            metadata: system_notice_metadata(sender_user_id),
-        })
+            system_notice_metadata(sender_user_id),
+        ))
         .await;
 }
 
@@ -2521,14 +2538,13 @@ impl ActorRegistry {
                     }
                     let _ = self
                         .out_tx
-                        .send(OutboundMessage {
-                            channel: reply_channel.to_string(),
-                            chat_id: reply_chat_id.to_string(),
-                            content: "⏳ Still processing, your message is queued...".to_string(),
-                            reply_to: None,
-                            media: vec![],
-                            metadata: system_notice_metadata(queued.sender_user_id.as_deref()),
-                        })
+                        .send(text_outbound(
+                            reply_channel.to_string(),
+                            reply_chat_id.to_string(),
+                            "⏳ Still processing, your message is queued...",
+                            None,
+                            system_notice_metadata(queued.sender_user_id.as_deref()),
+                        ))
                         .await;
                     let _ = tx.send(queued.message).await;
                     return;
@@ -2714,22 +2730,21 @@ impl ActorRegistry {
         } else {
             metadata["error"] = "session_actor_starting".into();
         }
-        let outbound = OutboundMessage {
-            channel: reply_channel,
-            chat_id: reply_chat_id,
-            content: if is_api {
+        let outbound = text_outbound(
+            reply_channel,
+            reply_chat_id,
+            if is_api {
                 String::new()
             } else {
                 format!("⏳ {reason}")
             },
-            reply_to: if is_api {
+            if is_api {
                 inbound.and_then(|message| message.message_id.clone())
             } else {
                 None
             },
-            media: vec![],
             metadata,
-        };
+        );
         match self.out_tx.try_send(outbound) {
             Ok(()) => drop(delivery_permit),
             Err(mpsc::error::TrySendError::Full(outbound)) => {
@@ -4092,14 +4107,13 @@ async fn outbound_forwarder(
                     &my_topic
                 };
                 let _ = out_tx
-                    .send(OutboundMessage {
-                        channel: channel.clone(),
-                        chat_id: chat_id.clone(),
-                        content: format!("📌 {topic_label} finished. /s {topic_label} to view."),
-                        reply_to: None,
-                        media: vec![],
-                        metadata: system_notice_metadata(sender_user_id.as_deref()),
-                    })
+                    .send(text_outbound(
+                        channel.clone(),
+                        chat_id.clone(),
+                        format!("📌 {topic_label} finished. /s {topic_label} to view."),
+                        None,
+                        system_notice_metadata(sender_user_id.as_deref()),
+                    ))
                     .await;
             }
         }
@@ -4180,14 +4194,13 @@ async fn forward_router_failovers(
         }
         last_push = Some(now);
 
-        let outbound = OutboundMessage {
-            channel: channel.clone(),
-            chat_id: chat_id.clone(),
-            content: format_failover_push(&event),
-            reply_to: None,
-            media: vec![],
-            metadata: serde_json::json!({}),
-        };
+        let outbound = text_outbound(
+            channel.clone(),
+            chat_id.clone(),
+            format_failover_push(&event),
+            None,
+            serde_json::json!({}),
+        );
         if out_tx.send(outbound).await.is_err() {
             debug!(session = %session_key, "outbound channel closed; failover forwarder exiting");
             break;
@@ -5951,24 +5964,14 @@ impl SessionActor {
 
     /// Send a command reply, stamping `thread_id` from `current_command_cmid` when set.
     async fn send_reply(&self, content: &str) {
+        let cmid = self
+            .current_command_cmid
+            .as_deref()
+            .filter(|cmid| !cmid.is_empty());
         let mut reply_metadata = serde_json::json!({});
+        set_thread_id(&mut reply_metadata, cmid);
         let mut completion_metadata = serde_json::json!({"_completion": true});
-        if let Some(cmid) = self.current_command_cmid.as_deref() {
-            if !cmid.is_empty() {
-                if let serde_json::Value::Object(ref mut m) = reply_metadata {
-                    m.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(cmid.to_string()),
-                    );
-                }
-                if let serde_json::Value::Object(ref mut m) = completion_metadata {
-                    m.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(cmid.to_string()),
-                    );
-                }
-            }
-        }
+        set_thread_id(&mut completion_metadata, cmid);
 
         self.send_outbound(content.to_string(), None, reply_metadata)
             .await;
@@ -6453,14 +6456,7 @@ impl SessionActor {
             let _ = send_outbound_with_timeout(
                 &self.session_key,
                 &self.out_tx,
-                OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata,
-                },
+                text_outbound(&self.channel, &self.chat_id, String::new(), None, metadata),
                 "user_message_session_result_forced_background",
             )
             .await;
@@ -6561,18 +6557,17 @@ impl SessionActor {
         });
         if let Err(send_error) = self
             .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content: if self.channel == "api" {
+            .send(text_outbound(
+                &self.channel,
+                &self.chat_id,
+                if self.channel == "api" {
                     String::new()
                 } else {
                     message
                 },
-                reply_to: inbound.message_id.clone(),
-                media: vec![],
+                inbound.message_id.clone(),
                 metadata,
-            })
+            ))
             .await
         {
             warn!(session = %self.session_key, %send_error, "could not deliver session admission error");
@@ -6849,14 +6844,13 @@ impl SessionActor {
     ) {
         let _ = self
             .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
+            .send(text_outbound(
+                &self.channel,
+                &self.chat_id,
                 content,
                 reply_to,
-                media: vec![],
                 metadata,
-            })
+            ))
             .await;
     }
 
@@ -7534,14 +7528,13 @@ impl SessionActor {
             let reply_to = msg.message_id.clone();
             tokio::spawn(async move {
                 let _ = out_tx
-                    .send(OutboundMessage {
+                    .send(text_outbound(
                         channel,
                         chat_id,
-                        content: "I'm currently handling several tasks. Please wait a moment and try again.".to_string(),
+                        "I'm currently handling several tasks. Please wait a moment and try again.",
                         reply_to,
-                        media: vec![],
-                        metadata: serde_json::json!({}),
-                    })
+                        serde_json::json!({}),
+                    ))
                     .await;
             });
             return;
@@ -7615,14 +7608,13 @@ impl SessionActor {
                 let _ = send_outbound_with_timeout(
                     &session_key,
                     &out_tx,
-                    OutboundMessage {
-                        channel: channel.clone(),
-                        chat_id: chat_id.clone(),
-                        content: String::new(),
-                        reply_to: None,
-                        media: vec![],
+                    text_outbound(
+                        channel.clone(),
+                        chat_id.clone(),
+                        String::new(),
+                        None,
                         metadata,
-                    },
+                    ),
                     "user_message_session_result_overflow",
                 )
                 .await;
@@ -7765,17 +7757,15 @@ impl SessionActor {
                     // No approval store here; tell the user to retry instead of dropping silently.
                     if conv_response.pending_approval.is_some() {
                         let _ = out_tx
-                            .send(OutboundMessage {
-                                channel: channel.clone(),
-                                chat_id: chat_id.clone(),
-                                content: "This request needs a human approval, which is not \
+                            .send(text_outbound(
+                                channel.clone(),
+                                chat_id.clone(),
+                                "This request needs a human approval, which is not \
                                           supported for concurrent turns. Please send it again \
-                                          after the current turn finishes."
-                                    .to_string(),
-                                reply_to: None,
-                                media: vec![],
-                                metadata: serde_json::json!({}),
-                            })
+                                          after the current turn finishes.",
+                                None,
+                                serde_json::json!({}),
+                            ))
                             .await;
                         return;
                     }
@@ -7905,14 +7895,13 @@ impl SessionActor {
                         // completes.
                         set_thread_id(&mut metadata, overflow_client_message_id.as_deref());
                         let _ = out_tx
-                            .send(OutboundMessage {
-                                channel: channel.clone(),
-                                chat_id: chat_id.clone(),
-                                content: outbound_content,
-                                reply_to: overflow_reply_to.clone(),
-                                media: vec![],
+                            .send(text_outbound(
+                                channel.clone(),
+                                chat_id.clone(),
+                                outbound_content,
+                                overflow_reply_to.clone(),
                                 metadata,
-                            })
+                            ))
                             .await;
                     }
                 }
