@@ -14,7 +14,7 @@ HASH_WORDS = r"sha256|fingerprint|checksum|digest"
 HASH_OK_PATHS = r"auth|crypto|oauth|secret|signature|signing|updater|download|webhook|release|install|ci-budget-check"
 CEREMONY = {"gate", "latch", "receipt", "evidence", "attestation", "provenance", "contract", "enforcer", "preflight", "ratchet",
             "guard", "guardrail", "barrier", "sentinel", "audit", "ledger", "proof", "manifest", "verifier", "invariant",
-            "checkpoint"}
+            "checkpoint", "fence"}
 # Self-checks: inode comparisons and confirm/authorized/marker files written and read back.
 SELF_CHECK = r"\.ino\(\)|\binode\b|\.(confirm|confirmed|authorized|approved|marker)[\"'`]|\b(marker|confirm)_file\b"
 errors = []

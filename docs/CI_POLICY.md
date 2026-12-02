@@ -74,7 +74,7 @@ JSON, images and `crates/octos-cli/static/`.
    `*.approved`, `*.marker` names, `marker_file`).
 9. No new file, struct, enum, trait or mod named with Gate, Guard, Guardrail,
    Barrier, Sentinel, Audit, Ledger, Proof, Manifest, Verifier, Invariant,
-   Checkpoint, Latch, Receipt, Evidence, Attestation, Provenance, Contract,
+   Checkpoint, Fence, Latch, Receipt, Evidence, Attestation, Provenance, Contract,
    Enforcer, Preflight or Ratchet (plurals too). No label exempts it: rename
    or delete and resubmit.
 10. Only @BH3GEI, @anantheparty, @ymote and @alan0x add new files under
