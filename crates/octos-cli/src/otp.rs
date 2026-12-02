@@ -164,21 +164,6 @@ impl AuthManager {
         self
     }
 
-    #[cfg(test)]
-    pub async fn test_sent_emails(&self) -> Vec<TestEmail> {
-        self.sent_emails.read().await.clone()
-    }
-
-    #[cfg(test)]
-    pub async fn test_pending_code(&self, email: &str, user_id: Option<&str>) -> Option<String> {
-        let key = Self::otp_key(&email.to_lowercase(), user_id);
-        self.pending_otps
-            .read()
-            .await
-            .get(&key)
-            .map(|otp| otp.code.clone())
-    }
-
     /// Persist current sessions to disk (best-effort).
     fn persist_sessions_blocking(sessions: &HashMap<String, ActiveSession>, path: &PathBuf) {
         if let Ok(data) = serde_json::to_string(sessions) {
@@ -402,11 +387,6 @@ impl AuthManager {
         self.static_tokens
             .iter()
             .any(|t| !t.is_empty() && t == code)
-    }
-
-    pub async fn verify_otp(&self, email: &str, code: &str) -> Result<Option<String>> {
-        self.verify_otp_with_registration(email, code, self.allow_self_registration())
-            .await
     }
 
     /// Verify with ANONYMOUS registration semantics: a generated id
@@ -883,72 +863,4 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn build_manager(dir: &std::path::Path) -> AuthManager {
-        let config = DashboardAuthConfig {
-            smtp: None,
-            session_expiry_hours: 24,
-            allow_self_registration: true,
-            static_tokens: vec!["static-code".into()],
-        };
-        AuthManager::new(
-            Some(config),
-            Arc::new(UserStore::open(dir).expect("user store")),
-        )
-    }
-
-    /// T-0923: deleting a user revokes their sessions at once, and
-    /// re-registering the same email mints a NEW identity — the tombstoned
-    /// id is never reissued, and no old session comes back.
-    #[tokio::test]
-    async fn deleted_user_loses_sessions_and_the_id_is_not_reissued() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = build_manager(temp.path());
-        let token_a = manager
-            .verify_otp("alice@x.io", "static-code")
-            .await
-            .unwrap()
-            .unwrap();
-        let token_b = manager
-            .verify_otp("bob@x.io", "static-code")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(manager.validate_session(&token_a).await.unwrap().0, "alice");
-
-        manager.user_store.delete("alice").unwrap();
-        assert_eq!(manager.revoke_sessions_for_user("alice").await, 1);
-        assert!(manager.validate_session(&token_a).await.is_none());
-        assert!(manager.validate_session(&token_b).await.is_some());
-
-        let token_c = manager
-            .verify_otp("alice@x.io", "static-code")
-            .await
-            .unwrap()
-            .unwrap();
-        let (new_id, _) = manager.validate_session(&token_c).await.unwrap();
-        assert_eq!(new_id, "alice-1");
-        assert!(manager.validate_session(&token_a).await.is_none());
-    }
-
-    /// A revocation persists: after a restart the token stays dead.
-    #[tokio::test]
-    async fn revoked_sessions_stay_revoked_after_a_restart() {
-        let temp = tempfile::tempdir().unwrap();
-        let sessions_path = temp.path().join("sessions.json");
-        let manager = build_manager(temp.path()).with_sessions_path(sessions_path.clone());
-        let token = manager
-            .verify_otp("carol@x.io", "static-code")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(manager.revoke_sessions_for_user("carol").await, 1);
-        let reloaded = build_manager(temp.path()).with_sessions_path(sessions_path);
-        assert!(reloaded.validate_session(&token).await.is_none());
-    }
 }

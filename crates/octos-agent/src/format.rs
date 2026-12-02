@@ -65,12 +65,12 @@ use crate::subprocess_env::{EnvAllowlist, sanitize_command_env};
 ///
 /// Unix keeps 5s, where rustfmt returns in well under a second.
 #[cfg(not(windows))]
-pub const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Windows counterpart of [`FORMAT_TIMEOUT`] — see that constant for why the
 /// budget differs by platform.
 #[cfg(windows)]
-pub const FORMAT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const FORMAT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Byte cap for the formatted-content echo appended to the tool output.
 /// Larger files are truncated at a UTF-8 boundary with a marker; the LLM can
@@ -79,7 +79,7 @@ const MAX_FORMATTED_ECHO_BYTES: usize = 16 * 1024;
 
 /// A language formatter octos knows how to invoke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FormatterKind {
+pub(crate) enum FormatterKind {
     /// Rust — `rustfmt --edition 2024 <file>`.
     Rustfmt,
     /// JavaScript / TypeScript — `prettier --write <file>`.
@@ -92,7 +92,7 @@ pub enum FormatterKind {
 
 /// Concrete command line for a formatter invocation (file path appended last).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FormatterCommand {
+pub(crate) struct FormatterCommand {
     /// Binary name looked up on PATH (`which` / `where`).
     pub program: String,
     /// Arguments placed before the target file path.
@@ -102,7 +102,7 @@ pub struct FormatterCommand {
 impl FormatterKind {
     /// Detect the formatter for a file by extension (ASCII case-insensitive).
     /// `None` for unknown extensions or extension-less files.
-    pub fn for_path(path: &Path) -> Option<Self> {
+    pub(crate) fn for_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
             "rs" => Some(Self::Rustfmt),
@@ -152,7 +152,7 @@ impl FormatterKind {
 
 /// Outcome of one post-edit formatting attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FormatOutcome {
+pub(crate) enum FormatOutcome {
     /// No formatter is mapped for this file's extension.
     NoFormatter,
     /// The formatter binary is not on PATH — silently skipped.
@@ -209,7 +209,7 @@ fn build_command(cmd: &FormatterCommand, file: &Path) -> Command {
 }
 
 /// Format a single file with its extension-mapped formatter, if any.
-pub async fn format_file(path: &Path) -> FormatOutcome {
+pub(crate) async fn format_file(path: &Path) -> FormatOutcome {
     let Some(kind) = FormatterKind::for_path(path) else {
         return FormatOutcome::NoFormatter;
     };
@@ -281,7 +281,7 @@ pub(crate) async fn format_file_with_command(
 ///
 /// `written` is the content the tool just wrote — compared against the
 /// re-read to decide whether the formatter changed anything.
-pub async fn post_edit_format_note(path: &Path, written: &str) -> Option<String> {
+pub(crate) async fn post_edit_format_note(path: &Path, written: &str) -> Option<String> {
     let outcome = format_file(path).await;
     note_for_outcome(path, written, outcome).await
 }

@@ -24,6 +24,10 @@ use super::*;
 /// Whoever sent a request, as far as the service needs to know: who it is,
 /// how a durable event reaches it, and what runs the turns it starts.
 pub(super) trait TurnCaller {
+    fn notification_identity(&self) -> Option<&AuthIdentity> {
+        None
+    }
+
     /// Runs this caller's admitted turns and delivers their events.
     type Runner: TurnRunner;
 
@@ -33,6 +37,10 @@ pub(super) trait TurnCaller {
 
     /// An external client of `octos serve --host-managed` (UPCR-2026-036).
     fn is_external(&self) -> bool;
+
+    fn can_answer_chat_connector(&self) -> bool {
+        false
+    }
 
     /// The work-secret grant generation this caller was admitted under.
     fn ingress_generation(&self) -> Option<u64>;
@@ -75,6 +83,9 @@ pub(super) struct TurnRun {
 }
 
 impl TurnCaller for WsConnection {
+    fn notification_identity(&self) -> Option<&AuthIdentity> {
+        self.notification_identity.as_ref()
+    }
     type Runner = WsConnection;
 
     fn connection_id(&self) -> ConnectionId {
@@ -83,6 +94,11 @@ impl TurnCaller for WsConnection {
 
     fn is_external(&self) -> bool {
         WsConnection::is_external(self)
+    }
+
+    fn can_answer_chat_connector(&self) -> bool {
+        let features = self.snapshot_live_features();
+        self.server_owns_turns() && features.chat_connector_consent && features.typed_approvals
     }
 
     fn ingress_generation(&self) -> Option<u64> {
@@ -155,6 +171,8 @@ pub(super) async fn run_admitted_turn(connection: Arc<dyn TurnConnection>, run: 
         // #436 — regular user turns already persist their prompt
         // (they are not internal continuations); no override needed.
         false,
+        // UPCR-2026-RF506E103 — the user's own prompt is not a record.
+        None,
         // #436 P1 #2 — regular turns don't gate completion on dispatch.
         None,
         // OLP-CTRL 回合 4 — an interactive turn is never a steer
@@ -534,6 +552,7 @@ impl<'a> SessionTurnService<'a> {
         #[cfg(any(test, feature = "transport-test-fixtures"))]
         let fixture = m9_protocol_fixture_for_prompt(&prompt);
         let mut background_profile = None;
+        let mut notification_profile = None;
         #[cfg(any(test, feature = "transport-test-fixtures"))]
         let is_fixture = fixture.is_some();
         #[cfg(not(any(test, feature = "transport-test-fixtures")))]
@@ -575,6 +594,15 @@ impl<'a> SessionTurnService<'a> {
                 )));
             };
             background_profile = Some(profile_runtime.profile_id.clone());
+            if state.host_managed.is_none()
+                && caller.ingress_generation().is_none()
+                && params.session_id.topic().is_none()
+            {
+                notification_profile = Some((
+                    profile_runtime.profile_id.clone(),
+                    profile_runtime.data_dir.clone(),
+                ));
+            }
             if let Err(error) = require_recovered_scoped_session_open(
                 state,
                 ledger,
@@ -663,12 +691,30 @@ impl<'a> SessionTurnService<'a> {
         // (abort paths fire it).
         let turn_cancel = tokio_util::sync::CancellationToken::new();
         let turn_cancel_for_agent = turn_cancel.clone();
+        let notification_watch = notification_profile.and_then(|(profile, data_dir)| match ledger
+            .notifications
+            .prepare(
+                state,
+                contracts,
+                &profile,
+                &data_dir,
+                &params.session_id,
+                &params.turn_id,
+            ) {
+            Ok(watch) => watch,
+            Err(error) => {
+                tracing::warn!(%error,"could not bind notifications to admitted turn");
+                None
+            }
+        });
         let runner = caller.turn_runner();
         let handle = tokio::spawn(async move {
             let _cache_reservation = cache_reservation;
             let Ok(background_work) = start_rx.await else {
                 return;
             };
+            let _notification_watch =
+                notification_watch.map(|watch| ledger_for_turn.notifications.activate(watch));
             runner
                 .run(TurnRun {
                     state: state_for_turn,
@@ -1032,6 +1078,15 @@ impl<'a> SessionTurnService<'a> {
             )));
         }
 
+        let link = notification_rpc::approval_link(
+            state,
+            ledger,
+            caller.notification_identity(),
+            connection_profile_id,
+            &params,
+        )
+        .await
+        .map_err(Refused::Error)?;
         let session_id = params.session_id.clone();
         let scope_string = params.approval_scope.clone();
         // FIX-01: `ApprovalDecision` is non-Copy because of the `Unknown(String)`
@@ -1041,31 +1096,39 @@ impl<'a> SessionTurnService<'a> {
         let decision = params.decision.clone();
 
         let mut decided_event = None;
-        let outcome =
-            match contracts
-                .approvals
-                .respond_with_context_and_persist(params.clone(), |outcome| {
-                    let tool_name = outcome.context.as_ref().map(|ctx| ctx.tool_name.clone());
-                    let event = crate::api::ui_protocol_approvals::build_decided_event(
-                        &params,
-                        outcome,
-                        connection_profile_id.unwrap_or(""),
-                        Utc::now(),
-                    );
-                    emit_approval_decided(caller, ledger, &event, tool_name.as_deref())?;
-                    decided_event = Some(event);
-                    Ok::<(), SendError>(())
-                }) {
-                Ok(outcome) => outcome,
-                Err(crate::contracts::approvals::ApprovalRespondPersistError::Rpc(error)) => {
-                    return Err(Refused::Error(error));
+        let outcome = match contracts.approvals.respond_from(
+            params.clone(),
+            state.host_managed.is_none() && caller.can_answer_chat_connector(),
+            |outcome| {
+                if let Some(link) = &link {
+                    link.check(state, outcome.context.as_ref().map(|ctx| &ctx.turn_id))?;
                 }
-                Err(crate::contracts::approvals::ApprovalRespondPersistError::Persist(error)) => {
-                    return Err(Refused::Error(RpcError::internal_error(format!(
-                        "approval/decided durable append failed: {error:?}"
-                    ))));
-                }
-            };
+                let tool_name = outcome.context.as_ref().map(|ctx| ctx.tool_name.clone());
+                let event = crate::api::ui_protocol_approvals::build_decided_event(
+                    &params,
+                    outcome,
+                    connection_profile_id.unwrap_or(""),
+                    Utc::now(),
+                );
+                emit_approval_decided(caller, ledger, &event, tool_name.as_deref()).map_err(
+                    |error| {
+                        RpcError::internal_error(format!(
+                            "approval/decided durable append failed: {error:?}"
+                        ))
+                    },
+                )?;
+                decided_event = Some(event);
+                Ok::<(), RpcError>(())
+            },
+        ) {
+            Ok(outcome) => outcome,
+            Err(crate::contracts::approvals::ApprovalRespondPersistError::Rpc(error)) => {
+                return Err(Refused::Error(error));
+            }
+            Err(crate::contracts::approvals::ApprovalRespondPersistError::Persist(error)) => {
+                return Err(Refused::Error(error));
+            }
+        };
         let tool_name = outcome.context.as_ref().map(|ctx| ctx.tool_name.clone());
         let event = decided_event.expect("successful guarded respond records its decided event");
 

@@ -3,7 +3,7 @@
 //! visibility per turn, routing to the host (`peer/tool/call` →
 //! `peer/tool/result`), timeouts, and risk gating through the existing
 //! approval path.
-use super::tests::test_support::{RawRpc, stub_reply, stub_tool_call};
+use super::tests::test_support::{RawRpc, stub_reply, stub_tool_call, ws_connection_for_test};
 use super::*;
 
 use crate::peers::host_tools::{apply_session_host_tools, resolve_session_host_tools};
@@ -112,26 +112,21 @@ async fn fixture_with(setup: impl FnOnce(&mut AppState)) -> Fx {
     }
 }
 
-fn ws_connection_for_test(capacity: usize) -> (WsConnection, mpsc::Receiver<WsMessage>) {
-    let (tx, rx) = mpsc::channel(capacity);
-    (WsConnection::new(tx), rx)
-}
-
 fn rpc(method: &str, params: Value) -> RpcRequest<Value> {
     RpcRequest::new("host-1".to_string(), method, params)
 }
 
 /// Stage the News app peer; returns its host token.
-async fn prepare_news(fx: &Fx) -> String {
+async fn prepare_news(state: &Arc<AppState>, system: &SessionKey, apps: &Path) -> String {
     let result = raw_peer_prepare(
-        &fx.state,
+        state,
         &rpc(
             APPUI_METHOD_PEER_PREPARE,
             json!({
                 "brief": "You are the News app's assistant.",
                 "names": ["News"],
-                "cwd": fx.apps.join("news").to_string_lossy(),
-                "session_id": fx.system,
+                "cwd": apps.join("news").to_string_lossy(),
+                "session_id": system,
                 "memory_namespace": "app/news/acct-1",
                 "resume": true,
             }),
@@ -316,7 +311,7 @@ fn audit_rows(fx: &Fx) -> Vec<Value> {
 #[tokio::test]
 async fn should_time_out_and_cancel_a_call_the_host_never_answers() {
     let fx = fixture().await;
-    let token = prepare_news(&fx).await;
+    let token = prepare_news(&fx.state, &fx.system, &fx.apps).await;
     let key = peer_key(&fx);
     let (ws, mut rx) = ws_connection_for_test(32);
     register(
@@ -412,7 +407,7 @@ async fn wait_for_pending(
 #[tokio::test]
 async fn should_run_a_destructive_tool_only_after_the_persons_approval() {
     let fx = fixture().await;
-    let token = prepare_news(&fx).await;
+    let token = prepare_news(&fx.state, &fx.system, &fx.apps).await;
     let key = peer_key(&fx);
     let (ws, rx) = ws_connection_for_test(32);
     register(&fx, &ws, &token, json!({ "tools": [mail_send()] })).unwrap();
@@ -517,7 +512,7 @@ fn rpc_error_kind(message: WsMessage) -> Value {
 #[tokio::test]
 async fn should_never_answer_or_remember_a_host_tool_approval_by_scope() {
     let fx = fixture().await;
-    let token = prepare_news(&fx).await;
+    let token = prepare_news(&fx.state, &fx.system, &fx.apps).await;
     let key = peer_key(&fx);
     let (ws, rx) = ws_connection_for_test(32);
     register(&fx, &ws, &token, json!({ "tools": [mail_send()] })).unwrap();
@@ -707,24 +702,7 @@ async fn e2e_fixture(llm: Arc<dyn octos_llm::LlmProvider>, tools: Value) -> E2e 
     let apps = tmp.path().join("apps");
     std::fs::create_dir_all(apps.join("news")).unwrap();
     let system = SessionKey::with_profile_topic("dev", "api", &host_chat(), "system");
-    let prepared = raw_peer_prepare(
-        &state,
-        &rpc(
-            APPUI_METHOD_PEER_PREPARE,
-            json!({
-                "brief": "You are the News app's assistant.",
-                "names": ["News"],
-                "cwd": apps.join("news").to_string_lossy(),
-                "session_id": system,
-                "memory_namespace": "app/news/acct-1",
-                "resume": true,
-            }),
-        ),
-        None,
-    )
-    .await
-    .expect("prepare");
-    let token = prepared["host_token"].as_str().unwrap().to_owned();
+    let token = prepare_news(&state, &system, &apps).await;
     let (ws, rx) = ws_connection_for_test(256);
     let mut params = json!({"session_id": system, "peer": "news", "host_token": token});
     for (key, value) in tools.as_object().unwrap() {
@@ -807,7 +785,7 @@ fn external_ws(capacity: usize) -> (WsConnection, mpsc::Receiver<WsMessage>) {
 #[tokio::test]
 async fn should_refuse_host_tool_registration_and_results_when_the_connection_is_external() {
     let fx = fixture().await;
-    let token = prepare_news(&fx).await;
+    let token = prepare_news(&fx.state, &fx.system, &fx.apps).await;
     let params = json!({
         "session_id": fx.system,
         "peer": "news",
@@ -858,7 +836,7 @@ async fn should_refuse_host_tool_registration_and_results_when_the_connection_is
 #[tokio::test]
 async fn should_never_give_an_external_turn_a_host_routed_tool_when_one_is_registered() {
     let fx = fixture().await;
-    let token = prepare_news(&fx).await;
+    let token = prepare_news(&fx.state, &fx.system, &fx.apps).await;
     let key = peer_key(&fx);
     let (host_ws, _host_rx) = ws_connection_for_test(8);
     register(
@@ -916,7 +894,7 @@ async fn should_never_give_an_external_turn_a_host_routed_tool_when_one_is_regis
 #[tokio::test]
 async fn should_answer_a_host_tool_approval_only_on_its_connection_when_turn_ids_collide() {
     let fx = fixture().await;
-    let token = prepare_news(&fx).await;
+    let token = prepare_news(&fx.state, &fx.system, &fx.apps).await;
     let key = peer_key(&fx);
     let (host_ws, _host_rx) = ws_connection_for_test(64);
     register(&fx, &host_ws, &token, json!({ "tools": [mail_send()] })).unwrap();
@@ -950,6 +928,7 @@ async fn should_answer_a_host_tool_approval_only_on_its_connection_when_turn_ids
             &peers_root(&fx),
             "news",
         )),
+        None,
     );
     assert!(crate::peers::host_tools::host_approval_visible(
         &approval_id.0.to_string(),
@@ -1338,6 +1317,29 @@ fn sharing_context(e: &E2e, context_id: &str) -> SessionKey {
     serde_json::from_value(opened["session_id"].clone()).unwrap()
 }
 
+#[tokio::test]
+async fn peer_and_context_remember_that_the_parent_used_the_default() {
+    use crate::runtime::session_permissions::{
+        load_session_permission, persist_session_permission,
+    };
+    let e = e2e_fixture(Arc::new(RecordingLlm::default()), json!({"tools": []})).await;
+    let peer = shared_peer(&e);
+    let context = sharing_context(&e, "draft");
+    for (parent, child) in [(&e.system, &peer), (&peer, &context)] {
+        persist_session_permission(
+            &e.data_dir,
+            Some("dev"),
+            parent,
+            StoredSessionPermissionProfile::chat_default(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_session_permission(&e.data_dir, Some("dev"), child).unwrap(),
+            None
+        );
+    }
+}
+
 /// Every file under `root` whose bytes contain `needle`.
 fn files_containing(root: &Path, needle: &str) -> Vec<PathBuf> {
     let mut hits = Vec::new();
@@ -1692,22 +1694,6 @@ impl octos_llm::LlmProvider for LaneLlm {
     }
 }
 
-/// Wait (bounded) until `session` has a pending approval in `contracts`.
-async fn wait_for_pending_approval(
-    contracts: &UiProtocolContractStores,
-    session: &SessionKey,
-) -> Vec<ApprovalRequestedEvent> {
-    let deadline = std::time::Instant::now() + TURN_ARRIVAL_BUDGET;
-    while std::time::Instant::now() < deadline {
-        let pending = contracts.approvals.pending_for_session(session);
-        if !pending.is_empty() {
-            return pending;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("the turn never asked for an approval");
-}
-
 /// Wait (bounded) until the turn's live draft holds `needle`.
 ///
 /// The draft is appended by the turn-loop task as it consumes the turn's
@@ -1767,7 +1753,7 @@ async fn should_show_the_person_lane_a_system_agent_turn_waiting_for_approval() 
         )
         .await
     );
-    let pending = wait_for_pending_approval(&contracts, &peer).await;
+    let pending = wait_for_pending(&contracts, &peer).await;
     // The approval being pending does not imply the streamed text has been
     // folded into the live draft (different tasks, see `wait_for_live_draft`).
     wait_for_live_draft(&peer, &input_turn, "Sending the mail now.").await;

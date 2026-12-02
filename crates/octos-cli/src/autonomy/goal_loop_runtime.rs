@@ -267,8 +267,8 @@ pub enum GoalVerifierFailureKind {
     /// the agent can self-correct next turn.
     InvalidResponse,
     /// The verifier answered `NOT_DONE: <reason>` — a *semantic* verdict
-    /// that the objective is not yet met. Never retried; `missing_evidence`
-    /// carries what the verifier found lacking.
+    /// that the objective is not yet met. Never retried; the reason carries
+    /// what the verifier found lacking.
     InsufficientEvidence,
 }
 
@@ -289,16 +289,8 @@ impl fmt::Display for GoalVerifierFailureKind {
     }
 }
 
-/// Ledger `outcome` value: the failure kinds plus the success value, so a
-/// `Done` verdict is representable in the persistent verifier ledger.
-pub const GOAL_VERIFIER_OUTCOME_DONE: &str = "done";
-
-/// Structured result of one bounded goal-completion verification run.
-///
-/// Wraps the (unchanged) [`GoalCompletionVerdict`] with the orthogonal
-/// failure classification, attempt count, semantic gap, and replay provenance.
-/// Token usage is persisted in the verifier ledger; it is not duplicated in
-/// this runtime outcome.
+/// Result of one bounded goal-completion verification run: the verdict,
+/// its failure classification and the number of provider calls made.
 #[derive(Debug, Clone)]
 pub struct GoalVerifierOutcome {
     /// The semantic verdict — unchanged type, so `maybe_complete_goal_from_model`
@@ -306,17 +298,8 @@ pub struct GoalVerifierOutcome {
     pub verdict: GoalCompletionVerdict,
     /// `None` ⟺ `verdict` is `Done`.
     pub kind: Option<GoalVerifierFailureKind>,
-    /// Number of provider calls made in this run (≤2; 0 on a gate replay).
+    /// Number of provider calls made in this run (≤2).
     pub attempts: u32,
-    /// True when no new call was made — the persistent same-evidence gate
-    /// replayed a ledger verdict (`replayed_of_ts` is that record's ts).
-    pub replayed: bool,
-    pub replayed_of_ts_ms: Option<u64>,
-    /// Composite diagnostic (k3 round-3 B): set when the verification could
-    /// not complete its bookkeeping — e.g. a Done verdict whose ledger write
-    /// failed (fail-closed), or an unreadable gate ledger. The goal stays
-    /// open; the message names the remediation path.
-    pub diagnostic: Option<String>,
 }
 
 impl GoalVerifierOutcome {
@@ -337,7 +320,7 @@ impl GoalVerifierOutcome {
 /// evo-goal-verifier (spec Decision 1/6, M5): ONE canonical human-readable
 /// NotDone line shared by every call site — goal_tool's ToolResult output
 /// and the three sentinel stations' failure notes — so the structured
-/// `{kind} (attempt n/2): reason [replayed…][diagnostic]` format cannot
+/// `{kind} (attempt n/2): reason` format cannot
 /// drift between the four entry points. Done renders as `done`.
 impl fmt::Display for GoalVerifierOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -351,17 +334,7 @@ impl fmt::Display for GoalVerifierOutcome {
             self.attempts,
             crate::autonomy::agent_orchestrator::VERIFIER_MAX_ATTEMPTS,
             self.not_done_reason().unwrap_or("unknown")
-        )?;
-        if self.replayed {
-            match self.replayed_of_ts_ms {
-                Some(ts) => write!(f, " [replayed verdict from {ts}]")?,
-                None => f.write_str(" [replayed verdict from history]")?,
-            }
-        }
-        if let Some(d) = &self.diagnostic {
-            write!(f, " [diagnostic: {d}]")?;
-        }
-        Ok(())
+        )
     }
 }
 
@@ -384,7 +357,6 @@ impl fmt::Display for GoalVerifierOutcome {
 pub struct ParsedVerifierReply {
     pub verdict: GoalCompletionVerdict,
     pub kind: Option<GoalVerifierFailureKind>,
-    pub missing_evidence: Option<String>,
 }
 
 /// Max chars of the raw reply quoted into an InvalidResponse reason —
@@ -418,7 +390,6 @@ pub fn classify_verifier_reply(
                 reason: "verifier returned EMPTY content (Ok but no text)".to_owned(),
             },
             kind: Some(GoalVerifierFailureKind::EmptyResponse),
-            missing_evidence: None,
         };
     }
     // At most one layer of a paired ``` fence.
@@ -434,7 +405,6 @@ pub fn classify_verifier_reply(
         return ParsedVerifierReply {
             verdict: GoalCompletionVerdict::Done,
             kind: None,
-            missing_evidence: None,
         };
     }
     let first = strip_paired_backticks(lines.first().copied().unwrap_or(""));
@@ -469,7 +439,6 @@ pub fn classify_verifier_reply(
                 reason: format!("insufficient evidence: {missing}"),
             },
             kind: Some(GoalVerifierFailureKind::InsufficientEvidence),
-            missing_evidence: Some(missing),
         };
     }
     let quote: String = trimmed.chars().take(VERIFIER_INVALID_QUOTE_CHARS).collect();
@@ -478,7 +447,6 @@ pub fn classify_verifier_reply(
             reason: format!("verifier reply violated the verdict protocol: {quote}"),
         },
         kind: Some(GoalVerifierFailureKind::InvalidResponse),
-        missing_evidence: None,
     }
 }
 

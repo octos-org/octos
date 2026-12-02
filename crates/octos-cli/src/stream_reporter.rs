@@ -21,7 +21,7 @@ pub enum StreamProgressEvent {
     /// A chunk of streaming text from the LLM.
     Chunk { text: String, iteration: u32 },
     /// Streaming finished for this iteration.
-    StreamDone { iteration: u32 },
+    StreamDone,
     /// A tool is about to run.
     ToolStarted { name: String },
     /// A tool completed.
@@ -50,7 +50,6 @@ struct StreamBudget {
     max_bytes: usize,
     semaphore: Arc<Semaphore>,
     queued_bytes: AtomicUsize,
-    high_water_bytes: AtomicUsize,
     high_water_events: AtomicUsize,
     dropped_noncritical: AtomicU64,
 }
@@ -61,15 +60,13 @@ impl StreamBudget {
             max_bytes: bytes,
             semaphore: Arc::new(Semaphore::new(bytes)),
             queued_bytes: AtomicUsize::new(0),
-            high_water_bytes: AtomicUsize::new(0),
             high_water_events: AtomicUsize::new(0),
             dropped_noncritical: AtomicU64::new(0),
         })
     }
 
     fn track(&self, bytes: usize) {
-        let current = self.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        self.high_water_bytes.fetch_max(current, Ordering::AcqRel);
+        self.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
     }
 }
 
@@ -129,10 +126,6 @@ impl StreamEventReceiver {
         self.inner.recv().await
     }
 
-    pub fn try_recv(&mut self) -> Result<StreamEventEnvelope, mpsc::error::TryRecvError> {
-        self.inner.try_recv()
-    }
-
     /// Close the receiver explicitly (e.g. when the turn is cancelled or the
     /// forwarder is aborted). Equivalent to dropping the receiver: queued
     /// envelopes are drained (releasing their byte permits) and both the
@@ -154,16 +147,6 @@ impl Drop for StreamEventReceiver {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-pub struct StreamEventStats {
-    pub queued_bytes: usize,
-    pub high_water_bytes: usize,
-    pub high_water_events: usize,
-    pub dropped_noncritical: u64,
-    pub queued_events: usize,
 }
 
 pub fn stream_event_channel() -> (StreamEventSender, StreamEventReceiver) {
@@ -198,7 +181,7 @@ fn stream_event_bytes(event: &StreamProgressEvent) -> usize {
             StreamProgressEvent::ToolProgress { name, message } => name.len() + message.len(),
             StreamProgressEvent::LlmStatus { message } => message.len(),
             StreamProgressEvent::RawSse { json } => json.len(),
-            StreamProgressEvent::StreamDone { .. } | StreamProgressEvent::BufferReset => 0,
+            StreamProgressEvent::StreamDone | StreamProgressEvent::BufferReset => 0,
         }
 }
 
@@ -363,17 +346,6 @@ impl StreamEventSender {
             }
         }
     }
-
-    #[cfg(test)]
-    pub fn stats(&self) -> StreamEventStats {
-        StreamEventStats {
-            queued_bytes: self.budget.queued_bytes.load(Ordering::Acquire),
-            high_water_bytes: self.budget.high_water_bytes.load(Ordering::Acquire),
-            high_water_events: self.budget.high_water_events.load(Ordering::Acquire),
-            dropped_noncritical: self.budget.dropped_noncritical.load(Ordering::Relaxed),
-            queued_events: self.tx.max_capacity() - self.tx.capacity(),
-        }
-    }
 }
 
 /// A `ProgressReporter` that forwards stream events through a bounded channel.
@@ -495,9 +467,7 @@ impl ProgressReporter for ChannelStreamReporter {
                     json: payload.to_string(),
                 }
             }
-            ProgressEvent::StreamDone { iteration } => {
-                StreamProgressEvent::StreamDone { iteration }
-            }
+            ProgressEvent::StreamDone { .. } => StreamProgressEvent::StreamDone,
             ProgressEvent::ToolStarted {
                 ref name,
                 ref tool_id,
@@ -722,8 +692,6 @@ pub(crate) fn strip_invoke_from_buffer(buf: &str) -> String {
 pub struct StreamResult {
     /// The platform message ID of the streamed message, if any was sent.
     pub message_id: Option<String>,
-    /// The full accumulated text that was streamed.
-    pub text: String,
     /// Set when an `app_reply`-tagged tool (e.g. `send_app_card`) succeeded and
     /// the forwarder suppressed the LLM's follow-up text: the GPU card IS the
     /// reply on capable clients. The session actor must then NOT also send
@@ -927,7 +895,7 @@ pub async fn run_stream_forwarder(
                     }
                 }
             }
-            StreamProgressEvent::StreamDone { .. } => {
+            StreamProgressEvent::StreamDone => {
                 if suppress_follow_up_text_after_app_reply {
                     continue;
                 }
@@ -1174,7 +1142,6 @@ pub async fn run_stream_forwarder(
 
     StreamResult {
         message_id,
-        text: buffer,
         suppressed_by_app_reply: suppress_follow_up_text_after_app_reply,
     }
 }

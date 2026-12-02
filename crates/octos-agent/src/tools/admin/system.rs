@@ -10,7 +10,7 @@ use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, format_duration};
 
 // ── admin_view_logs ────────────────────────────────────────────────────
 
-pub struct ViewLogsTool {
+pub(crate) struct ViewLogsTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -145,7 +145,7 @@ impl Tool for ViewLogsTool {
 
 // ── admin_system_health ────────────────────────────────────────────────
 
-pub struct SystemHealthTool {
+pub(crate) struct SystemHealthTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -227,7 +227,7 @@ impl Tool for SystemHealthTool {
 
 // ── admin_provider_metrics ─────────────────────────────────────────────
 
-pub struct ProviderMetricsTool {
+pub(crate) struct ProviderMetricsTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -284,7 +284,7 @@ impl Tool for ProviderMetricsTool {
 
 // ── admin_manage_watchdog ──────────────────────────────────────────────
 
-pub struct ManageWatchdogTool {
+pub(crate) struct ManageWatchdogTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -376,7 +376,7 @@ impl Tool for ManageWatchdogTool {
 
 // ── admin_system_metrics ──────────────────────────────────────────────
 
-pub struct SystemMetricsTool {
+pub(crate) struct SystemMetricsTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -510,7 +510,7 @@ impl Tool for SystemMetricsTool {
 
 // ── admin_view_sessions ──────────────────────────────────────────────
 
-pub struct ViewSessionsTool {
+pub(crate) struct ViewSessionsTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -671,7 +671,7 @@ impl Tool for ViewSessionsTool {
 
 // ── admin_cron_status ───────────────────────────────────────────────
 
-pub struct CronStatusTool {
+pub(crate) struct CronStatusTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -759,7 +759,7 @@ impl Tool for CronStatusTool {
 
 // ── admin_check_config ──────────────────────────────────────────────
 
-pub struct CheckConfigTool {
+pub(crate) struct CheckConfigTool {
     ctx: Arc<AdminApiContext>,
 }
 

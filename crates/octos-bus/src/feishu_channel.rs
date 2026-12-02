@@ -768,6 +768,21 @@ impl FeishuChannel {
         channel
     }
 
+    /// A confirmed message has an id. An explicit refusal returns false and
+    /// an ambiguous response or lost connection returns an error.
+    pub async fn send_text_to_chat(&self, chat_id: &str, text: &str) -> Result<bool> {
+        let content = serde_json::json!({ "text": text }).to_string();
+        let response = self.post_message(chat_id, "text", &content).await?;
+        let received = response["data"]["message_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty());
+        match response["code"].as_i64() {
+            Some(0) if received => Ok(true),
+            Some(code) if code != 0 => Ok(false),
+            _ => eyre::bail!("Feishu did not confirm the message"),
+        }
+    }
+
     /// A Feishu reply is confirmed only when the platform returns its new message id.
     pub async fn reply_text(&self, parent: &str, text: &str) -> Result<()> {
         let content = serde_json::json!({ "text": text }).to_string();
@@ -807,21 +822,6 @@ impl FeishuChannel {
 
     fn check_allowed(&self, sender_id: &str) -> bool {
         self.allowed_senders.is_empty() || self.allowed_senders.contains(sender_id)
-    }
-
-    /// Build a TLS connector for the WebSocket connection.
-    fn make_tls_connector() -> Result<tokio_tungstenite::Connector> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut root_store = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            root_store.add(cert).ok();
-        }
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .wrap_err("Feishu: failed to configure TLS")?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
     }
 
     /// Get or refresh tenant access token.
@@ -1042,20 +1042,12 @@ impl FeishuChannel {
             })
     }
 
-    /// Send a typed message via Feishu REST API.
-    async fn send_message(&self, chat_id: &str, msg_type: &str, content: &str) -> Result<()> {
-        self.send_message_returning_id(chat_id, msg_type, content)
-            .await?;
-        Ok(())
-    }
-
-    /// Send a message and return its message_id from the API response.
-    async fn send_message_returning_id(
+    async fn post_message(
         &self,
         chat_id: &str,
         msg_type: &str,
         content: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<serde_json::Value> {
         let token = self.get_token().await?;
         let id_type = Self::receive_id_type(chat_id);
 
@@ -1080,6 +1072,24 @@ impl FeishuChannel {
             .json()
             .await?;
 
+        Ok(resp)
+    }
+
+    /// Send a typed message via Feishu REST API.
+    async fn send_message(&self, chat_id: &str, msg_type: &str, content: &str) -> Result<()> {
+        self.send_message_returning_id(chat_id, msg_type, content)
+            .await?;
+        Ok(())
+    }
+
+    /// Send a message and return its message_id from the API response.
+    async fn send_message_returning_id(
+        &self,
+        chat_id: &str,
+        msg_type: &str,
+        content: &str,
+    ) -> Result<Option<String>> {
+        let resp = self.post_message(chat_id, msg_type, content).await?;
         let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         if code != 0 {
             let err_msg = resp
@@ -1393,7 +1403,7 @@ impl FeishuChannel {
                 })
                 .unwrap_or(0);
 
-            let connector = match Self::make_tls_connector() {
+            let connector = match crate::channel_shared::make_tls_connector("Feishu") {
                 Ok(c) => c,
                 Err(e) => {
                     error!("Feishu: failed to create TLS connector: {e}");

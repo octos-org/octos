@@ -16,12 +16,18 @@
 //! folder lives as long as the session and is removed when the session is
 //! deleted.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::{DateTime, Utc};
 use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[cfg(feature = "api")]
+pub(crate) mod connector_grants;
+pub(crate) mod connector_revisions;
 
 const CHATS_DIR: &str = "chats";
 const CHAT_WORKSPACES_DIR: &str = "chat-workspaces";
@@ -92,8 +98,19 @@ pub(crate) const CHAT_TOOLS: &[&str] = &[
     "run_tool",
 ];
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConnectorGrant {
+    pub(crate) incarnation: Uuid,
+    pub(crate) binding: Uuid,
+    pub(crate) tools: BTreeSet<String>,
+}
+
+pub(crate) type ConnectorGrants = BTreeMap<String, ConnectorGrant>;
+
 #[derive(Serialize, Deserialize)]
 struct ChatRecord {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    connector_grants: ConnectorGrants,
     session_id: String,
     profile_id: String,
     created_at: DateTime<Utc>,
@@ -869,9 +886,14 @@ pub(crate) fn create(
     } else {
         private_dir(&root, true)?;
     }
+    let _locked = connector_grants::lock_records(&root)?;
+    if let Some(existing) = lookup(data_dir, session_id)? {
+        return Ok(existing);
+    }
     let name = folder_name(data_dir, session_id);
     private_dir(&root.join(&name), false)?;
     let record = serde_json::to_vec(&ChatRecord {
+        connector_grants: Default::default(),
         session_id: session_id.0.clone(),
         profile_id: profile_id.to_owned(),
         created_at: Utc::now(),
@@ -1237,30 +1259,49 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
         return Ok(());
     }
     let candidates = record_candidates(data_dir, session_id);
-    let mut present = 0;
-    for (_root, path) in &candidates {
-        let named = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ChatRecord>(&bytes).ok());
-        if named.is_some_and(|record| record.session_id != session_id.0) {
-            return Err(unusable("its record names another session"));
-        }
-        if path.try_exists()? {
-            present += 1;
+    let mut present = None;
+    for (root, path) in &candidates {
+        if path.try_exists()? && present.replace((root, path)).is_some() {
+            return Err(unusable("its record exists in multiple chat roots"));
         }
     }
-    if present > 1 {
-        return Err(unusable("its record exists in multiple chat roots"));
-    }
-    for (_root, path) in candidates {
+    // A delivered-text edit scope sits beside each record and goes with it.
+    let forget_edit_scopes = || -> std::io::Result<()> {
         #[cfg(unix)]
-        match std::fs::remove_file(path.with_extension("edit-scope")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            result => result?,
+        for (_, path) in &candidates {
+            match std::fs::remove_file(path.with_extension("edit-scope")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
         }
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            result => result?,
+        Ok(())
+    };
+    let Some((root, path)) = present else {
+        return forget_edit_scopes();
+    };
+    let _locked = connector_grants::lock_records(root)?;
+    for (_, other) in &candidates {
+        if other != path && other.try_exists()? {
+            return Err(unusable("its record exists in multiple chat roots"));
+        }
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return forget_edit_scopes(),
+        Err(error) => return Err(error),
+    };
+    let record = serde_json::from_slice::<ChatRecord>(&bytes).ok();
+    if record
+        .as_ref()
+        .is_some_and(|record| record.session_id != session_id.0)
+    {
+        return Err(unusable("its record names another session"));
+    }
+    std::fs::remove_file(path)?;
+    forget_edit_scopes()?;
+    if let Some(record) = record {
+        for grant in record.connector_grants.into_values() {
+            connector_grants::cancel(grant.incarnation);
         }
     }
     Ok(())

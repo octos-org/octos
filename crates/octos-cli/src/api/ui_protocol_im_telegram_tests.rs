@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::post};
 use octos_bus::telegram_api::Update;
 
-use super::super::external_turns::tests::{Fixture, restart, scripted, serve, unique};
+use super::super::external_turns::tests::{Fixture, restart, served_chat};
 use super::super::im_bridge::tests::ME;
 use super::super::im_config::{ServeIm, start, tests::config};
 use super::super::tests::test_support::until;
@@ -247,17 +247,14 @@ fn a_telegram_message_reads_as_the_platform_tells_it() {
 #[tokio::test]
 async fn a_direct_message_runs_once_across_a_redelivery_and_a_restart() {
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let chat = unique("im-telegram");
-    fx.chat(&chat).await;
+    let (llm, fx, chat) = served_chat(dir.path(), "im-telegram").await;
     let owners = tempfile::tempdir().unwrap();
     let (fake, url) = FakeTelegram::start().await;
     // The first poll gets no answer; the transport asks again.
     fake.answer_next("getUpdates", Some((StatusCode::BAD_GATEWAY, "Bad Gateway")));
     fake.push(update(50, ME, "private", "hello"));
     fake.push(update(51, GROUP, "group", "hello all"));
-    let im = start_telegram(&fx, &chat, owners.path(), &url).await;
+    let im = start_telegram(&fx, chat.session_id(), owners.path(), &url).await;
     let sends = until("both replies", || {
         Some(fake.sends()).filter(|s| s.len() == 2)
     })
@@ -290,20 +287,17 @@ async fn a_direct_message_runs_once_across_a_redelivery_and_a_restart() {
     fake.push(update(50, ME, "private", "hello"));
     fake.push(update(52, ME, "private", "again"));
     let fx = restart(dir.path(), llm.clone()).await;
-    let _im = start_telegram(&fx, &chat, owners.path(), &url).await;
+    let _im = start_telegram(&fx, chat.session_id(), owners.path(), &url).await;
     until("asking from 53", || fake.asked_from(53).then_some(())).await;
     let sends = until("the reply", || Some(fake.sends()).filter(|s| !s.is_empty())).await;
     assert_eq!(sends, [(ME, "reply: again".into(), Some(52), true)]);
-    let prompts = llm.prompts.lock().unwrap().clone();
-    assert_eq!(prompts, ["hello", "a week later", "again"]);
+    assert_eq!(llm.prompts(), ["hello", "a week later", "again"]);
 }
 
 #[tokio::test]
 async fn a_rate_limited_refusal_does_not_hold_up_the_next_stop() {
     let (dir, _hidden) = crate::runtime::chat_workspace::tempdir_with_hidden_guard();
-    let fx = serve(dir.path(), scripted()).await;
-    let chat = unique("im-telegram-stop");
-    fx.chat(&chat).await;
+    let (_, fx, chat) = served_chat(dir.path(), "im-telegram-stop").await;
     let owners = tempfile::tempdir().unwrap();
     let (fake, url) = FakeTelegram::start().await;
     // The unlinked group's refusal is told to wait 30 s, longer than this
@@ -312,7 +306,7 @@ async fn a_rate_limited_refusal_does_not_hold_up_the_next_stop() {
     fake.answer_next("sendMessage", Some(slow_down));
     fake.push(update(70, GROUP, "group", "hello all"));
     fake.push(update(71, ME, "private", "/stop"));
-    let _im = start_telegram(&fx, &chat, owners.path(), &url).await;
+    let _im = start_telegram(&fx, chat.session_id(), owners.path(), &url).await;
     let sends = until("the /stop's answer", || {
         Some(fake.sends()).filter(|s| s.len() == 2)
     })
@@ -440,9 +434,7 @@ async fn neither_an_unreadable_update_nor_a_panic_holds_up_the_bot_and_it_is_pol
 #[tokio::test]
 async fn approval_buttons_press_and_edit_through_the_bot_api() {
     let dir = tempfile::tempdir().unwrap();
-    let llm = scripted();
-    let fx = serve(dir.path(), llm.clone()).await;
-    let chat = fx.chat(&unique("approval-bot")).await;
+    let (llm, fx, chat) = served_chat(dir.path(), "approval-bot").await;
     let (api, url) = FakeTelegram::start().await;
     let im = start_telegram(&fx, chat.session_id(), dir.path(), &url).await;
     let call = |method: &str| {
