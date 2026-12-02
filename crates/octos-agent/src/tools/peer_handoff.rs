@@ -25,11 +25,11 @@ use super::{Tool, ToolResult};
 
 /// Hard cap on the brief payload (bytes). Mirrors the server-side
 /// `peer/prepare` cap — a brief is a task contract, not blob storage.
-pub const PEER_HANDOFF_BRIEF_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const PEER_HANDOFF_BRIEF_MAX_BYTES: usize = 64 * 1024;
 
 /// Upper bound (chars) on a peer NAME — a short, human-readable handle, not a
 /// payload. The host derives the directory slug from it (capped separately).
-pub const PEER_HANDOFF_NAME_MAX_CHARS: usize = 64;
+pub(crate) const PEER_HANDOFF_NAME_MAX_CHARS: usize = 64;
 
 /// Parsed, validated handoff arguments delivered to the host callback.
 #[derive(Debug, Clone, PartialEq, Eq)]

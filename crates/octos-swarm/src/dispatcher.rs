@@ -774,29 +774,9 @@ impl SwarmBuilder {
         self
     }
 
-    /// Configure the aggregate M4.3 validator that runs after every
-    /// sub-contract reaches terminal state.
-    pub fn with_validator(mut self, validator: AggregateValidator) -> Self {
-        self.validator = Some(validator);
-        self
-    }
-
     /// Route emitted events through `sink`.
     pub fn with_event_sink(mut self, sink: Arc<dyn SwarmEventSink>) -> Self {
         self.event_sink = sink;
-        self
-    }
-
-    /// Review A F-004: wire a shared [`CostAccountant`] budget gate.
-    /// Every subtask's pre-dispatch projection goes through
-    /// [`CostAccountant::reserve`] — concurrent swarm fan-outs observe
-    /// each other's outstanding reservations and reject breaching
-    /// dispatches before they touch the backend. On `Completed`
-    /// subtasks the primitive commits the projected cost through the
-    /// reservation handle; on failure or validator rejection the
-    /// handle is dropped and the reservation is auto-refunded.
-    pub fn with_cost_budget(mut self, budget: SwarmCostBudget) -> Self {
-        self.cost_budget = Some(budget);
         self
     }
 

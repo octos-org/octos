@@ -445,15 +445,6 @@ impl ContentCatalog {
 
         Ok(thumb_path.to_string_lossy().to_string())
     }
-
-    /// Total number of entries.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 // ── Manager (shared across profiles) ───────────────────────────────────

@@ -192,7 +192,7 @@ impl fmt::Display for LoopDecision {
 /// Stable snake_case identifier for the shell-spiral bucket. The spiral is
 /// not a `HarnessError` variant but flows through the same state machine
 /// so operators see one coherent retry surface.
-pub const SHELL_SPIRAL_VARIANT: &str = "shell_spiral";
+pub(crate) const SHELL_SPIRAL_VARIANT: &str = "shell_spiral";
 
 /// Per-variant counters. Each counter is bumped exactly once per observation
 /// and the corresponding limit from [`LoopRetryLimits`] is checked immediately
@@ -343,7 +343,7 @@ impl LoopRetryState {
     /// and produced meaningful output). Used to gate the grace-call pathway so
     /// that a stalled loop with no productive history does not get extra
     /// iterations past budget.
-    pub fn record_productive_tool_call(&mut self) {
+    pub(crate) fn record_productive_tool_call(&mut self) {
         self.productive_tool_calls_since_last_grace = self
             .productive_tool_calls_since_last_grace
             .saturating_add(1);
@@ -374,7 +374,7 @@ impl LoopRetryState {
     /// Returns [`LoopDecision::Escalate`] on the first spiral hit and
     /// [`LoopDecision::Exhausted`] if the spiral limit is exceeded — either
     /// way the caller must stop retrying shell and surface the latest output.
-    pub fn observe_shell_spiral(&mut self) -> LoopDecision {
+    pub(crate) fn observe_shell_spiral(&mut self) -> LoopDecision {
         self.counters.shell_spiral = self.counters.shell_spiral.saturating_add(1);
         let decision = if self.counters.shell_spiral > self.limits.shell_spiral {
             LoopDecision::Exhausted
@@ -382,27 +382,6 @@ impl LoopRetryState {
             LoopDecision::Escalate
         };
         Self::record_metric(SHELL_SPIRAL_VARIANT, decision);
-        decision
-    }
-
-    /// Resolve the decision at hard-budget exhaustion. Returns
-    /// [`LoopDecision::Grace`] at most once for this retry state, and only
-    /// when there has been at least one productive tool call before the first
-    /// budget hit; otherwise returns [`LoopDecision::Escalate`].
-    ///
-    /// The single grace call is deliberately global to the loop, not one per
-    /// productive tool call. Otherwise an agent that keeps making productive
-    /// reads after `max_iterations` can run indefinitely.
-    pub fn observe_budget_exhaustion(&mut self) -> LoopDecision {
-        let decision =
-            if self.grace_calls_fired == 0 && self.productive_tool_calls_since_last_grace >= 1 {
-                self.productive_tool_calls_since_last_grace = 0;
-                self.grace_calls_fired = self.grace_calls_fired.saturating_add(1);
-                LoopDecision::Grace
-            } else {
-                LoopDecision::Escalate
-            };
-        Self::record_metric("budget_exhaustion", decision);
         decision
     }
 
@@ -426,7 +405,7 @@ impl LoopRetryState {
     ///
     /// When `self == base` (no concurrent writer) the result is exactly
     /// `turn`, keeping single-agent behaviour byte-identical.
-    pub fn merge_turn_delta(&mut self, base: &Self, turn: &Self) {
+    pub(crate) fn merge_turn_delta(&mut self, base: &Self, turn: &Self) {
         self.counters
             .saturating_add_turn_delta(&base.counters, &turn.counters);
         self.grace_calls_fired = self.grace_calls_fired.saturating_add(

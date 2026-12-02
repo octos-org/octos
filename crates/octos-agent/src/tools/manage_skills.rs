@@ -1326,7 +1326,7 @@ fn download_binary(
 
 /// Proof and identity context for one remote binary install.
 #[doc(hidden)]
-pub type RemoteBinaryAttestation<'a> = octos_plugin::integrity::RemoteBinaryProof<'a>;
+pub(crate) type RemoteBinaryAttestation<'a> = octos_plugin::integrity::RemoteBinaryProof<'a>;
 
 /// Install in-memory remote bytes into `dir` (writes `<dir>/main`) only after
 /// their Ed25519 signature and SHA-256 both verify against an out-of-band
@@ -1336,7 +1336,7 @@ pub type RemoteBinaryAttestation<'a> = octos_plugin::integrity::RemoteBinaryProo
 /// proof, mismatched bytes and I/O failures are errors and never fall through
 /// to source execution. The digest covers the exact archive/raw bytes.
 #[doc(hidden)]
-pub fn install_attested_bytes_into_dir(
+pub(crate) fn install_attested_bytes_into_dir(
     dir: &std::path::Path,
     url: &str,
     bytes: &[u8],

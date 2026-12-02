@@ -84,11 +84,6 @@ impl ScanResult {
     pub fn is_clean(&self) -> bool {
         self.threats.is_empty()
     }
-
-    /// Highest severity among all detected threats.
-    pub fn max_severity(&self) -> Option<Severity> {
-        self.threats.iter().map(|t| t.severity).max()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +209,7 @@ pub fn scan(text: &str) -> ScanResult {
 
 /// Defang detected injection patterns in text by wrapping them in markers
 /// that make them inert to the LLM while preserving readability.
-pub fn sanitize_injection(text: &str) -> String {
+pub(crate) fn sanitize_injection(text: &str) -> String {
     let result = scan(text);
     if result.is_clean() {
         return text.to_string();

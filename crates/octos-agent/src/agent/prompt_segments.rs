@@ -56,7 +56,7 @@ struct PromptSegment {
 /// Public for visibility reasons only (the `Agent.system_prompt` field
 /// names it); construct and mutate exclusively through `Agent` methods.
 #[derive(Debug, Clone)]
-pub struct PromptSegments {
+pub(crate) struct PromptSegments {
     segments: Vec<PromptSegment>,
 }
 

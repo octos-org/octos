@@ -768,6 +768,21 @@ impl FeishuChannel {
         channel
     }
 
+    /// A confirmed message has an id. An explicit refusal returns false and
+    /// an ambiguous response or lost connection returns an error.
+    pub async fn send_text_to_chat(&self, chat_id: &str, text: &str) -> Result<bool> {
+        let content = serde_json::json!({ "text": text }).to_string();
+        let response = self.post_message(chat_id, "text", &content).await?;
+        let received = response["data"]["message_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty());
+        match response["code"].as_i64() {
+            Some(0) if received => Ok(true),
+            Some(code) if code != 0 => Ok(false),
+            _ => eyre::bail!("Feishu did not confirm the message"),
+        }
+    }
+
     /// A Feishu reply is confirmed only when the platform returns its new message id.
     pub async fn reply_text(&self, parent: &str, text: &str) -> Result<()> {
         let content = serde_json::json!({ "text": text }).to_string();
@@ -1027,20 +1042,12 @@ impl FeishuChannel {
             })
     }
 
-    /// Send a typed message via Feishu REST API.
-    async fn send_message(&self, chat_id: &str, msg_type: &str, content: &str) -> Result<()> {
-        self.send_message_returning_id(chat_id, msg_type, content)
-            .await?;
-        Ok(())
-    }
-
-    /// Send a message and return its message_id from the API response.
-    async fn send_message_returning_id(
+    async fn post_message(
         &self,
         chat_id: &str,
         msg_type: &str,
         content: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<serde_json::Value> {
         let token = self.get_token().await?;
         let id_type = Self::receive_id_type(chat_id);
 
@@ -1065,6 +1072,24 @@ impl FeishuChannel {
             .json()
             .await?;
 
+        Ok(resp)
+    }
+
+    /// Send a typed message via Feishu REST API.
+    async fn send_message(&self, chat_id: &str, msg_type: &str, content: &str) -> Result<()> {
+        self.send_message_returning_id(chat_id, msg_type, content)
+            .await?;
+        Ok(())
+    }
+
+    /// Send a message and return its message_id from the API response.
+    async fn send_message_returning_id(
+        &self,
+        chat_id: &str,
+        msg_type: &str,
+        content: &str,
+    ) -> Result<Option<String>> {
+        let resp = self.post_message(chat_id, msg_type, content).await?;
         let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         if code != 0 {
             let err_msg = resp

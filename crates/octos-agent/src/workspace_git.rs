@@ -145,7 +145,7 @@ pub struct WorkspaceArtifactStatus {
     pub matches: Vec<String>,
 }
 
-pub fn detect_workspace_repo(base_dir: &Path, changed_path: &Path) -> Option<WorkspaceRepo> {
+pub(crate) fn detect_workspace_repo(base_dir: &Path, changed_path: &Path) -> Option<WorkspaceRepo> {
     let relative = changed_path.strip_prefix(base_dir).ok()?;
     let mut components = relative.components();
     let category = components.next()?.as_os_str().to_str()?;
@@ -160,12 +160,6 @@ pub fn detect_workspace_repo(base_dir: &Path, changed_path: &Path) -> Option<Wor
         kind,
         root: base_dir.join(category).join(&slug),
         slug,
-    })
-}
-
-pub fn init_workspace_repo(project_root: &Path, kind: WorkspaceProjectKind) -> Result<()> {
-    with_repo_git_lock(project_root, || {
-        init_workspace_repo_unlocked(project_root, kind)
     })
 }
 
@@ -185,7 +179,7 @@ fn init_workspace_repo_unlocked(project_root: &Path, kind: WorkspaceProjectKind)
     Ok(())
 }
 
-pub fn commit_all_if_dirty(project_root: &Path, message: &str) -> Result<bool> {
+pub(crate) fn commit_all_if_dirty(project_root: &Path, message: &str) -> Result<bool> {
     commit_all_if_dirty_with_options(
         project_root,
         infer_kind_from_root(project_root)?,
@@ -205,7 +199,7 @@ pub fn initialize_and_commit(
     })
 }
 
-pub fn snapshot_workspace_change(
+pub(crate) fn snapshot_workspace_change(
     base_dir: &Path,
     changed_path: &Path,
     operation: &str,
@@ -656,12 +650,12 @@ fn inspect_managed_workspace_contract(
 }
 
 /// Path of the validator ledger scoped to a workspace repo.
-pub fn workspace_validator_ledger_path(project_root: &Path) -> PathBuf {
+pub(crate) fn workspace_validator_ledger_path(project_root: &Path) -> PathBuf {
     project_root.join(".octos").join("validator_outcomes.jsonl")
 }
 
 /// Open (or create) the validator ledger for `project_root`.
-pub fn open_workspace_validator_ledger(project_root: &Path) -> Result<ValidatorLedger> {
+pub(crate) fn open_workspace_validator_ledger(project_root: &Path) -> Result<ValidatorLedger> {
     ValidatorLedger::open(workspace_validator_ledger_path(project_root))
 }
 
