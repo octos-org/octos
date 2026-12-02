@@ -390,45 +390,11 @@ fn context_manager_from_history(session_key: &SessionKey, messages: &[Message]) 
     ContextManager::from_session_history(session_key.to_string(), None, messages)
 }
 
-#[cfg(feature = "api")]
-fn context_manager_status_value(manager: &ContextManager) -> serde_json::Value {
-    let state = manager.state();
-    let last_compaction = manager.compactions().last().map(|record| {
-        serde_json::json!({
-            "compaction_id": record.compaction_id.as_str(),
-            "checkpoint_id": record.checkpoint_id.as_str(),
-            "status": record.status,
-            "policy_id": record.policy_id,
-            "trigger": record.trigger,
-            "input_generation": record.input_generation,
-            "output_generation": record.output_generation,
-            "input_transcript_hash": record.input_transcript_hash,
-            "replacement_transcript_hash": record.replacement_transcript_hash,
-            "installed_transcript_hash": record.installed_transcript_hash,
-            "input_item_count": record.input_item_count,
-            "retained_count": record.retained_item_ids.len(),
-            "dropped_count": record.dropped_item_ids.len(),
-            "summary_item_id": record.summary_item_id.as_ref().map(|id| id.as_str()),
-            "token_estimate_before": record.token_estimate_before,
-            "token_estimate_after": record.token_estimate_after,
-            "error": record.error,
-        })
-    });
-    serde_json::json!({
-        "schema": "octos.context.lifecycle.v1",
-        "state": state,
-        "compaction": {
-            "count": manager.compactions().len(),
-            "last": last_compaction,
-        }
-    })
-}
-
 fn publish_context_manager_status(session_key: &SessionKey, manager: &ContextManager) {
     #[cfg(feature = "api")]
     crate::api::ui_protocol_transport::update_session_context_status(
         session_key,
-        context_manager_status_value(manager),
+        crate::api::ui_protocol_transport::appui_context_status_value(manager),
     );
     #[cfg(not(feature = "api"))]
     let _ = (session_key, manager);
@@ -477,7 +443,7 @@ fn mark_context_manager_compaction_persistence_failed(
     manager.mark_last_compaction_failed(detail);
     #[cfg(feature = "api")]
     {
-        let mut status = context_manager_status_value(manager);
+        let mut status = crate::api::ui_protocol_transport::appui_context_status_value(manager);
         status["degraded"] = serde_json::Value::Bool(true);
         status["persistence_failed"] = serde_json::json!({
             "operation": operation,
