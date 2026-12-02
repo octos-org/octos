@@ -6315,7 +6315,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -6333,9 +6332,7 @@ dependencies = [
  "eyre",
  "llama-cpp-2",
  "octos-llm",
- "octos-memory",
  "self_cell",
- "serde_json",
  "tokio",
  "tracing",
 ]
@@ -6382,7 +6379,6 @@ name = "octos-fleet-worker"
 version = "2.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "eyre",
  "octos-agent",
  "octos-core",
@@ -6391,10 +6387,8 @@ dependencies = [
  "octos-memory",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
  "tracing",
- "wiremock",
 ]
 
 [[package]]
@@ -6454,13 +6448,10 @@ dependencies = [
  "ed25519-dalek",
  "eyre",
  "metrics",
- "octos-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
- "tokio-test",
  "tracing",
  "which 7.0.3",
 ]
@@ -6531,9 +6522,6 @@ dependencies = [
  "libc",
  "rappct",
  "seccompiler",
- "serde_json",
- "tempfile",
- "tokio",
  "windows 0.62.2",
 ]
 
@@ -6635,9 +6623,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
- "tokio-test",
  "tracing",
  "uuid",
 ]
