@@ -2543,7 +2543,6 @@ impl Config {
                 "twilio",
                 "wecom",
                 "wecom-bot",
-                "qq-bot",
                 "wechat",
             ];
             for ch in &gw.channels {
