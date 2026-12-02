@@ -69,7 +69,6 @@ impl GatewayPromptParts {
             "deep_crawl",
             "web_search",
             "web_fetch",
-            "news_fetch",
             "get_weather",
             "podcast_generate",
             "podcast_voices",

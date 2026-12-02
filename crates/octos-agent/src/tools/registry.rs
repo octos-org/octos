@@ -769,7 +769,7 @@ impl ToolRegistry {
     /// surface their declared class:
     /// - Plugin wrapper: reads `concurrency_class` from the manifest tool
     ///   def. Defaults to `Safe` so the bundled read-only skills (weather,
-    ///   news, deep-search, …) keep their parallel-friendly path. A
+    ///   deep-search, …) keep their parallel-friendly path. A
     ///   plugin tool that writes files or mutates remote state must declare
     ///   `"exclusive"` in its manifest.
     /// - MCP wrapper: reads `concurrency_class` from

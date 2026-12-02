@@ -12,7 +12,6 @@ members = [
     "crates/octos-store",
     "crates/octos-services",
     "crates/octos-cli",
-    "crates/app-skills/news",
     "crates/app-skills/deep-search",
     "crates/app-skills/deep-crawl",
     "crates/app-skills/weather",

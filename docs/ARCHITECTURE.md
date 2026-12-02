@@ -13,9 +13,7 @@ For the next hardening/generalization round after the runtime refactor, see [OCT
   - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`, `octos-swarm`
   - Host and execution: `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
   - Bindings: `octos-ffi` (C ABI)
-- **6 app-skill workspace crates**, of which **5 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
-  - **Bundled (5)**: news, deep-search, deep-crawl, weather, smart-home
-  - **Not bundled (1)**: `office`
+- **5 app-skill workspace crates**, all auto-bootstrapped at gateway startup (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`): deep-search, deep-crawl, weather, office, smart-home
 - **1 platform-skill crate**: voice (auto-bootstrapped)
 
 Current internal dependency directions (consumer → dependency), including the two layering exceptions still being removed:
@@ -601,7 +599,6 @@ Triggered when estimated tokens exceed 80% of context window / 1.2 safety margin
 
 | dir | binary | purpose |
 |---|---|---|
-| `news` | `news_fetch` | News digest |
 | `deep-search` | `deep-search` | Multi-step research (plugin protocol v2) |
 | `deep-crawl` | `deep_crawl` | Site crawl + synthesis (plugin protocol v2) |
 | `weather` | `weather` | Weather API |
@@ -1548,8 +1545,8 @@ crates/
 │       persistence.rs, result.rs
 ├── app-skills/    (5 workspace crates, all auto-bootstrapped via
 │                    BUNDLED_APP_SKILLS:
-│                      news, deep-search, deep-crawl,
-│                      weather, smart-home.)
+│                      deep-search, deep-crawl,
+│                      weather, office, smart-home.)
 └── platform-skills/voice/   (batch ASR via ASR_API_URL or OminiX fallback;
                               preset-voice TTS via OminiX. Cloning lives in
                               mofa-fm / fm_tts, not here.)

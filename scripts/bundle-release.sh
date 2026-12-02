@@ -16,7 +16,6 @@ set -euo pipefail
 BINARIES=(
   octos
   octos-sandbox
-  news_fetch
   deep-search
   deep_crawl
   voice

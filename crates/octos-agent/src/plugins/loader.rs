@@ -119,8 +119,6 @@ pub struct PluginLoadOptions<'a> {
     /// `manifest.sha256` are REJECTED at load time instead of loading with
     /// a warning.
     pub require_signed: bool,
-    /// Unused; kept until the locked gateway callers stop setting it.
-    pub verified_cache_dir: Option<PathBuf>,
 }
 
 impl PluginLoadResult {
@@ -206,7 +204,6 @@ impl PluginLoader {
                 work_dir,
                 synthesis_config: None,
                 require_signed: false,
-                verified_cache_dir: None,
             },
         )
     }
@@ -514,7 +511,6 @@ impl PluginLoader {
                 work_dir,
                 synthesis_config: None,
                 require_signed: false,
-                verified_cache_dir: None,
             },
         )
     }

@@ -66,7 +66,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "once_cell",
  "version_check",
  "zerocopy",
@@ -1816,12 +1815,12 @@ name = "deep-search"
 version = "2.0.0"
 dependencies = [
  "chrono",
- "ego-tree 0.10.0",
+ "ego-tree",
  "futures",
  "octos-research",
  "regex",
  "reqwest 0.12.28",
- "scraper 0.22.0",
+ "scraper",
  "serde",
  "serde_json",
  "tokio",
@@ -2129,12 +2128,6 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
-
-[[package]]
-name = "ego-tree"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c6ba7d4eec39eaa9ab24d44a0e73a7949a1095a8b3f3abb11eddf27dbb56a53"
 
 [[package]]
 name = "ego-tree"
@@ -5437,17 +5430,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
-name = "news_fetch"
-version = "1.0.0"
-dependencies = [
- "chrono",
- "reqwest 0.12.28",
- "scraper 0.21.0",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "nibble_vec"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6078,7 +6060,7 @@ dependencies = [
  "quick-xml 0.37.5",
  "regex",
  "reqwest 0.12.28",
- "scraper 0.22.0",
+ "scraper",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7773,28 +7755,12 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scraper"
-version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0e749d29b2064585327af5038a5a8eb73aeebad4a3472e83531a436563f7208"
-dependencies = [
- "ahash",
- "cssparser 0.34.0",
- "ego-tree 0.9.0",
- "getopts",
- "html5ever 0.29.1",
- "precomputed-hash",
- "selectors 0.26.0",
- "tendril 0.4.3",
-]
-
-[[package]]
-name = "scraper"
 version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc3d051b884f40e309de6c149734eab57aa8cc1347992710dc80bcc1c2194c15"
 dependencies = [
  "cssparser 0.34.0",
- "ego-tree 0.10.0",
+ "ego-tree",
  "getopts",
  "html5ever 0.29.1",
  "precomputed-hash",

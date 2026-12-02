@@ -80,7 +80,6 @@ pub(crate) async fn make_m11e_profile_with_llm_and_sandbox(
                 work_dir: data_dir.to_path_buf(),
                 synthesis_config: None,
                 require_signed: false,
-                verified_cache_dir: data_dir.join("verified-cache"),
                 tool_policy: None,
                 context_filter: Vec::new(),
                 host_hooks: Vec::new(),

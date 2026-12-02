@@ -91,7 +91,6 @@ impl ConfigValueType {
 /// has no configurable fields.
 pub(crate) fn configurable_fields(tool_name: &str) -> Option<&'static [ConfigField]> {
     match tool_name {
-        "news_digest" => Some(&NEWS_DIGEST_FIELDS),
         "deep_crawl" => Some(&DEEP_CRAWL_FIELDS),
         "web_search" => Some(&WEB_SEARCH_FIELDS),
         "web_fetch" => Some(&WEB_FETCH_FIELDS),
@@ -101,60 +100,7 @@ pub(crate) fn configurable_fields(tool_name: &str) -> Option<&'static [ConfigFie
 }
 
 /// All tool names that have configurable fields.
-const CONFIGURABLE_TOOLS: &[&str] = &[
-    "news_digest",
-    "deep_crawl",
-    "web_search",
-    "web_fetch",
-    "browser",
-];
-
-static NEWS_DIGEST_FIELDS: [ConfigField; 6] = [
-    ConfigField {
-        key: "language",
-        description: "Output language",
-        value_type: ConfigValueType::String {
-            allowed: Some(&["zh", "en"]),
-        },
-        default_display: "zh",
-    },
-    ConfigField {
-        key: "hn_top_stories",
-        description: "HN stories to fetch",
-        value_type: ConfigValueType::Integer { min: 5, max: 100 },
-        default_display: "30",
-    },
-    ConfigField {
-        key: "max_rss_items",
-        description: "Items per RSS feed",
-        value_type: ConfigValueType::Integer { min: 5, max: 100 },
-        default_display: "30",
-    },
-    ConfigField {
-        key: "max_deep_fetch_total",
-        description: "Total articles to deep-fetch",
-        value_type: ConfigValueType::Integer { min: 1, max: 50 },
-        default_display: "20",
-    },
-    ConfigField {
-        key: "max_source_chars",
-        description: "Per-source HTML limit",
-        value_type: ConfigValueType::Integer {
-            min: 1000,
-            max: 50000,
-        },
-        default_display: "12000",
-    },
-    ConfigField {
-        key: "max_article_chars",
-        description: "Per-article content limit",
-        value_type: ConfigValueType::Integer {
-            min: 1000,
-            max: 50000,
-        },
-        default_display: "8000",
-    },
-];
+const CONFIGURABLE_TOOLS: &[&str] = &["deep_crawl", "web_search", "web_fetch", "browser"];
 
 static DEEP_CRAWL_FIELDS: [ConfigField; 2] = [
     ConfigField {
@@ -383,7 +329,7 @@ impl ToolConfigStore {
                     Some(pair) => pair,
                     None => {
                         return format!(
-                            "Invalid key '{}'. Use <tool>.<key> format, e.g. news_digest.language",
+                            "Invalid key '{}'. Use <tool>.<key> format, e.g. web_search.count",
                             parts[1]
                         );
                     }
@@ -398,7 +344,7 @@ impl ToolConfigStore {
                     Some(pair) => pair,
                     None => {
                         return format!(
-                            "Invalid key '{}'. Use <tool>.<key> format, e.g. news_digest.language",
+                            "Invalid key '{}'. Use <tool>.<key> format, e.g. web_search.count",
                             parts[1]
                         );
                     }

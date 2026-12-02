@@ -179,29 +179,6 @@ Workspace skills in `.octos/skills/` override built-in skills with the same name
 
 Eight app skills ship as compiled binaries alongside Octos. They are automatically bootstrapped into `.octos/skills/` on gateway startup -- no installation required.
 
-### News Fetch
-
-**Tool:** `news_fetch` | **Always active:** Yes
-
-Fetches headlines and full article content from Google News RSS, Hacker News API, Yahoo News, Substack, and Medium. The agent synthesizes raw data into a formatted digest.
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `categories` | array | all | News categories to fetch |
-| `language` | `"zh"` / `"en"` | `"zh"` | Output language |
-
-Categories: `politics`, `world`, `business`, `technology`, `science`, `entertainment`, `health`, `sports`
-
-**Configuration:**
-
-```
-/config set news_digest.language en
-/config set news_digest.hn_top_stories 50
-/config set news_digest.max_deep_fetch_total 30
-```
-
 ### Deep Search
 
 **Tool:** `deep_search` | **Timeout:** 600 seconds

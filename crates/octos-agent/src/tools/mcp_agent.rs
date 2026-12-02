@@ -1588,8 +1588,6 @@ pub fn record_dispatch(backend: &str, outcome: DispatchOutcome) {
 pub(crate) fn build_dispatch_event_payload(
     session_id: impl Into<String>,
     task_id: impl Into<String>,
-    workflow: Option<impl Into<String>>,
-    phase: Option<impl Into<String>>,
     backend: &dyn McpAgentBackend,
     response: &DispatchResponse,
 ) -> HarnessEventPayload {
@@ -1598,8 +1596,8 @@ pub(crate) fn build_dispatch_event_payload(
             schema_version: crate::abi_schema::SUB_AGENT_DISPATCH_SCHEMA_VERSION,
             session_id: session_id.into(),
             task_id: task_id.into(),
-            workflow: workflow.map(Into::into),
-            phase: phase.map(Into::into),
+            workflow: None,
+            phase: None,
             backend: backend.backend_label().to_string(),
             endpoint: backend.endpoint_label(),
             outcome: response.outcome.as_str().to_string(),
