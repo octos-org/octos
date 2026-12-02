@@ -847,7 +847,7 @@ impl Tool for WebSearchTool {
         if let Some(api_key) = self
             .provider_key("keenable", "KEENABLE_API_KEY")
             .filter(|key| !key.trim().is_empty())
-            .filter(|_| !is_bare_url_query(&input.query))
+            .filter(|_| !octos_research::serp::is_bare_url_query(&input.query))
         {
             let result = self.keenable_search(&input.query, count, &api_key).await;
             if let Err(ref err) = result {
@@ -1611,7 +1611,10 @@ impl WebSearchTool {
         query: &str,
         count: u8,
     ) -> std::result::Result<Vec<(String, String, String)>, String> {
-        let url = format!("https://html.duckduckgo.com/html/?q={}", urlencoded(query));
+        let url = format!(
+            "https://html.duckduckgo.com/html/?q={}",
+            octos_research::serp::urlencoded(query)
+        );
         let response = self
             .client
             .get(&url)
@@ -1912,7 +1915,7 @@ async fn render_and_parse_bing(
     // (Google CAPTCHAs datacenter IPs). `count` is advisory.
     let search_url = format!(
         "https://www.bing.com/search?q={}&count={}",
-        urlencoded(query),
+        octos_research::serp::urlencoded(query),
         count.min(10),
     );
 
@@ -1945,27 +1948,6 @@ async fn render_and_parse_bing(
 
     outcome
 }
-
-/// Simple URL encoding for query parameters.
-fn urlencoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => {
-                out.push('%');
-                out.push(char::from(HEX[(b >> 4) as usize]));
-                out.push(char::from(HEX[(b & 0xf) as usize]));
-            }
-        }
-    }
-    out
-}
-
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Parse a Bing SERP into `(title, url, snippet)` tuples.
 ///
@@ -2072,14 +2054,6 @@ fn keenable_error_output(status: reqwest::StatusCode, body: &str) -> String {
         Some(code) => format!("Keenable API error ({status}, {code})"),
         None => format!("Keenable API error ({status})"),
     }
-}
-
-/// True when the whole query is one http(s) URL. Keenable fetches such a page and returns it
-/// with a `warning` instead of searching, so it is not a search.
-fn is_bare_url_query(query: &str) -> bool {
-    let query = query.trim();
-    (query.starts_with("http://") || query.starts_with("https://"))
-        && !query.chars().any(char::is_whitespace)
 }
 
 /// Formats Keenable hits like the other keyed providers. `description` is

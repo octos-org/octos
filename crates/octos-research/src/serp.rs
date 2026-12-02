@@ -149,3 +149,32 @@ fn decode_html_entities(s: &str) -> String {
         .replace("&#x27;", "'")
         .replace("&nbsp;", " ")
 }
+
+/// Simple URL encoding for query parameters.
+pub fn urlencoded(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(char::from(HEX[(b >> 4) as usize]));
+                out.push(char::from(HEX[(b & 0xf) as usize]));
+            }
+        }
+    }
+    out
+}
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// True when the whole query is one http(s) URL (a page to read, not a
+/// search).
+pub fn is_bare_url_query(query: &str) -> bool {
+    let query = query.trim();
+    (query.starts_with("http://") || query.starts_with("https://"))
+        && !query.chars().any(char::is_whitespace)
+}

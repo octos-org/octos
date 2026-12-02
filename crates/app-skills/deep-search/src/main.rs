@@ -1306,7 +1306,10 @@ fn build_client() -> reqwest::Client {
 /// (on unless `OCTOS_ALLOW_SERP_SCRAPE=0`). Requested with the identifiable
 /// research User-Agent; if DuckDuckGo declines, that is a clean miss.
 async fn ddg_search(query: &str, count: u8) -> Result<Vec<SearchHit>, String> {
-    let url = format!("https://html.duckduckgo.com/html/?q={}", urlencoded(query));
+    let url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        octos_research::serp::urlencoded(query)
+    );
     let response = research::api_client()
         .get(&url)
         .send()
@@ -1510,7 +1513,7 @@ async fn bing_cdp_search(query: &str, count: u8) -> Result<Vec<SearchHit>, Strin
     let locale = detect_bing_locale(query);
     let search_url = format!(
         "https://www.bing.com/search?q={}&count={}&mkt={}&setlang={}",
-        urlencoded(query),
+        octos_research::serp::urlencoded(query),
         count.min(10),
         locale,
         locale,
@@ -1824,26 +1827,6 @@ fn is_non_content_url(url: &str) -> bool {
 // ---------------------------------------------------------------------------
 // URL helpers
 // ---------------------------------------------------------------------------
-
-fn urlencoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push('+'),
-            _ => {
-                out.push('%');
-                out.push(char::from(HEX[(b >> 4) as usize]));
-                out.push(char::from(HEX[(b & 0xf) as usize]));
-            }
-        }
-    }
-    out
-}
-
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Normalize a URL for deduplication (strip fragment, trailing slash, lowercase host).
 fn normalize_url(url: &str) -> String {

@@ -520,7 +520,7 @@ async fn run_provider(
         Provider::Keenable => {
             // Keenable fetches a query that is a bare URL instead of searching it, and
             // returns that page with a `warning`. That is not a search, so skip it.
-            if is_bare_url_query(query) {
+            if octos_research::serp::is_bare_url_query(query) {
                 return Err("Keenable skipped: the query is a URL, not search terms".to_string());
             }
             let text = get_text(
@@ -690,13 +690,6 @@ pub(crate) fn parse_tavily(text: &str) -> Result<ProviderOut, String> {
         answer,
         ..Default::default()
     })
-}
-
-/// True when the whole query is one http(s) URL.
-fn is_bare_url_query(query: &str) -> bool {
-    let query = query.trim();
-    (query.starts_with("http://") || query.starts_with("https://"))
-        && !query.chars().any(char::is_whitespace)
 }
 
 /// Keenable request body. Default snippets run to several KB, so `snippet_max_length` bounds
