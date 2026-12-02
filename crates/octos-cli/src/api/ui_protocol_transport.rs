@@ -29255,15 +29255,6 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
             interval_secs = GLOBAL_MASTER_CONTINUATION_DRAIN_INTERVAL_SECS,
             "global master-continuation drain loop started (connection-independent)"
         );
-        // #1967 — escalation timeout sweep cadence: this loop ticks every 5s,
-        // but the sweep opens every goal-ledger db under every profile, so it
-        // runs at most once per minute. Loop-local throttle state on purpose
-        // (NOT in the orchestrator): the cadence belongs to this driver, and
-        // tests driving `sweep_escalation_timeouts` directly must never be
-        // throttled. `None` start = first in-loop tick sweeps immediately, so
-        // rows that expired while the serve was down resolve promptly.
-        const ESCALATION_SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(60);
-        let mut last_escalation_sweep: Option<std::time::Instant> = None;
         loop {
             tick.tick().await;
 
@@ -29326,41 +29317,6 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
             for (profile_id, profile_runtime) in &state.profiles {
                 let sweep_data_dir = profile_runtime.data_dir.clone();
                 default_agent_orchestrator().steer_inbox_sweep(&sweep_data_dir, profile_id);
-            }
-
-            // #1967 — resolve expired open escalations across every profile's
-            // goal ledgers. Ledger-truth + master-visibility only: a live
-            // parked peer is NOT un-parked (see `sweep_escalation_timeouts`
-            // for why a hard cancel would be wrong). Dormant until producers
-            // set `default_after_secs`.
-            if last_escalation_sweep.is_none_or(|at| at.elapsed() >= ESCALATION_SWEEP_MIN_INTERVAL)
-            {
-                last_escalation_sweep = Some(std::time::Instant::now());
-                // #1967 codex round — the sweep is synchronous rusqlite I/O
-                // (opens every goal-ledger db), so run it on the blocking
-                // pool: it must never stall this drain tick. Detached on
-                // purpose (handle dropped): the 60s throttle above bounds
-                // re-entry, and a pathological >60s sweep overlapping the
-                // next is harmless — `resolve_escalation_by_id` only ever
-                // flips rows still `open`.
-                let profile_dirs: Vec<(String, PathBuf)> = state
-                    .profiles
-                    .iter()
-                    .map(|(id, runtime)| (id.clone(), runtime.data_dir.clone()))
-                    .collect();
-                tokio::task::spawn_blocking(move || {
-                    for (profile_id, data_dir) in profile_dirs {
-                        let swept =
-                            default_agent_orchestrator().sweep_escalation_timeouts(&data_dir);
-                        if swept > 0 {
-                            info!(
-                                profile = %profile_id,
-                                swept,
-                                "escalation timeout sweep resolved expired escalations"
-                            );
-                        }
-                    }
-                });
             }
 
             // codex P2 (reap): this loop never closes, so the per-connection
