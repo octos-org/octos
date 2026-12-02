@@ -183,10 +183,12 @@ jobs:
               exit 1
             fi
           }
-          run 3 "-p octos-cli --lib" \
+          run 5 "-p octos-cli --lib" \
             api::handlers::session_mutation_tests::session_mutation_unreachable_gateway_preserves_only_actual_local_success \
             commands::office::tests::accept_changes_rejects_non_utf8_input_with_context \
-            api::ui_protocol_transport::im_bridge::tests::a_deleted_chat_runs_nothing_more
+            api::ui_protocol_transport::im_bridge::tests::a_deleted_chat_runs_nothing_more \
+            api::ui_protocol_transport::file_mutation_diff_toctou_tests::untracked_preview_never_follows_a_parent_swapped_after_validation \
+            commands::mcp_serve::http_limit_tests::slow_clients_time_out_and_connections_are_capped
           run 1 "-p octos-cli --test serve_host_managed" \
             serve_host_managed::serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools
           run 1 "-p octos-cli --test serve_host_scoped" \
