@@ -609,6 +609,16 @@ Cross-project history (raw AppUI, advertised in `supported_methods`):
 - `session/history/search` (scoped visible conversation text, UPCR-2026-R0181EB25)
 - `session/history/list` (UPCR-2026-040 — authorized profile and known project stores)
 
+Private IM notifications are available on authenticated interactive WebSockets.
+
+- `notification/get` returns the revision, subscription, eligible private destinations and recent delivery receipts for an owned session reference or cron job.
+- `notification/set` compares the revision and accepts a subscription or explicit null to revoke.
+- `notification/resolve` rechecks the event's current owner before returning its navigation details.
+
+An approval opened from a notification carries `notification_event_id` on
+`approval/respond`. The server checks its deadline while deciding the pending
+approval. See the [subscription and delivery contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R541523F1_NOTIFICATION_SUBSCRIPTIONS.md).
+
 M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
 
 - `session/list`, `session/snapshot`, `session/messages_page`,
@@ -2164,6 +2174,16 @@ Clients must use that method list to enable or disable slash commands.
 
 - provide the model/provider management surface used by TUI onboarding and
   slash-command flows
+- successful `profile/llm/select`, `upsert`, and `delete` persist the profile
+  selection and replace its runtime for the next turn, including profiles
+  loaded at startup. Active turns retain their original provider and context.
+  The choice is a profile default shared by its sessions, not a per-session override.
+- `applied` reports persistence; `runtime_disposition` reports `reloaded`,
+  `deferred` (no runnable selection), `persisted_but_not_live` (with
+  `runtime_error`), or `unchanged`. `restart_required` is false for store-backed
+  replacements. Clients must not infer restart from a cached runtime model
+  differing from the saved default. Failed replacements never restore a
+  retired startup provider; a later turn retries bootstrap.
 - `profile/llm/test` must execute a minimal provider API probe using either
   the supplied raw `api_key` or the saved `route.api_key_env` value from the
   profile. It returns the same mutation-shaped provider state as

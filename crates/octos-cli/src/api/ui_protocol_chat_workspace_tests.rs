@@ -691,38 +691,30 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
             Err(axum::http::StatusCode::FORBIDDEN),
         ),
     ] {
-        let got = download_file(&state, &owner, session, &path).await;
-        assert_eq!(got.as_deref().map_err(|err| *err), expected, "{session:?}");
+        super::test_support::assert_download(&state, &owner, session, &path, expected).await;
     }
     // The child's own (empty) workspace files stay readable as before.
     record_session(&state, child.clone()).await;
-    let download = download_file(&state, &owner, Some(&child), &path).await;
-    assert_eq!(download.as_deref(), Ok(b"ALPHA".as_ref()));
+    super::test_support::assert_download(&state, &owner, Some(&child), &path, Ok(b"ALPHA")).await;
     // Unreferenced parent files stay closed; the parent still reads its own.
     let unrelated_path = "parent-only.txt".to_string();
-    assert_eq!(
-        download_file(&state, &owner, Some(&child), &unrelated_path).await,
-        Err(axum::http::StatusCode::FORBIDDEN)
-    );
-    assert_eq!(
-        download_file(&state, &owner, Some(&parent), &unrelated_path)
-            .await
-            .as_deref(),
-        Ok(b"not inherited".as_ref())
-    );
+    let denied = Err(axum::http::StatusCode::FORBIDDEN);
+    super::test_support::assert_download(&state, &owner, Some(&child), &unrelated_path, denied)
+        .await;
+    super::test_support::assert_download(
+        &state,
+        &owner,
+        Some(&parent),
+        &unrelated_path,
+        Ok(b"not inherited"),
+    )
+    .await;
     // alan0x r3: identity, not basename.
     let sub = "sub/att.png".to_string();
-    assert_eq!(
-        download_file(&state, &owner, Some(&child), &sub)
-            .await
-            .as_deref(),
-        Ok(b"referenced".as_ref())
-    );
+    super::test_support::assert_download(&state, &owner, Some(&child), &sub, Ok(b"referenced"))
+        .await;
     let root_att = "att.png".to_string();
-    assert_eq!(
-        download_file(&state, &owner, Some(&child), &root_att).await,
-        Err(axum::http::StatusCode::FORBIDDEN)
-    );
+    super::test_support::assert_download(&state, &owner, Some(&child), &root_att, denied).await;
     // alan0x r6: never resolve the grandparent's same-named file, nor fall back.
     let grandparent = chat_key("grandparent");
     let g_root = create_chat(&state, grandparent.clone()).await.unwrap();
@@ -730,17 +722,10 @@ async fn fork_child_downloads_the_parents_chat_attachments() {
     super::test_support::write_session_meta(&profile.data_dir, &parent, &grandparent).unwrap();
     std::fs::write(root.join("dup.txt"), "parent's").unwrap();
     let dup = "dup.txt".to_string();
-    let got_dup = download_file(&state, &owner, Some(&child), &dup).await;
-    assert_eq!(got_dup, Ok(b"parent's".to_vec()));
+    super::test_support::assert_download(&state, &owner, Some(&child), &dup, Ok(b"parent's")).await;
     std::fs::remove_file(root.join("dup.txt")).unwrap();
-    assert_eq!(
-        download_file(&state, &owner, Some(&child), &dup).await,
-        Err(axum::http::StatusCode::FORBIDDEN)
-    );
+    super::test_support::assert_download(&state, &owner, Some(&child), &dup, denied).await;
     std::fs::write(root.join("late.txt"), "post-fork only").unwrap();
     let late = "late.txt".to_string();
-    assert_eq!(
-        download_file(&state, &owner, Some(&child), &late).await,
-        Err(axum::http::StatusCode::FORBIDDEN)
-    );
+    super::test_support::assert_download(&state, &owner, Some(&child), &late, denied).await;
 }

@@ -998,7 +998,7 @@ const RESPONSES_PREFIXES: &[&str] = &[
 const RESPONSES_EXACT: &[&str] = &["gpt-4o"];
 
 /// Returns true if a model name is known to benefit from the Responses API.
-pub fn is_responses_capable(model: &str) -> bool {
+pub(crate) fn is_responses_capable(model: &str) -> bool {
     let m = model.to_lowercase();
     RESPONSES_EXACT.iter().any(|&e| m == e) || RESPONSES_PREFIXES.iter().any(|&p| m.starts_with(p))
 }

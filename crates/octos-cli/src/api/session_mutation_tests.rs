@@ -178,7 +178,7 @@ async fn delegated_delete_clears_durable_permission_before_success() {
     let data_dir = dir.path().join("data");
     let topic = SessionKey("web-legacy#work".into());
     let plant = |key: &SessionKey| {
-        crate::api::ui_protocol_transport::tests::test_support::plant_scoped_permission(
+        super::session_mutation_test_support::plant_scoped_permission(
             &data_dir,
             Some(MAIN_PROFILE_ID),
             key,
@@ -199,7 +199,7 @@ async fn delegated_delete_clears_durable_permission_before_success() {
         String::from_utf8_lossy(&body)
     );
     let cleared = |key: &SessionKey| {
-        crate::api::ui_protocol_transport::tests::test_support::assert_permission_cleared(
+        super::session_mutation_test_support::assert_permission_cleared(
             &data_dir,
             Some(MAIN_PROFILE_ID),
             key,

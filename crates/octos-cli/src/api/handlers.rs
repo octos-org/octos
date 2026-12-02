@@ -6146,6 +6146,10 @@ fn extract_bearer_from_request(headers: &HeaderMap) -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "session_mutation_test_support.rs"]
+mod session_mutation_test_support;
+
+#[cfg(test)]
 #[path = "session_mutation_tests.rs"]
 mod session_mutation_tests;
 

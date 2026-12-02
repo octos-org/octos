@@ -719,15 +719,6 @@ pub enum PatchField<T> {
     Value(T),
 }
 
-impl<T> PatchField<T> {
-    pub fn into_value(self) -> Option<T> {
-        match self {
-            Self::Value(value) => Some(value),
-            Self::Absent | Self::Clear => None,
-        }
-    }
-}
-
 impl<'de, T> Deserialize<'de> for PatchField<T>
 where
     T: Deserialize<'de>,
@@ -3022,6 +3013,7 @@ pub(crate) fn config_from_profile(
         // permanently OFF while chat/gateway/acp worked).
         format_after_edit: profile.config.format_after_edit,
         appui: Default::default(),
+        browser_view: Default::default(),
         // Carry the profile-declared plugin loader policy through to the
         // flattened `Config` so callers reading
         // `config.plugins.require_signed` see the same value the profile

@@ -42,7 +42,7 @@ pub const ENTRY: ProviderEntry = ProviderEntry {
 
 /// The GLM Coding Plan's OpenAI-compatible root (versioned: `.../v4`, so the
 /// discovery probe must not append another version segment).
-pub const DEFAULT_BASE_URL: &str = "https://api.z.ai/api/coding/paas/v4";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.z.ai/api/coding/paas/v4";
 
 fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     let http_timeout = p.http_timeout();

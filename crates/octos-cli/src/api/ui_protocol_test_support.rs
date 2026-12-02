@@ -1841,45 +1841,6 @@ pub(crate) fn plant_permission_record(
         .map_err(|e| format!("{e:?}"))
 }
 
-/// T-0751 offset (O1): plant a profile-scoped ReadOnly/Deny + approval-Never
-/// permission record — the session-mutation vector.
-pub(crate) fn plant_scoped_permission(
-    data_dir: &std::path::Path,
-    profile: Option<&str>,
-    key: &octos_core::SessionKey,
-) -> Result<(), String> {
-    let stored = crate::runtime::session_permissions::StoredSessionPermissionProfile {
-        selection: octos_core::ui_protocol::PermissionProfileSelection {
-            mode: octos_core::ui_protocol::PermissionProfileMode::ReadOnly,
-            network: octos_core::ui_protocol::PermissionNetworkPolicy::Deny,
-        },
-        approval_policy: Some(octos_agent::ApprovalPolicy::Never),
-    };
-    crate::runtime::session_permissions::persist_session_permission(data_dir, profile, key, stored)
-        .map_err(|error| format!("{error:?}"))
-}
-
-/// T-0751 offset (O1): the record must be gone from BOTH the path and the
-/// loader (a deleted file that still loads is not cleared).
-pub(crate) fn assert_permission_cleared(
-    data_dir: &std::path::Path,
-    profile: Option<&str>,
-    key: &octos_core::SessionKey,
-) {
-    let path = crate::runtime::session_permissions::permission_record_path(data_dir, profile, key);
-    assert!(
-        !path.exists(),
-        "permission record must be removed: {}",
-        path.display()
-    );
-    assert!(
-        crate::runtime::session_permissions::load_session_permission(data_dir, profile, key)
-            .expect("load permission")
-            .is_none(),
-        "permission record must not load"
-    );
-}
-
 /// T-0751 offset (O2): one permission-set call with no approval-policy or
 /// runtime-mode change. The result is returned so cancellation callers can
 /// propagate instead of unwrapping.
@@ -1905,25 +1866,6 @@ pub(crate) async fn set_session_permission(
         None,
     )
     .await
-}
-
-/// T-0751 offset (O3): warm the default-permission runtime for `key`.
-pub(crate) async fn warm_default_runtime(
-    state: &Arc<AppState>,
-    profile: &Arc<crate::runtime::ProfileRuntime>,
-    key: &octos_core::SessionKey,
-) -> Arc<crate::runtime::SessionRuntime> {
-    state
-        .session_cache
-        .get_or_init_with_permissions(
-            profile,
-            key.clone(),
-            None,
-            octos_agent::EffectivePermissions::default(),
-            state.session_cache.session_generation(key),
-        )
-        .await
-        .expect("warm default runtime")
 }
 
 /// T-0751 offset (O4): persist + cache the parent's explicit permission
@@ -2017,4 +1959,85 @@ pub(crate) fn temp_local_profile_state() -> (tempfile::TempDir, Arc<AppState>) {
     let temp = tempfile::tempdir().expect("tempdir");
     let state = local_profile_state_with_sessions(temp.path());
     (temp, state)
+}
+
+/// T-0751 offset: one download assertion — `expected` is the byte body or
+/// the refusal status. The assertion strength is identical to spelling the
+/// call + assert out at each site.
+pub(crate) async fn assert_download(
+    state: &Arc<AppState>,
+    identity: &crate::api::router::AuthIdentity,
+    session: Option<&SessionKey>,
+    path: &str,
+    expected: Result<&'static [u8], axum::http::StatusCode>,
+) {
+    let got = download_file(state, identity, session, path).await;
+    assert_eq!(got.as_deref().map_err(|err| *err), expected, "{session:?}");
+}
+
+/// T-0751 offset: the standard RPC harness tuple — connection, ledger and
+/// contract stores at the usual capacities.
+pub(crate) fn rpc_harness(
+    capacity: usize,
+) -> (
+    WsConnection,
+    mpsc::Receiver<WsMessage>,
+    Arc<UiProtocolLedger>,
+    PendingApprovalStore,
+    PendingQuestionStore,
+    SharedLiveForwarders,
+) {
+    let (ws, rx) = ws_connection_for_test(capacity);
+    let ledger = Arc::new(UiProtocolLedger::new(64));
+    let approvals = PendingApprovalStore::default();
+    let questions = PendingQuestionStore::default();
+    let forwarders: SharedLiveForwarders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    (ws, rx, ledger, approvals, questions, forwarders)
+}
+
+/// T-0751 offset: the alpha+beta profile pair the cross-profile frame tests
+/// all create.
+pub(crate) fn create_alpha_beta_profiles(state: &Arc<AppState>) {
+    create_test_profile(state, "Alpha Owner", "alpha", "alpha@example.com");
+    create_test_profile(state, "Beta Owner", "beta", "beta@example.com");
+}
+
+/// T-0751 offset: the shared approval-reconnect prelude — state, ledger,
+/// approvals and the session/turn/approval ids, as one tuple.
+#[allow(clippy::type_complexity)]
+pub(crate) fn approval_reconnect_fixture(
+    session: &str,
+    ledger_capacity: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<AppState>,
+    UiProtocolLedger,
+    PendingApprovalStore,
+    octos_core::SessionKey,
+    ApprovalId,
+    TurnId,
+) {
+    let (temp, state) = temp_session_state();
+    (
+        temp,
+        state,
+        UiProtocolLedger::new(ledger_capacity),
+        PendingApprovalStore::default(),
+        octos_core::SessionKey(session.into()),
+        ApprovalId::new(),
+        TurnId::new(),
+    )
+}
+
+/// T-0751 offset: roll back the session's newest user turn.
+pub(crate) async fn rollback_one_user_turn(
+    sessions: &Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
+    key: &octos_core::SessionKey,
+) {
+    sessions
+        .lock()
+        .await
+        .rollback_last_n_user_turns(key, 1)
+        .await
+        .expect("rollback");
 }

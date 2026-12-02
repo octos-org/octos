@@ -153,7 +153,7 @@ impl CommandOutput {
 }
 
 impl OutputView {
-    pub fn apply_token_budget(&mut self, text: String, budget: Option<usize>) -> String {
+    pub(crate) fn apply_token_budget(&mut self, text: String, budget: Option<usize>) -> String {
         let Some(budget) = budget else { return text };
         if octos_llm::context::estimate_tokens(&text) as usize <= budget.max(1) {
             return text;

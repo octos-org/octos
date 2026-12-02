@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The most inputs one task may declare.
-pub const MAX_DECLARED_INPUTS: usize = 32;
+pub(crate) const MAX_DECLARED_INPUTS: usize = 32;
 
 /// One file a task declares it needs in its first request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

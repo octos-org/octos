@@ -40,11 +40,6 @@ impl EventBus {
         self.subscribers.push(subscriber);
     }
 
-    /// Bridge: wrap an existing `ProgressReporter` as a subscriber.
-    pub fn add_reporter(&mut self, reporter: Arc<dyn ProgressReporter>) {
-        self.subscribers.push(Arc::new(ReporterBridge(reporter)));
-    }
-
     /// Publish an event to all subscribers.
     pub fn publish(&self, event: &ProgressEvent) {
         for sub in &self.subscribers {
@@ -52,11 +47,6 @@ impl EventBus {
                 sub.on_event(event);
             }
         }
-    }
-
-    /// Number of registered subscribers.
-    pub fn subscriber_count(&self) -> usize {
-        self.subscribers.len()
     }
 }
 
@@ -70,75 +60,5 @@ impl Default for EventBus {
 impl ProgressReporter for EventBus {
     fn report(&self, event: ProgressEvent) {
         self.publish(&event);
-    }
-}
-
-/// Bridge adapter: wraps a `ProgressReporter` as an `EventSubscriber`.
-struct ReporterBridge(Arc<dyn ProgressReporter>);
-
-impl EventSubscriber for ReporterBridge {
-    fn on_event(&self, event: &ProgressEvent) {
-        self.0.report(event.clone());
-    }
-}
-
-/// A subscriber that filters events by a predicate.
-pub struct FilteredSubscriber<F> {
-    inner: Arc<dyn EventSubscriber>,
-    filter: F,
-}
-
-impl<F: Fn(&ProgressEvent) -> bool + Send + Sync> FilteredSubscriber<F> {
-    pub fn new(inner: Arc<dyn EventSubscriber>, filter: F) -> Self {
-        Self { inner, filter }
-    }
-}
-
-impl<F: Fn(&ProgressEvent) -> bool + Send + Sync> EventSubscriber for FilteredSubscriber<F> {
-    fn on_event(&self, event: &ProgressEvent) {
-        self.inner.on_event(event);
-    }
-
-    fn accepts(&self, event: &ProgressEvent) -> bool {
-        (self.filter)(event)
-    }
-}
-
-/// A subscriber that collects events (for testing).
-pub struct CollectingSubscriber {
-    events: std::sync::Mutex<Vec<ProgressEvent>>,
-}
-
-impl CollectingSubscriber {
-    pub fn new() -> Self {
-        Self {
-            events: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn events(&self) -> Vec<ProgressEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub fn count(&self) -> usize {
-        self.events.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-}
-
-impl Default for CollectingSubscriber {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EventSubscriber for CollectingSubscriber {
-    fn on_event(&self, event: &ProgressEvent) {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(event.clone());
     }
 }

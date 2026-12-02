@@ -6,7 +6,8 @@ use super::*;
 // `crate::approvals_audit`; the parent module no longer imports these two names
 // directly, so name them here.
 use octos_core::ui_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRespondParams, PreviewId, QuestionId, UserQuestionAnswer,
+    ApprovalDecision, ApprovalId, ApprovalRespondParams, PermissionProfileMode, PreviewId,
+    QuestionId, UserQuestionAnswer,
 };
 
 struct GenericInterruptFixture {
@@ -521,14 +522,9 @@ async fn next_frame_within(rx: &mut mpsc::Receiver<WsMessage>, ms: u64) -> Optio
 #[tokio::test]
 async fn should_drop_cross_profile_session_opened_frames_when_connection_scopes_another_profile() {
     let (_temp, state) = temp_local_profile_state();
-    create_test_profile(&state, "Alpha Owner", "alpha", "alpha@example.com");
-    create_test_profile(&state, "Beta Owner", "beta", "beta@example.com");
+    create_alpha_beta_profiles(&state);
 
-    let (ws, mut rx) = ws_connection_for_test(64);
-    let ledger = Arc::new(UiProtocolLedger::new(64));
-    let approvals = PendingApprovalStore::default();
-    let questions = PendingQuestionStore::default();
-    let forwarders: SharedLiveForwarders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let (ws, mut rx, ledger, approvals, questions, forwarders) = rpc_harness(64);
     let session_id = SessionKey("web-shared-opened".into());
 
     let beta_opened = |workspace_root: &str| {
@@ -615,14 +611,9 @@ async fn should_drop_cross_profile_session_opened_frames_when_connection_scopes_
 async fn should_drop_cross_profile_background_activity_frames_when_connection_scopes_another_profile()
  {
     let (_temp, state) = temp_local_profile_state();
-    create_test_profile(&state, "Alpha Owner", "alpha", "alpha@example.com");
-    create_test_profile(&state, "Beta Owner", "beta", "beta@example.com");
+    create_alpha_beta_profiles(&state);
 
-    let (ws, mut rx) = ws_connection_for_test(64);
-    let ledger = Arc::new(UiProtocolLedger::new(64));
-    let approvals = PendingApprovalStore::default();
-    let questions = PendingQuestionStore::default();
-    let forwarders: SharedLiveForwarders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let (ws, mut rx, ledger, approvals, questions, forwarders) = rpc_harness(64);
     let session_id = SessionKey("web-shared-activity".into());
     // `background/activity` is capability-gated; negotiate it or the frames
     // never reach the wire for reasons unrelated to profile scope.
@@ -725,14 +716,9 @@ async fn should_drop_cross_profile_background_activity_frames_when_connection_sc
 #[tokio::test]
 async fn should_drop_cross_profile_agent_and_peer_frames_when_connection_scopes_another_profile() {
     let (_temp, state) = temp_local_profile_state();
-    create_test_profile(&state, "Alpha Owner", "alpha", "alpha@example.com");
-    create_test_profile(&state, "Beta Owner", "beta", "beta@example.com");
+    create_alpha_beta_profiles(&state);
 
-    let (ws, mut rx) = ws_connection_for_test(64);
-    let ledger = Arc::new(UiProtocolLedger::new(64));
-    let approvals = PendingApprovalStore::default();
-    let questions = PendingQuestionStore::default();
-    let forwarders: SharedLiveForwarders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let (ws, mut rx, ledger, approvals, questions, forwarders) = rpc_harness(64);
     let session_id = SessionKey("web-shared-agent-peer".into());
 
     let agent_updated = |profile_id: &str, nickname: &str| {
@@ -868,11 +854,7 @@ async fn should_deliver_agent_and_peer_frames_to_an_unscoped_connection() {
     let (_temp, state) = temp_local_profile_state();
     create_test_profile(&state, "Beta Owner", "beta", "beta@example.com");
 
-    let (ws, mut rx) = ws_connection_for_test(64);
-    let ledger = Arc::new(UiProtocolLedger::new(64));
-    let approvals = PendingApprovalStore::default();
-    let questions = PendingQuestionStore::default();
-    let forwarders: SharedLiveForwarders = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let (ws, mut rx, ledger, approvals, questions, forwarders) = rpc_harness(64);
     let session_id = SessionKey("web-unscoped-agent-peer".into());
 
     let peer_closed = || {
@@ -968,7 +950,7 @@ async fn open_session_fresh(
 
 #[tokio::test]
 async fn session_open_replays_pending_approval_after_reconnect_without_cursor() {
-    let (temp, state) = temp_session_state();
+    let (_temp, state) = temp_session_state();
     let ledger = UiProtocolLedger::new(16);
     let approvals = PendingApprovalStore::default();
     let session_id = SessionKey("local:test".into());
@@ -1237,7 +1219,7 @@ async fn fork_inherits_the_parents_explicit_permission_profile() {
 async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
     use octos_core::{Message, ThreadId};
 
-    let (temp, state) = temp_session_state();
+    let (_temp, state) = temp_session_state();
     let session_id = SessionKey("local:h".into());
     let call = |id: &str, name: &str| stub_tool_call(id, name, serde_json::json!({}));
     let new_turn = || octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7());
@@ -1283,24 +1265,14 @@ async fn hydrate_tool_rows_carry_the_recorded_outcome_not_a_text_guess() {
     let seed = |t, c, o| seed_tool_turn(sessions, &ledger, &session_id, t, c, o);
     let _turn_a = seed("ta", "call-7", "a ok").await.unwrap();
     let turn_b = seed("tb", "call-7", "b boom").await.unwrap();
-    sessions
-        .lock()
-        .await
-        .rollback_last_n_user_turns(&session_id, 1)
-        .await
-        .unwrap();
+    rollback_one_user_turn(sessions, &session_id).await;
     let b_completion = tool_completed(&session_id, &turn_b, "call-7", "exec", Some(true));
     ledger.append_notification(b_completion);
     let _turn_a8 = seed("ta8", "call-8", "a8 ok").await.unwrap();
     seed_tool_rows(sessions, &session_id, "tb8", "call-8", "b8 boom")
         .await
         .unwrap();
-    sessions
-        .lock()
-        .await
-        .rollback_last_n_user_turns(&session_id, 1)
-        .await
-        .unwrap();
+    rollback_one_user_turn(sessions, &session_id).await;
     let b8 = tool_completed(&session_id, &new_turn(), "call-8", "exec", Some(true));
     ledger.append_notification(b8);
     for projection_envelope_v2 in [false, true] {
@@ -1585,12 +1557,8 @@ fn drain_pending_approvals_for_interrupt(
 
 #[tokio::test]
 async fn cancelled_approval_replays_on_reconnect() {
-    let (temp, state) = temp_session_state();
-    let ledger = UiProtocolLedger::new(16);
-    let approvals = PendingApprovalStore::default();
-    let session_id = SessionKey("local:test".into());
-    let turn_id = TurnId::new();
-    let approval_id = ApprovalId::new();
+    let (_temp, state, ledger, approvals, session_id, approval_id, turn_id) =
+        approval_reconnect_fixture("local:test", 16);
     let approval = ApprovalRequestedEvent::generic(
         session_id.clone(),
         approval_id.clone(),
@@ -1673,12 +1641,8 @@ async fn reconnect_after_decision_replays_decided_event() {
     use chrono::Utc;
     use octos_core::ui_protocol::{ApprovalDecidedEvent, ApprovalRequestedEvent};
 
-    let (temp, state) = temp_session_state();
-    let ledger = UiProtocolLedger::new(64);
-    let approvals = PendingApprovalStore::default();
-    let session_id = SessionKey("local:reconnect".into());
-    let approval_id = ApprovalId::new();
-    let turn_id = TurnId::new();
+    let (_temp, state, ledger, approvals, session_id, approval_id, turn_id) =
+        approval_reconnect_fixture("local:reconnect", 64);
 
     // Seed a pre-C1 anchor so the reconnect cursor can express "before
     // C1" — the cursor space starts at 1.
@@ -3037,6 +3001,46 @@ async fn registry_search_reports_the_core_host_platform_for_reviewed_install() {
     }
 }
 
+async fn set_alpha_session_mode(
+    state: Arc<AppState>,
+    session_id: SessionKey,
+    mode: PermissionProfileMode,
+) {
+    permission_profile_set_result(
+        &state,
+        octos_core::ui_protocol::PermissionProfileSetParams {
+            session_id,
+            update: octos_core::ui_protocol::PermissionProfileUpdate {
+                mode: Some(mode),
+                network: Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
+                approval_policy: None,
+            },
+            runtime_mode: None,
+        },
+        Some("alpha"),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+async fn reloaded_read_only_runtime(
+    state: &Arc<AppState>,
+    session: &SessionKey,
+    before: &Arc<crate::runtime::SessionRuntime>,
+) -> Arc<crate::runtime::SessionRuntime> {
+    let after = session_runtime_with_effective_permissions(state, session, Some("alpha"))
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(before, &after));
+    assert_eq!(
+        after.permissions.permission_profile,
+        octos_agent::PermissionProfile::ReadOnly
+    );
+    assert!(!after.sandbox.workspace_write);
+    after
+}
+
 #[tokio::test]
 async fn full_access_review_still_requires_a_backend_that_binds_its_tool_roster() {
     use octos_agent::tools::mcp_agent::{SharedBackend, session_backend};
@@ -3053,12 +3057,7 @@ async fn full_access_review_still_requires_a_backend_that_binds_its_tool_roster(
     let (tools, grant) = native_review_tools(&runtime);
     assert_eq!(grant.effective, full);
     assert!(grant.scope.is_none());
-    let names: Vec<_> = tools
-        .specs_shared()
-        .as_slice()
-        .iter()
-        .map(|s| s.name.clone())
-        .collect();
+    let names: Vec<_> = tools.specs().into_iter().map(|tool| tool.name).collect();
     assert_eq!(grant.allowed_tools.as_ref(), Some(&names));
     let raw: SharedBackend = Arc::new(crate::api::swarm::TestStubBackend::default());
     assert!(session_backend(&raw, &grant).is_err());
@@ -3069,59 +3068,53 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
     let dir = tempfile::tempdir().unwrap();
     let (state, profile, _cleanup) =
         state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
-    let base = SessionKey::with_profile("alpha", "api", "chat");
+    let base = record_session(&state, SessionKey::with_profile("alpha", "api", "chat")).await;
     let alias = SessionKey(format!("{}#default", base.0));
     let other = SessionKey(format!("{}#work", base.0));
-    let mut sessions = octos_bus::SessionManager::open(&profile.data_dir).unwrap();
-    sessions.ensure_session_record(&base).await.unwrap();
 
-    let generation = |key: &SessionKey| state.session_cache.session_generation(key);
-    let before = warm_default_runtime(&state, &profile, &alias).await;
-    assert_eq!(
-        before.permissions.permission_profile,
-        octos_agent::PermissionProfile::WorkspaceWrite
-    );
-    assert!(before.sandbox.workspace_write);
-    let base_epoch = generation(&base);
-    let alias_epoch = generation(&alias);
-    let work_epoch = generation(&other);
-    set_session_permission(
-        &state,
-        &base,
-        Some("alpha"),
-        Some(octos_core::ui_protocol::PermissionProfileMode::ReadOnly),
-        Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
-    )
-    .await
-    .unwrap();
-    assert_eq!(generation(&base), base_epoch + 1);
-    assert_eq!(generation(&alias), alias_epoch + 1);
-    assert_eq!(generation(&other), work_epoch);
-    assert!(
-        state
-            .session_cache
-            .get_cached_with_hint(&profile, alias.clone(), None)
+    let cache = &state.session_cache;
+    let other_epoch = cache.session_generation(&other);
+    for (changed, cached, mode) in [
+        (&base, &alias, PermissionProfileMode::ReadOnly),
+        (&alias, &base, PermissionProfileMode::WorkspaceWrite),
+    ] {
+        let before = cache
+            .get_or_init(&profile, cached.clone(), None)
             .await
-            .is_none(),
-        "base SET must evict the writable alias runtime"
-    );
-    let after = session_runtime_with_effective_permissions(&state, &alias, Some("alpha"))
-        .await
-        .unwrap();
-    assert!(!Arc::ptr_eq(&before, &after));
-    assert_eq!(
-        after.permissions.permission_profile,
-        octos_agent::PermissionProfile::ReadOnly
-    );
-    assert!(!after.sandbox.workspace_write);
+            .unwrap();
+        assert_eq!(
+            before.permissions.permission_profile,
+            octos_agent::PermissionProfile::WorkspaceWrite
+        );
+        assert!(before.sandbox.workspace_write);
+        let epochs = [&base, &alias].map(|key| cache.session_generation(key));
+        set_alpha_session_mode(state.clone(), changed.clone(), mode).await;
+        for (key, epoch) in [&base, &alias].into_iter().zip(epochs) {
+            assert_eq!(cache.session_generation(key), epoch + 1);
+        }
+        assert_eq!(cache.session_generation(&other), other_epoch);
+        assert!(
+            cache
+                .get_cached_with_hint(&profile, cached.clone(), None)
+                .await
+                .is_none(),
+            "updating {changed} must evict {cached}"
+        );
+        if mode == PermissionProfileMode::ReadOnly {
+            let runtime = reloaded_read_only_runtime(&state, cached, &before).await;
+            assert_spawn_binds_session_permissions(runtime).await;
+        }
+    }
+}
 
+async fn assert_spawn_binds_session_permissions(runtime: Arc<crate::runtime::SessionRuntime>) {
     use crate::api::swarm::TestStubBackend;
     use octos_agent::tools::mcp_agent::{
         DispatchRequest, DispatchResponse, McpAgentBackend, SessionDispatchPermissions,
         SharedBackend,
     };
     use octos_agent::tools::{SpawnTool, Tool, ToolContext};
-    struct BindingAdapter(Arc<crate::runtime::SessionRuntime>);
+    struct BindingAdapter(Option<Arc<crate::runtime::SessionRuntime>>);
     #[async_trait::async_trait]
     impl McpAgentBackend for BindingAdapter {
         fn backend_label(&self) -> &'static str {
@@ -3134,8 +3127,11 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
             &self,
             grant: &SessionDispatchPermissions,
         ) -> eyre::Result<SharedBackend> {
-            let scope = self.0.agent.session_scope().unwrap();
-            assert_eq!(grant.effective, self.0.permissions);
+            let Some(runtime) = &self.0 else {
+                return TestStubBackend::default().bind_session_permissions(grant);
+            };
+            let scope = runtime.agent.session_scope().unwrap();
+            assert_eq!(grant.effective, runtime.permissions);
             assert!(Arc::ptr_eq(grant.scope.as_ref().unwrap(), scope));
             assert_eq!(grant.workspace, scope.workspace());
             assert!(!grant.sandbox.workspace_write && !grant.sandbox.allow_network);
@@ -3150,54 +3146,26 @@ async fn permission_set_reloads_default_alias_runtime_policy() {
         }
     }
     let ctx = ToolContext {
-        effective_permissions: Some(Arc::new(after.permissions)),
-        session_scope: after.agent.session_scope().cloned(),
+        effective_permissions: Some(Arc::new(runtime.permissions)),
+        session_scope: runtime.agent.session_scope().cloned(),
         ..ToolContext::zero()
     };
     let args = json!({"task": "Return a greeting", "backend": "agent_mcp", "allowed_tools": ["read_file"]});
-    let backends: [SharedBackend; 2] = [
-        Arc::new(TestStubBackend::default()),
-        Arc::new(BindingAdapter(after.clone())),
-    ];
-    for (backend, accepts) in backends.into_iter().zip([false, true]) {
+    for accepts in [false, true] {
+        let backend = BindingAdapter(accepts.then(|| runtime.clone()));
         let (inbound, _receiver) = mpsc::channel(1);
         let spawn = SpawnTool::new(
-            after.profile.llm.clone(),
-            after.memory.episodes.clone(),
-            after.workspace_root.clone(),
+            runtime.profile.llm.clone(),
+            runtime.memory.episodes.clone(),
+            runtime.workspace_root.clone(),
             inbound,
         )
-        .with_sandbox(after.sandbox.clone())
-        .with_mcp_agent_backend(backend, None);
+        .with_sandbox(runtime.sandbox.clone())
+        .with_mcp_agent_backend(Arc::new(backend), None);
         let result = spawn.execute_with_context(&ctx, &args).await.unwrap();
         assert_eq!(result.success, accepts, "{}", result.output);
         assert_eq!(result.output.contains("bound executor"), accepts);
     }
-
-    let base_before_reverse = warm_default_runtime(&state, &profile, &base).await;
-    set_session_permission(
-        &state,
-        &alias,
-        Some("alpha"),
-        Some(octos_core::ui_protocol::PermissionProfileMode::WorkspaceWrite),
-        Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
-    )
-    .await
-    .unwrap();
-    assert!(
-        state
-            .session_cache
-            .get_cached_with_hint(&profile, base.clone(), None)
-            .await
-            .is_none(),
-        "alias SET must evict the base runtime"
-    );
-    assert_eq!(
-        generation(&other),
-        work_epoch,
-        "an unrelated topic must retain its generation"
-    );
-    drop(base_before_reverse);
 }
 
 #[tokio::test]
@@ -3205,36 +3173,30 @@ async fn permission_set_cancellation_still_invalidates_writable_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let (state, profile, _cleanup) =
         state_with_profile_llm(dir.path(), "alpha", Arc::new(NoopLlm)).await;
-    let base = SessionKey::with_profile("alpha", "api", "cancel-set");
-    let mut sessions = octos_bus::SessionManager::open(&profile.data_dir).unwrap();
-    sessions.ensure_session_record(&base).await.unwrap();
-    let before = warm_default_runtime(&state, &profile, &base).await;
+    let base = record_session(
+        &state,
+        SessionKey::with_profile("alpha", "api", "cancel-set"),
+    )
+    .await;
+    let before = state
+        .session_cache
+        .get_or_init(&profile, base.clone(), None)
+        .await
+        .unwrap();
     assert!(before.sandbox.workspace_write);
 
     let persistence = octos_bus::session::lock_session_persistence(&base).await;
-    let caller_state = state.clone();
-    let caller_session = base.clone();
-    let caller = tokio::spawn(async move {
-        set_session_permission(
-            &caller_state,
-            &caller_session,
-            Some("alpha"),
-            Some(octos_core::ui_protocol::PermissionProfileMode::ReadOnly),
-            Some(octos_core::ui_protocol::PermissionNetworkPolicy::Deny),
-        )
-        .await
-    });
+    let caller = tokio::spawn(set_alpha_session_mode(
+        state.clone(),
+        base.clone(),
+        PermissionProfileMode::ReadOnly,
+    ));
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let published = session_permission_profiles()
-                .get_state_explicit(&base, Some("alpha"))
-                .is_some_and(|state| {
-                    state.is_ok_and(|state| {
-                        state.selection.mode
-                            == octos_core::ui_protocol::PermissionProfileMode::ReadOnly
-                    })
-                });
-            if published {
+            if matches!(
+                session_permission_profiles().get_state_explicit(&base, Some("alpha")),
+                Some(Ok(policy)) if policy.selection.mode == PermissionProfileMode::ReadOnly
+            ) {
                 break;
             }
             tokio::task::yield_now().await;
@@ -3262,15 +3224,7 @@ async fn permission_set_cancellation_still_invalidates_writable_runtime() {
     })
     .await
     .expect("cancelled SET must still evict the writable runtime");
-    let after = session_runtime_with_effective_permissions(&state, &base, Some("alpha"))
-        .await
-        .unwrap();
-    assert!(!Arc::ptr_eq(&before, &after));
-    assert_eq!(
-        after.permissions.permission_profile,
-        octos_agent::PermissionProfile::ReadOnly
-    );
-    assert!(!after.sandbox.workspace_write);
+    reloaded_read_only_runtime(&state, &base, &before).await;
 }
 
 #[tokio::test]
@@ -3921,7 +3875,7 @@ async fn approval_scopes_revoke_removes_exactly_one_entry() {
     use crate::contracts::scope::{ApprovalScopeKind, MatchKey};
     use octos_core::ui_protocol::{ApprovalDecision, ApprovalScopesRevokeParams};
 
-    let (temp, state) = temp_session_state();
+    let (_temp, state) = temp_session_state();
     let stores = UiProtocolContractStores::default();
     let session = SessionKey("local:scope-revoke".into());
     let other = SessionKey("local:scope-other".into());
