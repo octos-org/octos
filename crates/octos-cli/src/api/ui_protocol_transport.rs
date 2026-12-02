@@ -5647,6 +5647,19 @@ fn peer_session_is_closed(peers_root: &Path, session_id: &SessionKey) -> bool {
 /// A close whose marker landed AFTER this park registered — the check-then-park window — must not
 /// leave a live pending entry (`peer_list` hides a closed peer and `peer_respond` refuses it, so it
 /// would stay parked until the connection tears down).
+/// #1842(b) POST-check leg for an APPROVAL park: a close whose marker landed
+/// AFTER this park registered — the check-then-park window — must not leave a
+/// live pending entry (`peer_list` hides a closed peer and `peer_respond`
+/// refuses it, so it would stay parked until the connection tears down).
+/// Cancels the just-registered entry fail-closed, with the SAME reason the
+/// close sweep ([`cancel_peer_pending_on_close`]) uses. Returns whether the
+/// park was refused.
+///
+/// Together with the precheck this is race-free: the close writes its durable
+/// marker BEFORE sweeping the pending store, and the park registers BEFORE
+/// re-reading the marker — so either this post-check observes the marker, or
+/// the registration happened before the marker write and the close's own sweep
+/// observes the entry. Never neither.
 fn refuse_registered_approval_park_for_closed_peer(
     peers_root: &Path,
     contracts: &UiProtocolContractStores,
@@ -38064,6 +38077,16 @@ async fn run_standalone_turn(
     // Phase 3-A plumbing follow-up (Phase 1 gap): propagate the `SessionScope` the cached
     // `SessionRuntime` constructed at `runtime/session.rs::bootstrap` onto this per-turn rebuilt
     // agent.
+    // Phase 3-A plumbing follow-up (Phase 1 gap): propagate the
+    // `SessionScope` the cached `SessionRuntime` constructed at
+    // `runtime/session.rs::bootstrap` onto this per-turn rebuilt agent.
+    // Without this, every WS turn served by `Agent::new_shared` here
+    // would observe `session_scope: None` and the Phase-2-A/B/C/D
+    // consumers (run_pipeline working dir, plugin work_dir + path
+    // validation, file tools' base_dir + path classification, shell +
+    // spawn child CWD) would silently fall through to legacy paths —
+    // re-introducing the mini5 NEW-06 contamination class on the WS
+    // chat transport.
     if let Some(scope) = session_runtime.agent.session_scope()
         && scope.workspace() == session_runtime.workspace_root.as_path()
     {
@@ -38881,6 +38904,21 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                     // Codex round-2/3 P2 on this PR: track the LAST non-empty preamble assistant
                     // content that lands. When we skip the synthesised ack and a preamble row
                     // carried content (e.g. self-paced loop says "Starting...
+                    // Codex round-2/3 P2 on this PR: track the LAST
+                    // non-empty preamble assistant content that lands.
+                    // When we skip the synthesised ack and a preamble
+                    // row carried content (e.g. self-paced loop says
+                    // "Starting... <<loop-next-in: 60s>>" plus the
+                    // spawn_only tool call), we substitute this
+                    // captured text for `response.content` on the
+                    // oneshot. That makes `apply_self_paced_response`
+                    // parse the PREAMBLE's hint directly — bypassing
+                    // the history-fallback walk which is unsafe in the
+                    // presence of fast background completions (the
+                    // walk uses `.last()` on assistant rows, so a
+                    // BackgroundResultSender row that lands before the
+                    // post-turn reschedule would otherwise win and
+                    // drop the preamble's hint).
                     let mut last_persisted_preamble_assistant: Option<String> = None;
                     let mut skipped_internal_user = false;
                     for (message_index, message) in response.messages.iter().cloned().enumerate() {
@@ -40510,8 +40548,10 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
         .await;
     }
 
-    // Emit a final `router/status` snapshot adjacent to `turn/completed` so clients see the actual
-    // provider that ran the turn + any breaker / lane-score deltas.
+    // Wave4-A: emit a final `router/status` snapshot adjacent to
+    // `turn/completed` so clients see the actual provider that ran
+    // the turn + any breaker / lane-score deltas. No-op when no
+    // AdaptiveRouter is attached.
     emit_router_status_durable(&ws, &ledger, &session_id, adaptive_router_ref.as_ref()).await;
 
     // Wave4-A (Codex P1): tear down the failover forwarder task AND
@@ -43209,6 +43249,13 @@ fn scheduled_loop_fired_notification(
 }
 
 /// CONTRACT: this helper bypasses the typed `UiNotification` ledger path and the envelope dual-emit.
+/// CONTRACT: this helper bypasses the typed `UiNotification` ledger
+/// path and the envelope dual-emit. It exists ONLY for AppUI
+/// supervisor-event methods that are NOT in the M9-γ envelope-superseded
+/// set (e.g. `agent/updated`, `agent/output_delta`,
+/// `agent/artifact_updated`, and the other `WsSupervisorEventSink`
+/// surfaces).
+
 fn send_raw_notification_ephemeral(
     ws: &dyn TurnConnection,
     method: &'static str,
