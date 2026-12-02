@@ -256,16 +256,6 @@ fn registered_baseline(ctx: &Context, f: &Value) -> Result<Option<Value>> {
     Ok(Some(origin))
 }
 
-pub fn transition(
-    ctx: &Context,
-    f: &Value,
-    old: Option<&Value>,
-    cycle: &Value,
-    spec: &Spec,
-) -> Result<Value> {
-    transition_with_arbitration(ctx, f, old, cycle, spec, false)
-}
-
 pub fn transition_with_arbitration(
     ctx: &Context,
     f: &Value,
