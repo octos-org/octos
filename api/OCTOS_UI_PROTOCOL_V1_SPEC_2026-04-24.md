@@ -609,6 +609,16 @@ Cross-project history (raw AppUI, advertised in `supported_methods`):
 - `session/history/search` (scoped visible conversation text, UPCR-2026-R0181EB25)
 - `session/history/list` (UPCR-2026-040 — authorized profile and known project stores)
 
+Private IM notifications are available on authenticated interactive WebSockets.
+
+- `notification/get` returns the revision, subscription, eligible private destinations and recent delivery receipts for an owned session reference or cron job.
+- `notification/set` compares the revision and accepts a subscription or explicit null to revoke.
+- `notification/resolve` rechecks the event's current owner before returning its navigation details.
+
+An approval opened from a notification carries `notification_event_id` on
+`approval/respond`. The server checks its deadline while deciding the pending
+approval. See the [subscription and delivery contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R541523F1_NOTIFICATION_SUBSCRIPTIONS.md).
+
 M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
 
 - `session/list`, `session/snapshot`, `session/messages_page`,
@@ -618,8 +628,11 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
   `session.delivered_text.edit.v1`, UPCR-2026-R36BA863C). On a local Unix
   WebSocket, a confirmed writable Chat can edit a delivered Markdown or CSV
   original when Core can coordinate its writers. An identical save returns
-  its durable receipt across reconnects and permission changes. See the
+  its durable receipt across reconnects and permission changes. Clients that also
+  negotiate `session.delivered_text.html.v1` can open and save HTML source with
+  the same conditions ([HTML extension](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R7A4DF6A5_DELIVERED_HTML_SOURCE.md)). See the
   [edit contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT.md).
+- `session/turn_commit/prepare`, `session/turn_commit/apply` (gate `session.turn_commit.v1`, UPCR-2026-RF89F478A)
 - `session/files/read` (gate `session.files.read.v1`, accepted `UPCR-2026-057`)
 - `workspace/list`, `workspace/register`, `workspace/get`, `session/create` (gate `workspace.session_refs.v1`, accepted `UPCR-2026-060`)
 - `catalog/bootstrap` (gate `catalog.bootstrap.v1`, UPCR-2026-R9631FCFB)
@@ -878,7 +891,10 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   use the same active profile runtime as `session/open` and `turn/start`.)
 - `profile/skills/list`, `profile/skills/registry/search`,
   `profile/skills/install`, `profile/skills/remove` (server-handled skills
-  management)
+  management). Installed list rows may include a package-local plain-text
+  `description` (up to 1,024 UTF-8 bytes), omitted when unavailable.
+  See [UPCR-2026-R54FDFF12](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R54FDFF12_INSTALLED_SKILL_DESCRIPTION.md)
+  for source precedence, account/version binding, and compatibility.
 - `profile/skills/install_reviewed` (gate `profile.skills.reviewed_install.v1`,
   accepted `UPCR-2026-R48CB467B`; strict opt-in review-bound install: params
   `{profile_id?, package, repo, source_commit, reviewed_at, platform,
@@ -914,6 +930,7 @@ Runtime, auth, profile, and onboarding inspection (server-handled
 - `mcp/connector/create`, `mcp/connector/update`, `mcp/connector/delete`,
   `mcp/connector/set_enabled`, `mcp/connector/reconnect`
   (gate `mcp.connector.manage.v1`, UPCR-2026-062)
+- `mcp/chat/set_access`, `mcp/chat/forget_tool` (negotiated `mcp.chat_consent.v1` and `approval.typed.v1`)
 - `mcp/oauth/start`, `mcp/oauth/complete`, `mcp/oauth/cancel`, `mcp/oauth/revoke`
   (gate `mcp.oauth.v1`, UPCR-2026-062)
 - `onboarding/workspace_probe` (gate `onboarding.workspace_probe.v1`,
@@ -1067,6 +1084,9 @@ Peer staging (#1801 v3, ungated):
 
 - `peer/team/updated` — ephemeral complete team snapshot for a connection
   that called `peer/team/list` or `peer/team/leader/set`; re-list after reconnect.
+- `peer/team/message_received` (gate `peer.team_message_record.v1`, proposed
+  `UPCR-2026-RF506E103`) — durable record of a workspace peer message
+  delivered to this session; contract in the workspace teams section below.
 - `peer/staged` — agent-initiated peer staging: the model's `peer_handoff`
   tool staged a sovereign peer session server-side (durable brief + optional
   fenced worktree), and the client auto-opens the staged session (topic
@@ -2075,6 +2095,9 @@ Clients must use that method list to enable or disable slash commands.
   the marker, long IDs use bounded hash-suffixed
   filenames, and missing/corrupt/mismatched markers fail closed
 - returns `current` plus server-supported permission profiles
+- after a failed replacement, LIST can recover the previously saved selection by
+  validating the exact existing record (UPCR-2026-R6E885387). A missing or
+  unreadable record leaves the session in error. Recovery does not retry SET.
 - a successful explicit selection survives Core restart; only a missing durable
   record inherits the configured server default (UPCR-2026-R2E4C10A7)
 - omitted and explicit `default` topics share the durable record, payload identity,
@@ -2159,6 +2182,16 @@ Clients must use that method list to enable or disable slash commands.
 
 - provide the model/provider management surface used by TUI onboarding and
   slash-command flows
+- successful `profile/llm/select`, `upsert`, and `delete` persist the profile
+  selection and replace its runtime for the next turn, including profiles
+  loaded at startup. Active turns retain their original provider and context.
+  The choice is a profile default shared by its sessions, not a per-session override.
+- `applied` reports persistence; `runtime_disposition` reports `reloaded`,
+  `deferred` (no runnable selection), `persisted_but_not_live` (with
+  `runtime_error`), or `unchanged`. `restart_required` is false for store-backed
+  replacements. Clients must not infer restart from a cached runtime model
+  differing from the saved default. Failed replacements never restore a
+  retired startup provider; a later turn retries bootstrap.
 - `profile/llm/test` must execute a minimal provider API probe using either
   the supplied raw `api_key` or the saved `route.api_key_env` value from the
   profile. It returns the same mutation-shaped provider state as
@@ -2274,6 +2307,23 @@ Clients must use that method list to enable or disable slash commands.
   disabled/connected/failed/closed state from the profile's live MCP client.
 - Limits: 32 connectors per profile and one explicit reconnect per connector
   every 5 seconds. Mutations use the existing next-turn runtime transition.
+
+Chat connector consent is available to an interactive WebSocket client that requests
+both `mcp.chat_consent.v1` and `approval.typed.v1`. For a canonical Chat in its
+authorized profile, `mcp/status/list` adds `chat_access` with `enabled` and
+`always_allowed_tools` to eligible connector rows. A persisted ID must be unique
+across all configured rows, including disabled and legacy rows. Chats start with
+every connector off. `mcp/chat/set_access` takes `session_id`, `connector_id`
+and a boolean `enabled`. `mcp/chat/forget_tool` takes the same IDs and a
+`tool_name`. Both return the IDs and the updated `chat_access`.
+
+An MCP approval carries `typed_details.kind = "mcp_tool"` and
+`typed_details.mcp_tool = {connector_id, tool_name, arguments}`. An interactive
+client may approve once, deny, or approve with `approval_scope = "chat_connector_tool"`
+to remember that exact tool for the current grant. Revoking the grant, disabling
+or deleting the connector, and changing its transport invalidate prior authority.
+Attempts to answer with a broader scope fail. For queued or in-flight calls,
+see [the Chat connector consent contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R0B2F353C_CHAT_CONNECTOR_CONSENT.md).
 
 `mcp/oauth/*` (UPCR-2026-062, gate `mcp.oauth.v1`, PR2):
 
@@ -2509,6 +2559,7 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
 - `workspace/list` returns the authenticated profile's durable Workspace summaries; `workspace/register {path,display_name?}` canonicalizes and registers an existing directory; `workspace/get {workspace_id}` resolves one summary. Registration is limited to the actual `serve --cwd` and explicit `OCTOS_WORKSPACE_ALLOWED_ROOTS`, never implicitly the whole home directory or `/`.
 - `session/create {workspace_id,profile_id?}` creates a session in a registered, available Workspace and returns `session_ref` plus `created: true`. `session/open {session_ref}` resumes only and returns `created: false`; an unknown ref is `session_not_found` and never creates a session.
 - With this feature negotiated, `session/list {workspace_id?,cursor?,limit?}` returns `SessionRefRecord` rows. Each row has an opaque `session_ref`, legacy `session_id`, optional Workspace summary, `profile_id`, title, timestamps, `storage_kind`, and `active_turn`. An unfiltered catalog includes both cwd-scoped and profile-global records; legacy sessions without reliable cwd remain `workspace_id = null`. `cursor` is an opaque keyset continuation over `(updated_at_ms DESC, session_ref ASC)`, so insertion ahead of a returned page cannot shift the next page's offset.
+- A client negotiating both workspace features can still request project history with `session/list {cwd, profile_id?}`. A nonblank cwd selects the existing project-list response unless the request specifies `workspace_id`, `cursor`, or `limit`.
 - Catalog migration reads only existing `session-workspaces` and known session metadata. It never crawls the filesystem for `.octos` directories and never rewrites transcripts. Known rows are reconciled in one batch; source activity timestamps and existing refs are preserved, discovery does not set `last_opened_at`, unchanged listings do not rewrite catalogs, and live `active_turn` is projected without a disk write. Malformed, unreadable, or over-8-MiB catalogs fail closed rather than being replaced with an empty catalog.
 - External host-managed connections cannot enumerate this catalog, register Workspaces, or create sessions; only the ref already bound to that connection may be resumed. Other refs are refused.
 - Legacy clients that do not negotiate the feature keep the old `session/open` and `session/list` paths unchanged. SessionRef fields are additive and only emitted on the negotiated path; `workspace.session_refs.v1` is not enabled by default for stdio clients that send no feature list.
@@ -2601,6 +2652,12 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   A session that is not a chat never lists any profile's chat folders, even
   when its workspace holds them (UPCR-2026-R1EFC56A3); a `prefix` inside
   them fails with `data.kind = "chat_workspace_reserved"`.
+
+#### Local Git commit for one Code turn
+
+An authenticated client explicitly requests `session.turn_commit.v1`. For a writable, idle Code session with a local repository, `session/turn_commit/prepare` takes `{ session_id, turn_id }` and returns `{ session_id, turn_id, review_id, branch, head, files: [{ path, patch }], suggested_message }`, or the existing receipt. Only complete tool-writer images from the completed turn can authorize a file. The review covers at most 100 paths and 256 KiB of complete UTF-8 patches.
+
+After the user has seen the patch, branch and editable message, `session/turn_commit/apply` takes `{ session_id, turn_id, review_id, message, new_branch }`. Pass null for the current branch or an unused name to create a local branch without changing the checkout. The receipt contains `{ session_id, turn_id, review_id, branch, commit }`. Retry the identical request after disconnect. Scope, exact file-state comparisons, error kinds and publication recovery are specified in [UPCR-2026-RF89F478A](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RF89F478A_CODE_TURN_LOCAL_COMMIT.md).
 
 #### `session/files/read`
 
@@ -4435,6 +4492,38 @@ turns additionally receive `peer_assign`, which checks the persisted leadership
 epoch at admission. Assignments already admitted can finish after a transfer.
 Messages are attributed synthetic input, never direct human authorization.
 The existing scheduler serializes delivery against active turns and approvals.
+
+### Message record (`peer.team_message_record.v1`, UPCR-2026-RF506E103)
+
+Each delivered message is committed to the recipient's history before the
+model runs, as one `user` row with `source: "workspace_peer_message"` and
+`participant` set to the sending agent id. Its `content` is the attributed
+prompt the model is given, so a later turn never replays another agent's words
+as a direct human instruction. The row is written for every recipient and is
+never projected as a `user_message` envelope.
+
+A connection that requests `peer.team_message_record.v1` additionally gets:
+
+- `peer/team/message_received`, a durable notification routed on the recipient
+  session: `{session_id, topic?, thread_id, message_id, seq, persisted_at,
+  peer_message}`. It is emitted once when the row commits, before the reply it
+  causes, and is replayed on reconnect.
+- `peer_message` on the recorded row in `session/hydrate` and
+  `session/rollback` results.
+
+`peer_message` is `{from_agent, text, assignment?}`; `assignment` is omitted
+when false. `seq`, `thread_id` and `message_id` are equal on the notification
+and the hydrated row, so a client shows one record for both. Clients render
+`peer_message`, attributed to `from_agent`, and never present the row as input
+its own user typed.
+
+The capability is never implied. A connection without it receives no
+notification and no recorded row from `session/hydrate` or `session/rollback`;
+`seq` stays the history index, so the omission does not renumber other rows.
+
+For every connection the recorded row is not the person's prompt: it roots no
+user turn counted by `session/rollback` `num_turns`, never titles the session,
+and is never the `last_prompt` of `session/list`.
 
 `server/instance.get` requires normal authenticated OUP access and is available
 only on `serve --shared --solo --host 127.0.0.1`. It returns

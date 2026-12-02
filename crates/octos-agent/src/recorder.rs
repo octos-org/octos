@@ -42,7 +42,7 @@ use tracing::warn;
 /// is wall-clock only and may jump under NTP correction — do not order by
 /// it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordEntry {
+pub(crate) struct RecordEntry {
     /// Writer-assigned monotonic sequence (never decreases).
     pub seq: u64,
     /// Milliseconds since recorder open (monotonic, from `Instant`).
@@ -84,9 +84,6 @@ impl Health {
         }
     }
 }
-
-/// Default channel capacity if the caller doesn't specify one.
-pub const DEFAULT_BUFFER_SIZE: usize = 1024;
 
 /// Writer flushes the BufWriter every N entries. Smaller = more durable
 /// under crash; larger = less syscall overhead. The `shutdown()` path

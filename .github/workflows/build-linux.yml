@@ -39,7 +39,7 @@ jobs:
 
       - name: Build octos CLI and sandbox helper
         run: |
-          cargo build --release -p octos-cli --features "api,telegram,discord,feishu,twilio,wecom,wecom-bot,audio_mp3"
+          cargo build --release -p octos-cli --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
           cargo build --release -p octos-sandbox
 
       - name: Upload artifact

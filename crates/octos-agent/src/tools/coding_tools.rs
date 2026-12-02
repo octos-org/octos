@@ -329,7 +329,7 @@ impl ExecCommandTool {
     }
 
     /// #28d — set the bash file-writes knob (defaults to `allow`).
-    pub fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
+    pub(crate) fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
         self.bash_file_writes = mode;
         self
     }
@@ -384,6 +384,10 @@ impl Tool for ExecCommandTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
+        self.execute_with_context(&ToolContext::zero(), args).await
+    }
+
+    async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
         let input: ExecCommandInput =
             serde_json::from_value(args.clone()).wrap_err("invalid exec_command input")?;
         let Some(command) = input.cmd.clone().or_else(|| input.command.clone()) else {
@@ -420,9 +424,10 @@ impl Tool for ExecCommandTool {
         }
 
         if input.tty.unwrap_or(false) || input.yield_time_ms.is_some() {
+            super::turn_write::unsupported(ctx);
             self.spawn_session(command, cwd, input).await
         } else {
-            self.run_to_completion(command, cwd, input).await
+            self.run_to_completion(ctx, command, cwd, input).await
         }
     }
 }
@@ -430,6 +435,7 @@ impl Tool for ExecCommandTool {
 impl ExecCommandTool {
     async fn run_to_completion(
         &self,
+        ctx: &ToolContext,
         command: String,
         cwd: PathBuf,
         input: ExecCommandInput,
@@ -477,8 +483,12 @@ impl ExecCommandTool {
             });
         }
 
-        let dirty_before = super::shell::snapshot_dirty_paths(&snapshot_root);
-        let mut cmd = self.sandbox.wrap_command(&command, &cwd);
+        let dirty_before =
+            super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), &snapshot_root)
+                .await;
+        let mut cmd =
+            super::turn_write::shell_inspection(ctx, self.sandbox.as_ref(), &command, &cwd)
+                .unwrap_or_else(|| self.sandbox.wrap_command(&command, &cwd));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // Put the child in its own process group so the timeout path can
         // signal the WHOLE tree (wrapper shell + grandchildren) with a
@@ -526,8 +536,14 @@ impl ExecCommandTool {
                 // path too (same shared 28a module; same five acceptance
                 // semantics as ShellTool / BashTool).
                 if let Some(receipt) = super::shell::diff_to_receipt(
+                    ctx,
                     dirty_before,
-                    super::shell::snapshot_dirty_paths(&snapshot_root),
+                    super::turn_write::snapshot_command_paths(
+                        ctx,
+                        self.sandbox.as_ref(),
+                        &snapshot_root,
+                    )
+                    .await,
                 ) {
                     text.push_str(&receipt);
                     text.push_str(&format!("\nscope: {receipt_scope}"));
@@ -959,7 +975,7 @@ impl SpawnAgentTool {
         Self { delegate: None }
     }
 
-    pub fn with_delegate(delegate: Arc<dyn Tool>) -> Self {
+    pub(crate) fn with_delegate(delegate: Arc<dyn Tool>) -> Self {
         Self {
             delegate: Some(delegate),
         }
@@ -2017,7 +2033,7 @@ struct BashInput {
 /// `shell` so a deny in one path denies in all three; the bash schema
 /// is intentionally minimal (`cmd` + optional `timeout_ms`) to keep the
 /// surface area visible to the model small.
-pub struct BashTool {
+pub(crate) struct BashTool {
     base_dir: PathBuf,
     filesystem_scope: FilesystemScope,
     policy: Arc<dyn CommandPolicy>,
@@ -2042,7 +2058,7 @@ impl BashTool {
     }
 
     /// #28d — set the bash file-writes knob (defaults to `allow`).
-    pub fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
+    pub(crate) fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
         self.bash_file_writes = mode;
         self
     }
@@ -2110,6 +2126,10 @@ impl Tool for BashTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
+        self.execute_with_context(&ToolContext::zero(), args).await
+    }
+
+    async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
         let input: BashInput =
             serde_json::from_value(args.clone()).wrap_err("invalid bash tool input")?;
         let Some(command) = input.cmd.clone().or_else(|| input.command.clone()) else {
@@ -2195,8 +2215,12 @@ impl Tool for BashTool {
             });
         }
 
-        let dirty_before = super::shell::snapshot_dirty_paths(&snapshot_root);
-        let mut cmd = self.sandbox.wrap_command(&command, &cwd);
+        let dirty_before =
+            super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), &snapshot_root)
+                .await;
+        let mut cmd =
+            super::turn_write::shell_inspection(ctx, self.sandbox.as_ref(), &command, &cwd)
+                .unwrap_or_else(|| self.sandbox.wrap_command(&command, &cwd));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // codex review (#1172) P2 (follow-up): put the child in its own
         // process group BEFORE spawn so the negative-PID kill below
@@ -2252,8 +2276,14 @@ impl Tool for BashTool {
                 // prompt / history rewrite). Non-git fail-open ⇒ None ⇒
                 // omitted (acceptance ④ of the 28a set).
                 if let Some(receipt) = super::shell::diff_to_receipt(
+                    ctx,
                     dirty_before,
-                    super::shell::snapshot_dirty_paths(&snapshot_root),
+                    super::turn_write::snapshot_command_paths(
+                        ctx,
+                        self.sandbox.as_ref(),
+                        &snapshot_root,
+                    )
+                    .await,
                 ) {
                     text.push_str(&receipt);
                     text.push_str(&format!("\nscope: {receipt_scope}"));
@@ -2538,7 +2568,7 @@ const MAX_DELEGATE_TIMEOUT_MS: u64 = 3_600_000;
 /// the underlying `spawn_agent` delegate. When #971 fully lands, this
 /// tool will pick up policy gating "for free" through the upgraded
 /// spawn_agent contract.
-pub struct DelegateAliasTool {
+pub(crate) struct DelegateAliasTool {
     spawn_agent: Option<Arc<dyn Tool>>,
 }
 
@@ -2553,7 +2583,7 @@ impl DelegateAliasTool {
         Self { spawn_agent: None }
     }
 
-    pub fn with_spawn_agent(spawn_agent: Arc<dyn Tool>) -> Self {
+    pub(crate) fn with_spawn_agent(spawn_agent: Arc<dyn Tool>) -> Self {
         Self {
             spawn_agent: Some(spawn_agent),
         }
@@ -3142,7 +3172,7 @@ pub(crate) fn inspect_image_file(
 /// wire: GLM's coding endpoint and Kimi take a `video_url` part, DeepSeek
 /// refuses one and the provider's retry tells the model it could not watch
 /// the file, Anthropic's protocol has no video at all.
-pub struct ViewVideoTool {
+pub(crate) struct ViewVideoTool {
     base_dir: PathBuf,
     filesystem_scope: FilesystemScope,
 }

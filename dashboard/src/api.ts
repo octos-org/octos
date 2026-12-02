@@ -3,7 +3,6 @@ import type {
   OverviewResponse,
   ActionResponse,
   BulkActionResponse,
-  BridgeQrInfo,
   ProfileConfig,
   OtpSendResponse,
   OtpVerifyResponse,
@@ -248,9 +247,6 @@ export const api = {
   startAll: () => request<BulkActionResponse>('/start-all', { method: 'POST' }),
 
   stopAll: () => request<BulkActionResponse>('/stop-all', { method: 'POST' }),
-
-  whatsappQr: (id: string) =>
-    request<BridgeQrInfo>(`/profiles/${id}/whatsapp/qr`),
 
   providerMetrics: (id: string) =>
     request<SharedMetrics | null>(`/profiles/${id}/metrics`),
@@ -548,9 +544,6 @@ export const myApi = {
 
   gatewayStatus: () =>
     authedRequest<{ running: boolean; pid: number | null }>('/my/profile/status'),
-
-  whatsappQr: () =>
-    authedRequest<BridgeQrInfo>('/my/profile/whatsapp/qr'),
 
   providerMetrics: () =>
     authedRequest<SharedMetrics | null>('/my/profile/metrics'),

@@ -1,10 +1,4 @@
-//! Slides-delivery workflow definition.
-//!
-//! Declares the expected workspace artifacts and completion validators for
-//! the native delivery workflow. DOT execution is not part of this runtime.
-use crate::workflow_runtime::{
-    WorkflowInstance, WorkflowKind, WorkflowLimits, WorkflowPhase, WorkflowTerminalOutput,
-};
+//! Slides project workspace policy.
 use octos_agent::workspace_policy::{
     MagicByteKind, Validator, ValidatorFileSource, ValidatorPhaseKind, ValidatorSpec,
     WorkspacePolicyWorkspace,
@@ -15,38 +9,6 @@ use octos_agent::{
     WorkspaceVersionControlProvider,
 };
 use std::collections::BTreeMap;
-
-pub fn build() -> WorkflowInstance {
-    WorkflowInstance {
-        kind: WorkflowKind::Slides,
-        label: "Slides deliverable".to_string(),
-        ack_message: "Slides generation has started in the background. Only the final deck will be delivered once the workspace contract is satisfied.".to_string(),
-        current_phase: WorkflowPhase::new("design"),
-        allowed_tools: vec![
-            "mofa_slides".into(),
-            "read_file".into(),
-            "write_file".into(),
-            "edit_file".into(),
-            "shell".into(),
-            "glob".into(),
-            "check_background_tasks".into(),
-            "check_workspace_contract".into(),
-        ],
-        limits: WorkflowLimits {
-            max_search_passes: None,
-            max_pipeline_runs: None,
-            max_dialogue_lines: Some(24),
-            target_audio_minutes: None,
-            max_generate_calls: Some(1),
-        },
-        terminal_output: WorkflowTerminalOutput {
-            deliver_final_artifact_only: true,
-            forbid_intermediate_files: true,
-            required_artifact_kind: "presentation".into(),
-        },
-        additional_instructions: "You are a background slides producer. Follow the runtime-owned phases in order: design, generate_deck, deliver_result. Write the slide script first, validate it before generation, call mofa_slides once, and deliver only the final deck artifact. Do not send intermediate previews, scratch PNGs, or alternate deck exports.\n\nM8 Runtime Parity W2.E: at the end of each phase, call check_workspace_contract once and surface the typed result back to the user as a single-line confirmation of the form \"\u{2713} <phase> phase: validators passed (<n>/<n>)\" — for example \"\u{2713} design phase: validators passed (3/3)\". If a phase's validators reject the artifacts, instead emit \"\u{2717} <phase> phase: validators failed (<failed>/<total>) — <reason>\" before moving on.".to_string(),
-    }
-}
 
 /// Build the slides workspace policy. When `slug` is `Some`, the
 /// artifact globs are baked with the project's slug so they point at

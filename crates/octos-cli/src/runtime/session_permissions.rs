@@ -1,6 +1,6 @@
 //! Durable, profile-scoped session permission selections.
 //!
-//! Legacy means "no record": only a missing file inherits the server default.
+//! A session without its own record inherits its bound parent selection or the server default.
 //! Corrupt, partial, misplaced, unreadable, or unwritable records are errors and
 //! are remembered as such instead of falling back to wider permissions.
 
@@ -30,10 +30,22 @@ fn canonical_session_identity(session_id: &SessionKey) -> SessionKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredSessionPermissionProfile {
     pub selection: PermissionProfileSelection,
     pub approval_policy: Option<ApprovalPolicy>,
+}
+
+impl StoredSessionPermissionProfile {
+    pub(crate) fn chat_default() -> Self {
+        Self {
+            selection: PermissionProfileSelection {
+                mode: PermissionProfileMode::ReadOnly,
+                network: PermissionNetworkPolicy::Deny,
+            },
+            approval_policy: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,9 +74,17 @@ type PermissionResult = Result<StoredSessionPermissionProfile, SessionPermission
 
 type PermissionKey = (Option<String>, SessionKey);
 
+enum CachedPermission {
+    Read(PermissionResult),
+    FailedWrite {
+        error: SessionPermissionError,
+        path: PathBuf,
+    },
+}
+
 #[derive(Default)]
 pub struct SessionPermissionProfileStore {
-    entries: Mutex<HashMap<PermissionKey, PermissionResult>>,
+    entries: Mutex<HashMap<PermissionKey, CachedPermission>>,
     generations: Mutex<HashMap<PermissionKey, u64>>,
 }
 
@@ -89,7 +109,10 @@ impl SessionPermissionProfileStore {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&Self::key(session_id, authorized_profile_id))
-            .cloned()
+            .map(|entry| match entry {
+                CachedPermission::Read(value) => value.clone(),
+                CachedPermission::FailedWrite { error, .. } => Err(error.clone()),
+            })
     }
 
     fn begin_read(
@@ -116,7 +139,7 @@ impl SessionPermissionProfileStore {
         &self,
         key: PermissionKey,
         expected_generation: u64,
-        value: PermissionResult,
+        value: Option<PermissionResult>,
     ) -> bool {
         let mut generations = self
             .generations
@@ -127,15 +150,31 @@ impl SessionPermissionProfileStore {
         }
         // Keep the generation guard through publication so a writer cannot bump
         // between the comparison and the entry update.
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(key.clone(), value);
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(value) = value {
+            if matches!(
+                entries.get(&key),
+                Some(CachedPermission::FailedWrite { .. })
+            ) {
+                if value.is_err() {
+                    // A normal cold read returns the cached failure. Keep its origin.
+                    return true;
+                }
+                // Fence older reads that observed the error before LIST recovered.
+                generations.insert(key.clone(), expected_generation.saturating_add(1));
+            }
+            entries.insert(key.clone(), CachedPermission::Read(value));
+        } else {
+            entries.remove(&key);
+        }
         generations.entry(key).or_insert(expected_generation);
         true
     }
 
-    fn commit(&self, key: PermissionKey, value: Option<PermissionResult>) {
+    fn commit(&self, key: PermissionKey, value: Option<CachedPermission>) {
         let mut generations = self
             .generations
             .lock()
@@ -156,6 +195,38 @@ impl SessionPermissionProfileStore {
         };
     }
 
+    pub(crate) async fn reread_failed_write(
+        &self,
+        data_dir: &Path,
+        profile_id: Option<&str>,
+        session_id: &SessionKey,
+    ) -> Result<(), SessionPermissionError> {
+        let (key, generation) = self.begin_read(session_id, profile_id);
+        let error = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(CachedPermission::FailedWrite { error, path }) = entries.get(&key) else {
+                return Ok(());
+            };
+            if path != &permission_record_path(data_dir, profile_id, session_id) {
+                return Err(error.clone());
+            }
+            error.clone()
+        };
+        let dir = data_dir.to_owned();
+        let (profile, session) = key.clone();
+        let saved =
+            tokio::task::spawn_blocking(move || read_record(&dir, profile.as_deref(), &session))
+                .await
+                .map_err(|_| SessionPermissionError::io("permission re-read task failed"))??
+                .ok_or(error)?;
+        if !self.publish_read(key, generation, Some(Ok(saved))) {
+            return Err(SessionPermissionError::io(
+                "permission changed during re-read; retry",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn set(
         &self,
         session_id: SessionKey,
@@ -165,10 +236,10 @@ impl SessionPermissionProfileStore {
     ) {
         self.commit(
             Self::key(&session_id, authorized_profile_id),
-            Some(Ok(StoredSessionPermissionProfile {
+            Some(CachedPermission::Read(Ok(StoredSessionPermissionProfile {
                 selection,
                 approval_policy,
-            })),
+            }))),
         );
     }
 
@@ -180,7 +251,7 @@ impl SessionPermissionProfileStore {
     ) {
         self.commit(
             Self::key(session_id, authorized_profile_id),
-            Some(Err(error)),
+            Some(CachedPermission::Read(Err(error))),
         );
     }
 
@@ -532,6 +603,156 @@ fn read_record(
     record.validate(data_dir, &path).map(Some)
 }
 
+pub(crate) fn is_peer_permission_topic(session: &SessionKey) -> bool {
+    session.topic().is_some_and(|topic| {
+        topic.starts_with("peer-")
+            || topic.starts_with(crate::peers::app_binding::PEER_CONTEXT_TOPIC_PREFIX)
+    })
+}
+
+/// Keep a binding snapshot in the profile and session that supplied it. Two
+/// profiles may share a data directory and may use identical raw wire IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InitialPeerPermission {
+    // The original, unversioned format could only hold an explicit selection.
+    #[serde(default)]
+    version: u32,
+    profile_id: String,
+    parent: SessionKey,
+    // A present null records the server default. A missing field is invalid.
+    #[serde(deserialize_with = "Option::deserialize")]
+    policy: Option<StoredSessionPermissionProfile>,
+}
+
+impl InitialPeerPermission {
+    pub(crate) fn capture(
+        data_dir: &Path,
+        profile_id: Option<&str>,
+        parent: &SessionKey,
+    ) -> Result<Self, SessionPermissionError> {
+        let profile_id = profile_id
+            .or_else(|| parent.profile_id())
+            .unwrap_or("_main");
+        let policy = bound_session_permission(data_dir, Some(profile_id), parent, true)?;
+        Ok(Self {
+            version: 1,
+            profile_id: profile_id.to_owned(),
+            parent: parent.clone(),
+            policy,
+        })
+    }
+
+    fn for_parent(
+        &self,
+        profile_id: Option<&str>,
+        parent: &SessionKey,
+    ) -> Result<Option<StoredSessionPermissionProfile>, SessionPermissionError> {
+        if self.version != 1 && !(self.version == 0 && self.policy.is_some()) {
+            return Err(SessionPermissionError::invalid(
+                "unsupported peer permission snapshot",
+            ));
+        }
+        if self.parent != *parent
+            || self.profile_id
+                != profile_id
+                    .or_else(|| parent.profile_id())
+                    .unwrap_or("_main")
+        {
+            return Err(SessionPermissionError::invalid(
+                "peer permission snapshot belongs to another binding",
+            ));
+        }
+        Ok(self.policy)
+    }
+}
+
+/// A saved choice takes precedence over the initial policy of a bound child.
+/// Older bindings only recorded the originator. Resolve that exact identity
+/// within this profile, including its topic, when the snapshot is absent.
+fn bound_session_permission(
+    data_dir: &Path,
+    profile_id: Option<&str>,
+    session_id: &SessionKey,
+    capturing_parent: bool,
+) -> Result<Option<StoredSessionPermissionProfile>, SessionPermissionError> {
+    use crate::peers::{app_binding, peer_io, staged_peer_dir};
+    let peers = data_dir.join("peers");
+    let mut current = session_id.clone();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if let Some(Err(error)) =
+            session_permission_profiles().get_state_explicit(&current, profile_id)
+        {
+            return Err(error);
+        }
+        if let Some(stored) = read_record(data_dir, profile_id, &current)? {
+            return Ok(Some(stored));
+        }
+        // Only a chat's own key has its workspace record. Its child topic
+        // must inherit the read-only chat default before losing that identity.
+        if (capturing_parent || &current != session_id)
+            && !matches!(super::chat_workspace::lookup(data_dir, &current), Ok(None))
+        {
+            return Ok(Some(StoredSessionPermissionProfile::chat_default()));
+        }
+        let Some(topic) = current.topic() else {
+            return Ok(None);
+        };
+        let context = app_binding::parse_context_topic(topic);
+        let Some(slug) = context
+            .map(|(slug, _)| slug)
+            .or_else(|| topic.strip_prefix("peer-"))
+        else {
+            return Ok(None);
+        };
+        let Some(dir) = staged_peer_dir(&peers, slug) else {
+            return Ok(None);
+        };
+        let owner = match peer_io::read_peer_identity_file(&dir, "originator") {
+            peer_io::PeerFileRead::Valid(owner) => SessionKey(owner.trim().to_owned()),
+            peer_io::PeerFileRead::Missing => return Ok(None),
+            peer_io::PeerFileRead::Invalid(error) => {
+                return Err(SessionPermissionError::invalid(error.to_string()));
+            }
+        };
+        if owner.base_key() != current.base_key() {
+            return Ok(None);
+        }
+        if !seen.insert(current.clone()) {
+            return Err(SessionPermissionError::invalid(
+                "cyclic peer permission binding",
+            ));
+        }
+        let (parent, snapshot) = if let Some((_, id)) = context {
+            if app_binding::validate_context_id(id).is_err() {
+                return Ok(None);
+            }
+            let Some(binding) = app_binding::read_context_binding(&peers, slug, id) else {
+                return Ok(None);
+            };
+            (
+                SessionKey(format!("{}#peer-{slug}", owner.base_key())),
+                binding.initial_permission,
+            )
+        } else {
+            let snapshot = peer_io::read_peer_control_file(
+                &dir,
+                "initial-permission.json",
+                peer_io::PEER_FILE_READ_CAP_SMALL,
+            )
+            .map_err(|error| SessionPermissionError::io(error.to_string()))?
+            .map(|s| serde_json::from_str::<InitialPeerPermission>(&s))
+            .transpose()
+            .map_err(|error| SessionPermissionError::invalid(error.to_string()))?;
+            (owner, snapshot)
+        };
+        if let Some(initial) = snapshot {
+            return initial.for_parent(profile_id, &parent);
+        }
+        current = parent;
+    }
+}
+
 pub fn load_session_permission(
     data_dir: &Path,
     profile_id: Option<&str>,
@@ -539,17 +760,20 @@ pub fn load_session_permission(
 ) -> Result<Option<StoredSessionPermissionProfile>, SessionPermissionError> {
     let store = session_permission_profiles();
     let (key, generation) = store.begin_read(session_id, profile_id);
-    match read_record(data_dir, profile_id, session_id) {
+    match bound_session_permission(data_dir, profile_id, session_id, false) {
         Ok(Some(state)) => {
-            if store.publish_read(key, generation, Ok(state)) {
+            if store.publish_read(key, generation, Some(Ok(state))) {
                 Ok(Some(state))
             } else {
                 Ok(None)
             }
         }
-        Ok(None) => Ok(None),
+        Ok(None) => {
+            store.publish_read(key, generation, None);
+            Ok(None)
+        }
         Err(error) => {
-            if store.publish_read(key, generation, Err(error.clone())) {
+            if store.publish_read(key, generation, Some(Err(error.clone()))) {
                 Err(error)
             } else {
                 Ok(None)
@@ -565,6 +789,7 @@ pub fn persist_session_permission(
     state: StoredSessionPermissionProfile,
 ) -> Result<(), SessionPermissionError> {
     let path = permission_record_path(data_dir, profile_id, session_id);
+    let mut replaced = false;
     let result: Result<(), SessionPermissionError> = (|| {
         let parent = path
             .parent()
@@ -595,6 +820,7 @@ pub fn persist_session_permission(
         file.persist(permission_io_path(&path)).map_err(|error| {
             SessionPermissionError::io(format!("replace {}: {error}", path.display()))
         })?;
+        replaced = true;
         #[cfg(unix)]
         {
             let directory = std::fs::File::open(&io_parent).map_err(|error| {
@@ -617,7 +843,18 @@ pub fn persist_session_permission(
             Ok(())
         }
         Err(error) => {
-            session_permission_profiles().poison(session_id, profile_id, error.clone());
+            let failure = if !replaced && error.kind == "session_permission_io" {
+                CachedPermission::FailedWrite {
+                    error: error.clone(),
+                    path,
+                }
+            } else {
+                CachedPermission::Read(Err(error.clone()))
+            };
+            session_permission_profiles().commit(
+                SessionPermissionProfileStore::key(session_id, profile_id),
+                Some(failure),
+            );
             Err(error)
         }
     }

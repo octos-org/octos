@@ -16,13 +16,13 @@ use crate::task_supervisor::TaskSupervisor;
 use super::CodeStructureTool;
 use super::policy::{self, ToolPolicy};
 use super::{
-    ApplyPatchTool, AskUserQuestionTool, BrowserTool, CheckWorkspaceContractTool, CloseAgentTool,
-    ConfigureToolTool, DiffEditTool, EditFileTool, ExecCommandTool, GlobTool, GrepTool,
-    ImageGenerationTool, ListDirTool, ReadFileTool, RequestUserInputTool, ResumeAgentTool,
-    SendInputTool, ShellTool, SpawnAgentTool, Tool, ToolCatalogEntry, ToolConfigStore, ToolResult,
-    ToolSearchTool, ToolSuggestTool, UpdatePlanTool, ViewImageTool, WaitAgentTool,
-    WatchExternalJobTool, WebFetchTool, WebSearchTool, WorkspaceDiffTool, WorkspaceLogTool,
-    WorkspaceShowTool, WriteFileTool, WriteStdinTool,
+    ApplyPatchTool, AskUserQuestionTool, BrowserTool, CargoFetchTool, CheckWorkspaceContractTool,
+    CloseAgentTool, ConfigureToolTool, DiffEditTool, EditFileTool, ExecCommandTool, GlobTool,
+    GrepTool, ImageGenerationTool, ListDirTool, ReadFileTool, RequestUserInputTool,
+    ResumeAgentTool, SendInputTool, ShellTool, SpawnAgentTool, Tool, ToolCatalogEntry,
+    ToolConfigStore, ToolResult, ToolSearchTool, ToolSuggestTool, UpdatePlanTool, ViewImageTool,
+    WaitAgentTool, WatchExternalJobTool, WebFetchTool, WebSearchTool, WorkspaceDiffTool,
+    WorkspaceLogTool, WorkspaceShowTool, WriteFileTool, WriteStdinTool,
 };
 use crate::sandbox::{NoSandbox, Sandbox};
 
@@ -41,7 +41,10 @@ fn policy_equivalent_tool_names(name: &str) -> Vec<&str> {
     }
 }
 
-fn evaluate_provider_policy_equivalent(policy: &ToolPolicy, name: &str) -> policy::PolicyDecision {
+pub(super) fn evaluate_provider_policy_equivalent(
+    policy: &ToolPolicy,
+    name: &str,
+) -> policy::PolicyDecision {
     let names = policy_equivalent_tool_names(name);
     for entry in &policy.deny {
         if names
@@ -57,7 +60,7 @@ fn evaluate_provider_policy_equivalent(policy: &ToolPolicy, name: &str) -> polic
         || policy.allow.iter().any(|entry| {
             names
                 .iter()
-                .any(|candidate| policy::entry_matches(entry, candidate))
+                .any(|candidate| policy::allow_entry_matches(entry, candidate))
         })
     {
         return policy::PolicyDecision::Allow;
@@ -319,7 +322,7 @@ pub struct ToolRegistry {
 /// for direct registry callers that do not run under the agent loop's
 /// per-batch timeout — it never pre-empts a tool the LLM legitimately
 /// requested up to 1800s for.
-pub const DEFAULT_REGISTRY_TOOL_TIMEOUT_SECS: u64 = 1800;
+pub(crate) const DEFAULT_REGISTRY_TOOL_TIMEOUT_SECS: u64 = 1800;
 
 impl Default for ToolRegistry {
     fn default() -> Self {
@@ -376,21 +379,13 @@ impl ToolRegistry {
         self.sandbox.clone()
     }
 
-    /// Set the global per-tool execution-timeout backstop (seconds) enforced
-    /// at the dispatch boundary (Gap 3.3). A value of `0` is clamped up to
-    /// `1` so the guard is always live. Per-tool overrides via
-    /// [`Tool::execution_timeout_secs`] still win when present.
-    pub fn set_tool_timeout_secs(&mut self, secs: u64) {
-        self.tool_timeout_secs = secs.max(1);
-    }
-
     /// The global per-tool execution-timeout backstop (seconds).
     pub fn tool_timeout_secs(&self) -> u64 {
         self.tool_timeout_secs
     }
 
     /// Mark a tool name as coming from a plugin binary.
-    pub fn mark_as_plugin(&mut self, name: &str) {
+    pub(crate) fn mark_as_plugin(&mut self, name: &str) {
         self.plugin_tools.insert(name.to_string());
     }
 
@@ -425,22 +420,17 @@ impl ToolRegistry {
     /// programmatically via [`Self::clear_internal_hidden`] if a
     /// future code path needs to surface the tool — e.g. spawn child
     /// registries that clear spawn_only also clear this set.)
-    pub fn mark_internal_hidden(&mut self, name: &str) {
+    pub(crate) fn mark_internal_hidden(&mut self, name: &str) {
         if self.tools.contains_key(name) {
             self.internal_hidden.insert(name.to_string());
         }
         self.invalidate_cache();
     }
 
-    /// Whether the given tool is currently internal-hidden (RFC-1).
-    pub fn is_internal_hidden(&self, name: &str) -> bool {
-        self.internal_hidden.contains(name)
-    }
-
     /// Clear all internal-hidden markers. Used by spawn child registries
     /// where the same tools should be directly callable (the subagent
     /// IS the background context — no dispatcher indirection needed).
-    pub fn clear_internal_hidden(&mut self) {
+    pub(crate) fn clear_internal_hidden(&mut self) {
         if self.internal_hidden.is_empty() {
             return;
         }
@@ -489,7 +479,7 @@ impl ToolRegistry {
     /// via the M8.7 `SubAgentOutputRouter` and delivered to the SPA via
     /// `BackgroundResultSender::turn.spawn_complete`. This change only
     /// alters what the *LLM* sees; the UI envelope is unchanged.
-    pub fn spawn_only_handle_message(
+    pub(crate) fn spawn_only_handle_message(
         &self,
         name: &str,
         task_id: &str,
@@ -577,35 +567,12 @@ impl ToolRegistry {
         self.workspace_root = Some(cwd);
     }
 
-    /// Register a background task and return its ID.
-    pub fn register_task(&self, tool_name: &str, tool_call_id: &str) -> String {
-        self.supervisor
-            .register(tool_name, tool_call_id, self.session_key.as_deref())
-    }
-
-    /// Register a background task and capture the original tool input so
-    /// failure-recovery flows (M8.9) can reference it without re-walking
-    /// the message history.
-    pub fn register_task_with_input(
-        &self,
-        tool_name: &str,
-        tool_call_id: &str,
-        tool_input: Option<serde_json::Value>,
-    ) -> String {
-        self.supervisor.register_with_input(
-            tool_name,
-            tool_call_id,
-            self.session_key.as_deref(),
-            tool_input,
-        )
-    }
-
     /// Issue #738 fix: register a background task while also threading
     /// the originating user turn's `client_message_id`. Used by the
     /// spawn_only execution path so the synthetic recovery turn (M8.9)
     /// can stamp the original cmid into its `InboundMessage` metadata
     /// instead of minting an orphan UUIDv7.
-    pub fn register_task_with_input_and_cmid(
+    pub(crate) fn register_task_with_input_and_cmid(
         &self,
         tool_name: &str,
         tool_call_id: &str,
@@ -621,18 +588,8 @@ impl ToolRegistry {
         )
     }
 
-    /// Return the number of currently active background tasks.
-    pub fn bg_task_count(&self) -> u32 {
-        self.supervisor.task_count() as u32
-    }
-
-    /// Return the set of spawn_only tool names.
-    pub fn spawn_only_tools(&self) -> &HashSet<String> {
-        &self.spawn_only
-    }
-
     /// Mark that a spawn_only tool was invoked in this agent run.
-    pub fn mark_spawn_only_invoked(&self) {
+    pub(crate) fn mark_spawn_only_invoked(&self) {
         self.spawn_only_invoked.store(true, Ordering::SeqCst);
     }
 
@@ -642,7 +599,7 @@ impl ToolRegistry {
     }
 
     /// Reset the spawn_only_invoked flag (call at start of each agent run).
-    pub fn reset_spawn_only_invoked(&self) {
+    pub(crate) fn reset_spawn_only_invoked(&self) {
         self.spawn_only_invoked.store(false, Ordering::SeqCst);
     }
 
@@ -664,11 +621,6 @@ impl ToolRegistry {
         }
     }
 
-    /// Check if a tool came from a plugin binary.
-    pub fn is_plugin(&self, name: &str) -> bool {
-        self.plugin_tools.contains(name)
-    }
-
     /// Register a compiled-in tool ([`ToolOrigin::Builtin`], unless the name
     /// was marked as a plugin's with [`Self::mark_as_plugin`]).
     pub fn register(&mut self, tool: impl Tool + 'static) {
@@ -684,12 +636,12 @@ impl ToolRegistry {
     /// Register a tool with an explicit origin. The origin does not touch
     /// [`Self::is_plugin`] (which only [`Self::mark_as_plugin`] sets), and a
     /// name marked as a plugin's stays [`ToolOrigin::Plugin`].
-    pub fn register_with_origin(&mut self, tool: impl Tool + 'static, origin: ToolOrigin) {
+    pub(crate) fn register_with_origin(&mut self, tool: impl Tool + 'static, origin: ToolOrigin) {
         self.register_arc_as(Arc::new(tool), origin);
     }
 
     /// [`Self::register_with_origin`] for an existing Arc.
-    pub fn register_arc_with_origin(&mut self, tool: Arc<dyn Tool>, origin: ToolOrigin) {
+    pub(crate) fn register_arc_with_origin(&mut self, tool: Arc<dyn Tool>, origin: ToolOrigin) {
         self.register_arc_as(tool, origin);
     }
 
@@ -747,7 +699,7 @@ impl ToolRegistry {
     /// Whether `name` belongs to a compiled-in tool: a reserved built-in name
     /// ([`RESERVED_BUILTIN_TOOL_NAMES`]) or a built-in already registered
     /// here. A plugin must not register such a name.
-    pub fn is_builtin_name(&self, name: &str) -> bool {
+    pub(crate) fn is_builtin_name(&self, name: &str) -> bool {
         RESERVED_BUILTIN_TOOL_NAMES.contains(&name)
             || self.origin(name) == Some(ToolOrigin::Builtin)
     }
@@ -853,11 +805,20 @@ impl ToolRegistry {
             .unwrap_or(false)
     }
 
+    /// Whether the named tool reports model tokens of its own. Mirrors
+    /// [`Tool::reports_token_usage`]; unknown tools report `false`.
+    pub fn reports_token_usage(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .map(|t| t.reports_token_usage())
+            .unwrap_or(false)
+    }
+
     /// Return a tool's declared foreground execution budget, when it has
     /// one. The agent dispatcher uses this before spawning a batch so plugin
     /// manifest timeouts are not accidentally shortened by the generic
     /// interactive-tool default.
-    pub fn execution_timeout_secs(&self, name: &str) -> Option<u64> {
+    pub(crate) fn execution_timeout_secs(&self, name: &str) -> Option<u64> {
         self.tools
             .get(name)
             .and_then(|tool| tool.execution_timeout_secs())
@@ -873,7 +834,7 @@ impl ToolRegistry {
     /// matching tag. Used by the spawn_only intercept to decide whether
     /// the LLM can actually call `read_task_output` before it advertises
     /// the new `task_handle` envelope.
-    pub fn is_tool_visible(&self, name: &str) -> bool {
+    pub(crate) fn is_tool_visible(&self, name: &str) -> bool {
         // RFC-1 fixup (codex P1): internal-hidden tools are invisible to
         // the LLM. They are callable only via internal forwarders (e.g.
         // `mofa_make`), never through the LLM's tool list.
@@ -904,15 +865,8 @@ impl ToolRegistry {
     /// this for the dispatch gateway pair — the pair must stay registered
     /// (the surface gate requires it) while an external client must reach
     /// kernel surfaces only through its allowlist.
-    pub fn exclude_from_dispatch_surface(&mut self, name: &str) {
+    pub(crate) fn exclude_from_dispatch_surface(&mut self, name: &str) {
         self.dispatch_surface_excluded.insert(name.to_string());
-    }
-
-    /// Whether [`Self::exclude_from_dispatch_surface`] has hidden `name`
-    /// from the model-visible dispatch surface (it may still be registered
-    /// for runtime plumbing).
-    pub fn is_excluded_from_dispatch_surface(&self, name: &str) -> bool {
-        self.dispatch_surface_excluded.contains(name)
     }
 
     /// Grant a tool DIRECT model-callable status on top of the fixed
@@ -953,7 +907,7 @@ impl ToolRegistry {
 
     /// Visibility predicate shared with [`is_tool_visible`] that applies the
     /// `provider_policy` + `context_filter` checks.
-    pub fn is_tool_visible_post_activation(&self, name: &str) -> bool {
+    pub(crate) fn is_tool_visible_post_activation(&self, name: &str) -> bool {
         let Some(tool) = self.tools.get(name) else {
             return false;
         };
@@ -1097,14 +1051,8 @@ impl ToolRegistry {
     /// Take ownership of a live MCP transport so it outlives any filtering of
     /// the tools it provides — see [`ToolRegistry::mcp_services`]. Without this
     /// the tools are the only owners and narrowing kills the child process.
-    pub fn keep_mcp_service_alive(&mut self, service: Arc<dyn std::any::Any + Send + Sync>) {
+    pub(crate) fn keep_mcp_service_alive(&mut self, service: Arc<dyn std::any::Any + Send + Sync>) {
         self.mcp_services.push(service);
-    }
-
-    /// How many MCP transports this registry keeps alive, so a caller can assert
-    /// they survived a filter that removed their tools.
-    pub fn live_mcp_transport_count(&self) -> usize {
-        self.mcp_services.len()
     }
 
     pub fn retain(&mut self, f: impl Fn(&str) -> bool) {
@@ -1243,7 +1191,7 @@ impl ToolRegistry {
                     preserved.contains(name)
                         || allow_entries
                             .iter()
-                            .any(|entry| policy::entry_matches(entry, name))
+                            .any(|entry| policy::allow_entry_matches(entry, name))
                 });
             }
             ProfileTools::DenyList { tools: deny } => {
@@ -1291,7 +1239,7 @@ impl ToolRegistry {
     /// project-root `ToolCall` validators from reaching a tool the provider
     /// policy denies. With no provider policy set every tool is permitted (the
     /// default), so this is a no-op on the common path.
-    pub fn provider_policy_permits(&self, name: &str) -> bool {
+    pub(crate) fn provider_policy_permits(&self, name: &str) -> bool {
         self.provider_policy.as_ref().is_none_or(|policy| {
             matches!(
                 evaluate_provider_policy_equivalent(policy, name),
@@ -1438,15 +1386,6 @@ impl ToolRegistry {
         self.refresh_live_catalog();
     }
 
-    /// The host's current list for this registry, if any.
-    pub fn host_tool_allowlist(&self) -> Option<Vec<String>> {
-        self.host_tool_allowlist_snapshot().map(|set| {
-            let mut names: Vec<String> = set.iter().cloned().collect();
-            names.sort();
-            names
-        })
-    }
-
     fn host_tool_allowlist_snapshot(&self) -> Option<Arc<HashSet<String>>> {
         self.host_tool_allowlist
             .read()
@@ -1578,7 +1517,25 @@ impl ToolRegistry {
             (None, None) => ctx,
             _ => eyre::bail!("tool context belongs to a different permission binding"),
         };
-        let invocation = tool.execute_with_context(ctx, args);
+        let sink = ctx.reporter.turn_write_sink();
+        if let Some(sink) = sink {
+            if !super::turn_write::accounts_for_builtin(name, tool.as_ref())
+                || self.origin(name) != Some(ToolOrigin::Builtin)
+                || self.is_spawn_only(name)
+            {
+                sink.invalidate();
+            }
+        }
+        let invocation = async {
+            let result = tool.execute_with_context(ctx, args).await?;
+            if result.file_modified.is_some()
+                && !tool.records_turn_writes()
+                && let Some(sink) = sink
+            {
+                sink.invalidate();
+            }
+            Ok(result)
+        };
         #[cfg(unix)]
         let invocation = async {
             if self.private_chat_writers
@@ -1781,6 +1738,12 @@ impl ToolRegistry {
             .register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
         registry.register(WebSearchTool::new());
         registry.register(WebFetchTool::new());
+        registry.register(
+            CargoFetchTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access)
+                .with_registry_credentials(permissions.permission_profile.is_dangerous()),
+        );
         registry.register(BrowserTool::new());
         registry.register(CheckWorkspaceContractTool::new(cwd));
         registry.register(WorkspaceLogTool::new(cwd));
@@ -1876,7 +1839,7 @@ impl ToolRegistry {
     /// `ToolSearchTool` / `ToolSuggestTool` see post-mutation tool
     /// state. Cloning the `Arc` is cheap; readers acquire the inner
     /// Mutex briefly at execute time.
-    pub fn live_catalog_handle(&self) -> Arc<std::sync::Mutex<Vec<ToolCatalogEntry>>> {
+    pub(crate) fn live_catalog_handle(&self) -> Arc<std::sync::Mutex<Vec<ToolCatalogEntry>>> {
         self.live_catalog.clone()
     }
 
@@ -1894,7 +1857,7 @@ impl ToolRegistry {
 
     /// Tool names that are bound to a working directory (cwd / base_dir).
     /// Used by `rebind_cwd()` to re-register these tools with a new workspace path.
-    pub const CWD_BOUND_TOOLS: &'static [&'static str] = &[
+    pub(crate) const CWD_BOUND_TOOLS: &'static [&'static str] = &[
         "shell",
         "exec_command",
         // #1172: `bash` alias holds a workspace base_dir for workdir
@@ -1910,6 +1873,7 @@ impl ToolRegistry {
         "glob",
         "grep",
         "list_dir",
+        "cargo_fetch",
         "check_workspace_contract",
         "workspace_log",
         "workspace_show",
@@ -2017,6 +1981,14 @@ impl ToolRegistry {
         registry.register(GrepTool::new(cwd));
         registry
             .register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        if self.get("cargo_fetch").is_some() {
+            registry.register(
+                CargoFetchTool::new(cwd)
+                    .with_filesystem_scope(permissions.filesystem_scope)
+                    .with_file_access(permissions.file_access)
+                    .with_registry_credentials(permissions.permission_profile.is_dangerous()),
+            );
+        }
         registry.register(CheckWorkspaceContractTool::new(cwd));
         registry.register(WorkspaceLogTool::new(cwd));
         registry.register(WorkspaceShowTool::new(cwd));
@@ -2095,7 +2067,7 @@ impl ToolRegistry {
     ///     (parity with the shell tools swapping in `AllowAllPolicy`).
     ///
     /// Called automatically at the end of `rebind_cwd_with_permissions`.
-    pub fn apply_permissions_to_plugin_tools(&mut self, permissions: EffectivePermissions) {
+    pub(crate) fn apply_permissions_to_plugin_tools(&mut self, permissions: EffectivePermissions) {
         use crate::plugins::PluginTool;
         let approval_policy = permissions.approval_policy;
         let auto_approve = permissions.is_dangerous();

@@ -28,7 +28,7 @@ use super::{Tool, ToolResult};
 /// Host callback that forks a peer. Arguments: the trimmed identifier (name
 /// or slug) and an optional new name; returns `(new_slug, confirmation)` or
 /// an error string.
-pub type PeerForkCallback =
+pub(crate) type PeerForkCallback =
     Arc<dyn Fn(String, Option<String>) -> Result<(String, String), String> + Send + Sync>;
 
 /// `peer_fork` tool. See the module docs for the fork semantics.

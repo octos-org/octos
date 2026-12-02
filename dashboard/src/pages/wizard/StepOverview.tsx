@@ -40,7 +40,7 @@ export default function StepOverview() {
           <div className="text-sm font-medium text-white mb-1">4. Create your first profile</div>
           <div className="text-xs text-gray-400">
             Profiles hold per-user config: the LLM to use, messaging channels
-            (Telegram, Discord, Slack, Email, WhatsApp, WeChat), and
+            (Telegram, Discord, Feishu, Email), and
             tool/skill access. This is also where most day-to-day settings
             live.
           </div>

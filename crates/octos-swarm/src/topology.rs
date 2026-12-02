@@ -137,7 +137,7 @@ impl SwarmTopology {
     /// given a seed list. [`Parallel`], [`Sequential`] and [`Pipeline`]
     /// preserve the caller's list; [`Fanout`] ignores the caller's list
     /// and expands the embedded pattern.
-    pub fn resolve_contracts(&self, seed: &[ContractSpec]) -> Vec<ContractSpec> {
+    pub(crate) fn resolve_contracts(&self, seed: &[ContractSpec]) -> Vec<ContractSpec> {
         match self {
             Self::Fanout { pattern, .. } => pattern.expand(),
             _ => seed.to_vec(),

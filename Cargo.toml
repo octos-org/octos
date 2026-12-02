@@ -19,7 +19,6 @@ members = [
     "crates/app-skills/office",
     "crates/app-skills/pptx-runtime",
     "crates/app-skills/smart-home",
-    "crates/app-skills/wechat-bridge",
     "crates/platform-skills/voice",
     "crates/octos-plugin",
     "crates/octos-sandbox",
@@ -28,9 +27,6 @@ members = [
     "crates/octos-fleet-worker",
     "crates/octos-embed-llama",
     "crates/octos-ffi",
-    "crates/octos-uniffi",
-    "crates/octos-wasm",
-    "crates/octos-pyo3",
 ]
 [workspace.package]
 version = "2.1.0"

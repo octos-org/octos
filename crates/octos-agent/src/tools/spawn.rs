@@ -15,13 +15,12 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::mcp_agent::{
-    DispatchContextContract, DispatchOutcome, DispatchRequest, DispatchResponse,
-    McpAgentBackendConfig, SessionDispatchPermissions, SharedBackend, build_backend_from_config,
+    DispatchContextContract, DispatchRequest, SessionDispatchPermissions, SharedBackend,
     build_dispatch_event_payload, dispatch_with_metrics, session_backend,
 };
 use super::{Tool, ToolPolicy, ToolRegistry, ToolResult};
 use crate::file_state_cache::FileStateCache;
-use crate::harness_events::{HarnessEvent, HarnessEventSink, write_event_to_sink};
+use crate::harness_events::{HarnessEvent, HarnessEventSink};
 use crate::prompt_context::PromptContextManager;
 use crate::role_template::RoleTemplate;
 use crate::sandbox::{SandboxConfig, create_sandbox};
@@ -39,7 +38,7 @@ use crate::{Agent, AgentConfig, HookContext, HookExecutor, HookPayload, HookResu
 /// `codex mcp serve` — configurable via
 /// [`SpawnTool::with_mcp_agent_backend`] for runtimes that expose a
 /// different entry point.
-pub const DEFAULT_MCP_AGENT_TOOL_NAME: &str = "run_task";
+pub(crate) const DEFAULT_MCP_AGENT_TOOL_NAME: &str = "run_task";
 
 /// Metadata passed to the parent runtime when a spawned child needs its own
 /// caller-owned prompt context manager.
@@ -66,7 +65,7 @@ pub type ChildPromptContextManagerFactory =
 /// `"spawn depth limit (4) exceeded; refusing further nesting"` error.
 /// Bound chosen empirically: the longest legitimate workflow chain we
 /// observed in production is parent → planner → coder → tts (depth 3).
-pub const MAX_SPAWN_DEPTH: u8 = 4;
+pub(crate) const MAX_SPAWN_DEPTH: u8 = 4;
 
 /// Callback for delivering background task results directly to the session actor.
 /// Returns `true` if the result was delivered, `false` if the actor is dead
@@ -74,11 +73,11 @@ pub const MAX_SPAWN_DEPTH: u8 = 4;
 pub type BackgroundResultSender =
     Arc<dyn Fn(BackgroundResultPayload) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
 
-pub type ChildSessionLifecycleSender = Arc<
+pub(crate) type ChildSessionLifecycleSender = Arc<
     dyn Fn(ChildSessionLifecyclePayload) -> futures::future::BoxFuture<'static, bool> + Send + Sync,
 >;
 
-pub type ChildToolFactory = Arc<dyn Fn() -> Arc<dyn Tool> + Send + Sync>;
+pub(crate) type ChildToolFactory = Arc<dyn Fn() -> Arc<dyn Tool> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1529,24 +1528,6 @@ impl SpawnTool {
         self
     }
 
-    /// Direct host-created deliverables outside the agent workspace. This is
-    /// used by read-only chat sessions so Octos bookkeeping cannot create a
-    /// `.octos` directory in the reviewed repository.
-    pub fn with_deliverable_root(mut self, root: PathBuf) -> Self {
-        self.deliverable_root = Some(root);
-        self
-    }
-
-    /// Control host-side workspace state such as git worktree allocation.
-    /// This must track the parent session's file-write capability; it is
-    /// separate from the child tool sandbox because allocation happens before
-    /// the child registry exists. When disabled, a spawn that requests a
-    /// deliverable must also use [`Self::with_deliverable_root`].
-    pub fn with_workspace_write_access(mut self, allowed: bool) -> Self {
-        self.workspace_write_access = allowed;
-        self
-    }
-
     /// Require cooperative output claims for shared writable native workers.
     /// This is admission coordination, not a filesystem/security permission.
     pub fn with_require_shared_write_claims(mut self, required: bool) -> Self {
@@ -1630,11 +1611,6 @@ impl SpawnTool {
         self
     }
 
-    /// Test-only visibility: whether an embedder was threaded through.
-    pub fn embedder_for_test(&self) -> Option<&Arc<dyn octos_llm::EmbeddingProvider>> {
-        self.embedder.as_ref()
-    }
-
     /// Like [`Self::with_embedder`] but tolerates `None` — call-site
     /// sugar for optional parent embedders.
     pub fn with_optional_embedder(
@@ -1691,18 +1667,6 @@ impl SpawnTool {
         self
     }
 
-    /// Convenience: build an MCP-backed sub-agent from typed config and
-    /// wire it up as the default backend. The tool's working directory
-    /// is forwarded to stdio backends as the child's cwd.
-    pub fn with_mcp_agent_backend_config(
-        self,
-        config: &McpAgentBackendConfig,
-        tool_name: Option<String>,
-    ) -> Result<Self> {
-        let backend = build_backend_from_config(config, Some(self.working_dir.as_path()))?;
-        Ok(self.with_mcp_agent_backend(backend, tool_name))
-    }
-
     /// #714: wire a pre-dispatch policy gate for the `agent_mcp` spawn
     /// branch. Mirrors
     /// [`octos_swarm::SwarmBuilder::with_dispatch_policy`] so both
@@ -1711,19 +1675,6 @@ impl SpawnTool {
     /// `require_sandboxed`). Session permissions apply independently.
     pub fn with_dispatch_policy(mut self, policy: crate::dispatch_policy::DispatchPolicy) -> Self {
         self.dispatch_policy = Some(policy);
-        self
-    }
-
-    /// Attach a cost / provenance accountant (M7.4). Every successful
-    /// MCP sub-agent dispatch routed through this tool records an
-    /// attribution on the accountant's ledger. If the accountant carries
-    /// a [`crate::cost_ledger::CostBudgetPolicy`], pre-spawn projections
-    /// reject dispatches that breach the configured ceiling.
-    pub fn with_cost_accountant(
-        mut self,
-        accountant: Arc<crate::cost_ledger::CostAccountant>,
-    ) -> Self {
-        self.cost_accountant = Some(accountant);
         self
     }
 
@@ -1786,23 +1737,6 @@ impl SpawnTool {
         self
     }
 
-    /// M8 Runtime Parity W2.B1 introspection helper — used by tests
-    /// and the parity audit harness to assert that a SpawnTool was
-    /// fully wired with parent caches.
-    pub fn parent_file_state_cache(&self) -> Option<&Arc<FileStateCache>> {
-        self.parent_file_state_cache.as_ref()
-    }
-
-    /// M8 Runtime Parity W2.B1 introspection helper.
-    pub fn parent_subagent_output_router(&self) -> Option<&Arc<SubAgentOutputRouter>> {
-        self.parent_subagent_output_router.as_ref()
-    }
-
-    /// M8 Runtime Parity W2.B1 introspection helper.
-    pub fn parent_subagent_summary_generator(&self) -> Option<&Arc<AgentSummaryGenerator>> {
-        self.parent_subagent_summary_generator.as_ref()
-    }
-
     async fn session_backend_for_task(
         &self,
         backend: &SharedBackend,
@@ -1846,126 +1780,6 @@ impl SpawnTool {
             disallowed_tools,
         };
         session_backend(backend, &permissions).map_err(|error| deny(error.to_string()))
-    }
-
-    /// Dispatch a task to the configured MCP-backed sub-agent. Public so
-    /// callers that want direct access (e.g. harness tests) can bypass
-    /// the full spawn lifecycle. Returns the raw [`DispatchResponse`]
-    /// alongside the typed harness payload the caller should emit.
-    pub async fn dispatch_to_mcp_agent(
-        &self,
-        task: serde_json::Value,
-        session_id: &str,
-        task_id: &str,
-        workflow: Option<&str>,
-        phase: Option<&str>,
-    ) -> Result<(DispatchResponse, HarnessEvent)> {
-        let backend = self
-            .mcp_agent_backend
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("no MCP agent backend configured on SpawnTool"))?;
-        let tool_name = self
-            .mcp_agent_tool_name
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MCP_AGENT_TOOL_NAME.to_string());
-
-        let ctx = super::ToolContext::standalone_worker(
-            self.sandbox.workspace_write && self.workspace_write_access,
-        );
-        let backend = match self
-            .session_backend_for_task(
-                backend,
-                crate::dispatch_policy::DispatchTarget {
-                    dispatch_id: task_id,
-                    tool_name: &tool_name,
-                    task: &task,
-                },
-                &ctx,
-                None,
-                Vec::new(),
-            )
-            .await
-        {
-            Ok(bound) => bound,
-            Err(denial) => {
-                warn!(
-                    task_id = %task_id,
-                    outcome = %denial.last_dispatch_outcome,
-                    reason = %denial.reason,
-                    "rejecting direct MCP dispatch by DispatchPolicy gate"
-                );
-                let denied_response = DispatchResponse {
-                    outcome: DispatchOutcome::RemoteError,
-                    output: String::new(),
-                    files_to_send: Vec::new(),
-                    error: Some(format!(
-                        "dispatch rejected by policy ({}): {}",
-                        denial.last_dispatch_outcome, denial.reason
-                    )),
-                    context_contract: None,
-                };
-                let payload = build_dispatch_event_payload(
-                    session_id,
-                    task_id,
-                    workflow,
-                    phase,
-                    backend.as_ref(),
-                    &denied_response,
-                );
-                let event = HarnessEvent {
-                    schema: crate::harness_events::HARNESS_EVENT_SCHEMA_V1.to_string(),
-                    payload,
-                };
-                event.validate().map_err(|error| {
-                    eyre::eyre!("policy-denied dispatch event failed validation: {error}")
-                })?;
-                return Ok((denied_response, event));
-            }
-        };
-
-        let request = DispatchRequest::new(tool_name, task).with_context_contract(
-            // #1021 / M17-C — populate backend_kind/agent_id/risk so the
-            // evidence ledger can identify this unmanaged dispatch
-            // without parsing free-form text. Direct MCP dispatch never
-            // forks the Octos prompt context manager, so we tag it
-            // `risk: medium` (external transport, no managed context).
-            DispatchContextContract::external_unmanaged(
-                "direct_mcp_dispatch_has_no_octos_context_manager_payload",
-            )
-            .with_parent_session_key(Some(session_id.to_string()))
-            .with_child_session_key(Some(task_id.to_string()))
-            .with_backend_kind("mcp")
-            .with_agent_id(task_id.to_string())
-            .with_risk("medium"),
-        );
-        let (response, _summary) = dispatch_with_metrics(backend.as_ref(), request).await;
-        let payload = build_dispatch_event_payload(
-            session_id,
-            task_id,
-            workflow,
-            phase,
-            backend.as_ref(),
-            &response,
-        );
-        let event = HarnessEvent {
-            schema: crate::harness_events::HARNESS_EVENT_SCHEMA_V1.to_string(),
-            payload,
-        };
-        event
-            .validate()
-            .map_err(|error| eyre::eyre!("dispatch event failed validation: {error}"))?;
-        Ok((response, event))
-    }
-
-    /// Emit a pre-built dispatch event to the given sink. Noop when
-    /// `sink_path` is `None` so callers without a supervisor still see
-    /// the metrics side-effect without emitting stray events.
-    pub fn emit_dispatch_event(sink_path: Option<&str>, event: &HarnessEvent) -> Result<()> {
-        let Some(sink) = sink_path else {
-            return Ok(());
-        };
-        write_event_to_sink(sink, event)
-            .map_err(|error| eyre::eyre!("failed to write dispatch event to sink: {error}"))
     }
 
     /// Resolve the LLM provider for a sub-agent based on optional model and context_window.
@@ -3251,6 +3065,11 @@ impl Tool for SpawnTool {
         // as Exclusive so it never races a sibling tool that also
         // mutates task / session state.
         super::ConcurrencyClass::Exclusive
+    }
+
+    fn reports_token_usage(&self) -> bool {
+        // A sync spawn returns its sub-agent's usage when it finishes.
+        true
     }
 
     fn input_schema(&self) -> serde_json::Value {

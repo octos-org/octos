@@ -412,7 +412,7 @@ pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 300;
 /// It bounds the initial header-wait and any genuine stall, but a stream that
 /// keeps producing tokens is never capped, no matter how long the full
 /// generation runs — mirroring Pi's `timeoutMs`-as-stream-idleness model.
-pub const DEFAULT_LLM_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
+pub(crate) const DEFAULT_LLM_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Default LLM connect timeout in seconds.
 /// Reduced from 30s: if a provider can't connect in 10s, fail over sooner.
 pub const DEFAULT_LLM_CONNECT_TIMEOUT_SECS: u64 = 10;
@@ -448,7 +448,7 @@ pub fn build_http_client(timeout_secs: u64, connect_timeout_secs: u64) -> reqwes
 /// progress. The tunable, typed stream-timeout system (TTFT / inter-chunk idle
 /// / overall wall-clock cap → `StreamError::IdleTimeout`) lives in
 /// `octos-agent`'s `streaming.rs` on top of this.
-pub fn build_streaming_http_client(connect_timeout_secs: u64) -> reqwest::Client {
+pub(crate) fn build_streaming_http_client(connect_timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .read_timeout(std::time::Duration::from_secs(
             DEFAULT_LLM_STREAM_IDLE_TIMEOUT_SECS,

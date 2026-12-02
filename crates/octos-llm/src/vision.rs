@@ -646,7 +646,7 @@ const REQUIRED_INPUT_SNAPSHOT_PREFIX: &str = "octos-image-snapshot-input-require
 /// has not.
 pub const INPUT_IMAGE_DELIVERED: &str = "delivered as attached image";
 /// What [`INPUT_IMAGE_DELIVERED`] becomes in a request without the image.
-pub const INPUT_IMAGE_WITHHELD: &str = "NOT delivered (unsupported): the endpoint refuses image \
+pub(crate) const INPUT_IMAGE_WITHHELD: &str = "NOT delivered (unsupported): the endpoint refuses image \
     input, so this request is without attached image";
 
 /// Declared input images that a request went out without, until their task's
@@ -691,18 +691,18 @@ pub fn snapshot_input_image_bytes(bytes: &[u8], required: bool) -> Result<std::p
 }
 
 /// Whether `path` is the snapshot of a declared input image.
-pub fn is_input_snapshot(path: &str) -> bool {
+pub(crate) fn is_input_snapshot(path: &str) -> bool {
     in_snapshot_dir(path, INPUT_SNAPSHOT_PREFIX)
 }
 
 /// Whether `path` is the snapshot of a declared input image its task requires.
-pub fn is_required_input_snapshot(path: &str) -> bool {
+pub(crate) fn is_required_input_snapshot(path: &str) -> bool {
     in_snapshot_dir(path, REQUIRED_INPUT_SNAPSHOT_PREFIX)
 }
 
 /// Record that a request went out without the declared input image at `path`.
 /// Any other path is not recorded.
-pub fn note_input_image_dropped(path: &str) {
+pub(crate) fn note_input_image_dropped(path: &str) {
     if !is_input_snapshot(path) {
         return;
     }
@@ -836,7 +836,7 @@ pub fn is_video(path: &str) -> bool {
 }
 
 /// Encode a video file as base64 and return (mime_type, base64_data).
-pub fn encode_video(path: &str, scope_root: Option<&Path>) -> Result<(String, String)> {
+pub(crate) fn encode_video(path: &str, scope_root: Option<&Path>) -> Result<(String, String)> {
     let bytes = read_media_no_follow(path, scope_root)?;
     if !is_sniffed_video_container(&bytes) {
         eyre::bail!(

@@ -1085,6 +1085,11 @@ impl Agent {
                         true,
                     );
                 }
+                // The worker may start after the foreground turn has already
+                // finished. Invalidate before handing the job to a detached task.
+                if let Some(sink) = reporter.turn_write_sink() {
+                    sink.invalidate();
+                }
                 tools.mark_spawn_only_invoked();
                 let bg_supervisor = tools.supervisor();
                 // F004 B2: bridge supervised runtime-state transitions onto
