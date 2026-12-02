@@ -10,15 +10,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
+use colored::Colorize;
 use eyre::{Result, WrapErr};
 use octos_agent::{AgentConfig, HookContext, HookExecutor, ToolRegistry};
-use octos_bus::{ActiveSessionStore, CronService, SessionManager};
+use octos_bus::{ActiveSessionStore, CronService};
 use octos_core::OutboundMessage;
 use octos_llm::{
     AdaptiveConfig, AdaptiveRouter, LlmProvider, ProviderChain, ProviderRouter, RetryProvider,
 };
 use octos_memory::{EpisodeStore, MemoryStore};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc};
 use tracing::{info, warn};
 
 use super::build_system_prompt;
@@ -26,7 +27,7 @@ use crate::commands::chat::{create_embedder_async, resolve_provider_policy};
 use crate::config::{Config, detect_provider};
 use crate::session_actor::{
     ActorFactory, PendingMessages, PipelineToolFactory, SessionTaskQueryStore,
-    SnapshotToolRegistryFactory, ToolRegistryFactory,
+    SnapshotToolRegistryFactory,
 };
 
 const FIRST_PARTY_SKILL_ENV_VARS: &[&str] = &[
@@ -576,6 +577,82 @@ pub(crate) fn build_plugin_env(
     env
 }
 
+/// Apply `config`'s tool policy, context-based tag filter and provider-specific
+/// tool policy to `tools`.
+pub(crate) fn apply_config_tool_filters(
+    tools: &mut ToolRegistry,
+    config: &Config,
+    provider_name: &str,
+    model_id: &str,
+) {
+    if let Some(ref policy) = config.tool_policy {
+        tools.apply_policy(policy);
+    }
+    if !config.context_filter.is_empty() {
+        tools.set_context_filter(config.context_filter.clone());
+    }
+    if let Some(policy) = resolve_provider_policy(config, provider_name, model_id) {
+        tools.set_provider_policy(policy);
+    }
+}
+
+/// Register each of `config.fallback_models` on `router`, keyed by model name
+/// ("{model}" or "{model}-{n}" for duplicates); returns how many registered.
+/// `profile_id` is `Some` for a child bot (no console line, profile-tagged warning).
+pub(crate) fn register_fallback_sub_providers(
+    router: &ProviderRouter,
+    config: &Config,
+    provider_name: &str,
+    profile_id: Option<&str>,
+) -> usize {
+    let mut key_counts: HashMap<String, usize> = HashMap::new();
+    let mut registered = 0usize;
+    for fb in &config.fallback_models {
+        match crate::qos_catalog::create_fallback_provider(config, provider_name, fb) {
+            Ok(p) => {
+                // Build a unique key from model name
+                let base_key = fb.model.as_deref().unwrap_or(&fb.provider).to_string();
+                let count = key_counts.entry(base_key.clone()).or_insert(0);
+                let key = if *count == 0 {
+                    base_key.clone()
+                } else {
+                    format!("{base_key}-{count}")
+                };
+                *count += 1;
+
+                router.register_with_full_meta(
+                    &key,
+                    Arc::new(RetryProvider::new(p)),
+                    None,
+                    None,
+                    None,
+                );
+                if profile_id.is_none() {
+                    println!(
+                        "  {}: {}/{}",
+                        "Auto sub-provider".cyan(),
+                        key,
+                        fb.model.as_deref().unwrap_or("default")
+                    );
+                }
+                registered += 1;
+            }
+            Err(e) => match profile_id {
+                Some(profile_id) => warn!(
+                    profile_id,
+                    provider = %fb.provider,
+                    error = %e,
+                    "skipping child bot fallback as sub-provider"
+                ),
+                None => {
+                    warn!(provider = %fb.provider, error = %e, "skipping fallback as sub-provider");
+                }
+            },
+        }
+    }
+    registered
+}
+
 /// S2 plumbing: build a synthesis-LLM provider config from the agent's
 /// current `Config`.
 ///
@@ -663,11 +740,10 @@ pub(super) struct ProfileActorFactoryBuilder {
     pub(super) memory_store: Arc<MemoryStore>,
     pub(super) recall: Arc<octos_memory::RecallStore>,
     pub(super) agent_config: AgentConfig,
-    pub(super) session_mgr: Arc<Mutex<SessionManager>>,
     pub(super) out_tx: mpsc::Sender<OutboundMessage>,
     pub(super) spawn_inbound_tx: mpsc::Sender<octos_core::InboundMessage>,
     pub(super) cron_service: Arc<CronService>,
-    pub(super) tool_registry_factory: Arc<dyn ToolRegistryFactory + Send + Sync>,
+    pub(super) tool_registry_factory: Arc<SnapshotToolRegistryFactory>,
     pub(super) pipeline_factory: Option<Arc<dyn PipelineToolFactory + Send + Sync>>,
     pub(super) max_history: Arc<AtomicUsize>,
     pub(super) session_timeout_secs: u64,
@@ -713,8 +789,7 @@ impl ProfileActorFactoryBuilder {
         // layer, so a child bot silently missed operator-mandated hooks and
         // sandbox restrictions.
         let effective_profile = self.profile_store.resolve_runtime_profile(&profile);
-        let mut profile_config =
-            crate::profiles::config_from_profile(&effective_profile, None, None);
+        let mut profile_config = crate::profiles::config_from_profile(&effective_profile, None);
         // Section B (codex review round-4): OR-merge the host's
         // `plugins.require_signed` onto the profile-derived flag so a
         // child profile that omits the new `plugins` block still honours
@@ -799,7 +874,7 @@ impl ProfileActorFactoryBuilder {
         // Child bots with admin_mode=true reuse the parent's tool registry snapshot
         // (which already has full tools + admin API). Child bots with admin_mode=false
         // build their own fresh registry (full tools, no admin API).
-        let tool_registry_factory: Arc<dyn ToolRegistryFactory + Send + Sync> = if effective_profile
+        let tool_registry_factory: Arc<SnapshotToolRegistryFactory> = if effective_profile
             .config
             .admin_mode
         {
@@ -931,17 +1006,7 @@ impl ProfileActorFactoryBuilder {
             if memory_refresh_enabled {
                 tools.register(octos_agent::MemoryNoteTool::new(self.memory_store.clone()));
             }
-            if let Some(ref policy) = profile_config.tool_policy {
-                tools.apply_policy(policy);
-            }
-            if !profile_config.context_filter.is_empty() {
-                tools.set_context_filter(profile_config.context_filter.clone());
-            }
-            if let Some(policy) =
-                resolve_provider_policy(&profile_config, &provider_name, &model_id)
-            {
-                tools.set_provider_policy(policy);
-            }
+            apply_config_tool_filters(&mut tools, &profile_config, &provider_name, &model_id);
             worker_prompt = Some(crate::commands::load_prompt(
                 "worker",
                 octos_agent::DEFAULT_WORKER_PROMPT,
@@ -961,41 +1026,12 @@ impl ProfileActorFactoryBuilder {
                     None,
                     None,
                 );
-                let mut key_counts: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::new();
-                let mut registered = 1usize;
-                for fb in &profile_config.fallback_models {
-                    match crate::qos_catalog::create_fallback_provider(
-                        &profile_config,
-                        &provider_name,
-                        fb,
-                    ) {
-                        Ok(p) => {
-                            let base_key = fb.model.as_deref().unwrap_or(&fb.provider).to_string();
-                            let count = key_counts.entry(base_key.clone()).or_insert(0);
-                            let key = if *count == 0 {
-                                base_key.clone()
-                            } else {
-                                format!("{base_key}-{count}")
-                            };
-                            *count += 1;
-                            router.register_with_full_meta(
-                                &key,
-                                Arc::new(RetryProvider::new(p)),
-                                None,
-                                None,
-                                None,
-                            );
-                            registered += 1;
-                        }
-                        Err(e) => warn!(
-                            profile_id,
-                            provider = %fb.provider,
-                            error = %e,
-                            "skipping child bot fallback as sub-provider"
-                        ),
-                    }
-                }
+                let registered = 1 + register_fallback_sub_providers(
+                    &router,
+                    &profile_config,
+                    &provider_name,
+                    Some(profile_id),
+                );
                 if registered > 1 { Some(router) } else { None }
             };
             provider_router = child_router.clone();
@@ -1062,7 +1098,6 @@ impl ProfileActorFactoryBuilder {
             }),
             data_dir: profile_data_dir,
             usage_ledger: Some(usage_ledger),
-            session_mgr: self.session_mgr.clone(),
             out_tx: self.out_tx.clone(),
             spawn_inbound_tx: self.spawn_inbound_tx.clone(),
             cron_service: Some(self.cron_service.clone()),

@@ -32,7 +32,7 @@ use octos_agent::{
     workspace_policy_path, write_workspace_policy,
 };
 use octos_bus::{
-    ActiveSessionStore, SessionHandle, SessionManager,
+    ActiveSessionStore, SessionHandle,
     construction_fence::ConstructionTicket,
     session::{
         ChildSessionContract, ChildSessionFailureAction as PersistedChildSessionFailureAction,
@@ -67,7 +67,8 @@ use crate::conversation_outcome::{
     ConversationOutcome, display_incomplete, mark_incomplete, mark_incomplete_usage,
 };
 use crate::cron_tool::CronTool;
-use crate::status_layers::{StatusComposer, UserStatusConfig};
+use crate::status_layers::{ComposerHandle, StatusComposer, UserStatusConfig};
+use crate::stream_reporter::StreamResult;
 
 /// #2131: adapts the per-session `ContextManager` to the `RecallTool`'s
 /// ledger read-back trait, so an evicted tool output can be re-materialized by
@@ -83,7 +84,6 @@ impl octos_agent::tools::ToolOutputLedger for SessionToolOutputLedger {
     }
 }
 use crate::usage_ledger::{PersistentUsageLedger, UsageCostSource, UsageEvent};
-use crate::workflow_runtime::{WorkflowInstance, WorkflowKind};
 
 /// Parameters for dispatching an inbound message to a session actor.
 pub struct DispatchParams<'a> {
@@ -124,28 +124,15 @@ pub(crate) struct SpawnParams<'a> {
     tenant_id: Option<String>,
 }
 
-/// Parameters for the outbound message forwarder task.
-struct ForwarderParams {
-    proxy_rx: mpsc::Receiver<OutboundMessage>,
-    out_tx: mpsc::Sender<OutboundMessage>,
-    session_key: SessionKey,
-    channel: String,
-    chat_id: String,
-    active_sessions: Arc<RwLock<ActiveSessionStore>>,
-    pending_messages: PendingMessages,
-    sender_user_id: Option<String>,
-}
-
+type ForwarderFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 type ActorPublish = Box<dyn FnOnce() + Send + Sync + 'static>;
 
 pub(crate) struct ActorParts {
     tx: mpsc::Sender<ActorMessage>,
     rejection: Option<&'static str>,
     actor: Option<SessionActor>,
-    forwarder: Option<ForwarderParams>,
+    forwarder: Option<ForwarderFuture>,
     start: Option<oneshot::Sender<()>>,
-    #[cfg(test)]
-    test_events: Option<Arc<StdMutex<Vec<String>>>>,
 }
 
 impl ActorParts {
@@ -161,14 +148,8 @@ impl ActorParts {
             actor: None,
             forwarder: None,
             start: None,
-            #[cfg(test)]
-            test_events: None,
         }
     }
-}
-
-pub(crate) trait ActorSpawnFactory: Send + Sync + 'static {
-    fn spawn(&self, params: SpawnParams<'_>) -> ActorParts;
 }
 
 /// Default actor inbox capacity.
@@ -195,6 +176,15 @@ const IN_FLIGHT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 /// Abort a spawned task when this guard drops, so a helper task cannot outlive
 /// the turn that owns it on ANY exit path (return, error, cancellation).
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+/// One active speculative-overflow task; frees its slot when dropped.
+struct OverflowSlot(Arc<std::sync::atomic::AtomicU32>);
+
+impl Drop for OverflowSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -400,45 +390,11 @@ fn context_manager_from_history(session_key: &SessionKey, messages: &[Message]) 
     ContextManager::from_session_history(session_key.to_string(), None, messages)
 }
 
-#[cfg(feature = "api")]
-fn context_manager_status_value(manager: &ContextManager) -> serde_json::Value {
-    let state = manager.state();
-    let last_compaction = manager.compactions().last().map(|record| {
-        serde_json::json!({
-            "compaction_id": record.compaction_id.as_str(),
-            "checkpoint_id": record.checkpoint_id.as_str(),
-            "status": record.status,
-            "policy_id": record.policy_id,
-            "trigger": record.trigger,
-            "input_generation": record.input_generation,
-            "output_generation": record.output_generation,
-            "input_transcript_hash": record.input_transcript_hash,
-            "replacement_transcript_hash": record.replacement_transcript_hash,
-            "installed_transcript_hash": record.installed_transcript_hash,
-            "input_item_count": record.input_item_count,
-            "retained_count": record.retained_item_ids.len(),
-            "dropped_count": record.dropped_item_ids.len(),
-            "summary_item_id": record.summary_item_id.as_ref().map(|id| id.as_str()),
-            "token_estimate_before": record.token_estimate_before,
-            "token_estimate_after": record.token_estimate_after,
-            "error": record.error,
-        })
-    });
-    serde_json::json!({
-        "schema": "octos.context.lifecycle.v1",
-        "state": state,
-        "compaction": {
-            "count": manager.compactions().len(),
-            "last": last_compaction,
-        }
-    })
-}
-
 fn publish_context_manager_status(session_key: &SessionKey, manager: &ContextManager) {
     #[cfg(feature = "api")]
     crate::api::ui_protocol_transport::update_session_context_status(
         session_key,
-        context_manager_status_value(manager),
+        crate::api::ui_protocol_transport::appui_context_status_value(manager),
     );
     #[cfg(not(feature = "api"))]
     let _ = (session_key, manager);
@@ -487,7 +443,7 @@ fn mark_context_manager_compaction_persistence_failed(
     manager.mark_last_compaction_failed(detail);
     #[cfg(feature = "api")]
     {
-        let mut status = context_manager_status_value(manager);
+        let mut status = crate::api::ui_protocol_transport::appui_context_status_value(manager);
         status["degraded"] = serde_json::Value::Bool(true);
         status["persistence_failed"] = serde_json::json!({
             "operation": operation,
@@ -606,6 +562,52 @@ fn record_context_manager_message(
     );
     publish_context_manager_status(session_key, &manager);
     persist_context_manager_snapshot_for_session(data_dir, session_key, &manager);
+}
+
+/// Durably persist a turn's user row (typed with its cmid so routing can't lose
+/// it) and mirror it into the context manager. `summary_from` seeds a missing
+/// session summary. Returns the committed seq (if persisted) and the row time.
+#[allow(clippy::too_many_arguments)]
+async fn persist_user_row(
+    session_handle: &Mutex<SessionHandle>,
+    context_manager: &Arc<StdMutex<ContextManager>>,
+    session_key: &SessionKey,
+    data_dir: &Path,
+    content: String,
+    media: Vec<String>,
+    client_message_id: Option<&str>,
+    summary_from: Option<&str>,
+) -> (Option<usize>, chrono::DateTime<chrono::Utc>) {
+    // When the inbound carries a cmid, build the user message via the
+    // typed constructor — `user_with_cmid` requires the `ClientMessageId`
+    // argument so the cmid cannot be silently dropped. `thread_id` stays
+    // `None` here because `add_message_with_seq` runs its own derivation.
+    let mut user_msg = match client_message_id {
+        Some(cmid) if !cmid.is_empty() => {
+            Message::user_with_cmid(content, octos_core::ClientMessageId::new(cmid))
+        }
+        _ => Message::user(content),
+    };
+    user_msg.media = media;
+    let timestamp = user_msg.timestamp;
+    let mut handle = session_handle.lock().await;
+    if let Some(source) = summary_from {
+        let session = handle.get_or_create();
+        if session.summary.is_none() && !source.trim().is_empty() {
+            session.summary = Some(source.chars().take(100).collect());
+        }
+    }
+    match handle.add_message_with_seq(user_msg.clone()).await {
+        Ok(seq) => {
+            let committed = committed_message_or_fallback(&handle, seq, &user_msg);
+            record_context_manager_message(context_manager, session_key, data_dir, &committed, seq);
+            (Some(seq), timestamp)
+        }
+        Err(error) => {
+            warn!(session = %session_key, error = %error, "failed to persist user message");
+            (None, timestamp)
+        }
+    }
 }
 
 fn committed_message_or_fallback(
@@ -877,6 +879,24 @@ impl PromptContextManager for SessionActorPromptContextBridge {
     }
 }
 
+/// A text-only outbound (no media).
+fn text_outbound(
+    channel: impl Into<String>,
+    chat_id: impl Into<String>,
+    content: impl Into<String>,
+    reply_to: Option<String>,
+    metadata: serde_json::Value,
+) -> OutboundMessage {
+    OutboundMessage {
+        channel: channel.into(),
+        chat_id: chat_id.into(),
+        content: content.into(),
+        reply_to,
+        media: vec![],
+        metadata,
+    }
+}
+
 /// PR F (M8.10): pick a `thread_id` for an Assistant row when the caller
 /// didn't supply one and we want to honor the new-write fail-closed split.
 /// Walks `history` backwards for the most-recent User; falls back to a
@@ -933,40 +953,12 @@ async fn persist_assistant_message(
     // the load-style derivation here — those channels never have the
     // concurrent-sibling problem #649 documented (one user at a time on
     // the wire), so deriving from the most-recent user is safe.
-    let resolved_thread_id = match thread_id {
-        Some(tid) if !tid.is_empty() => Some(tid),
-        _ => {
-            // Linear-channel fallback: derive from history. Holding the
-            // lock briefly to read messages is fine — we're about to
-            // re-acquire below for the persist itself.
-            let handle = session_handle.lock().await;
-            handle
-                .session()
-                .messages
-                .iter()
-                .rev()
-                .find(|m| matches!(m.role, MessageRole::User))
-                .and_then(|user| {
-                    user.thread_id
-                        .clone()
-                        .or_else(|| user.client_message_id.clone())
-                })
-        }
+    let thread_id = match thread_id {
+        Some(tid) if !tid.is_empty() => tid,
+        _ => fallback_thread_id_for_assistant(&session_handle.lock().await.session().messages),
     };
-    let mut assistant_msg = match resolved_thread_id {
-        Some(tid) if !tid.is_empty() => {
-            Message::assistant_with_thread(content, octos_core::ThreadId::new(tid))
-        }
-        _ => {
-            // Orphan assistant (no user in history). Synthesize a stable
-            // UUIDv7 thread_id so the persist still succeeds — this
-            // mirrors the legacy synthesizer's `synth_{seq}` shape but
-            // uses UUIDv7 for temporal ordering. Rare: only fires for
-            // System-primer transcripts.
-            let synth = uuid::Uuid::now_v7().to_string();
-            Message::assistant_with_thread(content, octos_core::ThreadId::new(synth))
-        }
-    };
+    let mut assistant_msg =
+        Message::assistant_with_thread(content, octos_core::ThreadId::new(thread_id));
     assistant_msg.media = media;
     let timestamp = assistant_msg.timestamp;
 
@@ -1173,92 +1165,50 @@ fn build_approval_continuation_inbound(
     approved_by: &str,
     result: &octos_agent::tools::ToolResult,
 ) -> InboundMessage {
-    let mut metadata = serde_json::Map::new();
-    metadata.insert(
-        "_approval_continuation".to_string(),
-        serde_json::json!(true),
-    );
-    metadata.insert(
-        "approval_request_id".to_string(),
-        serde_json::json!(pending.request.request_id),
-    );
-    metadata.insert(
-        "approval_tool_name".to_string(),
-        serde_json::json!(pending.request.tool_name),
-    );
-    metadata.insert(
-        "approval_execution_success".to_string(),
-        serde_json::json!(result.success),
-    );
+    let mut metadata = serde_json::json!({
+        "_approval_continuation": true,
+        "approval_request_id": pending.request.request_id,
+        "approval_tool_name": pending.request.tool_name,
+        "approval_execution_success": result.success,
+    });
     if let Some(path) = &result.file_modified {
-        metadata.insert(
-            "file_modified".to_string(),
-            serde_json::json!(path.to_string_lossy()),
-        );
+        metadata["file_modified"] = serde_json::json!(path.to_string_lossy());
     }
     if !result.files_to_send.is_empty() {
-        metadata.insert(
-            "files_to_send".to_string(),
-            serde_json::json!(
-                result
-                    .files_to_send
-                    .iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-            ),
+        metadata["files_to_send"] = serde_json::json!(
+            result
+                .files_to_send
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
         );
     }
+    runtime_inbound(
+        channel,
+        chat_id,
+        build_approval_continuation_prompt(pending, approved_by, result),
+        metadata,
+    )
+}
 
+/// A synthetic inbound the runtime sends itself (continuations, reviews).
+fn runtime_inbound(
+    channel: &str,
+    chat_id: &str,
+    content: String,
+    metadata: serde_json::Value,
+) -> InboundMessage {
     InboundMessage {
         channel: channel.to_string(),
         sender_id: "octos-runtime".to_string(),
         chat_id: chat_id.to_string(),
-        content: build_approval_continuation_prompt(pending, approved_by, result),
+        content,
         timestamp: chrono::Utc::now(),
         media: vec![],
-        metadata: serde_json::Value::Object(metadata),
+        metadata,
         message_id: None,
         origin: octos_core::MessageOrigin::Synthetic,
     }
-}
-
-/// Decide whether forced-workflow keyword detection may run on this turn.
-///
-/// #1455: detection must only see EXTERNAL user traffic. Synthetic
-/// self-messages (child-completion notices, master continuations, recovery
-/// turns) embed workflow labels in their text — a deep-research completion
-/// notice always contains "Deep research" — so running detection on them
-/// respawns the workflow they report on: an unbounded feedback loop that is
-/// independent of child success/failure.
-///
-/// The `_completion_review` metadata check predates `MessageOrigin` and
-/// stays as defense in depth; `origin` is the load-bearing gate because it
-/// covers every synthetic producer by construction instead of requiring
-/// each one to opt out by flag.
-fn forced_workflow_detection_allowed(
-    inbound: &InboundMessage,
-    actor_channel: &str,
-    image_media: &[String],
-    attachment_media: &[String],
-) -> bool {
-    if !image_media.is_empty() || !attachment_media.is_empty() {
-        return false;
-    }
-    if actor_channel == "system" {
-        return false;
-    }
-    if !inbound.is_external_user() {
-        return false;
-    }
-    if inbound
-        .metadata
-        .get("_completion_review")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    true
 }
 
 fn site_preview_url_for_session(session_key: &SessionKey, user_workspace: &Path) -> Option<String> {
@@ -1275,6 +1225,20 @@ fn site_preview_url_for_session(session_key: &SessionKey, user_workspace: &Path)
         .map(|metadata| metadata.preview_url)
         .or(Some(expected.preview_url))
         .filter(|value| !value.trim().is_empty())
+}
+
+/// A turn's reply text: finalized unless truncated (a partial reply is shown as-is).
+fn turn_final_content(
+    session_key: &SessionKey,
+    workspace: &Path,
+    response: &ConversationResponse,
+    incomplete: bool,
+) -> String {
+    if incomplete {
+        response.content.clone()
+    } else {
+        finalize_assistant_content(session_key, workspace, &response.content)
+    }
 }
 
 fn finalize_assistant_content(
@@ -1371,16 +1335,7 @@ async fn persist_terminal_reply_and_fanout(
     };
 
     let mut metadata = serde_json::json!({});
-    if let Some(tid) = thread_id {
-        if !tid.is_empty() {
-            if let Some(map) = metadata.as_object_mut() {
-                map.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(tid.to_string()),
-                );
-            }
-        }
-    }
+    set_thread_id(&mut metadata, thread_id.filter(|tid| !tid.is_empty()));
 
     send_outbound_with_timeout(
         session_key,
@@ -1576,188 +1531,118 @@ async fn persist_child_session_lifecycle(
     let parent_key = SessionKey(payload.parent_session_key.clone());
     let child_key = SessionKey(payload.child_session_key.clone());
     let parent_exists = SessionHandle::try_session_exists(data_dir, &parent_key)?;
-
-    match payload.kind {
-        ChildSessionLifecycleKind::Spawned => {
-            SessionHandle::fork_from_parent_if_missing(
-                data_dir,
-                &parent_key,
-                &child_key,
-                CHILD_SESSION_HISTORY_COPY,
-            )
-            .await?;
-
-            let note = child_session_spawn_note(payload);
-            let mut child = SessionHandle::try_open(data_dir, &child_key)?;
-            let exists = child
-                .session()
-                .messages
-                .iter()
-                .any(|message| message.role == MessageRole::System && message.content == note);
-            if !exists {
-                child.add_message(Message::system(note)).await?;
-            }
-
-            let contract = ChildSessionContract {
-                task_id: payload.task_id.clone(),
-                task_label: payload.task_label.clone(),
-                parent_session_key: payload.parent_session_key.clone(),
-                child_session_key: payload.child_session_key.clone(),
-                workflow_kind: payload.workflow_kind.clone(),
-                current_phase: payload.current_phase.clone(),
-                terminal_state: None,
-                join_state: None,
-                joined_at: None,
-                failure_action: None,
-                error: None,
-                output_files: Vec::new(),
-            };
-            // Canonical locked path: a contract write is a whole-file
-            // read-modify-write, and every fanout child stamps the SHARED
-            // parent session — two children terminating together with their
-            // own stale handles silently erase each other's contract (the
-            // stuck-un-Joined race). The helper holds the per-key persist
-            // lock across open→mutate→rewrite.
-            let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
-                data_dir,
-                &child_key,
-                contract.clone(),
-            )
-            .await?;
-            if parent_exists {
-                let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
-                    data_dir,
-                    &parent_key,
-                    contract,
-                )
-                .await?;
-            }
-            record_child_session_lifecycle(ChildSessionLifecycleKind::Spawned, "persisted");
-            Ok(parent_exists)
-        }
-        ChildSessionLifecycleKind::Completed
-        | ChildSessionLifecycleKind::RetryableFailed
-        | ChildSessionLifecycleKind::TerminalFailed => {
-            if parent_exists {
-                SessionHandle::fork_from_parent_if_missing(
-                    data_dir,
-                    &parent_key,
-                    &child_key,
-                    CHILD_SESSION_HISTORY_COPY,
-                )
-                .await?;
-            }
-            let terminal_state = child_session_terminal_state(payload.kind)
-                .expect("terminal child lifecycle should have a state");
-            let join_state = if parent_exists {
-                ChildSessionJoinState::Joined
-            } else {
-                ChildSessionJoinState::Orphaned
-            };
-            let note = child_session_terminal_note(payload, join_state.clone());
-            let mut child = SessionHandle::try_open(data_dir, &child_key)?;
-            let exists =
-                child.session().messages.iter().any(|message| {
-                    message.role == MessageRole::Assistant && message.content == note
-                });
-            if !exists {
-                // PR F (M8.10): the child session terminal note is a
-                // synthetic Assistant row injected by the lifecycle
-                // helper. Use the linear-channel fallback to derive a
-                // thread_id from the child's history (or synthesize
-                // a UUIDv7 if the child is brand new).
-                let tid = fallback_thread_id_for_assistant(&child.session().messages);
-                let note_msg = Message::assistant_with_thread(note, octos_core::ThreadId::new(tid));
-                child.add_message(note_msg).await?;
-            }
-            let contract = ChildSessionContract {
-                task_id: payload.task_id.clone(),
-                task_label: payload.task_label.clone(),
-                parent_session_key: payload.parent_session_key.clone(),
-                child_session_key: payload.child_session_key.clone(),
-                workflow_kind: payload.workflow_kind.clone(),
-                current_phase: payload.current_phase.clone(),
-                terminal_state: Some(terminal_state),
-                join_state: Some(join_state.clone()),
-                joined_at: if matches!(join_state, ChildSessionJoinState::Joined) {
-                    Some(chrono::Utc::now())
-                } else {
-                    None
-                },
-                failure_action: payload
-                    .failure_action
-                    .map(persisted_child_session_failure_action),
-                error: payload.error.clone(),
-                output_files: payload.output_files.clone(),
-            };
-            // Canonical locked path — see the Spawned arm. This terminal arm
-            // is the production-documented race: two children completing
-            // together each rewrote the parent from a stale snapshot, and the
-            // loser's terminal contract reverted to pre-terminal.
-            let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
-                data_dir,
-                &child_key,
-                contract.clone(),
-            )
-            .await?;
-            if parent_exists {
-                let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
-                    data_dir,
-                    &parent_key,
-                    contract,
-                )
-                .await?;
-            }
-            record_child_session_lifecycle(
-                payload.kind,
-                if matches!(join_state, ChildSessionJoinState::Joined) {
-                    "joined"
-                } else {
-                    "orphaned"
-                },
-            );
-            Ok(matches!(join_state, ChildSessionJoinState::Joined))
-        }
+    let spawned = matches!(payload.kind, ChildSessionLifecycleKind::Spawned);
+    if spawned || parent_exists {
+        SessionHandle::fork_from_parent_if_missing(
+            data_dir,
+            &parent_key,
+            &child_key,
+            CHILD_SESSION_HISTORY_COPY,
+        )
+        .await?;
     }
+    let mut child = SessionHandle::try_open(data_dir, &child_key)?;
+    let mut contract = ChildSessionContract {
+        task_id: payload.task_id.clone(),
+        task_label: payload.task_label.clone(),
+        parent_session_key: payload.parent_session_key.clone(),
+        child_session_key: payload.child_session_key.clone(),
+        workflow_kind: payload.workflow_kind.clone(),
+        current_phase: payload.current_phase.clone(),
+        terminal_state: None,
+        join_state: None,
+        joined_at: None,
+        failure_action: None,
+        error: None,
+        output_files: Vec::new(),
+    };
+    let has_note = |child: &SessionHandle, role: MessageRole, note: &str| {
+        child
+            .session()
+            .messages
+            .iter()
+            .any(|message| message.role == role && message.content == note)
+    };
+    let outcome = if spawned {
+        let note = child_session_spawn_note(payload);
+        if !has_note(&child, MessageRole::System, &note) {
+            child.add_message(Message::system(note)).await?;
+        }
+        "persisted"
+    } else {
+        let join_state = if parent_exists {
+            ChildSessionJoinState::Joined
+        } else {
+            ChildSessionJoinState::Orphaned
+        };
+        let note = child_session_terminal_note(payload, join_state.clone());
+        if !has_note(&child, MessageRole::Assistant, &note) {
+            // PR F (M8.10): the child session terminal note is a
+            // synthetic Assistant row injected by the lifecycle
+            // helper. Use the linear-channel fallback to derive a
+            // thread_id from the child's history (or synthesize
+            // a UUIDv7 if the child is brand new).
+            let tid = fallback_thread_id_for_assistant(&child.session().messages);
+            let note_msg = Message::assistant_with_thread(note, octos_core::ThreadId::new(tid));
+            child.add_message(note_msg).await?;
+        }
+        contract.terminal_state = Some(
+            child_session_terminal_state(payload.kind)
+                .expect("terminal child lifecycle should have a state"),
+        );
+        contract.join_state = Some(join_state);
+        contract.joined_at = parent_exists.then(chrono::Utc::now);
+        contract.failure_action = payload
+            .failure_action
+            .map(persisted_child_session_failure_action);
+        contract.error = payload.error.clone();
+        contract.output_files = payload.output_files.clone();
+        if parent_exists { "joined" } else { "orphaned" }
+    };
+    // Canonical locked path: a contract write is a whole-file
+    // read-modify-write, and every fanout child stamps the SHARED
+    // parent session — two children terminating together with their
+    // own stale handles silently erase each other's contract (the
+    // stuck-un-Joined race; in the terminal case the loser's contract
+    // reverted to pre-terminal). The helper holds the per-key persist
+    // lock across open→mutate→rewrite.
+    let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
+        data_dir,
+        &child_key,
+        contract.clone(),
+    )
+    .await?;
+    if parent_exists {
+        let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
+            data_dir,
+            &parent_key,
+            contract,
+        )
+        .await?;
+    }
+    record_child_session_lifecycle(payload.kind, outcome);
+    Ok(parent_exists)
 }
 
 fn resolve_builtin_slides_styles_dir(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let current_profile_id = data_dir
+    let styles = |root: &Path| root.join("skills").join("mofa-slides").join("styles");
+    // Family root profile: the current profile id (the data dir's parent) up to its first `--`.
+    let family_root_profile = data_dir
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
-
-    let family_root_profile = current_profile_id
-        .as_deref()
         .and_then(|value| value.split("--").next())
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
+        .filter(|value| !value.is_empty());
 
-    let octos_home = data_dir
-        .ancestors()
-        .nth(3)
-        .map(std::path::Path::to_path_buf);
-
-    let mut candidates = Vec::new();
-    candidates.push(data_dir.join("skills").join("mofa-slides").join("styles"));
-
-    if let Some(ref home) = octos_home {
-        candidates.push(home.join("skills").join("mofa-slides").join("styles"));
-
-        if let Some(ref root_profile) = family_root_profile {
-            candidates.push(
-                home.join("profiles")
-                    .join(root_profile)
-                    .join("data")
-                    .join("skills")
-                    .join("mofa-slides")
-                    .join("styles"),
-            );
+    let mut candidates = vec![styles(data_dir)];
+    if let Some(octos_home) = data_dir.ancestors().nth(3) {
+        candidates.push(styles(octos_home));
+        if let Some(root_profile) = family_root_profile {
+            candidates.push(styles(
+                &octos_home.join("profiles").join(root_profile).join("data"),
+            ));
         }
     }
-
     candidates.into_iter().find(|candidate| candidate.is_dir())
 }
 
@@ -2008,39 +1893,12 @@ impl SessionTaskQueryStore {
     /// checks happen at the API layer for the parent — descendants inherit
     /// access by virtue of being spawned from the authorized parent.
     pub fn query_json(&self, session_key: &str) -> serde_json::Value {
-        let mut tasks: Vec<serde_json::Value> = Vec::new();
-        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        queue.push_back(session_key.to_string());
-        visited.insert(session_key.to_string());
-
-        let mut seen_task_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        while let Some(current) = queue.pop_front() {
-            // A session may have several live supervisors (an earlier-turn task
-            // still running while a later turn registered a fresh supervisor);
-            // walk them oldest-first and dedup by task id, since a restored
-            // copy of the same task can surface in more than one supervisor.
-            for (supervisor, data_dir) in self.live_entries_for_session(&current) {
-                // Freshen stale cross-turn copies from the ledger first (codex
-                // P2): a later supervisor's restored copy is frozen at restore
-                // time, so a finished task could otherwise surface as running
-                // once its owning supervisor drops.
-                let _ = supervisor.refresh_from_persistence();
-                for task in supervisor.get_tasks_for_session(&current) {
-                    if !seen_task_ids.insert(task.id.clone()) {
-                        continue;
-                    }
-                    if let Some(child_key) = task.child_session_key.as_deref() {
-                        if visited.insert(child_key.to_string()) {
-                            queue.push_back(child_key.to_string());
-                        }
-                    }
-                    tasks.push(sanitize_task_for_response(&data_dir, &task));
-                }
-            }
-        }
-
-        serde_json::Value::Array(tasks)
+        serde_json::Value::Array(
+            self.raw_tasks_for_session(session_key)
+                .iter()
+                .map(|(task, data_dir)| sanitize_task_for_response(data_dir, task))
+                .collect(),
+        )
     }
 
     /// C8 / GAP A: return the raw [`octos_agent::BackgroundTask`] snapshots for
@@ -2065,11 +1923,16 @@ impl SessionTaskQueryStore {
 
         let mut seen_task_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         while let Some(current) = queue.pop_front() {
-            // See `query_json`: walk every live supervisor for the session
-            // oldest-first, dedup by task id across supervisors.
+            // A session may have several live supervisors (an earlier-turn task
+            // still running while a later turn registered a fresh supervisor);
+            // walk them oldest-first and dedup by task id, since a restored
+            // copy of the same task can surface in more than one supervisor.
             for (supervisor, data_dir) in self.live_entries_for_session(&current) {
-                // Freshen stale cross-turn copies from the ledger (codex P2),
-                // same as `query_json` — this feeds reconnect replay.
+                // Freshen stale cross-turn copies from the ledger first (codex
+                // P2): a later supervisor's restored copy is frozen at restore
+                // time, so a finished task could otherwise surface as running
+                // once its owning supervisor drops. This feeds reconnect replay
+                // and `query_json`.
                 let _ = supervisor.refresh_from_persistence();
                 for task in supervisor.get_tasks_for_session(&current) {
                     if !seen_task_ids.insert(task.id.clone()) {
@@ -2088,6 +1951,19 @@ impl SessionTaskQueryStore {
         tasks
     }
 
+    /// The live supervisor that owns `task_id` (pruning dropped ones).
+    fn owning_supervisor(&self, task_id: &str) -> Option<Arc<TaskSupervisor>> {
+        self.live_supervisors().into_iter().find(|supervisor| {
+            // Freshen this task from the ledger first (codex P2): a stale
+            // restored `Running` copy in a later supervisor must not accept a
+            // cancel after the owning supervisor already drove it terminal —
+            // `cancel` then correctly returns `AlreadyTerminal` — and a stale
+            // cross-turn copy must not drive a relaunch off outdated state.
+            let _ = supervisor.refresh_task_from_persistence(task_id);
+            supervisor.get_task(task_id).is_some()
+        })
+    }
+
     /// M7.9 / W2: locate the supervisor owning `task_id` and forward
     /// `cancel(task_id)` to it. Returns `Ok(())` on success, mapping
     /// supervisor errors back to the typed [`TaskCancelError`] enum so
@@ -2097,17 +1973,9 @@ impl SessionTaskQueryStore {
     /// the task. When no supervisor knows about `task_id`, returns
     /// `Err(TaskCancelError::NotFound)`.
     pub fn cancel_task(&self, task_id: &str) -> Result<(), octos_agent::TaskCancelError> {
-        for supervisor in self.live_supervisors() {
-            // Freshen this task from the ledger first (codex P2): a stale
-            // restored `Running` copy in a later supervisor must not accept a
-            // cancel after the owning supervisor already drove it terminal —
-            // `cancel` then correctly returns `AlreadyTerminal`.
-            let _ = supervisor.refresh_task_from_persistence(task_id);
-            if supervisor.get_task(task_id).is_some() {
-                return supervisor.cancel(task_id);
-            }
-        }
-        Err(octos_agent::TaskCancelError::NotFound)
+        self.owning_supervisor(task_id)
+            .ok_or(octos_agent::TaskCancelError::NotFound)?
+            .cancel(task_id)
     }
 
     /// M7.9 / W2: locate the supervisor owning `task_id` and forward
@@ -2118,15 +1986,9 @@ impl SessionTaskQueryStore {
         task_id: &str,
         opts: octos_agent::RelaunchOpts,
     ) -> Result<String, octos_agent::TaskRelaunchError> {
-        for supervisor in self.live_supervisors() {
-            // Freshen from the ledger first (codex P2) so a stale cross-turn
-            // copy doesn't drive a relaunch off outdated state.
-            let _ = supervisor.refresh_task_from_persistence(task_id);
-            if supervisor.get_task(task_id).is_some() {
-                return supervisor.relaunch(task_id, opts);
-            }
-        }
-        Err(octos_agent::TaskRelaunchError::NotFound)
+        self.owning_supervisor(task_id)
+            .ok_or(octos_agent::TaskRelaunchError::NotFound)?
+            .relaunch(task_id, opts)
     }
 
     /// Snapshot live supervisors, pruning dropped weak refs. Shared
@@ -2207,11 +2069,6 @@ async fn dispatch_background_result_to_actor(
             kind: payload.kind,
             media: payload.media,
             originating_thread_id: payload.originating_thread_id,
-            // C1 step 3: thread the task_id / tool_call_id / terminal_status
-            // from the payload onto the actor message so consumers can read
-            // an explicit terminal status instead of the content heuristic.
-            task_id: payload.task_id,
-            tool_call_id: payload.tool_call_id,
             terminal_status: payload.terminal_status,
             ack: Some(ack_tx),
         }),
@@ -2451,52 +2308,35 @@ fn merge_attachment_prompt_summaries(
     }
 }
 
-fn merge_optional_text(existing: Option<String>, incoming: Option<String>) -> Option<String> {
-    match (existing, incoming) {
-        (Some(mut existing), Some(incoming)) => {
-            if !incoming.is_empty() {
-                if !existing.is_empty() {
-                    existing.push_str("\n\n");
-                }
-                existing.push_str(&incoming);
-            }
-            Some(existing)
-        }
-        (Some(existing), None) => Some(existing),
-        (None, Some(incoming)) => Some(incoming),
-        (None, None) => None,
-    }
-}
-
 fn topic_requires_serial_delivery(topic: Option<&str>) -> bool {
     topic.is_some_and(|value| value.starts_with("slides"))
         || topic.is_some_and(|value| value == "site" || value.starts_with("site "))
 }
 
-async fn snapshot_workspace_turn_for_path(
+/// Snapshot the workspace after a turn and tell the user when versioning or
+/// contract validation failed.
+#[allow(clippy::too_many_arguments)]
+async fn snapshot_workspace_turn_and_notify(
     session_key: &SessionKey,
     workspace_root: std::path::PathBuf,
     turn_summary: &str,
-) -> Option<String> {
+    out_tx: &mpsc::Sender<OutboundMessage>,
+    channel: &str,
+    chat_id: &str,
+    reply_to: Option<String>,
+    sender_user_id: Option<&str>,
+) {
     let turn_summary = git_turn_summary(turn_summary);
-
-    match tokio::task::spawn_blocking(move || {
+    let snapshot = tokio::task::spawn_blocking(move || {
         octos_agent::snapshot_workspace_turn(&workspace_root, &turn_summary)
     })
-    .await
-    {
+    .await;
+    let content = match snapshot {
         Ok(Ok(report)) => {
             if !report.committed.is_empty() {
-                info!(
-                    session = %session_key,
-                    repos = ?report.committed,
-                    "workspace turn snapshot committed"
-                );
+                info!(session = %session_key, repos = ?report.committed, "workspace turn snapshot committed");
             }
-            if report.enforced_failures.is_empty() && report.validation_failures.is_empty() {
-                return None;
-            }
-
+            let mut notices = Vec::new();
             if !report.validation_failures.is_empty() {
                 warn!(
                     session = %session_key,
@@ -2504,96 +2344,65 @@ async fn snapshot_workspace_turn_for_path(
                     "workspace contract validation failed"
                 );
             }
-
-            let enforcement_notice = if report.enforced_failures.is_empty() {
-                None
-            } else {
+            if let Some(first) = report.enforced_failures.first() {
                 let repo_labels = report
                     .enforced_failures
                     .iter()
                     .map(|failure| failure.repo_label.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                let first_error = report
-                    .enforced_failures
-                    .first()
-                    .map(|failure| failure.error.as_str())
-                    .unwrap_or("unknown error");
                 warn!(
                     session = %session_key,
                     failures = ?report.enforced_failures,
                     "workspace turn snapshot enforcement failed"
                 );
-                Some(format!(
-                    "Workspace versioning failed for {repo_labels}. Turn snapshot was not recorded.\nError: {first_error}"
-                ))
-            };
-
-            let validation_notice = if report.validation_failures.is_empty() {
-                None
-            } else {
+                notices.push(format!(
+                    "Workspace versioning failed for {repo_labels}. Turn snapshot was not recorded.\nError: {}",
+                    first.error
+                ));
+            }
+            if !report.validation_failures.is_empty() {
                 let failures = report
                     .validation_failures
                     .iter()
                     .map(|failure| {
+                        let phase = match failure.phase {
+                            octos_agent::WorkspaceValidationPhase::TurnEnd => "turn_end",
+                            octos_agent::WorkspaceValidationPhase::Completion => "completion",
+                        };
                         format!(
-                            "{} [{}] {}: {}",
-                            failure.repo_label,
-                            match failure.phase {
-                                octos_agent::WorkspaceValidationPhase::TurnEnd => "turn_end",
-                                octos_agent::WorkspaceValidationPhase::Completion => "completion",
-                            },
-                            failure.check,
-                            failure.reason
+                            "{} [{phase}] {}: {}",
+                            failure.repo_label, failure.check, failure.reason
                         )
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                Some(format!("Workspace contract validation failed:\n{failures}"))
-            };
-
-            merge_optional_text(enforcement_notice, validation_notice)
+                notices.push(format!("Workspace contract validation failed:\n{failures}"));
+            }
+            if notices.is_empty() {
+                return;
+            }
+            notices.join("\n\n")
         }
         Ok(Err(error)) => {
-            warn!(
-                session = %session_key,
-                error = %error,
-                "workspace turn snapshot failed"
-            );
-            Some(format!(
-                "Workspace versioning failed. Turn snapshot was not recorded.\nError: {error}"
-            ))
+            warn!(session = %session_key, error = %error, "workspace turn snapshot failed");
+            format!("Workspace versioning failed. Turn snapshot was not recorded.\nError: {error}")
         }
         Err(error) => {
-            warn!(
-                session = %session_key,
-                error = %error,
-                "workspace turn snapshot task failed"
-            );
-            Some(format!(
+            warn!(session = %session_key, error = %error, "workspace turn snapshot task failed");
+            format!(
                 "Workspace versioning task failed. Turn snapshot was not recorded.\nError: {error}"
-            ))
+            )
         }
-    }
-}
-
-async fn emit_workspace_snapshot_notice(
-    out_tx: &mpsc::Sender<OutboundMessage>,
-    channel: &str,
-    chat_id: &str,
-    reply_to: Option<String>,
-    sender_user_id: Option<&str>,
-    content: String,
-) {
+    };
     let _ = out_tx
-        .send(OutboundMessage {
-            channel: channel.to_string(),
-            chat_id: chat_id.to_string(),
+        .send(text_outbound(
+            channel,
+            chat_id,
             content,
             reply_to,
-            media: vec![],
-            metadata: system_notice_metadata(sender_user_id),
-        })
+            system_notice_metadata(sender_user_id),
+        ))
         .await;
 }
 
@@ -2626,14 +2435,6 @@ pub enum ActorMessage {
         /// turns have rotated the per-chat sticky thread_id. `None` for
         /// legacy callers and tests that pre-date #649.
         originating_thread_id: Option<String>,
-        /// C1 step 3: the spawn_only task id that produced this completion,
-        /// carried through from `BackgroundResultPayload::task_id`. Lets the
-        /// actor attribute the terminal result to a specific background task.
-        /// `None` for legacy callers and tests that do not track it.
-        task_id: Option<String>,
-        /// C1 step 3: the originating tool_call_id, carried through from
-        /// `BackgroundResultPayload::tool_call_id`. `None` for legacy callers.
-        tool_call_id: Option<String>,
         /// C1 step 3: the explicit terminal supervisor status
         /// (`Completed`/`Failed`/`Cancelled`) for the producing task, carried
         /// through from `BackgroundResultPayload::terminal_status`. The
@@ -2652,8 +2453,6 @@ pub enum ActorMessage {
     /// A pending human-approval request reached its expiry deadline
     /// (Phase 4, docs/ROBRIX-PHASE4-APPROVAL-FLOW-ADR.md).
     ApprovalExpired { request_id: String },
-    /// Cancel the current operation.
-    Cancel,
 }
 
 // ── ActorHandle ─────────────────────────────────────────────────────────────
@@ -2662,7 +2461,6 @@ pub enum ActorMessage {
 pub struct ActorHandle {
     pub tx: mpsc::Sender<ActorMessage>,
     startup_complete: Arc<AtomicBool>,
-    pub created_at: Instant,
     join_handle: JoinHandle<()>,
     /// Outbound proxy consumer; aborted and joined before delete clears pending.
     forwarder_join_handle: JoinHandle<()>,
@@ -2764,7 +2562,7 @@ pub(crate) struct ConstructionDone {
 }
 
 struct ConstructionRequest {
-    factory: Arc<dyn ActorSpawnFactory>,
+    factory: Arc<ActorFactory>,
     session_key: SessionKey,
     admission: Option<octos_bus::channel::InboundDispatchGuard>,
     reply_channel: String,
@@ -2783,8 +2581,8 @@ struct ConstructionRequest {
 /// the dispatcher loop; background factories only produce `ActorParts`.
 pub struct ActorRegistry {
     actors: HashMap<String, ActorSlot>,
-    factory: Arc<dyn ActorSpawnFactory>,
-    profile_factories: HashMap<String, Arc<dyn ActorSpawnFactory>>,
+    factory: Arc<ActorFactory>,
+    profile_factories: HashMap<String, Arc<ActorFactory>>,
     semaphore: Arc<Semaphore>,
     factory_semaphore: Arc<Semaphore>,
     out_tx: mpsc::Sender<OutboundMessage>,
@@ -2804,18 +2602,6 @@ impl ActorRegistry {
         out_tx: mpsc::Sender<OutboundMessage>,
         pending_messages: PendingMessages,
     ) -> Self {
-        Self::new_with_factory(factory, semaphore, out_tx, pending_messages)
-    }
-
-    pub(crate) fn new_with_factory<F>(
-        factory: F,
-        semaphore: Arc<Semaphore>,
-        out_tx: mpsc::Sender<OutboundMessage>,
-        pending_messages: PendingMessages,
-    ) -> Self
-    where
-        F: ActorSpawnFactory,
-    {
         let (construction_tx, construction_rx) = mpsc::channel(128);
         Self {
             actors: HashMap::new(),
@@ -2839,16 +2625,6 @@ impl ActorRegistry {
         profile_id: impl Into<String>,
         factory: ActorFactory,
     ) {
-        self.register_profile_factory_with(profile_id, factory);
-    }
-
-    pub(crate) fn register_profile_factory_with<F>(
-        &mut self,
-        profile_id: impl Into<String>,
-        factory: F,
-    ) where
-        F: ActorSpawnFactory,
-    {
         self.profile_factories
             .insert(profile_id.into(), Arc::new(factory));
     }
@@ -2865,10 +2641,7 @@ impl ActorRegistry {
         }
     }
 
-    fn resolve_factory(
-        &self,
-        profile_id: Option<&str>,
-    ) -> (Arc<dyn ActorSpawnFactory>, Option<String>) {
+    fn resolve_factory(&self, profile_id: Option<&str>) -> (Arc<ActorFactory>, Option<String>) {
         if let Some(profile_id) = profile_id {
             if let Some(factory) = self.profile_factories.get(profile_id) {
                 return (factory.clone(), Some(profile_id.to_string()));
@@ -2889,42 +2662,11 @@ impl ActorRegistry {
         })
     }
 
-    async fn acquire_delivery_permit(&self) -> ActorDeliveryPermit {
-        let permit = self
-            .delivery_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("delivery semaphore is never closed");
-        ActorDeliveryPermit {
-            permit: Some(permit),
-            wake: self.delivery_wake.clone(),
-        }
-    }
-
     pub(crate) fn delivery_capacity_changed(
         &self,
     ) -> impl std::future::Future<Output = ()> + 'static {
         let wake = self.delivery_wake.clone();
         async move { wake.notified().await }
-    }
-
-    /// Route an inbound message to the correct actor, creating one if needed.
-    /// Direct callers use the same bounded admission semantics as the gateway;
-    /// production avoids this wait by disabling its inbound select arm at cap.
-    pub async fn dispatch(&mut self, params: DispatchParams<'_>) {
-        self.dispatch_admitted(params, None).await;
-    }
-
-    /// The channel lease covers actor incarnation capture, not inbox pressure.
-    pub async fn dispatch_admitted(
-        &mut self,
-        params: DispatchParams<'_>,
-        admission: Option<octos_bus::channel::InboundDispatchGuard>,
-    ) {
-        let delivery_permit = self.acquire_delivery_permit().await;
-        self.dispatch_admitted_with_permit(params, admission, delivery_permit)
-            .await;
     }
 
     pub(crate) async fn dispatch_admitted_with_permit(
@@ -2948,34 +2690,29 @@ impl ActorRegistry {
             sender_user_id,
         } = params;
         let key_str = Self::actor_key(&session_key, profile_id);
-        let actor_msg = ActorMessage::Inbound {
-            message,
-            image_media,
-            attachment_media,
-            attachment_prompt,
+        let mut queued = QueuedActorMessage {
+            message: ActorMessage::Inbound {
+                message,
+                image_media,
+                attachment_media,
+                attachment_prompt,
+            },
+            reply_channel: reply_channel.to_owned(),
+            reply_chat_id: reply_chat_id.to_owned(),
+            sender_user_id,
+            delivery_permit,
         };
 
-        if matches!(self.actors.get(&key_str), Some(ActorSlot::Starting(_))) {
-            let queued = QueuedActorMessage {
-                message: actor_msg,
-                reply_channel: reply_channel.to_owned(),
-                reply_chat_id: reply_chat_id.to_owned(),
-                sender_user_id,
-                delivery_permit,
-            };
-            let full = match self.actors.get(&key_str) {
-                Some(ActorSlot::Starting(starting)) => starting.queued.len() >= ACTOR_INBOX_SIZE,
-                _ => unreachable!("slot changed while dispatching"),
-            };
-            if full {
-                drop(admission);
-                self.reject_queued(queued, "session actor is starting; retry")
-                    .await;
-            } else if let Some(ActorSlot::Starting(starting)) = self.actors.get_mut(&key_str) {
+        if let Some(ActorSlot::Starting(starting)) = self.actors.get_mut(&key_str) {
+            if starting.queued.len() < ACTOR_INBOX_SIZE {
                 starting.queued.push_back(queued);
                 // Admission protects slot capture, not the factory's storage I/O.
                 // Once queued, key+generation and delete own invalidation.
                 drop(admission);
+            } else {
+                drop(admission);
+                self.reject_queued(queued, "session actor is starting; retry")
+                    .await;
             }
             return;
         }
@@ -2992,126 +2729,85 @@ impl ActorRegistry {
             }
         }
 
-        if !self.actors.contains_key(&key_str) {
-            let (factory, factory_profile_id) = self.resolve_factory(profile_id);
-            self.begin_construction(
-                key_str,
-                ConstructionRequest {
-                    factory,
-                    session_key,
-                    admission,
-                    reply_channel: reply_channel.to_owned(),
-                    reply_chat_id: reply_chat_id.to_owned(),
-                    status_indicator,
-                    system_prompt_override,
-                    sender_user_id: sender_user_id.clone(),
-                    tenant_id: tenant_id.map(ToOwned::to_owned),
-                    profile_id: profile_id.map(ToOwned::to_owned),
-                    factory_profile_id,
-                    retired_forwarders,
-                    first: QueuedActorMessage {
-                        message: actor_msg,
-                        reply_channel: reply_channel.to_owned(),
-                        reply_chat_id: reply_chat_id.to_owned(),
-                        sender_user_id,
-                        delivery_permit,
-                    },
-                },
-            )
-            .await;
-            return;
-        }
-
-        let result = match self.actors.get(&key_str) {
-            Some(ActorSlot::Running(handle)) => handle.tx.try_send(actor_msg),
-            _ => unreachable!("starting slots return above"),
-        };
-        match result {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(actor_msg)) => {
-                let startup_pending = match self.actors.get(&key_str) {
-                    Some(ActorSlot::Running(handle)) => {
-                        !handle.startup_complete.load(Ordering::Acquire)
-                    }
-                    _ => unreachable!("running slot changed while dispatching"),
-                };
-                if startup_pending {
+        // A closed inbox is rebuilt with the dead actor's prompt override, sender and factory.
+        let mut rebuild_from: Option<(Option<String>, Option<String>)> = None;
+        if let Some(ActorSlot::Running(handle)) = self.actors.get(&key_str) {
+            let tx = handle.tx.clone();
+            match tx.try_send(queued.message) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(message)) => {
+                    queued.message = message;
                     drop(admission);
-                    self.reject_queued(
-                        QueuedActorMessage {
-                            message: actor_msg,
-                            reply_channel: reply_channel.to_owned(),
-                            reply_chat_id: reply_chat_id.to_owned(),
-                            sender_user_id,
-                            delivery_permit,
-                        },
-                        "session actor is starting; retry",
-                    )
-                    .await;
+                    let startup_pending = matches!(
+                        self.actors.get(&key_str),
+                        Some(ActorSlot::Running(handle))
+                            if !handle.startup_complete.load(Ordering::Acquire)
+                    );
+                    if startup_pending {
+                        self.reject_queued(queued, "session actor is starting; retry")
+                            .await;
+                        return;
+                    }
+                    let _ = self
+                        .out_tx
+                        .send(text_outbound(
+                            reply_channel.to_string(),
+                            reply_chat_id.to_string(),
+                            "⏳ Still processing, your message is queued...",
+                            None,
+                            system_notice_metadata(queued.sender_user_id.as_deref()),
+                        ))
+                        .await;
+                    let _ = tx.send(queued.message).await;
                     return;
                 }
-                drop(admission);
-                let _ = self
-                    .out_tx
-                    .send(OutboundMessage {
-                        channel: reply_channel.to_string(),
-                        chat_id: reply_chat_id.to_string(),
-                        content: "⏳ Still processing, your message is queued...".to_string(),
-                        reply_to: None,
-                        media: vec![],
-                        metadata: system_notice_metadata(sender_user_id.as_deref()),
-                    })
-                    .await;
-                let handle = match self.actors.get(&key_str) {
-                    Some(ActorSlot::Running(handle)) => handle,
-                    _ => unreachable!("running slot changed while dispatching"),
-                };
-                let _ = handle.tx.send(actor_msg).await;
+                Err(mpsc::error::TrySendError::Closed(message)) => {
+                    queued.message = message;
+                    if let Some(ActorSlot::Running(handle)) = self.actors.remove(&key_str) {
+                        queued.sender_user_id = handle.sender_user_id.clone();
+                        rebuild_from = Some((
+                            handle.system_prompt_override.clone(),
+                            handle.factory_profile_id.clone(),
+                        ));
+                        retired_forwarders = handle.into_forwarders();
+                    }
+                }
             }
-            Err(mpsc::error::TrySendError::Closed(actor_msg)) => {
-                let dead = self.actors.remove(&key_str);
-                let (prompt_override, uid_override, factory_profile_id, retired_forwarders) =
-                    match dead {
-                        Some(ActorSlot::Running(handle)) => {
-                            let prompt = handle.system_prompt_override.clone();
-                            let uid = handle.sender_user_id.clone();
-                            let factory = handle.factory_profile_id.clone();
-                            (prompt, uid, factory, handle.into_forwarders())
-                        }
-                        _ => (None, None, None, Vec::new()),
-                    };
+        }
+
+        let (factory, factory_profile_id, system_prompt_override) = match rebuild_from {
+            Some((prompt_override, factory_profile_id)) => {
                 let factory = factory_profile_id
                     .as_deref()
                     .and_then(|pid| self.profile_factories.get(pid))
                     .cloned()
                     .unwrap_or_else(|| self.factory.clone());
-                self.begin_construction(
-                    key_str,
-                    ConstructionRequest {
-                        factory,
-                        session_key,
-                        admission,
-                        reply_channel: reply_channel.to_owned(),
-                        reply_chat_id: reply_chat_id.to_owned(),
-                        status_indicator,
-                        system_prompt_override: prompt_override,
-                        sender_user_id: uid_override.clone(),
-                        tenant_id: tenant_id.map(ToOwned::to_owned),
-                        profile_id: profile_id.map(ToOwned::to_owned),
-                        factory_profile_id,
-                        retired_forwarders,
-                        first: QueuedActorMessage {
-                            message: actor_msg,
-                            reply_channel: reply_channel.to_owned(),
-                            reply_chat_id: reply_chat_id.to_owned(),
-                            sender_user_id: uid_override,
-                            delivery_permit,
-                        },
-                    },
-                )
-                .await;
+                (factory, factory_profile_id, prompt_override)
             }
-        }
+            None => {
+                let (factory, factory_profile_id) = self.resolve_factory(profile_id);
+                (factory, factory_profile_id, system_prompt_override)
+            }
+        };
+        self.begin_construction(
+            key_str,
+            ConstructionRequest {
+                factory,
+                session_key,
+                admission,
+                reply_channel: reply_channel.to_owned(),
+                reply_chat_id: reply_chat_id.to_owned(),
+                status_indicator,
+                system_prompt_override,
+                sender_user_id: queued.sender_user_id.clone(),
+                tenant_id: tenant_id.map(ToOwned::to_owned),
+                profile_id: profile_id.map(ToOwned::to_owned),
+                factory_profile_id,
+                retired_forwarders,
+                first: queued,
+            },
+        )
+        .await;
     }
 
     async fn begin_construction(&mut self, key: String, request: ConstructionRequest) {
@@ -3246,22 +2942,21 @@ impl ActorRegistry {
         } else {
             metadata["error"] = "session_actor_starting".into();
         }
-        let outbound = OutboundMessage {
-            channel: reply_channel,
-            chat_id: reply_chat_id,
-            content: if is_api {
+        let outbound = text_outbound(
+            reply_channel,
+            reply_chat_id,
+            if is_api {
                 String::new()
             } else {
                 format!("⏳ {reason}")
             },
-            reply_to: if is_api {
+            if is_api {
                 inbound.and_then(|message| message.message_id.clone())
             } else {
                 None
             },
-            media: vec![],
             metadata,
-        };
+        );
         match self.out_tx.try_send(outbound) {
             Ok(()) => drop(delivery_permit),
             Err(mpsc::error::TrySendError::Full(outbound)) => {
@@ -3275,6 +2970,15 @@ impl ActorRegistry {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => drop(delivery_permit),
         }
+    }
+
+    /// Reject everything queued behind a construction that will not start.
+    async fn abandon_start(&self, starting: StartingActor, reason: &str, retryable: bool) {
+        for queued in starting.queued {
+            self.reject_queued_with_retry(queued, reason, retryable)
+                .await;
+        }
+        abort_and_join_forwarders(starting.retired_forwarders).await;
     }
 
     pub(crate) async fn next_construction_done(&mut self) -> Option<ConstructionDone> {
@@ -3302,48 +3006,31 @@ impl ActorRegistry {
         };
         if starting.ticket.is_cancelled() {
             drop(result);
-            for queued in starting.queued {
-                self.reject_queued_with_retry(queued, "session was deleted", false)
-                    .await;
-            }
-            abort_and_join_forwarders(starting.retired_forwarders).await;
+            self.abandon_start(starting, "session was deleted", false)
+                .await;
             return;
         }
         let parts = match result {
             Ok(parts) => parts,
             Err(error) => {
                 warn!(%key, generation, %error, "session actor factory failed");
-                for queued in starting.queued {
-                    self.reject_queued(queued, "session actor failed to start; retry")
-                        .await;
-                }
-                abort_and_join_forwarders(starting.retired_forwarders).await;
+                self.abandon_start(starting, "session actor failed to start; retry", true)
+                    .await;
                 return;
             }
         };
         if let Some(reason) = parts.rejection {
-            for queued in starting.queued {
-                self.reject_queued(queued, reason).await;
-            }
-            abort_and_join_forwarders(starting.retired_forwarders).await;
+            self.abandon_start(starting, reason, true).await;
             return;
         }
         debug!(%key, generation, elapsed = ?starting.started_at.elapsed(), "session actor construction finished");
-        #[cfg(test)]
-        let test_events = parts.test_events.clone();
         let ActorParts {
             tx,
             rejection: _,
             actor,
             forwarder,
             start,
-            #[cfg(test)]
-                test_events: _,
         } = parts;
-        #[cfg(test)]
-        if let Some(events) = &test_events {
-            events.lock().unwrap().push("actor_start".into());
-        }
         let startup_complete = actor
             .as_ref()
             .map(|actor| actor.startup_complete.clone())
@@ -3352,64 +3039,30 @@ impl ActorRegistry {
             .map(|actor| tokio::spawn(actor.run()))
             .unwrap_or_else(|| tokio::spawn(std::future::pending()));
         let forwarder_join_handle = forwarder
-            .map(|params| tokio::spawn(outbound_forwarder(params)))
+            .map(tokio::spawn)
             .unwrap_or_else(|| tokio::spawn(std::future::pending()));
         let mut start = start;
         let mut queued = starting.queued;
-        while let Some(next) = queued.pop_front() {
-            let QueuedActorMessage {
-                message,
-                reply_channel,
-                reply_chat_id,
-                sender_user_id,
-                delivery_permit,
-            } = next;
-            let mut message = message;
+        while let Some(mut next) = queued.pop_front() {
             loop {
-                match tx.try_send(message) {
-                    Ok(()) => {
-                        #[cfg(test)]
-                        if let Some(events) = &test_events {
-                            events.lock().unwrap().push("queued".into());
-                        }
-                        break;
-                    }
+                match tx.try_send(next.message) {
+                    Ok(()) => break,
                     Err(mpsc::error::TrySendError::Full(returned)) => {
                         if let Some(gate) = start.take() {
                             let _ = gate.send(());
                         }
-                        message = returned;
-                        match tx.send(message).await {
-                            Ok(()) => {
-                                break;
-                            }
-                            Err(error) => {
-                                message = error.0;
-                            }
+                        match tx.send(returned).await {
+                            Ok(()) => break,
+                            Err(error) => next.message = error.0,
                         }
                     }
-                    Err(mpsc::error::TrySendError::Closed(returned)) => {
-                        message = returned;
-                    }
+                    Err(mpsc::error::TrySendError::Closed(returned)) => next.message = returned,
                 }
                 if tx.is_closed() {
-                    self.reject_queued(
-                        QueuedActorMessage {
-                            message,
-                            reply_channel,
-                            reply_chat_id,
-                            sender_user_id,
-                            delivery_permit,
-                        },
-                        "session actor stopped during startup; retry",
-                    )
-                    .await;
+                    let reason = "session actor stopped during startup; retry";
+                    self.reject_queued(next, reason).await;
                     for remaining in queued {
-                        self.reject_queued(
-                            remaining,
-                            "session actor stopped during startup; retry",
-                        )
-                        .await;
+                        self.reject_queued(remaining, reason).await;
                     }
                     join_handle.abort();
                     forwarder_join_handle.abort();
@@ -3421,10 +3074,6 @@ impl ActorRegistry {
             }
         }
         if let Some(gate) = start.take() {
-            #[cfg(test)]
-            if let Some(events) = &test_events {
-                events.lock().unwrap().push("gate_open".into());
-            }
             let _ = gate.send(());
         }
         if let Some(topic) = starting.session_key.topic() {
@@ -3435,10 +3084,6 @@ impl ActorRegistry {
                     slug,
                 );
                 registry.lock().unwrap().insert(peer_key, tx.clone());
-                #[cfg(test)]
-                if let Some(events) = &test_events {
-                    events.lock().unwrap().push("peer_registered".into());
-                }
             }
         }
         self.actors.insert(
@@ -3446,7 +3091,6 @@ impl ActorRegistry {
             ActorSlot::Running(ActorHandle {
                 tx,
                 startup_complete,
-                created_at: Instant::now(),
                 join_handle,
                 forwarder_join_handle,
                 retired_forwarders: starting.retired_forwarders,
@@ -3455,12 +3099,6 @@ impl ActorRegistry {
                 factory_profile_id: starting.factory_profile_id,
             }),
         );
-    }
-
-    /// Returns the dispatch keys of all active actors (for testing).
-    #[cfg(test)]
-    pub fn actor_keys(&self) -> Vec<String> {
-        self.actors.keys().cloned().collect()
     }
 
     /// Remove actors whose tasks have completed.
@@ -3545,23 +3183,6 @@ impl ActorRegistry {
         self.pending_messages.remove_session(session_key);
     }
 
-    /// Cancel a specific session actor.
-    pub async fn cancel(&self, session_key: &str) {
-        let scoped_suffix = format!(":{session_key}");
-        let handles: Vec<_> = self
-            .actors
-            .iter()
-            .filter(|(key, _)| key.as_str() == session_key || key.ends_with(&scoped_suffix))
-            .filter_map(|(_, slot)| match slot {
-                ActorSlot::Running(handle) => Some(handle.tx.clone()),
-                ActorSlot::Starting(_) => None,
-            })
-            .collect();
-        for tx in handles {
-            let _ = tx.send(ActorMessage::Cancel).await;
-        }
-    }
-
     /// Shut down all actors gracefully.
     pub async fn shutdown_all(mut self) {
         let mut handles = Vec::new();
@@ -3621,30 +3242,6 @@ impl ActorRegistry {
         let _ = tokio::time::timeout(Duration::from_secs(10), drain).await;
         let _ = running.await;
     }
-
-    /// Flush buffered messages for a session key (called on `/s` switch).
-    /// Returns the number of messages flushed.
-    pub async fn flush_pending(&self, session_key: &str) -> usize {
-        let messages = self.pending_messages.take(session_key);
-        let count = messages.len();
-        for msg in messages {
-            let _ = self.out_tx.send(msg).await;
-        }
-        count
-    }
-
-    /// Number of active actors.
-    pub fn len(&self) -> usize {
-        self.actors
-            .values()
-            .filter(|slot| matches!(slot, ActorSlot::Running(_)))
-            .count()
-    }
-
-    /// Whether there are no active actors.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 // ── ActorFactory ────────────────────────────────────────────────────────────
@@ -3670,13 +3267,10 @@ pub struct ActorFactory {
     pub data_dir: std::path::PathBuf,
     /// Durable per-profile usage ledger for completed LLM runs.
     pub usage_ledger: Option<Arc<PersistentUsageLedger>>,
-    /// Shared SessionManager for admin operations (/sessions, /new, /delete).
-    /// NOT used by actors — only by the gateway main loop.
-    pub session_mgr: Arc<Mutex<SessionManager>>,
     pub out_tx: mpsc::Sender<OutboundMessage>,
     pub spawn_inbound_tx: mpsc::Sender<InboundMessage>,
     pub cron_service: Option<Arc<octos_bus::CronService>>,
-    pub tool_registry_factory: Arc<dyn ToolRegistryFactory + Send + Sync>,
+    pub tool_registry_factory: Arc<SnapshotToolRegistryFactory>,
     pub pipeline_factory: Option<Arc<dyn PipelineToolFactory + Send + Sync>>,
     pub max_history: Arc<std::sync::atomic::AtomicUsize>,
     pub idle_timeout: Duration,
@@ -3756,43 +3350,6 @@ pub struct ActorFactory {
     pub subagent_output_router: Arc<octos_agent::SubAgentOutputRouter>,
 }
 
-/// Trait for creating per-session ToolRegistry instances.
-///
-/// This abstracts the complex tool registration logic (builtins, plugins, MCP,
-/// policies, etc.) so the actor module doesn't depend on all those details.
-pub trait ToolRegistryFactory: Send + Sync {
-    /// Create a base ToolRegistry with all non-session-specific tools registered.
-    /// The caller will add session-specific tools (MessageTool, SendFileTool, etc.)
-    fn create_base_registry(&self) -> ToolRegistry;
-
-    /// Create a base ToolRegistry with cwd-bound tools re-bound to a per-user
-    /// workspace directory. Non-cwd tools (web, MCP, plugins) are preserved.
-    /// The sandbox is created fresh for the per-user workspace path.
-    fn create_registry_for_workspace(
-        &self,
-        workspace: &std::path::Path,
-        sandbox: Box<dyn octos_agent::Sandbox>,
-    ) -> ToolRegistry;
-
-    /// Keep custom workspace tool envelopes when applying a saved session policy.
-    fn create_session_registry(
-        &self,
-        workspace: &std::path::Path,
-        sandbox: &octos_agent::SandboxConfig,
-        permissions: EffectivePermissions,
-    ) -> ToolRegistry {
-        let base =
-            self.create_registry_for_workspace(workspace, octos_agent::create_sandbox(sandbox));
-        let mut tools = base.rebind_cwd_with_permissions(
-            workspace,
-            octos_agent::create_sandbox(sandbox),
-            permissions,
-        );
-        tools.retain(|name| base.get(name).is_some());
-        tools
-    }
-}
-
 /// Trait for creating per-session pipeline tool instances.
 ///
 /// #1607 (codex round 4): `create` takes the SESSION-effective sandbox so the
@@ -3817,7 +3374,7 @@ pub trait PipelineToolFactory: Send + Sync {
     }
 }
 
-/// ToolRegistryFactory backed by snapshot_excluding() — clones shared tools cheaply.
+/// Per-session tool registries backed by snapshot_excluding() — clones shared tools cheaply.
 pub struct SnapshotToolRegistryFactory {
     base: ToolRegistry,
 }
@@ -3826,14 +3383,10 @@ impl SnapshotToolRegistryFactory {
     pub fn new(base: ToolRegistry) -> Self {
         Self { base }
     }
-}
 
-impl ToolRegistryFactory for SnapshotToolRegistryFactory {
-    fn create_base_registry(&self) -> ToolRegistry {
-        // Clone all tools (Arc refcount bumps, cheap)
-        self.base.snapshot_excluding(&[])
-    }
-
+    /// Create a base ToolRegistry with cwd-bound tools re-bound to a per-user
+    /// workspace directory. Non-cwd tools (web, MCP, plugins) are preserved.
+    /// The sandbox is created fresh for the per-user workspace path.
     fn create_registry_for_workspace(
         &self,
         workspace: &std::path::Path,
@@ -3842,6 +3395,7 @@ impl ToolRegistryFactory for SnapshotToolRegistryFactory {
         self.base.rebind_cwd(workspace, sandbox)
     }
 
+    /// Keep custom workspace tool envelopes when applying a saved session policy.
     fn create_session_registry(
         &self,
         workspace: &std::path::Path,
@@ -4150,49 +3704,40 @@ impl ActorFactory {
         let desired_session_policy = WorkspacePolicy::for_session();
         let active_workspace_policy: Option<WorkspacePolicy> =
             fenced!(match read_workspace_policy(&user_workspace) {
-                Ok(Some(mut existing_policy)) => {
-                    let mut updated = false;
-                    for (name, pattern) in &desired_session_policy.artifacts.entries {
-                        if !existing_policy.artifacts.entries.contains_key(name) {
-                            existing_policy
-                                .artifacts
-                                .entries
-                                .insert(name.clone(), pattern.clone());
-                            updated = true;
+                Ok(existing) => {
+                    // Upgrade an existing policy with any missing session defaults.
+                    let (policy, action, write) = match existing {
+                        Some(mut policy) => {
+                            let mut updated = false;
+                            for (name, pattern) in &desired_session_policy.artifacts.entries {
+                                if !policy.artifacts.entries.contains_key(name) {
+                                    policy
+                                        .artifacts
+                                        .entries
+                                        .insert(name.clone(), pattern.clone());
+                                    updated = true;
+                                }
+                            }
+                            for (name, task) in &desired_session_policy.spawn_tasks {
+                                if !policy.spawn_tasks.contains_key(name) {
+                                    policy.spawn_tasks.insert(name.clone(), task.clone());
+                                    updated = true;
+                                }
+                            }
+                            (policy, "upgrade", updated)
                         }
-                    }
-                    for (name, task) in &desired_session_policy.spawn_tasks {
-                        if !existing_policy.spawn_tasks.contains_key(name) {
-                            existing_policy
-                                .spawn_tasks
-                                .insert(name.clone(), task.clone());
-                            updated = true;
-                        }
-                    }
-                    if updated {
-                        if let Err(error) =
-                            write_workspace_policy(&user_workspace, &existing_policy)
-                        {
+                        None => (desired_session_policy, "write", true),
+                    };
+                    if write {
+                        if let Err(error) = write_workspace_policy(&user_workspace, &policy) {
                             warn!(
                                 session = %session_key,
                                 path = %session_policy_path.display(),
-                                "failed to upgrade session workspace policy: {error}"
+                                "failed to {action} session workspace policy: {error}"
                             );
                         }
                     }
-                    Some(existing_policy)
-                }
-                Ok(None) => {
-                    if let Err(error) =
-                        write_workspace_policy(&user_workspace, &desired_session_policy)
-                    {
-                        warn!(
-                            session = %session_key,
-                            path = %session_policy_path.display(),
-                            "failed to write session workspace policy: {error}"
-                        );
-                    }
-                    Some(desired_session_policy.clone())
+                    Some(policy)
                 }
                 Err(error) => {
                     warn!(
@@ -4207,11 +3752,19 @@ impl ActorFactory {
         // send_file resolves relative paths against user_workspace (same as
         // write_file/read_file) so the LLM can write+send in one flow.
         // data_dir is an extra allowed directory for pipeline-generated files.
-        let send_file_tool = SendFileTool::with_context(proxy_tx.clone(), channel, chat_id)
-            .with_required_turn_scope()
-            .with_topic(session_key.topic().map(str::to_string))
-            .with_base_dir(&user_workspace)
-            .with_extra_allowed_dir(&self.data_dir);
+        let make_send_file_tool = {
+            let (proxy_tx, channel, chat_id) =
+                (proxy_tx.clone(), channel.to_string(), chat_id.to_string());
+            let topic = session_key.topic().map(str::to_string);
+            let (base_dir, extra_dir) = (user_workspace.clone(), self.data_dir.clone());
+            move || {
+                SendFileTool::with_context(proxy_tx.clone(), channel.clone(), chat_id.clone())
+                    .with_required_turn_scope()
+                    .with_topic(topic.clone())
+                    .with_base_dir(base_dir.clone())
+                    .with_extra_allowed_dir(extra_dir.clone())
+            }
+        };
         let session_hook_context = self.hook_context_template.as_ref().map(|ctx| HookContext {
             session_id: Some(session_key.to_string()),
             profile_id: ctx.profile_id.clone(),
@@ -4270,31 +3823,26 @@ impl ActorFactory {
         // lands. Both producers share the `external/<kind>/<session>/<task>`
         // dedupe key, so an acked failure (where both fire) still yields
         // exactly one continuation.
-        let publish_supervisor = supervisor.clone();
-        let publish_session_key = session_key.clone();
-        let publish_data_dir = self.data_dir.clone();
-        let publish_task_state_path = task_state_path.clone();
-        let publish_task_query_store = self.task_query_store.clone();
-        let publish_context_manager = context_manager.clone();
-        let publish_tx = tx.clone();
-        let publish: ActorPublish = Box::new(move || {
-            let supervisor = publish_supervisor;
-            let session_key = publish_session_key;
-            let data_dir = publish_data_dir;
-            let task_state_path = publish_task_state_path;
-            let task_query_store = publish_task_query_store;
-            let tx = publish_tx;
-            let context = publish_context_manager
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            publish_context_manager_status(&session_key, &context);
-            drop(context);
-            let failure_session_key = session_key.clone();
-            let failure_profile_id = session_key
-                .profile_id()
-                .unwrap_or(MAIN_PROFILE_ID)
-                .to_owned();
-            supervisor.set_on_failure_signal(move |signal| {
+        let publish: ActorPublish = Box::new({
+            let supervisor = supervisor.clone();
+            let session_key = session_key.clone();
+            let data_dir = self.data_dir.clone();
+            let task_state_path = task_state_path.clone();
+            let task_query_store = self.task_query_store.clone();
+            let context_manager = context_manager.clone();
+            let tx = tx.clone();
+            move || {
+                let context = context_manager
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                publish_context_manager_status(&session_key, &context);
+                drop(context);
+                let failure_session_key = session_key.clone();
+                let failure_profile_id = session_key
+                    .profile_id()
+                    .unwrap_or(MAIN_PROFILE_ID)
+                    .to_owned();
+                supervisor.set_on_failure_signal(move |signal| {
                 let outcome = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
                     .enqueue_spawn_only_failure_continuation(
                         &failure_session_key,
@@ -4317,82 +3865,83 @@ impl ActorFactory {
                     );
                 }
             });
-            // Wire supervisor on_change callback to push task status via SSE,
-            // ALSO before `enable_persistence` (see the combined ordering note
-            // above). M9-06: terminal lifecycle states (Completed/Failed/
-            // Cancelled) MUST NOT be silently dropped under inbox backpressure
-            // (32 slots), or the UI / SSE consumers stay stuck on `running`.
-            // See [`forward_task_status_to_actor_inbox`].
-            install_gateway_task_status_sinks(
-                &supervisor,
-                tx.clone(),
-                data_dir.clone(),
-                default_agent_orchestrator().clone(),
-            );
-            // #2055 — create the goal-ledger task row at registration time,
-            // wired next to the unified terminal sink above (whose settle half,
-            // #2054, flips the row at terminal). The gateway actor wires its
-            // callbacks ONCE at init while goals come and go over the session's
-            // life, so the goal binding resolves at CALLBACK time via
-            // `active_goal_id` — the same resolver the #1935 interactive
-            // binding snapshot uses on the WS path. No active goal ⇒ no row;
-            // that is correct behavior, not an error. The recorder swallows
-            // every ledger error (registration must never fail, block, or panic
-            // on ledger I/O). `self.data_dir` is the profile data dir this path
-            // already hands to the goal-ledger sync (see
-            // `maybe_advance_goal_runtime_after_turn`).
-            // Round 3 — the SHARED installer wires both halves (recorder +
-            // change-feed settle listener), so this site cannot drift from the
-            // WS / cached-supervisor wiring or from the effect tests. The settle
-            // rides the change feed as a NAMED listener (not the `on_terminal`
-            // sink below): `cancel` emits only `notify_change`, and the sink's
-            // once-per-task dedupe would swallow the owner's failed→complete
-            // correction. Inherited by nested child supervisors.
-            // #8 — the COMPOSED restore observer: the gateway supervisor is the
-            // one peer tasks register against (`bind_peer_supervised_task`), so
-            // its restore must also adopt parked `peer_handoff` orphans whose
-            // `result.md` already sits on the blackboard. Same goal resolvers,
-            // one shared `on_restore` callback.
-            // #15 RA-1 — this path INTENTIONALLY stays on the UNSTAMPED
-            // `bind_peer_supervised_task` (no `_with_workspace`): the actor's
-            // `ActorFactory` carries `self.data_dir` (the profile data dir), NOT
-            // the session's workspace root — that value only exists per-turn on
-            // the WS `emit_staged` registration site (`ui_protocol_transport`),
-            // which DOES stamp it. Gateway-registered peer tasks therefore keep
-            // the pre-#13r2 `output_files`-derived cwd, and the /stop purge
-            // matches them only under a `workspace: None` scope — see the
-            // unstamped-registration comment in
-            // `clear_pending_terminal_continuations_for_session`.
-            crate::autonomy::agent_orchestrator::install_peer_restore_observers_resolving_at_callback(
+                // Wire supervisor on_change callback to push task status via SSE,
+                // ALSO before `enable_persistence` (see the combined ordering note
+                // above). M9-06: terminal lifecycle states (Completed/Failed/
+                // Cancelled) MUST NOT be silently dropped under inbox backpressure
+                // (32 slots), or the UI / SSE consumers stay stuck on `running`.
+                // See [`forward_task_status_to_actor_inbox`].
+                install_gateway_task_status_sinks(
+                    &supervisor,
+                    tx.clone(),
+                    data_dir.clone(),
+                    default_agent_orchestrator().clone(),
+                );
+                // #2055 — create the goal-ledger task row at registration time,
+                // wired next to the unified terminal sink above (whose settle half,
+                // #2054, flips the row at terminal). The gateway actor wires its
+                // callbacks ONCE at init while goals come and go over the session's
+                // life, so the goal binding resolves at CALLBACK time via
+                // `active_goal_id` — the same resolver the #1935 interactive
+                // binding snapshot uses on the WS path. No active goal ⇒ no row;
+                // that is correct behavior, not an error. The recorder swallows
+                // every ledger error (registration must never fail, block, or panic
+                // on ledger I/O). `self.data_dir` is the profile data dir this path
+                // already hands to the goal-ledger sync (see
+                // `maybe_advance_goal_runtime_after_turn`).
+                // Round 3 — the SHARED installer wires both halves (recorder +
+                // change-feed settle listener), so this site cannot drift from the
+                // WS / cached-supervisor wiring or from the effect tests. The settle
+                // rides the change feed as a NAMED listener (not the `on_terminal`
+                // sink below): `cancel` emits only `notify_change`, and the sink's
+                // once-per-task dedupe would swallow the owner's failed→complete
+                // correction. Inherited by nested child supervisors.
+                // #8 — the COMPOSED restore observer: the gateway supervisor is the
+                // one peer tasks register against (`bind_peer_supervised_task`), so
+                // its restore must also adopt parked `peer_handoff` orphans whose
+                // `result.md` already sits on the blackboard. Same goal resolvers,
+                // one shared `on_restore` callback.
+                // #15 RA-1 — this path INTENTIONALLY stays on the UNSTAMPED
+                // `bind_peer_supervised_task` (no `_with_workspace`): the actor's
+                // `ActorFactory` carries `self.data_dir` (the profile data dir), NOT
+                // the session's workspace root — that value only exists per-turn on
+                // the WS `emit_staged` registration site (`ui_protocol_transport`),
+                // which DOES stamp it. Gateway-registered peer tasks therefore keep
+                // the pre-#13r2 `output_files`-derived cwd, and the /stop purge
+                // matches them only under a `workspace: None` scope — see the
+                // unstamped-registration comment in
+                // `clear_pending_terminal_continuations_for_session`.
+                crate::autonomy::agent_orchestrator::install_peer_restore_observers_resolving_at_callback(
             &supervisor,
             &session_key,
             session_key.profile_id().unwrap_or(MAIN_PROFILE_ID),
             &data_dir,
         );
-            // Both task-status sinks are installed above, before the composed
-            // restore observer: installing that observer may synchronously adopt
-            // a task from a restore that already happened.
-            if let Err(error) = crate::peers::enable_peer_task_persistence(
-                &supervisor,
-                &task_state_path,
-                &data_dir.join("peers"),
-                session_key.profile_id().unwrap_or(MAIN_PROFILE_ID),
-                &session_key.0,
-            ) {
-                warn!(
-                    session = %session_key,
-                    error = %error,
-                    "failed to enable task supervisor persistence"
-                );
+                // Both task-status sinks are installed above, before the composed
+                // restore observer: installing that observer may synchronously adopt
+                // a task from a restore that already happened.
+                if let Err(error) = crate::peers::enable_peer_task_persistence(
+                    &supervisor,
+                    &task_state_path,
+                    &data_dir.join("peers"),
+                    session_key.profile_id().unwrap_or(MAIN_PROFILE_ID),
+                    &session_key.0,
+                ) {
+                    warn!(
+                        session = %session_key,
+                        error = %error,
+                        "failed to enable task supervisor persistence"
+                    );
+                }
+                // Issue #1920: start the heartbeat-based in-flight orphan reaper.
+                // The startup sweep above only reaps orphans left by a process
+                // restart; this periodic reaper covers the long-running-supervisor
+                // case where a worker future is alive but permanently stuck (never
+                // bumps `updated_at`, never reaches a terminal state). Idempotent,
+                // so a re-initialized session on a shared supervisor is safe.
+                supervisor.start_reaper();
+                task_query_store.register(&session_key, &supervisor, &data_dir);
             }
-            // Issue #1920: start the heartbeat-based in-flight orphan reaper.
-            // The startup sweep above only reaps orphans left by a process
-            // restart; this periodic reaper covers the long-running-supervisor
-            // case where a worker future is alive but permanently stuck (never
-            // bumps `updated_at`, never reaches a terminal state). Idempotent,
-            // so a re-initialized session on a shared supervisor is safe.
-            supervisor.start_reaper();
-            task_query_store.register(&session_key, &supervisor, &data_dir);
         });
         tools.rebind_plugin_work_dirs(&user_workspace);
         tools.set_session_key(session_key.to_string());
@@ -4421,7 +3970,7 @@ impl ActorFactory {
             SessionToolOutputLedger(context_manager.clone()),
         )));
         tools.register(message_tool);
-        tools.register(send_file_tool);
+        tools.register(make_send_file_tool());
         tools.register(octos_agent::SendAppCardTool::with_context(
             proxy_tx.clone(),
             channel,
@@ -4510,38 +4059,20 @@ impl ActorFactory {
         // spawn preflight "required tool(s) not available on this host:
         // send_file" at `spawn.rs:1344` — same regression as on the
         // AppUI path, surfaced by codex review of PR #1079.
-        {
-            // `channel` / `chat_id` are `&'a str` from `SpawnParams`;
-            // the child factory closure outlives this stack frame, so
-            // own them as `String` before capture.
-            let factory_proxy_tx = proxy_tx.clone();
-            let factory_channel: String = channel.to_string();
-            let factory_chat_id: String = chat_id.to_string();
-            let factory_topic = session_key.topic().map(str::to_string);
-            let factory_base = user_workspace.clone();
-            let factory_extra = self.data_dir.clone();
-            spawn_tool = spawn_tool.with_child_tool_factory(Arc::new(move || {
-                let tool = SendFileTool::with_context(
-                    factory_proxy_tx.clone(),
-                    factory_channel.clone(),
-                    factory_chat_id.clone(),
-                )
-                .with_required_turn_scope()
-                .with_topic(factory_topic.clone())
-                .with_base_dir(factory_base.clone())
-                .with_extra_allowed_dir(factory_extra.clone());
-                Arc::new(tool) as Arc<dyn octos_agent::tools::Tool>
-            }));
-        }
+        spawn_tool = spawn_tool.with_child_tool_factory(Arc::new(move || {
+            Arc::new(make_send_file_tool()) as Arc<dyn octos_agent::tools::Tool>
+        }));
 
-        // Wire direct background result injection (bypasses InboundMessage relay)
-        let bg_tx = tx.clone();
-        spawn_tool = spawn_tool.with_background_result_sender(Arc::new(
-            move |payload: BackgroundResultPayload| {
-                let tx = bg_tx.clone();
+        // Direct background result injection (bypasses InboundMessage relay); also used for
+        // spawn_only tool lifecycle notifications.
+        let background_result_sender: octos_agent::tools::spawn::BackgroundResultSender = {
+            let tx = tx.clone();
+            Arc::new(move |payload: BackgroundResultPayload| {
+                let tx = tx.clone();
                 Box::pin(async move { dispatch_background_result_to_actor(tx, payload).await })
-            },
-        ));
+            })
+        };
+        spawn_tool = spawn_tool.with_background_result_sender(background_result_sender.clone());
 
         let child_data_dir = self.data_dir.clone();
         spawn_tool = spawn_tool.with_child_session_sender(Arc::new(
@@ -4571,27 +4102,13 @@ impl ActorFactory {
         // an ad-hoc empty context — diverging from the AppUI path and
         // silently bypassing the fork sanitiser that drops parent
         // reasoning, tool calls, tool outputs and context injections.
-        let child_context_parent = context_manager.clone();
-        let child_context_parent_session = session_key.clone();
-        let child_context_data_dir = self.data_dir.clone();
-        spawn_tool = spawn_tool.with_child_prompt_context_manager_factory(Arc::new(
-            move |request: ChildPromptContextRequest| {
-                let (child_session_key, child_manager) =
-                    build_forked_child_context_for_session_actor(
-                        &child_context_parent,
-                        &child_context_data_dir,
-                        &child_context_parent_session,
-                        &request,
-                    );
-                Some(Arc::new(SessionActorPromptContextBridge::new(
-                    child_session_key,
-                    child_context_data_dir.clone(),
-                    Arc::new(StdMutex::new(child_manager)),
-                    // Child/spawn bridges do not hand off Conversation episodes.
-                    None,
-                )) as Arc<dyn PromptContextManager>)
-            },
-        ));
+        spawn_tool = spawn_tool.with_child_prompt_context_manager_factory(
+            build_session_actor_delegate_tool_factory(
+                context_manager.clone(),
+                self.data_dir.clone(),
+                session_key.clone(),
+            ),
+        );
 
         tools.register(spawn_tool);
 
@@ -4624,12 +4141,7 @@ impl ActorFactory {
         }
         tools.register(delegate_tool);
 
-        // Wire background result sender for spawn_only tool lifecycle notifications
-        let bg_tx2 = tx.clone();
-        tools.set_background_result_sender(Arc::new(move |payload: BackgroundResultPayload| {
-            let tx = bg_tx2.clone();
-            Box::pin(async move { dispatch_background_result_to_actor(tx, payload).await })
-        }));
+        tools.set_background_result_sender(background_result_sender);
 
         // (PR #1324 follow-up + C1 fix moved BOTH the `set_on_failure_signal`
         // AND `set_on_change` wiring to immediately after
@@ -4807,9 +4319,6 @@ impl ActorFactory {
                  Do NOT retry generation via shell, run_pipeline, or alternative binaries.",
             );
         }
-        // RFC-0 (#1289): tool deferral + the `activate_tools` meta-tool were
-        // removed, so there is no deferred-tools teaching block to append.
-        let _ = &mut system_prompt;
 
         // M8 fix-first item 8 (gap 2): build a per-actor
         // AgentSummaryGenerator now that the supervisor handle and the
@@ -4831,13 +4340,14 @@ impl ActorFactory {
         // Per-session cancellation flag: shared with the agent so that
         // interrupt mode can stop a running agent loop mid-iteration.
         let cancelled = Arc::new(AtomicBool::new(false));
+        let usage_profile_id = self.profile_id.clone().unwrap_or_else(|| {
+            session_key
+                .profile_id()
+                .unwrap_or(MAIN_PROFILE_ID)
+                .to_owned()
+        });
         let episode_handoff = crate::conversation_episode::BridgeMemoryContext {
-            profile_id: self.profile_id.clone().unwrap_or_else(|| {
-                session_key
-                    .profile_id()
-                    .unwrap_or(MAIN_PROFILE_ID)
-                    .to_owned()
-            }),
+            profile_id: usage_profile_id.clone(),
             workspace_root: user_workspace.clone(),
             memory: self.memory.clone(),
             memory_enabled: self.agent_config.save_episodes,
@@ -4970,8 +4480,7 @@ impl ActorFactory {
         // is JSON so operators can inspect or purge it without opening redb;
         // the handle is read-through / write-back owned by the agent loop.
         let retry_state_path = retry_state_sidecar_path(&self.data_dir, &session_key);
-        let retry_state_initial = load_retry_state(&retry_state_path);
-        let persistent_retry_state = Arc::new(StdMutex::new(retry_state_initial));
+        let persistent_retry_state = Arc::new(StdMutex::new(load_retry_state(&retry_state_path)));
         agent = agent.with_persistent_retry_state(persistent_retry_state.clone());
 
         if verifier_flag_enabled() {
@@ -5034,11 +4543,7 @@ impl ActorFactory {
             adaptive_router: self.adaptive_router.clone(),
             lane_routing: self.lane_routing.clone(),
             memory_store: self.memory_store.clone(),
-            usage_profile_id: self
-                .profile_id
-                .clone()
-                .or_else(|| session_key.profile_id().map(ToOwned::to_owned))
-                .unwrap_or_else(|| MAIN_PROFILE_ID.to_string()),
+            usage_profile_id,
             active_overflow_tasks: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             overflow_cancelled: Arc::new(AtomicBool::new(false)),
             active_sessions: self.active_sessions.clone(),
@@ -5061,23 +4566,17 @@ impl ActorFactory {
             goal_verifier_llm: self.goal_verifier_llm.clone(),
         };
 
-        // Spawn the outbound forwarding task — buffers messages from inactive sessions
-        let fwd_session_key = session_key.clone();
-        let fwd_out_tx = self.out_tx.clone();
-        let fwd_active = self.active_sessions.clone();
-        let fwd_pending = self.pending_messages.clone();
-        let fwd_channel = channel.to_string();
-        let fwd_chat_id = chat_id.to_string();
-        let forwarder = ForwarderParams {
+        // Outbound forwarding task — buffers messages from inactive sessions.
+        let forwarder: ForwarderFuture = Box::pin(outbound_forwarder(
             proxy_rx,
-            out_tx: fwd_out_tx,
-            session_key: fwd_session_key,
-            channel: fwd_channel,
-            chat_id: fwd_chat_id,
-            active_sessions: fwd_active,
-            pending_messages: fwd_pending,
+            self.out_tx.clone(),
+            session_key.clone(),
+            channel.to_string(),
+            chat_id.to_string(),
+            self.active_sessions.clone(),
+            self.pending_messages.clone(),
             sender_user_id,
-        };
+        ));
 
         info!(session = %session_key, channel, chat_id, "constructed session actor");
         ActorParts {
@@ -5086,31 +4585,23 @@ impl ActorFactory {
             actor: Some(actor),
             forwarder: Some(forwarder),
             start: Some(start_tx),
-            #[cfg(test)]
-            test_events: None,
         }
-    }
-}
-
-impl ActorSpawnFactory for ActorFactory {
-    fn spawn(&self, params: SpawnParams<'_>) -> ActorParts {
-        ActorFactory::spawn(self, params)
     }
 }
 
 /// Forwarding task: reads from the session's proxy channel and either delivers
 /// messages directly (if this session is active) or buffers them.
-async fn outbound_forwarder(params: ForwarderParams) {
-    let ForwarderParams {
-        mut proxy_rx,
-        out_tx,
-        session_key,
-        channel,
-        chat_id,
-        active_sessions,
-        pending_messages,
-        sender_user_id,
-    } = params;
+#[allow(clippy::too_many_arguments)]
+async fn outbound_forwarder(
+    mut proxy_rx: mpsc::Receiver<OutboundMessage>,
+    out_tx: mpsc::Sender<OutboundMessage>,
+    session_key: SessionKey,
+    channel: String,
+    chat_id: String,
+    active_sessions: Arc<RwLock<ActiveSessionStore>>,
+    pending_messages: PendingMessages,
+    sender_user_id: Option<String>,
+) {
     let my_topic = session_key.topic().unwrap_or("").to_string();
     let base_key = session_key.base_key().to_string();
     let key_str = session_key.to_string();
@@ -5169,47 +4660,31 @@ async fn outbound_forwarder(params: ForwarderParams) {
                     &my_topic
                 };
                 let _ = out_tx
-                    .send(OutboundMessage {
-                        channel: channel.clone(),
-                        chat_id: chat_id.clone(),
-                        content: format!("📌 {topic_label} finished. /s {topic_label} to view."),
-                        reply_to: None,
-                        media: vec![],
-                        metadata: system_notice_metadata(sender_user_id.as_deref()),
-                    })
+                    .send(text_outbound(
+                        channel.clone(),
+                        chat_id.clone(),
+                        format!("📌 {topic_label} finished. /s {topic_label} to view."),
+                        None,
+                        system_notice_metadata(sender_user_id.as_deref()),
+                    ))
                     .await;
             }
         }
     }
 }
 
-/// Wave-4 B3.4 — params for the per-actor failover forwarder task.
-pub(crate) struct FailoverForwarderParams {
-    rx: tokio::sync::broadcast::Receiver<FailoverEvent>,
+/// Push this session's adaptive-router failovers to its chat (debounced) while turns run.
+async fn forward_router_failovers(
+    mut rx: tokio::sync::broadcast::Receiver<FailoverEvent>,
     out_tx: mpsc::Sender<OutboundMessage>,
-    /// `SessionKey::to_string()` — used to filter the broadcast stream
-    /// to events whose `originating_session_id` matches this session.
-    session_id: String,
-    /// The actor's full session key — passed for log spans only.
     session_key: SessionKey,
     channel: String,
     chat_id: String,
-    /// #48a — profile data dir for the OLP observability event sink
-    /// (`events.jsonl`). Passed from the actor's own `data_dir` at spawn.
     profile_data_dir: std::path::PathBuf,
-}
-
-async fn forward_router_failovers(params: FailoverForwarderParams) {
+) {
     use tokio::sync::broadcast::error::RecvError;
-    let FailoverForwarderParams {
-        mut rx,
-        out_tx,
-        session_id,
-        session_key,
-        channel,
-        chat_id,
-        profile_data_dir,
-    } = params;
+    // Broadcast events are filtered by `originating_session_id`.
+    let session_id = session_key.to_string();
     let mut last_push: Option<std::time::Instant> = None;
     loop {
         let event = match rx.recv().await {
@@ -5285,14 +4760,13 @@ async fn forward_router_failovers(params: FailoverForwarderParams) {
         }
         last_push = Some(now);
 
-        let outbound = OutboundMessage {
-            channel: channel.clone(),
-            chat_id: chat_id.clone(),
-            content: format_failover_push(&event),
-            reply_to: None,
-            media: vec![],
-            metadata: serde_json::json!({}),
-        };
+        let outbound = text_outbound(
+            channel.clone(),
+            chat_id.clone(),
+            format_failover_push(&event),
+            None,
+            serde_json::json!({}),
+        );
         if out_tx.send(outbound).await.is_err() {
             // Actor's outbound proxy was dropped — actor is shutting
             // down. Stop forwarding.
@@ -5588,95 +5062,120 @@ struct SessionActor {
     goal_verifier_llm: Option<Arc<dyn LlmProvider>>,
 }
 
-impl SessionActor {
-    async fn record_usage_event(
-        &self,
-        response: &ConversationResponse,
-        run_id: Option<&str>,
-        attribution: Option<&str>,
-    ) {
-        let provider_metadata = response.provider_metadata.clone();
-        let provider = provider_metadata
-            .as_ref()
-            .map(|meta| meta.provider.clone())
-            .or_else(|| {
-                let provider = self.agent.provider_name();
-                (!provider.is_empty()).then(|| provider.to_string())
-            });
-        let model = provider_metadata
-            .as_ref()
-            .map(|meta| meta.model.clone())
-            .or_else(|| {
-                let model = self.agent.model_id();
-                (!model.is_empty()).then(|| model.to_string())
-            });
-        // The turn's spend as attributed by the agent loop: each response
-        // priced at the model that produced it. Re-pricing token_usage at
-        // the FINAL provider_metadata model here (the old form) mispriced
-        // any turn that crossed models (failover, verifier) — and then
-        // persisted the wrong number in the ledger (codex #1632 P1). The
-        // fallback reprice covers legacy paths that predate the field.
-        let estimated_cost_usd = response.estimated_spend_usd.or_else(|| {
-            model.as_deref().and_then(model_pricing).map(|pricing| {
-                pricing.cost_with_cache_for_provider(
-                    provider.as_deref().unwrap_or(""),
-                    model.as_deref().unwrap_or(""),
-                    response.token_usage.input_tokens,
-                    response.token_usage.output_tokens,
-                    response.token_usage.cache_read_tokens,
-                    response.token_usage.cache_write_tokens,
-                )
-            })
-        });
-        // Fold this run into the shared session base FIRST — the live
-        // display must accumulate across turns even when no ledger is
-        // configured. Uses the SAME numbers the ledger event records
-        // (turn totals priced at the run's model), so re-seeding from the
-        // ledger after a runtime rebuild reproduces exactly the sum of
-        // these folds — no drift between the live figure and the seed.
-        self.session_usage.fold_run(
-            u64::from(response.token_usage.input_tokens),
-            u64::from(response.token_usage.output_tokens),
-            estimated_cost_usd,
+/// Fold a completed run into the session usage and record it in the ledger (same numbers, so a
+/// ledger re-seed reproduces the live figure). Primary turns pass `agent` so provider/model fall
+/// back to its configuration; detached overflow runs price from the provider metadata alone.
+#[allow(clippy::too_many_arguments)]
+async fn record_run_usage(
+    session_usage: &octos_agent::SharedSessionUsage,
+    usage_ledger: Option<&Arc<PersistentUsageLedger>>,
+    profile_id: &str,
+    session_key: &SessionKey,
+    channel: &str,
+    response: &ConversationResponse,
+    agent: Option<&Agent>,
+    run_id: Option<&str>,
+    attribution: Option<&str>,
+) {
+    let meta = response.provider_metadata.as_ref();
+    let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    let provider = meta
+        .map(|meta| meta.provider.clone())
+        .or_else(|| agent.and_then(|agent| non_empty(agent.provider_name())));
+    let model = meta
+        .map(|meta| meta.model.clone())
+        .or_else(|| agent.and_then(|agent| non_empty(agent.model_id())));
+    let usage = &response.token_usage;
+    // The turn's spend as attributed by the agent loop: each response
+    // priced at the model that produced it. Re-pricing token_usage at
+    // the FINAL provider_metadata model here (the old form) mispriced
+    // any turn that crossed models (failover, verifier) — and then
+    // persisted the wrong number in the ledger (codex #1632 P1). The
+    // fallback reprice covers legacy paths that predate the field.
+    let estimated_cost_usd = response.estimated_spend_usd.or_else(|| {
+        let pricing = model.as_deref().and_then(model_pricing)?;
+        let (input, output) = (usage.input_tokens, usage.output_tokens);
+        let (cache_read, cache_write) = (usage.cache_read_tokens, usage.cache_write_tokens);
+        Some(match (agent, meta) {
+            // Overflow prefers the authoritative per-slot cache lane; the label guess is the
+            // fallback when no metadata was carried.
+            (None, Some(meta)) => {
+                pricing.cost_with_cache_for_metadata(meta, input, output, cache_read, cache_write)
+            }
+            _ => pricing.cost_with_cache_for_provider(
+                provider.as_deref().unwrap_or(""),
+                model.as_deref().unwrap_or(""),
+                input,
+                output,
+                cache_read,
+                cache_write,
+            ),
+        })
+    });
+    // Fold this run into the shared session base FIRST — the live
+    // display must accumulate across turns even when no ledger is
+    // configured. Uses the SAME numbers the ledger event records
+    // (turn totals priced at the run's model), so re-seeding from the
+    // ledger after a runtime rebuild reproduces exactly the sum of
+    // these folds — no drift between the live figure and the seed.
+    session_usage.fold_run(
+        u64::from(usage.input_tokens),
+        u64::from(usage.output_tokens),
+        estimated_cost_usd,
+    );
+    let Some(usage_ledger) = usage_ledger else {
+        return;
+    };
+    let cost_source = if estimated_cost_usd.is_some() {
+        UsageCostSource::CatalogEstimate
+    } else {
+        UsageCostSource::Unavailable
+    };
+    let run_id = run_id
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+    let event = UsageEvent::completed_run(
+        profile_id.to_string(),
+        session_key.to_string(),
+        run_id.clone(),
+        provider,
+        model,
+        meta.and_then(|meta| meta.endpoint.clone()),
+        u64::from(usage.input_tokens),
+        u64::from(usage.output_tokens),
+        estimated_cost_usd,
+        cost_source,
+        channel.to_string(),
+        attribution.map(ToOwned::to_owned),
+    )
+    .with_cache_read_tokens(u64::from(usage.cache_read_tokens))
+    .with_cache_write_tokens(u64::from(usage.cache_write_tokens));
+    if let Err(error) = usage_ledger.record(event).await {
+        warn!(
+            session = %session_key,
+            run = %run_id,
+            attribution = attribution.unwrap_or("turn"),
+            error = %error,
+            "failed to record gateway usage event"
         );
-        let Some(usage_ledger) = self.usage_ledger.as_ref() else {
-            return;
-        };
-        let cost_source = if estimated_cost_usd.is_some() {
-            UsageCostSource::CatalogEstimate
-        } else {
-            UsageCostSource::Unavailable
-        };
-        let run_id = run_id
-            .filter(|id| !id.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
-        let event = UsageEvent::completed_run(
-            self.usage_profile_id.clone(),
-            self.session_key.to_string(),
-            run_id.clone(),
-            provider,
-            model,
-            provider_metadata
-                .as_ref()
-                .and_then(|meta| meta.endpoint.clone()),
-            u64::from(response.token_usage.input_tokens),
-            u64::from(response.token_usage.output_tokens),
-            estimated_cost_usd,
-            cost_source,
-            self.channel.clone(),
-            attribution.map(ToOwned::to_owned),
+    }
+}
+
+impl SessionActor {
+    async fn record_usage_event(&self, response: &ConversationResponse, run_id: Option<&str>) {
+        record_run_usage(
+            &self.session_usage,
+            self.usage_ledger.as_ref(),
+            &self.usage_profile_id,
+            &self.session_key,
+            &self.channel,
+            response,
+            Some(&self.agent),
+            run_id,
+            None,
         )
-        .with_cache_read_tokens(u64::from(response.token_usage.cache_read_tokens))
-        .with_cache_write_tokens(u64::from(response.token_usage.cache_write_tokens));
-        if let Err(error) = usage_ledger.record(event).await {
-            warn!(
-                session = %self.session_key,
-                run = %run_id,
-                error = %error,
-                "failed to record gateway usage event"
-            );
-        }
+        .await;
     }
 
     async fn emit_hook_payload(&self, payload: HookPayload) {
@@ -5701,23 +5200,17 @@ impl SessionActor {
         turn_summary: &str,
         reply_to: Option<String>,
     ) {
-        if let Some(notice) = snapshot_workspace_turn_for_path(
+        snapshot_workspace_turn_and_notify(
             &self.session_key,
             self.user_workspace.clone(),
             turn_summary,
+            &self.out_tx,
+            &self.channel,
+            &self.chat_id,
+            reply_to,
+            self.sender_user_id.as_deref(),
         )
-        .await
-        {
-            emit_workspace_snapshot_notice(
-                &self.out_tx,
-                &self.channel,
-                &self.chat_id,
-                reply_to,
-                self.sender_user_id.as_deref(),
-                notice,
-            )
-            .await;
-        }
+        .await;
     }
 
     /// Check if this session is currently the active session for its chat.
@@ -5989,43 +5482,22 @@ impl SessionActor {
         prompt: String,
         originating_client_message_id: Option<String>,
     ) -> InboundMessage {
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("_completion_review".to_string(), serde_json::json!(true));
-        if let Some(cmid) = originating_client_message_id {
-            if !cmid.is_empty() {
-                metadata.insert(
-                    "client_message_id".to_string(),
-                    serde_json::Value::String(cmid),
-                );
-            }
+        let mut metadata = serde_json::json!({ "_completion_review": true });
+        if let Some(cmid) = originating_client_message_id.filter(|cmid| !cmid.is_empty()) {
+            metadata["client_message_id"] = serde_json::Value::String(cmid);
         }
-        InboundMessage {
-            channel: self.channel.clone(),
-            sender_id: "octos-runtime".to_string(),
-            chat_id: self.chat_id.clone(),
-            content: prompt,
-            timestamp: chrono::Utc::now(),
-            media: vec![],
-            metadata: serde_json::Value::Object(metadata),
-            message_id: None,
-            origin: octos_core::MessageOrigin::Synthetic,
-        }
+        runtime_inbound(&self.channel, &self.chat_id, prompt, metadata)
     }
 
     fn synthetic_master_continuation_inbound(
         &self,
         continuation: &QueuedMasterContinuation,
     ) -> InboundMessage {
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("_master_continuation".to_string(), serde_json::json!(true));
-        metadata.insert(
-            "continuation_id".to_string(),
-            serde_json::json!(continuation.id.as_u64()),
-        );
-        metadata.insert(
-            "continuation_reason".to_string(),
-            serde_json::json!(master_continuation_reason_name(&continuation.reason)),
-        );
+        let mut metadata = serde_json::json!({
+            "_master_continuation": true,
+            "continuation_id": continuation.id.as_u64(),
+            "continuation_reason": master_continuation_reason_name(&continuation.reason),
+        });
         // #2020 — a spawn_only failure recovery continuation IS the recovery
         // turn that `ActorMessage::RecoveryHint` used to build, so it must
         // carry the same two markers the retired inbox stamped:
@@ -6045,26 +5517,17 @@ impl SessionActor {
         if let Some(fields) =
             crate::autonomy::agent_orchestrator::spawn_only_failure_recovery_fields(continuation)
         {
-            metadata.insert("_recovery_turn".to_string(), serde_json::json!(true));
+            metadata["_recovery_turn"] = serde_json::json!(true);
             if let Some(cmid) = fields.originating_client_message_id {
-                metadata.insert(
-                    "client_message_id".to_string(),
-                    serde_json::Value::String(cmid.to_owned()),
-                );
+                metadata["client_message_id"] = serde_json::Value::String(cmid.to_owned());
             }
         }
-
-        InboundMessage {
-            channel: self.channel.clone(),
-            sender_id: "octos-runtime".to_string(),
-            chat_id: self.chat_id.clone(),
-            content: master_continuation_prompt(continuation),
-            timestamp: chrono::Utc::now(),
-            media: vec![],
-            metadata: serde_json::Value::Object(metadata),
-            message_id: None,
-            origin: octos_core::MessageOrigin::Synthetic,
-        }
+        runtime_inbound(
+            &self.channel,
+            &self.chat_id,
+            master_continuation_prompt(continuation),
+            metadata,
+        )
     }
 
     async fn drain_master_continuations(&mut self) -> bool {
@@ -6477,17 +5940,12 @@ impl SessionActor {
             METADATA_APPROVAL_REQUEST: pending.request,
             METADATA_APPROVAL_ACTIONS: Self::approval_actions_metadata(),
         });
-        let _ = self
-            .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content: Self::approval_request_message_content(&pending.request),
-                reply_to: None,
-                media: vec![],
-                metadata,
-            })
-            .await;
+        self.send_outbound(
+            Self::approval_request_message_content(&pending.request),
+            None,
+            metadata,
+        )
+        .await;
     }
 
     fn parse_approval_response(message: &InboundMessage) -> Option<ApprovalResponsePayload> {
@@ -6520,17 +5978,12 @@ impl SessionActor {
     }
 
     async fn emit_approval_notice(&self, content: String) {
-        let _ = self
-            .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content,
-                reply_to: None,
-                media: vec![],
-                metadata: system_notice_metadata(self.sender_user_id.as_deref()),
-            })
-            .await;
+        self.send_outbound(
+            content,
+            None,
+            system_notice_metadata(self.sender_user_id.as_deref()),
+        )
+        .await;
     }
 
     /// Persist the outcome of a resolved approval into session history as a
@@ -6704,75 +6157,56 @@ impl SessionActor {
                     "approval request approved"
                 );
                 let tool_name = pending.request.tool_name.clone();
-                match self.agent.execute_approved_tool(&pending).await {
+                let title = &pending.request.title;
+                let approver = &inbound.sender_id;
+                let (notice, outcome, result) = match self
+                    .agent
+                    .execute_approved_tool(&pending)
+                    .await
+                {
                     Ok(result) if result.success => {
                         let output = if result.output.trim().is_empty() {
-                            format!("Approved and executed: {}", pending.request.title)
+                            format!("Approved and executed: {title}")
                         } else {
                             result.output.clone()
                         };
-                        self.emit_approval_notice(output.clone()).await;
-                        self.persist_approval_outcome(format!(
-                            "[approval] {} ({tool_name}) was APPROVED by {} and executed. \
-                             Result:\n{output}",
-                            pending.request.title, inbound.sender_id
-                        ))
-                        .await;
-                        let synthetic = build_approval_continuation_inbound(
-                            &self.channel,
-                            &self.chat_id,
-                            &pending,
-                            &inbound.sender_id,
-                            &result,
+                        let outcome = format!(
+                            "[approval] {title} ({tool_name}) was APPROVED by {approver} and \
+                             executed. Result:\n{output}"
                         );
-                        self.process_inbound(synthetic, Vec::new(), Vec::new(), None)
-                            .await;
+                        (output, outcome, result)
                     }
-                    Ok(result) => {
-                        self.emit_approval_notice(format!(
-                            "Approved but execution failed: {}",
+                    Ok(result) => (
+                        format!("Approved but execution failed: {}", result.output),
+                        format!(
+                            "[approval] {title} ({tool_name}) was approved but execution FAILED: {}",
                             result.output
-                        ))
-                        .await;
-                        self.persist_approval_outcome(format!(
-                            "[approval] {} ({tool_name}) was approved but execution FAILED: {}",
-                            pending.request.title, result.output
-                        ))
-                        .await;
-                        let synthetic = build_approval_continuation_inbound(
-                            &self.channel,
-                            &self.chat_id,
-                            &pending,
-                            &inbound.sender_id,
-                            &result,
-                        );
-                        self.process_inbound(synthetic, Vec::new(), Vec::new(), None)
-                            .await;
-                    }
-                    Err(err) => {
-                        self.emit_approval_notice(format!("Approved but execution errored: {err}"))
-                            .await;
-                        self.persist_approval_outcome(format!(
-                            "[approval] {} ({tool_name}) was approved but execution ERRORED: {err}",
-                            pending.request.title
-                        ))
-                        .await;
-                        let result = octos_agent::tools::ToolResult {
+                        ),
+                        result,
+                    ),
+                    Err(err) => (
+                        format!("Approved but execution errored: {err}"),
+                        format!(
+                            "[approval] {title} ({tool_name}) was approved but execution ERRORED: {err}"
+                        ),
+                        octos_agent::tools::ToolResult {
                             output: format!("Execution errored: {err}"),
                             success: false,
                             ..Default::default()
-                        };
-                        let synthetic = build_approval_continuation_inbound(
-                            &self.channel,
-                            &self.chat_id,
-                            &pending,
-                            &inbound.sender_id,
-                            &result,
-                        );
-                        self.process_inbound(synthetic, Vec::new(), Vec::new(), None)
-                            .await;
-                    }
-                }
+                        },
+                    ),
+                };
+                self.emit_approval_notice(notice).await;
+                self.persist_approval_outcome(outcome).await;
+                let synthetic = build_approval_continuation_inbound(
+                    &self.channel,
+                    &self.chat_id,
+                    &pending,
+                    approver,
+                    &result,
+                );
+                self.process_inbound(synthetic, Vec::new(), Vec::new(), None)
+                    .await;
             }
         }
 
@@ -6831,21 +6265,16 @@ impl SessionActor {
                 "error": reason,
                 "_history_persisted": false,
             });
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: if self.channel == "api" {
-                        String::new()
-                    } else {
-                        reason.to_owned()
-                    },
-                    reply_to: message.message_id.clone(),
-                    media: vec![],
-                    metadata,
-                })
-                .await;
+            self.send_outbound(
+                if self.channel == "api" {
+                    String::new()
+                } else {
+                    reason.to_owned()
+                },
+                message.message_id.clone(),
+                metadata,
+            )
+            .await;
         }
     }
 
@@ -6913,23 +6342,14 @@ impl SessionActor {
         // and a clone of `out_tx`; the actor itself drops out at shutdown
         // and the forwarder follows when its receiver closes.
         let failover_forwarder = self.adaptive_router.as_ref().map(|router| {
-            let rx = router.subscribe_failover();
-            let out_tx = self.out_tx.clone();
-            let session_id = self.session_key.to_string();
-            let channel = self.channel.clone();
-            let chat_id = self.chat_id.clone();
-            let session_key = self.session_key.clone();
-            // #48a — the actor's data_dir rides along for the obs sink.
-            let profile_data_dir = self.data_dir.clone();
-            tokio::spawn(forward_router_failovers(FailoverForwarderParams {
-                rx,
-                out_tx,
-                session_id,
-                session_key,
-                channel,
-                chat_id,
-                profile_data_dir,
-            }))
+            tokio::spawn(forward_router_failovers(
+                router.subscribe_failover(),
+                self.out_tx.clone(),
+                self.session_key.clone(),
+                self.channel.clone(),
+                self.chat_id.clone(),
+                self.data_dir.clone(),
+            ))
         });
         self.startup_complete.store(true, Ordering::Release);
         let idle_sleep = tokio::time::sleep(self.idle_timeout);
@@ -6971,14 +6391,7 @@ impl SessionActor {
                             if octos_core::is_abort_trigger(&message.content) {
                                 debug!(session = %self.session_key, "abort trigger detected");
                                 self.cancelled.store(true, Ordering::Release);
-                                let _ = self.out_tx.send(OutboundMessage {
-                                    channel: self.channel.clone(),
-                                    chat_id: self.chat_id.clone(),
-                                    content: octos_core::abort_response(&message.content).to_string(),
-                                    reply_to: None,
-                                    media: vec![],
-                                    metadata: serde_json::json!({}),
-                                }).await;
+                                self.send_outbound(octos_core::abort_response(&message.content).to_string(), None, serde_json::json!({})).await;
                                 // Reset for next message
                                 self.cancelled.store(false, Ordering::Release);
                                 continue;
@@ -6991,14 +6404,7 @@ impl SessionActor {
                                 self.overflow_cancelled.store(true, Ordering::Release);
                                 // Send completion signal so the web client's SSE stream closes
                                 if self.channel == "api" {
-                                    let _ = self.out_tx.send(OutboundMessage {
-                                        channel: self.channel.clone(),
-                                        chat_id: self.chat_id.clone(),
-                                        content: String::new(),
-                                        reply_to: None,
-                                        media: vec![],
-                                        metadata: serde_json::json!({"_completion": true}),
-                                    }).await;
+                                    self.send_outbound(String::new(), None, serde_json::json!({"_completion": true})).await;
                                 }
                                 continue;
                             }
@@ -7068,12 +6474,6 @@ impl SessionActor {
                             kind,
                             media,
                             originating_thread_id,
-                            // C1 step 3: the explicit terminal supervisor
-                            // status now drives the completion-review success
-                            // gate below (replacing the "✗" content heuristic).
-                            // `task_id` / `tool_call_id` are not consumed here.
-                            task_id: _,
-                            tool_call_id: _,
                             terminal_status,
                             ack,
                         }) => {
@@ -7091,11 +6491,9 @@ impl SessionActor {
                                     kind,
                                     media,
                                     originating_thread_id,
+                                    ack,
                                 )
                                 .await;
-                            if let Some(ack) = ack {
-                                let _ = ack.send(persisted);
-                            }
                             // Event-driven completion review (prototype, gated by
                             // OCTOS_AUTO_REVIEW_BACKGROUND): the actor is idle and a
                             // background task's result just landed — exactly the case
@@ -7160,22 +6558,10 @@ impl SessionActor {
                         Some(ActorMessage::TaskStatusChanged { task_json }) => {
                             idle_sleep.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
                             // Push task status change to the web client via SSE
-                            let _ = self.out_tx.send(octos_core::OutboundMessage {
-                                channel: self.channel.clone(),
-                                chat_id: self.chat_id.clone(),
-                                content: String::new(),
-                                reply_to: None,
-                                media: vec![],
-                                metadata: serde_json::json!({
+                            self.send_outbound(String::new(), None, serde_json::json!({
                                     "topic": self.session_key.topic(),
                                     "_task_status": task_json
-                                }),
-                            }).await;
-                        }
-                        Some(ActorMessage::Cancel) => {
-                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
-                            debug!(session = %self.session_key, "cancel requested");
-                            self.cancelled.store(true, Ordering::Release);
+                                })).await;
                         }
                         None => {
                             // All senders dropped
@@ -7327,109 +6713,78 @@ impl SessionActor {
             self.send_reply("Adaptive routing is not enabled.").await;
             return;
         };
-
-        if args.is_empty() {
-            // Show status
-            let status = router.adaptive_status();
-            let provider = router.current_provider_name();
-            let snapshots = router.metrics_snapshots();
-
-            let mut lines = vec![
-                "**Adaptive Routing**".to_string(),
-                format!("  mode:        {}", status.mode),
-                format!(
-                    "  qos ranking: {}",
-                    if status.qos_ranking { "on" } else { "off" }
-                ),
-                format!("  current:     {provider}"),
-            ];
-
-            if !snapshots.is_empty() {
-                lines.push(String::new());
-                lines.push("**Providers**".to_string());
+        let on_off = |on: bool| if on { "on" } else { "off" };
+        let reply = match args.first().copied() {
+            None => {
+                let status = router.adaptive_status();
+                let mut lines = vec![
+                    "**Adaptive Routing**".to_string(),
+                    format!("  mode:        {}", status.mode),
+                    format!("  qos ranking: {}", on_off(status.qos_ranking)),
+                    format!("  current:     {}", router.current_provider_name()),
+                ];
+                let snapshots = router.metrics_snapshots();
+                if !snapshots.is_empty() {
+                    lines.push(String::new());
+                    lines.push("**Providers**".to_string());
+                }
                 for (name, model, snap) in &snapshots {
+                    let breaker = if snap.consecutive_failures >= status.failure_threshold {
+                        "⛔ OPEN"
+                    } else {
+                        "✅"
+                    };
                     lines.push(format!(
-                        "  {name} ({model}): latency={:.0}ms ok={} err={} {}",
-                        snap.latency_ema_ms,
-                        snap.success_count,
-                        snap.failure_count,
-                        if snap.consecutive_failures >= status.failure_threshold {
-                            "⛔ OPEN"
-                        } else {
-                            "✅"
-                        },
+                        "  {name} ({model}): latency={:.0}ms ok={} err={} {breaker}",
+                        snap.latency_ema_ms, snap.success_count, snap.failure_count,
                     ));
                 }
+                lines.join("\n")
             }
-
-            self.send_reply(&lines.join("\n")).await;
-            return;
-        }
-
-        match args[0] {
             // Mode switching: /adaptive off|hedge|lane
-            "off" => {
+            Some("off") => {
                 router.set_mode(AdaptiveMode::Off);
-                self.send_reply("Adaptive mode: off (static priority, failover only)")
-                    .await;
+                "Adaptive mode: off (static priority, failover only)".to_string()
             }
-            "hedge" | "race" | "circuit" => {
-                router.set_mode(AdaptiveMode::Hedge);
-                let status = router.adaptive_status();
-                if status.provider_count < 2 {
-                    self.send_reply("Adaptive mode: hedge (race 2 providers, take winner)\n⚠️ Only 1 provider configured — hedge needs ≥2 to race. Currently behaves like off mode.").await;
+            Some(arg @ ("hedge" | "race" | "circuit" | "lane")) => {
+                let lane = arg == "lane";
+                router.set_mode(if lane {
+                    AdaptiveMode::Lane
                 } else {
-                    self.send_reply(&format!(
-                        "Adaptive mode: hedge (race 2 of {} providers, take winner)",
-                        status.provider_count
-                    ))
-                    .await;
-                }
-            }
-            "lane" => {
-                router.set_mode(AdaptiveMode::Lane);
-                let status = router.adaptive_status();
-                if status.provider_count < 2 {
-                    self.send_reply("Adaptive mode: lane (score-based provider selection)\n⚠️ Only 1 provider configured — lane needs ≥2 to compare. Currently behaves like off mode.").await;
-                } else {
-                    self.send_reply(&format!(
-                        "Adaptive mode: lane (score-based selection across {} providers)",
-                        status.provider_count
-                    ))
-                    .await;
+                    AdaptiveMode::Hedge
+                });
+                let n = router.adaptive_status().provider_count;
+                match (lane, n < 2) {
+                    (false, true) => "Adaptive mode: hedge (race 2 providers, take winner)\n⚠️ Only 1 provider configured — hedge needs ≥2 to race. Currently behaves like off mode.".to_string(),
+                    (false, false) => format!("Adaptive mode: hedge (race 2 of {n} providers, take winner)"),
+                    (true, true) => "Adaptive mode: lane (score-based provider selection)\n⚠️ Only 1 provider configured — lane needs ≥2 to compare. Currently behaves like off mode.".to_string(),
+                    (true, false) => format!("Adaptive mode: lane (score-based selection across {n} providers)"),
                 }
             }
             // QoS toggle: /adaptive qos [on|off]
-            "qos" => {
-                if let Some(value) = args.get(1) {
-                    let enabled = match *value {
-                        "on" | "true" | "1" => true,
-                        "off" | "false" | "0" => false,
-                        other => {
-                            self.send_reply(&format!("Invalid value: {other}. Use: on/off"))
-                                .await;
-                            return;
-                        }
-                    };
-                    router.set_qos_ranking(enabled);
-                    self.send_reply(&format!(
-                        "QoS ranking: {}",
-                        if enabled { "on" } else { "off" }
-                    ))
-                    .await;
-                } else {
-                    let on = router.adaptive_status().qos_ranking;
-                    self.send_reply(&format!("QoS ranking: {}", if on { "on" } else { "off" }))
-                        .await;
+            Some("qos") => match args.get(1).copied() {
+                None => format!(
+                    "QoS ranking: {}",
+                    on_off(router.adaptive_status().qos_ranking)
+                ),
+                Some(value) => match value {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
                 }
+                .map_or_else(
+                    || format!("Invalid value: {value}. Use: on/off"),
+                    |enabled| {
+                        router.set_qos_ranking(enabled);
+                        format!("QoS ranking: {}", on_off(enabled))
+                    },
+                ),
+            },
+            Some(other) => {
+                format!("Unknown option: {other}\nUsage: /adaptive [off|hedge|lane|qos [on|off]]")
             }
-            other => {
-                self.send_reply(&format!(
-                    "Unknown option: {other}\nUsage: /adaptive [off|hedge|lane|qos [on|off]]"
-                ))
-                .await;
-            }
-        }
+        };
+        self.send_reply(&reply).await;
     }
 
     /// Wave-4 B3 — `/router` chat-command surface for the gateway. Mirrors
@@ -7447,46 +6802,30 @@ impl SessionActor {
             self.send_reply("Adaptive router is not enabled.").await;
             return;
         };
-
-        let subcommand = args.first().copied().unwrap_or("status");
-        match subcommand {
-            "status" => {
-                self.send_reply(&format_router_status(router)).await;
-            }
-            "set" => {
-                let Some(mode_arg) = args.get(1).copied() else {
-                    self.send_reply(
-                        "Usage: /router set off|lane|hedge\nExample: /router set hedge",
-                    )
-                    .await;
-                    return;
-                };
-                let mode = match mode_arg {
-                    "off" => AdaptiveMode::Off,
-                    "lane" => AdaptiveMode::Lane,
-                    "hedge" | "race" => AdaptiveMode::Hedge,
-                    other => {
-                        self.send_reply(&format!("Unknown mode: {other}. Use: off, lane, hedge"))
-                            .await;
-                        return;
-                    }
-                };
-                router.set_mode(mode);
-                self.send_reply(&format!(
-                    "Router mode set to `{mode}`. Confirm via /router status."
-                ))
-                .await;
-            }
-            "metrics" => {
-                self.send_reply(&format_router_metrics(router)).await;
-            }
+        let reply = match args.first().copied().unwrap_or("status") {
+            "status" => format_router_status(router),
+            "metrics" => format_router_metrics(router),
+            "set" => match args.get(1).copied() {
+                None => "Usage: /router set off|lane|hedge\nExample: /router set hedge".to_string(),
+                Some(mode_arg) => match mode_arg {
+                    "off" => Some(AdaptiveMode::Off),
+                    "lane" => Some(AdaptiveMode::Lane),
+                    "hedge" | "race" => Some(AdaptiveMode::Hedge),
+                    _ => None,
+                }
+                .map_or_else(
+                    || format!("Unknown mode: {mode_arg}. Use: off, lane, hedge"),
+                    |mode| {
+                        router.set_mode(mode);
+                        format!("Router mode set to `{mode}`. Confirm via /router status.")
+                    },
+                ),
+            },
             other => {
-                self.send_reply(&format!(
-                    "Unknown subcommand: {other}\nUsage: /router [status|set <mode>|metrics]"
-                ))
-                .await;
+                format!("Unknown subcommand: {other}\nUsage: /router [status|set <mode>|metrics]")
             }
-        }
+        };
+        self.send_reply(&reply).await;
     }
 
     /// `/queue` — view or change the queue mode.
@@ -7536,188 +6875,20 @@ impl SessionActor {
     ///   /status remove <id>            — remove custom layer
     ///   /status reset                  — reset to defaults
     async fn handle_status_command(&mut self, args: &[&str]) {
-        use crate::status_layers::{CustomLayerDef, LayerPolicy};
-
         if args.is_empty() {
-            let cfg = &self.user_status_config;
-            let mut lines = vec![
-                "**Status Config**".to_string(),
-                format!(
-                    "Greeting: {}",
-                    cfg.greeting_template.as_deref().unwrap_or("(none)")
-                ),
-                format!("Provider visible: {}", cfg.provider_visible),
-                format!("Metrics visible: {}", cfg.metrics_visible),
-                format!("Greeting duration: {}s", cfg.greeting_duration_secs),
-            ];
-            if let Some(ref words) = cfg.status_words {
-                lines.push(format!("Words: {}", words.join(", ")));
-            }
-            if let Some(ref locale) = cfg.locale {
-                lines.push(format!("Locale: {locale}"));
-            }
-            for custom in &cfg.custom_layers {
-                lines.push(format!(
-                    "Custom layer `{}` (p={}): {}",
-                    custom.id, custom.priority, custom.content
-                ));
-            }
-            self.send_reply(&lines.join("\n")).await;
+            let summary = status_config_summary(&self.user_status_config);
+            self.send_reply(&summary).await;
             return;
         }
-
-        match args[0] {
-            "greeting" => {
-                if args.len() < 2 {
-                    self.send_reply("Usage: /status greeting <text>  (or /status greeting off)")
-                        .await;
-                    return;
-                }
-                let text = args[1..].join(" ");
-                if text == "off" || text == "none" {
-                    self.user_status_config.greeting_template = None;
-                    self.send_reply("Greeting disabled.").await;
-                } else {
-                    self.user_status_config.greeting_template = Some(text.clone());
-                    self.send_reply(&format!("Greeting set: {text}")).await;
+        match apply_status_command(&mut self.user_status_config, args) {
+            Ok(reply) => {
+                self.send_reply(&reply).await;
+                let base_key = self.session_key.base_key();
+                if let Err(e) = self.user_status_config.save(&self.data_dir, base_key) {
+                    warn!(error = %e, "failed to save user status config");
                 }
             }
-            "provider" => {
-                let on = match args.get(1).copied() {
-                    Some("on" | "true" | "1") => true,
-                    Some("off" | "false" | "0") => false,
-                    _ => {
-                        self.send_reply("Usage: /status provider on|off").await;
-                        return;
-                    }
-                };
-                self.user_status_config.provider_visible = on;
-                self.send_reply(&format!(
-                    "Provider layer: {}",
-                    if on { "visible" } else { "hidden" }
-                ))
-                .await;
-            }
-            "metrics" => {
-                let on = match args.get(1).copied() {
-                    Some("on" | "true" | "1") => true,
-                    Some("off" | "false" | "0") => false,
-                    _ => {
-                        self.send_reply("Usage: /status metrics on|off").await;
-                        return;
-                    }
-                };
-                self.user_status_config.metrics_visible = on;
-                self.send_reply(&format!(
-                    "Metrics layer: {}",
-                    if on { "visible" } else { "hidden" }
-                ))
-                .await;
-            }
-            "words" => {
-                if args.len() < 2 {
-                    self.send_reply("Usage: /status words word1,word2,...")
-                        .await;
-                    return;
-                }
-                let words: Vec<String> = args[1..]
-                    .join(" ")
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if words.is_empty() {
-                    self.user_status_config.status_words = None;
-                    self.send_reply("Status words reset to default.").await;
-                } else {
-                    let preview = words.join(", ");
-                    self.user_status_config.status_words = Some(words);
-                    self.send_reply(&format!("Status words: {preview}")).await;
-                }
-            }
-            "add" => {
-                // /status add <id> <priority> <text>
-                if args.len() < 4 {
-                    self.send_reply("Usage: /status add <id> <priority> <text>")
-                        .await;
-                    return;
-                }
-                let id = args[1].to_string();
-                let priority: u8 = match args[2].parse() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        self.send_reply("Priority must be a number 0-255.").await;
-                        return;
-                    }
-                };
-                let content = args[3..].join(" ");
-                // Remove existing layer with same ID
-                self.user_status_config.custom_layers.retain(|l| l.id != id);
-                self.user_status_config.custom_layers.push(CustomLayerDef {
-                    id: id.clone(),
-                    priority,
-                    policy: LayerPolicy::Fixed,
-                    content: content.clone(),
-                });
-                self.send_reply(&format!("Added layer `{id}` (p={priority}): {content}"))
-                    .await;
-            }
-            "remove" => {
-                if args.len() < 2 {
-                    self.send_reply("Usage: /status remove <id>").await;
-                    return;
-                }
-                let id = args[1];
-                let before = self.user_status_config.custom_layers.len();
-                self.user_status_config.custom_layers.retain(|l| l.id != id);
-                if self.user_status_config.custom_layers.len() < before {
-                    self.send_reply(&format!("Removed layer `{id}`.")).await;
-                } else {
-                    self.send_reply(&format!("No custom layer `{id}` found."))
-                        .await;
-                }
-            }
-            "duration" => {
-                if let Some(secs) = args.get(1).and_then(|s| s.parse::<u64>().ok()) {
-                    self.user_status_config.greeting_duration_secs = secs;
-                    self.send_reply(&format!("Greeting duration: {secs}s"))
-                        .await;
-                } else {
-                    self.send_reply("Usage: /status duration <seconds>").await;
-                    return;
-                }
-            }
-            "locale" => {
-                if let Some(loc) = args.get(1) {
-                    if *loc == "auto" || *loc == "off" {
-                        self.user_status_config.locale = None;
-                        self.send_reply("Locale: auto-detect").await;
-                    } else {
-                        self.user_status_config.locale = Some(loc.to_string());
-                        self.send_reply(&format!("Locale: {loc}")).await;
-                    }
-                } else {
-                    self.send_reply("Usage: /status locale <en|zh|auto>").await;
-                    return;
-                }
-            }
-            "reset" => {
-                self.user_status_config = UserStatusConfig::default();
-                self.send_reply("Status config reset to defaults.").await;
-            }
-            other => {
-                self.send_reply(&format!(
-                    "Unknown status subcommand: {other}\n\
-                    Usage: /status [greeting|provider|metrics|words|add|remove|duration|locale|reset]"
-                )).await;
-                return;
-            }
-        }
-
-        // Persist changes
-        let base_key = self.session_key.base_key();
-        if let Err(e) = self.user_status_config.save(&self.data_dir, base_key) {
-            warn!(error = %e, "failed to save user status config");
+            Err(usage) => self.send_reply(&usage).await,
         }
     }
 
@@ -7789,49 +6960,23 @@ impl SessionActor {
     /// back to the per-chat sticky map. Without this, queued/overlapping
     /// command A could be emitted with sticky B and land under bubble B.
     async fn send_reply(&self, content: &str) {
+        let cmid = self
+            .current_command_cmid
+            .as_deref()
+            .filter(|cmid| !cmid.is_empty());
         let mut reply_metadata = serde_json::json!({});
+        set_thread_id(&mut reply_metadata, cmid);
         let mut completion_metadata = serde_json::json!({"_completion": true});
-        if let Some(cmid) = self.current_command_cmid.as_deref() {
-            if !cmid.is_empty() {
-                if let serde_json::Value::Object(ref mut m) = reply_metadata {
-                    m.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(cmid.to_string()),
-                    );
-                }
-                if let serde_json::Value::Object(ref mut m) = completion_metadata {
-                    m.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(cmid.to_string()),
-                    );
-                }
-            }
-        }
+        // M8.10 PR #2: tag the completion with the turn's thread_id
+        // so ApiChannel stamps it onto the SSE `done` payload.
+        set_thread_id(&mut completion_metadata, cmid);
 
-        let _ = self
-            .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content: content.to_string(),
-                reply_to: None,
-                media: vec![],
-                metadata: reply_metadata,
-            })
+        self.send_outbound(content.to_string(), None, reply_metadata)
             .await;
 
         // Send completion marker so the API channel closes the SSE stream.
         if self.channel == "api" {
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: completion_metadata,
-                })
+            self.send_outbound(String::new(), None, completion_metadata)
                 .await;
         }
     }
@@ -7850,169 +6995,84 @@ impl SessionActor {
         attachment_media: Vec<String>,
         attachment_prompt: Option<String>,
     ) -> (InboundMessage, Vec<String>, Vec<String>, Option<String>) {
-        match self.queue_mode {
+        let collect = match self.queue_mode {
             QueueMode::Followup | QueueMode::Speculative => {
-                (message, image_media, attachment_media, attachment_prompt)
+                return (message, image_media, attachment_media, attachment_prompt);
             }
-            QueueMode::Collect => {
-                let mut combined_content = message.content.clone();
-                let mut combined_media = image_media;
-                let mut combined_attachment_media = attachment_media;
-                let mut combined_attachment_prompt = attachment_prompt;
-                let mut count = 0u32;
-
-                // Non-blocking drain of queued inbound messages
-                loop {
-                    match self.inbox.try_recv() {
-                        Ok(ActorMessage::Inbound {
-                            message: queued,
-                            image_media: queued_media,
-                            attachment_media: queued_attachment_media,
-                            attachment_prompt: queued_attachment_prompt,
-                        }) => {
-                            if octos_core::is_abort_trigger(&queued.content) {
-                                debug!(session = %self.session_key, "abort in queue, cancelling batch");
-                                self.cancelled.store(true, Ordering::Release);
-                                break;
-                            }
-                            count += 1;
-                            combined_content
-                                .push_str(&format!("\n---\nQueued #{count}: {}", queued.content));
-                            combined_media.extend(queued_media);
-                            combined_attachment_media.extend(queued_attachment_media);
-                            combined_attachment_prompt = merge_attachment_prompt_summaries(
-                                combined_attachment_prompt,
-                                queued_attachment_prompt,
-                            );
-                        }
-                        Ok(ActorMessage::BackgroundResult {
-                            task_label,
-                            content,
-                            kind,
-                            media,
-                            originating_thread_id,
-                            // C1 step 3: new attribution fields are bound but
-                            // not yet consumed here — the explicit terminal
-                            // status is available for the completion-review
-                            // gate to read instead of the "✗" heuristic.
-                            task_id: _,
-                            tool_call_id: _,
-                            terminal_status: _,
-                            ack,
-                        }) => {
-                            let persisted = self
-                                .handle_background_result(
-                                    &task_label,
-                                    &content,
-                                    kind,
-                                    media,
-                                    originating_thread_id,
-                                )
-                                .await;
-                            if let Some(ack) = ack {
-                                let _ = ack.send(persisted);
-                            }
-                        }
-                        Ok(ActorMessage::ApprovalExpired { request_id }) => {
-                            self.handle_approval_expired(&request_id).await;
-                        }
-                        Ok(ActorMessage::TaskStatusChanged { .. }) => {
-                            // Ignore in drain — status is pushed via the main loop
-                        }
-                        Ok(ActorMessage::Cancel) => {
-                            self.cancelled.store(true, Ordering::Release);
-                            break;
-                        }
-                        Err(_) => break, // inbox empty
+            QueueMode::Collect => true,
+            QueueMode::Latest | QueueMode::Interrupt => false,
+        };
+        if !collect {
+            // Coalescing delay: give rapid follow-up messages time to arrive.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let (mut message, mut media, mut attachment_media, mut attachment_prompt) =
+            (message, image_media, attachment_media, attachment_prompt);
+        let mut combined_content = message.content.clone();
+        let mut count = 0u32;
+        // Non-blocking drain of queued inbound messages.
+        loop {
+            match self.inbox.try_recv() {
+                Ok(ActorMessage::Inbound {
+                    message: queued,
+                    image_media: queued_media,
+                    attachment_media: queued_attachment_media,
+                    attachment_prompt: queued_attachment_prompt,
+                }) => {
+                    if octos_core::is_abort_trigger(&queued.content) {
+                        debug!(session = %self.session_key, "abort in queue, cancelling");
+                        self.cancelled.store(true, Ordering::Release);
+                        break;
+                    }
+                    if collect {
+                        count += 1;
+                        combined_content
+                            .push_str(&format!("\n---\nQueued #{count}: {}", queued.content));
+                        media.extend(queued_media);
+                        attachment_media.extend(queued_attachment_media);
+                        attachment_prompt = merge_attachment_prompt_summaries(
+                            attachment_prompt,
+                            queued_attachment_prompt,
+                        );
+                    } else {
+                        debug!(session = %self.session_key, "steer: replacing with newer message");
+                        message = queued;
+                        media = queued_media;
+                        attachment_media = queued_attachment_media;
+                        attachment_prompt = queued_attachment_prompt;
                     }
                 }
-                let mut msg = message;
-                msg.content = combined_content;
-                (
-                    msg,
-                    combined_media,
-                    combined_attachment_media,
-                    combined_attachment_prompt,
-                )
-            }
-            QueueMode::Latest | QueueMode::Interrupt => {
-                // Coalescing delay: give rapid follow-up messages time to arrive
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-                let mut latest_message = message;
-                let mut latest_media = image_media;
-                let mut latest_attachment_media = attachment_media;
-                let mut latest_attachment_prompt = attachment_prompt;
-
-                // Non-blocking drain: keep only the newest inbound message
-                loop {
-                    match self.inbox.try_recv() {
-                        Ok(ActorMessage::Inbound {
-                            message: queued,
-                            image_media: queued_media,
-                            attachment_media: queued_attachment_media,
-                            attachment_prompt: queued_attachment_prompt,
-                        }) => {
-                            if octos_core::is_abort_trigger(&queued.content) {
-                                debug!(session = %self.session_key, "abort in queue, cancelling");
-                                self.cancelled.store(true, Ordering::Release);
-                                break;
-                            }
-                            debug!(session = %self.session_key, "steer: replacing with newer message");
-                            latest_message = queued;
-                            latest_media = queued_media;
-                            latest_attachment_media = queued_attachment_media;
-                            latest_attachment_prompt = queued_attachment_prompt;
-                        }
-                        Ok(ActorMessage::BackgroundResult {
-                            task_label,
-                            content,
-                            kind,
-                            media,
-                            originating_thread_id,
-                            // C1 step 3: new attribution fields are bound but
-                            // not yet consumed here — the explicit terminal
-                            // status is available for the completion-review
-                            // gate to read instead of the "✗" heuristic.
-                            task_id: _,
-                            tool_call_id: _,
-                            terminal_status: _,
-                            ack,
-                        }) => {
-                            let persisted = self
-                                .handle_background_result(
-                                    &task_label,
-                                    &content,
-                                    kind,
-                                    media,
-                                    originating_thread_id,
-                                )
-                                .await;
-                            if let Some(ack) = ack {
-                                let _ = ack.send(persisted);
-                            }
-                        }
-                        Ok(ActorMessage::ApprovalExpired { request_id }) => {
-                            self.handle_approval_expired(&request_id).await;
-                        }
-                        Ok(ActorMessage::TaskStatusChanged { .. }) => {
-                            // Ignore in drain — status is pushed via the main loop
-                        }
-                        Ok(ActorMessage::Cancel) => {
-                            self.cancelled.store(true, Ordering::Release);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
+                Ok(ActorMessage::BackgroundResult {
+                    task_label,
+                    content,
+                    kind,
+                    media,
+                    originating_thread_id,
+                    ack,
+                    ..
+                }) => {
+                    self.handle_background_result(
+                        &task_label,
+                        &content,
+                        kind,
+                        media,
+                        originating_thread_id,
+                        ack,
+                    )
+                    .await;
                 }
-                (
-                    latest_message,
-                    latest_media,
-                    latest_attachment_media,
-                    latest_attachment_prompt,
-                )
+                Ok(ActorMessage::ApprovalExpired { request_id }) => {
+                    self.handle_approval_expired(&request_id).await;
+                }
+                // Task status is pushed via the main loop.
+                Ok(ActorMessage::TaskStatusChanged { .. }) => {}
+                Err(_) => break,
             }
         }
+        if collect {
+            message.content = combined_content;
+        }
+        (message, media, attachment_media, attachment_prompt)
     }
 
     /// Persist an assistant-visible background result and emit the matching
@@ -8077,25 +7137,12 @@ impl SessionActor {
         // `persist_assistant_message`'s — wire and disk agree on what counts
         // as a usable origin id, so a degenerate `Some("")` falls through to
         // the api_channel sticky-map fallback rather than poisoning routing.
-        if let Some(tid) = originating_thread_id
+        let tid = originating_thread_id
             .as_deref()
-            .filter(|tid| !tid.is_empty())
-        {
-            if let Some(obj) = metadata.as_object_mut() {
-                obj.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(tid.to_string()),
-                );
-                if let Some(sr) = obj
-                    .get_mut("_session_result")
-                    .and_then(|v| v.as_object_mut())
-                {
-                    sr.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(tid.to_string()),
-                    );
-                }
-            }
+            .filter(|tid| !tid.is_empty());
+        set_thread_id(&mut metadata, tid);
+        if let Some(session_result) = metadata.get_mut("_session_result") {
+            set_thread_id(session_result, tid);
         }
 
         let _ = send_outbound_with_timeout(
@@ -8123,8 +7170,9 @@ impl SessionActor {
         kind: BackgroundResultKind,
         media: Vec<String>,
         originating_thread_id: Option<String>,
+        ack: Option<oneshot::Sender<bool>>,
     ) -> bool {
-        if kind == BackgroundResultKind::Notification {
+        let persisted = if kind == BackgroundResultKind::Notification {
             self.deliver_background_notification(content.to_string(), media, originating_thread_id)
                 .await
         } else {
@@ -8133,7 +7181,11 @@ impl SessionActor {
                 .await;
             self.deliver_background_notification(report_message, Vec::new(), originating_thread_id)
                 .await
+        };
+        if let Some(ack) = ack {
+            let _ = ack.send(persisted);
         }
+        persisted
     }
 
     async fn prepare_background_report_result(&self, task_label: &str, content: &str) -> String {
@@ -8341,255 +7393,6 @@ impl SessionActor {
         }
     }
 
-    fn forced_background_workflow_for_turn(
-        &self,
-        inbound: &InboundMessage,
-        image_media: &[String],
-        attachment_media: &[String],
-    ) -> Option<WorkflowInstance> {
-        if !forced_workflow_detection_allowed(inbound, &self.channel, image_media, attachment_media)
-        {
-            return None;
-        }
-        WorkflowKind::detect_forced_background(&inbound.content).map(WorkflowKind::build)
-    }
-
-    async fn maybe_start_forced_background_workflow(
-        &self,
-        inbound: &InboundMessage,
-        image_media: &[String],
-        attachment_media: &[String],
-        attachment_prompt: Option<&str>,
-        persisted_user_content: &str,
-        reply_to: Option<String>,
-    ) -> bool {
-        let Some(workflow) =
-            self.forced_background_workflow_for_turn(inbound, image_media, attachment_media)
-        else {
-            return false;
-        };
-
-        let mut task = inbound.content.clone();
-        if let Some(prompt) = attachment_prompt.filter(|value| !value.trim().is_empty()) {
-            task.push_str("\n\nAttachment context:\n");
-            task.push_str(prompt);
-        }
-
-        let workflow_label = workflow.label.clone();
-        let workflow_ack = workflow.ack_message.clone();
-        let args = serde_json::json!({
-            "task": task,
-            "label": workflow_label,
-            "mode": "background",
-            "allowed_tools": workflow.allowed_tools.clone(),
-            "additional_instructions": workflow.additional_instructions.clone(),
-            "workflow": workflow.clone(),
-        });
-
-        let tool_registry = self.agent.tool_registry();
-        let spawn_result = match tool_registry.execute("spawn", &args).await {
-            Ok(result) if result.success => result,
-            Ok(result) => {
-                warn!(
-                    session = %self.session_key,
-                    workflow = %workflow.label,
-                    error = %result.output,
-                    "forced background spawn returned failure"
-                );
-                return false;
-            }
-            Err(error) => {
-                warn!(
-                    session = %self.session_key,
-                    workflow = %workflow.label,
-                    error = %error,
-                    "forced background spawn failed"
-                );
-                return false;
-            }
-        };
-
-        let client_message_id = inbound_client_message_id(inbound);
-        // PR A: when the inbound carries a cmid, build the user message via
-        // the typed constructor — `user_with_cmid` requires the
-        // `ClientMessageId` argument so the cmid cannot be silently dropped.
-        // `thread_id` stays `None` here because `add_message_with_seq` runs
-        // its own derivation; PR-F will migrate that derivation onto the
-        // typed setters.
-        let user_msg = match client_message_id.as_deref() {
-            Some(cmid) if !cmid.is_empty() => Message::user_with_cmid(
-                persisted_user_content.to_string(),
-                octos_core::ClientMessageId::new(cmid),
-            ),
-            _ => Message::user(persisted_user_content.to_string()),
-        };
-        let user_msg_timestamp = user_msg.timestamp;
-        let user_seq = {
-            let mut handle = self.session_handle.lock().await;
-            let session = handle.get_or_create();
-            if session.summary.is_none() && !persisted_user_content.trim().is_empty() {
-                session.summary = Some(persisted_user_content.chars().take(100).collect());
-            }
-            match handle.add_message_with_seq(user_msg.clone()).await {
-                Ok(seq) => {
-                    let committed = committed_message_or_fallback(&handle, seq, &user_msg);
-                    record_context_manager_message(
-                        &self.context_manager,
-                        &self.session_key,
-                        &self.data_dir,
-                        &committed,
-                        seq,
-                    );
-                    Some(seq)
-                }
-                Err(error) => {
-                    warn!(session = %self.session_key, error = %error, "failed to persist user message for forced background workflow");
-                    None
-                }
-            }
-        };
-
-        // Restore the forced-background user-message session_result emission
-        // dropped by 14ac3f3a. Same reasoning as the overflow path: the web
-        // client needs a routing signal so the workflow's spawn_only progress
-        // events bind to this user message's bubble, not a stale primary.
-        // See #616.
-        if let Some(seq) = user_seq {
-            let mut session_result = serde_json::json!({
-                "seq": seq,
-                "role": "user",
-                "content": persisted_user_content.to_string(),
-                "timestamp": user_msg_timestamp.to_rfc3339(),
-                "media": Vec::<String>::new(),
-            });
-            if let Some(cmid) = client_message_id.as_deref() {
-                session_result.as_object_mut().expect("json object").insert(
-                    "client_message_id".to_string(),
-                    serde_json::Value::String(cmid.to_string()),
-                );
-            }
-            let mut metadata_obj = serde_json::Map::new();
-            if let Some(topic) = self.session_key.topic() {
-                metadata_obj.insert(
-                    "topic".to_string(),
-                    serde_json::Value::String(topic.to_string()),
-                );
-            }
-            metadata_obj.insert(
-                "_history_persisted".to_string(),
-                serde_json::Value::Bool(true),
-            );
-            metadata_obj.insert("_session_result".to_string(), session_result);
-            // M8.10 PR #2: tag the user-message session_result emission with
-            // thread_id so the API channel can stamp it on subsequent
-            // wire events for this turn.
-            if let Some(cmid) = client_message_id.as_deref() {
-                metadata_obj.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(cmid.to_string()),
-                );
-            }
-
-            let _ = send_outbound_with_timeout(
-                &self.session_key,
-                &self.out_tx,
-                OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: serde_json::Value::Object(metadata_obj),
-                },
-                "user_message_session_result_forced_background",
-            )
-            .await;
-        }
-        let ack_content = workflow_ack;
-        let persisted = persist_assistant_message(
-            &self.session_handle,
-            Some(&self.context_manager),
-            &self.session_key,
-            &self.data_dir,
-            ack_content.clone(),
-            vec![],
-            client_message_id.clone(),
-        )
-        .await;
-
-        // M8.10 PR #2: tag the forced-background ack and the trailing
-        // _completion with the user's cmid so the SSE events the API
-        // channel emits carry thread_id back to the web client. Same
-        // events as the speculative path — just a different thread.
-        let mut ack_metadata = serde_json::json!({
-            "_history_persisted": persisted,
-            "spawn_output": spawn_result.output,
-        });
-        if let Some(ref tid) = client_message_id {
-            if let Some(map) = ack_metadata.as_object_mut() {
-                map.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(tid.clone()),
-                );
-            }
-        }
-        let _ = self
-            .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content: ack_content,
-                reply_to,
-                media: vec![],
-                metadata: ack_metadata,
-            })
-            .await;
-
-        if self.channel == "api" {
-            let bg_tasks = tool_registry
-                .supervisor()
-                .get_tasks_for_session(&self.session_key.to_string())
-                .into_iter()
-                .filter(|task| task.status.is_active())
-                .map(|task| sanitize_task_for_response(&self.data_dir, &task))
-                .collect::<Vec<_>>();
-
-            let mut completion_metadata = serde_json::json!({
-                "_completion": true,
-                "has_bg_tasks": !bg_tasks.is_empty(),
-                "bg_tasks": bg_tasks,
-            });
-            if let Some(ref tid) = client_message_id {
-                if let Some(map) = completion_metadata.as_object_mut() {
-                    map.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(tid.clone()),
-                    );
-                }
-            }
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: completion_metadata,
-                })
-                .await;
-        }
-
-        self.emit_turn_end_hook(persisted_user_content).await;
-
-        true
-    }
-
-    /// Speculative processing: runs the LLM call but monitors the inbox.
-    /// If the call exceeds 2× responsiveness baseline and a new user message
-    /// arrives, the new message gets a quick LLM response via the adaptive
-    /// router (no tools, lightweight) while the original call continues.
-    /// Both results are delivered to the user.
     /// #2605 (UPCR-2026-035 "Durable host session tool list"): narrow the
     /// actor's shared registry to the host's durable, exact kernel tool list
     /// for this session, re-read at every turn start so a change applies from
@@ -8646,18 +7449,17 @@ impl SessionActor {
         });
         if let Err(send_error) = self
             .out_tx
-            .send(OutboundMessage {
-                channel: self.channel.clone(),
-                chat_id: self.chat_id.clone(),
-                content: if self.channel == "api" {
+            .send(text_outbound(
+                &self.channel,
+                &self.chat_id,
+                if self.channel == "api" {
                     String::new()
                 } else {
                     message
                 },
-                reply_to: inbound.message_id.clone(),
-                media: vec![],
+                inbound.message_id.clone(),
                 metadata,
-            })
+            ))
             .await
         {
             warn!(session = %self.session_key, %send_error, "could not deliver session admission error");
@@ -8665,6 +7467,482 @@ impl SessionActor {
         false
     }
 
+    /// Start this turn's status bubble, bind a stream reporter (and the
+    /// router's failover status callback) to it, and spawn the forwarder that
+    /// edits the channel message as text arrives (edit-capable channels only).
+    fn begin_turn_stream(
+        &self,
+        inbound: &InboundMessage,
+        status_prompt: &str,
+        client_message_id: &Option<String>,
+        token_tracker: &Arc<TokenTracker>,
+    ) -> (Option<ComposerHandle>, Option<JoinHandle<StreamResult>>) {
+        let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
+        self.agent.set_reporter(Arc::new(
+            crate::stream_reporter::ChannelStreamReporter::new(
+                stream_tx
+                    .clone()
+                    .with_cancel_flag(Arc::clone(&self.cancelled)),
+            )
+            .with_thread_id(client_message_id.clone()),
+        ));
+        if let Some(ref router) = self.adaptive_router {
+            let status_tx = stream_tx.clone();
+            router.set_status_callback(Some(Arc::new(move |message: String| {
+                status_tx.send_noncritical(
+                    crate::stream_reporter::StreamProgressEvent::LlmStatus { message },
+                );
+            })));
+        }
+        // Only the reporter and the callback may keep senders alive, or the
+        // forwarder never sees the channel close and its await deadlocks.
+        drop(stream_tx);
+        let voice_transcript = inbound
+            .metadata
+            .get("voice_transcript")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let (status_handle, forwarder) = start_turn_status(
+            self.status_indicator.as_ref(),
+            &self.agent,
+            stream_rx,
+            &self.chat_id,
+            status_prompt,
+            token_tracker,
+            voice_transcript,
+            &self.user_status_config,
+            &self.sender_user_id,
+            client_message_id,
+            &self.active_sessions,
+            &self.session_key,
+            true,
+        );
+        // Set provider layer on the status composer
+        if let Some(ref handle) = status_handle {
+            handle.set_provider(self.agent.provider_name(), self.agent.model_id());
+        }
+        (status_handle, forwarder)
+    }
+
+    /// Persist one turn's agent messages and its final assistant reply,
+    /// pinning Assistant/Tool rows to the turn's thread (the cmid, or on linear
+    /// channels the most recent user row) so rapid-fire sibling turns cannot
+    /// capture them. Returns the committed assistant seq or the first error.
+    async fn persist_turn_messages(
+        &self,
+        handle: &mut SessionHandle,
+        messages: &[Message],
+        user_row: TurnUserRow<'_>,
+        final_content: &str,
+        conv_response: &ConversationResponse,
+        client_message_id: Option<&str>,
+    ) -> Result<Option<u64>, String> {
+        let turn = client_message_id.unwrap_or("<linear>");
+        let linear_fallback = client_message_id
+            .filter(|s| !s.is_empty())
+            .is_none()
+            .then(|| fallback_thread_id_for_assistant(&handle.session().messages));
+        let mut user_seen = matches!(user_row, TurnUserRow::AlreadyPersisted);
+        for msg in messages {
+            let to_save = if !user_seen && msg.role == MessageRole::User {
+                user_seen = true;
+                let TurnUserRow::Replace(content) = user_row else {
+                    debug!(session = %self.session_key, "skipping durable user-row persist for internal continuation");
+                    continue;
+                };
+                let mut sanitized = msg.clone();
+                sanitized.content = content.to_string();
+                // Issue #738 fix: stamp the inbound's
+                // `client_message_id` onto the persisted user
+                // Message. The agent's `process_message`
+                // builds the user Message with
+                // `client_message_id: None` so without this
+                // override, recovery turns (whose synthetic
+                // InboundMessage carries the originating cmid
+                // in metadata) lose the cmid before reaching
+                // the SessionHandle — leaving the eventual
+                // successful retry's deliverables stranded
+                // under an orphan thread_id with no DOM bubble.
+                if sanitized.client_message_id.is_none() {
+                    sanitized.client_message_id = client_message_id.map(str::to_string);
+                }
+                sanitized
+            } else {
+                // Issue #740 fix: pre-stamp `thread_id` on Assistant /
+                // Tool messages produced inside the agent loop. The
+                // agent builds these with `thread_id: None` and on
+                // persist `add_message_with_seq` derives thread_id
+                // from the most-recent USER message in history. Under
+                // rapid-fire fast-burst (live-overflow-stress.spec
+                // `rapid-fire-five-fast`), Q2/Q3 user rows have already
+                // been persisted to the same JSONL by the speculative-
+                // overflow tasks before THIS primary turn finalises,
+                // so derivation picks Qn's cmid instead of Q1's —
+                // mis-binding Q1's reply under Q3's bubble on reload.
+                // Pre-stamping the originating turn's cmid here pins
+                // the persisted JSONL row to the correct thread, the
+                // same fix shape PR #739 applied to the M8.9 spawn_only
+                // recovery path.
+                //
+                // PR F (M8.10): when `client_message_id` is absent
+                // (linear channels), use the cached
+                // `linear_fallback_for_turn` so intermediate
+                // Assistant/Tool rows pass the fail-closed split.
+                let mut to_save = msg.clone();
+                if to_save.thread_id.is_none()
+                    && matches!(to_save.role, MessageRole::Assistant | MessageRole::Tool)
+                {
+                    if let Some(tid) = client_message_id {
+                        if !tid.is_empty() {
+                            to_save.thread_id = Some(tid.to_string());
+                        }
+                    } else if let Some(ref tid) = linear_fallback {
+                        to_save.thread_id = Some(tid.clone());
+                    }
+                }
+                to_save
+            };
+            match handle.add_message_with_seq(to_save.clone()).await {
+                Ok(seq) => self.record_committed(handle, seq, &to_save),
+                Err(e) => {
+                    warn!(session = %self.session_key, role = ?msg.role, error = %e, "failed to persist message");
+                    return Err(format!(
+                        "operation=intermediate_message session={} turn={turn} role={}: {e:#}",
+                        self.session_key.0, msg.role,
+                    ));
+                }
+            }
+        }
+
+        // EndTurn may leave the final text only in `content`; persist it.
+        if conv_response.content.is_empty() {
+            return Ok(None);
+        }
+        let tid = match client_message_id {
+            Some(tid) if !tid.is_empty() => tid.to_string(),
+            _ => fallback_thread_id_for_assistant(&handle.session().messages),
+        };
+        let mut assistant_msg = Message::assistant_with_thread(
+            final_content.to_string(),
+            octos_core::ThreadId::new(tid),
+        );
+        assistant_msg.reasoning_content = conv_response.reasoning_content.clone();
+        match handle.add_message_with_seq(assistant_msg.clone()).await {
+            Ok(seq) => {
+                self.record_committed(handle, seq, &assistant_msg);
+                Ok(u64::try_from(seq).ok())
+            }
+            Err(e) => {
+                warn!(session = %self.session_key, error = %e, "failed to persist assistant reply");
+                Err(format!(
+                    "operation=final_assistant session={} turn={turn}: {e:#}",
+                    self.session_key.0,
+                ))
+            }
+        }
+    }
+
+    fn record_committed(&self, handle: &SessionHandle, seq: usize, message: &Message) {
+        let committed = committed_message_or_fallback(handle, seq, message);
+        record_context_manager_message(
+            &self.context_manager,
+            &self.session_key,
+            &self.data_dir,
+            &committed,
+            seq,
+        );
+    }
+
+    /// Send the visible reply of a completed turn: finish the streamed bubble
+    /// when the session is active and one exists, otherwise send a message.
+    /// Silent cron results are dropped unless something went wrong.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_turn_reply(
+        &self,
+        inbound: &InboundMessage,
+        final_content: &str,
+        reasoning_content: Option<&str>,
+        incomplete: bool,
+        annotation: Option<(String, u64, u64, u64)>,
+        persistence_error: Option<&str>,
+        stream_result: Option<&StreamResult>,
+        honor_app_reply: bool,
+        client_message_id: Option<&str>,
+    ) {
+        let content = display_incomplete(strip_think_tags(final_content), incomplete);
+        let is_cron = inbound.channel == "system" && inbound.sender_id == "cron";
+        let is_silent = content.trim().is_empty()
+            || content.contains("[SILENT]")
+            || content.contains("[NO_CHANGE]");
+        if persistence_error.is_none() && !incomplete && is_cron && is_silent {
+            return;
+        }
+        let mut display_content = if content.trim().is_empty() && !is_cron {
+            tracing::warn!(session = %self.session_key, "LLM returned empty content, sending fallback");
+            "(The model returned an empty response. Please try again.)".to_string()
+        } else {
+            content
+                .trim_start()
+                .strip_prefix("[SILENT]")
+                .or_else(|| content.trim_start().strip_prefix("[NO_CHANGE]"))
+                .unwrap_or(&content)
+                .to_string()
+        };
+        if self.user_status_config.show_thinking {
+            display_content = format!(
+                "{}{display_content}",
+                format_thinking_prefix(reasoning_content)
+            );
+        }
+        if self.channel != "api" {
+            if let Some((model, tok_in, tok_out, secs)) = annotation {
+                display_content = format!(
+                    "{display_content}\n\n{}",
+                    format_annotation(&model, tok_in, tok_out, secs)
+                );
+            }
+        }
+        let display_content =
+            append_history_persistence_warning(display_content, persistence_error);
+
+        // Skip streaming edit when session is inactive — let the
+        // reply go through proxy → pending buffer for later flush.
+        let session_active = self.is_active().await;
+        let app_reply_suppressed = honor_app_reply
+            && persistence_error.is_none()
+            && !incomplete
+            && stream_result.is_some_and(|sr| sr.suppressed_by_app_reply);
+        let streamed = if app_reply_suppressed {
+            true
+        } else if let Some(mid) = stream_result
+            .filter(|_| session_active)
+            .and_then(|sr| sr.message_id.as_ref())
+        {
+            if let Some(ref si) = self.status_indicator {
+                let _ = si
+                    .channel()
+                    .finish_stream(&self.chat_id, mid, &display_content)
+                    .await;
+            }
+            true
+        } else {
+            false
+        };
+        if streamed {
+            return;
+        }
+        let mut reply_metadata = serde_json::json!({});
+        mark_incomplete(&mut reply_metadata, incomplete);
+        if let Some(error) = persistence_error {
+            mark_history_persistence_failure(&mut reply_metadata, error);
+        }
+        set_thread_id(&mut reply_metadata, client_message_id);
+        self.send_outbound(display_content, inbound.message_id.clone(), reply_metadata)
+            .await;
+    }
+
+    /// Close a turn: workspace snapshot, turn-end hook, reset cancellation
+    /// (only after the agent could observe it), and on the API channel the
+    /// thread-tagged `_completion` marker that ends the SSE stream.
+    async fn finish_turn(
+        &self,
+        status_prompt: &str,
+        reply_to: Option<String>,
+        mut completion_meta: serde_json::Value,
+        client_message_id: Option<&str>,
+        persistence_error: Option<&str>,
+    ) {
+        self.snapshot_workspace_turn_if_needed(status_prompt, reply_to)
+            .await;
+        self.emit_turn_end_hook(status_prompt).await;
+        self.cancelled.store(false, Ordering::Release);
+        if self.channel != "api" {
+            return;
+        }
+        set_thread_id(&mut completion_meta, client_message_id);
+        if let Some(error) = persistence_error {
+            mark_history_persistence_failure(&mut completion_meta, error);
+        }
+        self.send_outbound(String::new(), None, completion_meta)
+            .await;
+    }
+
+    async fn send_outbound(
+        &self,
+        content: String,
+        reply_to: Option<String>,
+        metadata: serde_json::Value,
+    ) {
+        let _ = self
+            .out_tx
+            .send(text_outbound(
+                &self.channel,
+                &self.chat_id,
+                content,
+                reply_to,
+                metadata,
+            ))
+            .await;
+    }
+
+    /// Persist and fan out the reply for a failed (`Some(error)`) or
+    /// timed-out (`None`) turn.
+    /// Reply to a turn that failed (`Ok(Failed)`) or timed out (`Err`).
+    async fn reply_turn_failure<E>(
+        &self,
+        failed: Result<ConversationOutcome, E>,
+        inbound: &InboundMessage,
+        client_message_id: Option<&str>,
+    ) {
+        let content = match failed.ok() {
+            Some(ConversationOutcome::Failed(e)) => {
+                tracing::error!(session = %self.session_key, error = %e, "agent processing failed");
+                format!("Error: {e}")
+            }
+            _ => {
+                record_timeout("session_turn");
+                tracing::error!(session = %self.session_key, "session processing timed out");
+                "Processing timed out. Please try again.".to_string()
+            }
+        };
+        self.fanout_terminal_reply(inbound.message_id.clone(), content, client_message_id)
+            .await;
+    }
+
+    async fn fanout_terminal_reply(
+        &self,
+        reply_to: Option<String>,
+        content: String,
+        thread_id: Option<&str>,
+    ) {
+        let _ = persist_terminal_reply_and_fanout(
+            &self.session_handle,
+            Some(&self.context_manager),
+            &self.session_key,
+            &self.data_dir,
+            &self.out_tx,
+            &self.channel,
+            &self.chat_id,
+            reply_to,
+            content,
+            vec![],
+            thread_id,
+        )
+        .await;
+    }
+
+    /// Tear down an abandoned turn's stream: abort the forwarder, detach the
+    /// reporter and stop the status bubble.
+    async fn abandon_turn_stream(
+        &self,
+        stream_forwarder: Option<&JoinHandle<StreamResult>>,
+        status_handle: Option<ComposerHandle>,
+    ) {
+        if let Some(handle) = stream_forwarder {
+            handle.abort();
+        }
+        self.detach_turn_reporter();
+        if let Some(handle) = status_handle {
+            handle.stop().await;
+        }
+    }
+
+    fn detach_turn_reporter(&self) {
+        self.agent
+            .set_reporter(Arc::new(octos_agent::SilentReporter));
+        if let Some(ref router) = self.adaptive_router {
+            router.set_status_callback(None);
+        }
+    }
+
+    /// Feed turn latency to the local observer and (when present) the
+    /// AdaptiveRouter. The gateway owns the queue-mode flip and the "⚡"
+    /// notice; the router owns the global AdaptiveMode flip.
+    async fn observe_turn_latency(&mut self, llm_latency: Duration) {
+        // Feed latency to the gateway-local observer + (when present)
+        // the AdaptiveRouter's per-session state machine. The gateway
+        // owns the queue_mode flip + "⚡" chat notification (preserves
+        // legacy behavior on single-provider profiles where there is no
+        // router to flip). The router (when present) owns the global
+        // AdaptiveMode flip, decoupled from the gateway-only UX so
+        // `octos serve`'s `run_standalone_turn` benefits from the same
+        // signal.
+        self.responsiveness.record(llm_latency);
+        if let Some(ref router) = self.adaptive_router {
+            let session_id = self.session_key.to_string();
+            router.record_turn_latency(&session_id, llm_latency);
+        }
+        if self.responsiveness.should_activate() {
+            warn!(
+                session = %self.session_key,
+                baseline_ms = ?self.responsiveness.baseline().map(|b| b.as_millis()),
+                latency_ms = llm_latency.as_millis(),
+                consecutive_slow = self.responsiveness.consecutive_slow_count(),
+                "sustained latency degradation detected, activating auto-protection"
+            );
+            self.responsiveness.set_active(true);
+            self.queue_mode = QueueMode::Speculative;
+            if self.adaptive_router.is_some() {
+                self.send_outbound("⚡ Detected slow responses. Enabling hedge racing + speculative queue — you won't be blocked.".to_string(), None, serde_json::json!({})).await;
+            }
+        } else if self.responsiveness.should_deactivate() {
+            info!(session = %self.session_key, "provider recovered, reverting to normal mode");
+            self.responsiveness.set_active(false);
+            self.queue_mode = QueueMode::Followup;
+        }
+    }
+
+    /// Take a turn permit and admit the inbound; `None` when the turn ends here (closed actor
+    /// or stale incarnation). `check_worktree`
+    /// clears the transcript and recreates the workspace if it vanished since spawn.
+    async fn admit_turn(
+        &mut self,
+        inbound: &InboundMessage,
+        check_worktree: bool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self.semaphore.clone().acquire_owned().await.ok()?;
+        if !self.admit_turn_incarnation(inbound).await {
+            return None;
+        }
+        // M8.6 per-turn worktree-missing check: the spawn-time sanitize runs
+        // exactly once when the actor is created and cached in
+        // ActorRegistry. If the workspace dir is deleted out-of-band between
+        // turns, the cached actor would otherwise serve a stale in-memory
+        // transcript whose tool calls reference state that no longer exists.
+        // Clear the transcript and recreate the workspace so the next LLM
+        // call starts from a known-empty state.
+        if check_worktree && !self.user_workspace.exists() {
+            warn!(
+                session = %self.session_key,
+                path = %self.user_workspace.display(),
+                "per-turn worktree check: workspace missing on disk — \
+                 clearing in-memory transcript before next LLM call"
+            );
+            {
+                let mut handle = self.session_handle.lock().await;
+                handle.clear_messages_for_unsafe_resume();
+                let messages = handle.session().messages.clone();
+                drop(handle);
+                reset_context_manager_from_history(
+                    &self.context_manager,
+                    &self.session_key,
+                    &self.data_dir,
+                    &messages,
+                );
+            }
+            if let Err(e) = std::fs::create_dir_all(&self.user_workspace) {
+                warn!(
+                    session = %self.session_key,
+                    path = %self.user_workspace.display(),
+                    "per-turn worktree check: failed to recreate workspace: {e}"
+                );
+            }
+        }
+        Some(permit)
+    }
+
+    /// Speculative processing: runs the LLM call but keeps polling the inbox,
+    /// serving follow-up messages as concurrent overflow turns.
     async fn process_inbound_speculative(
         &mut self,
         inbound: InboundMessage,
@@ -8704,28 +7982,9 @@ impl SessionActor {
 
         // ── Setup (needs &mut self briefly for permit + reporter) ────────
 
-        let _permit = match self.semaphore.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return,
+        let Some(_permit) = self.admit_turn(&inbound, false).await else {
+            return;
         };
-        if !self.admit_turn_incarnation(&inbound).await {
-            return;
-        }
-
-        if self
-            .maybe_start_forced_background_workflow(
-                &inbound,
-                &image_media,
-                &attachment_media,
-                attachment_prompt.as_deref(),
-                &persisted_user_content,
-                inbound_message_id.clone(),
-            )
-            .await
-        {
-            self.cancelled.store(false, Ordering::Release);
-            return;
-        }
 
         // M16-D2: capture ContextManager-derived prompt history before
         // persisting this turn's user message, because the agent appends the
@@ -8744,188 +8003,32 @@ impl SessionActor {
         // re-reference uploaded audio/files. Without this, attachments only
         // survived as TurnAttachmentContext for the current turn.
         let client_message_id = inbound_client_message_id(&inbound);
-        let persisted_user_content_for_event = persisted_user_content.clone();
-        let user_media_for_event = image_media.clone();
-        let mut user_msg_timestamp = None;
-        let user_seq = if is_master_continuation {
+        if is_master_continuation {
             debug!(
                 session = %self.session_key,
                 "skipping durable user-row persist for internal master continuation"
             );
-            None
         } else {
-            // PR A: typed constructor for the cmid-bearing path; legacy
-            // `Message::user` for the rare cmid-less path. See sibling site
-            // around line 3961 for the rationale.
-            let mut user_msg = match client_message_id.as_deref() {
-                Some(cmid) if !cmid.is_empty() => Message::user_with_cmid(
-                    persisted_user_content,
-                    octos_core::ClientMessageId::new(cmid),
-                ),
-                _ => Message::user(persisted_user_content),
-            };
-            user_msg.media = image_media
-                .iter()
-                .chain(attachment_media.iter())
-                .cloned()
-                .collect();
-            user_msg_timestamp = Some(user_msg.timestamp);
-            let mut handle = self.session_handle.lock().await;
-            // Auto-generate summary from first user message
-            {
-                let session = handle.get_or_create();
-                if session.summary.is_none() && !inbound.content.trim().is_empty() {
-                    let summary: String = inbound.content.chars().take(100).collect();
-                    session.summary = Some(summary);
-                }
-            }
-            match handle.add_message_with_seq(user_msg.clone()).await {
-                Ok(seq) => {
-                    let committed = committed_message_or_fallback(&handle, seq, &user_msg);
-                    record_context_manager_message(
-                        &self.context_manager,
-                        &self.session_key,
-                        &self.data_dir,
-                        &committed,
-                        seq,
-                    );
-                    Some(seq)
-                }
-                Err(error) => {
-                    warn!(session = %self.session_key, error = %error, "failed to persist speculative user message");
-                    None
-                }
-            }
-        };
+            persist_user_row(
+                &self.session_handle,
+                &self.context_manager,
+                &self.session_key,
+                &self.data_dir,
+                persisted_user_content,
+                image_media
+                    .iter()
+                    .chain(attachment_media.iter())
+                    .cloned()
+                    .collect(),
+                client_message_id.as_deref(),
+                Some(&inbound.content),
+            )
+            .await;
+        }
 
-        // The web client sorts by Message.timestamp (timestamp-primary
-        // comparator) so optimistic bubbles slot in chronological order
-        // without needing a server seq round-trip. Seq is still captured for
-        // ledger integrity.
-        let _ = user_seq;
-        let _ = user_msg_timestamp;
-        let _ = persisted_user_content_for_event;
-        let _ = user_media_for_event;
-
-        // Token tracker for status indicator
         let token_tracker = Arc::new(TokenTracker::new());
-
-        // Matrix app-reply hook: tools tagged "app_reply" produce GPU cards
-        // that replace the agent's text reply on capable clients. When any
-        // such tool is registered AND we're on matrix, suppress the persistent
-        // status message and final streamed text after an app-reply succeeds.
-        let app_reply_tools: Arc<HashSet<String>> = Arc::new(
-            self.agent
-                .tool_registry()
-                .names_with_tag("app_reply")
-                .into_iter()
-                .collect(),
-        );
-        let channel_is_matrix = self
-            .status_indicator
-            .as_ref()
-            .map(|si| si.channel().name() == "matrix")
-            .unwrap_or(false);
-        let persist_visible_status = !channel_is_matrix || app_reply_tools.is_empty();
-
-        // Start status indicator
-        let status_handle = self.status_indicator.as_ref().map(|si| {
-            let voice_transcript = inbound
-                .metadata
-                .get("voice_transcript")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            // PR F (M8.10) — codex review P1 #1: bind the originating
-            // turn's `client_message_id` to the status composer so its
-            // `edit_message_bound` calls and initial `send_with_id`
-            // metadata route to THIS turn's bubble, even when sticky
-            // has rotated under rapid-fire concurrent writes.
-            si.start_with_thread(
-                self.chat_id.clone(),
-                status_prompt,
-                Arc::clone(&token_tracker),
-                voice_transcript,
-                &self.user_status_config,
-                self.sender_user_id.clone(),
-                client_message_id.clone(),
-                persist_visible_status,
-            )
-        });
-
-        // Set up progressive streaming reporter.
-        //
-        // M8.10 PR #2: bind the user message's `client_message_id` to the
-        // reporter so every emitted SSE payload (token, tool_start, ...)
-        // carries `thread_id`. Speculative overflow + forced-background paths
-        // construct their own reporter with their own cmid below — the same
-        // event types flow through, just tagged with a different thread_id.
-        let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
-        let reporter = Arc::new(
-            crate::stream_reporter::ChannelStreamReporter::new(
-                stream_tx
-                    .clone()
-                    .with_cancel_flag(Arc::clone(&self.cancelled)),
-            )
-            .with_thread_id(client_message_id.clone()),
-        );
-        self.agent.set_reporter(reporter);
-
-        // Wire adaptive router status callback to forward through the stream channel.
-        // This lets failover events inside chat_stream() surface as LlmStatus messages.
-        if let Some(ref router) = self.adaptive_router {
-            let status_tx = stream_tx.clone();
-            router.set_status_callback(Some(Arc::new(move |message: String| {
-                status_tx.send_noncritical(
-                    crate::stream_reporter::StreamProgressEvent::LlmStatus { message },
-                );
-            })));
-        }
-
-        // Drop the original stream_tx — the reporter and callback each hold their
-        // own clones.  If we keep this alive, the stream forwarder will never see
-        // channel-closed and the await at the end of this function deadlocks.
-        drop(stream_tx);
-
-        // Set provider layer on the status composer
-        if let Some(ref handle) = status_handle {
-            handle.set_provider(self.agent.provider_name(), self.agent.model_id());
-        }
-
-        // Spawn stream forwarder task (only for channels that support editing)
-        let stream_forwarder = if let Some(ref si) = self.status_indicator {
-            let channel = Arc::clone(si.channel());
-            if channel.supports_edit() {
-                let cancel_status = status_handle.as_ref().map(|h| Arc::clone(&h.cancelled));
-                let status_msg_id = status_handle.as_ref().map(|h| Arc::clone(&h.status_msg_id));
-                let op_updater = status_handle.as_ref().map(|h| h.operation_updater());
-                Some(crate::stream_reporter::spawn_stream_forwarder(
-                    stream_rx,
-                    channel,
-                    self.chat_id.clone(),
-                    cancel_status,
-                    status_msg_id,
-                    Arc::clone(&self.active_sessions),
-                    self.session_key.clone(),
-                    self.sender_user_id.clone(),
-                    op_updater,
-                    // #649 follow-up (rapid-fire): forward THIS turn's
-                    // cmid so the forwarder stamps every `send_with_id` /
-                    // `edit_message` outbound with it. Concurrent overflow
-                    // turns each get their OWN forwarder + their OWN
-                    // cmid — under rapid-fire 5 turns that prevents the
-                    // shared sticky map from collapsing them onto one
-                    // bubble.
-                    client_message_id.clone(),
-                    Arc::clone(&app_reply_tools),
-                ))
-            } else {
-                drop(stream_rx);
-                None
-            }
-        } else {
-            drop(stream_rx);
-            None
-        };
+        let (status_handle, stream_forwarder) =
+            self.begin_turn_stream(&inbound, status_prompt, &client_message_id, &token_tracker);
 
         // ── Spawn agent call as a separate task (Arc<Agent>, no &mut self) ──
 
@@ -9002,7 +8105,6 @@ impl SessionActor {
         // ── Select loop: poll inbox while agent runs ────────────────────
 
         let started = Instant::now();
-        let mut overflow_served = false;
         let mut overflow_commands: Vec<InboundMessage> = Vec::new();
         // Phase 4: expiry wake-ups that arrive while the agent turn is
         // running are buffered and processed once the turn completes.
@@ -9024,17 +8126,8 @@ impl SessionActor {
                             // (this arm returns before the per-turn reset),
                             // silently turning a recoverable panic into actor
                             // teardown — a behavior change main never had.
-                            if let Some(ref handle) = stream_forwarder {
-                                handle.abort();
-                            }
-                            // Clean up reporter + status + callback
-                            self.agent.set_reporter(Arc::new(octos_agent::SilentReporter));
-                            if let Some(ref router) = self.adaptive_router {
-                                router.set_status_callback(None);
-                            }
-                            if let Some(handle) = status_handle {
-                                handle.stop().await;
-                            }
+                            self.abandon_turn_stream(stream_forwarder.as_ref(), status_handle)
+                                .await;
                             return;
                         }
                     }
@@ -9086,7 +8179,6 @@ impl SessionActor {
                                 // Process the interrupting message as overflow
                                 // (same as speculative, but the primary is now dead)
                                 self.serve_overflow(&message, &overflow_history);
-                                overflow_served = true;
                                 continue;
                             }
 
@@ -9099,7 +8191,6 @@ impl SessionActor {
                             // Always spawn — the user sent a new message while
                             // the primary is running, so it needs processing.
                             self.serve_overflow(&message, &overflow_history);
-                            overflow_served = true;
                         }
                         Some(ActorMessage::BackgroundResult {
                             task_label,
@@ -9107,49 +8198,20 @@ impl SessionActor {
                             kind,
                             media,
                             originating_thread_id,
-                            // C1 step 3: new attribution fields are bound but
-                            // not yet consumed here — the explicit terminal
-                            // status is available for the completion-review
-                            // gate to read instead of the "✗" heuristic.
-                            task_id: _,
-                            tool_call_id: _,
-                            terminal_status: _,
                             ack,
+                            ..
                         }) => {
-                            let persisted = self
-                                .handle_background_result(
-                                    &task_label,
-                                    &content,
-                                    kind,
-                                    media,
-                                    originating_thread_id,
-                                )
+                            self.handle_background_result(&task_label, &content, kind, media, originating_thread_id, ack)
                                 .await;
-                            if let Some(ack) = ack {
-                                let _ = ack.send(persisted);
-                            }
                         }
                         Some(ActorMessage::ApprovalExpired { request_id }) => {
                             expired_approval_requests.push(request_id);
                         }
                         Some(ActorMessage::TaskStatusChanged { task_json }) => {
-                            let _ = self.out_tx.send(octos_core::OutboundMessage {
-                                channel: self.channel.clone(),
-                                chat_id: self.chat_id.clone(),
-                                content: String::new(),
-                                reply_to: None,
-                                media: vec![],
-                                metadata: serde_json::json!({
+                            self.send_outbound(String::new(), None, serde_json::json!({
                                     "topic": self.session_key.topic(),
                                     "_task_status": task_json
-                                }),
-                            }).await;
-                        }
-                        Some(ActorMessage::Cancel) => {
-                            self.cancelled.store(true, Ordering::Release);
-                            if let Some(ref handle) = stream_forwarder {
-                                handle.abort();
-                            }
+                                })).await;
                         }
                         None => {
                             // All senders dropped — actor shutting down. Set the
@@ -9159,16 +8221,8 @@ impl SessionActor {
                             // the receiver and releases any blocked reliable send.
                             self.cancelled.store(true, Ordering::Release);
                             agent_task.abort();
-                            if let Some(ref handle) = stream_forwarder {
-                                handle.abort();
-                            }
-                            self.agent.set_reporter(Arc::new(octos_agent::SilentReporter));
-                            if let Some(ref router) = self.adaptive_router {
-                                router.set_status_callback(None);
-                            }
-                            if let Some(handle) = status_handle {
-                                handle.stop().await;
-                            }
+                            self.abandon_turn_stream(stream_forwarder.as_ref(), status_handle)
+                                .await;
                             return;
                         }
                     }
@@ -9215,53 +8269,9 @@ impl SessionActor {
             self.overflow_cancelled.store(true, Ordering::Release);
         }
 
-        // Feed latency to the gateway-local observer + (when present)
-        // the AdaptiveRouter's per-session state machine. The gateway
-        // owns the queue_mode flip + "⚡" chat notification (preserves
-        // legacy behavior on single-provider profiles where there is no
-        // router to flip). The router (when present) owns the global
-        // AdaptiveMode flip, decoupled from the gateway-only UX so
-        // `octos serve`'s `run_standalone_turn` benefits from the same
-        // signal.
-        self.responsiveness.record(llm_latency);
-        if let Some(ref router) = self.adaptive_router {
-            let session_id = self.session_key.to_string();
-            router.record_turn_latency(&session_id, llm_latency);
-        }
-        if self.responsiveness.should_activate() {
-            warn!(
-                session = %self.session_key,
-                baseline_ms = ?self.responsiveness.baseline().map(|b| b.as_millis()),
-                latency_ms = llm_latency.as_millis(),
-                consecutive_slow = self.responsiveness.consecutive_slow_count(),
-                "sustained latency degradation detected, activating auto-protection"
-            );
-            self.responsiveness.set_active(true);
-            self.queue_mode = QueueMode::Speculative;
-            if self.adaptive_router.is_some() {
-                let _ = self.out_tx.send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: "⚡ Detected slow responses. Enabling hedge racing + speculative queue — you won't be blocked.".to_string(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: serde_json::json!({}),
-                }).await;
-            }
-        } else if self.responsiveness.should_deactivate() {
-            info!(session = %self.session_key, "provider recovered, reverting to normal mode");
-            self.responsiveness.set_active(false);
-            self.queue_mode = QueueMode::Followup;
-        }
+        self.observe_turn_latency(llm_latency).await;
 
-        // Reset reporter to silent (drops stream_tx → forwarder finishes)
-        self.agent
-            .set_reporter(Arc::new(octos_agent::SilentReporter));
-
-        // Clear adaptive router status callback (stream_tx is being dropped)
-        if let Some(ref router) = self.adaptive_router {
-            router.set_status_callback(None);
-        }
+        self.detach_turn_reporter();
 
         // Wait for stream forwarder — but NOT for API channel.
         // For API channel, the forwarder blocks on rx.recv() which requires
@@ -9326,7 +8336,7 @@ impl SessionActor {
                             Some(model.to_string())
                         }
                     });
-                self.record_usage_event(cr, client_message_id.as_deref(), None)
+                self.record_usage_event(cr, client_message_id.as_deref())
                     .await;
                 // Session-cumulative, read AFTER the fold above so it
                 // includes the run that just completed. Despite living in
@@ -9389,15 +8399,12 @@ impl SessionActor {
                     partial: conv_response,
                 },
             ) => {
-                let final_content = if incomplete {
-                    conv_response.content.clone()
-                } else {
-                    finalize_assistant_content(
-                        &self.session_key,
-                        &self.user_workspace,
-                        &conv_response.content,
-                    )
-                };
+                let final_content = turn_final_content(
+                    &self.session_key,
+                    &self.user_workspace,
+                    &conv_response,
+                    incomplete,
+                );
                 // Save tool calls, tool results, and assistant reply to history.
                 // Skip the first message (user msg) — we already saved it before
                 // spawning to maintain chronological ordering.
@@ -9411,175 +8418,25 @@ impl SessionActor {
                     } else {
                         &conv_response.messages
                     };
-                    // PR F (M8.10): cache the linear-channel fallback once
-                    // up front so all intermediate Assistant/Tool rows of
-                    // this turn share the same thread_id. Codex's PR-F
-                    // review (P1 #2) flagged that the per-message
-                    // pre-stamp dropped intermediate rows on linear
-                    // channels (CLI/telegram/discord) where
-                    // `client_message_id` is None — those rows now
-                    // hit the new-write fail-closed split and get
-                    // dropped silently. Computing the fallback once
-                    // here keeps the whole turn pinned to one thread.
-                    let linear_fallback_for_turn: Option<String> = if client_message_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .is_none()
+                    match self
+                        .persist_turn_messages(
+                            &mut handle,
+                            messages_to_save,
+                            TurnUserRow::AlreadyPersisted,
+                            &final_content,
+                            &conv_response,
+                            client_message_id.as_deref(),
+                        )
+                        .await
                     {
-                        Some(fallback_thread_id_for_assistant(&handle.session().messages))
-                    } else {
-                        None
-                    };
-                    for msg in messages_to_save {
-                        if turn_persistence_error.is_some() {
-                            break;
+                        Ok(seq) => {
+                            assistant_committed_seq = seq;
+                            // Sort only this actor's in-memory mirror. A full-file
+                            // rewrite can erase concurrent ApiChannel media commits.
+                            handle.sort_by_timestamp();
                         }
-                        // Issue #740 fix: pre-stamp `thread_id` on Assistant /
-                        // Tool messages produced inside the agent loop. The
-                        // agent builds these with `thread_id: None` and on
-                        // persist `add_message_with_seq` derives thread_id
-                        // from the most-recent USER message in history. Under
-                        // rapid-fire fast-burst (live-overflow-stress.spec
-                        // `rapid-fire-five-fast`), Q2/Q3 user rows have already
-                        // been persisted to the same JSONL by the speculative-
-                        // overflow tasks before THIS primary turn finalises,
-                        // so derivation picks Qn's cmid instead of Q1's —
-                        // mis-binding Q1's reply under Q3's bubble on reload.
-                        // Pre-stamping the originating turn's cmid here pins
-                        // the persisted JSONL row to the correct thread, the
-                        // same fix shape PR #739 applied to the M8.9 spawn_only
-                        // recovery path.
-                        //
-                        // PR F (M8.10): when `client_message_id` is absent
-                        // (linear channels), use the cached
-                        // `linear_fallback_for_turn` so intermediate
-                        // Assistant/Tool rows pass the fail-closed split.
-                        let mut to_save = msg.clone();
-                        if to_save.thread_id.is_none()
-                            && matches!(to_save.role, MessageRole::Assistant | MessageRole::Tool)
-                        {
-                            if let Some(ref tid) = client_message_id {
-                                if !tid.is_empty() {
-                                    to_save.thread_id = Some(tid.clone());
-                                }
-                            } else if let Some(ref tid) = linear_fallback_for_turn {
-                                to_save.thread_id = Some(tid.clone());
-                            }
-                        }
-                        match handle.add_message_with_seq(to_save.clone()).await {
-                            Ok(seq) => {
-                                let committed =
-                                    committed_message_or_fallback(&handle, seq, &to_save);
-                                record_context_manager_message(
-                                    &self.context_manager,
-                                    &self.session_key,
-                                    &self.data_dir,
-                                    &committed,
-                                    seq,
-                                );
-                            }
-                            Err(e) => {
-                                turn_persistence_error = Some(format!(
-                                    "operation=intermediate_message session={} turn={} role={}: {e:#}",
-                                    self.session_key.0,
-                                    client_message_id.as_deref().unwrap_or("<linear>"),
-                                    msg.role,
-                                ));
-                                warn!(session = %self.session_key, role = ?msg.role, error = %e, "failed to persist message");
-                            }
-                        }
+                        Err(error) => turn_persistence_error = Some(error),
                     }
-
-                    // The agent's ConversationResponse puts the final assistant
-                    // text in `content` but may not include it as a Message in
-                    // `messages` (EndTurn returns early without appending).
-                    // Persist it explicitly so session history is complete.
-                    if !conv_response.content.is_empty() && turn_persistence_error.is_none() {
-                        // PR A: when the originating turn supplied a cmid,
-                        // build via `assistant_with_thread` so the typed
-                        // ThreadId argument can't be silently dropped.
-                        // Issue #740 fix: pre-stamp `thread_id` from the
-                        // originating turn's cmid so the persisted JSONL
-                        // row is pinned to the correct thread. Without
-                        // this, `add_message_with_seq`'s "most recent
-                        // user in history" derivation picks the LATEST
-                        // user message — which under rapid-fire is a
-                        // sibling overflow user, not THIS turn — and
-                        // reload mis-pairs the assistant under the
-                        // wrong bubble (live-overflow-stress mini3
-                        // `rapid-fire-five-fast` evidence: 1+1=2 rendered
-                        // under the 3+3 bubble). Mirrors PR #739's M8.9
-                        // recovery-path fix for the foreground SSE path.
-                        //
-                        // PR F (M8.10): non-API channels (CLI/telegram/etc.)
-                        // arrive with `client_message_id == None`. The
-                        // session.rs new-write split fail-closes for
-                        // unbound Assistant rows; on those linear
-                        // single-channel transcripts (one user at a time
-                        // on the wire) deriving from the most-recent
-                        // user is structurally safe. Use the helper to
-                        // keep the fallback in one place.
-                        let mut assistant_msg = match client_message_id.as_deref() {
-                            Some(tid) if !tid.is_empty() => Message::assistant_with_thread(
-                                final_content.clone(),
-                                octos_core::ThreadId::new(tid),
-                            ),
-                            _ => {
-                                let tid =
-                                    fallback_thread_id_for_assistant(&handle.session().messages);
-                                Message::assistant_with_thread(
-                                    final_content.clone(),
-                                    octos_core::ThreadId::new(tid),
-                                )
-                            }
-                        };
-                        assistant_msg.reasoning_content = conv_response.reasoning_content.clone();
-                        // M8.10-A: capture the committed seq so the SSE `done`
-                        // event can thread it back to the web client. The
-                        // assistant timestamp is `Utc::now()` (newer than any
-                        // tool message) so the post-sort position matches the
-                        // append index returned here.
-                        match handle.add_message_with_seq(assistant_msg.clone()).await {
-                            Ok(seq) => {
-                                let committed =
-                                    committed_message_or_fallback(&handle, seq, &assistant_msg);
-                                record_context_manager_message(
-                                    &self.context_manager,
-                                    &self.session_key,
-                                    &self.data_dir,
-                                    &committed,
-                                    seq,
-                                );
-                                assistant_committed_seq = u64::try_from(seq).ok();
-                            }
-                            Err(e) => {
-                                turn_persistence_error = Some(format!(
-                                    "operation=final_assistant session={} turn={}: {e:#}",
-                                    self.session_key.0,
-                                    client_message_id.as_deref().unwrap_or("<linear>"),
-                                ));
-                                warn!(session = %self.session_key, error = %e, "failed to persist assistant reply");
-                            }
-                        }
-                    }
-
-                    // Sort messages by timestamp to restore chronological order.
-                    // During concurrent speculative overflow, overflow responses
-                    // may have been inserted before the primary call's messages.
-                    if turn_persistence_error.is_none() {
-                        // Sort only this actor's in-memory mirror. A full-file
-                        // rewrite can erase concurrent ApiChannel media commits.
-                        handle.sort_by_timestamp();
-                        // Every row above is already durable. Keep sorting local:
-                        // a whole-file rewrite would erase independent delivery
-                        // rows and could resurrect a transcript deleted mid-turn.
-                    }
-
-                    // M16-D2: ContextManager owns production prompt
-                    // compaction. Keep the user-facing session history raw
-                    // here; rewriting it through the legacy in-memory
-                    // compactor would create a second model-context truth and
-                    // force a stale rebuild over the compacted context ledger.
                 }
 
                 // M8.10-A: thread the committed assistant seq into the
@@ -9613,219 +8470,51 @@ impl SessionActor {
                     }
                 }
 
-                // Send reply
-                let content = display_incomplete(strip_think_tags(&final_content), incomplete);
-                let is_cron = inbound.channel == "system" && inbound.sender_id == "cron";
-                let is_silent = content.trim().is_empty()
-                    || content.contains("[SILENT]")
-                    || content.contains("[NO_CHANGE]");
-
-                if turn_persistence_error.is_some() || incomplete || !(is_cron && is_silent) {
-                    let display_content = if content.trim().is_empty() && !is_cron {
-                        tracing::warn!(session = %self.session_key, "LLM returned empty content, sending fallback");
-                        "(The model returned an empty response. Please try again.)".to_string()
-                    } else {
-                        content
-                            .trim_start()
-                            .strip_prefix("[SILENT]")
-                            .or_else(|| content.trim_start().strip_prefix("[NO_CHANGE]"))
-                            .unwrap_or(&content)
-                            .to_string()
-                    };
-
-                    // Prepend thinking content when show_thinking is enabled
-                    let display_content = if self.user_status_config.show_thinking {
-                        let prefix =
-                            format_thinking_prefix(conv_response.reasoning_content.as_deref());
-                        format!("{prefix}{display_content}")
-                    } else {
-                        display_content
-                    };
-
-                    // The legacy "⬆️ Earlier task completed:" prefix was
-                    // dropped because users misread it — the wording sounded
-                    // like a stray prior reply when it actually meant "I
-                    // also processed your follow-up below in parallel." Tool
-                    // chips and the message timeline already convey that
-                    // without confusing boilerplate. The `overflow_served`
-                    // flag stays in scope so a future UI surface can render
-                    // a richer indicator if needed.
-                    let _ = overflow_served;
-
-                    // Append annotation as last line for non-API channels
-                    let display_content = if self.channel != "api" {
-                        if let Some(model) = completion_meta.get("model").and_then(|v| v.as_str()) {
-                            let tok_in = completion_meta
-                                .get("tokens_in")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let tok_out = completion_meta
-                                .get("tokens_out")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let secs = completion_meta
-                                .get("duration_s")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            format!(
-                                "{display_content}\n\n{}",
-                                format_annotation(model, tok_in, tok_out, secs)
+                let annotation =
+                    completion_meta
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(|model| {
+                            let num = |key: &str| {
+                                completion_meta
+                                    .get(key)
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                            };
+                            (
+                                model.to_string(),
+                                num("tokens_in"),
+                                num("tokens_out"),
+                                num("duration_s"),
                             )
-                        } else {
-                            display_content
-                        }
-                    } else {
-                        display_content
-                    };
-
-                    let display_content = append_history_persistence_warning(
-                        display_content,
-                        turn_persistence_error.as_deref(),
-                    );
-
-                    // Skip streaming edit when session is inactive — let the
-                    // reply go through proxy → pending buffer for later flush.
-                    let session_active = self.is_active().await;
-                    // Review finding #6: when an app-card tool already delivered
-                    // the reply (suppression fired in the stream forwarder),
-                    // treat the turn as already replied so we neither finish a
-                    // streamed bubble nor send conv_response.content separately.
-                    let app_reply_suppressed = turn_persistence_error.is_none()
-                        && !incomplete
-                        && stream_result
-                            .as_ref()
-                            .is_some_and(|sr| sr.suppressed_by_app_reply);
-                    let streamed = if app_reply_suppressed {
-                        true
-                    } else if session_active {
-                        if let Some(ref sr) = stream_result {
-                            if let Some(ref mid) = sr.message_id {
-                                if let Some(ref si) = self.status_indicator {
-                                    let _ = si
-                                        .channel()
-                                        .finish_stream(&self.chat_id, mid, &display_content)
-                                        .await;
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-
-                    if !streamed {
-                        // M8.10 PR #2: tag the assistant reply with the
-                        // turn's thread_id so the API channel can stamp
-                        // it onto the SSE `replace` event it emits.
-                        let mut reply_metadata = serde_json::json!({});
-                        mark_incomplete(&mut reply_metadata, incomplete);
-                        if let Some(error) = turn_persistence_error.as_deref() {
-                            mark_history_persistence_failure(&mut reply_metadata, error);
-                        }
-                        if let Some(ref tid) = client_message_id {
-                            if let Some(map) = reply_metadata.as_object_mut() {
-                                map.insert(
-                                    "thread_id".to_string(),
-                                    serde_json::Value::String(tid.clone()),
-                                );
-                            }
-                        }
-                        let _ = self
-                            .out_tx
-                            .send(OutboundMessage {
-                                channel: self.channel.clone(),
-                                chat_id: self.chat_id.clone(),
-                                content: display_content,
-                                reply_to: inbound_message_id.clone(),
-                                media: vec![],
-                                metadata: reply_metadata,
-                            })
-                            .await;
-                    }
-                }
-            }
-            Ok(ConversationOutcome::Failed(e)) => {
-                tracing::error!(session = %self.session_key, error = %e, "agent processing failed");
-                let content = format!("Error: {e}");
-                let _ = persist_terminal_reply_and_fanout(
-                    &self.session_handle,
-                    Some(&self.context_manager),
-                    &self.session_key,
-                    &self.data_dir,
-                    &self.out_tx,
-                    &self.channel,
-                    &self.chat_id,
-                    inbound_message_id.clone(),
-                    content,
-                    vec![],
+                        });
+                self.deliver_turn_reply(
+                    &inbound,
+                    &final_content,
+                    conv_response.reasoning_content.as_deref(),
+                    incomplete,
+                    annotation,
+                    turn_persistence_error.as_deref(),
+                    stream_result.as_ref(),
+                    true,
                     client_message_id.as_deref(),
                 )
                 .await;
             }
-            Err(_) => {
-                record_timeout("session_turn");
-                tracing::error!(session = %self.session_key, "session processing timed out");
-                let content = "Processing timed out. Please try again.".to_string();
-                let _ = persist_terminal_reply_and_fanout(
-                    &self.session_handle,
-                    Some(&self.context_manager),
-                    &self.session_key,
-                    &self.data_dir,
-                    &self.out_tx,
-                    &self.channel,
-                    &self.chat_id,
-                    inbound_message_id.clone(),
-                    content,
-                    vec![],
-                    client_message_id.as_deref(),
-                )
-                .await;
+            failed => {
+                self.reply_turn_failure(failed, &inbound, client_message_id.as_deref())
+                    .await;
             }
         }
 
-        self.snapshot_workspace_turn_if_needed(status_prompt, inbound_message_id.clone())
-            .await;
-        self.emit_turn_end_hook(status_prompt).await;
-
-        // Reset per-session cancellation flag so the next message starts fresh.
-        // This must happen AFTER the agent finishes, so it has had a chance to
-        // observe the shutdown signal during its iteration loop.
-        self.cancelled.store(false, Ordering::Release);
-
-        // M8.10 PR #2: tag the completion event with this turn's thread_id
-        // (= the user message's client_message_id) so ApiChannel can stamp
-        // it onto the SSE `done` payload. Applied uniformly across success,
-        // error, and timeout branches above.
-        if let Some(ref tid) = client_message_id {
-            if let Some(map) = completion_meta.as_object_mut() {
-                map.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(tid.clone()),
-                );
-            }
-        }
-        if let Some(error) = turn_persistence_error.as_deref() {
-            mark_history_persistence_failure(&mut completion_meta, error);
-        }
-
-        // Send completion marker so the API channel can close the SSE stream.
-        if self.channel == "api" {
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: completion_meta,
-                })
-                .await;
-        }
+        self.finish_turn(
+            status_prompt,
+            inbound_message_id.clone(),
+            completion_meta,
+            client_message_id.as_deref(),
+            turn_persistence_error.as_deref(),
+        )
+        .await;
     }
 
     /// Spawn a full agent task for an overflow message (with tools).
@@ -9848,19 +8537,20 @@ impl SessionActor {
             let reply_to = msg.message_id.clone();
             tokio::spawn(async move {
                 let _ = out_tx
-                    .send(OutboundMessage {
+                    .send(text_outbound(
                         channel,
                         chat_id,
-                        content: "I'm currently handling several tasks. Please wait a moment and try again.".to_string(),
+                        "I'm currently handling several tasks. Please wait a moment and try again.",
                         reply_to,
-                        media: vec![],
-                        metadata: serde_json::json!({}),
-                    })
+                        serde_json::json!({}),
+                    ))
                     .await;
             });
             return;
         }
         self.active_overflow_tasks.fetch_add(1, Ordering::Release);
+        // Released on every exit path of the spawned task below.
+        let overflow_slot = OverflowSlot(Arc::clone(&self.active_overflow_tasks));
 
         info!(
             session = %self.session_key,
@@ -9874,7 +8564,6 @@ impl SessionActor {
         let agent = Arc::clone(&self.agent);
         let session_handle = Arc::clone(&self.session_handle);
         let context_manager = Arc::clone(&self.context_manager);
-        let overflow_counter = Arc::clone(&self.active_overflow_tasks);
         let out_tx = self.out_tx.clone();
         let channel = self.channel.clone();
         let chat_id = self.chat_id.clone();
@@ -9906,45 +8595,19 @@ impl SessionActor {
         let overflow_usage_profile_id = self.usage_profile_id.clone();
 
         tokio::spawn(async move {
-            // Save user message to history first so it survives even if the
-            // primary turn or this overflow agent fails — preserves the user's
-            // query in the session log no matter what.
-            let user_msg_timestamp = chrono::Utc::now();
-            // PR A: typed user-message construction for the overflow path.
-            // The cmid is mandatory for routing the response back to the
-            // right SPA bubble — typing it here means a regression that
-            // strips it would fail to compile.
-            let mut user_msg = match overflow_client_message_id.as_deref() {
-                Some(cmid) if !cmid.is_empty() => {
-                    Message::user_with_cmid(content.clone(), octos_core::ClientMessageId::new(cmid))
-                }
-                _ => Message::user(content.clone()),
-            };
-            user_msg.timestamp = user_msg_timestamp;
-            let user_seq_for_overflow = {
-                let mut handle = session_handle.lock().await;
-                match handle.add_message_with_seq(user_msg.clone()).await {
-                    Ok(seq) => {
-                        let committed = committed_message_or_fallback(&handle, seq, &user_msg);
-                        record_context_manager_message(
-                            &context_manager,
-                            &session_key,
-                            &data_dir,
-                            &committed,
-                            seq,
-                        );
-                        Some(seq)
-                    }
-                    Err(error) => {
-                        warn!(
-                            session = %session_key,
-                            error = %error,
-                            "failed to persist overflow user message"
-                        );
-                        None
-                    }
-                }
-            };
+            let _overflow_slot = overflow_slot;
+            // Persist the user row first so the query survives any later failure.
+            let (user_seq_for_overflow, user_msg_timestamp) = persist_user_row(
+                &session_handle,
+                &context_manager,
+                &session_key,
+                &data_dir,
+                content.clone(),
+                Vec::new(),
+                overflow_client_message_id.as_deref(),
+                None,
+            )
+            .await;
 
             // Restore the overflow user-message session_result emission that
             // was removed by 14ac3f3a — without it the web client has no signal
@@ -9956,53 +8619,23 @@ impl SessionActor {
             // (api_channel.rs) only honours `_session_result` for the api
             // channel; non-api adapters (telegram/etc) ignore it harmlessly.
             if let Some(seq) = user_seq_for_overflow {
-                let mut session_result = serde_json::json!({
-                    "seq": seq,
-                    "role": "user",
-                    "content": content.clone(),
-                    "timestamp": user_msg_timestamp.to_rfc3339(),
-                    "media": Vec::<String>::new(),
-                });
-                if let Some(cmid) = overflow_client_message_id.as_deref() {
-                    session_result.as_object_mut().expect("json object").insert(
-                        "client_message_id".to_string(),
-                        serde_json::Value::String(cmid.to_string()),
-                    );
-                }
-                let mut metadata_obj = serde_json::Map::new();
-                if let Some(topic) = session_key.topic() {
-                    metadata_obj.insert(
-                        "topic".to_string(),
-                        serde_json::Value::String(topic.to_string()),
-                    );
-                }
-                metadata_obj.insert(
-                    "_history_persisted".to_string(),
-                    serde_json::Value::Bool(true),
+                let metadata = user_session_result_metadata(
+                    &session_key,
+                    seq,
+                    &content,
+                    user_msg_timestamp,
+                    overflow_client_message_id.as_deref(),
                 );
-                metadata_obj.insert("_session_result".to_string(), session_result);
-                // M8.10 PR #2: tag the user-message session_result emission
-                // with thread_id so any SSE event the API channel emits in
-                // response (e.g. when this metadata path also wraps content
-                // into a `replace`) carries the right per-cmid routing key.
-                if let Some(cmid) = overflow_client_message_id.as_deref() {
-                    metadata_obj.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(cmid.to_string()),
-                    );
-                }
-
                 let _ = send_outbound_with_timeout(
                     &session_key,
                     &out_tx,
-                    OutboundMessage {
-                        channel: channel.clone(),
-                        chat_id: chat_id.clone(),
-                        content: String::new(),
-                        reply_to: None,
-                        media: vec![],
-                        metadata: serde_json::Value::Object(metadata_obj),
-                    },
+                    text_outbound(
+                        channel.clone(),
+                        chat_id.clone(),
+                        String::new(),
+                        None,
+                        metadata,
+                    ),
                     "user_message_session_result_overflow",
                 )
                 .await;
@@ -10051,46 +8684,6 @@ impl SessionActor {
             };
             let tracker = Arc::new(TokenTracker::new());
 
-            // Matrix app-reply hook (see process_inbound for rationale).
-            let app_reply_tools: Arc<HashSet<String>> = Arc::new(
-                agent
-                    .tool_registry()
-                    .names_with_tag("app_reply")
-                    .into_iter()
-                    .collect(),
-            );
-            let channel_is_matrix = status_indicator
-                .as_ref()
-                .map(|si| si.channel().name() == "matrix")
-                .unwrap_or(false);
-            let persist_visible_status = !channel_is_matrix || app_reply_tools.is_empty();
-
-            // ── Per-overflow status indicator (own "✦ Thinking..." message) ──
-            //
-            // PR F (M8.10): bind the overflow turn's cmid to the status
-            // composer so its wire events route to the OVERFLOW
-            // bubble, not whatever sticky/primary turn the chat is
-            // currently on.
-            let status_handle = status_indicator.as_ref().map(|si| {
-                si.start_with_thread(
-                    chat_id.clone(),
-                    &content,
-                    Arc::clone(&tracker),
-                    None,
-                    &user_status_config,
-                    sender_user_id.clone(),
-                    overflow_client_message_id.clone(),
-                    persist_visible_status,
-                )
-            });
-
-            // ── Per-overflow stream reporter (own chat bubble) ──────────────
-            //
-            // M8.10 PR #2: tag every SSE payload emitted by this reporter
-            // with the overflow user's cmid so the web client can route
-            // streaming tokens to the right per-thread bubble. This is the
-            // critical bit that makes overflow stop being a special case —
-            // same code path, same events, just a different thread_id.
             let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
             let overflow_reporter: Arc<dyn octos_agent::ProgressReporter> = Arc::new(
                 crate::stream_reporter::ChannelStreamReporter::new(
@@ -10098,36 +8691,23 @@ impl SessionActor {
                 )
                 .with_thread_id(overflow_client_message_id.clone()),
             );
-
-            // Spawn stream forwarder — edits its OWN message, not the primary's
-            let stream_forwarder = if let Some(ref si) = status_indicator {
-                let fwd_channel = Arc::clone(si.channel());
-                let cancel_status = status_handle.as_ref().map(|h| Arc::clone(&h.cancelled));
-                let status_msg_id = status_handle.as_ref().map(|h| Arc::clone(&h.status_msg_id));
-                let op_updater = status_handle.as_ref().map(|h| h.operation_updater());
-                Some(crate::stream_reporter::spawn_stream_forwarder(
-                    stream_rx,
-                    fwd_channel,
-                    chat_id.clone(),
-                    cancel_status,
-                    status_msg_id,
-                    active_sessions.clone(),
-                    session_key.clone(),
-                    sender_user_id.clone(),
-                    op_updater,
-                    // #649 follow-up (rapid-fire): each overflow turn
-                    // captures its OWN cmid up front so its stream
-                    // forwarder stamps every outbound with it. Without
-                    // this, 5 concurrent rapid-fire overflow forwarders
-                    // fight over the shared sticky map and collapse onto
-                    // the bubble of whichever turn arrived last.
-                    overflow_client_message_id.clone(),
-                    Arc::clone(&app_reply_tools),
-                ))
-            } else {
-                drop(stream_rx);
-                None
-            };
+            // Each overflow turn gets its own bubble and forwarder, stamped
+            // with its own cmid so rapid-fire turns never collapse together.
+            let (status_handle, stream_forwarder) = start_turn_status(
+                status_indicator.as_ref(),
+                &agent,
+                stream_rx,
+                &chat_id,
+                &content,
+                &tracker,
+                None,
+                &user_status_config,
+                &sender_user_id,
+                &overflow_client_message_id,
+                &active_sessions,
+                &session_key,
+                false,
+            );
 
             // ── Run agent with task-local reporter override ─────────────────
             //
@@ -10180,78 +8760,18 @@ impl SessionActor {
             if let Some(conv_response) =
                 result.as_ref().ok().and_then(ConversationOutcome::response)
             {
-                let overflow_model = conv_response
-                    .provider_metadata
-                    .as_ref()
-                    .map(|meta| meta.model.clone());
-                let overflow_cost = conv_response.estimated_spend_usd.or_else(|| {
-                    overflow_model
-                        .as_deref()
-                        .and_then(model_pricing)
-                        .map(|pricing| {
-                            // Prefer the authoritative per-slot cache lane; fall back
-                            // to the label guess only if no metadata was carried.
-                            match conv_response.provider_metadata.as_ref() {
-                                Some(meta) => pricing.cost_with_cache_for_metadata(
-                                    meta,
-                                    conv_response.token_usage.input_tokens,
-                                    conv_response.token_usage.output_tokens,
-                                    conv_response.token_usage.cache_read_tokens,
-                                    conv_response.token_usage.cache_write_tokens,
-                                ),
-                                None => pricing.cost_with_cache_for_provider(
-                                    "",
-                                    overflow_model.as_deref().unwrap_or(""),
-                                    conv_response.token_usage.input_tokens,
-                                    conv_response.token_usage.output_tokens,
-                                    conv_response.token_usage.cache_read_tokens,
-                                    conv_response.token_usage.cache_write_tokens,
-                                ),
-                            }
-                        })
-                });
-                overflow_session_usage.fold_run(
-                    u64::from(conv_response.token_usage.input_tokens),
-                    u64::from(conv_response.token_usage.output_tokens),
-                    overflow_cost,
-                );
-                if let Some(ledger) = overflow_usage_ledger.as_ref() {
-                    let event = UsageEvent::completed_run(
-                        overflow_usage_profile_id.clone(),
-                        session_key.to_string(),
-                        uuid::Uuid::now_v7().to_string(),
-                        conv_response
-                            .provider_metadata
-                            .as_ref()
-                            .map(|meta| meta.provider.clone()),
-                        overflow_model,
-                        conv_response
-                            .provider_metadata
-                            .as_ref()
-                            .and_then(|meta| meta.endpoint.clone()),
-                        u64::from(conv_response.token_usage.input_tokens),
-                        u64::from(conv_response.token_usage.output_tokens),
-                        overflow_cost,
-                        if overflow_cost.is_some() {
-                            UsageCostSource::CatalogEstimate
-                        } else {
-                            UsageCostSource::Unavailable
-                        },
-                        channel.clone(),
-                        Some("speculative_overflow".to_string()),
-                    )
-                    .with_cache_read_tokens(u64::from(conv_response.token_usage.cache_read_tokens))
-                    .with_cache_write_tokens(u64::from(
-                        conv_response.token_usage.cache_write_tokens,
-                    ));
-                    if let Err(error) = ledger.record(event).await {
-                        warn!(
-                            session = %session_key,
-                            error = %error,
-                            "failed to record overflow usage event"
-                        );
-                    }
-                }
+                record_run_usage(
+                    &overflow_session_usage,
+                    overflow_usage_ledger.as_ref(),
+                    &overflow_usage_profile_id,
+                    &session_key,
+                    &channel,
+                    conv_response,
+                    None,
+                    None,
+                    Some("speculative_overflow"),
+                )
+                .await;
             }
 
             // If a slash command was handled while this overflow task was
@@ -10262,22 +8782,17 @@ impl SessionActor {
                     session = %session_key,
                     "overflow task cancelled by command, suppressing response"
                 );
-                if let Some(notice) =
-                    snapshot_workspace_turn_for_path(&session_key, user_workspace.clone(), &content)
-                        .await
-                {
-                    emit_workspace_snapshot_notice(
-                        &out_tx,
-                        &channel,
-                        &chat_id,
-                        overflow_reply_to.clone(),
-                        sender_user_id.as_deref(),
-                        notice,
-                    )
-                    .await;
-                }
-                // Still decrement and return — skip sending any reply.
-                overflow_counter.fetch_sub(1, Ordering::Release);
+                snapshot_workspace_turn_and_notify(
+                    &session_key,
+                    user_workspace.clone(),
+                    &content,
+                    &out_tx,
+                    &channel,
+                    &chat_id,
+                    overflow_reply_to.clone(),
+                    sender_user_id.as_deref(),
+                )
+                .await;
                 return;
             }
 
@@ -10295,35 +8810,24 @@ impl SessionActor {
                     // user to retry serially instead of dropping silently.
                     if conv_response.pending_approval.is_some() {
                         let _ = out_tx
-                            .send(OutboundMessage {
-                                channel: channel.clone(),
-                                chat_id: chat_id.clone(),
-                                content: "This request needs a human approval, which is not \
+                            .send(text_outbound(
+                                channel.clone(),
+                                chat_id.clone(),
+                                "This request needs a human approval, which is not \
                                           supported for concurrent turns. Please send it again \
-                                          after the current turn finishes."
-                                    .to_string(),
-                                reply_to: None,
-                                media: vec![],
-                                metadata: serde_json::json!({}),
-                            })
+                                          after the current turn finishes.",
+                                None,
+                                serde_json::json!({}),
+                            ))
                             .await;
-                        // Decrement before the early return, like the
-                        // workspace-snapshot path above. Otherwise this
-                        // speculative-overflow task leaks an active-task slot,
-                        // permanently inflating the counter and eventually
-                        // blocking master continuations / new overflow turns.
-                        overflow_counter.fetch_sub(1, Ordering::Release);
                         return;
                     }
-                    let final_content = if incomplete {
-                        conv_response.content.clone()
-                    } else {
-                        finalize_assistant_content(
-                            &session_key,
-                            &user_workspace,
-                            &conv_response.content,
-                        )
-                    };
+                    let final_content = turn_final_content(
+                        &session_key,
+                        &user_workspace,
+                        &conv_response,
+                        incomplete,
+                    );
                     // Save ONLY the final assistant reply to session history.
                     // Intermediate tool_call/tool_result messages are NOT saved
                     // to avoid tool_call ID collisions when multiple overflow
@@ -10351,38 +8855,27 @@ impl SessionActor {
                     // mis-binds the reply under Q5's bubble on reload.
                     // Mirrors PR #739's BackgroundResult fix for the
                     // speculative-overflow code path.
-                    let mut final_reply = match overflow_client_message_id.as_deref() {
-                        Some(tid) if !tid.is_empty() => Message::assistant_with_thread(
-                            final_content.clone(),
-                            octos_core::ThreadId::new(tid),
+                    let thread_id = match overflow_client_message_id.as_deref() {
+                        Some(tid) if !tid.is_empty() => tid.to_string(),
+                        // Non-API channels arrive without cmid: derive from history under
+                        // the session lock so the persist succeeds with the fail-closed
+                        // split. See `fallback_thread_id_for_assistant`.
+                        _ => fallback_thread_id_for_assistant(
+                            &session_handle.lock().await.session().messages,
                         ),
-                        _ => {
-                            // PR F (M8.10): non-API channels arrive
-                            // without cmid. Derive from history under
-                            // the session_handle lock so the persist
-                            // succeeds with the new-write fail-closed
-                            // split. See `fallback_thread_id_for_assistant`.
-                            let handle = session_handle.lock().await;
-                            let tid = fallback_thread_id_for_assistant(&handle.session().messages);
-                            drop(handle);
-                            Message::assistant_with_thread(
-                                final_content.clone(),
-                                octos_core::ThreadId::new(tid),
-                            )
-                        }
                     };
+                    let mut final_reply = Message::assistant_with_thread(
+                        final_content.clone(),
+                        octos_core::ThreadId::new(thread_id),
+                    );
                     final_reply.reasoning_content = conv_response.reasoning_content.clone();
                     final_reply.timestamp = final_reply_timestamp;
-                    let final_reply_for_context = final_reply.clone();
                     let committed_seq = {
                         let mut handle = session_handle.lock().await;
-                        match handle.add_message_with_seq(final_reply).await {
+                        match handle.add_message_with_seq(final_reply.clone()).await {
                             Ok(seq) => {
-                                let committed = committed_message_or_fallback(
-                                    &handle,
-                                    seq,
-                                    &final_reply_for_context,
-                                );
+                                let committed =
+                                    committed_message_or_fallback(&handle, seq, &final_reply);
                                 record_context_manager_message(
                                     &context_manager,
                                     &session_key,
@@ -10393,11 +8886,7 @@ impl SessionActor {
                                 Some(seq)
                             }
                             Err(error) => {
-                                warn!(
-                                    session = %session_key,
-                                    error = %error,
-                                    "failed to persist overflow assistant message"
-                                );
+                                warn!(session = %session_key, error = %error, "failed to persist overflow assistant message");
                                 None
                             }
                         }
@@ -10509,45 +8998,26 @@ impl SessionActor {
                         // is the primary completion's done — that one is
                         // tagged with the primary's cmid, so an overflow
                         // can render before the primary completes.
-                        if let Some(ref tid) = overflow_client_message_id {
-                            metadata.as_object_mut().expect("metadata object").insert(
-                                "thread_id".to_string(),
-                                serde_json::Value::String(tid.clone()),
-                            );
-                        }
+                        set_thread_id(&mut metadata, overflow_client_message_id.as_deref());
                         let _ = out_tx
-                            .send(OutboundMessage {
-                                channel: channel.clone(),
-                                chat_id: chat_id.clone(),
-                                content: outbound_content,
-                                reply_to: overflow_reply_to.clone(),
-                                media: vec![],
+                            .send(text_outbound(
+                                channel.clone(),
+                                chat_id.clone(),
+                                outbound_content,
+                                overflow_reply_to.clone(),
                                 metadata,
-                            })
+                            ))
                             .await;
                     }
                 }
-                Ok(ConversationOutcome::Failed(e)) => {
-                    tracing::error!(session = %session_key, error = %e, "overflow agent task failed");
-                    let content = format!("Error: {e}");
-                    let _ = persist_terminal_reply_and_fanout(
-                        &session_handle,
-                        Some(&context_manager),
-                        &session_key,
-                        &data_dir,
-                        &out_tx,
-                        &channel,
-                        &chat_id,
-                        overflow_reply_to.clone(),
-                        content,
-                        vec![],
-                        overflow_client_message_id.as_deref(),
-                    )
-                    .await;
-                }
-                Err(_) => {
-                    record_timeout("overflow_turn");
-                    let content = "Processing timed out.".to_string();
+                failed => {
+                    let content = if let Ok(ConversationOutcome::Failed(e)) = failed {
+                        tracing::error!(session = %session_key, error = %e, "overflow agent task failed");
+                        format!("Error: {e}")
+                    } else {
+                        record_timeout("overflow_turn");
+                        "Processing timed out.".to_string()
+                    };
                     let _ = persist_terminal_reply_and_fanout(
                         &session_handle,
                         Some(&context_manager),
@@ -10565,21 +9035,17 @@ impl SessionActor {
                 }
             }
 
-            if let Some(notice) =
-                snapshot_workspace_turn_for_path(&session_key, user_workspace, &content).await
-            {
-                emit_workspace_snapshot_notice(
-                    &out_tx,
-                    &channel,
-                    &chat_id,
-                    overflow_reply_to.clone(),
-                    sender_user_id.as_deref(),
-                    notice,
-                )
-                .await;
-            }
-            // Decrement active overflow counter
-            overflow_counter.fetch_sub(1, Ordering::Release);
+            snapshot_workspace_turn_and_notify(
+                &session_key,
+                user_workspace,
+                &content,
+                &out_tx,
+                &channel,
+                &chat_id,
+                overflow_reply_to.clone(),
+                sender_user_id.as_deref(),
+            )
+            .await;
         });
     }
 
@@ -10642,67 +9108,11 @@ impl SessionActor {
         };
         let is_runtime_internal_inbound = runtime_internal_inbound(&inbound);
 
-        // Acquire concurrency permit
-        let _permit = match self.semaphore.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return, // semaphore closed
-        };
-        if !self.admit_turn_incarnation(&inbound).await {
-            return;
-        }
-
-        // M8.6 per-turn worktree-missing check: the spawn-time sanitize runs
-        // exactly once when the actor is created and cached in
-        // ActorRegistry. If the workspace dir is deleted out-of-band between
-        // turns, the cached actor would otherwise serve a stale in-memory
-        // transcript whose tool calls reference state that no longer exists.
-        // Clear the transcript and recreate the workspace so the next LLM
-        // call starts from a known-empty state.
-        if !self.user_workspace.exists() {
-            warn!(
-                session = %self.session_key,
-                path = %self.user_workspace.display(),
-                "per-turn worktree check: workspace missing on disk — \
-                 clearing in-memory transcript before next LLM call"
-            );
-            {
-                let mut handle = self.session_handle.lock().await;
-                handle.clear_messages_for_unsafe_resume();
-                let messages = handle.session().messages.clone();
-                drop(handle);
-                reset_context_manager_from_history(
-                    &self.context_manager,
-                    &self.session_key,
-                    &self.data_dir,
-                    &messages,
-                );
-            }
-            if let Err(e) = std::fs::create_dir_all(&self.user_workspace) {
-                warn!(
-                    session = %self.session_key,
-                    path = %self.user_workspace.display(),
-                    "per-turn worktree check: failed to recreate workspace: {e}"
-                );
-            }
-        }
-
         let persisted_user_content =
             Self::persisted_user_content(&inbound, &image_media, &attachment_media);
-
-        if self
-            .maybe_start_forced_background_workflow(
-                &inbound,
-                &image_media,
-                &attachment_media,
-                attachment_prompt.as_deref(),
-                &persisted_user_content,
-                inbound_message_id.clone(),
-            )
-            .await
-        {
-            self.cancelled.store(false, Ordering::Release);
+        let Some(_permit) = self.admit_turn(&inbound, true).await else {
             return;
-        }
+        };
 
         // M16-D2: the production pre-turn prompt history comes from the
         // ContextManager. If the active context is over threshold this installs
@@ -10713,121 +9123,9 @@ impl SessionActor {
         self.agent.llm_provider().ensure_ready().await;
         let history: Vec<Message> = self.context_history_for_agent("pre_turn");
 
-        // Token tracker for status indicator
         let token_tracker = Arc::new(TokenTracker::new());
-
-        // Matrix app-reply hook (see process_inbound_speculative for rationale).
-        let app_reply_tools: Arc<HashSet<String>> = Arc::new(
-            self.agent
-                .tool_registry()
-                .names_with_tag("app_reply")
-                .into_iter()
-                .collect(),
-        );
-        let channel_is_matrix = self
-            .status_indicator
-            .as_ref()
-            .map(|si| si.channel().name() == "matrix")
-            .unwrap_or(false);
-        let persist_visible_status = !channel_is_matrix || app_reply_tools.is_empty();
-
-        // Start status indicator
-        //
-        // PR F (M8.10) — codex review P1 #1: bind the inbound's cmid
-        // to the status composer so its wire events route to the
-        // correct turn under rapid-fire concurrent writes.
-        let status_handle = self.status_indicator.as_ref().map(|si| {
-            let voice_transcript = inbound
-                .metadata
-                .get("voice_transcript")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-
-            si.start_with_thread(
-                self.chat_id.clone(),
-                status_prompt,
-                Arc::clone(&token_tracker),
-                voice_transcript,
-                &self.user_status_config,
-                self.sender_user_id.clone(),
-                client_message_id.clone(),
-                persist_visible_status,
-            )
-        });
-
-        // Set up progressive streaming reporter if we have a channel.
-        //
-        // M8.10 follow-up (#636): bind the inbound's `client_message_id`
-        // to the reporter (matching the speculative-overflow path at
-        // line 4006) so SSE payloads from this serial-delivery path
-        // also carry `thread_id`. Most callers of `process_inbound`
-        // are non-API channels (telegram/etc) where cmid is None, but
-        // the recovery-hint path here is also reached from the API
-        // channel and must thread cmid through for parity.
-        let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
-        let reporter = Arc::new(
-            crate::stream_reporter::ChannelStreamReporter::new(
-                stream_tx
-                    .clone()
-                    .with_cancel_flag(Arc::clone(&self.cancelled)),
-            )
-            .with_thread_id(client_message_id.clone()),
-        );
-        self.agent.set_reporter(reporter);
-
-        // Wire adaptive router status callback for failover notifications
-        if let Some(ref router) = self.adaptive_router {
-            let status_tx = stream_tx.clone();
-            router.set_status_callback(Some(Arc::new(move |message: String| {
-                status_tx.send_noncritical(
-                    crate::stream_reporter::StreamProgressEvent::LlmStatus { message },
-                );
-            })));
-        }
-
-        // Drop the original stream_tx — clones live in reporter + callback.
-        // Without this, the stream forwarder await deadlocks.
-        drop(stream_tx);
-
-        // Set provider layer on the status composer
-        if let Some(ref handle) = status_handle {
-            handle.set_provider(self.agent.provider_name(), self.agent.model_id());
-        }
-
-        // Spawn stream forwarder task — edits a channel message as text arrives.
-        // Only for channels that support message editing/streaming (Discord,
-        // Telegram, Feishu, WeCom bot). Channels without edit support (Slack,
-        // etc.) skip streaming to avoid sending duplicate messages.
-        let stream_forwarder = if let Some(ref si) = self.status_indicator {
-            let channel = Arc::clone(si.channel());
-            if channel.supports_edit() {
-                let cancel_status = status_handle.as_ref().map(|h| Arc::clone(&h.cancelled));
-                let status_msg_id = status_handle.as_ref().map(|h| Arc::clone(&h.status_msg_id));
-                let op_updater = status_handle.as_ref().map(|h| h.operation_updater());
-                Some(crate::stream_reporter::spawn_stream_forwarder(
-                    stream_rx,
-                    channel,
-                    self.chat_id.clone(),
-                    cancel_status,
-                    status_msg_id,
-                    Arc::clone(&self.active_sessions),
-                    self.session_key.clone(),
-                    self.sender_user_id.clone(),
-                    op_updater,
-                    // #649 follow-up (rapid-fire): forward this turn's
-                    // cmid so streaming chunks stamp it on the wire.
-                    client_message_id.clone(),
-                    Arc::clone(&app_reply_tools),
-                ))
-            } else {
-                drop(stream_rx);
-                None
-            }
-        } else {
-            // No channel available — drop the receiver so events are discarded
-            drop(stream_rx);
-            None
-        };
+        let (status_handle, stream_forwarder) =
+            self.begin_turn_stream(&inbound, status_prompt, &client_message_id, &token_tracker);
 
         // Process through agent (potentially long LLM call).
         //
@@ -10906,53 +9204,9 @@ impl SessionActor {
             result.is_ok()
         );
 
-        // Feed latency to the gateway-local observer + (when present)
-        // the AdaptiveRouter's per-session state machine. The gateway
-        // owns the queue_mode flip + "⚡" chat notification (preserves
-        // legacy behavior on single-provider profiles where there is no
-        // router to flip). The router (when present) owns the global
-        // AdaptiveMode flip, decoupled from the gateway-only UX so
-        // `octos serve`'s `run_standalone_turn` benefits from the same
-        // signal.
-        self.responsiveness.record(llm_latency);
-        if let Some(ref router) = self.adaptive_router {
-            let session_id = self.session_key.to_string();
-            router.record_turn_latency(&session_id, llm_latency);
-        }
-        if self.responsiveness.should_activate() {
-            warn!(
-                session = %self.session_key,
-                baseline_ms = ?self.responsiveness.baseline().map(|b| b.as_millis()),
-                latency_ms = llm_latency.as_millis(),
-                consecutive_slow = self.responsiveness.consecutive_slow_count(),
-                "sustained latency degradation detected, activating auto-protection"
-            );
-            self.responsiveness.set_active(true);
-            self.queue_mode = QueueMode::Speculative;
-            if self.adaptive_router.is_some() {
-                let _ = self.out_tx.send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: "⚡ Detected slow responses. Enabling hedge racing + speculative queue — you won't be blocked.".to_string(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: serde_json::json!({}),
-                }).await;
-            }
-        } else if self.responsiveness.should_deactivate() {
-            info!(session = %self.session_key, "provider recovered, reverting to normal mode");
-            self.responsiveness.set_active(false);
-            self.queue_mode = QueueMode::Followup;
-        }
+        self.observe_turn_latency(llm_latency).await;
 
-        // Reset reporter to silent (drop the stream sender → forwarder will finish)
-        self.agent
-            .set_reporter(Arc::new(octos_agent::SilentReporter));
-
-        // Clear adaptive router status callback
-        if let Some(ref router) = self.adaptive_router {
-            router.set_status_callback(None);
-        }
+        self.detach_turn_reporter();
 
         // Wait for stream forwarder to complete and get its result
         let stream_result = if let Some(handle) = stream_forwarder {
@@ -10980,7 +9234,7 @@ impl SessionActor {
                 .token_usage
                 .clone()
         });
-        let annotation_data: Option<(String, u32, u32, u64)> = result
+        let annotation_data: Option<(String, u64, u64, u64)> = result
             .as_ref()
             .ok()
             .and_then(ConversationOutcome::response)
@@ -10992,13 +9246,13 @@ impl SessionActor {
                         .unwrap_or_else(|| {
                             format!("{}/{}", self.agent.provider_name(), self.agent.model_id())
                         }),
-                    cr.token_usage.input_tokens,
-                    cr.token_usage.output_tokens,
+                    u64::from(cr.token_usage.input_tokens),
+                    u64::from(cr.token_usage.output_tokens),
                     llm_latency.as_secs(),
                 )
             });
         if let Some(cr) = result.as_ref().ok().and_then(ConversationOutcome::response) {
-            self.record_usage_event(cr, client_message_id.as_deref(), None)
+            self.record_usage_event(cr, client_message_id.as_deref())
                 .await;
             // Attribute this turn's real token usage so a goal continuation
             // charges its budget correctly (read by
@@ -11024,15 +9278,12 @@ impl SessionActor {
                     partial: conv_response,
                 },
             ) => {
-                let final_content = if incomplete {
-                    conv_response.content.clone()
-                } else {
-                    finalize_assistant_content(
-                        &self.session_key,
-                        &self.user_workspace,
-                        &conv_response.content,
-                    )
-                };
+                let final_content = turn_final_content(
+                    &self.session_key,
+                    &self.user_workspace,
+                    &conv_response,
+                    incomplete,
+                );
                 // Save all messages from the agent (user msg, tool calls, tool
                 // results, assistant replies) so the full context is preserved
                 // for subsequent calls.
@@ -11049,167 +9300,24 @@ impl SessionActor {
                             session.summary = Some(summary);
                         }
                     }
-
-                    // PR F (M8.10): cache the linear-channel fallback
-                    // once per turn so intermediate Assistant/Tool rows
-                    // share a stable thread_id when no `client_message_id`
-                    // is supplied. See codex's PR-F review P1 #2.
-                    let recovery_linear_fallback: Option<String> = if client_message_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .is_none()
-                    {
-                        Some(fallback_thread_id_for_assistant(&handle.session().messages))
+                    let user_row = if is_runtime_internal_inbound {
+                        TurnUserRow::Skip
                     } else {
-                        None
+                        TurnUserRow::Replace(&persisted_user_content)
                     };
-                    let mut persisted_user_message = false;
-                    for msg in &conv_response.messages {
-                        if turn_persistence_error.is_some() {
-                            break;
-                        }
-                        if is_runtime_internal_inbound
-                            && !persisted_user_message
-                            && msg.role == MessageRole::User
-                        {
-                            persisted_user_message = true;
-                            debug!(
-                                session = %self.session_key,
-                                approval_continuation = is_approval_continuation,
-                                master_continuation = is_master_continuation,
-                                "skipping durable user-row persist for internal continuation"
-                            );
-                            continue;
-                        }
-                        let message_to_save =
-                            if !persisted_user_message && msg.role == MessageRole::User {
-                                persisted_user_message = true;
-                                let mut sanitized = msg.clone();
-                                sanitized.content = persisted_user_content.clone();
-                                // Issue #738 fix: stamp the inbound's
-                                // `client_message_id` onto the persisted user
-                                // Message. The agent's `process_message`
-                                // builds the user Message with
-                                // `client_message_id: None` so without this
-                                // override, recovery turns (whose synthetic
-                                // InboundMessage carries the originating cmid
-                                // in metadata) lose the cmid before reaching
-                                // the SessionHandle — leaving the eventual
-                                // successful retry's deliverables stranded
-                                // under an orphan thread_id with no DOM bubble.
-                                if sanitized.client_message_id.is_none() {
-                                    sanitized.client_message_id = client_message_id.clone();
-                                }
-                                sanitized
-                            } else {
-                                let mut to_save = msg.clone();
-                                // Issue #740 fix: pre-stamp `thread_id` on
-                                // Assistant / Tool messages so the persisted
-                                // JSONL row is pinned to THIS turn's cmid
-                                // rather than letting `add_message_with_seq`
-                                // derive it from the most-recent user in
-                                // history (which can be a sibling rapid-fire
-                                // turn that landed in the JSONL between this
-                                // turn's user persist and assistant persist).
-                                //
-                                // PR F (M8.10): when client_message_id is
-                                // absent (linear channels), use the cached
-                                // recovery_linear_fallback so intermediate
-                                // rows pass the fail-closed split.
-                                if to_save.thread_id.is_none()
-                                    && matches!(
-                                        to_save.role,
-                                        MessageRole::Assistant | MessageRole::Tool
-                                    )
-                                {
-                                    if let Some(ref tid) = client_message_id {
-                                        if !tid.is_empty() {
-                                            to_save.thread_id = Some(tid.clone());
-                                        }
-                                    } else if let Some(ref tid) = recovery_linear_fallback {
-                                        to_save.thread_id = Some(tid.clone());
-                                    }
-                                }
-                                to_save
-                            };
-                        match handle.add_message_with_seq(message_to_save.clone()).await {
-                            Ok(seq) => {
-                                let committed =
-                                    committed_message_or_fallback(&handle, seq, &message_to_save);
-                                record_context_manager_message(
-                                    &self.context_manager,
-                                    &self.session_key,
-                                    &self.data_dir,
-                                    &committed,
-                                    seq,
-                                );
-                            }
-                            Err(e) => {
-                                turn_persistence_error = Some(format!(
-                                    "operation=intermediate_message session={} turn={} role={}: {e:#}",
-                                    self.session_key.0,
-                                    client_message_id.as_deref().unwrap_or("<linear>"),
-                                    msg.role,
-                                ));
-                                warn!(session = %self.session_key, role = ?msg.role, error = %e, "failed to persist message");
-                            }
-                        }
+                    if let Err(error) = self
+                        .persist_turn_messages(
+                            &mut handle,
+                            &conv_response.messages,
+                            user_row,
+                            &final_content,
+                            &conv_response,
+                            client_message_id.as_deref(),
+                        )
+                        .await
+                    {
+                        turn_persistence_error = Some(error);
                     }
-
-                    // The agent's ConversationResponse puts the final assistant
-                    // text in `content` but may not include it as a Message in
-                    // `messages` (EndTurn returns early without appending).
-                    // Persist it explicitly so session history is complete.
-                    if !conv_response.content.is_empty() && turn_persistence_error.is_none() {
-                        // PR A: when we know the originating cmid, build the
-                        // assistant Message via the typed constructor — that
-                        // requires the ThreadId argument at the type level so
-                        // a future regression cannot silently drop the
-                        // pre-stamp. Issue #740 fix: pre-stamp `thread_id`
-                        // from the originating turn's cmid so reload pairs
-                        // the assistant under the correct user bubble.
-                        // Sibling fix to PR #739's M8.9 recovery path.
-                        //
-                        // PR F (M8.10): linear-channel fallback when no
-                        // cmid is present. See site 1 above.
-                        let mut assistant_msg = match client_message_id.as_deref() {
-                            Some(tid) if !tid.is_empty() => Message::assistant_with_thread(
-                                final_content.clone(),
-                                octos_core::ThreadId::new(tid),
-                            ),
-                            _ => {
-                                let tid =
-                                    fallback_thread_id_for_assistant(&handle.session().messages);
-                                Message::assistant_with_thread(
-                                    final_content.clone(),
-                                    octos_core::ThreadId::new(tid),
-                                )
-                            }
-                        };
-                        assistant_msg.reasoning_content = conv_response.reasoning_content.clone();
-                        match handle.add_message_with_seq(assistant_msg.clone()).await {
-                            Ok(seq) => {
-                                let committed =
-                                    committed_message_or_fallback(&handle, seq, &assistant_msg);
-                                record_context_manager_message(
-                                    &self.context_manager,
-                                    &self.session_key,
-                                    &self.data_dir,
-                                    &committed,
-                                    seq,
-                                );
-                            }
-                            Err(e) => {
-                                turn_persistence_error = Some(format!(
-                                    "operation=final_assistant session={} turn={}: {e:#}",
-                                    self.session_key.0,
-                                    client_message_id.as_deref().unwrap_or("<linear>"),
-                                ));
-                                warn!(session = %self.session_key, error = %e, "failed to persist assistant reply");
-                            }
-                        }
-                    }
-
                     // M16-D2: ContextManager owns production prompt
                     // compaction. Keep the user-facing session history raw
                     // here; rewriting it through the legacy in-memory
@@ -11228,188 +9336,286 @@ impl SessionActor {
                     }
                 }
 
-                // Send reply — always goes to this actor's chat (no race!)
-                let content = display_incomplete(strip_think_tags(&final_content), incomplete);
-
-                let is_cron = inbound.channel == "system" && inbound.sender_id == "cron";
-                let is_silent = content.trim().is_empty()
-                    || content.contains("[SILENT]")
-                    || content.contains("[NO_CHANGE]");
-
-                if turn_persistence_error.is_some() || incomplete || !(is_cron && is_silent) {
-                    let display_content = if content.trim().is_empty() && !is_cron {
-                        tracing::warn!(session = %self.session_key, "LLM returned empty content, sending fallback");
-                        "(The model returned an empty response. Please try again.)".to_string()
-                    } else {
-                        content
-                            .trim_start()
-                            .strip_prefix("[SILENT]")
-                            .or_else(|| content.trim_start().strip_prefix("[NO_CHANGE]"))
-                            .unwrap_or(&content)
-                            .to_string()
-                    };
-
-                    // Prepend thinking content when show_thinking is enabled
-                    let display_content = if self.user_status_config.show_thinking {
-                        let prefix =
-                            format_thinking_prefix(conv_response.reasoning_content.as_deref());
-                        format!("{prefix}{display_content}")
-                    } else {
-                        display_content
-                    };
-
-                    // Append annotation as last line for non-API channels
-                    let display_content = if self.channel != "api" {
-                        if let Some((ref model, tok_in, tok_out, secs)) = annotation_data {
-                            format!(
-                                "{display_content}\n\n{}",
-                                format_annotation(model, tok_in as u64, tok_out as u64, secs)
-                            )
-                        } else {
-                            display_content
-                        }
-                    } else {
-                        display_content
-                    };
-
-                    let display_content = append_history_persistence_warning(
-                        display_content,
-                        turn_persistence_error.as_deref(),
-                    );
-
-                    // If stream forwarder already sent a message AND this session
-                    // is active, do a final edit. When inactive, skip the edit so
-                    // the reply goes through the proxy → pending buffer path.
-                    let session_active = self.is_active().await;
-                    let streamed = if session_active {
-                        if let Some(ref sr) = stream_result {
-                            if let Some(ref mid) = sr.message_id {
-                                if let Some(ref si) = self.status_indicator {
-                                    let _ = si
-                                        .channel()
-                                        .finish_stream(&self.chat_id, mid, &display_content)
-                                        .await;
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-
-                    if !streamed {
-                        // M8.10 PR #2: tag the assistant reply with the
-                        // turn's thread_id so the API channel can stamp
-                        // it onto the SSE `replace` event it emits.
-                        let mut reply_metadata = serde_json::json!({});
-                        mark_incomplete(&mut reply_metadata, incomplete);
-                        if let Some(error) = turn_persistence_error.as_deref() {
-                            mark_history_persistence_failure(&mut reply_metadata, error);
-                        }
-                        if let Some(ref tid) = client_message_id {
-                            if let Some(map) = reply_metadata.as_object_mut() {
-                                map.insert(
-                                    "thread_id".to_string(),
-                                    serde_json::Value::String(tid.clone()),
-                                );
-                            }
-                        }
-                        let _ = self
-                            .out_tx
-                            .send(OutboundMessage {
-                                channel: self.channel.clone(),
-                                chat_id: self.chat_id.clone(),
-                                content: display_content,
-                                reply_to: inbound_message_id.clone(),
-                                media: vec![],
-                                metadata: reply_metadata,
-                            })
-                            .await;
-                    }
-                }
-            }
-            Ok(ConversationOutcome::Failed(e)) => {
-                tracing::error!(session = %self.session_key, error = %e, "agent processing failed");
-                let content = format!("Error: {e}");
-                let _ = persist_terminal_reply_and_fanout(
-                    &self.session_handle,
-                    Some(&self.context_manager),
-                    &self.session_key,
-                    &self.data_dir,
-                    &self.out_tx,
-                    &self.channel,
-                    &self.chat_id,
-                    inbound_message_id.clone(),
-                    content,
-                    vec![],
+                self.deliver_turn_reply(
+                    &inbound,
+                    &final_content,
+                    conv_response.reasoning_content.as_deref(),
+                    incomplete,
+                    annotation_data,
+                    turn_persistence_error.as_deref(),
+                    stream_result.as_ref(),
+                    false,
                     client_message_id.as_deref(),
                 )
                 .await;
             }
-            Err(_) => {
-                record_timeout("session_turn");
-                tracing::error!(session = %self.session_key, "session processing timed out");
-                let content = "Processing timed out. Please try again.".to_string();
-                let _ = persist_terminal_reply_and_fanout(
-                    &self.session_handle,
-                    Some(&self.context_manager),
-                    &self.session_key,
-                    &self.data_dir,
-                    &self.out_tx,
-                    &self.channel,
-                    &self.chat_id,
-                    inbound_message_id.clone(),
-                    content,
-                    vec![],
-                    client_message_id.as_deref(),
-                )
-                .await;
+            failed => {
+                self.reply_turn_failure(failed, &inbound, client_message_id.as_deref())
+                    .await;
             }
         }
 
-        self.snapshot_workspace_turn_if_needed(status_prompt, inbound_message_id.clone())
-            .await;
-        self.emit_turn_end_hook(status_prompt).await;
-
-        // Reset per-session cancellation flag so the next message starts fresh.
-        self.cancelled.store(false, Ordering::Release);
-
-        // Send completion marker so the API channel can close the SSE stream.
-        if self.channel == "api" {
-            // M8.10 PR #2: tag the completion with the turn's thread_id
-            // so ApiChannel stamps it onto the SSE `done` payload.
-            let mut completion_metadata = serde_json::json!({"_completion": true});
-            mark_incomplete(&mut completion_metadata, incomplete);
-            if let Some(usage) = incomplete_usage {
-                mark_incomplete_usage(&mut completion_metadata, &usage);
-            }
-            if let Some(ref tid) = client_message_id {
-                if let Some(map) = completion_metadata.as_object_mut() {
-                    map.insert(
-                        "thread_id".to_string(),
-                        serde_json::Value::String(tid.clone()),
-                    );
-                }
-            }
-            if let Some(error) = turn_persistence_error.as_deref() {
-                mark_history_persistence_failure(&mut completion_metadata, error);
-            }
-            let _ = self
-                .out_tx
-                .send(OutboundMessage {
-                    channel: self.channel.clone(),
-                    chat_id: self.chat_id.clone(),
-                    content: String::new(),
-                    reply_to: None,
-                    media: vec![],
-                    metadata: completion_metadata,
-                })
-                .await;
+        let mut completion_meta = serde_json::json!({"_completion": true});
+        mark_incomplete(&mut completion_meta, incomplete);
+        if let Some(usage) = incomplete_usage {
+            mark_incomplete_usage(&mut completion_meta, &usage);
         }
+        self.finish_turn(
+            status_prompt,
+            inbound_message_id.clone(),
+            completion_meta,
+            client_message_id.as_deref(),
+            turn_persistence_error.as_deref(),
+        )
+        .await;
+    }
+}
+
+/// One turn's status bubble plus the forwarder that streams progress into it
+/// (skipped when `require_edit` and the channel cannot edit messages).
+#[allow(clippy::too_many_arguments)]
+fn start_turn_status(
+    status_indicator: Option<&Arc<StatusComposer>>,
+    agent: &Agent,
+    stream_rx: crate::stream_reporter::StreamEventReceiver,
+    chat_id: &str,
+    prompt: &str,
+    tracker: &Arc<TokenTracker>,
+    voice_transcript: Option<String>,
+    user_status_config: &UserStatusConfig,
+    sender_user_id: &Option<String>,
+    thread_id: &Option<String>,
+    active_sessions: &Arc<RwLock<ActiveSessionStore>>,
+    session_key: &SessionKey,
+    require_edit: bool,
+) -> (Option<ComposerHandle>, Option<JoinHandle<StreamResult>>) {
+    let Some(si) = status_indicator else {
+        return (None, None);
+    };
+    // Matrix app-reply hook: tools tagged "app_reply" produce GPU cards
+    // that replace the agent's text reply on capable clients. When any
+    // such tool is registered AND we're on matrix, suppress the persistent
+    // status message and final streamed text after an app-reply succeeds.
+    let app_reply_tools: Arc<HashSet<String>> = Arc::new(
+        agent
+            .tool_registry()
+            .names_with_tag("app_reply")
+            .into_iter()
+            .collect(),
+    );
+    let persist_visible_status = si.channel().name() != "matrix" || app_reply_tools.is_empty();
+    let status_handle = si.start_with_thread(
+        chat_id.to_string(),
+        prompt,
+        Arc::clone(tracker),
+        voice_transcript,
+        user_status_config,
+        sender_user_id.clone(),
+        thread_id.clone(),
+        persist_visible_status,
+    );
+    let channel = Arc::clone(si.channel());
+    if require_edit && !channel.supports_edit() {
+        return (Some(status_handle), None);
+    }
+    let forwarder = crate::stream_reporter::spawn_stream_forwarder(
+        stream_rx,
+        channel,
+        chat_id.to_string(),
+        Some(Arc::clone(&status_handle.cancelled)),
+        Some(Arc::clone(&status_handle.status_msg_id)),
+        Arc::clone(active_sessions),
+        session_key.clone(),
+        sender_user_id.clone(),
+        Some(status_handle.operation_updater()),
+        thread_id.clone(),
+        app_reply_tools,
+    );
+    (Some(status_handle), Some(forwarder))
+}
+
+/// How [`SessionActor::persist_turn_messages`] treats the turn's first user row.
+#[derive(Clone, Copy)]
+enum TurnUserRow<'a> {
+    /// Saved before the agent ran; persist any user rows verbatim.
+    AlreadyPersisted,
+    /// Runtime-internal continuation: never persist it.
+    Skip,
+    /// Persist it with this sanitized content.
+    Replace(&'a str),
+}
+
+/// Metadata announcing a durably persisted user row (`_session_result`), so the
+/// web client can route the turn's streaming events to that row's bubble.
+fn user_session_result_metadata(
+    session_key: &SessionKey,
+    seq: usize,
+    content: &str,
+    timestamp: chrono::DateTime<chrono::Utc>,
+    client_message_id: Option<&str>,
+) -> serde_json::Value {
+    let mut session_result = serde_json::json!({
+        "seq": seq,
+        "role": "user",
+        "content": content,
+        "timestamp": timestamp.to_rfc3339(),
+        "media": Vec::<String>::new(),
+    });
+    let mut metadata = serde_json::json!({});
+    if let Some(topic) = session_key.topic() {
+        metadata["topic"] = serde_json::Value::String(topic.to_string());
+    }
+    metadata["_history_persisted"] = serde_json::Value::Bool(true);
+    if let Some(cmid) = client_message_id {
+        session_result["client_message_id"] = serde_json::Value::String(cmid.to_string());
+    }
+    metadata["_session_result"] = session_result;
+    set_thread_id(&mut metadata, client_message_id);
+    metadata
+}
+
+fn set_thread_id(metadata: &mut serde_json::Value, thread_id: Option<&str>) {
+    if let (Some(tid), Some(map)) = (thread_id, metadata.as_object_mut()) {
+        map.insert(
+            "thread_id".to_string(),
+            serde_json::Value::String(tid.to_string()),
+        );
+    }
+}
+
+fn status_config_summary(cfg: &UserStatusConfig) -> String {
+    let mut lines = vec![
+        "**Status Config**".to_string(),
+        format!(
+            "Greeting: {}",
+            cfg.greeting_template.as_deref().unwrap_or("(none)")
+        ),
+        format!("Provider visible: {}", cfg.provider_visible),
+        format!("Metrics visible: {}", cfg.metrics_visible),
+        format!("Greeting duration: {}s", cfg.greeting_duration_secs),
+    ];
+    if let Some(ref words) = cfg.status_words {
+        lines.push(format!("Words: {}", words.join(", ")));
+    }
+    if let Some(ref locale) = cfg.locale {
+        lines.push(format!("Locale: {locale}"));
+    }
+    for custom in &cfg.custom_layers {
+        lines.push(format!(
+            "Custom layer `{}` (p={}): {}",
+            custom.id, custom.priority, custom.content
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Apply a `/status <subcommand>`. `Ok(reply)` means the config changed and
+/// must be saved; `Err(reply)` is a usage error that changes nothing.
+fn apply_status_command(cfg: &mut UserStatusConfig, args: &[&str]) -> Result<String, String> {
+    use crate::status_layers::{CustomLayerDef, LayerPolicy};
+    let on_off = |usage: &str| match args.get(1).copied() {
+        Some("on" | "true" | "1") => Ok(true),
+        Some("off" | "false" | "0") => Ok(false),
+        _ => Err(usage.to_string()),
+    };
+    let visible = |on: bool| if on { "visible" } else { "hidden" };
+    match args[0] {
+        "greeting" => {
+            if args.len() < 2 {
+                return Err("Usage: /status greeting <text>  (or /status greeting off)".into());
+            }
+            let text = args[1..].join(" ");
+            if text == "off" || text == "none" {
+                cfg.greeting_template = None;
+                Ok("Greeting disabled.".into())
+            } else {
+                let reply = format!("Greeting set: {text}");
+                cfg.greeting_template = Some(text);
+                Ok(reply)
+            }
+        }
+        "provider" => {
+            cfg.provider_visible = on_off("Usage: /status provider on|off")?;
+            Ok(format!("Provider layer: {}", visible(cfg.provider_visible)))
+        }
+        "metrics" => {
+            cfg.metrics_visible = on_off("Usage: /status metrics on|off")?;
+            Ok(format!("Metrics layer: {}", visible(cfg.metrics_visible)))
+        }
+        "words" => {
+            if args.len() < 2 {
+                return Err("Usage: /status words word1,word2,...".into());
+            }
+            let words: Vec<String> = args[1..]
+                .join(" ")
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if words.is_empty() {
+                cfg.status_words = None;
+                Ok("Status words reset to default.".into())
+            } else {
+                let reply = format!("Status words: {}", words.join(", "));
+                cfg.status_words = Some(words);
+                Ok(reply)
+            }
+        }
+        "add" => {
+            if args.len() < 4 {
+                return Err("Usage: /status add <id> <priority> <text>".into());
+            }
+            let id = args[1].to_string();
+            let priority: u8 = args[2]
+                .parse()
+                .map_err(|_| "Priority must be a number 0-255.".to_string())?;
+            let content = args[3..].join(" ");
+            let reply = format!("Added layer `{id}` (p={priority}): {content}");
+            cfg.custom_layers.retain(|l| l.id != id);
+            cfg.custom_layers.push(CustomLayerDef {
+                id,
+                priority,
+                policy: LayerPolicy::Fixed,
+                content,
+            });
+            Ok(reply)
+        }
+        "remove" => {
+            let id = *args.get(1).ok_or("Usage: /status remove <id>")?;
+            let before = cfg.custom_layers.len();
+            cfg.custom_layers.retain(|l| l.id != id);
+            Ok(if cfg.custom_layers.len() < before {
+                format!("Removed layer `{id}`.")
+            } else {
+                format!("No custom layer `{id}` found.")
+            })
+        }
+        "duration" => {
+            let secs = args
+                .get(1)
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or("Usage: /status duration <seconds>")?;
+            cfg.greeting_duration_secs = secs;
+            Ok(format!("Greeting duration: {secs}s"))
+        }
+        "locale" => {
+            let loc = *args.get(1).ok_or("Usage: /status locale <en|zh|auto>")?;
+            if loc == "auto" || loc == "off" {
+                cfg.locale = None;
+                Ok("Locale: auto-detect".into())
+            } else {
+                cfg.locale = Some(loc.to_string());
+                Ok(format!("Locale: {loc}"))
+            }
+        }
+        "reset" => {
+            *cfg = UserStatusConfig::default();
+            Ok("Status config reset to defaults.".into())
+        }
+        other => Err(format!(
+            "Unknown status subcommand: {other}\n\
+            Usage: /status [greeting|provider|metrics|words|add|remove|duration|locale|reset]"
+        )),
     }
 }
 

@@ -121,7 +121,7 @@ fn repository_program_keys(repo: &Path) -> Option<Vec<String>> {
 /// Overrides (`key`, empty value) for every program-launching key the
 /// repository scope of `repo` sets, or `None` when its config could not be
 /// listed at all.
-pub fn repository_program_overrides(repo: &Path) -> Option<Vec<(String, String)>> {
+pub(crate) fn repository_program_overrides(repo: &Path) -> Option<Vec<(String, String)>> {
     let keys = repository_program_keys(repo)?;
     Some(
         keys.into_iter()
@@ -139,7 +139,7 @@ pub fn repository_program_overrides(repo: &Path) -> Option<Vec<(String, String)>
 
 /// Append config overrides to `cmd` as command-scope `GIT_CONFIG_*` entries
 /// (arbitrary key characters are safe there, unlike `-c key=value`).
-pub fn apply_config_overrides(cmd: &mut Command, overrides: &[(String, String)]) {
+pub(crate) fn apply_config_overrides(cmd: &mut Command, overrides: &[(String, String)]) {
     cmd.env_remove("GIT_CONFIG_PARAMETERS");
     cmd.env("GIT_CONFIG_COUNT", overrides.len().to_string());
     for (index, (key, value)) in overrides.iter().enumerate() {

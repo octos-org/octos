@@ -62,12 +62,6 @@ impl GatewayDispatcher {
         }
     }
 
-    /// Set the dispatch profile ID for profiled session key construction.
-    pub fn with_profile_id(mut self, profile_id: Option<String>) -> Self {
-        self.dispatch_profile_id = profile_id;
-        self
-    }
-
     /// Set the data directory for per-user files (soul.md, etc.).
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.data_dir = Some(data_dir);

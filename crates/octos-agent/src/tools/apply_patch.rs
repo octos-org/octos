@@ -43,6 +43,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use super::diff_edit::{DiffLine, matches_at, pattern_lines, replacement_lines};
+use super::turn_write::{Source, TurnWriter};
 use super::{ConcurrencyClass, Tool, ToolContext, ToolResult};
 use crate::policy::{FileAccessMode, FilesystemScope};
 
@@ -85,6 +86,10 @@ struct ApplyPatchInput {
 
 #[async_trait]
 impl Tool for ApplyPatchTool {
+    fn records_turn_writes(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "apply_patch"
     }
@@ -387,6 +392,7 @@ impl ApplyPatchTool {
                         path: resolved,
                         display: path.clone(),
                         content: content.clone(),
+                        source: None,
                         op: "add",
                     }
                 }
@@ -445,6 +451,11 @@ impl ApplyPatchTool {
                         }
                         None => None,
                     };
+                    // Only retain bounded source text for native reviewed turns.
+                    let source = ctx
+                        .reporter
+                        .turn_write_sink()
+                        .and_then(|_| super::file_mutation_previous_text(current));
                     match dest {
                         Some((to_resolved, to_display)) => {
                             if overlay_entry_exists(&overlay, &to_resolved)
@@ -462,6 +473,7 @@ impl ApplyPatchTool {
                                 from_display: path.clone(),
                                 to: to_resolved,
                                 to_display,
+                                source,
                                 content: updated,
                             }
                         }
@@ -471,6 +483,7 @@ impl ApplyPatchTool {
                                 path: resolved,
                                 display: path.clone(),
                                 content: updated,
+                                source,
                                 op: "update",
                             }
                         }
@@ -522,28 +535,40 @@ impl ApplyPatchTool {
                 }
             };
 
-            let outcome: Result<AppliedOp, SectionFailure> =
-                match &section.change {
-                    PlannedChange::Write {
-                        path,
-                        display,
-                        content,
-                        op,
-                    } => write_with_parents(path, content)
-                        .await
-                        .map(|()| AppliedOp {
-                            op,
-                            created,
-                            previous_content: previous_content.clone(),
-                            display: display.clone(),
-                            from_display: None,
-                            touched: vec![path.clone()],
-                        })
-                        .map_err(|failure| SectionFailure {
-                            partial: write_failure_partial(&failure, display, path),
-                            error: failure.into_message(),
-                        }),
-                    PlannedChange::Remove { path, display } => remove_file_with_write_lease(path)
+            let outcome: Result<AppliedOp, SectionFailure> = match &section.change {
+                PlannedChange::Write {
+                    path,
+                    display,
+                    content,
+                    op,
+                    source,
+                } => write_with_parents(
+                    ctx,
+                    &self.base_dir,
+                    path,
+                    content,
+                    if *op == "add" {
+                        Source::Absent
+                    } else {
+                        Source::edited(source.as_deref())
+                    },
+                )
+                .await
+                .map(|()| AppliedOp {
+                    op,
+                    created,
+                    previous_content: previous_content.clone(),
+                    display: display.clone(),
+                    from_display: None,
+                    touched: vec![path.clone()],
+                })
+                .map_err(|failure| SectionFailure {
+                    partial: write_failure_partial(&failure, display, path),
+                    error: failure.into_message(),
+                }),
+                PlannedChange::Remove { path, display } => {
+                    TurnWriter::new(ctx, &self.base_dir, path)
+                        .remove()
                         .await
                         .map_err(|e| SectionFailure {
                             error: format!("failed to delete file: {e}"),
@@ -557,46 +582,52 @@ impl ApplyPatchTool {
                             display: display.clone(),
                             from_display: None,
                             touched: vec![path.clone()],
-                        }),
-                    PlannedChange::Move {
-                        from,
-                        from_display,
-                        to,
-                        to_display,
-                        content,
-                    } => {
-                        async {
-                            write_with_parents(to, content).await.map_err(|failure| {
-                                SectionFailure {
-                                    partial: write_failure_partial(&failure, to_display, to),
-                                    error: failure.into_message(),
-                                }
+                        })
+                }
+                PlannedChange::Move {
+                    from,
+                    from_display,
+                    to,
+                    to_display,
+                    content,
+                    source,
+                } => {
+                    async {
+                        write_with_parents(ctx, &self.base_dir, to, content, Source::Absent)
+                            .await
+                            .map_err(|failure| SectionFailure {
+                                partial: write_failure_partial(&failure, to_display, to),
+                                error: failure.into_message(),
                             })?;
-                            remove_file_with_write_lease(from).await.map_err(|e| SectionFailure {
-                            error: format!(
-                                "wrote {to_display} but failed to remove {from_display}: {e}"
-                            ),
-                            // The destination fully exists even though the
-                            // section did not complete — report it so the
-                            // result never claims an unchanged workspace.
-                            partial: vec![PartialPath {
-                                display: to_display.clone(),
-                                resolved: to.clone(),
-                                note: PARTIAL_WRITTEN,
-                            }],
-                        })?;
-                            Ok(AppliedOp {
-                                op: "move",
-                                created,
-                                previous_content: previous_content.clone(),
-                                display: to_display.clone(),
-                                from_display: Some(from_display.clone()),
-                                touched: vec![from.clone(), to.clone()],
-                            })
-                        }
-                        .await
+                        TurnWriter::new(ctx, &self.base_dir, from)
+                            .with_source(Source::edited(source.as_deref()))
+                            .remove()
+                            .await
+                            .map_err(|e| SectionFailure {
+                                error: format!(
+                                    "wrote {to_display} but failed to remove {from_display}: {e}"
+                                ),
+                                // The destination fully exists even though the
+                                // section did not complete — report it so the
+                                // result never claims an unchanged workspace.
+                                partial: vec![PartialPath {
+                                    display: to_display.clone(),
+                                    resolved: to.clone(),
+                                    note: PARTIAL_WRITTEN,
+                                }],
+                            })?;
+                        Ok(AppliedOp {
+                            op: "move",
+                            created,
+                            previous_content: previous_content.clone(),
+                            display: to_display.clone(),
+                            from_display: Some(from_display.clone()),
+                            touched: vec![from.clone(), to.clone()],
+                        })
                     }
-                };
+                    .await
+                }
+            };
 
             if let Some(cache) = ctx.file_state_cache.as_ref() {
                 for path in &candidates {
@@ -695,23 +726,25 @@ fn write_failure_partial(failure: &WriteFailure, display: &str, path: &Path) -> 
     }
 }
 
-async fn remove_file_with_write_lease(path: &Path) -> std::io::Result<()> {
-    let path = path.to_owned();
-    super::spawn_file_write(move || std::fs::remove_file(path))
-        .await
-        .map_err(std::io::Error::other)?
-}
-
 /// Create parent directories and write `content` through the shared
 /// `O_NOFOLLOW` writer.
-async fn write_with_parents(path: &Path, content: &str) -> Result<(), WriteFailure> {
+async fn write_with_parents(
+    ctx: &ToolContext,
+    base: &Path,
+    path: &Path,
+    content: &str,
+    source: Source<'_>,
+) -> Result<(), WriteFailure> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
             WriteFailure::Parents(format!("failed to create parent directories: {e}"))
         })?;
     }
-    super::write_no_follow(path, content.as_bytes())
+    TurnWriter::new(ctx, base, path)
+        .with_source(source)
+        .write(content, None)
         .await
+        .map(|_| ())
         .map_err(|e| WriteFailure::Write(format!("failed to write file: {e}")))
 }
 
@@ -779,6 +812,7 @@ enum PlannedChange {
         display: String,
         content: String,
         op: &'static str,
+        source: Option<String>,
     },
     /// Remove the file at `path`.
     Remove { path: PathBuf, display: String },
@@ -789,6 +823,7 @@ enum PlannedChange {
         to: PathBuf,
         to_display: String,
         content: String,
+        source: Option<String>,
     },
 }
 

@@ -16,12 +16,18 @@
 //! folder lives as long as the session and is removed when the session is
 //! deleted.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::{DateTime, Utc};
 use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[cfg(feature = "api")]
+pub(crate) mod connector_grants;
+pub(crate) mod connector_revisions;
 
 const CHATS_DIR: &str = "chats";
 const CHAT_WORKSPACES_DIR: &str = "chat-workspaces";
@@ -92,8 +98,19 @@ pub(crate) const CHAT_TOOLS: &[&str] = &[
     "run_tool",
 ];
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConnectorGrant {
+    pub(crate) incarnation: Uuid,
+    pub(crate) binding: Uuid,
+    pub(crate) tools: BTreeSet<String>,
+}
+
+pub(crate) type ConnectorGrants = BTreeMap<String, ConnectorGrant>;
+
 #[derive(Serialize, Deserialize)]
 struct ChatRecord {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    connector_grants: ConnectorGrants,
     session_id: String,
     profile_id: String,
     created_at: DateTime<Utc>,
@@ -161,6 +178,16 @@ fn profile_folder_name(profile_id: &str) -> String {
 
 fn server_root() -> Option<PathBuf> {
     layout_read().server_root.clone()
+}
+
+/// Pin the server-wide hidden directory before allocating any private records
+/// under it. Callers may use dot-prefixed control directories alongside the
+/// hashed Chat profile names.
+#[cfg(feature = "api")]
+pub(crate) fn pinned_server_root() -> std::io::Result<PathBuf> {
+    let root = server_root().ok_or_else(|| std::io::Error::other("server state not configured"))?;
+    track_populated_server_root(&root)?;
+    Ok(root)
 }
 
 fn server_profile_root(profile_id: &str) -> Option<PathBuf> {
@@ -449,110 +476,8 @@ fn heal_missing_folder(folder: &Path, command_roots: &[PathBuf]) -> Result<bool,
     ))
 }
 
-#[cfg(all(test, feature = "api"))]
-mod fixture_lock {
-    use std::{sync::Condvar, thread::ThreadId};
-
-    /// One process-wide lock for every test that touches the process-global
-    /// hidden-folder registration (`reserved_folders` and the chat layout).
-    /// Reentrant on the holding thread so a test that serializes its whole
-    /// body can still create nested fixture guards; distinct tests serialize
-    /// (T-0677: the separate std and tokio locks let a ui test wrap a command
-    /// while a server-root test had replaced its own root, so the wrap
-    /// validated a changed foreign root and refused).
-    ///
-    /// These tests run on `#[tokio::test]`'s current-thread runtime, so all
-    /// acquisitions of one test happen on one OS thread; a multi-thread test
-    /// flavor would move a task between threads and must not be used here.
-    pub struct FixtureLock {
-        state: std::sync::Mutex<(Option<ThreadId>, usize)>,
-        released: Condvar,
-    }
-
-    pub struct FixtureGuard(&'static FixtureLock);
-
-    impl FixtureLock {
-        pub const fn new() -> Self {
-            Self {
-                state: std::sync::Mutex::new((None, 0)),
-                released: Condvar::new(),
-            }
-        }
-
-        pub fn acquire(&'static self) -> FixtureGuard {
-            let current = std::thread::current().id();
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            loop {
-                match *state {
-                    (None, _) => {
-                        *state = (Some(current), 1);
-                        return FixtureGuard(self);
-                    }
-                    (Some(owner), depth) if owner == current => {
-                        *state = (Some(owner), depth + 1);
-                        return FixtureGuard(self);
-                    }
-                    _ => {
-                        state = self
-                            .released
-                            .wait(state)
-                            .unwrap_or_else(|error| error.into_inner());
-                    }
-                }
-            }
-        }
-
-        fn release(&self) {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let (Some(owner), depth) = *state else {
-                return;
-            };
-            if depth > 1 {
-                *state = (Some(owner), depth - 1);
-            } else {
-                *state = (None, 0);
-                self.released.notify_one();
-            }
-        }
-    }
-
-    impl Drop for FixtureGuard {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
-}
-
-#[cfg(all(test, feature = "api"))]
-static HIDDEN_FIXTURE_LOCK: fixture_lock::FixtureLock = fixture_lock::FixtureLock::new();
-
-/// Serialize a whole test against every other fixture that touches the
-/// process-global hidden-folder registration.
-#[cfg(all(test, feature = "api"))]
-pub(crate) fn hidden_fixture_lock() -> fixture_lock::FixtureGuard {
-    HIDDEN_FIXTURE_LOCK.acquire()
-}
-
-#[cfg(all(test, feature = "api"))]
-pub(crate) struct HiddenFixtureGuard {
-    root: PathBuf,
-    // Layout, reserved folders and root identities are process-global. One
-    // fixture at a time prevents another async test from populating or moving
-    // this fixture's root between wrapping and execution.
-    _lock: fixture_lock::FixtureGuard,
-}
-
-#[cfg(all(test, feature = "api"))]
-pub(crate) fn hidden_fixture_guard(root: &Path) -> HiddenFixtureGuard {
-    HiddenFixtureGuard {
-        root: canonical_dir(root),
-        _lock: hidden_fixture_lock(),
-    }
-}
-
 /// T-0700: a lock-free cleanup handle for fixture-built profile runtimes.
-/// [`HiddenFixtureGuard`] serializes the whole test through the global
-/// fixture lock; a test that only bootstraps a profile runtime writes no
+/// A test that only bootstraps a profile runtime writes no
 /// shared singletons — its registrations are keyed per profile — so it needs
 /// only the drop-time cleanup. Holding this until after the tempdir would
 /// drop closes the leak: another test's backend never meets a registered
@@ -608,20 +533,6 @@ fn cleanup_registered_under(root: &Path) {
         if canonical_dir(&folder).starts_with(root) {
             reserved.remove(&folder);
         }
-    }
-}
-
-#[cfg(all(test, feature = "api"))]
-pub(crate) fn tempdir_with_hidden_guard() -> (tempfile::TempDir, HiddenFixtureGuard) {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let guard = hidden_fixture_guard(temp.path());
-    (temp, guard)
-}
-
-#[cfg(all(test, feature = "api"))]
-impl Drop for HiddenFixtureGuard {
-    fn drop(&mut self) {
-        cleanup_registered_under(&self.root);
     }
 }
 
@@ -828,11 +739,7 @@ fn creation_root(data_dir: &Path, profile_id: &str) -> std::io::Result<PathBuf> 
         return Ok(root.clone());
     }
     if let Some(root) = server_profile_root(profile_id) {
-        let server_root = server_root().expect("server_profile_root implies server_root");
-        // Once a profile can create a chat here, disappearance no longer proves
-        // the root was empty. Validate and pin the populated identity before
-        // caching this profile's mapping.
-        track_populated_server_root(&server_root)?;
+        pinned_server_root()?;
         layout_write()
             .profile_server_roots
             .insert(profile_dir, root.clone());
@@ -869,9 +776,14 @@ pub(crate) fn create(
     } else {
         private_dir(&root, true)?;
     }
+    let _locked = connector_grants::lock_records(&root)?;
+    if let Some(existing) = lookup(data_dir, session_id)? {
+        return Ok(existing);
+    }
     let name = folder_name(data_dir, session_id);
     private_dir(&root.join(&name), false)?;
     let record = serde_json::to_vec(&ChatRecord {
+        connector_grants: Default::default(),
         session_id: session_id.0.clone(),
         profile_id: profile_id.to_owned(),
         created_at: Utc::now(),
@@ -1237,30 +1149,49 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
         return Ok(());
     }
     let candidates = record_candidates(data_dir, session_id);
-    let mut present = 0;
-    for (_root, path) in &candidates {
-        let named = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ChatRecord>(&bytes).ok());
-        if named.is_some_and(|record| record.session_id != session_id.0) {
-            return Err(unusable("its record names another session"));
-        }
-        if path.try_exists()? {
-            present += 1;
+    let mut present = None;
+    for (root, path) in &candidates {
+        if path.try_exists()? && present.replace((root, path)).is_some() {
+            return Err(unusable("its record exists in multiple chat roots"));
         }
     }
-    if present > 1 {
-        return Err(unusable("its record exists in multiple chat roots"));
-    }
-    for (_root, path) in candidates {
+    // A delivered-text edit scope sits beside each record and goes with it.
+    let forget_edit_scopes = || -> std::io::Result<()> {
         #[cfg(unix)]
-        match std::fs::remove_file(path.with_extension("edit-scope")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            result => result?,
+        for (_, path) in &candidates {
+            match std::fs::remove_file(path.with_extension("edit-scope")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
         }
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            result => result?,
+        Ok(())
+    };
+    let Some((root, path)) = present else {
+        return forget_edit_scopes();
+    };
+    let _locked = connector_grants::lock_records(root)?;
+    for (_, other) in &candidates {
+        if other != path && other.try_exists()? {
+            return Err(unusable("its record exists in multiple chat roots"));
+        }
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return forget_edit_scopes(),
+        Err(error) => return Err(error),
+    };
+    let record = serde_json::from_slice::<ChatRecord>(&bytes).ok();
+    if record
+        .as_ref()
+        .is_some_and(|record| record.session_id != session_id.0)
+    {
+        return Err(unusable("its record names another session"));
+    }
+    std::fs::remove_file(path)?;
+    forget_edit_scopes()?;
+    if let Some(record) = record {
+        for grant in record.connector_grants.into_values() {
+            connector_grants::cancel(grant.incarnation);
         }
     }
     Ok(())

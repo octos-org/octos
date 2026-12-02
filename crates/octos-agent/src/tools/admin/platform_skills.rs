@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{AdminApiContext, Tool, ToolResult};
 
-pub struct PlatformSkillsTool {
+pub(crate) struct PlatformSkillsTool {
     ctx: Arc<AdminApiContext>,
 }
 

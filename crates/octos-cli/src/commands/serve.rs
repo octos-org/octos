@@ -494,34 +494,6 @@ pub struct ServeCommand {
     /// Disable automatic retry on transient errors.
     #[arg(long)]
     pub no_retry: bool,
-
-    /// ── swarm ── (M7.6 contract-authoring dashboard)
-    /// Backend transport for the swarm agent. When unset the
-    /// `/api/swarm/*` endpoints return 503 (legacy opt-out behaviour).
-    /// `stdio` (MCP subprocess) and `cli` (one-shot headless CLI, e.g.
-    /// `claude -p` / `codex exec`) pair with `--swarm-backend-cmd`;
-    /// `http` pairs with `--swarm-backend-url`.
-    #[arg(long, value_name = "stdio|http|cli")]
-    pub swarm_backend: Option<String>,
-
-    /// Agent executable (e.g. `claude`). Required when
-    /// `--swarm-backend stdio` or `cli` is set. Forwarded to
-    /// [`octos_agent::tools::mcp_agent::StdioMcpAgent`] /
-    /// [`octos_agent::tools::mcp_agent::CliAgentBackend`].
-    #[arg(long, value_name = "CMD")]
-    pub swarm_backend_cmd: Option<String>,
-
-    /// Arguments passed to the backend executable before the prompt
-    /// (comma-separated, e.g. `-p` or `exec,--json`). Applies to the
-    /// `stdio` and `cli` backends.
-    #[arg(long, value_name = "ARGS", value_delimiter = ',')]
-    pub swarm_backend_args: Vec<String>,
-
-    /// HTTPS URL for a remote MCP agent. Required when
-    /// `--swarm-backend http` is set. Forwarded to
-    /// [`octos_agent::tools::mcp_agent::HttpMcpAgent`].
-    #[arg(long, value_name = "URL")]
-    pub swarm_backend_url: Option<String>,
 }
 
 /// Wire a `task_query_store` when AppUI sessions run in this process: stdio
@@ -1735,7 +1707,8 @@ impl ServeCommand {
                 // Per-project session storage (opt-in, default off). When set,
                 // a cwd-hinted AppUi session's transcript store relocates to
                 // `<cwd>/.octos`; no-hint/gateway sessions are unaffected.
-                .with_sessions_in_cwd(config.appui.sessions_in_cwd),
+                .with_sessions_in_cwd(config.appui.sessions_in_cwd)
+                .with_browser_view(&config.browser_view)?,
         );
 
         let (http_listener, effective_serve_port) = match self.listen_fd {
@@ -1791,11 +1764,9 @@ impl ServeCommand {
         let solo_in_process = (solo_login_enabled_flag || self.host_managed)
             && config.mode == crate::config::DeploymentMode::Local;
 
-        let bridge_js_path = data_dir.join("whatsapp-bridge").join("bridge.js");
         let process_manager = Arc::new(
             crate::process_manager::ProcessManager::new(profile_store.clone())
                 .with_solo_in_process(solo_in_process)
-                .with_bridge_js(bridge_js_path)
                 // Host-managed: gateways never start, and the host token
                 // stays out of every child's reach.
                 .with_serve_config(
@@ -1936,28 +1907,7 @@ impl ServeCommand {
         let credential_pool_init = primary_runtime.and_then(|rt| rt.credential_pool.clone());
         let content_classifier_init = primary_runtime.and_then(|rt| rt.content_classifier.clone());
 
-        // ── swarm ──────────────────────────────────────────────────
-        // F-010: construct an MCP backend + SwarmState when the
-        // `--swarm-backend` flag is set. Absent flag → stays `None` and
-        // every `/api/swarm/*` endpoint returns 503 (legacy behaviour).
-        // `stdio` pairs with `--swarm-backend-cmd <path>`; `http` pairs
-        // with `--swarm-backend-url <url>`.
         let harness_sink_init = std::env::var("OCTOS_HARNESS_EVENT_SINK").ok();
-        // #713: pass `config.tool_policy` so the swarm dispatch policy
-        // mirrors the operator's native tool-policy denylist. Cloned
-        // here because `config` is borrowed for the rest of init.
-        let swarm_state_init = Self::build_swarm_state_from_flags(
-            self.swarm_backend.as_deref(),
-            self.swarm_backend_cmd.as_deref(),
-            &self.swarm_backend_args,
-            self.swarm_backend_url.as_deref(),
-            &data_dir,
-            broadcaster.clone(),
-            harness_sink_init.clone(),
-            config.tool_policy.clone(),
-        )
-        .await
-        .wrap_err("failed to build swarm state")?;
 
         // Issue #1001 follow-up: in-memory signed-preview token cache.
         // Issue #1009: construct the cache first so we can spawn the
@@ -2100,12 +2050,6 @@ impl ServeCommand {
             content_catalog_mgr: Some(Arc::new(
                 crate::content_catalog::ContentCatalogManager::new(profile_store.clone()),
             )),
-            // ── swarm ──────────────────────────────────────────────
-            // F-010: populated when the operator opts in via
-            // `--swarm-backend`. Absent flag → `None` and handlers
-            // return 503 (legacy behaviour). See
-            // `crates/octos-cli/src/api/swarm.rs`.
-            swarm_state: swarm_state_init,
             // Harness JSONL event sink — wired from the
             // `OCTOS_HARNESS_EVENT_SINK` env var when the caller wants
             // review decisions and swarm dispatch events persisted (see
@@ -2203,8 +2147,13 @@ impl ServeCommand {
         // until serve exits. Without `serve.im` nothing here runs.
         let _serve_im = match config.serve.as_ref().filter(|serve| !serve.im.is_empty()) {
             Some(serve) => Some(
-                crate::api::ui_protocol_transport::start_serve_im(&state, &serve.im, &data_dir)
-                    .await?,
+                crate::api::ui_protocol_transport::start_serve_im(
+                    &state,
+                    &serve.im,
+                    &data_dir,
+                    self.web_url.as_deref(),
+                )
+                .await?,
             ),
             None => None,
         };
@@ -2588,152 +2537,5 @@ impl ServeCommand {
         // tasks. Returning lets main drop the asynchronous log writer's
         // guard; process::exit would discard the queued cleanup records.
         serve_result.wrap_err("HTTP serve loop failed")
-    }
-
-    /// F-010: construct an `Option<Arc<SwarmState>>` from the
-    /// `--swarm-backend*` CLI flags. Returns `Ok(None)` when no
-    /// `--swarm-backend` is set (legacy opt-out — handlers return 503).
-    /// Returns an error when the flag combination is invalid (e.g.
-    /// `--swarm-backend stdio` without `--swarm-backend-cmd`).
-    ///
-    /// Takes the flag slices by `&str` instead of `&self` so the caller
-    /// can invoke this helper after partially moving other fields out
-    /// of `self` during the main init flow.
-    ///
-    /// `tool_policy` (`config.tool_policy`) is folded into the swarm's
-    /// production [`octos_swarm::DispatchPolicy`] via
-    /// [`octos_swarm::DispatchPolicy::from_agent_gates`]. The
-    /// resulting policy reproduces two of the workspace-level gates
-    /// the native side already applies:
-    ///
-    /// - **tool-name policy** — same `config.tool_policy` value the
-    ///   per-profile `ProfileRuntime::tool_specs` registry is
-    ///   filtered with at bootstrap.
-    /// - **injection-env denylist** — the workspace-shared
-    ///   [`octos_agent::sandbox::BLOCKED_ENV_VARS`] set the agent's
-    ///   sandbox + MCP subprocess paths use to scrub child env.
-    ///
-    /// Approval bridge, sandbox-required, and per-skill manifest env
-    /// allowlists are intentionally not mirrored here — see
-    /// [`octos_swarm::DispatchPolicy::from_agent_gates`] rustdoc for
-    /// the boundary. Closes audit issue #713 (M7 req 7 production
-    /// wiring).
-    // Each argument is a distinct `--swarm-*` CLI flag or shared handle;
-    // grouping them would just rename the same parameter list.
-    #[allow(clippy::too_many_arguments)]
-    async fn build_swarm_state_from_flags(
-        swarm_backend: Option<&str>,
-        swarm_backend_cmd: Option<&str>,
-        swarm_backend_args: &[String],
-        swarm_backend_url: Option<&str>,
-        data_dir: &std::path::Path,
-        broadcaster: Arc<crate::api::EventBroadcaster>,
-        harness_sink: Option<String>,
-        tool_policy: Option<octos_agent::ToolPolicy>,
-    ) -> Result<Option<Arc<crate::api::SwarmState>>> {
-        use octos_agent::cost_ledger::PersistentCostLedger;
-        use octos_agent::tools::mcp_agent::{
-            CliAgentBackend, HttpMcpAgent, McpAgentBackend, McpAgentBackendConfig, StdioMcpAgent,
-        };
-
-        let Some(kind) = swarm_backend else {
-            return Ok(None);
-        };
-        let backend: Arc<dyn McpAgentBackend> = match kind {
-            "stdio" => {
-                let cmd = swarm_backend_cmd
-                    .map(str::to_owned)
-                    .ok_or_else(|| eyre::eyre!(
-                        "`--swarm-backend stdio` requires `--swarm-backend-cmd <path>` (path to the sub-agent MCP binary)"
-                    ))?;
-                let config = McpAgentBackendConfig::Local {
-                    cmd,
-                    args: swarm_backend_args.to_vec(),
-                    env: Default::default(),
-                    dispatch_timeout_secs: None,
-                };
-                Arc::new(StdioMcpAgent::from_config(&config)?)
-            }
-            "cli" => {
-                let cmd = swarm_backend_cmd
-                    .map(str::to_owned)
-                    .ok_or_else(|| eyre::eyre!(
-                        "`--swarm-backend cli` requires `--swarm-backend-cmd <path>` (path to a one-shot agent CLI, e.g. `claude`)"
-                    ))?;
-                let config = McpAgentBackendConfig::Cli {
-                    cmd,
-                    args: swarm_backend_args.to_vec(),
-                    env: Default::default(),
-                    dispatch_timeout_secs: None,
-                    prompt_via_stdin: false,
-                };
-                Arc::new(CliAgentBackend::from_config(&config)?)
-            }
-            "http" => {
-                let url = swarm_backend_url
-                    .map(str::to_owned)
-                    .ok_or_else(|| eyre::eyre!(
-                        "`--swarm-backend http` requires `--swarm-backend-url <url>` (HTTPS URL of the remote MCP endpoint)"
-                    ))?;
-                let config = McpAgentBackendConfig::Remote {
-                    url,
-                    auth_header: None,
-                    extra_headers: Default::default(),
-                    connect_timeout_secs: None,
-                    read_timeout_secs: None,
-                    dispatch_timeout_secs: None,
-                };
-                Arc::new(HttpMcpAgent::from_config(&config)?)
-            }
-            other => {
-                eyre::bail!(
-                    "unknown --swarm-backend value `{other}` (expected `stdio`, `http`, or `cli`)"
-                );
-            }
-        };
-
-        let swarm_dir = data_dir.join("swarm");
-        let cost_ledger = Arc::new(
-            PersistentCostLedger::open(data_dir)
-                .await
-                .wrap_err("failed to open persistent cost ledger for swarm")?,
-        );
-        // #713 / M7 req 7 production wiring: build a `DispatchPolicy`
-        // that inherits the workspace-level gates audit #701 flagged —
-        // operator tool-name policy + injection-env denylist — so
-        // MCP/CLI swarm backends fail closed on the same names native
-        // execution rejects, without requiring operators to wire a
-        // separate `--swarm-dispatch-policy` config.
-        //
-        // - `tool_policy`: cloned from `config.tool_policy` upstream so
-        //   a `deny: ["dangerous_tool"]` entry blocks both the native
-        //   registry execution (applied per-profile by
-        //   `ProfileRuntime::bootstrap`) AND swarm dispatch.
-        // - `block_injection_env_vars: true`: adds `LD_PRELOAD`,
-        //   `DYLD_INSERT_LIBRARIES`, `NODE_OPTIONS`, ... to the env
-        //   denylist so a contract carrying those keys — or a backend
-        //   configured to set them (#1601) — fails closed even if the
-        //   underlying backend's own env handling were to regress.
-        //
-        // Approval bridge, sandbox-required, manifest env allowlists,
-        // and per-skill gates are **not** wired here — they are
-        // either per-turn (approval), forward-compat (sandbox-required
-        // with no backend self-reports), or out of scope (per-skill
-        // manifests). Operators that want any of those can layer them
-        // on top via `Swarm::builder(...).with_dispatch_policy(...)`.
-        // See `DispatchPolicy::from_agent_gates` rustdoc for the full
-        // boundary.
-        let dispatch_policy = octos_swarm::DispatchPolicy::from_agent_gates(tool_policy, true);
-        let state = crate::api::build_swarm_state(
-            backend,
-            swarm_dir,
-            cost_ledger,
-            broadcaster,
-            harness_sink,
-            Some(dispatch_policy),
-        )
-        .await
-        .wrap_err("failed to build swarm state")?;
-        Ok(Some(Arc::new(state)))
     }
 }

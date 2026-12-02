@@ -29,6 +29,22 @@ impl ImChannel<String> for FeishuBot {
         self.id.clone()
     }
 
+    async fn notify(
+        &self,
+        chat: String,
+        text: &str,
+    ) -> octos_store::notification_outbox::SendResult {
+        use octos_store::notification_outbox::SendResult;
+        if self.shutdown.is_cancelled() {
+            return SendResult::Disconnected;
+        }
+        match self.api.send_text_to_chat(&chat, text).await {
+            Ok(true) => SendResult::Confirmed,
+            Ok(false) => SendResult::ProviderRefused,
+            Err(_) => SendResult::Unconfirmed,
+        }
+    }
+
     async fn send(&self, _chat: String, text: &str, parent: Option<String>) -> eyre::Result<()> {
         let parent = parent.ok_or_else(|| eyre::eyre!("Feishu reply requires a message id"))?;
         tokio::select! {
@@ -141,7 +157,3 @@ fn direct_message(event: &Value) -> Option<ImMessage<String>> {
         attachments: usize::from(!is_text),
     })
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_im_feishu_tests.rs"]
-mod tests;

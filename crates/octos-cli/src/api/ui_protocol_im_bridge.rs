@@ -57,6 +57,9 @@ pub(crate) trait PlatformId:
     fn hash_part(&self, hash: &mut Sha256);
     fn message_order(&self, sent_at: DateTime<Utc>) -> i64;
     fn shared_sender(&self) -> bool;
+    fn identifies_private_chat(&self, _sender: &Self) -> bool {
+        false
+    }
 }
 
 impl PlatformId for i64 {
@@ -68,6 +71,9 @@ impl PlatformId for i64 {
     }
     fn shared_sender(&self) -> bool {
         SHARED_SENDERS.contains(self)
+    }
+    fn identifies_private_chat(&self, sender: &i64) -> bool {
+        *self > 0 && self == sender
     }
 }
 
@@ -125,6 +131,10 @@ pub(crate) trait ImChannel<I: PlatformId = i64>: Send + Sync {
         _alert: bool,
     ) -> eyre::Result<()> {
         eyre::bail!("this channel has no callbacks")
+    }
+    /// A single provider write. A missing receipt is not confirmation.
+    async fn notify(&self, _chat: I, _text: &str) -> octos_store::notification_outbox::SendResult {
+        octos_store::notification_outbox::SendResult::Disconnected
     }
     /// Send a turn's result.
     async fn send(&self, chat: I, text: &str, reply_to: Option<I>) -> eyre::Result<()>;
@@ -215,6 +225,36 @@ pub(crate) struct ImBinding<I = i64> {
     pub(crate) target: BoundChat,
 }
 
+pub(super) struct BoundRecipient<I: PlatformId> {
+    pub bridge: std::sync::Weak<ServeImBridge<I>>,
+    pub chat: I,
+}
+
+#[async_trait::async_trait]
+impl<I: PlatformId> crate::api::notification_events::PrivateRecipient for BoundRecipient<I> {
+    fn available(&self) -> bool {
+        self.bridge.upgrade().is_some_and(|bridge| {
+            bridge.binding(self.chat.clone()).is_some_and(|binding| {
+                binding.target.is_current().unwrap_or(false)
+                    && (binding.chat.identifies_private_chat(&binding.sender)
+                        || bridge
+                            .verified_private
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&binding.chat))
+            })
+        })
+    }
+    async fn send(&self, text: &str) -> octos_store::notification_outbox::SendResult {
+        match self.bridge.upgrade() {
+            Some(bridge) if self.available() => {
+                bridge.channel.notify(self.chat.clone(), text).await
+            }
+            _ => octos_store::notification_outbox::SendResult::Disconnected,
+        }
+    }
+}
+
 /// What the bridge did with one message.
 #[derive(Debug)]
 pub(crate) enum Handled {
@@ -285,6 +325,7 @@ pub(crate) struct ServeImBridge<I = i64> {
     /// The chats, neither bound nor direct, already told they are not
     /// linked: each is told once while the bridge runs (T-0665).
     told_unlinked: StdMutex<HashSet<I>>,
+    verified_private: StdMutex<HashSet<I>>,
     /// Projected approvals by their one-time callback nonce (T-0690).
     buttons: StdMutex<HashMap<String, PendingButton<I>>>,
 }
@@ -344,6 +385,7 @@ impl<I: PlatformId> ServeImBridge<I> {
             ttl,
             running: StdMutex::default(),
             told_unlinked: StdMutex::default(),
+            verified_private: Default::default(),
             buttons: StdMutex::default(),
         }))
     }
@@ -360,7 +402,7 @@ impl<I: PlatformId> ServeImBridge<I> {
         self.bindings.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn binding(&self, chat: I) -> Option<ImBinding<I>> {
+    pub(super) fn binding(&self, chat: I) -> Option<ImBinding<I>> {
         let bindings = self.lock_bindings();
         bindings
             .iter()
@@ -403,6 +445,10 @@ impl<I: PlatformId> ServeImBridge<I> {
             {
                 break 'checks Refusal::Stale;
             }
+            self.verified_private
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(message.chat.clone());
             if message.attachments > 0 {
                 break 'checks Refusal::Attachment;
             }
@@ -795,6 +841,7 @@ impl<I: PlatformId> ServeImBridge<I> {
                 approval_id: entry.approval_id.clone(),
                 decision: decision.clone(),
                 approval_scope: None,
+                notification_event_id: None,
                 client_note: None,
             };
             match self.turns.respond_approval(&binding.target, params).await {

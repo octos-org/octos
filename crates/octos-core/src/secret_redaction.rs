@@ -188,7 +188,7 @@ pub fn redact_secrets_in_text(text: &str) -> Cow<'_, str> {
 }
 
 /// True when `text` contains anything [`redact_secrets_in_text`] would redact.
-pub fn contains_secret(text: &str) -> bool {
+pub(crate) fn contains_secret(text: &str) -> bool {
     Scanner::new(text).next_hit(0).is_some()
 }
 
