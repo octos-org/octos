@@ -145,6 +145,7 @@ fn walk_logical_bytes(root: &Path) -> (Option<u64>, bool) {
     let mut bytes = 0u64;
     let mut entries = 0usize;
     let mut truncated = false;
+    #[cfg(unix)]
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
