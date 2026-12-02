@@ -61,7 +61,10 @@ const CONTENT_TARGET_USER_ID_LEGACY: &str = "target_user_id";
 /// mention gate even when `mention_only` is disabled.
 const CONTENT_EXPLICIT_ROOM: &str = "org.octos.explicit_room";
 const CONTENT_BROADCAST_TARGETS: &str = "org.octos.broadcast_targets";
+#[cfg(not(test))]
 const MAX_EVENT_SENDER_CACHE: usize = 2048;
+#[cfg(test)]
+const MAX_EVENT_SENDER_CACHE: usize = 4;
 /// Upper bound on child bots a single `/allbots` broadcast may fan out to.
 const MAX_ALLBOTS_TARGETS: usize = 8;
 
