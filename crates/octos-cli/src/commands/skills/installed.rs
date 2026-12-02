@@ -290,55 +290,41 @@ mod tests {
         assert_eq!(row()["description"], "from manifest");
         fs::write(&header, b"broken \xff").unwrap();
         assert!(row().get("description").is_none());
-        for (field, expected) in [
+        let boundary = "雨".repeat(341) + "a";
+        let body = "x".repeat(24000);
+        for (value, expected) in [
             (
-                "description: Test. Triggers: rain, 天气",
-                json!("Test. Triggers: rain, 天气"),
+                "Test. Triggers: rain, 天气",
+                Some("Test. Triggers: rain, 天气"),
             ),
-            (
-                "description: 'Read C# <b>as text</b>'",
-                json!("Read C# <b>as text</b>"),
-            ),
-            ("description: [bad]", Value::Null),
-            ("description: one\ndescription: two", Value::Null),
-            ("description: \"unfinished", Value::Null),
-            ("description: line\n  continued", Value::Null),
-            ("description: |\n  paragraph", Value::Null),
+            ("'Read C# <b>as text</b>'", Some("Read C# <b>as text</b>")),
+            (&boundary, Some(boundary.as_str())),
+            (&format!("{boundary}b"), None),
+            ("[bad]", None),
+            ("one\ndescription: two", None),
+            ("\"unfinished", None),
+            ("line\n  continued", None),
+            ("|\n  paragraph", None),
         ] {
-            fs::write(&header, format!("---\nversion: 2\n{field}\n---\n")).unwrap();
+            let document = format!("---\nversion: 2\ndescription: {value}\n---\n{body}");
+            fs::write(&header, document).unwrap();
             let skill = row();
             assert_eq!(skill["version"], "2");
             assert_eq!(skill["tool_count"], 1);
             assert_eq!(
-                skill.get("description"),
-                (!expected.is_null()).then_some(&expected)
+                skill.get("description").map(Value::as_str),
+                expected.map(Some)
             );
-        }
-        let boundary = "雨".repeat(341) + "a";
-        for (text, allowed) in [(boundary.clone(), true), (boundary + "b", false)] {
-            fs::write(
-                &header,
-                format!("---\ndescription: {text}\n---\n{}", "x".repeat(24000)),
-            )
-            .unwrap();
-            assert_eq!(row().get("description").is_some(), allowed);
         }
         fs::write(&header, format!("---\nname: {}\n---\n", "x".repeat(16384))).unwrap();
         assert!(row().get("description").is_none());
         fs::write(&header, "plain body").unwrap();
         fs::write(&manifest, r#"{"description":"a","description":"b"}"#).unwrap();
         assert!(row().get("description").is_none());
-        fs::write(
-            &manifest,
-            format!(
-                r#"{{"description":"a","padding":"{}","tools":[1]}}"#,
-                "x".repeat(65536)
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            (row().get("description"), row()["tool_count"].as_u64()),
-            (None, Some(1))
-        );
+        let oversized = json!({"description": "a", "padding": "x".repeat(65536), "tools": [1]});
+        fs::write(&manifest, oversized.to_string()).unwrap();
+        let skill = row();
+        assert!(skill.get("description").is_none());
+        assert_eq!(skill["tool_count"], 1);
     }
 }
