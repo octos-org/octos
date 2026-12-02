@@ -76,6 +76,10 @@ JSON, images and `crates/octos-cli/static/`.
 11. No smoke tests (Yao 12-01): no new file, CI job, test or function named
     smoke or smoketest. Behaviour is verified by real use with a real model.
 
+Rules 6 (files over 1,500 lines) and 9 (naming) accept the `core-review-ok`
+label when @BH3GEI added it and the author is @BH3GEI, @anantheparty or
+@ymote.
+
 Rules 8–10 skip net-deletion PRs. See also the hard rules at the top of
 `AGENTS.md`.
 
