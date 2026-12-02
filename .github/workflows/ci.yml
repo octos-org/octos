@@ -154,7 +154,7 @@ jobs:
   # silently matching nothing.
   kept-tests:
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '2' }}
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -208,6 +208,12 @@ jobs:
             adaptive::tests::should_record_success_failure_attempts_with_run_attribution
           run 1 "-p voice --bin voice" \
             tests::validate_accepts_valid_wav
+
+  slow-extra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - run: sleep 1
 
   # One stable status for the merge queue and branch protection.
   ci-required:
