@@ -14,6 +14,13 @@
 /scripts/branch-cleanup.sh @ymote @BH3GEI
 /.github/CODEOWNERS       @BH3GEI
 
+# CI duration budget: workflows and the budget check.
+# Enforced by scripts/ci-budget-check.py in `CI required` (a PR touching
+# these paths needs @BH3GEI as author or an APPROVED review from @BH3GEI),
+# not by a code-owner rule, so ordinary PRs still merge with no review.
+/.github/workflows/       @BH3GEI
+/scripts/ci-budget-check.py @BH3GEI
+
 # Workspace dependency graph / lint policy.
 /Cargo.toml               @ymote @BH3GEI
 
