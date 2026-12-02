@@ -22,7 +22,6 @@
     - [深度搜索](#122-深度搜索)
     - [深度爬取](#123-深度爬取)
     - [发送邮件](#124-发送邮件)
-    - [时钟](#126-时钟)
     - [天气](#127-天气)
     - [智能家居](#129-智能家居)
     - [Harness Starter](#1211-harness-starter启动模板)
@@ -1088,7 +1087,7 @@ octos cron enable <job-id> --disable
 
 内置应用技能作为编译好的二进制文件随 `octos` 一起发布。Gateway 启动时会写入 `<octos_home>/bundled-app-skills/<name>/`，运维或用户自定义技能安装到当前 profile 的 `~/.octos/profiles/<profile>/data/skills/`，因此重新部署不会覆盖自定义内容。完整列表见 `BUNDLED_APP_SKILLS`（`crates/octos-agent/src/bundled_app_skills.rs`）：
 
-> **自动安装的内置技能：** news、deep-search、deep-crawl、send-email、time（二进制名 `clock`）、weather、smart-home。加上平台技能 `voice`。
+> **自动安装的内置技能：** news、deep-search、deep-crawl、send-email、weather、smart-home。加上平台技能 `voice`。
 
 下文的 12.11（启动模板）描述的是 `crates/app-skills/` 下**仅在 workspace 中作为示例的 crate**，并未列入 `BUNDLED_APP_SKILLS`。它们以源码形式随仓库分发，作为模板，不会被 gateway 自动安装为运行时技能。
 
@@ -1329,41 +1328,6 @@ export LARK_FROM_ADDRESS="your-feishu-email@company.com"
 
 机器人：[使用 send_email，attachments=[{path: "/path/to/report.pdf"}]]
        已将附带 report.pdf 附件的邮件发送至 team-lead@example.com。
-```
-
----
-
-### 12.6 时钟
-
-**工具名称：** `get_time`
-**超时：** 5 秒
-**需要网络：** 否
-**上下文触发：** 当对话提到"时间"、"时钟"、"几点"、"现在时间"等关键词时激活
-
-返回任意时区的当前日期、时间、星期几和 UTC 偏移量。
-
-#### 参数
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `timezone` | 字符串 | 服务器本地时间 | IANA 时区名称 |
-
-**常用时区：** `UTC`、`US/Eastern`、`US/Central`、`US/Pacific`、`Europe/London`、`Europe/Paris`、`Europe/Stockholm`、`Europe/Berlin`、`Asia/Shanghai`、`Asia/Tokyo`、`Asia/Seoul`、`Asia/Singapore`、`Australia/Sydney`
-
-#### 聊天使用示例
-
-```
-用户：东京现在几点？
-
-机器人：[使用 get_time，timezone="Asia/Tokyo"]
-       东京现在是 2026 年 3 月 6 日星期四下午 2:30（JST，UTC+9）。
-```
-
-```
-用户：现在纽约几点？
-
-机器人：[使用 get_time，timezone="US/Eastern"]
-       纽约现在是凌晨 12:30，2026 年 3 月 6 日，星期五（EST，UTC-5）。
 ```
 
 ---
@@ -2134,7 +2098,6 @@ chmod +x .octos/skills/translator/main
 │   ├── deep-search/            # 多步研究（插件协议 v2）
 │   ├── deep-crawl/             # 站点爬取 + 合成（插件协议 v2）
 │   ├── send-email/             # SMTP 发送
-│   ├── time/                   # 时间 / 时区（二进制名 "clock"）
 │   ├── weather/                # Open-Meteo 天气
 │   ├── smart-home/             # 通过 profile 桥接列出/控制设备
 ├── skills/                     # 用户安装的自定义技能

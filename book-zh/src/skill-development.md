@@ -422,20 +422,6 @@ octos gateway
 
 ## 示例
 
-### 示例 1：纯本地技能（时钟）
-
-不需要网络，不需要环境变量。使用 `chrono` + `chrono-tz`。
-
-```
-crates/app-skills/time/
-├── Cargo.toml          # deps: chrono, chrono-tz, serde, serde_json
-├── manifest.json       # 1 tool: get_time, timeout_secs: 5
-├── SKILL.md            # Triggers: time, clock, 几点
-└── src/main.rs         # Reads system clock, formats with timezone
-```
-
-**关键模式：** 未指定时区时默认使用本地时间。
-
 ### 示例 2：网络技能（天气）
 
 调用外部 API，需要网络。使用 `reqwest`（blocking）。

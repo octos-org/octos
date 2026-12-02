@@ -13,8 +13,8 @@ For the next hardening/generalization round after the runtime refactor, see [OCT
   - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`, `octos-swarm`
   - Host and execution: `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
   - Bindings: `octos-ffi` (C ABI)
-- **12 app-skill workspace crates**, of which **7 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
-  - **Bundled (7)**: news, deep-search, deep-crawl, send-email, time (binary `clock`), weather, smart-home
+- **11 app-skill workspace crates**, of which **6 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
+  - **Bundled (6)**: news, deep-search, deep-crawl, send-email, weather, smart-home
   - **Not bundled (5)**: `office` and the `harness-starter-{audio, coding, generic, report}` templates
 - **1 platform-skill crate**: voice (auto-bootstrapped)
 
@@ -597,7 +597,7 @@ Triggered when estimated tokens exceed 80% of context window / 1.2 safety margin
 
 ### Bundled App Skills (`bundled_app_skills.rs`)
 
-`BUNDLED_APP_SKILLS` is a `&[(dir_name, binary_name, SKILL.md, manifest.json)]` slice of seven entries — the only app-skills that ship inside the `octos` binary and get auto-installed at gateway startup:
+`BUNDLED_APP_SKILLS` is a `&[(dir_name, binary_name, SKILL.md, manifest.json)]` slice of six entries — the only app-skills that ship inside the `octos` binary and get auto-installed at gateway startup:
 
 | dir | binary | purpose |
 |---|---|---|
@@ -605,7 +605,6 @@ Triggered when estimated tokens exceed 80% of context window / 1.2 safety margin
 | `deep-search` | `deep-search` | Multi-step research (plugin protocol v2) |
 | `deep-crawl` | `deep_crawl` | Site crawl + synthesis (plugin protocol v2) |
 | `send-email` | `send_email` | SMTP send |
-| `time` | `clock` | Time/timezone |
 | `weather` | `weather` | Weather API |
 | `smart-home` | `smart_home` | List/control smart-home devices via profile bridge |
 
@@ -1550,10 +1549,10 @@ crates/
 ├── octos-swarm/src/
 │   └── lib.rs, dispatcher.rs, ledger.rs, topology.rs,
 │       persistence.rs, result.rs
-├── app-skills/    (12 workspace crates; only 7 are auto-bootstrapped via
+├── app-skills/    (11 workspace crates; only 6 are auto-bootstrapped via
 │                    BUNDLED_APP_SKILLS:
 │                      news, deep-search, deep-crawl, send-email,
-│                      time, weather, smart-home.
+│                      weather, smart-home.
 │                    Workspace-only (not bundled):
 │                      harness-starter-{audio, coding, generic, report})
 └── platform-skills/voice/   (batch ASR via ASR_API_URL or OminiX fallback;

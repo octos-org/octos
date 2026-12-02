@@ -31,12 +31,6 @@ pub const BUNDLED_APP_SKILLS: &[(&str, &str, &str, &str)] = &[
         include_str!("../../app-skills/send-email/manifest.json"),
     ),
     (
-        "clock",
-        "clock",
-        include_str!("../../app-skills/time/SKILL.md"),
-        include_str!("../../app-skills/time/manifest.json"),
-    ),
-    (
         "weather",
         "weather",
         include_str!("../../app-skills/weather/SKILL.md"),

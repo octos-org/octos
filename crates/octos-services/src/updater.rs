@@ -30,7 +30,6 @@ const BUNDLE_ENTRIES: &[&str] = &[
     "deep_crawl",
     "send_email",
     "voice",
-    "clock",
     "weather",
     "office",
     "smart_home",
@@ -465,7 +464,6 @@ impl Updater {
                     "deep-crawl",
                     "send-email",
                     "voice",
-                    "clock",
                     "weather",
                     "smart-home",
                 ];

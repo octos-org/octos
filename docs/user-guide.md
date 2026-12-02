@@ -22,7 +22,6 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
     - [Deep Search](#122-deep-search)
     - [Deep Crawl](#123-deep-crawl)
     - [Send Email](#124-send-email)
-    - [Clock](#126-clock)
     - [Weather](#127-weather)
     - [Smart Home](#129-smart-home)
     - [Harness Starters](#1211-harness-starters)
@@ -1242,7 +1241,7 @@ Check for new issues in the GitHub repo and summarize any urgent ones.
 
 Bundled app skills ship as compiled binaries alongside the `octos` binary. On gateway startup they are written into `<octos_home>/bundled-app-skills/<name>/`, while operator or user customizations are installed into the active profile's `~/.octos/profiles/<profile>/data/skills/` directory so a re-deploy never overwrites them. The full list lives in `BUNDLED_APP_SKILLS` (`crates/octos-agent/src/bundled_app_skills.rs`):
 
-> **Bundled (auto-installed):** news, deep-search, deep-crawl, send-email, time (binary `clock`), weather, smart-home. Plus the platform-skill `voice`.
+> **Bundled (auto-installed):** news, deep-search, deep-crawl, send-email, weather, smart-home. Plus the platform-skill `voice`.
 
 Section 12.11 (Harness Starters) below describes **workspace example crates** under `crates/app-skills/` that are *not* in `BUNDLED_APP_SKILLS` — they ship in the source tree as templates, not as auto-installed runtime skills.
 
@@ -1491,41 +1490,6 @@ User: Email the report.pdf to the team lead
 
 Bot: [uses send_email with attachments=[{path: "/path/to/report.pdf"}]]
      Sent email with attachment report.pdf to team-lead@example.com.
-```
-
----
-
-### 12.6 Clock
-
-**Tool name:** `get_time`
-**Timeout:** 5 seconds
-**Requires network:** No
-**Context-triggered:** Activated when conversation mentions "time", "clock", "what time", "几点", "现在时间"
-
-Returns current date, time, day of week, and UTC offset for any timezone.
-
-#### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `timezone` | string | server local | IANA timezone name |
-
-**Common timezones:** `UTC`, `US/Eastern`, `US/Central`, `US/Pacific`, `Europe/London`, `Europe/Paris`, `Europe/Stockholm`, `Europe/Berlin`, `Asia/Shanghai`, `Asia/Tokyo`, `Asia/Seoul`, `Asia/Singapore`, `Australia/Sydney`
-
-#### Sample Chat Usage
-
-```
-User: What time is it in Tokyo?
-
-Bot: [uses get_time with timezone="Asia/Tokyo"]
-     It's currently 2:30 PM on Thursday, March 6, 2026 in Tokyo (JST, UTC+9).
-```
-
-```
-User: 现在纽约几点？
-
-Bot: [uses get_time with timezone="US/Eastern"]
-     纽约现在是凌晨12:30，2026年3月6日，星期五 (EST, UTC-5)。
 ```
 
 ---
@@ -2324,7 +2288,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 │   ├── deep-search/            # multi-step research (plugin protocol v2)
 │   ├── deep-crawl/             # site crawl + synthesis (plugin protocol v2)
 │   ├── send-email/             # SMTP send
-│   ├── time/                   # time / timezone (binary "clock")
 │   ├── weather/                # Open-Meteo weather
 │   ├── smart-home/             # List/control devices via profile bridge
 ├── skills/                     # User-installed custom skills (precedence:

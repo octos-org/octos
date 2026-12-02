@@ -1021,16 +1021,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clock"
-version = "1.0.0"
-dependencies = [
- "chrono",
- "chrono-tz",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "clru"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
