@@ -27,7 +27,7 @@ mod memory_entries;
 mod memory_profile;
 #[path = "ui_protocol_memory_records.rs"]
 mod memory_records;
-use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
+use memory_profile::{auth_or_error, resolve_memory_profile_id, resolve_memory_profile_runtime};
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
 #[path = "ui_protocol_session_turn_service.rs"]
@@ -7000,8 +7000,7 @@ async fn dispatch_ui_command(
             }
         }
         UiCommand::SessionExecutionEnvironmentRead(params) => {
-            handle_session_execution_environment_read(cx.ws, cx.state, cx.profile_id, id, params)
-                .await;
+            handle_session_execution_environment_read(cx, id, params).await;
         }
         UiCommand::WorkspaceList(_) => {
             super::workspace_protocol::handle_workspace_list(cx.ws, cx.state, cx.profile_id, id)
@@ -7044,9 +7043,7 @@ async fn dispatch_ui_command(
         }
         UiCommand::SessionCreate(params) => {
             handle_session_create(
-                cx.ws,
-                cx.state,
-                cx.ledger,
+                cx,
                 &cx.contracts.approvals,
                 &cx.contracts.user_questions,
                 cx.live_forwarders,
@@ -7059,7 +7056,7 @@ async fn dispatch_ui_command(
             .await;
         }
         UiCommand::SessionChatCreate(params) => {
-            handle_session_chat_create(cx.ws, cx.state, cx.profile_id, id, params).await;
+            handle_session_chat_create(cx, id, params).await;
         }
         UiCommand::TurnInterrupt(params) => {
             handle_turn_interrupt(
@@ -7075,17 +7072,7 @@ async fn dispatch_ui_command(
             .await;
         }
         UiCommand::ApprovalRespond(params) => {
-            handle_approval_respond(
-                cx.ws,
-                cx.state,
-                cx.ledger,
-                cx.contracts,
-                cx.profile_id,
-                cx.external_owner(),
-                id,
-                params,
-            )
-            .await;
+            handle_approval_respond(cx, cx.external_owner(), id, params).await;
         }
         UiCommand::ApprovalScopesList(params) => {
             handle_approval_scopes_list(cx.ws, &cx.contracts.scopes, cx.profile_id, id, params)
@@ -7096,46 +7083,33 @@ async fn dispatch_ui_command(
                 .await;
         }
         UiCommand::UserQuestionRespond(params) => {
-            handle_user_question_respond(
-                cx.ws,
-                cx.state,
-                cx.contracts,
-                cx.profile_id,
-                cx.external_owner(),
-                id,
-                params,
-            )
-            .await;
+            handle_user_question_respond(cx, cx.external_owner(), id, params).await;
         }
         UiCommand::DiffPreviewGet(params) => {
             let store = diff_preview_store(cx.state, cx.contracts.as_ref()).await;
             handle_diff_preview_get(cx.ws, store.as_ref(), cx.profile_id, id, params).await;
         }
         UiCommand::TaskOutputRead(params) => {
-            handle_task_output_read(cx.ws, cx.state, cx.profile_id, id, params).await;
+            handle_task_output_read(cx, id, params).await;
         }
         UiCommand::TaskArtifactList(params) => {
-            handle_task_artifact_list(cx.ws, cx.state, cx.profile_id, cx.features, id, params)
-                .await;
+            handle_task_artifact_list(cx, id, params).await;
         }
         UiCommand::TaskArtifactRead(params) => {
-            handle_task_artifact_read(cx.ws, cx.state, cx.profile_id, cx.features, id, params)
-                .await;
+            handle_task_artifact_read(cx, id, params).await;
         }
         UiCommand::TaskList(params) => {
-            handle_task_list(cx.ws, cx.state, cx.profile_id, id, params).await;
+            handle_task_list(cx, id, params).await;
         }
         UiCommand::TaskCancel(params) => {
-            handle_task_cancel(cx.ws, cx.state, cx.profile_id, id, params).await;
+            handle_task_cancel(cx, id, params).await;
         }
         UiCommand::TaskRestartFromNode(params) => {
-            handle_task_restart_from_node(cx.ws, cx.state, cx.profile_id, id, params).await;
+            handle_task_restart_from_node(cx, id, params).await;
         }
         UiCommand::SessionHydrate(params) => {
             handle_session_hydrate(
-                cx.ws,
-                cx.state,
-                cx.ledger,
+                cx,
                 &cx.contracts.approvals,
                 &cx.contracts.user_questions,
                 cx.active_turns,
@@ -7148,79 +7122,22 @@ async fn dispatch_ui_command(
             .await;
         }
         UiCommand::SessionRollback(params) => {
-            handle_session_rollback(
-                cx.ws,
-                cx.state,
-                cx.ledger,
-                cx.active_turns,
-                cx.profile_id,
-                cx.routed_profile_id,
-                id,
-                params,
-            )
-            .await;
+            handle_session_rollback(cx, id, params).await;
         }
         UiCommand::SessionAppendMessage(params) => {
-            handle_session_append_message(
-                cx.ws,
-                cx.state,
-                cx.profile_id,
-                cx.routed_profile_id,
-                id,
-                params,
-            )
-            .await;
+            handle_session_append_message(cx, id, params).await;
         }
         UiCommand::SessionFork(params) => {
-            handle_session_fork(
-                cx.ws,
-                cx.state,
-                cx.profile_id,
-                cx.routed_profile_id,
-                id,
-                params,
-            )
-            .await;
+            handle_session_fork(cx, id, params).await;
         }
         UiCommand::ThreadGraphGet(params) => {
-            handle_thread_graph_get(
-                cx.ws,
-                cx.state,
-                cx.ledger,
-                cx.active_turns,
-                cx.profile_id,
-                cx.routed_profile_id,
-                id,
-                params,
-            )
-            .await;
+            handle_thread_graph_get(cx, id, params).await;
         }
         UiCommand::TurnStateGet(params) => {
-            handle_turn_state_get(
-                cx.ws,
-                cx.state,
-                cx.ledger,
-                cx.active_turns,
-                cx.profile_id,
-                cx.routed_profile_id,
-                cx.features,
-                id,
-                params,
-            )
-            .await;
+            handle_turn_state_get(cx, id, params).await;
         }
         UiCommand::SessionBtw(params) => {
-            let aside = handle_session_btw(
-                cx.ws,
-                cx.state,
-                cx.ledger,
-                cx.active_turns,
-                cx.profile_id,
-                cx.routed_profile_id,
-                id,
-                params,
-            )
-            .await;
+            let aside = handle_session_btw(cx, id, params).await;
             if let Some(task) = aside {
                 btw_aside_tasks.retain(|task| !task.is_finished());
                 btw_aside_tasks.push(task);
@@ -7267,11 +7184,7 @@ async fn dispatch_ui_command(
         // `auth_handlers.rs`) that the REST route uses.
         UiCommand::SessionList(params) => {
             handle_session_list(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.profile_id,
+                cx,
                 cx.external_opened_sessions.is_some(),
                 cx.features,
                 id,
@@ -7280,28 +7193,16 @@ async fn dispatch_ui_command(
             .await;
         }
         UiCommand::SessionSnapshot(params) => {
-            handle_session_snapshot(cx.ws, cx.state, cx.headers, cx.identity, id, params).await;
+            handle_session_snapshot(cx, id, params).await;
         }
         UiCommand::SessionMessagesPage(params) => {
-            handle_session_messages_page(cx.ws, cx.state, cx.headers, cx.identity, id, params)
-                .await;
+            handle_session_messages_page(cx, id, params).await;
         }
         UiCommand::SessionStatusGet(params) => {
-            handle_session_status_get(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.profile_id,
-                cx.routed_profile_id,
-                cx.features,
-                id,
-                params,
-            )
-            .await;
+            handle_session_status_get(cx, id, params).await;
         }
         UiCommand::SessionFilesList(params) => {
-            handle_session_files_list(cx.ws, cx.state, cx.headers, cx.identity, id, params).await;
+            handle_session_files_list(cx, id, params).await;
         }
         UiCommand::SessionFilesRead(params) => {
             if let Some(opened) = cx.external_opened_sessions
@@ -7312,170 +7213,59 @@ async fn dispatch_ui_command(
             {
                 let _ = send_rpc_error(cx.ws, Some(id), error);
             } else {
-                handle_session_files_read(cx.ws, cx.state, cx.headers, cx.identity, id, params)
-                    .await;
+                handle_session_files_read(cx, id, params).await;
             }
         }
         UiCommand::SessionTasksList(params) => {
-            handle_session_tasks_list(cx.ws, cx.state, cx.headers, cx.identity, id, params).await;
+            handle_session_tasks_list(cx, id, params).await;
         }
         UiCommand::SessionWorkspaceGet(params) => {
-            handle_session_workspace_get(cx.ws, cx.state, cx.headers, cx.identity, id, params)
-                .await;
+            handle_session_workspace_get(cx, id, params).await;
         }
         UiCommand::SessionTitleSet(params) => {
             handle_session_title_set(cx.ws, cx.state, cx.headers, cx.identity, id, params).await;
         }
         UiCommand::SessionDelete(params) => {
-            handle_session_delete(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.live_forwarders,
-                cx.ledger,
-                id,
-                params,
-            )
-            .await;
+            handle_session_delete(cx, id, params).await;
         }
         UiCommand::SystemStatusGet(params) => {
-            handle_system_status_get(cx.ws, cx.state, id, params).await;
+            handle_system_status_get(cx, id, params).await;
         }
         UiCommand::ImStatusGet(params) => {
             im_status::handle_im_status_get(cx.ws, cx.state, cx.profile_id, id, params).await;
         }
         UiCommand::ContentList(params) => {
-            handle_content_list(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_content_list(cx, id, params).await;
         }
         UiCommand::ContentDelete(params) => {
-            handle_content_delete(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_content_delete(cx, id, params).await;
         }
         UiCommand::ContentBulkDelete(params) => {
-            handle_content_bulk_delete(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_content_bulk_delete(cx, id, params).await;
         }
         UiCommand::MemoryOverview(params) => {
-            handle_memory_overview(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_overview(cx, id, params).await;
         }
         UiCommand::MemoryEntity(params) => {
-            handle_memory_entity(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_entity(cx, id, params).await;
         }
         UiCommand::MemorySearch(params) => {
-            handle_memory_search(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_search(cx, id, params).await;
         }
         UiCommand::MemoryLoad(params) => {
-            handle_memory_load(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_load(cx, id, params).await;
         }
         UiCommand::MemoryRequest(params) => {
-            handle_memory_request(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_request(cx, id, params).await;
         }
         UiCommand::MemoryPromote(params) => {
-            handle_memory_promote(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_promote(cx, id, params).await;
         }
         UiCommand::MemoryEntries(params) => {
-            handle_memory_entries(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_entries(cx, id, params).await;
         }
         UiCommand::MemoryEdit(params) => {
-            handle_memory_edit(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_edit(cx, id, params).await;
         }
         command @ (UiCommand::MemoryRecords(_)
         | UiCommand::MemoryRecordSources(_)
@@ -7492,158 +7282,43 @@ async fn dispatch_ui_command(
             .await;
         }
         UiCommand::MemoryDelete(params) => {
-            handle_memory_delete(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_delete(cx, id, params).await;
         }
         UiCommand::MemoryIngest(params) => {
-            handle_memory_ingest(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_memory_ingest(cx, id, params).await;
         }
         UiCommand::CronCreate(params) => {
-            handle_cron_create(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_cron_create(cx, id, params).await;
         }
         UiCommand::CronDelete(params) => {
-            handle_cron_delete(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_cron_delete(cx, id, params).await;
         }
         UiCommand::CronList(params) => {
-            handle_cron_list(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_cron_list(cx, id, params).await;
         }
         UiCommand::CronToggle(params) => {
-            handle_cron_toggle(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_cron_toggle(cx, id, params).await;
         }
         UiCommand::RouterSetMode(params) => {
-            handle_router_set_mode(
-                cx.ws,
-                cx.state,
-                cx.pinned_profile_id,
-                cx.fallback_profile_id,
-                id,
-                params,
-            )
-            .await;
+            handle_router_set_mode(cx, id, params).await;
         }
         UiCommand::RouterGetMetrics(params) => {
-            handle_router_get_metrics(
-                cx.ws,
-                cx.state,
-                cx.pinned_profile_id,
-                cx.fallback_profile_id,
-                id,
-                params,
-            )
-            .await;
+            handle_router_get_metrics(cx, id, params).await;
         }
         UiCommand::SmartHomeStatusGet(params) => {
-            handle_smart_home_status_get(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_smart_home_status_get(cx, id, params).await;
         }
         UiCommand::SmartHomeDeviceList(params) => {
-            handle_smart_home_device_list(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_smart_home_device_list(cx, id, params).await;
         }
         UiCommand::SmartHomeDeviceCommand(params) => {
-            handle_smart_home_device_command(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_smart_home_device_command(cx, id, params).await;
         }
         UiCommand::SmartHomeCameraStreamStart(params) => {
-            handle_smart_home_camera_stream_start(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_smart_home_camera_stream_start(cx, id, params).await;
         }
         UiCommand::SmartHomeCameraStreamStop(params) => {
-            handle_smart_home_camera_stream_stop(
-                cx.ws,
-                cx.state,
-                cx.headers,
-                cx.identity,
-                cx.close_on_auth_unavailable,
-                id,
-                params,
-            )
-            .await;
+            handle_smart_home_camera_stream_stop(cx, id, params).await;
         }
         command @ (UiCommand::SessionOpen(_)
         | UiCommand::TurnStart(_)
@@ -12175,12 +11850,16 @@ async fn session_execution_environment_result(
 }
 
 async fn handle_session_execution_environment_read(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SessionExecutionEnvironmentReadParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     match session_execution_environment_result(state, &params, connection_profile_id).await {
         Ok(result) => {
             let _ = send_ui_rpc_result(
@@ -26569,15 +26248,19 @@ fn resolve_sharing_context_turn_origin(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_approval_respond(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    contracts: &Arc<UiProtocolContractStores>,
-    connection_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     external_owner: Option<ConnectionId>,
     id: String,
     params: octos_core::ui_protocol::ApprovalRespondParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        ledger,
+        contracts,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     match SessionTurnService::new(state, ledger)
         .respond_approval(ws, contracts, connection_profile_id, external_owner, params)
         .await
@@ -26594,14 +26277,18 @@ async fn handle_approval_respond(
 /// resolve the pending question's oneshot (typed `user_question_unknown` / `user_question_stale` on
 /// miss), and return the ack result.
 async fn handle_user_question_respond(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    contracts: &Arc<UiProtocolContractStores>,
-    connection_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     external_owner: Option<ConnectionId>,
     id: String,
     params: UserQuestionRespondParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        contracts,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -26799,12 +26486,16 @@ async fn handle_diff_preview_get(
 }
 
 async fn handle_task_output_read(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::TaskOutputReadParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -26843,13 +26534,17 @@ async fn handle_task_output_read(
 }
 
 async fn handle_task_artifact_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: TaskArtifactListParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        features,
+        ..
+    } = *cx;
     if !features.task_artifacts_available() {
         let _ = send_rpc_error(
             ws,
@@ -26877,13 +26572,17 @@ async fn handle_task_artifact_list(
 }
 
 async fn handle_task_artifact_read(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: TaskArtifactReadParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        features,
+        ..
+    } = *cx;
     if !features.task_artifacts_available() {
         let _ = send_rpc_error(
             ws,
@@ -26915,13 +26614,13 @@ async fn handle_task_artifact_read(
     }
 }
 
-async fn handle_task_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    id: String,
-    params: TaskListParams,
-) {
+async fn handle_task_list(cx: &UiCommandCx<'_>, id: String, params: TaskListParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     let query_session_id =
         session_key_with_optional_topic(&params.session_id, params.topic.as_deref());
     if let Err(error) = validate_session_scope(&query_session_id, None, connection_profile_id) {
@@ -26976,13 +26675,13 @@ async fn handle_task_list(
     }
 }
 
-async fn handle_task_cancel(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    id: String,
-    params: TaskCancelParams,
-) {
+async fn handle_task_cancel(cx: &UiCommandCx<'_>, id: String, params: TaskCancelParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     let Some(session_id) = params.session_id.as_ref() else {
         let _ = send_rpc_error(
             ws,
@@ -27269,12 +26968,16 @@ async fn proxied_task_restart_outcome(
 }
 
 async fn handle_task_restart_from_node(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: TaskRestartFromNodeParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     let Some(session_id) = params.session_id.as_ref() else {
         let _ = send_rpc_error(
             ws,
@@ -27626,16 +27329,16 @@ fn hydrate_replays_tool_payload(envelope: &EnvelopeV2) -> bool {
 /// race the writer). NOTHING outside the conversation transcript is touched —
 /// no git, worktree, or workspace file state.
 #[allow(clippy::too_many_arguments)]
-async fn handle_session_rollback(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    id: String,
-    params: SessionRollbackParams,
-) {
+async fn handle_session_rollback(cx: &UiCommandCx<'_>, id: String, params: SessionRollbackParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        ledger,
+        active_turns,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SESSION_ROLLBACK;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -27890,13 +27593,17 @@ fn session_is_app_peer_bound(
 }
 
 async fn handle_session_fork(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SessionForkParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SESSION_FORK;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -28163,13 +27870,17 @@ async fn handle_session_fork(
 /// persist path (`add_message_once_with_seq`) without starting a turn, calling a model, or running a
 /// tool.
 async fn handle_session_append_message(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionAppendMessageParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SESSION_APPEND_MESSAGE;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -28476,16 +28187,16 @@ async fn handle_session_append_message(
 // Connection state, ledger, turn registry, and the caller's profile scope
 // arrive as separate per-request pieces — a flat dependency list.
 #[allow(clippy::too_many_arguments)]
-async fn handle_thread_graph_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    _active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    id: String,
-    params: ThreadGraphGetParams,
-) {
+async fn handle_thread_graph_get(cx: &UiCommandCx<'_>, id: String, params: ThreadGraphGetParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        ledger,
+        active_turns: _active_turns,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -28559,17 +28270,17 @@ async fn handle_thread_graph_get(
 // caller's profile scope and negotiated features — a flat per-request
 // dependency list, not a missing struct.
 #[allow(clippy::too_many_arguments)]
-async fn handle_turn_state_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: TurnStateGetParams,
-) {
+async fn handle_turn_state_get(cx: &UiCommandCx<'_>, id: String, params: TurnStateGetParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        ledger,
+        active_turns,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        features,
+        ..
+    } = *cx;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -28938,15 +28649,19 @@ fn btw_activity_line(notification: &UiNotification) -> Option<String> {
 // as separate per-request pieces — a flat dependency list.
 #[allow(clippy::too_many_arguments)]
 async fn handle_session_btw(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionBtwParams,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    let UiCommandCx {
+        ws,
+        state,
+        ledger,
+        active_turns,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
     // Fold the topic into the canonical session key FIRST (codex round-1 P1): the ingress gate
     // scopes `session#topic`, so every lookup/guard below must use the same folded key or a
     // topic-scoped credential could read a differently-scoped session's transcript.
@@ -29561,6 +29276,26 @@ fn send_aux_rpc_result(ws: &WsConnection, id: String, method: &str, body: Value)
     }
 }
 
+/// Send an aux REST→WS reply: the result body, or the mapped error.
+fn send_aux_reply(ws: &WsConnection, id: String, method: &str, reply: Result<Value, RpcError>) {
+    match reply {
+        Ok(body) => send_aux_rpc_result(ws, id, method, body),
+        Err(error) => {
+            let _ = send_rpc_error(ws, Some(id), error);
+        }
+    }
+}
+
+/// Map a REST service failure (status + typed reason) onto the RPC error envelope.
+fn rest_error(
+    method: &str,
+    status: axum::http::StatusCode,
+    reason: &str,
+    context: RestResourceContext,
+) -> RpcError {
+    rest_status_to_rpc_error(method, status, Some(reason.to_owned()), &context)
+}
+
 /// Build a synthetic `Path<String>` extractor from the session id in
 /// the WS params. Axum's `Path` is a tuple wrapper so we construct it
 /// directly via `Path(...)` — the REST handler treats it like an
@@ -29590,16 +29325,20 @@ include!("ui_protocol_launch_resolve.rs");
 // features — a flat dependency list, not a missing struct.
 #[allow(clippy::too_many_arguments)]
 async fn handle_session_status_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionStatusGetParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        features,
+        ..
+    } = *cx;
     let session_id_str = params.session_id.clone();
     let session_key = status_params_session_key(&params);
     let result = super::handlers::SessionQueryService::new(state.clone())
@@ -29664,13 +29403,17 @@ fn status_params_session_key(params: &SessionStatusGetParams) -> SessionKey {
 }
 
 async fn handle_session_files_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionFilesListParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     let session_id_str = params.session_id.clone();
     let result = super::handlers::SessionQueryService::new(state.clone())
         .files(headers, identity, &params)
@@ -29698,13 +29441,17 @@ async fn handle_session_files_list(
 }
 
 async fn handle_session_files_read(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionFilesReadParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     match super::handlers::session_file_read(state, headers, identity, params).await {
         Ok(result) => {
             let _ = send_rpc_result(ws, id, serde_json::to_value(result).unwrap_or_default());
@@ -29716,13 +29463,17 @@ async fn handle_session_files_read(
 }
 
 async fn handle_session_tasks_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionTasksListParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     let session_id_str = params.session_id.clone();
     let result = super::handlers::SessionQueryService::new(state.clone())
         .tasks(headers, identity, &params.session_id, params.topic.clone())
@@ -29744,13 +29495,17 @@ async fn handle_session_tasks_list(
 }
 
 async fn handle_session_workspace_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionWorkspaceGetParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     let session_id_str = params.session_id.clone();
     let result = super::handlers::SessionQueryService::new(state.clone())
         .workspace(headers, identity, &params.session_id)
@@ -29771,14 +29526,14 @@ async fn handle_session_workspace_get(
     }
 }
 
-async fn handle_session_snapshot(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    id: String,
-    params: SessionSnapshotParams,
-) {
+async fn handle_session_snapshot(cx: &UiCommandCx<'_>, id: String, params: SessionSnapshotParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     // Snapshot is a single round trip that collapses the three REST bootstrap calls (status, files,
     // tasks). Run them concurrently and surface the first error.
     let method = octos_core::ui_protocol::methods::SESSION_SNAPSHOT;
@@ -29845,13 +29600,17 @@ async fn handle_session_snapshot(
 }
 
 async fn handle_session_messages_page(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionMessagesPageParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SESSION_MESSAGES_PAGE;
     let limit = params
         .limit
@@ -29911,11 +29670,11 @@ async fn handle_session_messages_page(
 include!("ui_protocol_session_mutations.rs");
 
 async fn handle_system_status_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
+    cx: &UiCommandCx<'_>,
     id: String,
     _params: SystemStatusGetParams,
 ) {
+    let UiCommandCx { ws, state, .. } = *cx;
     let method = octos_core::ui_protocol::methods::SYSTEM_STATUS_GET;
     let axum::Json(status) = super::handlers::status(State(state.clone())).await;
     match serde_json::to_value(&status) {
@@ -29930,23 +29689,17 @@ async fn handle_system_status_get(
     }
 }
 
-async fn handle_content_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: ContentListParams,
-) {
+async fn handle_content_list(cx: &UiCommandCx<'_>, id: String, params: ContentListParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CONTENT_LIST;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: SPA bridge listens for close-code 1008 to trigger
-        // `crew:auth_expired` (clears token, routes to /login).
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     // `ContentQuery` deserializes from the same JSON the REST query
@@ -30018,24 +29771,17 @@ async fn handle_content_list(
     }
 }
 
-async fn handle_content_delete(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: ContentDeleteParams,
-) {
+async fn handle_content_delete(cx: &UiCommandCx<'_>, id: String, params: ContentDeleteParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CONTENT_DELETE;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let content_id = params.id.clone();
@@ -30071,23 +29817,20 @@ async fn handle_content_delete(
 }
 
 async fn handle_content_bulk_delete(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: ContentBulkDeleteParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CONTENT_BULK_DELETE;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     // Codex review 2026-05-12: reject over-cap bulk-delete requests
@@ -30213,24 +29956,17 @@ fn apply_memory_overview_budgets(overview: &mut Value) {
     }
 }
 
-async fn handle_memory_overview(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemoryOverviewParams,
-) {
+async fn handle_memory_overview(cx: &UiCommandCx<'_>, id: String, params: MemoryOverviewParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_OVERVIEW;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let profile_id = match resolve_memory_profile_id(
@@ -30282,24 +30018,17 @@ async fn handle_memory_overview(
     }
 }
 
-async fn handle_memory_entity(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemoryEntityParams,
-) {
+async fn handle_memory_entity(cx: &UiCommandCx<'_>, id: String, params: MemoryEntityParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_ENTITY;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let entity_name = params.name.clone();
@@ -30473,23 +30202,17 @@ fn memory_search_filter(
 /// (hybrid BM25 + vector); without one, or when embedding fails, the
 /// search degrades to BM25-only rather than refusing — the ADR's
 /// "never disabled for lack of an embedder" rule.
-async fn handle_memory_search(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemorySearchParams,
-) {
+async fn handle_memory_search(cx: &UiCommandCx<'_>, id: String, params: MemorySearchParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_SEARCH;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment —
-        // close before error so it survives writer backpressure.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let filter = match memory_search_filter(&params) {
@@ -30566,21 +30289,17 @@ async fn handle_memory_search(
 /// visit (heat). Knowledge records (`bank:<slug>`) also carry the bank
 /// page text, capped at the `memory/entity` budget with an explicit
 /// `page_truncated` flag (clean UTF-8 prefix, no in-band marker).
-async fn handle_memory_load(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemoryLoadParams,
-) {
+async fn handle_memory_load(cx: &UiCommandCx<'_>, id: String, params: MemoryLoadParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_LOAD;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let record_id = params.id.trim().to_owned();
@@ -30835,21 +30554,17 @@ fn validate_memory_ingest(params: MemoryIngestParams) -> Result<ValidatedMemoryI
 /// actually produced. Identity is
 /// required exactly as for `memory/overview`; session-ingress
 /// credentials are refused upstream by the scope guard.
-async fn handle_memory_ingest(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemoryIngestParams,
-) {
+async fn handle_memory_ingest(cx: &UiCommandCx<'_>, id: String, params: MemoryIngestParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_INGEST;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let session_id = params.session_id.clone();
@@ -31019,24 +30734,17 @@ async fn handle_memory_ingest(
     );
 }
 
-async fn handle_cron_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: CronListParams,
-) {
+async fn handle_cron_list(cx: &UiCommandCx<'_>, id: String, params: CronListParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CRON_LIST;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::cron_panel::CronApplicationService::new(state.clone())
@@ -31078,96 +30786,83 @@ async fn handle_cron_list(
 }
 
 async fn handle_cron_create(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::CronCreateParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CRON_CREATE;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::cron_panel::CronApplicationService::new(state.clone())
         .create(&identity, headers, params)
         .await;
-    match result {
-        Ok(result) => {
-            send_aux_rpc_result(ws, id, method, json!({ "job": result.job }));
-        }
-        Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("session", "cron");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result
+        .map(|result| json!({ "job": result.job }))
+        .map_err(|error| {
+            rest_error(
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("session", "cron"),
+            )
+        });
+    send_aux_reply(ws, id, method, reply);
 }
 
 async fn handle_cron_delete(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::CronDeleteParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CRON_DELETE;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let job_id = params.job_id.clone();
     let result = super::cron_panel::CronApplicationService::new(state.clone())
         .delete(&identity, headers, &job_id, params)
         .await;
-    match result {
-        Ok(()) => {
-            send_aux_rpc_result(ws, id, method, json!({ "deleted": true }));
-        }
-        Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("cron_job", "delete");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result
+        .map(|()| json!({ "deleted": true }))
+        .map_err(|error| {
+            rest_error(
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("cron_job", "delete"),
+            )
+        });
+    send_aux_reply(ws, id, method, reply);
 }
 
-async fn handle_cron_toggle(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: CronToggleParams,
-) {
+async fn handle_cron_toggle(cx: &UiCommandCx<'_>, id: String, params: CronToggleParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CRON_TOGGLE;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let job_id = params.job_id.clone();
@@ -31180,25 +30875,17 @@ async fn handle_cron_toggle(
             params.session_id.as_ref(),
         )
         .await;
-    match result {
-        Ok(result) => {
-            // Forward the job (rendered exactly as a `cron/list` entry) per
-            // `CronToggleResult`.
-            send_aux_rpc_result(ws, id, method, json!({ "job": result.job }));
-        }
-        Err(error) => {
-            // Forward the typed reason as the error detail so clients can tell
-            // the gateway-owns-the-store refusal (`detail: "gateway_running"`,
-            // `rest_status: 409`) from a plain miss without matching messages.
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("cron_job", job_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result
+        .map(|result| json!({ "job": result.job }))
+        .map_err(|error| {
+            rest_error(
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("cron_job", job_id),
+            )
+        });
+    send_aux_reply(ws, id, method, reply);
 }
 
 fn task_query_store_or_error(
@@ -31807,13 +31494,17 @@ fn authorize_router_session_scope(
 /// Handler for `router/set_mode`. Parses `params.mode` into the `AdaptiveMode` enum (lowercase
 /// string), dispatches to `AdaptiveRouter::set_mode`, and returns a typed ack.
 async fn handle_router_set_mode(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::RouterSetModeParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        pinned_profile_id: connection_profile_id,
+        fallback_profile_id: routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::ROUTER_SET_MODE;
     let mode = match params.mode.as_str() {
         "off" => octos_llm::AdaptiveMode::Off,
@@ -31874,13 +31565,17 @@ async fn handle_router_set_mode(
 /// Handler for `router/get_metrics`. Returns the same payload shape as the `router/status`
 /// notification (lane scores, breaker states, mode, current provider).
 async fn handle_router_get_metrics(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::RouterGetMetricsParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        pinned_profile_id: connection_profile_id,
+        fallback_profile_id: routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::ROUTER_GET_METRICS;
     let router = match resolve_router_for_session(
         state,
@@ -31932,88 +31627,84 @@ async fn handle_router_get_metrics(
 /// Thin WS wrapper over `smart_home_panel::my_smart_home_status`, mirroring
 /// `handle_memory_overview`/`handle_cron_list`.
 async fn handle_smart_home_status_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     _params: octos_core::ui_protocol::SmartHomeStatusGetParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_STATUS_GET;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::smart_home_panel::SmartHomeQueryService::new(state.as_ref())
         .status(&identity, headers)
         .await;
-    match result {
-        Ok(body) => send_aux_rpc_result(ws, id, method, body),
-        Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home", "");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result.map(|body| body).map_err(|error| {
+        rest_error(
+            method,
+            error.status(),
+            error.reason(),
+            RestResourceContext::resource("smart_home", ""),
+        )
+    });
+    send_aux_reply(ws, id, method, reply);
 }
 
 async fn handle_smart_home_device_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     _params: octos_core::ui_protocol::SmartHomeDeviceListParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_DEVICE_LIST;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::smart_home_panel::SmartHomeQueryService::new(state.as_ref())
         .devices(&identity, headers)
         .await;
-    match result {
-        Ok(devices) => send_aux_rpc_result(ws, id, method, json!({ "devices": devices })),
-        Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_device", "");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result
+        .map(|devices| json!({ "devices": devices }))
+        .map_err(|error| {
+            rest_error(
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("smart_home_device", ""),
+            )
+        });
+    send_aux_reply(ws, id, method, reply);
 }
 
 async fn handle_smart_home_device_command(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SmartHomeDeviceCommandParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_DEVICE_COMMAND;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let Some(command_params) = params.params.as_object().cloned() else {
@@ -32027,89 +31718,82 @@ async fn handle_smart_home_device_command(
     let result = super::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
         .execute(&identity, headers, &params.device_id, &command_params)
         .await;
-    match result {
-        Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
-        Err(error) => {
-            super::smart_home_panel::log_smart_home_command_error(&error, method);
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_device", params.device_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result.map(|_| json!({})).map_err(|error| {
+        super::smart_home_panel::log_smart_home_command_error(&error, method);
+        rest_error(
+            method,
+            error.status(),
+            error.reason(),
+            RestResourceContext::resource("smart_home_device", params.device_id),
+        )
+    });
+    send_aux_reply(ws, id, method, reply);
 }
 
 async fn handle_smart_home_camera_stream_start(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SmartHomeCameraStreamStartParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
         .camera_start(&identity, headers, &params.device_id, params.quality)
         .await;
-    match result {
-        Ok(stream) => send_aux_rpc_result(ws, id, method, json!({ "stream": stream })),
-        Err(error) => {
+    let reply = result
+        .map(|stream| json!({ "stream": stream }))
+        .map_err(|error| {
             super::smart_home_panel::log_smart_home_command_error(&error, method);
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_camera", params.device_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+            rest_error(
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("smart_home_camera", params.device_id),
+            )
+        });
+    send_aux_reply(ws, id, method, reply);
 }
 
 async fn handle_smart_home_camera_stream_stop(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SmartHomeCameraStreamStopParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
         .camera_stop(&identity, headers, &params.device_id)
         .await;
-    match result {
-        Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
-        Err(error) => {
-            super::smart_home_panel::log_smart_home_command_error(&error, method);
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_camera", params.device_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result.map(|_| json!({})).map_err(|error| {
+        super::smart_home_panel::log_smart_home_command_error(&error, method);
+        rest_error(
+            method,
+            error.status(),
+            error.reason(),
+            RestResourceContext::resource("smart_home_camera", params.device_id),
+        )
+    });
+    send_aux_reply(ws, id, method, reply);
 }
 
 fn task_relaunch_rpc_error(task_id: &TaskId, error: octos_agent::TaskRelaunchError) -> RpcError {

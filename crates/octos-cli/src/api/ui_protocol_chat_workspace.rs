@@ -190,13 +190,8 @@ fn requested_open_workspace(
     Ok(requested)
 }
 
-async fn handle_session_chat_create(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    id: String,
-    params: ChatCreateParams,
-) {
+async fn handle_session_chat_create(cx: &UiCommandCx<'_>, id: String, params: ChatCreateParams) {
+    let UiCommandCx { ws, state, profile_id: connection_profile_id, .. } = *cx;
     match session_chat_create_result(state, connection_profile_id, params).await {
         Ok(result) => {
             let _ = send_rpc_result(ws, id, json!(result));

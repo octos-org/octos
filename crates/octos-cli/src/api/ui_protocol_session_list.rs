@@ -1,15 +1,6 @@
 #[allow(clippy::too_many_arguments)]
-async fn handle_session_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    connection_profile_id: Option<&str>,
-    connection_is_external: bool,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: SessionListParams,
-) {
+async fn handle_session_list(cx: &UiCommandCx<'_>, connection_is_external: bool, features: ConnectionUiFeatures, id: String, params: SessionListParams) {
+    let UiCommandCx { ws, state, headers, identity, profile_id: connection_profile_id, .. } = *cx;
     if connection_is_external && features.workspace_session_refs_v1 {
         let _ = send_rpc_error(
             ws,
@@ -195,19 +186,8 @@ async fn handle_session_ref_list(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_session_create(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    live_forwarders: &SharedLiveForwarders,
-    connection_profile_id: Option<&str>,
-    pinned_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: octos_core::ui_protocol::SessionCreateParams,
-) -> bool {
+async fn handle_session_create(cx: &UiCommandCx<'_>, approvals: &PendingApprovalStore, questions: &PendingQuestionStore, live_forwarders: &SharedLiveForwarders, connection_profile_id: Option<&str>, pinned_profile_id: Option<&str>, features: ConnectionUiFeatures, id: String, params: octos_core::ui_protocol::SessionCreateParams) -> bool  {
+    let UiCommandCx { ws, state, ledger, .. } = *cx;
     let params = match super::workspace_registry::session_open_params_for_create(
         state,
         connection_profile_id,

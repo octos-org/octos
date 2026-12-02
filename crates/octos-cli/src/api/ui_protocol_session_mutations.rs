@@ -54,16 +54,8 @@ async fn handle_session_title_set(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_session_delete(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    live_forwarders: &SharedLiveForwarders,
-    ledger: &Arc<UiProtocolLedger>,
-    id: String,
-    params: SessionDeleteParams,
-) {
+async fn handle_session_delete(cx: &UiCommandCx<'_>, id: String, params: SessionDeleteParams) {
+    let UiCommandCx { ws, state, headers, identity, live_forwarders, ledger, .. } = *cx;
     let method = octos_core::ui_protocol::methods::SESSION_DELETE;
     let session_id_str = params.session_id.clone();
     let response = super::handlers::delete_session(
