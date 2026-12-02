@@ -1,12 +1,13 @@
 use super::{
     CURRENT_SESSION_SCHEMA, Session, SessionManager, SessionMeta, SessionTimelineItem,
-    SessionWindow, lifecycle, parse_timeline_row, persist_lock_for, segment_path, segments_dir,
+    SessionWindow, lifecycle, parse_timeline_row, persist_lock_for, replay_session_timeline,
+    segment_path, segments_dir, session_file_present,
 };
 use eyre::{Result, WrapErr, ensure, eyre};
 use octos_core::SessionKey;
 use std::{
     fs::{File, Metadata},
-    io::{BufRead, BufReader, ErrorKind, Read},
+    io::{BufRead, BufReader, ErrorKind},
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
@@ -50,32 +51,30 @@ fn read_window(
 ) -> Result<Option<SessionWindow>> {
     let segments = segments_dir(active);
     let metadata = match active.metadata() {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            ensure!(
-                !segments.try_exists()?,
-                "session transcript has no active segment"
-            );
+        Err(error) if error.kind() == ErrorKind::NotFound && !session_file_present(active) => {
             return Ok(None);
         }
-        Err(error) => return Err(error).wrap_err("inspect active session segment"),
+        result => result.wrap_err("inspect active session segment")?,
     };
     let (meta, active_rows) = read_segment(active, metadata, key, remaining)?;
     let sealed_segments = meta.sealed_segments;
     let mut timeline = Vec::new();
+    let mut visible = Vec::new();
     for index in 1..=sealed_segments {
         let path = segment_path(&segments, index);
         let metadata = path.metadata().wrap_err("inspect sealed session segment")?;
         let (segment, rows) = read_segment(&path, metadata, key, remaining)?;
         ensure!(
-            segment.sealed_segments == index - 1 && (index != 1 || segment.base_seq == 0),
-            "session transcript has a broken segment chain"
+            segment.base_seq == visible.len(),
+            "session sequence gap before sealed segment {index}"
         );
+        // Keep the original items for the final merge across storage layouts.
+        replay_session_timeline(&mut visible, rows.iter().cloned());
         timeline.extend(rows);
     }
     ensure!(
-        sealed_segments != 0 || meta.base_seq == 0,
-        "session transcript starts after its first row"
+        meta.base_seq == visible.len(),
+        "session sequence gap before active segment"
     );
     timeline.extend(active_rows);
     Ok(Some(SessionWindow {
@@ -98,9 +97,9 @@ fn read_segment(
     *remaining = remaining
         .checked_sub(size)
         .ok_or_else(|| eyre!("session transcript exceeds the snapshot input limit"))?;
-    let mut reader = BufReader::new(File::open(path)?.take(size.saturating_add(1)));
+    let mut reader = BufReader::new(File::open(path)?);
     let mut line = String::new();
-    let mut read = reader.read_line(&mut line)? as u64;
+    reader.read_line(&mut line)?;
     let meta: SessionMeta =
         serde_json::from_str(&line).wrap_err("decode session segment metadata")?;
     ensure!(
@@ -114,14 +113,9 @@ fn read_segment(
         if len == 0 {
             break;
         }
-        read += len as u64;
         if !line.trim().is_empty() {
             timeline.push(parse_timeline_row(&line).ok_or_else(|| eyre!("invalid session row"))?);
         }
     }
-    ensure!(
-        read == size,
-        "session segment changed during the snapshot read"
-    );
     Ok((meta, timeline))
 }
