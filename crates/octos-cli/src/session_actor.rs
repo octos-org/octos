@@ -5767,109 +5767,78 @@ impl SessionActor {
             self.send_reply("Adaptive routing is not enabled.").await;
             return;
         };
-
-        if args.is_empty() {
-            // Show status
-            let status = router.adaptive_status();
-            let provider = router.current_provider_name();
-            let snapshots = router.metrics_snapshots();
-
-            let mut lines = vec![
-                "**Adaptive Routing**".to_string(),
-                format!("  mode:        {}", status.mode),
-                format!(
-                    "  qos ranking: {}",
-                    if status.qos_ranking { "on" } else { "off" }
-                ),
-                format!("  current:     {provider}"),
-            ];
-
-            if !snapshots.is_empty() {
-                lines.push(String::new());
-                lines.push("**Providers**".to_string());
+        let on_off = |on: bool| if on { "on" } else { "off" };
+        let reply = match args.first().copied() {
+            None => {
+                let status = router.adaptive_status();
+                let mut lines = vec![
+                    "**Adaptive Routing**".to_string(),
+                    format!("  mode:        {}", status.mode),
+                    format!("  qos ranking: {}", on_off(status.qos_ranking)),
+                    format!("  current:     {}", router.current_provider_name()),
+                ];
+                let snapshots = router.metrics_snapshots();
+                if !snapshots.is_empty() {
+                    lines.push(String::new());
+                    lines.push("**Providers**".to_string());
+                }
                 for (name, model, snap) in &snapshots {
+                    let breaker = if snap.consecutive_failures >= status.failure_threshold {
+                        "⛔ OPEN"
+                    } else {
+                        "✅"
+                    };
                     lines.push(format!(
-                        "  {name} ({model}): latency={:.0}ms ok={} err={} {}",
-                        snap.latency_ema_ms,
-                        snap.success_count,
-                        snap.failure_count,
-                        if snap.consecutive_failures >= status.failure_threshold {
-                            "⛔ OPEN"
-                        } else {
-                            "✅"
-                        },
+                        "  {name} ({model}): latency={:.0}ms ok={} err={} {breaker}",
+                        snap.latency_ema_ms, snap.success_count, snap.failure_count,
                     ));
                 }
+                lines.join("\n")
             }
-
-            self.send_reply(&lines.join("\n")).await;
-            return;
-        }
-
-        match args[0] {
             // Mode switching: /adaptive off|hedge|lane
-            "off" => {
+            Some("off") => {
                 router.set_mode(AdaptiveMode::Off);
-                self.send_reply("Adaptive mode: off (static priority, failover only)")
-                    .await;
+                "Adaptive mode: off (static priority, failover only)".to_string()
             }
-            "hedge" | "race" | "circuit" => {
-                router.set_mode(AdaptiveMode::Hedge);
-                let status = router.adaptive_status();
-                if status.provider_count < 2 {
-                    self.send_reply("Adaptive mode: hedge (race 2 providers, take winner)\n⚠️ Only 1 provider configured — hedge needs ≥2 to race. Currently behaves like off mode.").await;
+            Some(arg @ ("hedge" | "race" | "circuit" | "lane")) => {
+                let lane = arg == "lane";
+                router.set_mode(if lane {
+                    AdaptiveMode::Lane
                 } else {
-                    self.send_reply(&format!(
-                        "Adaptive mode: hedge (race 2 of {} providers, take winner)",
-                        status.provider_count
-                    ))
-                    .await;
-                }
-            }
-            "lane" => {
-                router.set_mode(AdaptiveMode::Lane);
-                let status = router.adaptive_status();
-                if status.provider_count < 2 {
-                    self.send_reply("Adaptive mode: lane (score-based provider selection)\n⚠️ Only 1 provider configured — lane needs ≥2 to compare. Currently behaves like off mode.").await;
-                } else {
-                    self.send_reply(&format!(
-                        "Adaptive mode: lane (score-based selection across {} providers)",
-                        status.provider_count
-                    ))
-                    .await;
+                    AdaptiveMode::Hedge
+                });
+                let n = router.adaptive_status().provider_count;
+                match (lane, n < 2) {
+                    (false, true) => "Adaptive mode: hedge (race 2 providers, take winner)\n⚠️ Only 1 provider configured — hedge needs ≥2 to race. Currently behaves like off mode.".to_string(),
+                    (false, false) => format!("Adaptive mode: hedge (race 2 of {n} providers, take winner)"),
+                    (true, true) => "Adaptive mode: lane (score-based provider selection)\n⚠️ Only 1 provider configured — lane needs ≥2 to compare. Currently behaves like off mode.".to_string(),
+                    (true, false) => format!("Adaptive mode: lane (score-based selection across {n} providers)"),
                 }
             }
             // QoS toggle: /adaptive qos [on|off]
-            "qos" => {
-                if let Some(value) = args.get(1) {
-                    let enabled = match *value {
-                        "on" | "true" | "1" => true,
-                        "off" | "false" | "0" => false,
-                        other => {
-                            self.send_reply(&format!("Invalid value: {other}. Use: on/off"))
-                                .await;
-                            return;
-                        }
-                    };
-                    router.set_qos_ranking(enabled);
-                    self.send_reply(&format!(
-                        "QoS ranking: {}",
-                        if enabled { "on" } else { "off" }
-                    ))
-                    .await;
-                } else {
-                    let on = router.adaptive_status().qos_ranking;
-                    self.send_reply(&format!("QoS ranking: {}", if on { "on" } else { "off" }))
-                        .await;
+            Some("qos") => match args.get(1).copied() {
+                None => format!(
+                    "QoS ranking: {}",
+                    on_off(router.adaptive_status().qos_ranking)
+                ),
+                Some(value) => match value {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
                 }
+                .map_or_else(
+                    || format!("Invalid value: {value}. Use: on/off"),
+                    |enabled| {
+                        router.set_qos_ranking(enabled);
+                        format!("QoS ranking: {}", on_off(enabled))
+                    },
+                ),
+            },
+            Some(other) => {
+                format!("Unknown option: {other}\nUsage: /adaptive [off|hedge|lane|qos [on|off]]")
             }
-            other => {
-                self.send_reply(&format!(
-                    "Unknown option: {other}\nUsage: /adaptive [off|hedge|lane|qos [on|off]]"
-                ))
-                .await;
-            }
-        }
+        };
+        self.send_reply(&reply).await;
     }
 
     /// `/router` — inspect or switch adaptive router state.
@@ -5881,46 +5850,30 @@ impl SessionActor {
             self.send_reply("Adaptive router is not enabled.").await;
             return;
         };
-
-        let subcommand = args.first().copied().unwrap_or("status");
-        match subcommand {
-            "status" => {
-                self.send_reply(&format_router_status(router)).await;
-            }
-            "set" => {
-                let Some(mode_arg) = args.get(1).copied() else {
-                    self.send_reply(
-                        "Usage: /router set off|lane|hedge\nExample: /router set hedge",
-                    )
-                    .await;
-                    return;
-                };
-                let mode = match mode_arg {
-                    "off" => AdaptiveMode::Off,
-                    "lane" => AdaptiveMode::Lane,
-                    "hedge" | "race" => AdaptiveMode::Hedge,
-                    other => {
-                        self.send_reply(&format!("Unknown mode: {other}. Use: off, lane, hedge"))
-                            .await;
-                        return;
-                    }
-                };
-                router.set_mode(mode);
-                self.send_reply(&format!(
-                    "Router mode set to `{mode}`. Confirm via /router status."
-                ))
-                .await;
-            }
-            "metrics" => {
-                self.send_reply(&format_router_metrics(router)).await;
-            }
+        let reply = match args.first().copied().unwrap_or("status") {
+            "status" => format_router_status(router),
+            "metrics" => format_router_metrics(router),
+            "set" => match args.get(1).copied() {
+                None => "Usage: /router set off|lane|hedge\nExample: /router set hedge".to_string(),
+                Some(mode_arg) => match mode_arg {
+                    "off" => Some(AdaptiveMode::Off),
+                    "lane" => Some(AdaptiveMode::Lane),
+                    "hedge" | "race" => Some(AdaptiveMode::Hedge),
+                    _ => None,
+                }
+                .map_or_else(
+                    || format!("Unknown mode: {mode_arg}. Use: off, lane, hedge"),
+                    |mode| {
+                        router.set_mode(mode);
+                        format!("Router mode set to `{mode}`. Confirm via /router status.")
+                    },
+                ),
+            },
             other => {
-                self.send_reply(&format!(
-                    "Unknown subcommand: {other}\nUsage: /router [status|set <mode>|metrics]"
-                ))
-                .await;
+                format!("Unknown subcommand: {other}\nUsage: /router [status|set <mode>|metrics]")
             }
-        }
+        };
+        self.send_reply(&reply).await;
     }
 
     /// `/queue [followup|collect|latest|interrupt]` — view or change the queue mode.
