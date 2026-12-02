@@ -194,6 +194,10 @@ jobs:
               exit 1
             fi
           }
+          # Build every kept test target in one cargo call so they compile in parallel.
+          cargo test --locked --no-run -p octos-cli -p octos-llm -p voice -p octos-agent -p octos-services \
+            -p octos-research -p octos-memory --lib --bins \
+            --test serve_host_managed --test serve_host_scoped --test serve_sigterm
           run 5 "-p octos-cli --lib" \
             api::handlers::session_mutation_tests::session_mutation_unreachable_gateway_preserves_only_actual_local_success \
             commands::office::tests::accept_changes_rejects_non_utf8_input_with_context \
