@@ -210,6 +210,18 @@ jobs:
             adaptive::tests::should_record_success_failure_attempts_with_run_attribution
           run 1 "-p voice --bin voice" \
             tests::validate_accepts_valid_wav
+          run 3 "-p octos-agent --lib" \
+            sandbox::tests::deliverable_root_is_the_only_bwrap_and_macos_write_exception \
+            sandbox::macos::tests::should_never_widen_derived_read_grants_to_a_global_read \
+            sandbox::tests::should_treat_a_stalled_docker_probe_as_unavailable
+          run 2 "-p octos-services --lib" \
+            cli_agent_adapter::tests::argv_config_does_not_invoke_shell_metacharacters \
+            cli_agent_adapter::tests::blocked_env_vars_do_not_reach_child_via_config_env
+          run 1 "-p octos-research --lib" \
+            net::tests::should_block_private_urls_without_network
+          run 2 "-p octos-memory --lib" \
+            memory_store::tests::should_guard_store_boundary_writers \
+            memory_store::tests::should_reject_injection_reconstructed_across_name_and_abstract
 
   # One stable status for the merge queue and branch protection.
   ci-required:
