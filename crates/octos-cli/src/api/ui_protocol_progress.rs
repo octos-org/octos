@@ -296,8 +296,14 @@ fn map_task_updated(context: &ProgressMappingContext, event: &Value) -> UiProgre
         // legacy emitters, which keep the pre-#1595 bare wire shape.
         started_at: datetime_field(event, &["started_at"]),
         relaunched_from: string_field(event, &["relaunched_from"]),
-        // C1 step 4: stamp the originating turn id so the client can reconcile its per-turn "N
-        // running" task count when a sub-agent reaches a terminal state.
+        // C1 step 4: stamp the originating turn id so the client can
+        // reconcile its per-turn "N running" task count when a sub-agent
+        // reaches a terminal state. The source is the in-flight standalone
+        // turn's `TurnId` carried on `ProgressMappingContext` — the task
+        // snapshot itself records only a `client_message_id` (cmid), not a
+        // TurnId, so the context turn is the authoritative turn identity for
+        // events emitted during this turn. The producer JSON may override it
+        // with an explicit `turn_id` field when present.
         turn_id: turn_id_field(event).or_else(|| Some(context.turn_id.clone())),
     })])
 }
@@ -483,8 +489,11 @@ fn map_cost_update(context: &ProgressMappingContext, event: &Value) -> UiProgres
     update.response_cost = f64_field(event, &["response_cost"]);
     update.session_cost = f64_field(event, &["session_cost"]);
     update.currency = string_field(event, &["currency"]);
-    // Carry the model id forward when the agent emit layer populated it — the chat client renders
-    // `model · tokens_in / tokens_out · duration` footers from `metadata.token_cost.model`.
+    // Carry the model id forward when the agent emit layer populated it
+    // — the chat client renders `model · tokens_in / tokens_out · duration`
+    // footers from `metadata.token_cost.model`. Legacy clients that
+    // sniff `metadata.label` continue to work (we still emit the field
+    // omitted when absent).
     update.model = string_field(event, &["model"]);
     // Carry the model context window so clients render an honest ctx-fill
     // gauge against the real window instead of a hardcoded default.
@@ -495,8 +504,11 @@ fn map_cost_update(context: &ProgressMappingContext, event: &Value) -> UiProgres
     UiProgressMapping::status(context, metadata)
 }
 
-/// Map the per-turn status-word rotator's frame (`{"type":"status_word", "label":"Pondering"}`)
-/// onto a `progress/updated{kind:"status_word"}` notification.
+/// Map the per-turn status-word rotator's frame
+/// (`{"type":"status_word", "label":"Pondering"}`) onto a
+/// `progress/updated{kind:"status_word"}` notification. The SPA
+/// `ThinkingIndicator` subscribes via the bridge's `crew:status_word`
+/// dispatcher and swaps the word in the in-flight bubble.
 fn map_status_word(context: &ProgressMappingContext, event: &Value) -> UiProgressMapping {
     let word = string_field(event, &["label", "word"]).filter(|s| !s.is_empty());
     let Some(word) = word else {

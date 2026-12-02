@@ -1,6 +1,8 @@
-/// `launch/resolve` — the pre-session launch probe. Resolves the launching profile (requested
-/// `--profile` → folder-sticky → global default) and reports whether the client should resume the
-/// folder's conversation, activate a new one, or choose among profiles.
+/// `launch/resolve` — the pre-session launch probe. Resolves the launching
+/// profile (requested `--profile` → folder-sticky → global default) and reports
+/// whether the client should resume the folder's conversation, activate a new
+/// one, or choose among profiles. Delegates to the tested
+/// [`crate::runtime::launch`] decision core.
 async fn handle_launch_resolve(
     ws: &WsConnection,
     state: &Arc<AppState>,
@@ -114,8 +116,16 @@ fn resolve_launch_result_with_sticky_policy(
             "launch/resolve requires a non-empty cwd",
         ));
     }
-    // Path-safety ONLY (canonicalize + banned-root reject) — the SAME check the write path runs
-    // before materializing `<cwd>/.octos`.
+    // Path-safety ONLY (canonicalize + banned-root reject) — the SAME check the
+    // write path runs before materializing `<cwd>/.octos`. Crucially NOT the
+    // full `validate_session_workspace_allowed`, which additionally requires a
+    // materialized `SessionRuntime` for the routed profile: launch/resolve is a
+    // read-only decision that runs BEFORE any session is opened (and, in solo
+    // `--stdio`, before any profile runtime is lazily bootstrapped), so gating
+    // it on a loaded runtime made every Resume / CrossProfile / NoProfile
+    // outcome unreachable — the folder always fell through to `activate`, or a
+    // bare launch got a spurious `cwd_runtime_unavailable`. Found by the
+    // launch-flow soak against a real `octos serve --stdio`.
     let workspace_root = canonical_existing_dir(cwd)?;
     validate_session_workspace_path_safety(&workspace_root)?;
     if let (Some(authenticated), Some(requested)) =
@@ -129,10 +139,17 @@ fn resolve_launch_result_with_sticky_policy(
         ));
     }
 
-    // Known profiles = every launchable brain that EXISTS, sourced from the persistent
-    // `ProfileStore` (enabled, top-level), NOT just `state.profiles` — the in-memory runtime map,
-    // which in solo `--stdio` is populated lazily on `session/open` and so is EMPTY at bare-launch
-    // time.
+    // Known profiles = every launchable brain that EXISTS, sourced from the
+    // persistent `ProfileStore` (enabled, top-level), NOT just `state.profiles`
+    // — the in-memory runtime map, which in solo `--stdio` is populated lazily
+    // on `session/open` and so is EMPTY at bare-launch time. A profile is
+    // launchable whether or not its runtime is loaded yet, so the scanner must
+    // see its folder store and the default resolver must be able to name it.
+    // Unioned with `state.profiles.keys()` so eager-load deployments stay
+    // covered. A since-deleted profile's leftover store dir is ignored (the
+    // scanner is bounded by this set). `BTreeSet` yields a sorted, deduped
+    // listing for a deterministic default + cross-profile result. Empty (no
+    // profiles) → `NoProfile`.
     let mut known_set: std::collections::BTreeSet<String> =
         state.profiles.keys().cloned().collect();
     if let Some(store) = state.profile_store.as_ref() {
@@ -165,10 +182,11 @@ fn resolve_launch_result_with_sticky_policy(
         });
     }
 
-    // Global default. An explicit user-chosen `default-profile` pointer (set via the onboarding
-    // "make default" flow) wins when it still names a known profile; otherwise fall back to the
-    // connection's own profile when registered, else `_main` when present, else the first known
-    // profile.
+    // Global default. An explicit user-chosen `default-profile` pointer (set via
+    // the onboarding "make default" flow) wins when it still names a known
+    // profile; otherwise fall back to the connection's own profile when
+    // registered, else `_main` when present, else the first known profile.
+    // `None` (→ `NoProfile`) only when no profile exists at all.
     let persisted_default = profile_store(state)
         .ok()
         .and_then(|store| store.default_profile())
