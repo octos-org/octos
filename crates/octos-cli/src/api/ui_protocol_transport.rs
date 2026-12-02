@@ -38914,7 +38914,10 @@ async fn run_standalone_turn(
                     // — which the foreground cannot actually verify
                     // is dropped.
                     let skip_synthesized_spawn_only_ack =
-response.synthesized_from_spawn_only && final_assistant.is_some();
+should_skip_synthesized_spawn_only_ack_persist(
+                            response.synthesized_from_spawn_only,
+                            final_assistant.is_some(),
+                        );
                     // Codex round-2/3 P2 on this PR: track the LAST non-empty preamble assistant
                     // content that lands. When we skip the synthesised ack and a preamble row
                     // carried content (e.g. self-paced loop says "Starting...
@@ -42154,6 +42157,45 @@ fn captured_final_reply_for_synth_ack_skip(
     last_persisted_preamble_assistant
         .map(ToOwned::to_owned)
         .unwrap_or(synth_ack_content)
+}
+
+/// NEW-03 (PR #1190): the gate that decides whether the JSONL persist
+/// site must SKIP committing the synthesised "Background work started
+/// for `<tool>`." ack row.
+///
+/// The gate is INTENTIONALLY tool-name-agnostic. It keys solely on
+/// two booleans observable at the persist site:
+///
+/// - `synthesized_from_spawn_only`: the agent-loop flag that lifts to
+///   `true` only when the CURRENT iteration's response contains ANY
+///   tool call where `tools.is_spawn_only(tc.name)` returns true
+///   (`agent/loop_runner.rs::process_message_inner`). Any
+///   plugin/manifest-declared spawn_only tool, plus the builtin
+///   `run_pipeline` registered with `mark_spawn_only` in
+///   `runtime/profile.rs`, flips this bit — so the gate naturally
+///   covers `podcast_generate`, `podcast_voices` (if spawn_only-marked
+///   by its manifest), `run_pipeline`, `mofa_slides`, `bg_research`,
+///   and any future spawn_only tool with no change here.
+/// - `final_assistant_in_scope`: the local
+///   `final_assistant_message(...)` returned `Some(_)` — i.e. the
+///   synthesised carrier Message exists and would otherwise be
+///   committed. Without this guard a `synthesized_from_spawn_only`
+///   response whose `final_assistant_message` filter returned `None`
+///   (defensive: the carrier was filtered out upstream) would set the
+///   skip flag, but the surrounding `if let Some(message) =
+///   final_assistant` block already short-circuits in that case.
+///   Keeping both conditions in one helper makes the invariant
+///   testable.
+///
+/// Round-2 soak NEW-03 follow-up: extracted from the inline persist
+/// site so the name-agnostic invariant can be locked in by a
+/// parameter-only unit test, without requiring a full
+/// `run_standalone_turn` harness.
+fn should_skip_synthesized_spawn_only_ack_persist(
+    synthesized_from_spawn_only: bool,
+    final_assistant_in_scope: bool,
+) -> bool {
+    synthesized_from_spawn_only && final_assistant_in_scope
 }
 
 /// Detach ordinary WebSocket turns without cancelling their pending prompts
