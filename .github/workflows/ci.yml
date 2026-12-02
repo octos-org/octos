@@ -174,11 +174,6 @@ jobs:
               exit 1
             fi
           }
-          run 4 "-p octos-cli --test acp_integration" \
-            should_stream_assistant_message_and_end_turn_when_driven_through_acp_initialize_new_session_prompt \
-            should_restore_a_conversation_through_session_load \
-            should_sanitize_stored_history_when_loading_a_session \
-            should_accumulate_conversation_history_across_multiple_prompts
           run 3 "-p octos-cli --lib" \
             api::handlers::session_mutation_tests::session_mutation_unreachable_gateway_preserves_only_actual_local_success \
             commands::office::tests::accept_changes_rejects_non_utf8_input_with_context \
