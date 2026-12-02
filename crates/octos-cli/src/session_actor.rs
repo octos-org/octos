@@ -1748,35 +1748,12 @@ impl SessionTaskQueryStore {
 
     /// Task list JSON for the session and all descendant sessions (BFS); descendants inherit auth.
     pub fn query_json(&self, session_key: &str) -> serde_json::Value {
-        let mut tasks: Vec<serde_json::Value> = Vec::new();
-        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        queue.push_back(session_key.to_string());
-        visited.insert(session_key.to_string());
-
-        let mut seen_task_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        while let Some(current) = queue.pop_front() {
-            // A restored copy of a task may appear in several supervisors; walk oldest-first, dedup
-            // by id.
-            for (supervisor, data_dir) in self.live_entries_for_session(&current) {
-                // A later supervisor's restored copy is frozen; refresh so finished tasks don't
-                // show running.
-                let _ = supervisor.refresh_from_persistence();
-                for task in supervisor.get_tasks_for_session(&current) {
-                    if !seen_task_ids.insert(task.id.clone()) {
-                        continue;
-                    }
-                    if let Some(child_key) = task.child_session_key.as_deref() {
-                        if visited.insert(child_key.to_string()) {
-                            queue.push_back(child_key.to_string());
-                        }
-                    }
-                    tasks.push(sanitize_task_for_response(&data_dir, &task));
-                }
-            }
-        }
-
-        serde_json::Value::Array(tasks)
+        serde_json::Value::Array(
+            self.raw_tasks_for_session(session_key)
+                .iter()
+                .map(|(task, data_dir)| sanitize_task_for_response(data_dir, task))
+                .collect(),
+        )
     }
 
     /// Raw task snapshots (with `data_dir`) for the session and descendants, for `session/open`
@@ -1812,17 +1789,19 @@ impl SessionTaskQueryStore {
         tasks
     }
 
-    /// Cancel `task_id` on its owning supervisor; `NotFound` if none has it.
-    pub fn cancel_task(&self, task_id: &str) -> Result<(), octos_agent::TaskCancelError> {
-        for supervisor in self.live_supervisors() {
-            // Refresh first so a stale restored `Running` copy returns `AlreadyTerminal` instead of
-            // cancelling.
+    /// The supervisor that owns `task_id`, refreshed first so a stale restored `Running` copy
+    /// reports its real state (cancel → `AlreadyTerminal`, relaunch from the latest copy).
+    fn owning_supervisor(&self, task_id: &str) -> Option<Arc<TaskSupervisor>> {
+        self.live_supervisors().into_iter().find(|supervisor| {
             let _ = supervisor.refresh_task_from_persistence(task_id);
-            if supervisor.get_task(task_id).is_some() {
-                return supervisor.cancel(task_id);
-            }
-        }
-        Err(octos_agent::TaskCancelError::NotFound)
+            supervisor.get_task(task_id).is_some()
+        })
+    }
+
+    pub fn cancel_task(&self, task_id: &str) -> Result<(), octos_agent::TaskCancelError> {
+        self.owning_supervisor(task_id)
+            .ok_or(octos_agent::TaskCancelError::NotFound)?
+            .cancel(task_id)
     }
 
     /// Relaunch `task_id` on its owning supervisor; returns the new task id.
@@ -1831,14 +1810,9 @@ impl SessionTaskQueryStore {
         task_id: &str,
         opts: octos_agent::RelaunchOpts,
     ) -> Result<String, octos_agent::TaskRelaunchError> {
-        for supervisor in self.live_supervisors() {
-            // Refresh first so relaunch doesn't use a stale cross-turn copy.
-            let _ = supervisor.refresh_task_from_persistence(task_id);
-            if supervisor.get_task(task_id).is_some() {
-                return supervisor.relaunch(task_id, opts);
-            }
-        }
-        Err(octos_agent::TaskRelaunchError::NotFound)
+        self.owning_supervisor(task_id)
+            .ok_or(octos_agent::TaskRelaunchError::NotFound)?
+            .relaunch(task_id, opts)
     }
 
     /// Live supervisors, pruning dropped weak refs.
